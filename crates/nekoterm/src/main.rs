@@ -127,6 +127,8 @@ mod terminal;
 mod theme;
 mod theme_edit;
 mod toolbar_editor;
+mod transfer_strip;
+mod transfer_strip_view;
 mod transfers_data;
 mod transfers_panel;
 mod transfers_view;

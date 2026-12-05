@@ -1171,6 +1171,20 @@ impl TerminalView {
         self.inband.host_label = host_label;
     }
 
+    /// How the last in-band transfer of this terminal ended, while its result is shown (the same
+    /// reading as the ledger's: an error failed, "info" was cancelled or skipped, the rest
+    /// completed). None while nothing has ended or the result was put away.
+    pub fn inband_outcome(&self) -> Option<nekoterm_store::TransferStatus> {
+        match &self.inband.state.phase {
+            InbandPhase::Done(d) => Some(match d.tone {
+                DoneTone::Error => nekoterm_store::TransferStatus::Failed,
+                DoneTone::Info => nekoterm_store::TransferStatus::Cancelled,
+                DoneTone::Success | DoneTone::Warning => nekoterm_store::TransferStatus::Completed,
+            }),
+            _ => None,
+        }
+    }
+
     pub fn active_inband_snapshot(&self) -> Option<LiveInbandSnapshot> {
         let InbandPhase::Transferring(t) = &self.inband.state.phase else {
             return None;

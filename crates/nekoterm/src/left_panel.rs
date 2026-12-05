@@ -253,6 +253,9 @@ pub struct DockInput {
     /// of open browsers, the transfer strip, a banner of its connection), as last measured: its
     /// least height grows by this, so its list still keeps its rows.
     pub remote_extra: f32,
+    /// What This computer draws besides its usual parts (its transfer strip), as last measured:
+    /// its least height grows by this the same way.
+    pub local_extra: f32,
 }
 
 /// Where everything in the panel goes. The other half and the files area are stacked (sizes
@@ -303,18 +306,24 @@ fn remote_min(extra: f32) -> f32 {
     metrics::side_min() + sane(extra)
 }
 
+/// The least height of This computer, with room for what it draws besides its list.
+fn local_min(extra: f32) -> f32 {
+    metrics::side_min() + sane(extra)
+}
+
 /// The height of the line that says side by side was refused (none when it was not).
 fn note_h(refused: bool) -> f32 {
     if refused { metrics::NOTE_BAR } else { 0.0 }
 }
 
 /// The least height the files area needs to show its browsers (each with its minimum).
-fn files_min(b: Option<Browsers>, side_by_side: bool, refused: bool, extra: f32) -> f32 {
+fn files_min(b: Option<Browsers>, side_by_side: bool, refused: bool, i: &DockInput) -> f32 {
+    let (local, remote) = (local_min(i.local_extra), remote_min(i.remote_extra));
     let browsers = match b {
-        Some(Browsers::Local) => metrics::side_min(),
-        None | Some(Browsers::Remote) => remote_min(extra),
-        Some(Browsers::Both { .. }) if side_by_side => remote_min(extra),
-        Some(Browsers::Both { .. }) => metrics::side_min() + remote_min(extra) + metrics::GRIP,
+        Some(Browsers::Local) => local,
+        None | Some(Browsers::Remote) => remote,
+        Some(Browsers::Both { .. }) if side_by_side => local.max(remote),
+        Some(Browsers::Both { .. }) => local + remote + metrics::GRIP,
     };
     metrics::TOOLBAR + note_h(refused) + browsers
 }
@@ -371,7 +380,7 @@ fn side_by_side_of(i: &DockInput) -> bool {
 fn bookmarks_cap(i: &DockInput, room: f32) -> f32 {
     let sbs = side_by_side_of(i);
     let refused = refused_of(i);
-    let need = files_min(i.state.mode.browsers(), sbs, refused, i.remote_extra);
+    let need = files_min(i.state.mode.browsers(), sbs, refused, i);
     i.bookmarks_content
         .max(metrics::BOOKMARKS_MIN)
         .min(room - need)
@@ -397,8 +406,8 @@ pub fn bookmarks_split_at(pointer: f32, top: f32, i: &DockInput) -> f32 {
 /// * Server and This computer together: the same between the two browsers, in the order of the
 ///   views; side by side when chosen and the panel is wide enough for two lists, else stacked
 ///   (and the refusal is reported).
-/// * A list that is shown always has at least [`metrics::MIN_ROWS`] rows (the remote one with
-///   room for what it draws besides, `remote_extra`).
+/// * A list that is shown always has at least [`metrics::MIN_ROWS`] rows (each with room for
+///   what it draws besides, `remote_extra` and `local_extra`).
 pub fn plan(i: &DockInput) -> DockPlan {
     let h = sane(i.height);
     let w = sane(i.width);
@@ -426,7 +435,7 @@ pub fn plan(i: &DockInput) -> DockPlan {
         (true, true) if columns.is_some() => (Part::Shown(h), Part::Shown(h)),
         (true, true) => {
             let room = h - metrics::GRIP;
-            let need = files_min(browsers, side_by_side, refused, extra);
+            let need = files_min(browsers, side_by_side, refused, i);
             if room >= metrics::BOOKMARKS_MIN + need {
                 let cap = bookmarks_cap(i, room);
                 // The bookmark half: its share, between its least height and its cap (the
@@ -473,7 +482,7 @@ pub fn plan(i: &DockInput) -> DockPlan {
             out.remote = Part::Shown(r);
         }
         Browsers::Both { local_first } => {
-            let (one, other) = (metrics::side_min(), remote_min(extra));
+            let (one, other) = (local_min(i.local_extra), remote_min(extra));
             let room = body - metrics::GRIP;
             if room >= one + other {
                 // The split is the first (upper) list's share of the height.
@@ -4226,6 +4235,7 @@ mod tests {
             prefer_bookmarks: false,
             active: Which::Remote,
             remote_extra: 0.0,
+            local_extra: 0.0,
         }
     }
 
@@ -4667,6 +4677,56 @@ mod tests {
         let at = plan(&i).bookmarks.size();
         i.state.split = bookmarks_split_at(top + at - 16.0, top, &i);
         assert!((plan(&i).bookmarks.size() - (at - 16.0)).abs() < 0.5);
+    }
+
+    /// This computer's transfer strip is in the plan like the remote side's extras: in every
+    /// arrangement (alone, beside another view, with the Server list stacked or side by side),
+    /// a shown list keeps its rows under what it draws besides.
+    #[test]
+    fn this_computer_keeps_four_rows_above_its_transfer_strip_in_every_arrangement() {
+        for win in WINDOWS {
+            for mode in file_modes() {
+                // Side by side on a side as wide as it is, and on one wide enough for two lists
+                // (any two places then sit in columns, a file list's strip under it in its own).
+                for (arrange, wide) in [
+                    (Arrange::Stacked, false),
+                    (Arrange::SideBySide, false),
+                    (Arrange::SideBySide, true),
+                ] {
+                    for (local, remote) in [(0.0, 0.0), (26.0, 0.0), (60.0, 26.0), (120.0, 60.0)] {
+                        let mut i = input(win, mode);
+                        i.state.mode = mode.arranged(arrange);
+                        if wide {
+                            i.width = side_by_side_width();
+                        }
+                        i.local_extra = local;
+                        i.remote_extra = remote;
+                        let (_, p, _) = plan_with_tabs(&i);
+                        let what =
+                            format!("{win:?} {mode:?} {arrange:?} wide {wide} {local}/{remote}");
+                        // The browser pair side by side: each list is the files body tall (its
+                        // `Part` is its width).
+                        let tall = |part: Part| match part {
+                            Part::Shown(_) if p.side_by_side => Some(p.files_body),
+                            Part::Shown(h) => Some(h),
+                            _ => None,
+                        };
+                        if let Some(h) = tall(p.local) {
+                            assert!(metrics::rows_in(h - local) >= 4, "local: {what}");
+                        }
+                        if let Some(h) = tall(p.remote) {
+                            assert!(metrics::rows_in(h - remote) >= 4, "remote: {what}");
+                        }
+                    }
+                }
+            }
+        }
+        // It counts: with a tall strip, the two lists stacked need more room than without.
+        let mut i = input((949.0, 553.0), PanelMode::BOTH_BROWSERS);
+        let need = |i: &DockInput| files_min(i.state.mode.browsers(), false, false, i);
+        let before = need(&i);
+        i.local_extra = 60.0;
+        assert_eq!(need(&i), before + 60.0);
     }
 
     /// Review finding: the plan did not count what the remote side draws besides its list (the
@@ -7682,6 +7742,41 @@ mod tests {
         let (inp, p, _) = plan_with_tabs(&i);
         assert_eq!(p.column_heights, None);
         assert!((inp.height - row).abs() < 0.01);
+    }
+
+    /// Side by side with another place, a file list's column keeps its transfer strip under
+    /// it: the strips change neither column's height, and the list keeps its four rows above
+    /// its strip in its own column.
+    #[test]
+    fn a_file_list_beside_another_place_keeps_its_strip_in_its_column() {
+        use View::{Bookmarks, Files, LocalFiles};
+        let mut i = input((1333.0, 853.0), PanelMode::BOOKMARKS);
+        i.width = side_by_side_width();
+        let full = i.height;
+        for mode in [
+            sbs(PanelMode::BOOKMARKS.beside(Bookmarks, LocalFiles, false)),
+            sbs(PanelMode::BOOKMARKS.beside(Bookmarks, Files, false)),
+            sbs(PanelMode::pair(Bookmarks, LocalFiles).with_tab(LocalFiles, Files)),
+        ] {
+            i.state.mode = mode;
+            i.local_extra = 0.0;
+            i.remote_extra = 0.0;
+            let (_, bare, _) = plan_with_tabs(&i);
+            assert!(bare.columns.is_some(), "{mode:?}");
+            i.local_extra = 120.0;
+            i.remote_extra = 60.0;
+            let (_, p, _) = plan_with_tabs(&i);
+            assert_eq!(p.columns, bare.columns, "{mode:?}");
+            assert_eq!(p.column_heights, bare.column_heights, "{mode:?}");
+            assert!(p.column_heights.is_some_and(|(a, b)| a <= full && b <= full));
+            if let Part::Shown(h) = p.local {
+                assert!(metrics::rows_in(h - 120.0) >= 4, "local {mode:?}");
+            }
+            if let Part::Shown(h) = p.remote {
+                assert!(metrics::rows_in(h - 60.0) >= 4, "remote {mode:?}");
+            }
+            assert!(p.local.is_shown() || p.remote.is_shown(), "{mode:?}");
+        }
     }
 
     #[test]

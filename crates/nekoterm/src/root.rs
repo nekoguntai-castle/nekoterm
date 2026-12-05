@@ -69,6 +69,7 @@ mod left;
 mod look;
 pub use look::WindowStatus;
 mod quick;
+mod strip;
 mod tab_menu;
 mod toolbar;
 
@@ -1117,6 +1118,9 @@ pub struct Root {
     /// measured, and the measured height of that side and of its list.
     remote_extra: f32,
     remote_side: Rc<Cell<Option<(f32, f32, f32, f32)>>>,
+    /// This computer's transfer strip as last measured (under its list; its height is not in
+    /// the plan's parts).
+    local_strip: Rc<Cell<Option<(f32, f32, f32, f32)>>>,
     /// The bookmark list's content height at the last draw (a change draws the panel again).
     sidebar_h_seen: f32,
     /// Whether the sidebar's context menu was open at the last observation (`Root::new`).
@@ -1237,6 +1241,8 @@ pub struct Root {
     /// The Transfers view of the left panel while the panel shows it (made on first show,
     /// dropped when it is not shown any more so its refresh ticker stops).
     transfers_panel: Option<Entity<crate::transfers_panel::TransfersPanel>>,
+    /// The transfer strips under the docked lists and what they hold (`root/strip.rs`).
+    strips: strip::Strips,
     /// The half holding the Transfers view was folded to a bar at the last draw.
     transfers_folded: bool,
     /// Persisted SFTP ledger rows waiting for a host's docked Files view to attach after Resume.
@@ -1724,6 +1730,7 @@ impl Root {
             right_last_plan: Rc::new(Cell::new(None)),
             remote_extra: 0.0,
             remote_side: Rc::new(Cell::new(None)),
+            local_strip: Rc::new(Cell::new(None)),
             sidebar_h_seen: 0.0,
             sidebar_menu_seen: false,
             split_focus: cx.focus_handle(),
@@ -1780,6 +1787,7 @@ impl Root {
             update_dialog: None,
             transfers_dialog: None,
             transfers_panel: None,
+            strips: strip::Strips::new(cx),
             transfers_folded: false,
             pending_ledger_resumes: PendingLedgerResumes::default(),
             sync_check_task: None,
@@ -9187,6 +9195,7 @@ impl Root {
         if let Some(panel) = self.transfers_panel.clone() {
             cx.defer(move |cx| panel.update(cx, |p, cx| p.refresh_live(cx)));
         }
+        self.refresh_strips(cx);
         // The status bar, the Widgets panel and the rail's badge show the running count.
         cx.notify();
     }
@@ -17597,6 +17606,7 @@ mod gpui_tests {
                         expected_dest: dest.clone(),
                         target_dir: Some("/tmp".into()),
                         paths: vec![std::path::PathBuf::from("/local/file.txt")],
+                        route: crate::transfer_strip::StripRoute::Server(None),
                     });
                 assert_eq!(
                     board::CloseDecision::merge(r.transfer_close_decisions(cx)),
@@ -17625,6 +17635,7 @@ mod gpui_tests {
                         dest,
                         Some("/tmp".into()),
                         vec![std::path::PathBuf::from("/local/file2.txt")],
+                        crate::transfer_strip::StripRoute::Server(None),
                         cx,
                     ));
                     v
@@ -18574,6 +18585,269 @@ mod gpui_tests {
                 crate::rail_window::place(app),
                 Place::Attached(Edge::Bottom)
             );
+        });
+    }
+
+    /// The transfer strip (the owner's design): a running transfer that goes to This computer is
+    /// drawn under that list; finished, it stays 5 s by the window's clock and leaves, also
+    /// without a redraw in between. The window's transfers are a fixed list here (nothing can
+    /// run a real transfer in a test). (A gpui test: runs on Linux, not on Windows.)
+    #[gpui::test]
+    fn a_strip_row_shows_under_this_computer_and_leaves_five_seconds_after_it_finished(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::left_panel::{PanelMode, Sides, View};
+        use crate::transfer_strip::{Placement, StripList, StripRoute};
+        use crate::transfer_strip_view::{StripLook, StripRow};
+        use nekoterm_store::{TransferDirection, TransferProtocol, TransferStatus};
+        let (root, cx) = open_test_root(cx);
+        let refresh = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        };
+        let row = |status: TransferStatus| {
+            crate::transfers_view::row_from_ledger(&nekoterm_store::TransferLedgerEntry {
+                id: "sftp:strip-test".into(),
+                protocol: TransferProtocol::Sftp,
+                direction: TransferDirection::Download,
+                host_key: String::new(),
+                host_label: "srv.example".into(),
+                name: "report.pdf".into(),
+                local_path: "/tmp/report.pdf".into(),
+                remote_path: "/srv/report.pdf".into(),
+                total_bytes: Some(1000),
+                done_bytes: 400,
+                checkpoint_acked: 0,
+                is_dir: false,
+                status,
+                error_text: String::new(),
+                partial_name: String::new(),
+                local_dev: None,
+                local_ino: None,
+                write_seq: 0,
+                created_at: 1,
+                updated_at: 1,
+            })
+        };
+        let live: Rc<std::cell::RefCell<Vec<StripRow>>> = Rc::default();
+        let feed = live.clone();
+        let data = root.read_with(cx, |r, _| r.strips.data.clone());
+        cx.update(|window, app| {
+            data.update(app, |d, _| {
+                d.set_source(Rc::new(move |_, _| {
+                    Some(StripLook {
+                        rows: feed.borrow().clone(),
+                        alive: Default::default(),
+                    })
+                }))
+            });
+            root.update(app, |r, cx| {
+                r.set_sides(
+                    Sides {
+                        left: Some(PanelMode::alone(View::LocalFiles)),
+                        right: None,
+                    },
+                    window,
+                    cx,
+                )
+            });
+        });
+        refresh(cx);
+        assert!(
+            cx.debug_bounds("files-local-side").is_some(),
+            "This computer"
+        );
+        assert!(
+            cx.debug_bounds("transfer-strip-local").is_none(),
+            "no strip while nothing runs"
+        );
+        let set = |status, cx: &mut VisualTestContext| {
+            *live.borrow_mut() = vec![StripRow {
+                row: row(status),
+                place: Placement {
+                    route: StripRoute::Local,
+                    runner: Some(1),
+                },
+                owner: crate::transfer_strip::Owner::Browser(1),
+            }];
+            root.update(cx, |r, cx| r.refresh_transfers_from_other_window(cx));
+        };
+        set(TransferStatus::Active, cx);
+        refresh(cx);
+        assert!(cx.debug_bounds("transfer-strip-local").is_some(), "strip");
+        assert!(
+            cx.debug_bounds("strip-row-sftp:strip-test").is_some(),
+            "the running row is drawn"
+        );
+        // It finished: still there for a moment, then gone 5 s later.
+        set(TransferStatus::Completed, cx);
+        refresh(cx);
+        let shown = |cx: &mut VisualTestContext| {
+            cx.update(|_, app| {
+                let now = app.background_executor().now();
+                data.read(app).rows_for(StripList::Local, now).len()
+            })
+        };
+        assert_eq!(shown(cx), 1, "finished, still shown");
+        cx.executor().advance_clock(Duration::from_millis(4_900));
+        refresh(cx);
+        assert_eq!(shown(cx), 1, "not yet 5 s");
+        cx.executor().advance_clock(Duration::from_millis(200));
+        refresh(cx);
+        assert_eq!(shown(cx), 0, "left after 5 s");
+        // The tick took it out by itself (no new look was asked for), and the board still holding
+        // the finished row does not bring it back.
+        cx.update(|_, app| assert!(data.read(app).state().tracked().is_empty()));
+        root.update(cx, |r, cx| r.refresh_transfers_from_other_window(cx));
+        refresh(cx);
+        assert_eq!(shown(cx), 0, "it does not come back");
+    }
+
+    /// This computer's strip is drawn under the Server list when This computer is not drawn: a
+    /// download there is not left unseen.
+    #[gpui::test]
+    fn this_computers_strip_shows_under_the_server_list_when_this_computer_is_hidden(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::left_panel::{PanelMode, Sides, View};
+        use crate::transfer_strip::{LocalStripAt, Owner, Placement, StripRoute};
+        use crate::transfer_strip_view::{StripLook, StripRow};
+        use nekoterm_store::{TransferDirection, TransferProtocol, TransferStatus};
+        let (root, cx) = open_test_root(cx);
+        let row = crate::transfers_view::row_from_ledger(&nekoterm_store::TransferLedgerEntry {
+            id: "sftp:down".into(),
+            protocol: TransferProtocol::Sftp,
+            direction: TransferDirection::Download,
+            host_key: String::new(),
+            host_label: "srv.example".into(),
+            name: "report.pdf".into(),
+            local_path: "/tmp/report.pdf".into(),
+            remote_path: "/srv/report.pdf".into(),
+            total_bytes: Some(1000),
+            done_bytes: 400,
+            checkpoint_acked: 0,
+            is_dir: false,
+            status: TransferStatus::Active,
+            error_text: String::new(),
+            partial_name: String::new(),
+            local_dev: None,
+            local_ino: None,
+            write_seq: 0,
+            created_at: 1,
+            updated_at: 1,
+        });
+        let data = root.read_with(cx, |r, _| r.strips.data.clone());
+        cx.update(|window, app| {
+            data.update(app, |d, _| {
+                d.set_source(Rc::new(move |_, _| {
+                    Some(StripLook {
+                        rows: vec![StripRow {
+                            row: row.clone(),
+                            place: Placement {
+                                route: StripRoute::Local,
+                                runner: Some(1),
+                            },
+                            owner: Owner::Browser(1),
+                        }],
+                        alive: Default::default(),
+                    })
+                }))
+            });
+            root.update(app, |r, cx| {
+                r.set_sides(
+                    Sides {
+                        left: Some(PanelMode::alone(View::Files)),
+                        right: None,
+                    },
+                    window,
+                    cx,
+                );
+                r.refresh_transfers_from_other_window(cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("files-remote-side").is_some(), "Server");
+        assert!(cx.debug_bounds("files-local-side").is_none());
+        root.read_with(cx, |r, _| {
+            assert_eq!(r.local_strip_at(), LocalStripAt::Server)
+        });
+        assert!(
+            cx.debug_bounds("transfer-strip-local").is_some(),
+            "the download shows under the Server list"
+        );
+        assert!(cx.debug_bounds("strip-row-sftp:down").is_some());
+    }
+
+    /// A docked browser's own starts go to the Server list from the moment it is attached (a
+    /// ledger resume before it was ever drawn included), and the strips leave out a Files pane's
+    /// own transfers (its list shows them).
+    #[gpui::test]
+    fn a_dock_routes_to_the_server_list_before_it_is_drawn(cx: &mut TestAppContext) {
+        use crate::files::board::{Direction, Row};
+        use crate::transfer_strip::StripRoute;
+        use nekoterm_core::ssh::sftp::{TransferId, TransferQueue};
+        let (root, cx) = open_test_root(cx);
+        cx.update(|_window, app| {
+            let queue = TransferQueue::new(Default::default()).expect("queue");
+            let files = app
+                .new(|cx| crate::files::FilesView::new("dock-host".into(), queue, false, None, cx));
+            let start = SshStart::from_args_in(
+                &SshArgs {
+                    target: "dock-host".into(),
+                    ..Default::default()
+                },
+                || Ok(Arc::new(nekoterm_core::ssh::SshConfig::default())),
+            )
+            .expect("ssh start");
+            let ssh = app.new(|cx| SshView::new_files_for_test(start, files.clone(), cx));
+            root.update(app, |r, cx| {
+                let id = PaneId::alloc();
+                r.docks.push(left::Dock {
+                    id,
+                    owner: None,
+                    host: files_toggle::HostKey::Target {
+                        user: String::new(),
+                        host: "dock-host".into(),
+                        port: 22,
+                        private: false,
+                    },
+                    state: PaneState {
+                        view: Pane::Ssh(ssh.clone()),
+                        title: "dock-host".into(),
+                        osc: String::new(),
+                        bookmark_id: None,
+                        fingerprint: None,
+                        layers: Layers::default(),
+                        log: LogMeta::default(),
+                        private: false,
+                        quick_text: None,
+                        open_label: "dock-host".into(),
+                        activity: Default::default(),
+                        history_target: None,
+                        _sub: None,
+                    },
+                });
+                assert_eq!(files.read(cx).list_route(), StripRoute::FilesPane);
+                r.sync_dock_list_route(id, cx);
+                assert_eq!(files.read(cx).list_route(), StripRoute::Server(None));
+                files.update(cx, |f, _| {
+                    f.add_row_for_test(
+                        Row::new(TransferId(1), 1, "pane.txt".into(), Direction::Upload)
+                            .with_route(StripRoute::FilesPane),
+                    );
+                    f.add_row_for_test(
+                        Row::new(TransferId(2), 1, "here.txt".into(), Direction::Download)
+                            .with_route(StripRoute::Local),
+                    );
+                });
+                let look = r.strip_look(&|_| false, cx);
+                let names: Vec<&str> = look.rows.iter().map(|s| s.row.name.as_str()).collect();
+                assert_eq!(names, ["here.txt"]);
+                assert_eq!(look.rows[0].place.route, StripRoute::Local);
+            });
         });
     }
 }

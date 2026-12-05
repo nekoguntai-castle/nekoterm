@@ -16,6 +16,7 @@ use super::plural;
 use super::rows::{self, DragData, DragSource, Hooks, ResolvedDrag};
 use crate::app::{AppRequest, ConfirmSpec, DialogKind, PromptSpec};
 use crate::left_panel::Nav;
+use crate::transfer_strip::StripRoute;
 use crate::ui::list::{scroll_to, virtual_list};
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::text_field::{FieldEvent, TextField};
@@ -1454,7 +1455,9 @@ impl LocalView {
         match drag::plan(&d.from, &d.items, &onto) {
             Plan::Download { from, items, into } => {
                 if let Some(origin) = d.origin.clone() {
-                    let _ = origin.update(cx, |v, cx| v.download_to(from, items, into, cx));
+                    let _ = origin.update(cx, |v, cx| {
+                        v.download_to(from, items, into, StripRoute::Local, cx)
+                    });
                 }
             }
             Plan::Nothing(t) if !t.is_empty() => self.toast(ToastLevel::Info, t.into(), cx),
@@ -2444,6 +2447,7 @@ mod layout_tests {
             prefer_bookmarks: false,
             active: left_panel::Which::Local,
             remote_extra: 0.0,
+            local_extra: 0.0,
         });
         match p.local {
             left_panel::Part::Shown(h) => h,
