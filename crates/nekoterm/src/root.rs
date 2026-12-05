@@ -18869,6 +18869,211 @@ mod gpui_tests {
         });
     }
 
+    /// The owner's report (rc.9): This computer and Server side by side on the right, then the
+    /// rail clicked around (Files, Bookmarks, Recent); the pair came back as one place with the
+    /// two as tabs. The Files icon hid the only views on screen (the sides collapse and keep
+    /// them), the settings reload that follows recorded the collapsed sides and forgot where the
+    /// icon had hidden them, and the Bookmarks icon then opened the list alone, so the next
+    /// Files click built its first-time place of tabs. Clicked with the mouse, a reload between
+    /// every click. (A gpui test: runs on Linux, not on Windows.)
+    #[gpui::test]
+    fn a_pair_side_by_side_survives_clicks_on_the_rail_and_reloads(cx: &mut TestAppContext) {
+        use crate::left_panel::{Arrange, Docking, PanelMode, Sides, View};
+        let (root, cx) = open_test_root(cx);
+        let refresh = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        };
+        // What the panel saved, read back as a settings reload does.
+        let reload = |cx: &mut VisualTestContext| {
+            cx.update(|window, app| {
+                root.update(app, |r, cx| {
+                    let mut kept = r.panel;
+                    kept.sides = r.panel_saved;
+                    let mut s = AppSettings::default();
+                    for (k, v) in Docking::to_settings(kept) {
+                        if let Some(v) = v {
+                            s.extra.insert(k.to_string(), v);
+                        }
+                    }
+                    r.load_panel(&s, None, window, cx);
+                })
+            });
+            refresh(cx);
+        };
+        let click = |icon: &'static str, cx: &mut VisualTestContext| {
+            let at = cx.debug_bounds(icon).expect("icon drawn").center();
+            cx.simulate_click(at, gpui::Modifiers::none());
+            refresh(cx);
+        };
+        let pair = PanelMode::alone(View::LocalFiles).next_to(
+            View::LocalFiles,
+            View::Files,
+            false,
+            Arrange::SideBySide,
+        );
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                r.set_sides(
+                    Sides {
+                        left: None,
+                        right: Some(pair),
+                        bottom: None,
+                    },
+                    window,
+                    cx,
+                )
+            })
+        });
+        refresh(cx);
+        let kept = |cx: &mut VisualTestContext, step: &str| {
+            root.read_with(cx, |r, _| {
+                // This computer left of Server, each in its own place (History, which the Files
+                // icon always brings, may join This computer's place as a tab).
+                let m = r.panel.sides.right.expect("the right side");
+                assert_eq!(m.arrange(), Arrange::SideBySide, "{step}: {m:?}");
+                assert_eq!(m.cell_of(View::LocalFiles), Some(0), "{step}: {m:?}");
+                assert_eq!(m.cell_of(View::Files), Some(1), "{step}: {m:?}");
+            });
+        };
+        kept(cx, "start");
+        for (i, icon) in [
+            "rail-files",
+            "rail-bookmarks",
+            "rail-files",
+            "rail-recent",
+            "rail-recent",
+            "rail-files",
+            "rail-bookmarks",
+            "rail-files",
+            "rail-files",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            click(icon, cx);
+            reload(cx);
+            let shown = root.read_with(cx, |r, _| {
+                r.sidebar_visible && r.panel.sides.holds(View::Files)
+            });
+            if shown {
+                kept(cx, &format!("click {i} ({icon})"));
+            }
+        }
+        // Collapsed with Ctrl+Shift+B, then the Recent icon: the list opens alone; the Files
+        // icon brings the pair back beside each other.
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                r.set_sides(
+                    Sides {
+                        left: None,
+                        right: Some(pair),
+                        bottom: None,
+                    },
+                    window,
+                    cx,
+                );
+                r.set_sidebar_visible(false, window, cx);
+            })
+        });
+        refresh(cx);
+        reload(cx);
+        click("rail-recent", cx);
+        reload(cx);
+        click("rail-files", cx);
+        kept(cx, "after the sides were collapsed");
+    }
+
+    /// Review finding: one rail change is recorded twice in the app (`RailState::with`, then
+    /// `show_sides` from the sides it had), and the second pass forgot what the first had
+    /// merged. Bookmarks on the left (the sides never collapse), the pair on the right: This
+    /// computer's tab x, then the Files icon twice; History twice, then the Files icon twice;
+    /// Server revealed for a file drop while hidden, then the Files icon twice. The pair comes
+    /// back side by side each time. (A gpui test: runs on Linux, not on Windows.)
+    #[gpui::test]
+    fn a_pair_hidden_bit_by_bit_beside_bookmarks_comes_back_side_by_side(cx: &mut TestAppContext) {
+        use crate::left_panel::{Arrange, PanelMode, Sides, View};
+        let (root, cx) = open_test_root(cx);
+        let refresh = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        };
+        let click = |id: &'static str, cx: &mut VisualTestContext| {
+            let at = cx.debug_bounds(id).expect("drawn").center();
+            cx.simulate_click(at, gpui::Modifiers::none());
+            refresh(cx);
+        };
+        let set = |right: PanelMode, cx: &mut VisualTestContext| {
+            cx.update(|window, app| {
+                root.update(app, |r, cx| {
+                    r.set_sides(
+                        Sides {
+                            left: Some(PanelMode::BOOKMARKS),
+                            right: Some(right),
+                            bottom: None,
+                        },
+                        window,
+                        cx,
+                    )
+                })
+            });
+            refresh(cx);
+        };
+        let kept = |cx: &mut VisualTestContext, step: &str| {
+            root.read_with(cx, |r, _| {
+                let m = r.panel.sides.right.expect("the right side");
+                assert_eq!(m.arrange(), Arrange::SideBySide, "{step}: {m:?}");
+                assert_eq!(m.cell_of(View::LocalFiles), Some(0), "{step}: {m:?}");
+                assert_eq!(m.cell_of(View::Files), Some(1), "{step}: {m:?}");
+                assert_eq!(r.panel.sides.left, Some(PanelMode::BOOKMARKS), "{step}");
+            });
+        };
+        let with_history = PanelMode::alone(View::LocalFiles)
+            .with_tab(View::LocalFiles, View::Transfers)
+            .activate(View::LocalFiles)
+            .next_to(View::LocalFiles, View::Files, false, Arrange::SideBySide);
+        // This computer's tab x, then the Files icon twice.
+        set(with_history, cx);
+        click("panel-tab-close-local_files", cx);
+        root.read_with(cx, |r, _| {
+            assert!(
+                !r.panel.sides.holds(View::LocalFiles),
+                "{:?}",
+                r.panel.sides
+            )
+        });
+        click("rail-files", cx);
+        root.read_with(cx, |r, _| {
+            assert!(!r.panel.sides.holds(View::Files), "{:?}", r.panel.sides)
+        });
+        click("rail-files", cx);
+        kept(cx, "after the tab's x");
+        // History twice (its place hidden, Server stays), then the Files icon twice.
+        let toggle_history = |cx: &mut VisualTestContext| {
+            cx.update(|window, app| root.update(app, |r, cx| r.toggle_transfers_view(window, cx)));
+            refresh(cx);
+        };
+        set(with_history, cx);
+        toggle_history(cx);
+        toggle_history(cx);
+        click("rail-files", cx);
+        click("rail-files", cx);
+        kept(cx, "after History");
+        // Hidden by the Files icon, Server revealed for a file drop, then the Files icon twice.
+        set(with_history, cx);
+        click("rail-files", cx);
+        cx.update(|window, app| root.update(app, |r, cx| r.reveal_dock_files(window, cx)));
+        refresh(cx);
+        root.read_with(cx, |r, _| {
+            assert!(r.panel.sides.holds(View::Files), "{:?}", r.panel.sides)
+        });
+        click("rail-files", cx);
+        click("rail-files", cx);
+        kept(cx, "after a reveal");
+    }
+
     /// Review finding: a settings reload read before the bottom height's own write put the old
     /// height back. A reload older than that write is not taken; a newer one is.
     #[gpui::test]
