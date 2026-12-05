@@ -26,6 +26,8 @@ pub(crate) struct Strips {
     pub data: Entity<StripData>,
     local: Entity<TransferStrip>,
     server: Entity<TransferStrip>,
+    /// The one strip under This computer and Server side by side (`Root::merged_strip_el`).
+    pub(super) both: Entity<TransferStrip>,
 }
 
 impl Strips {
@@ -40,10 +42,15 @@ impl Strips {
             let data = data.clone();
             cx.new(|cx| TransferStrip::new(data, StripList::Server(ServerShown::default()), cx))
         };
+        let both = {
+            let data = data.clone();
+            cx.new(|cx| TransferStrip::new(data, StripList::Both(ServerShown::default()), cx))
+        };
         Strips {
             data,
             local,
             server,
+            both,
         }
     }
 }
