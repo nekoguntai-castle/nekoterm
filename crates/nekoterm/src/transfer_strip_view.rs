@@ -357,6 +357,7 @@ impl TransferStrip {
         }
     }
 
+    #[cfg(all(test, not(windows)))]
     pub fn expanded(&self) -> bool {
         self.expanded
     }
@@ -365,6 +366,7 @@ impl TransferStrip {
         match self.list {
             StripList::Local => "local",
             StripList::Server(_) => "server",
+            StripList::Both(_) => "both",
         }
     }
 

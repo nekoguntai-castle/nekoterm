@@ -24,8 +24,10 @@ fn strip_key(id: &str, owner: u64) -> String {
 /// The window's strip data and the two strips drawn from it.
 pub(crate) struct Strips {
     pub data: Entity<StripData>,
-    pub(super) local: Entity<TransferStrip>,
-    pub(super) server: Entity<TransferStrip>,
+    local: Entity<TransferStrip>,
+    server: Entity<TransferStrip>,
+    /// The one strip under This computer and Server side by side (`Root::merged_strip_el`).
+    pub(super) both: Entity<TransferStrip>,
 }
 
 impl Strips {
@@ -40,10 +42,15 @@ impl Strips {
             let data = data.clone();
             cx.new(|cx| TransferStrip::new(data, StripList::Server(ServerShown::default()), cx))
         };
+        let both = {
+            let data = data.clone();
+            cx.new(|cx| TransferStrip::new(data, StripList::Both(ServerShown::default()), cx))
+        };
         Strips {
             data,
             local,
             server,
+            both,
         }
     }
 }
