@@ -1,8 +1,8 @@
-//! The data behind every Transfers surface: the Transfers dialog and the Transfers view of the
-//! left panel each hold one `TransfersData`. It merges the live transfers (SFTP rows of every
-//! open Files view, in-band transfers of every terminal) with the persisted ledger, keeps itself
-//! fresh (a store subscription and a 250 ms tick while something runs), and carries out the
-//! actions a row offers (`transfers_view::row_actions`).
+//! The data behind History (the Files place's tab, `transfers_panel.rs`): it merges the live
+//! transfers (SFTP rows of every open Files view, in-band transfers of every terminal) with the
+//! persisted ledger, keeps itself fresh (a store subscription and a 250 ms tick while something
+//! runs, so a row shows in History as soon as it finishes), and carries out the actions a row
+//! offers (`transfers_view::row_actions`).
 
 use std::time::Duration;
 
@@ -278,7 +278,7 @@ impl TransfersData {
 }
 
 /// Carry out `action` on the live transfer of `row` (Pause, Resume, Retry, Cancel), wherever the
-/// row is drawn (a Transfers view, a list's strip). False when the row offers no such live action
+/// row is drawn (History, a list's strip). False when the row offers no such live action
 /// or its browser or terminal is gone.
 pub fn perform_live(action: RowAction, row: &UnifiedTransferRow, cx: &mut gpui::App) -> bool {
     match (action, &row.live) {

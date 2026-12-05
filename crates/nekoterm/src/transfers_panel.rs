@@ -1,8 +1,10 @@
-//! The Transfers view of the left panel: a compact list of what runs (name, direction, host,
-//! progress, rate, Pause / Resume / Cancel) and the recent finished, failed and interrupted ones
-//! from the ledger (Resume / Retry, remove, Clear finished), with a button that opens the full
-//! Transfers window. The data and the row actions are the ones of the window (`TransfersData`,
-//! `transfers_view::row_actions`); this file only draws them narrow, one or two lines a row.
+//! History, the Files place's tab (`View::Transfers`, stored as `transfers`): the transfers that
+//! do not run any more (finished, skipped, failed, cancelled, interrupted), newest first, from
+//! the ledger and the live lists. What runs is in the strips under the file lists, not here.
+//! Rows offer Show in folder, Resume (interrupted), Retry (failed) and remove; the header has
+//! Clear finished; chips filter by outcome when there is more than one kind; the list draws
+//! `HISTORY_PAGE` rows at a time with "Show N more" below. The data and the row actions are
+//! `TransfersData` and `transfers_view::row_actions`; this file only draws them narrow.
 
 use gpui::{
     AnyElement, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
@@ -13,15 +15,18 @@ use nekoterm_store::TransferStatus;
 use crate::root::Root;
 use crate::transfers_data::TransfersData;
 use crate::transfers_view::{
-    PanelItem, UnifiedTransferRow, action_key, detail_line, more_text, panel_detail_line,
-    panel_items, progress_fraction, small_btn, status_color,
+    HISTORY_PAGE, TransferFilter, UnifiedTransferRow, action_key, detail_line, history_counts,
+    history_list, more_text, panel_detail_line, progress_fraction, small_btn, status_color,
 };
-use crate::ui::palette::{self, Palette, hsla};
+use crate::ui::palette::{self, Palette, hsla, text_on};
 use crate::ui::tooltip::chrome_tooltip;
 
 pub struct TransfersPanel {
-    root: WeakEntity<Root>,
     data: Entity<TransfersData>,
+    filter: TransferFilter,
+    /// How many rows of the filtered list are drawn (a multiple of `HISTORY_PAGE`); back to one
+    /// page when the chip changes.
+    limit: usize,
     _data_sub: Subscription,
 }
 
@@ -31,12 +36,12 @@ impl TransfersPanel {
         initial_live: Vec<UnifiedTransferRow>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let weak = root.clone();
-        let data = cx.new(|cx| TransfersData::new(weak, initial_live, cx));
+        let data = cx.new(|cx| TransfersData::new(root, initial_live, cx));
         let sub = cx.observe(&data, |_this, _data, cx| cx.notify());
         Self {
-            root,
             data,
+            filter: TransferFilter::All,
+            limit: HISTORY_PAGE,
             _data_sub: sub,
         }
     }
@@ -46,12 +51,37 @@ impl TransfersPanel {
         self.data.update(cx, |d, cx| d.refresh_live(cx));
     }
 
+    pub fn set_filter(&mut self, filter: TransferFilter, cx: &mut Context<Self>) {
+        if self.filter != filter {
+            self.filter = filter;
+            self.limit = HISTORY_PAGE;
+            cx.notify();
+        }
+    }
+
+    pub fn show_more(&mut self, cx: &mut Context<Self>) {
+        self.limit = self.limit.saturating_add(HISTORY_PAGE);
+        cx.notify();
+    }
+
+    /// The ids of the rows drawn now, in order, and how many more there are (tests).
+    #[cfg(all(test, not(windows)))]
+    pub fn drawn_ids(&self, cx: &gpui::App) -> (Vec<String>, usize) {
+        let d = self.data.read(cx);
+        let (idx, more) = history_list(&d.merged, self.filter, self.limit);
+        (idx.iter().map(|&i| d.merged[i].id.clone()).collect(), more)
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub fn data(&self) -> &Entity<TransfersData> {
+        &self.data
+    }
+
     fn header(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let (summary, can_clear) = {
+        let (summary, can_clear, counts) = {
             let d = self.data.read(cx);
-            (d.summary, d.has_clearable())
+            (d.summary, d.has_clearable(), history_counts(&d.merged))
         };
-        let root = self.root.clone();
         let mut second = div()
             .flex()
             .flex_row()
@@ -80,7 +110,7 @@ impl TransfersPanel {
                 }),
             ));
         }
-        div()
+        let mut head = div()
             .flex_none()
             .flex()
             .flex_col()
@@ -91,31 +121,46 @@ impl TransfersPanel {
             .border_color(hsla(p.border))
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(hsla(p.text))
-                            .child("History"),
-                    )
-                    .child(small_btn(
-                        ("tp-window", 0),
-                        "Open history window",
-                        false,
-                        p,
-                        cx.listener(move |_this, _e, window, cx| {
-                            if let Some(r) = root.upgrade() {
-                                r.update(cx, |r, cx| r.open_transfers_window(window, cx));
-                            }
-                        }),
-                    )),
+                    .text_size(px(12.0))
+                    .text_color(hsla(p.text))
+                    .child("History"),
             )
-            .child(second)
-            .into_any_element()
+            .child(second);
+        let chips = counts.chips(self.filter);
+        if !chips.is_empty() {
+            let mut row = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(4.0));
+            for f in chips {
+                let selected = self.filter == f;
+                let (bg, fg) = if selected {
+                    (p.accent, text_on(p.accent))
+                } else {
+                    (p.hover, p.text_dim)
+                };
+                let hover_bg = p.border;
+                row = row.child(
+                    div()
+                        .id(("tp-chip", f as usize))
+                        .debug_selector(move || format!("history-chip-{}", f.label()))
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(hsla(bg))
+                        .hover(move |s| if selected { s } else { s.bg(hsla(hover_bg)) })
+                        .text_size(px(11.0))
+                        .text_color(hsla(fg))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _e, _w, cx| this.set_filter(f, cx)))
+                        .child(format!("{} {}", f.label(), counts.of(f))),
+                );
+            }
+            head = head.child(row);
+        }
+        head.into_any_element()
     }
 
     fn render_row(
@@ -225,16 +270,14 @@ impl TransfersPanel {
 impl Render for TransfersPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
-        let (items, loading) = {
+        let (rows, more, loading) = {
             let d = self.data.read(cx);
-            let items: Vec<(PanelItem, Option<UnifiedTransferRow>)> = panel_items(&d.merged)
+            let (idx, more) = history_list(&d.merged, self.filter, self.limit);
+            let rows: Vec<(usize, UnifiedTransferRow)> = idx
                 .into_iter()
-                .map(|it| match it {
-                    PanelItem::Row(i) => (it, d.merged.get(i).cloned()),
-                    other => (other, None),
-                })
+                .filter_map(|i| d.merged.get(i).map(|r| (i, r.clone())))
                 .collect();
-            (items, d.loading)
+            (rows, more, d.loading)
         };
         let mut list = div()
             .id("transfers-panel-list")
@@ -243,7 +286,7 @@ impl Render for TransfersPanel {
             .overflow_y_scroll()
             .flex()
             .flex_col();
-        if items.is_empty() {
+        if rows.is_empty() {
             list = list.child(
                 div()
                     .px(px(8.0))
@@ -253,41 +296,29 @@ impl Render for TransfersPanel {
                     .child(if loading {
                         "Loading transfers..."
                     } else {
-                        "No file transfers yet."
+                        self.filter.empty_text()
                     }),
             );
         }
-        for (item, row) in items {
-            match item {
-                PanelItem::Header { title, count } => {
-                    list = list.child(
-                        div()
-                            .w_full()
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .bg(hsla(p.hover))
-                            .text_size(px(11.0))
-                            .text_color(hsla(p.text_dim))
-                            .child(format!("{title} ({count})")),
-                    );
-                }
-                PanelItem::Row(i) => {
-                    if let Some(row) = &row {
-                        list = list.child(self.render_row(i, row, &p, cx));
-                    }
-                }
-                PanelItem::More(n) => {
-                    list = list.child(
-                        div()
-                            .w_full()
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .text_size(px(11.0))
-                            .text_color(hsla(p.text_dim))
-                            .child(more_text(n)),
-                    );
-                }
-            }
+        for (i, row) in &rows {
+            list = list.child(self.render_row(*i, row, &p, cx));
+        }
+        if more > 0 {
+            let hover = p.hover;
+            list = list.child(
+                div()
+                    .id("tp-more")
+                    .debug_selector(|| "history-show-more".to_string())
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .text_size(px(11.0))
+                    .text_color(hsla(p.accent_fg))
+                    .hover(move |s| s.bg(hsla(hover)))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _e, _w, cx| this.show_more(cx)))
+                    .child(more_text(more)),
+            );
         }
         div()
             .id("transfers-panel")
@@ -297,5 +328,114 @@ impl Render for TransfersPanel {
             .bg(hsla(p.panel))
             .child(self.header(&p, cx))
             .child(list)
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod gpui_tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use nekoterm_store::{TransferDirection, TransferLedgerEntry, TransferProtocol};
+
+    fn row(id: &str, status: TransferStatus, at: i64) -> UnifiedTransferRow {
+        crate::transfers_view::row_from_ledger(&TransferLedgerEntry {
+            id: id.into(),
+            protocol: TransferProtocol::Sftp,
+            direction: TransferDirection::Download,
+            host_key: String::new(),
+            host_label: "srv.example".into(),
+            name: format!("{id}.bin"),
+            local_path: format!("/tmp/{id}.bin"),
+            remote_path: format!("/srv/{id}.bin"),
+            total_bytes: Some(1000),
+            done_bytes: 400,
+            checkpoint_acked: 0,
+            is_dir: false,
+            status,
+            error_text: String::new(),
+            partial_name: String::new(),
+            local_dev: None,
+            local_ino: None,
+            write_seq: 0,
+            created_at: at,
+            updated_at: at,
+        })
+    }
+
+    /// History lists what finished, not what runs; a running row shows there once it finished.
+    #[gpui::test]
+    fn a_finished_row_appears_in_history(cx: &mut TestAppContext) {
+        let (panel, cx): (_, &mut gpui::VisualTestContext) = cx.add_window_view(|_, cx| {
+            TransfersPanel::new(
+                WeakEntity::new_invalid(),
+                vec![
+                    row("run", TransferStatus::Active, 5),
+                    row("done", TransferStatus::Completed, 3),
+                ],
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        panel.read_with(cx, |p, cx| {
+            assert_eq!(p.drawn_ids(cx), (vec!["done".to_string()], 0));
+        });
+        let data = panel.read_with(cx, |p, _| p.data().clone());
+        data.update(cx, |d, cx| {
+            d.set_live_rows(
+                vec![
+                    row("run", TransferStatus::Completed, 6),
+                    row("done", TransferStatus::Completed, 3),
+                ],
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        panel.read_with(cx, |p, cx| {
+            assert_eq!(
+                p.drawn_ids(cx),
+                (vec!["run".to_string(), "done".to_string()], 0)
+            );
+        });
+    }
+
+    /// The chips filter by outcome, and "Show N more" reaches past the first page (the whole
+    /// ledger can be seen without a separate window).
+    #[gpui::test]
+    fn chips_filter_and_show_more_reaches_every_row(cx: &mut TestAppContext) {
+        let mut rows: Vec<UnifiedTransferRow> = (0..HISTORY_PAGE + 5)
+            .map(|i| row(&format!("d{i}"), TransferStatus::Completed, i as i64))
+            .collect();
+        rows.push(row("bad", TransferStatus::Failed, 1));
+        let (panel, cx): (_, &mut gpui::VisualTestContext) = cx
+            .add_window_view(move |_, cx| TransfersPanel::new(WeakEntity::new_invalid(), rows, cx));
+        // Tall enough that "Show more" is on screen under the first page.
+        cx.simulate_resize(gpui::size(px(300.0), px(6000.0)));
+        cx.run_until_parked();
+        cx.update(|w, _| w.refresh());
+        cx.run_until_parked();
+        panel.read_with(cx, |p, cx| {
+            let (ids, more) = p.drawn_ids(cx);
+            assert_eq!((ids.len(), more), (HISTORY_PAGE, 6));
+        });
+        let failed = cx
+            .debug_bounds("history-chip-Failed")
+            .expect("the Failed chip is drawn");
+        cx.simulate_click(failed.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        panel.read_with(cx, |p, cx| {
+            assert_eq!(p.drawn_ids(cx), (vec!["bad".to_string()], 0));
+        });
+        panel.update(cx, |p, cx| p.set_filter(TransferFilter::All, cx));
+        cx.update(|w, _| w.refresh());
+        cx.run_until_parked();
+        let more = cx
+            .debug_bounds("history-show-more")
+            .expect("Show more is drawn");
+        cx.simulate_click(more.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        panel.read_with(cx, |p, cx| {
+            let (ids, more) = p.drawn_ids(cx);
+            assert_eq!((ids.len(), more), (HISTORY_PAGE + 6, 0));
+        });
     }
 }

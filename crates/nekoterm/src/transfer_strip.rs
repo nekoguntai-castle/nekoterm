@@ -23,7 +23,7 @@ use crate::ui::panes::PaneId;
 
 /// How long a finished transfer stays in the strip.
 pub const LEAVE_AFTER: Duration = Duration::from_secs(5);
-/// The most rows a strip draws; the rest are counted on one line.
+/// The most rows a strip draws until "+N more" is clicked; the rest are counted on one line.
 pub const STRIP_ROWS: usize = 3;
 
 /// The file list a transfer's files go to, recorded when it starts.
@@ -218,9 +218,34 @@ pub fn local_strip_at(local_drawn: bool, server_drawn: bool) -> LocalStripAt {
     }
 }
 
-/// `(drawn, more)`: how many of `n` rows the strip draws and how many it only counts.
-pub fn layout(n: usize) -> (usize, usize) {
-    (n.min(STRIP_ROWS), n.saturating_sub(STRIP_ROWS))
+/// What a strip draws below its rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StripFooter {
+    /// Every row is drawn and there are no more than `STRIP_ROWS`.
+    None,
+    /// "+N more": these rows are only counted; a click shows them all.
+    More(usize),
+    /// All rows are drawn though there are more than `STRIP_ROWS`: "Show less".
+    Less,
+}
+
+/// `(drawn, footer)`: how many of `n` rows the strip draws, and what is below them. `expanded`:
+/// "+N more" was clicked; it only counts while there are more than `STRIP_ROWS` rows (a strip
+/// that shrank to three or fewer is plain again, see [`keeps_expanded`]).
+pub fn layout(n: usize, expanded: bool) -> (usize, StripFooter) {
+    if n <= STRIP_ROWS {
+        (n, StripFooter::None)
+    } else if expanded {
+        (n, StripFooter::Less)
+    } else {
+        (STRIP_ROWS, StripFooter::More(n - STRIP_ROWS))
+    }
+}
+
+/// Does an expanded strip stay expanded with `n` rows: no once they fit in the plain strip, so a
+/// later burst of transfers starts collapsed again.
+pub fn keeps_expanded(n: usize) -> bool {
+    n > STRIP_ROWS
 }
 
 /// One transfer as the live lists show it now.
@@ -1051,9 +1076,23 @@ mod tests {
             ids(s.visible(StripList::Local, &all_alive, t0)),
             ["run", "bad", "done"]
         );
-        assert_eq!(layout(0), (0, 0));
-        assert_eq!(layout(3), (3, 0));
-        assert_eq!(layout(5), (3, 2));
+        assert_eq!(layout(0, false), (0, StripFooter::None));
+        assert_eq!(layout(3, false), (3, StripFooter::None));
+        assert_eq!(layout(5, false), (3, StripFooter::More(2)));
+    }
+
+    /// "+N more" expands the strip to all its rows with "Show less" below; once the rows fit in
+    /// the plain strip it is plain again, and stays so when more come later.
+    #[test]
+    fn more_expands_the_strip_until_its_rows_fit_again() {
+        assert_eq!(layout(5, true), (5, StripFooter::Less));
+        assert_eq!(layout(40, true), (40, StripFooter::Less));
+        // Expanded but only three left: nothing to show less of.
+        assert_eq!(layout(3, true), (3, StripFooter::None));
+        assert_eq!(layout(0, true), (0, StripFooter::None));
+        assert!(keeps_expanded(4));
+        assert!(!keeps_expanded(3));
+        assert!(!keeps_expanded(0));
     }
 
     // ---------------------------------------------------------------- review round
