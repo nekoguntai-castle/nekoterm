@@ -118,6 +118,24 @@ pub fn no_shell_hint() -> bool {
     }
 }
 
+/// `NEKOTERM_AUTOLOCK_SECONDS`: override the vault auto-lock idle duration in seconds (when
+/// `auto_lock_minutes > 0`), so end-to-end tests do not wait full minutes.
+pub fn autolock_seconds() -> Option<u64> {
+    #[cfg(feature = "test-hooks")]
+    {
+        parse_positive_u64(std::env::var("NEKOTERM_AUTOLOCK_SECONDS").ok().as_deref())
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    {
+        None
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+fn parse_positive_u64(raw: Option<&str>) -> Option<u64> {
+    raw.and_then(|v| v.parse::<u64>().ok()).filter(|&n| n >= 1)
+}
+
 // Verifies the default-build hook functions themselves; Cargo feature-unification leaks
 // across workspace crates are caught by `scripts/ci/check-no-test-hooks.sh --check-features`.
 #[cfg(all(test, not(any(feature = "test-hooks", feature = "update-test-hooks"))))]
@@ -129,6 +147,29 @@ mod tests {
         assert!(banner().is_none());
         assert!(files_rate_limit().is_none());
         assert!(offer_seconds().is_none());
+        assert!(autolock_seconds().is_none());
         assert!(!no_shell_hint());
+    }
+}
+
+#[cfg(all(test, feature = "test-hooks"))]
+mod hook_tests {
+    use super::*;
+
+    #[test]
+    fn autolock_seconds_parses_positive_values_only() {
+        assert_eq!(parse_positive_u64(Some("5")), Some(5));
+        assert_eq!(parse_positive_u64(Some("1")), Some(1));
+        assert_eq!(
+            parse_positive_u64(Some("18446744073709551615")),
+            Some(u64::MAX)
+        );
+        assert_eq!(parse_positive_u64(Some("18446744073709551616")), None);
+        assert_eq!(parse_positive_u64(Some("0")), None);
+        assert_eq!(parse_positive_u64(Some("")), None);
+        assert_eq!(parse_positive_u64(Some("abc")), None);
+        assert_eq!(parse_positive_u64(Some("-1")), None);
+        assert_eq!(parse_positive_u64(Some(" 5 ")), None);
+        assert_eq!(parse_positive_u64(None), None);
     }
 }

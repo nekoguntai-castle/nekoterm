@@ -35,12 +35,25 @@ fresh() { # fresh NAME VAR=value ...: new data directory and log folder for a va
   rm -rf "$DATA"; LOGS="$OUT/logs-$V"; mkdir -p "$LOGS"; chmod 755 "$LOGS"
   seed NEKOTERM_SEED_TELNET_PORT="$TELNET_PORT" NEKOTERM_SEED_TELNET_PASSWORD=secret-pw NEKOTERM_SEED_LOG_DIR="$LOGS" "$@"
 }
+wait_log_glob() { # wait_log_glob DIR GLOB_PATTERN ERE [SECS]
+  local dir=$1 pat=$2 ere=$3 secs=${4:-15} f
+  for _ in $(seq $(( secs * 5 ))); do
+    for f in "$dir"/$pat; do
+      [ -f "$f" ] && grep -aqE -- "$ere" "$f" 2>/dev/null && return 0
+    done
+    sleep 0.2
+  done
+  return 1
+}
 login_by_hand() { # quick connect and type the user and password at the prompts
-  key ctrl+shift+g 1.0
-  $XI type "telnet://127.0.0.1:$TELNET_PORT"; sleep 0.3
-  key Return 2.0
-  $XI type "tester"; key Return 1.0
-  $XI type "secret-pw"; key Return 2.5
+  local ext=${1:-log}
+  $XI seq key ctrl+shift+g sleep 0.6 type "telnet://127.0.0.1:$TELNET_PORT" sleep 0.2 key Return
+  wait_log_glob "$LOGS" "telnet_*.$ext" "login:" 15
+  $XI seq type "tester" key Return
+  wait_log_glob "$LOGS" "telnet_*.$ext" "assword" 15
+  $XI seq type "secret-pw" key Return
+  wait_log_glob "$LOGS" "telnet_*.$ext" 'Welcome to Alpine|bash-[0-9]|\$ ' 15
+  sleep 0.2
 }
 LOGFILE() { ls "$LOGS"/telnet_*."$1" 2>/dev/null | head -1; }
 
@@ -48,8 +61,8 @@ LOGFILE() { ls "$LOGS"/telnet_*."$1" 2>/dev/null | head -1; }
 fresh a NEKOTERM_SEED_LOG_MODE=text NEKOTERM_SEED_LOG_TIMESTAMPS=1
 start_app
 login_by_hand
-$XI type 'printf "\033[31mRED\033[0m word\n"'; key Return 1.0
-$XI type 'echo TEXT_MARK_$((3*14))'; key Return 1.5
+$XI seq type 'printf "\033[31mRED\033[0m word\n"' key Return sleep 0.3 type 'echo TEXT_MARK_$((3*14))' key Return
+wait_log_glob "$LOGS" 'telnet_*.log' "TEXT_MARK_42" 10
 shot a01-text-logged
 LG=$(LOGFILE log)
 check "A: a text log exists" '[ -n "$LG" ]'
@@ -63,11 +76,12 @@ check "A: the text log is valid UTF-8 without control characters" '! grep -aqP "
 check "E: the log file is private (0600)" '[ "$(stat -c %a "$LG")" = 600 ]'
 check "E: an existing folder keeps its mode (755 from mkdir, not changed to 700)" '[ "$(stat -c %a "$LOGS")" = 755 ]'
 # --- F: start / stop from the palette
-key ctrl+shift+p 0.8; $XI type "start / stop"; sleep 0.4; key Return 1.0
+$XI seq key ctrl+shift+p sleep 0.5 type "start / stop" sleep 0.4 key Return sleep 0.6
 shot f02-logging-stopped
-$XI type 'echo WHILE_STOPPED_X'; key Return 1.0
-key ctrl+shift+p 0.8; $XI type "start / stop"; sleep 0.4; key Return 1.0
-$XI type 'echo AFTER_START_Y'; key Return 1.5
+$XI seq type 'echo WHILE_STOPPED_X' key Return sleep 0.8
+$XI seq key ctrl+shift+p sleep 0.5 type "start / stop" sleep 0.4 key Return sleep 0.6
+$XI seq type 'echo AFTER_START_Y' key Return
+wait_log_glob "$LOGS" 'telnet_*.log' "AFTER_START_Y" 10
 shot f03-logging-started-again
 check "F: output while logging was stopped is not in the log" '! grep -aq "WHILE_STOPPED_X" "$LG" || [ "$(grep -ac WHILE_STOPPED_X "$LG")" = 0 ]'
 check "F: after the start the output is logged again, in a file of its own (the first one is not appended to)" 'wait_for "$(grep -al AFTER_START_Y "$LOGS"/*.log | head -1)" "AFTER_START_Y" 6 && [ "$(ls "$LOGS"/telnet_*.log | wc -l)" = 2 ]'
@@ -76,8 +90,9 @@ stop_app
 # --- B: raw
 fresh b NEKOTERM_SEED_LOG_MODE=raw
 start_app
-login_by_hand
-$XI type 'printf "\033[31mRED\033[0m word\n"'; key Return 1.5
+login_by_hand raw
+$XI seq type 'printf "\033[31mRED\033[0m word\n"' key Return
+wait_log_glob "$LOGS" 'telnet_*.raw' "RED" 10
 shot b04-raw-logged
 LR=$(LOGFILE raw)
 check "B: a raw log exists (.raw)" '[ -n "$LR" ]'
@@ -90,7 +105,8 @@ fresh c NEKOTERM_SEED_LOG_MODE=text NEKOTERM_SEED_LOG_INPUT=1
 start_app
 # Section C checks that each typed character is echoed before the next arrives (doubled letters).
 NEKOTERM_XINPUT_TYPE_DELAY=0.05 login_by_hand
-NEKOTERM_XINPUT_TYPE_DELAY=0.05 $XI type 'echo INPUT_CMD_$((2*21))'; key Return 1.5
+NEKOTERM_XINPUT_TYPE_DELAY=0.05 $XI seq type 'echo INPUT_CMD_$((2*21))' key Return
+wait_log_glob "$LOGS" 'telnet_*.log' "INPUT_CMD_42" 10
 LC=$(LOGFILE log)
 # Typed and echoed copies may interleave key by key ("eecchhoo") or arrive as two runs on a busy
 # machine, so count a character only the command line has: '*' once from the echo, once more
@@ -108,7 +124,9 @@ stop_app
 fresh d NEKOTERM_SEED_LOG_MODE=text NEKOTERM_SEED_LOG_ROTATE_MIB=1
 start_app
 login_by_hand
-$XI type 'head -c 3500000 /dev/zero | tr "\0" "x" | fold -w 100'; key Return 14.0
+$XI seq type 'head -c 3500000 /dev/zero | tr "\0" "x" | fold -w 100; echo ROT_DONE_$((6*7))' key Return
+wait_log_glob "$LOGS" 'telnet_*.log' "ROT_DONE_42" 60
+sleep 0.2
 shot d05-rotation
 LD=$(LOGFILE log)
 check "D: the log rotated into numbered files" '[ -e "$LD.1" ]'
@@ -120,48 +138,57 @@ stop_app
 # --- H: the start-up tab logs (global logging on); local, telnet and serial start-up tabs
 fresh h NEKOTERM_SEED_LOG_MODE=text
 start_app
-$XI type 'echo FIRST_TAB_$((6*7))'; key Return 1.5
+$XI seq type 'echo FIRST_TAB_$((6*7))' key Return
+wait_log_glob "$LOGS" '*local*.log' "FIRST_TAB_42" 10
 shot h01-startup-local-tab
 LH=$(ls "$LOGS"/*local*.log 2>/dev/null | head -1)
 check "H: the first (start-up) local tab has a log file" '[ -n "$LH" ]'
 check "H: it holds what the first tab showed" 'wait_for "$LH" "FIRST_TAB_42" 6'
 stop_app
 APP_ARGS="telnet 127.0.0.1:$TELNET_PORT" start_app
-sleep 1.3
-$XI type "tester"; key Return 1.0
-$XI type "secret-pw"; key Return 2.5
-$XI type 'echo TELNET_ARG_$((5*5))'; key Return 1.5
+wait_log_glob "$LOGS" 'telnet_*.log' "login:" 15
+$XI seq type "tester" key Return
+wait_log_glob "$LOGS" 'telnet_*.log' "assword" 15
+$XI seq type "secret-pw" key Return
+wait_log_glob "$LOGS" 'telnet_*.log' 'Welcome to Alpine|bash-[0-9]|\$ ' 15
+sleep 0.2
+$XI seq type 'echo TELNET_ARG_$((5*5))' key Return
+wait_log_glob "$LOGS" 'telnet_*.log' "TELNET_ARG_25" 10
 shot h02-startup-telnet-tab
-check "H: a telnet tab given on the command line logs" 'grep -aqF TELNET_ARG_25 "$LOGS"/*.log'
+check "H: a telnet tab given on the command line logs" 'grep -aqF TELNET_ARG_25 "$LOGS"/telnet_*.log'
 stop_app
 mkdir -p "$OUT/dev"
 python3 "$ROOT/scripts/pty_device.py" "$OUT/dev" >"$OUT/device.out" 2>&1 & DEVICE=$!
 wait_for "$OUT/device.out" READY 10
 APP_ARGS="serial $OUT/dev/ttyFAKE0" start_app
-echo 'send serial-startup-hello\r\n' >> "$OUT/dev/ctl"; sleep 1.5
+echo 'send serial-startup-hello\r\n' >> "$OUT/dev/ctl"
+wait_log_glob "$LOGS" '*serial*.log' "serial-startup-hello" 10
 shot h03-startup-serial-tab
-check "H: a serial tab given on the command line logs" 'grep -aqF serial-startup-hello "$LOGS"/*.log'
+check "H: a serial tab given on the command line logs" 'grep -aqF serial-startup-hello "$LOGS"/*serial*.log'
 stop_app
 kill $DEVICE 2>/dev/null; DEVICE=""
 
 # --- I: two tabs, one pattern: two files; rotation of one does not stop the other
 fresh i NEKOTERM_SEED_LOG_MODE=text NEKOTERM_SEED_LOG_ROTATE_MIB=1
 start_app
-$XI type 'echo TAB_ONE_$((1+1))'; key Return 1.0
-key ctrl+shift+t 1.5
-$XI type 'echo TAB_TWO_$((2+2))'; key Return 1.0
+$XI seq type 'echo TAB_ONE_$((1+1))' key Return
+wait_log_glob "$LOGS" '*.log' "TAB_ONE_2" 10
+key ctrl+shift+t 1.0
+$XI seq type 'echo TAB_TWO_$((2+2))' key Return
+wait_log_glob "$LOGS" '*.log' "TAB_TWO_4" 10
 shot i01-two-tabs
 check "I: two tabs wrote two different files" '[ "$(ls "$LOGS"/*.log 2>/dev/null | wc -l)" = 2 ]'
 check "I: tab one text is in one file only" '[ "$(grep -al TAB_ONE_2 "$LOGS"/*.log | wc -l)" = 1 ]'
 check "I: tab two text is in the other file only" '[ "$(grep -al TAB_TWO_4 "$LOGS"/*.log | wc -l)" = 1 ]'
-$XI type 'head -c 1500000 /dev/zero | tr "\0" "x" | fold -w 100; echo FLOOD_$((40+2))'; key Return 1.0
+$XI seq type 'head -c 1500000 /dev/zero | tr "\0" "x" | fold -w 100; echo FLOOD_$((40+2))' key Return
 # Wait until the flood has been written (on a slow, software-rendered machine it takes far longer than a
 # desktop's 7 s) instead of sleeping a fixed time; the next click must not land in the middle of it.
-for _ in $(seq 240); do grep -alq FLOOD_42 "$LOGS"/*.log 2>/dev/null && break; sleep 0.5; done
-sleep 1.0
+wait_log_glob "$LOGS" '*.log' "FLOOD_42" 120
+sleep 0.2
 # Switch back to tab 1 via keyboard (font-independent, unlike a fixed tab-bar coordinate).
-key ctrl+shift+Tab 1.0
-$XI type 'echo TAB_ONE_AFTER_$((3+3))'; key Return 1.5
+key ctrl+shift+Tab 0.6
+$XI seq type 'echo TAB_ONE_AFTER_$((3+3))' key Return
+wait_log_glob "$LOGS" '*.log' "TAB_ONE_AFTER_6" 10
 shot i02-after-rotation
 check "I: tab two rotated its own file" 'ls "$LOGS"/*.log.1 >/dev/null 2>&1'
 check "I: tab one still logs after tab two rotated" 'grep -aqF TAB_ONE_AFTER_6 "$LOGS"/*.log'
@@ -171,33 +198,33 @@ stop_app
 # --- J: input logging in a local shell: secrets typed with echo off never reach the file
 fresh j NEKOTERM_SEED_LOG_MODE=text NEKOTERM_SEED_LOG_INPUT=1
 start_app
-$XI type 'echo BEFORE_CMD_$((1+1))'; key Return 1.0
-$XI type 'read -s -p "pw: " P; echo'; key Return 0.8
-$XI type 'hunter2-typed-secret'; key Return 1.0
-$XI type 'echo AFTER_CMD_$((3+3))'; key Return 1.0
-$XI type 'python3 -c "import getpass; getpass.getpass(\"gp: \")"'; key Return 1.5
-$XI type 'getpass-secret-xyz'; key Return 1.0
+$XI seq type 'echo BEFORE_CMD_$((1+1))' key Return sleep 0.4 \
+  type 'read -s -p "pw: " P; echo' key Return sleep 0.6 \
+  type 'hunter2-typed-secret' key Return sleep 0.5 \
+  type 'echo AFTER_CMD_$((3+3))' key Return sleep 0.4 \
+  type 'python3 -c "import getpass; getpass.getpass(\"gp: \")"' key Return sleep 1.2 \
+  type 'getpass-secret-xyz' key Return sleep 0.6
 if sudo -n true 2>/dev/null; then echo "skip: passwordless sudo here, no sudo prompt to test"; SUDO=0; else
-  SUDO=1; $XI type 'sudo -k; sudo -p "[sudo] password: " true'; key Return 1.5
-  $XI type 'sudo-typed-secret'; key Return 2.5; for _i in 1 2 3; do key ctrl+c 1.5; done; fi
-$XI type 'echo END_CMD_$((4*4))'; key Return 1.5
-# A raw-mode program between the shell and the prompt: the local pty reports "echo on", only the wording tells.
-$XI type 'script -q /dev/null'; key Return 1.5
-$XI type 'read -s -p "Password: " P; echo'; key Return 0.8
-$XI type 'script-typed-secret'; key Return 1.0
-$XI type 'echo SCRIPT_INNER_$((5+5))'; key Return 1.0
-$XI type 'exit'; key Return 1.0
+  SUDO=1; $XI seq type 'sudo -k; sudo -p "[sudo] password: " true' key Return sleep 1.5
+  $XI seq type 'sudo-typed-secret' key Return sleep 2.5; for _i in 1 2 3; do key ctrl+c 1.5; done; fi
+$XI seq type 'echo END_CMD_$((4*4))' key Return sleep 0.5 \
+  type 'script -q /dev/null' key Return sleep 1.0 \
+  type 'read -s -p "Password: " P; echo' key Return sleep 0.6 \
+  type 'script-typed-secret' key Return sleep 0.5 \
+  type 'echo SCRIPT_INNER_$((5+5))' key Return sleep 0.4 \
+  type 'exit' key Return sleep 0.6
 if command -v tmux >/dev/null 2>&1; then
   TMUXSOCK="nkt$$"
-  $XI type "tmux -L $TMUXSOCK -f /dev/null new-session"; key Return 2.0
-  $XI type 'read -s -p "Password: " P; echo'; key Return 0.8
-  $XI type 'tmux-typed-secret'; key Return 1.0
-  $XI type 'echo TMUX_INNER_$((6+6))'; key Return 1.0
-  $XI type 'exit'; key Return 1.0
+  $XI seq type "tmux -L $TMUXSOCK -f /dev/null new-session" key Return sleep 1.5 \
+    type 'read -s -p "Password: " P; echo' key Return sleep 0.6 \
+    type 'tmux-typed-secret' key Return sleep 0.5 \
+    type 'echo TMUX_INNER_$((6+6))' key Return sleep 0.4 \
+    type 'exit' key Return sleep 0.6
   timeout 10 tmux -L "$TMUXSOCK" kill-server 2>/dev/null
   TMUX_RAN=1
 else echo "skip: tmux is not installed, no tmux case"; TMUX_RAN=0; fi
-$XI type 'echo AFTER_RAW_$((7+7))'; key Return 1.5
+$XI seq type 'echo AFTER_RAW_$((7+7))' key Return
+wait_log_glob "$LOGS" '*local*.log' "AFTER_RAW_14" 10
 shot j01-input-logging-local
 LJ=$(ls "$LOGS"/*local*.log 2>/dev/null | head -1)
 check "J: a command typed before the prompt is in the log" 'wait_for "$LJ" "BEFORE_CMD_2" 6'
@@ -215,20 +242,20 @@ stop_app
 # --- K: "stop logging this tab" survives a restarted shell
 fresh k NEKOTERM_SEED_LOG_MODE=text
 start_app
-$XI type 'echo K_BEFORE_STOP'; key Return 1.0
-key ctrl+shift+p 0.8; $XI type "start / stop"; sleep 0.4; key Return 1.0
-$XI type 'echo K_WHILE_STOPPED'; key Return 1.0
-$XI type 'kill -KILL $$'; key Return 1.5
+$XI seq type 'echo K_BEFORE_STOP' key Return
+wait_log_glob "$LOGS" '*local*.log' "K_BEFORE_STOP" 10
+$XI seq key ctrl+shift+p sleep 0.5 type "start / stop" sleep 0.4 key Return sleep 0.6
+$XI seq type 'echo K_WHILE_STOPPED' key Return sleep 0.6 type 'kill -KILL $$' key Return sleep 1.2
 shot k01-shell-killed
 # Starting a log on a session that has ended is refused: no empty file, a toast says why.
 NFILES=$(ls "$LOGS" | wc -l)
-key ctrl+shift+p 0.8; $XI type "start / stop"; sleep 0.4
+$XI seq key ctrl+shift+p sleep 0.5 type "start / stop" sleep 0.4
 shot k01b-palette-row-says-session-ended
-key Return 1.0
+key Return 0.8
 shot k01c-toast-session-has-ended
 check "K: logging is not started on an ended tab: no file is created" '[ "$(ls "$LOGS" | wc -l)" = "$NFILES" ]'
-key Return 2.0
-$XI type 'echo K_AFTER_RESTART'; key Return 1.5
+key Return 1.5
+$XI seq type 'echo K_AFTER_RESTART' key Return sleep 1.2
 shot k02-shell-restarted
 LK=$(ls "$LOGS"/*local*.log 2>/dev/null | head -1)
 check "K: output before the stop is in the log" 'wait_for "$LK" "K_BEFORE_STOP" 6'
@@ -240,7 +267,7 @@ stop_app
 fresh l NEKOTERM_SEED_LOG_MODE=text NEKOTERM_SEED_LOG_DIR="$OUT/logs-l/notadir/sub"
 echo "a file, not a folder" > "$OUT/logs-l/notadir"
 start_app
-$XI type 'echo L_STILL_WORKS_$((9*9))'; key Return 1.5
+$XI seq type 'echo L_STILL_WORKS_$((9*9))' key Return sleep 0.8
 shot l01-log-cannot-open
 check "L: the shell still works" 'true'
 stop_app
@@ -259,7 +286,8 @@ stop_app
 # --- E2: a folder NekoTerm creates is private
 fresh e2 NEKOTERM_SEED_LOG_MODE=text NEKOTERM_SEED_LOG_DIR="$OUT/logs-e2/made/by/nekoterm"
 start_app
-$XI type 'echo E2_MARK'; key Return 1.5
+$XI seq type 'echo E2_MARK' key Return
+wait_log_glob "$OUT/logs-e2/made/by/nekoterm" '*.log' "E2_MARK" 10
 check "E: a folder NekoTerm created is private (0700)" '[ "$(stat -c %a "$OUT/logs-e2/made/by/nekoterm")" = 700 ]'
 check "E: its log file is private (0600)" '[ "$(stat -c %a "$OUT"/logs-e2/made/by/nekoterm/*.log)" = 600 ]'
 stop_app

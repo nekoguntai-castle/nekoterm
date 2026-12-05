@@ -67,7 +67,8 @@ the app more cautious or point it at throwaway data: `NEKOTERM_DATA_DIR`, `NEKOT
 `NEKOTERM_TEST_NO_X11_DISPLAY=1` (the app behaves as if no local X display existed, so X11 forwarding is skipped; the scripts cannot unset
 `DISPLAY` for a window that needs it).
 
-`NEKOTERM_FILES_RATE_LIMIT` (bytes per second for every Files transfer), `NEKOTERM_OFFER_SECONDS` (the "save password?" countdown) and
+`NEKOTERM_FILES_RATE_LIMIT` (bytes per second for every Files transfer), `NEKOTERM_OFFER_SECONDS` (the "save password?" countdown),
+`NEKOTERM_AUTOLOCK_SECONDS` (the vault auto-lock idle duration in seconds when `auto_lock_minutes > 0`) and
 `NEKOTERM_NO_SHELL_HINT` (no shell integration toast over screenshots) are read only by a build with the cargo feature `test-hooks`
 (`cargo build --release -p nekoterm --features test-hooks`, or `--profile ci-test` as used by CI; `update-test-hooks` includes it); a normal build ignores them. The CI `build`
 job builds the binary the end-to-end scripts run under `[profile.ci-test]` with `--features test-hooks`, `scripts/ci/e2e-run.sh` refuses a binary whose `--version` does not say
