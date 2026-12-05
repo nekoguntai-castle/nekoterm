@@ -310,4 +310,294 @@ E2E_GROUPS_FILE="$TMP/groups_cleanup.txt" E2E_WORKFLOW="$TMP/ci.yml" bash "$E2E_
 [ $? -ne 0 ]
 check "check_list rejects reserved group 'cleanup'" 0 $?
 
+# 8. NEKOTERM_FIXTURE_MODERN_ONLY=1 in fixture.sh generates minimal keys/config and skips inner/mp/extra ports.
+SSH_FIXTURE=$ROOT/crates/nekoterm-core/tests/fixture/fixture.sh
+mkdir -p "$TMP/mod-bin"
+MOD_DIR=$TMP/mod-fixture
+MOD_RT_LOG=$TMP/mod-rt.log
+MOD_KG_LOG=$TMP/mod-kg.log
+: > "$MOD_RT_LOG"
+: > "$MOD_KG_LOG"
+
+cat > "$TMP/mod-bin/ssh-keygen" <<'EOF'
+#!/bin/sh
+echo "ssh-keygen $*" >> "$MOD_KG_LOG"
+out="" sign="" last=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -f) out=$2; shift 2 ;;
+    -s) sign=$2; shift 2 ;;
+    *) last=$1; shift ;;
+  esac
+done
+if [ -n "$sign" ] && [ -n "$last" ]; then
+  printf 'CERT %s\n' "$last" > "${last%.pub}-cert.pub"
+  exit 0
+fi
+[ -n "$out" ] || exit 1
+printf 'PRIVATE %s\n' "$out" > "$out"
+printf 'ssh-ed25519 AAAA %s\n' "$out" > "${out}.pub"
+EOF
+chmod +x "$TMP/mod-bin/ssh-keygen"
+
+cat > "$TMP/mod-bin/fake-rt" <<'EOF'
+#!/bin/sh
+echo "rt $*" >> "$MOD_RT_LOG"
+case "$1" in
+  image) exit 0 ;;
+  inspect) exit 1 ;;
+  port)
+    [ "$3" = "2201/tcp" ] && { echo "127.0.0.1:32201"; exit 0; }
+    exit 1
+    ;;
+  exec)
+    echo "deadbeef"
+    exit 0
+    ;;
+  *) exit 0 ;;
+esac
+EOF
+chmod +x "$TMP/mod-bin/fake-rt"
+
+env -i PATH="$TMP/mod-bin:$PATH" \
+  MOD_RT_LOG="$MOD_RT_LOG" \
+  MOD_KG_LOG="$MOD_KG_LOG" \
+  NEKOTERM_FIXTURE_MODERN_ONLY=1 \
+  NEKOTERM_FIXTURE_REUSE_IMAGE=1 \
+  NEKOTERM_FIXTURE_ID=modtest \
+  NEKOTERM_FIXTURE_DIR="$MOD_DIR" \
+  NEKOTERM_FIXTURE_RUNTIME="$TMP/mod-bin/fake-rt" \
+  bash -c '. "'"$SSH_FIXTURE"'"; start_containers'
+check "NEKOTERM_FIXTURE_MODERN_ONLY=1 start_containers exits 0" 0 $?
+
+[ -f "$MOD_DIR/keys/id_ed25519" ] && [ -f "$MOD_DIR/bastion/hostkeys/ssh_host_ed25519_key" ] && [ -f "$MOD_DIR/bastion/sshd_2201.conf" ] && [ -f "$MOD_DIR/bastion/authorized_keys" ]
+check "modern-only creates ed25519 client/host keys, authorized_keys, and sshd_2201.conf" 0 $?
+
+[ ! -e "$MOD_DIR/keys/id_rsa" ] && [ ! -e "$MOD_DIR/keys/id_ecdsa" ] && [ ! -e "$MOD_DIR/keys/ca" ] \
+  && [ ! -e "$MOD_DIR/bastion/ca.pub" ] && [ ! -e "$MOD_DIR/bastion/sshd_2202.conf" ] \
+  && [ ! -e "$MOD_DIR/bastion/sshd_2204.conf" ] && [ ! -d "$MOD_DIR/inner" ] && [ ! -d "$MOD_DIR/mp" ]
+check "modern-only omits RSA/ECDSA/CA/extra sshd confs/inner/mp dirs" 0 $?
+
+check "modern-only invokes ssh-keygen exactly twice" "2" "$(wc -l < "$MOD_KG_LOG" | tr -d ' ')"
+if grep -qE -- '-t (rsa|ecdsa)' "$MOD_KG_LOG"; then
+  echo "FAIL modern-only invoked rsa/ecdsa keygen"
+  fail=1
+else
+  echo "ok   modern-only skips rsa and ecdsa keygens"
+fi
+
+grep -q '^HostKey /etc/fixture-ssh/ssh_host_ed25519_key$' "$MOD_DIR/bastion/sshd_2201.conf" \
+  && ! grep -qE 'ssh_host_rsa_key|ssh_host_ecdsa_key|TrustedUserCAKeys' "$MOD_DIR/bastion/sshd_2201.conf"
+check "modern-only sshd_2201.conf references only ed25519 hostkey and omits TrustedUserCAKeys" 0 $?
+
+grep -q -- '-p 127.0.0.1::2201 ' "$MOD_RT_LOG" \
+  && ! grep -qE '127\.0\.0\.1::220[2-5]|network create|network connect|modtest-inner|modtest-bastion-mp' "$MOD_RT_LOG"
+check "modern-only runs only bastion on 2201 without inner, bastion-mp, or internal network" 0 $?
+
+MOD_ENV=$(env -i PATH="$TMP/mod-bin:$PATH" \
+  MOD_RT_LOG="$MOD_RT_LOG" \
+  NEKOTERM_FIXTURE_MODERN_ONLY=1 \
+  NEKOTERM_FIXTURE_ID=modtest \
+  NEKOTERM_FIXTURE_DIR="$MOD_DIR" \
+  NEKOTERM_FIXTURE_RUNTIME="$TMP/mod-bin/fake-rt" \
+  bash "$SSH_FIXTURE" env)
+check "modern-only env exits 0" 0 $?
+printf '%s\n' "$MOD_ENV" | grep -qx 'PORT_MODERN=32201' \
+  && printf '%s\n' "$MOD_ENV" | grep -qx 'BASTION_CONTAINER=nekoterm-fixture-modtest-bastion' \
+  && printf '%s\n' "$MOD_ENV" | grep -qx 'INNER_CONTAINER=' \
+  && printf '%s\n' "$MOD_ENV" | grep -qx 'MP_CONTAINER=' \
+  && printf '%s\n' "$MOD_ENV" | grep -qx 'PORT_LEGACY=' \
+  && printf '%s\n' "$MOD_ENV" | grep -qx 'PORT_PK_KBD=' \
+  && printf '%s\n' "$MOD_ENV" | grep -qx 'PORT_KBD=' \
+  && printf '%s\n' "$MOD_ENV" | grep -qx 'PORT_CERT=' \
+  && printf '%s\n' "$MOD_ENV" | grep -qx 'PORT_KBD_MULTI='
+check "modern-only env prints PORT_MODERN and empty values for skipped ports/containers" 0 $?
+
+env -i PATH="$TMP/mod-bin:$PATH" \
+  MOD_RT_LOG="$MOD_RT_LOG" \
+  NEKOTERM_FIXTURE_MODERN_ONLY=1 \
+  NEKOTERM_FIXTURE_ID=modtest \
+  NEKOTERM_FIXTURE_DIR="$MOD_DIR" \
+  NEKOTERM_FIXTURE_RUNTIME="$TMP/mod-bin/fake-rt" \
+  bash "$SSH_FIXTURE" stop
+check "modern-only stop exits 0" 0 $?
+[ ! -d "$MOD_DIR" ]
+check "modern-only stop removes fixture dir" 0 $?
+
+# 8b. Mode transitions in fixture.sh: modern -> full recreates bastion in full mode;
+#     full -> modern reuses the running full bastion without clobbering $DIR/bastion.
+STATE_DIR=$TMP/mod-state
+TRANS_DIR=$TMP/mod-trans
+TRANS_RT_LOG=$TMP/mod-trans-rt.log
+TRANS_KG_LOG=$TMP/mod-trans-kg.log
+mkdir -p "$STATE_DIR"
+: > "$TRANS_RT_LOG"
+: > "$TRANS_KG_LOG"
+
+cat > "$TMP/mod-bin/stateful-rt" <<'EOF'
+#!/bin/sh
+echo "rt $*" >> "$TRANS_RT_LOG"
+cmd=$1
+shift
+case "$cmd" in
+  image) exit 0 ;;
+  network)
+    sub=$1; shift
+    if [ "$sub" = "inspect" ]; then
+      [ -f "$STATE_DIR/net.$1" ] && exit 0 || exit 1
+    elif [ "$sub" = "create" ]; then
+      # last arg is network name
+      for last in "$@"; do :; done
+      : > "$STATE_DIR/net.$last"
+      exit 0
+    elif [ "$sub" = "rm" ]; then
+      for a in "$@"; do rm -f "$STATE_DIR/net.$a"; done
+      exit 0
+    fi
+    exit 0
+    ;;
+  inspect)
+    fmt=""
+    if [ "$1" = "-f" ]; then fmt=$2; shift 2; fi
+    name=$1
+    [ -f "$STATE_DIR/ctr.$name" ] || exit 1
+    case "$fmt" in
+      *State.Running*) echo "true" ;;
+      *nekoterm-fixture-mode*) cat "$STATE_DIR/ctr.$name" ;;
+    esac
+    exit 0
+    ;;
+  run)
+    name="" mode=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --name) name=$2; shift 2 ;;
+        --label)
+          case "$2" in
+            nekoterm-fixture-mode=*) mode=${2#nekoterm-fixture-mode=} ;;
+          esac
+          shift 2
+          ;;
+        *) shift ;;
+      esac
+    done
+    [ -n "$name" ] && printf '%s\n' "$mode" > "$STATE_DIR/ctr.$name"
+    exit 0
+    ;;
+  rm)
+    for a in "$@"; do
+      case "$a" in
+        -*) ;;
+        *) rm -f "$STATE_DIR/ctr.$a" ;;
+      esac
+    done
+    exit 0
+    ;;
+  *) exit 0 ;;
+esac
+EOF
+chmod +x "$TMP/mod-bin/stateful-rt"
+
+# Step A: start in modern-only mode -> labels bastion as modern.
+env -i PATH="$TMP/mod-bin:$PATH" \
+  STATE_DIR="$STATE_DIR" \
+  TRANS_RT_LOG="$TRANS_RT_LOG" \
+  MOD_KG_LOG="$TRANS_KG_LOG" \
+  NEKOTERM_FIXTURE_MODERN_ONLY=1 \
+  NEKOTERM_FIXTURE_REUSE_IMAGE=1 \
+  NEKOTERM_FIXTURE_ID=transtest \
+  NEKOTERM_FIXTURE_DIR="$TRANS_DIR" \
+  NEKOTERM_FIXTURE_RUNTIME="$TMP/mod-bin/stateful-rt" \
+  bash -c '. "'"$SSH_FIXTURE"'"; start_containers'
+check "mode transition A: modern-only start_containers exits 0" 0 $?
+check "mode transition A: bastion labeled modern" "modern" "$(cat "$STATE_DIR/ctr.nekoterm-fixture-transtest-bastion")"
+
+# Step B: upgrade modern -> full on the same fixture id -> must remove modern bastion and recreate in full mode.
+: > "$TRANS_RT_LOG"
+env -i PATH="$TMP/mod-bin:$PATH" \
+  STATE_DIR="$STATE_DIR" \
+  TRANS_RT_LOG="$TRANS_RT_LOG" \
+  MOD_KG_LOG="$TRANS_KG_LOG" \
+  NEKOTERM_FIXTURE_MODERN_ONLY=0 \
+  NEKOTERM_FIXTURE_REUSE_IMAGE=1 \
+  NEKOTERM_FIXTURE_ID=transtest \
+  NEKOTERM_FIXTURE_DIR="$TRANS_DIR" \
+  NEKOTERM_FIXTURE_RUNTIME="$TMP/mod-bin/stateful-rt" \
+  bash -c '. "'"$SSH_FIXTURE"'"; start_containers'
+check "mode transition B (modern -> full): start_containers exits 0" 0 $?
+check "mode transition B (modern -> full): bastion recreated with mode=full" "full" "$(cat "$STATE_DIR/ctr.nekoterm-fixture-transtest-bastion")"
+grep -q 'rt rm -f nekoterm-fixture-transtest-bastion' "$TRANS_RT_LOG" \
+  && grep -q -- '--label nekoterm-fixture-mode=full' "$TRANS_RT_LOG" \
+  && grep -q -- '-p 127.0.0.1::2202' "$TRANS_RT_LOG" \
+  && grep -q 'rt network connect --alias bastion nekoterm-fixture-transtest-int nekoterm-fixture-transtest-bastion' "$TRANS_RT_LOG" \
+  && [ -f "$STATE_DIR/ctr.nekoterm-fixture-transtest-inner" ] \
+  && [ -f "$STATE_DIR/ctr.nekoterm-fixture-transtest-bastion-mp" ]
+check "mode transition B (modern -> full): recreated bastion with 2201..2205, NET_INT, inner, and bastion-mp" 0 $?
+
+# Step C: full -> modern on the same fixture id -> must reuse running full bastion and NOT clobber $DIR/bastion.
+: > "$TRANS_RT_LOG"
+: > "$TRANS_KG_LOG"
+env -i PATH="$TMP/mod-bin:$PATH" \
+  STATE_DIR="$STATE_DIR" \
+  TRANS_RT_LOG="$TRANS_RT_LOG" \
+  MOD_KG_LOG="$TRANS_KG_LOG" \
+  NEKOTERM_FIXTURE_MODERN_ONLY=1 \
+  NEKOTERM_FIXTURE_REUSE_IMAGE=1 \
+  NEKOTERM_FIXTURE_ID=transtest \
+  NEKOTERM_FIXTURE_DIR="$TRANS_DIR" \
+  NEKOTERM_FIXTURE_RUNTIME="$TMP/mod-bin/stateful-rt" \
+  bash -c '. "'"$SSH_FIXTURE"'"; start_containers'
+check "mode transition C (full -> modern): start_containers exits 0" 0 $?
+! grep -qE '^rt (rm|run|build) ' "$TRANS_RT_LOG"
+check "mode transition C (full -> modern): reuses running full bastion without rm/run/build" 0 $?
+[ ! -s "$TRANS_KG_LOG" ] \
+  && [ -f "$TRANS_DIR/bastion/sshd_2202.conf" ] \
+  && [ -f "$TRANS_DIR/bastion/ca.pub" ] \
+  && [ "$(cat "$STATE_DIR/ctr.nekoterm-fixture-transtest-bastion")" = "full" ]
+check "mode transition C (full -> modern): does not clobber bastion configs/ca.pub or mode label" 0 $?
+
+# 9. evaluate_script(): deferred .xwd -> .png conversion on failure, .xwd deletion on pass.
+mkdir -p "$TMP/py-bin" "$TMP/eval-fail" "$TMP/eval-pass"
+PY_LOG=$TMP/py-batch.log
+: > "$PY_LOG"
+cat > "$TMP/py-bin/python3" <<'EOF'
+#!/bin/sh
+echo "python3 $*" >> "$PY_LOG"
+if [ "${2:-}" = "--batch" ] && [ -d "${3:-}" ]; then
+  for f in "$3"/*.xwd; do
+    [ -e "$f" ] || continue
+    printf 'PNG-DATA' > "${f%.xwd}.png"
+    rm -f "$f"
+  done
+fi
+exit 0
+EOF
+chmod +x "$TMP/py-bin/python3"
+
+# Failing script with deferred .xwd: must invoke xwd2png.py --batch and produce .png.
+printf 'ok: one\nFAIL: boom\n' > "$TMP/eval-fail.log"
+printf 'FAKE-XWD' > "$TMP/eval-fail/01-shot.xwd"
+env -i PATH="$TMP/py-bin:$PATH" PY_LOG="$PY_LOG" \
+  bash -c '. "'"$E2E_RUN"'"; evaluate_script e2e-demo.sh "'"$TMP/eval-fail"'" "'"$TMP/eval-fail.log"'" 1 3 "'"$TMP/eval-fail.res"'"'
+check "evaluate_script (failed) exits 0" 0 $?
+grep -q -- "xwd2png.py --batch $TMP/eval-fail" "$PY_LOG"
+check "evaluate_script (failed) invokes xwd2png.py --batch on output dir" 0 $?
+[ -f "$TMP/eval-fail/01-shot.png" ] && [ ! -e "$TMP/eval-fail/01-shot.xwd" ]
+check "evaluate_script (failed) converts deferred .xwd to .png and removes .xwd" 0 $?
+check "evaluate_script (failed) records script_failed=1" "1" "$(sed -n 1p "$TMP/eval-fail.res")"
+
+# Passing script with deferred .xwd: must NOT invoke python3 and must delete .xwd.
+: > "$PY_LOG"
+printf 'ok: one\n' > "$TMP/eval-pass.log"
+printf 'FAKE-XWD' > "$TMP/eval-pass/01-shot.xwd"
+printf 'KEEP-PNG' > "$TMP/eval-pass/02-asserted.png"
+env -i PATH="$TMP/py-bin:$PATH" PY_LOG="$PY_LOG" \
+  bash -c '. "'"$E2E_RUN"'"; evaluate_script e2e-demo.sh "'"$TMP/eval-pass"'" "'"$TMP/eval-pass.log"'" 0 2 "'"$TMP/eval-pass.res"'"'
+check "evaluate_script (passed) exits 0" 0 $?
+[ ! -s "$PY_LOG" ]
+check "evaluate_script (passed) skips xwd2png.py --batch completely" 0 $?
+[ ! -e "$TMP/eval-pass/01-shot.xwd" ] && [ ! -e "$TMP/eval-pass/01-shot.png" ] && [ -f "$TMP/eval-pass/02-asserted.png" ]
+check "evaluate_script (passed) deletes deferred .xwd without touching asserted .png" 0 $?
+check "evaluate_script (passed) records script_failed=0" "0" "$(sed -n 1p "$TMP/eval-pass.res")"
+
 exit $fail

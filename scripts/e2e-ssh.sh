@@ -20,7 +20,9 @@ OUT=${1:-$ROOT/target/e2e-ssh}
 BIN=${NEKOTERM_BIN:-$ROOT/target/release/nekoterm}
 . "$ROOT/scripts/lib-test-hooks.sh"
 mkdir -p "$OUT"; rm -f "$OUT"/*.png "$OUT"/*.xwd "$OUT/known_hosts"
-eval "$(bash "$ROOT/crates/nekoterm-core/tests/fixture/fixture.sh" start)" || { echo "fixture failed"; exit 1; }
+# e2e-ssh.sh also tests keyboard-interactive (PORT_KBD) and multi-prompt (PORT_KBD_MULTI / MP_CONTAINER),
+# so it needs the full SSH fixture even when CI sets NEKOTERM_FIXTURE_MODERN_ONLY=1.
+eval "$(NEKOTERM_FIXTURE_MODERN_ONLY=0 bash "$ROOT/crates/nekoterm-core/tests/fixture/fixture.sh" start)" || { echo "fixture failed"; exit 1; }
 cat > "$OUT/ssh_config" <<CFG
 Host fixture
   HostName 127.0.0.1
@@ -61,7 +63,7 @@ XI="python3 $ROOT/scripts/xinput.py"
 W=""; for _ in $(seq 100); do W=$(xwininfo -root -tree | grep -E '1000x640' | grep -oE '0x[0-9a-f]+' | head -1); [ -n "$W" ] && break; sleep 0.1; done
 [ -z "$W" ] && { echo "no window"; cat "$OUT/app.log"; exit 1; }
 ( while kill -0 $APP 2>/dev/null; do xprop -id "$W" -set WM_NAME poke 2>/dev/null; sleep 0.1; done ) & POKER=$!
-shot() { xwd -id "$W" -out "$OUT/$1.xwd" && python3 "$ROOT/scripts/xwd2png.py" "$OUT/$1.xwd" "$OUT/$1.png" && rm -f "$OUT/$1.xwd"; }
+. "$ROOT/scripts/lib-shot.sh"
 WX=$(xwininfo -id "$W" | awk '/Absolute upper-left X/{print $4}'); WY=$(xwininfo -id "$W" | awk '/Absolute upper-left Y/{print $4}')
 FAIL=0
 check() { if eval "$2"; then echo "ok:   $1"; else echo "FAIL: $1"; FAIL=1; fi; }

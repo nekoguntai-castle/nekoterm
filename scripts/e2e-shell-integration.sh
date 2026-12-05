@@ -105,20 +105,20 @@ run 'true' 0.4
 run 'false' 0.4
 run 'seq 1 80' 1.0
 run 'true' 0.6
-shot s05-before-jump
+shot_png s05-before-jump
 M0=$(red_marks s05-before-jump)
 check "the prompt of 'false' has scrolled out of view: no red mark ($M0)" '[ "$M0" = none ]'
 key alt+shift+Prior 0.8
-shot s06-jump-1
+shot_png s06-jump-1
 M1=$(red_marks s06-jump-1)
 check "one jump up: the prompt of 'seq' is at the top, still no red mark ($M1)" '[ "$M1" = none ]'
 key alt+shift+Prior 0.8
-shot s07-jump-2
+shot_png s07-jump-2
 M2=$(red_marks s07-jump-2)
 N2=$(echo $M2 | wc -w); F2=${M2%% *}
 check "two jumps up: the prompt of 'false' is at the top with a red mark ($M2)" '[ "$M2" != none ] && [ "$N2" = 1 ] && [ "$F2" -lt 90 ]'
 key alt+shift+Next 0.8
-shot s08-jump-down
+shot_png s08-jump-down
 M3=$(red_marks s08-jump-down)
 check "one jump down: back at the prompt of 'seq', the red mark is gone ($M3)" '[ "$M3" = none ]'
 key alt+shift+Next 0.5; key alt+shift+Next 0.5; key alt+shift+Next 0.8

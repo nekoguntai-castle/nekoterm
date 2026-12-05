@@ -239,7 +239,7 @@ while IFS= read -r f || [ -n "$f" ]; do
       ;;
 
     # Shared E2E / screenshot / harness helpers.
-    scripts/lib-e2e.sh | scripts/lib-editor.sh | scripts/lib-xvfb.sh \
+    scripts/lib-e2e.sh | scripts/lib-editor.sh | scripts/lib-shot.sh | scripts/lib-xvfb.sh \
     | scripts/xinput.py | scripts/xwd2png.py | scripts/xband.py | scripts/xclip.py \
     | scripts/mouse_probe.py | scripts/pty_device.py \
     | scripts/telnet_flood_server.py | scripts/telnet_plain_server.py \
@@ -247,7 +247,7 @@ while IFS= read -r f || [ -n "$f" ]; do
     | scripts/ci/e2e-groups.txt | scripts/ci/e2e-run.sh \
     | scripts/ci/test-e2e-run.sh \
     | scripts/ci/shims/* | scripts/ci/shims-seed/* \
-    | scripts/ci/test-xwd2png.py)
+    | scripts/ci/test-xwd2png.py | scripts/ci/test-xinput.py)
       selftest=true
       e2e_gui=true
       e2e_ssh1=true
