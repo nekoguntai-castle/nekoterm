@@ -108,6 +108,9 @@ fn prune_orphaned_hosts<K: Eq + std::hash::Hash + Clone, V>(
 const DRAG_LEFT: u64 = 7001;
 const DRAG_FILES: u64 = 7002;
 const DRAG_RIGHT: u64 = 7003;
+// 7004 is the right side's width grip (root.rs). The dividers between two places side by side:
+const DRAG_LEFT_BESIDE: u64 = 7005;
+const DRAG_RIGHT_BESIDE: u64 = 7006;
 
 /// A side's last plan and what it was made from (for the divider drags and nudges).
 pub(super) type PlanCell = Rc<Cell<Option<(left_panel::DockInput, left_panel::DockPlan)>>>;
@@ -315,6 +318,16 @@ impl Root {
             .as_deref()
             .map_or(left_panel::Floats::NONE, left_panel::Floats::parse_list);
         let in_memory = crate::view_window::list_for_read(disk_list, cx);
+        // Both sides' stored widths first: the sync below compares and restores widths, and
+        // must never see the right side's old width beside the left side's new one.
+        if let Some(w) = settings
+            .extra
+            .get(left_panel::keys::RIGHT_WIDTH)
+            .and_then(|v| v.as_f64())
+            .and_then(left_panel::stored_side_width)
+        {
+            self.right_width = w;
+        }
         let stored = Docking::from_settings_using(s, f, |_| in_memory);
         let floats_before = self.panel.floats;
         let current = self.panel_loaded.then_some((self.panel, self.panel_saved));
@@ -337,6 +350,8 @@ impl Root {
             self.panel = state;
             self.panel_saved = saved;
             self.panel_loaded = true;
+            // Read, not chosen: a narrow window is not announced at start.
+            self.sync_widths(false, window, cx);
             // A layout of the old Remote / Local / Both switch was just moved to the two browser
             // views: write it back now, which removes the old key, so the next start does not
             // move a later choice again.
@@ -364,14 +379,6 @@ impl Root {
         crate::rail_window::on_settings(stored_place, read_gen, cx);
         let now = crate::rail_window::place(cx);
         self.rail_moved(now, window, cx);
-        if let Some(w) = settings
-            .extra
-            .get(left_panel::keys::RIGHT_WIDTH)
-            .and_then(|v| v.as_f64())
-            .and_then(left_panel::stored_side_width)
-        {
-            self.right_width = w;
-        }
         // The follow switch is a plain key; a read that lands while its own save is in flight
         // could be older than the choice, so it waits.
         if crate::files_follow::reload_applies(
@@ -398,6 +405,8 @@ impl Root {
     /// the panel state, and once the write lands `panel_written_gen` marks earlier reads as older
     /// than it (see `load_panel`).
     fn save_panel(&mut self, cx: &mut Context<Self>) {
+        // The saved layout holds the browser pair: how it sits is the pair's preference.
+        self.panel = self.panel.with_pair_of(self.panel_saved);
         let mut kept = self.panel;
         kept.sides = self.panel_saved;
         // The app-wide list, not this window's copy: a view floated by another window a moment
@@ -501,6 +510,7 @@ impl Root {
             self.panel.sides = next.sides;
             // The pick made before the drawer, not a transient reveal that is on screen.
             self.panel_saved = saved;
+            self.sync_widths(true, window, cx);
             self.view_last = next.last;
             self.save_panel(cx);
             let opened_for_drawer = std::mem::take(&mut self.quick_drawer_opened_sidebar);
@@ -575,6 +585,7 @@ impl Root {
         }
         self.panel.sides = sides;
         self.panel_saved = saved;
+        self.sync_widths(true, window, cx);
         self.view_last = self.view_last.record(sides);
         // A view that comes onto a side leaves its own window: never in both places. The
         // app-wide list changes first, so the panel save below (which leaves the views in windows
@@ -655,6 +666,7 @@ impl Root {
         {
             // For now only: the user's saved choice (`panel_saved`) is not touched.
             self.panel.sides = self.panel.sides.put(side, mode);
+            self.sync_widths(true, window, cx);
             if !self.sidebar_visible {
                 self.set_sidebar_visible(true, window, cx);
             }
@@ -863,6 +875,7 @@ impl Root {
             self.files_reveal_opened_sidebar,
         );
         self.panel = next_panel;
+        self.sync_widths(true, window, cx);
         self.prefer_bookmarks = prefer_bookmarks;
         if opened_sidebar != self.files_reveal_opened_sidebar {
             self.files_reveal_opened_sidebar = opened_sidebar;
@@ -1908,12 +1921,6 @@ impl Root {
         self.stack_cell(side).get().map_or(stored, |m| m.2)
     }
 
-    /// Is `side` too narrow for two lists side by side?
-    fn too_narrow_for_two(&self, side: Side) -> bool {
-        self.side_drawn_width(side) - left_panel::metrics::GRIP
-            < 2.0 * left_panel::metrics::MIN_LIST_W
-    }
-
     // ------------------------------------------------------------ each terminal's place
 
     /// The docked Server view keeps a place per SSH terminal (`files_place`): when the active pane
@@ -2167,29 +2174,39 @@ impl Root {
 
     /// Server and This computer together: side by side or stacked (the "..." menu and the
     /// palette). Without the two shown on one side, they are put together on one side
-    /// (`left_panel::arrange_sides`) in the arrangement already chosen, not flipped: the user
-    /// asked to see both. In a panel too narrow for two lists the choice is kept and the user is
-    /// told why it does not show yet.
+    /// (`left_panel::arrange_sides`), as the pair's own preference says, not flipped: the user
+    /// asked to see both. Side by side widens the side to fit two lists (`sync_widths`, which
+    /// tells the user when the window is too narrow for that).
     pub(super) fn toggle_arrangement(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.both_browsers() {
-            self.panel.arrange = self.panel.arrange.toggled();
+        if let Some(side) = self.panel.sides.browsers_side() {
+            // The arrangement is the side's (`PanelMode::arrange`): flipped on screen, and in the
+            // saved choice where that holds the same pair there (a Server shown for now is not
+            // saved). Either way it is the pair's preference from now on.
+            let flip = |s: Sides| match s.get(side) {
+                Some(m) if s.browsers_side() == Some(side) => {
+                    s.put(side, m.arranged(m.arrange().toggled()))
+                }
+                _ => s,
+            };
+            let (sides, saved) = (flip(self.panel.sides), flip(self.panel_saved));
+            let pair = sides
+                .get(side)
+                .map_or(Arrange::Stacked, left_panel::PanelMode::arrange);
+            let pref_changed = self.panel.pair_arrange != pair;
+            self.panel.pair_arrange = pair;
+            let saved_changed = saved != self.panel_saved;
+            self.show_sides(sides, saved, true, window, cx);
+            if pref_changed && !saved_changed {
+                self.save_panel(cx);
+            }
         } else {
-            let sides =
-                left_panel::arrange_sides(self.panel.sides, self.view_last.get(View::Files));
-            self.set_sides_inner(sides, false, window, cx);
-        }
-        self.save_panel(cx);
-        let narrow = self
-            .panel
-            .sides
-            .browsers_side()
-            .is_some_and(|s| self.too_narrow_for_two(s));
-        if self.panel.arrange == Arrange::SideBySide && narrow {
-            self.toast(
-                ToastLevel::Info,
-                "Side by side needs a wider panel: drag the panel's inner edge to widen it. Until then the two lists are stacked.".into(),
-                cx,
+            let sides = left_panel::arrange_sides(
+                self.panel.sides,
+                self.view_last.get(View::Files),
+                self.panel.pair_arrange,
             );
+            self.set_sides_inner(sides, false, window, cx);
+            self.save_panel(cx);
         }
         cx.notify();
     }
@@ -2556,11 +2573,15 @@ impl Root {
             },
         ));
         if let Some(pair_side) = self.panel.sides.browsers_side() {
-            let item = match self.panel.arrange {
+            let arrange = self
+                .panel
+                .sides
+                .get(pair_side)
+                .map_or(Arrange::Stacked, |m| m.arrange());
+            // Side by side is always offered: choosing it widens the side (`sync_widths`, which
+            // says so when the window itself is too narrow).
+            let item = match arrange {
                 Arrange::SideBySide => MenuItem::new("bar-arrange", "Stack the two lists"),
-                Arrange::Stacked if self.too_narrow_for_two(pair_side) => {
-                    MenuItem::new("bar-arrange", "Side by side (widen the panel first)").disabled()
-                }
                 Arrange::Stacked => MenuItem::new("bar-arrange", "The two lists side by side"),
             };
             items.push(item.separator());
@@ -2905,7 +2926,8 @@ impl Root {
     }
 
     /// A rail icon dropped on a zone (`left_panel::place`, decided from what is on screen now;
-    /// the Files icon: `left_panel::files_place`, the file views as one place).
+    /// the Files icon: `left_panel::files_place`, the file views as one place). Two places it
+    /// puts side by side widen their side (`sync_widths`, as every change of the sides does).
     pub(crate) fn rail_drop(
         &mut self,
         icon: Icon,
@@ -2924,49 +2946,51 @@ impl Root {
             }
         };
         let next = left_panel::place(before, v, z);
-        let arrange = left_panel::drop_arrangement(before, v, z);
         self.apply_rail(next, window, cx);
-        // Server and This computer alongside each other (a drop on the edge next to the other)
-        // or stacked (on its upper or lower quarter), as the drop said.
-        // Only when the two are on one side as the drop decided (the sides applied may differ:
-        // a view another window just put in its own window leaves them).
-        let pair_side = self.panel.sides.browsers_side();
-        let applies = match (arrange, z) {
-            (Some(Arrange::SideBySide), Zone::Edge(side)) => pair_side == Some(side),
-            (Some(Arrange::Stacked), _) => pair_side.is_some(),
-            _ => false,
-        };
-        if let (true, Some(a), Some(side)) = (applies, arrange, pair_side) {
-            self.panel.arrange = a;
-            if a == Arrange::SideBySide {
-                self.widen_for_two(side, window, cx);
-            }
-            self.save_panel(cx);
-            cx.notify();
-        }
     }
 
-    /// Make `side` wide enough for two lists side by side (as far as the window allows: the
-    /// layout shrinks sides that do not fit, and then the two are stacked with a note).
-    fn widen_for_two(&mut self, side: Side, window: &mut Window, cx: &mut Context<Self>) {
-        let need = left_panel::side_by_side_width();
-        let w = match side {
-            Side::Left => &mut self.sidebar_width,
-            Side::Right => &mut self.right_width,
-        };
-        if *w < need {
-            *w = need;
+    /// Keep the sides' widths in step with what they show (`left_panel::sync_widths`): a side
+    /// that becomes two places side by side (or side by side with other places) is made wide
+    /// enough for two lists, as far as the window allows; a side that no longer shows two places
+    /// side by side gets back the width it had, while it is still the width it was widened to.
+    /// Called wherever the sides on screen change. A width is saved only when the saved layout
+    /// agrees (a layout shown for now never saves one). `announce`: tell the user when the
+    /// window is too narrow to draw a new pair side by side (not when the settings are read).
+    pub(super) fn sync_widths(
+        &mut self,
+        announce: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.widths_for.replace(self.panel.sides);
+        let widths = [self.sidebar_width, self.right_width];
+        let s = left_panel::sync_widths(
+            self.widened,
+            before,
+            self.panel.sides,
+            self.panel_saved,
+            widths,
+        );
+        self.widened = s.widened;
+        if s.widths != widths {
+            [self.sidebar_width, self.right_width] = s.widths;
             self.resize_all(window, cx);
-            self.save_side_widths(cx);
+            cx.notify();
         }
-        // A window too narrow to draw it that wide: stacked for now, and the user is told why
-        // (as the arrangement menu does).
+        if s.save.iter().any(|b| *b) {
+            self.save_side_widths_of(s.save, cx);
+        }
+        if !announce || s.announce.is_empty() {
+            return;
+        }
+        // A window too narrow to draw it that wide: stacked for now, and the user is told why.
+        let need = left_panel::side_by_side_width();
         let (l, r) = self.drawn_side_widths(window);
-        let drawn = match side {
-            Side::Left => l,
-            Side::Right => r,
-        };
-        if drawn < need {
+        let narrow = s.announce.iter().any(|side| match side {
+            Side::Left => l < need,
+            Side::Right => r < need,
+        });
+        if narrow {
             self.toast(
                 ToastLevel::Info,
                 "Side by side needs a wider panel: widen the window or drag the panel's inner edge. Until then the two lists are stacked.".into(),
@@ -2996,6 +3020,7 @@ impl Root {
                 self.panel_saved = next.sides;
                 self.save_panel(cx);
             }
+            self.sync_widths(true, window, cx);
             self.set_sidebar_visible(false, window, cx);
             cx.notify();
             return;
@@ -3050,6 +3075,7 @@ impl Root {
         self.panel.floats = now;
         self.panel.sides = now.strip(self.panel.sides);
         self.panel_saved = now.strip(self.panel_saved);
+        self.sync_widths(true, window, cx);
         // A view that left the sides takes the keyboard home with it: stored now, not at this
         // window's next sync (a window in the background may not have one before the view comes
         // back, and the stale home would own the keyboard again).
@@ -3335,39 +3361,34 @@ impl Root {
         }
         let (l, r) = self.drawn_side_widths(window);
         let drawer = self.active_right_drawer_width(window);
+        // The side under the pointer, from where it starts and how wide it is drawn.
         let side = if l > 0.0 && x < rx0 + l {
-            Some(Side::Left)
+            Some((Side::Left, rx0, l))
         } else if r > 0.0 && x >= rx1 - drawer - r && x < rx1 - drawer {
-            Some(Side::Right)
+            Some((Side::Right, rx1 - drawer - r, r))
         } else {
             None
         };
-        let Some(side) = side else {
+        let Some((side, x0, sw)) = side else {
             return Some(Zone::OwnWindow);
         };
-        let mut bands = self.zone_bands[usize::from(side == Side::Right)]
+        let (drawn_for, mut cols) = self.zone_bands[usize::from(side == Side::Right)]
             .borrow()
             .clone();
         let shown = self.panel.sides.get(side);
-        let stale = bands.iter().any(|(z, _)| match z {
-            Some(Zone::Above(v) | Zone::Middle(v) | Zone::Below(v)) => {
-                !shown.is_some_and(|m| m.shows(*v))
-            }
-            _ => false,
-        });
-        if bands.is_empty() || stale {
+        // Drawn for another layout of the side (other views, tabs or arrangement): not used.
+        let stale = drawn_for != shown;
+        if cols.is_empty() || stale {
             // Not drawn yet (or drawn before the side changed): the zones of an even split.
-            bands = left_panel::side_zones(self.panel.sides.get(side), 0.5)
-                .into_iter()
-                .map(|(z, s)| (Some(z), s))
-                .collect();
+            cols = left_panel::even_columns(shown);
         }
         let frac = if ry1 - ry0 > 1.0 {
             (y - ry0) / (ry1 - ry0)
         } else {
             0.5
         };
-        match left_panel::band_at_share(&bands, frac) {
+        let fx = if sw > 1.0 { (x - x0) / sw } else { 0.5 };
+        match left_panel::zone_in_columns(&cols, fx, frac) {
             Some(Some(z)) => Some(z),
             // Over a tab row: nothing happens (as for a drop on the row itself).
             Some(None) => None,
@@ -3787,6 +3808,7 @@ impl Root {
         let Some(state) = self.panel.side_state(side) else {
             self.zone_bands[usize::from(side == Side::Right)]
                 .borrow_mut()
+                .1
                 .clear();
             return div().into_any_element();
         };
@@ -3942,7 +3964,11 @@ impl Root {
             0.0
         };
         let head = left_panel::metrics::TOOLBAR + note;
-        let layout = if slots.len() == 2 {
+        // Two places side by side: each column the whole height, with its row at its top (any
+        // two places) or under the files toolbar (the browser pair).
+        let layout = if plan.columns.is_some() {
+            left_panel::SpanLayout::Columns { rows_at: 0.0 }
+        } else if slots.len() == 2 {
             if !mode.shows_files() {
                 left_panel::SpanLayout::Slots {
                     fixed: left_panel::pair_sizes(h, state.split).0,
@@ -3975,7 +4001,7 @@ impl Root {
                 second,
             }
         } else if shared_files {
-            left_panel::SpanLayout::SideBySide { head }
+            left_panel::SpanLayout::Columns { rows_at: head }
         } else {
             left_panel::SpanLayout::OneList
         };
@@ -3986,10 +4012,18 @@ impl Root {
             full_h,
             layout,
         );
-        let bands = left_panel::side_bands(&spans);
+        // The columns' widths as drawn: the two places', or the two browsers' in the order of
+        // their views.
+        let widths = plan.columns.or_else(|| {
+            (shared_files && plan.side_by_side).then(|| {
+                let (l, r) = (plan.local.size(), plan.remote.size());
+                if plan.local_first { (l, r) } else { (r, l) }
+            })
+        });
+        let cols = left_panel::band_columns(&spans, widths);
         // Kept for an icon let go here from the floating toolbar (`zone_at`).
-        self.zone_bands[usize::from(side == Side::Right)].replace(bands.clone());
-        let zones = dragging.then(|| self.zone_overlay(bands, cx));
+        self.zone_bands[usize::from(side == Side::Right)].replace((Some(mode), cols.clone()));
+        let zones = dragging.then(|| self.zone_overlay(cols, cx));
 
         let mut body = div()
             .relative()
@@ -4002,6 +4036,96 @@ impl Root {
             Side::Left => ("left-stack", DRAG_LEFT),
             Side::Right => ("right-stack", DRAG_RIGHT),
         };
+
+        // Two places side by side (not the browser pair, whose one files area lays its two
+        // browsers out itself): a column each, its tab row at its top, a divider between them.
+        if let (Some((first_w, _)), [a, b]) = (plan.columns, &slots[..]) {
+            let (beside_id, beside_drag) = match side {
+                Side::Left => ("left-beside", DRAG_LEFT_BESIDE),
+                Side::Right => ("right-beside", DRAG_RIGHT_BESIDE),
+            };
+            let mut cells: Vec<gpui::AnyElement> = Vec::with_capacity(2);
+            for (k, (slot, rows)) in [(*a, rows_a), (*b, rows_b)].into_iter().enumerate() {
+                let content = if slot == Slot::Files {
+                    // The toolbar is as wide as its column.
+                    let col_w = match plan.columns {
+                        Some((fw, _)) if k == 0 => fw,
+                        Some((_, sw)) => sw,
+                        None => self.side_drawn_width(side),
+                    };
+                    let files =
+                        self.files_view(side, &plan, shown_remote.as_ref(), Vec::new(), col_w, cx);
+                    div()
+                        .debug_selector(|| "left-files".to_string())
+                        .size_full()
+                        .overflow_hidden()
+                        .child(files)
+                        .into_any_element()
+                } else {
+                    self.other_half(slot).size_full().into_any_element()
+                };
+                let col = div()
+                    .debug_selector(move || format!("{beside_id}-{k}"))
+                    .h_full()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .children(rows)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .overflow_hidden()
+                            .child(content),
+                    );
+                cells.push(if k == 0 {
+                    col.w(px(first_w)).flex_none().into_any_element()
+                } else {
+                    col.flex_1().into_any_element()
+                });
+            }
+            let mut cells = cells.into_iter();
+            let stack = stack_cell.clone();
+            let (d1, d2, d3) = (me.clone(), me.clone(), me.clone());
+            let row = div()
+                .flex_1()
+                .min_h(px(0.0))
+                .flex()
+                .flex_row()
+                .children(cells.next())
+                .child(self.divider(
+                    beside_id,
+                    beside_drag,
+                    Axis::Horizontal,
+                    false,
+                    move |x, _w, cx| {
+                        let Some((left, _, w, _)) = stack.get() else {
+                            return;
+                        };
+                        let f =
+                            left_panel::split_from_pointer(x, left, w - left_panel::metrics::GRIP);
+                        d1.update(cx, |r, cx| {
+                            *r.panel.beside_split_mut(side) = f;
+                            cx.notify();
+                        })
+                    },
+                    move |_w, cx| d2.update(cx, |r, cx| r.save_panel(cx)),
+                    move |dx, _w, cx| {
+                        d3.update(cx, |r, cx| {
+                            let w = r.stack_cell(side).get().map_or(400.0, |m| m.2);
+                            let s = r.panel.beside_split(side);
+                            *r.panel.beside_split_mut(side) = left_panel::clamp_split(f64::from(
+                                s + dx / (w - left_panel::metrics::GRIP).max(1.0),
+                            ));
+                            r.save_panel(cx);
+                            cx.notify();
+                        })
+                    },
+                ))
+                .children(cells.next());
+            return body.child(row).children(zones).into_any_element();
+        }
 
         // Two views that are not the Files view: stacked with a divider, or one alone.
         if !mode.shows_files() {
@@ -4135,7 +4259,14 @@ impl Root {
                 r.prefer_bookmarks = false
             })),
             Part::Shown(_) => {
-                let files = self.files_view(side, &plan, shown_remote.as_ref(), browser_rows, cx);
+                let files = self.files_view(
+                    side,
+                    &plan,
+                    shown_remote.as_ref(),
+                    browser_rows,
+                    self.side_drawn_width(side),
+                    cx,
+                );
                 Some(
                     div()
                         .debug_selector(|| "left-files".to_string())
@@ -4166,64 +4297,98 @@ impl Root {
         body.children(zones).into_any_element()
     }
 
-    /// The drop zones over a side while a rail icon is dragged: one band per zone, top to
-    /// bottom, each its share of the height high. `bands` are heights in pixels
-    /// (`left_panel::side_bands`); a gap (a tab row) is an empty stretch that takes no drop, so
-    /// the row under it does (and cancels).
+    /// The drop zones over a side while a rail icon is dragged: a column per place side by side
+    /// (one column for places stacked), each its share of the width wide. In a column, the left
+    /// and right quarters put the view beside a place (one band per place), and the middle half
+    /// has one band per zone top to bottom, each its share of the height high. `cols` are heights
+    /// in pixels (`left_panel::band_columns`); a gap (a tab row) is an empty stretch in all three
+    /// that takes no drop, so the row under it does (and cancels).
     fn zone_overlay(
         &self,
-        bands: Vec<(Option<Zone>, f32)>,
+        cols: Vec<left_panel::BandColumn>,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let total: f32 = bands.iter().map(|b| b.1).sum::<f32>().max(1.0);
-        let mut col = div()
+        let mut out = div()
             .absolute()
             .top_0()
             .left_0()
             .size_full()
             .flex()
-            .flex_col();
+            .flex_row();
         let dragged = self.rail_drag;
-        for (z, len) in bands {
-            let share = len / total;
-            let Some(z) = z else {
-                col = col.child(div().flex_none().w_full().h(gpui::relative(share)));
-                continue;
-            };
-            let label = match z {
-                // A Files drag over a file view's quarter: the file views gather above or below
-                // the side's other place (`left_panel::files_place`).
-                Zone::Above(v) | Zone::Below(v)
-                    if dragged == Some(Icon::Files) && v.family() == left_panel::Family::Files =>
-                {
-                    let above = matches!(z, Zone::Above(_));
-                    match (left_panel::files_stack_partner(self.rail_state(), v), above) {
-                        (Some(o), true) => format!("Stack above {}", o.label()),
-                        (Some(o), false) => format!("Stack below {}", o.label()),
-                        (None, _) => "Gather files here".to_string(),
-                    }
+        let q = left_panel::BESIDE_SHARE;
+        let state = self.rail_state();
+        let files_drag = dragged == Some(Icon::Files);
+        for (width, bands) in cols {
+            let total: f32 = bands.iter().map(|b| b.1).sum::<f32>().max(1.0);
+            let mut column = div()
+                .flex_none()
+                .h_full()
+                .w(gpui::relative(width))
+                .flex()
+                .flex_row();
+            for (k, strip) in left_panel::column_strips(&bands).into_iter().enumerate() {
+                let mut part = div()
+                    .flex_none()
+                    .h_full()
+                    .w(gpui::relative(if k == 1 { 1.0 - 2.0 * q } else { q }))
+                    .flex()
+                    .flex_col();
+                for (z, len) in strip {
+                    let share = len / total;
+                    let Some(z) = z else {
+                        part = part.child(div().flex_none().w_full().h(gpui::relative(share)));
+                        continue;
+                    };
+                    // Bookmarks and Recent are one list: beside each other they stack.
+                    let one_list = |v: View| matches!(dragged, Some(Icon::One(d)) if left_panel::draws_as_one(d, v));
+                    // A Files drag over a file view's quarter: the file views gather against
+                    // the side's other place (`left_panel::files_place`).
+                    let file_quarter =
+                        |v: View| files_drag && v.family() == left_panel::Family::Files;
+                    let partner = |v: View| left_panel::files_stack_partner(state, v);
+                    let label = match z {
+                        Zone::Above(v) | Zone::Below(v) | Zone::Left(v) | Zone::Right(v)
+                            if file_quarter(v) =>
+                        {
+                            match (partner(v), z) {
+                                (Some(o), Zone::Above(_)) => format!("Stack above {}", o.label()),
+                                (Some(o), Zone::Below(_)) => format!("Stack below {}", o.label()),
+                                (Some(o), Zone::Left(_)) => format!("Put left of {}", o.label()),
+                                (Some(o), _) => format!("Put right of {}", o.label()),
+                                (None, _) => "Gather files here".to_string(),
+                            }
+                        }
+                        Zone::Above(v) => format!("Stack above {}", v.label()),
+                        // The same family joins as a tab, another takes its place
+                        // (`left_panel::place`).
+                        Zone::Middle(v)
+                            if dragged.is_none_or(|d| match d {
+                                Icon::One(d) => left_panel::middle_joins(d, v),
+                                Icon::Files => v.family() == left_panel::Family::Files,
+                            }) =>
+                        {
+                            format!("Tab with {}", v.label())
+                        }
+                        Zone::Middle(v) => format!("Replace {}", v.label()),
+                        Zone::Below(v) => format!("Stack below {}", v.label()),
+                        Zone::Left(v) if one_list(v) => format!("Stack above {}", v.label()),
+                        Zone::Right(v) if one_list(v) => format!("Stack below {}", v.label()),
+                        Zone::Left(v) => format!("Put left of {}", v.label()),
+                        Zone::Right(v) => format!("Put right of {}", v.label()),
+                        Zone::Edge(_) | Zone::OwnWindow => continue,
+                    };
+                    part = part.child(
+                        self.zone_band(z, label, cx)
+                            .h(gpui::relative(share))
+                            .w_full(),
+                    );
                 }
-                Zone::Above(v) => format!("Stack above {}", v.label()),
-                // The same family joins as a tab, another takes its place (`left_panel::place`).
-                Zone::Middle(v)
-                    if dragged.is_none_or(|d| match d {
-                        Icon::One(d) => left_panel::middle_joins(d, v),
-                        Icon::Files => v.family() == left_panel::Family::Files,
-                    }) =>
-                {
-                    format!("Tab with {}", v.label())
-                }
-                Zone::Middle(v) => format!("Replace {}", v.label()),
-                Zone::Below(v) => format!("Stack below {}", v.label()),
-                Zone::Edge(_) | Zone::OwnWindow => continue,
-            };
-            col = col.child(
-                self.zone_band(z, label, cx)
-                    .h(gpui::relative(share))
-                    .w_full(),
-            );
+                column = column.child(part);
+            }
+            out = out.child(column);
         }
-        col.into_any_element()
+        out.into_any_element()
     }
 
     /// One drop zone: a tinted band with what a drop there does; brighter while the dragged icon
@@ -4468,6 +4633,7 @@ impl Root {
         plan: &left_panel::DockPlan,
         shown_remote: Option<&(usize, Entity<crate::files::FilesView>)>,
         browser_rows: Vec<(View, gpui::AnyElement)>,
+        toolbar_w: f32,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let p = self.palette;
@@ -4507,12 +4673,7 @@ impl Root {
                         .text_color(hsla(p.text_dim)),
                 )
         });
-        let toolbar = self.files_toolbar(
-            self.acting_on(side),
-            self.side_drawn_width(side),
-            shown_remote,
-            cx,
-        );
+        let toolbar = self.files_toolbar(self.acting_on(side), toolbar_w, shown_remote, cx);
 
         // Mark the side the toolbar acts on, and tell the remote browser it is docked.
         let acting = self.acting_side();
