@@ -251,35 +251,6 @@ impl TransfersData {
         cx: &mut Context<Self>,
     ) {
         match (action, &row.live) {
-            (RowAction::Pause, Some(LiveSource::Sftp { files, id, .. })) => {
-                if let Some(f) = files.upgrade() {
-                    let tid = *id;
-                    f.update(cx, |f, cx| f.pause_transfer(tid, cx));
-                }
-            }
-            (RowAction::Resume, Some(LiveSource::Sftp { files, id, .. })) => {
-                if let Some(f) = files.upgrade() {
-                    let tid = *id;
-                    f.update(cx, |f, cx| f.resume_transfer(tid, cx));
-                }
-            }
-            (RowAction::Retry, Some(LiveSource::Sftp { files, id, .. })) => {
-                if let Some(f) = files.upgrade() {
-                    let tid = *id;
-                    f.update(cx, |f, cx| f.retry_transfer(tid, cx));
-                }
-            }
-            (RowAction::Cancel, Some(LiveSource::Sftp { files, id, .. })) => {
-                if let Some(f) = files.upgrade() {
-                    let tid = *id;
-                    f.update(cx, |f, cx| f.cancel_transfer(tid, cx));
-                }
-            }
-            (RowAction::Cancel, Some(LiveSource::Inband { term, .. })) => {
-                if let Some(t) = term.upgrade() {
-                    t.update(cx, |t, cx| t.cancel_inband(cx));
-                }
-            }
             (RowAction::ResumeSaved | RowAction::RetrySaved, None) => {
                 self.resume_persisted(row.to_ledger_entry(), window, cx);
                 return;
@@ -297,8 +268,55 @@ impl TransfersData {
                 }
                 return;
             }
-            _ => return,
+            (_, None) => return,
+            (_, Some(_)) => {
+                perform_live(action, row, cx);
+            }
         }
         self.refresh_live(cx);
     }
+}
+
+/// Carry out `action` on the live transfer of `row` (Pause, Resume, Retry, Cancel), wherever the
+/// row is drawn (a Transfers view, a list's strip). False when the row offers no such live action
+/// or its browser or terminal is gone.
+pub fn perform_live(action: RowAction, row: &UnifiedTransferRow, cx: &mut gpui::App) -> bool {
+    match (action, &row.live) {
+        (RowAction::Pause, Some(LiveSource::Sftp { files, id, .. })) => {
+            let Some(f) = files.upgrade() else {
+                return false;
+            };
+            let tid = *id;
+            f.update(cx, |f, cx| f.pause_transfer(tid, cx));
+        }
+        (RowAction::Resume, Some(LiveSource::Sftp { files, id, .. })) => {
+            let Some(f) = files.upgrade() else {
+                return false;
+            };
+            let tid = *id;
+            f.update(cx, |f, cx| f.resume_transfer(tid, cx));
+        }
+        (RowAction::Retry, Some(LiveSource::Sftp { files, id, .. })) => {
+            let Some(f) = files.upgrade() else {
+                return false;
+            };
+            let tid = *id;
+            f.update(cx, |f, cx| f.retry_transfer(tid, cx));
+        }
+        (RowAction::Cancel, Some(LiveSource::Sftp { files, id, .. })) => {
+            let Some(f) = files.upgrade() else {
+                return false;
+            };
+            let tid = *id;
+            f.update(cx, |f, cx| f.cancel_transfer(tid, cx));
+        }
+        (RowAction::Cancel, Some(LiveSource::Inband { term, .. })) => {
+            let Some(t) = term.upgrade() else {
+                return false;
+            };
+            t.update(cx, |t, cx| t.cancel_inband(cx));
+        }
+        _ => return false,
+    }
+    true
 }
