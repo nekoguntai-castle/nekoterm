@@ -4,8 +4,9 @@
 #
 #   scripts/e2e-autolock.sh [output-dir]      (default: target/e2e-autolock)
 #
-#   auto-lock: the vault locks once after the idle minute, one toast, no repeat, and a connect
-#   afterwards asks for the master password.
+#   auto-lock: activity keeps the vault unlocked past the idle timeout, then once idle the vault
+#   locks once (NEKOTERM_AUTOLOCK_SECONDS=5 overrides the 1-minute duration in test-hooks builds),
+#   one toast, no repeat, and a connect afterwards asks for the master password.
 # Needs no SSH fixture. The shots must be looked at by eye; the checks are the facts the script can see.
 set -u
 # Never reach the developer's real keyring from a test (a locked one waits for an unlock dialog);
@@ -55,6 +56,7 @@ Host *
 CFG
 export NEKOTERM_SSH_CONFIG="$OUT/ssh_config" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts" NEKOTERM_DATA_DIR="$DATA" SHELL=/bin/bash
 export NEKOTERM_NO_SHELL_HINT=1   # the one-time shell integration toast would cover the top of screenshots
+export NEKOTERM_AUTOLOCK_SECONDS=5 # shorten the 1-minute idle duration (test-hooks builds only)
 unset SSH_AUTH_SOCK
 MASTER="correct horse battery staple"
 export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}
@@ -83,26 +85,34 @@ start_app() {
 }
 stop_app() { kill $APP 2>/dev/null; wait $APP 2>/dev/null; kill $POKER 2>/dev/null; sleep 0.15; }
 
-# --- auto-lock: one lock after one idle minute, one toast, no repeat
+# --- auto-lock: activity keeps it unlocked; once idle, one lock after 5 s, one toast, no repeat
 start_app
-key ctrl+shift+p 0.8; $XI type "saved pass"; sleep 0.4; key Return 1.5
-key Tab 0.3; key Return 1.2
-$XI type "$MASTER"; key Return 3.0
+$XI seq key ctrl+shift+p sleep 0.6 type "saved pass" sleep 0.4 key Return sleep 1.5
+$XI seq key Tab sleep 0.3 key Return sleep 1.2
+$XI seq type "$MASTER" key Return sleep 2.5
 shot 35-unlocked-before-the-idle-minute
-key Escape 0.8
-sleep 57
-shot 36-just-before-the-lock
-sleep 4
-shot 37-locked-after-idle-toast
-sleep 75
-shot 38-no-second-toast
-key ctrl+shift+l 0.5; $XI type "Bravo"; sleep 0.6; key Down 0.4; key Return 2.0
-shot 38b-connect-asks-for-the-master-password-because-it-locked
-check "auto-lock blocked Bravo from connecting without unlock (0 TCP connections)" '[ "$(cat "$OUT/probe.count" 2>/dev/null || echo 0)" = 0 ]'
-$XI type "$MASTER"; key Return 0.4
+key Escape 0.6
+# Keep the app busy past the 5 s idle timeout (4 x 1.8 s = ~7.2 s): the vault must stay unlocked.
+for _ in 1 2 3 4; do sleep 1.8; $XI key space; done
+$XI seq key ctrl+shift+l sleep 0.4 type "Alpha" sleep 0.5 key Down sleep 0.3 key Return sleep 0.4
 for _ in $(seq 50); do [ "$(cat "$OUT/probe.count" 2>/dev/null || echo 0)" -ge 1 ] && break; sleep 0.2; done
-check "unlocking the dialog resumed Bravo's connection attempt (>= 1 TCP connection)" '[ "$(cat "$OUT/probe.count" 2>/dev/null || echo 0)" -ge 1 ]'
-key Escape 0.8
+P0=$(cat "$OUT/probe.count" 2>/dev/null || echo 0)
+check "activity kept the vault unlocked: Alpha connected without unlock (>= 1 TCP connection, got $P0)" '[ "$P0" -ge 1 ]'
+# Reset idle clock, then let the 5 s idle timeout expire once and verify no repeat toast.
+$XI move $((WX+601)) $((WY+300))
+sleep 2.0
+shot 36-just-before-the-lock
+sleep 5.0
+shot 37-locked-after-idle-toast
+sleep 5.0
+shot 38-no-second-toast
+$XI seq key ctrl+shift+l sleep 0.4 type "Bravo" sleep 0.5 key Down sleep 0.3 key Return sleep 1.5
+shot 38b-connect-asks-for-the-master-password-because-it-locked
+check "auto-lock blocked Bravo from connecting without unlock (TCP connections stayed at $P0)" '[ "$(cat "$OUT/probe.count" 2>/dev/null || echo 0)" = "$P0" ]'
+$XI seq type "$MASTER" key Return sleep 0.4
+for _ in $(seq 50); do [ "$(cat "$OUT/probe.count" 2>/dev/null || echo 0)" -gt "$P0" ] && break; sleep 0.2; done
+check "unlocking the dialog resumed Bravo's connection attempt (TCP connections > $P0)" '[ "$(cat "$OUT/probe.count" 2>/dev/null || echo 0)" -gt "$P0" ]'
+key Escape 0.6
 check "auto-lock left the app running" alive
 stop_app
 

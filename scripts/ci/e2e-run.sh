@@ -246,7 +246,7 @@ if { [ -n "${NEKOTERM_SEED_BIN:-}" ] && [ -x "$NEKOTERM_SEED_BIN" ]; } \
 fi
 [ -x "$ROOT/target/release/nekoterm" ] || { echo "e2e-run: target/release/nekoterm is not built" >&2; exit 1; }
 # The binary must be the e2e build (cargo feature `test-hooks`: the NEKOTERM_FILES_RATE_LIMIT,
-# NEKOTERM_OFFER_SECONDS and NEKOTERM_NO_SHELL_HINT overrides the scripts rely on) and must not be the
+# NEKOTERM_OFFER_SECONDS, NEKOTERM_AUTOLOCK_SECONDS and NEKOTERM_NO_SHELL_HINT overrides the scripts rely on) and must not be the
 # update-hooks build (a local server, an extra trusted key; scripts/ci/check-no-test-hooks.sh gates that
 # a normal build has neither).
 case "$("$ROOT/target/release/nekoterm" --version 2>&1)" in

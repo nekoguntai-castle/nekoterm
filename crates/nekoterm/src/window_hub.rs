@@ -1232,32 +1232,43 @@ pub fn schedule_auto_lock(cx: &mut App) {
     let minutes = nekoterm_store::settings::clamp_auto_lock_minutes(rt.settings.auto_lock_minutes);
     let ready = matches!(rt.store_phase, StorePhase::Ready { .. });
     let idle_locked = rt.idle_locked;
-    if minutes == 0 || !ready || idle_locked {
+    let Some(limit) =
+        crate::secrets_ui::auto_lock_duration(minutes, crate::update::hooks::autolock_seconds())
+    else {
+        cx.update_global::<AppRuntime, _>(|rt, _| rt.lock_task = None);
+        return;
+    };
+    if !ready || idle_locked {
         cx.update_global::<AppRuntime, _>(|rt, _| rt.lock_task = None);
         return;
     }
-    let limit = Duration::from_secs(u64::from(minutes) * 60);
     let task = cx.spawn(async move |cx| {
         loop {
             let state = cx.update(|cx| {
                 let rt = cx.try_global::<AppRuntime>()?;
-                Some((rt.last_activity.elapsed(), rt.idle_locked))
+                Some((rt.last_activity, rt.idle_locked))
             });
-            let Ok(Some((idle, locked))) = state else {
+            let Ok(Some((last_activity, locked))) = state else {
                 return;
             };
             if locked {
                 return;
             }
-            if crate::secrets_ui::auto_lock_due(Instant::now() - idle, Instant::now(), minutes) {
+            let now = Instant::now();
+            if crate::secrets_ui::auto_lock_due(last_activity, now, Some(limit)) {
                 let _ = cx.update(|cx| {
                     cx.update_global::<AppRuntime, _>(|rt, _| rt.idle_locked = true);
                     lock_vault_global(true, cx);
                 });
                 return;
             }
+            let idle = now.saturating_duration_since(last_activity);
             cx.background_executor()
-                .timer(limit - idle + Duration::from_millis(50))
+                .timer(
+                    limit
+                        .saturating_sub(idle)
+                        .saturating_add(Duration::from_millis(50)),
+                )
                 .await;
         }
     });

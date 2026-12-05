@@ -14,7 +14,8 @@ path = "src/main.rs"
 # Never enabled in a release build; --version and the log say so when it is on.
 update-test-hooks = ["nekoterm-core/update-test-hooks", "test-hooks"]
 # The end-to-end overrides read from the environment: NEKOTERM_FILES_RATE_LIMIT (slow transfers),
-# NEKOTERM_OFFER_SECONDS (a short "save password?" countdown) and NEKOTERM_NO_SHELL_HINT (no shell
+# NEKOTERM_OFFER_SECONDS (a short "save password?" countdown), NEKOTERM_AUTOLOCK_SECONDS (a short
+# vault auto-lock idle duration when auto-lock is enabled) and NEKOTERM_NO_SHELL_HINT (no shell
 # integration toast over screenshots). Off in a normal build, where the variables are ignored.
 test-hooks = []
 

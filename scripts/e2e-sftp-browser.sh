@@ -15,16 +15,16 @@
 #   3. Download it back (Ctrl+D, typed folder): the SHA-256 equals.
 #   4. A name conflict: the same download again asks; Enter (Skip is the default) keeps the old file
 #      byte for byte, and no "keep both" copy appears.
-#   5. A 15 MB download, rate limited so it can be paused: paused (the partial file stops growing),
+#   5. A 6 MB download, rate limited so it can be paused: paused (the partial file stops growing),
 #      resumed, completed with a matching SHA-256.
-#   6. Cancel in the middle of a 15 MB download and of a 15 MB upload: no temporary file is left on
+#   6. Cancel in the middle of a 6 MB download and of a 6 MB upload: no temporary file is left on
 #      either side; both rows reach plain "Cancelled" (not stuck on "removing partial files") and
 #      Clear finished takes them away.
 #   7. Delete a folder with files: the confirmation (Tab, Return), then the folder is gone.
 #   8. A file whose name holds an escape sequence and a right-to-left override is listed as harmless
 #      text: the text the row is drawn with (a PERF trace line) is exactly the spelled-out form.
 #   9. A 5,000-entry folder lists and scrolls (screenshots, time from the PERF trace).
-#  10. The connection is killed in the middle of a 15 MB download: the partial file stays, Enter
+#  10. The connection is killed in the middle of a 6 MB download: the partial file stays, Enter
 #      reconnects the pane (password prompt), the transfer finishes from the partial file by itself (the
 #      transfer waits for the connection; there is no click on Retry).
 #  10b. A download and an upload that FAIL (the destination folder turns read-only while data flows, so the
@@ -55,8 +55,8 @@ Host *
 CFG
 export NEKOTERM_SSH_CONFIG="$OUT/ssh_config" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts"
 unset SSH_AUTH_SOCK
-# The engine's own limiter makes a 15 MB transfer last about eight seconds, long enough to pause.
-export NEKOTERM_FILES_RATE_LIMIT=${NEKOTERM_FILES_RATE_LIMIT:-2000000}
+# The engine's own limiter makes a 6 MB transfer last about six seconds, long enough to pause/cancel.
+export NEKOTERM_FILES_RATE_LIMIT=${NEKOTERM_FILES_RATE_LIMIT:-1000000}
 export NEKOTERM_PERF=1
 APP_ARGS="ssh fixture"
 . "$ROOT/scripts/lib-e2e.sh"
@@ -68,6 +68,39 @@ local_sha() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
 # Wait until a command succeeds, up to N seconds.
 until_ok() { for _ in $(seq $(( ${2:-20} * 5 ))); do eval "$1" >/dev/null 2>&1 && return 0; sleep 0.2; done; return 1; }
 size_of() { stat -c %s "$1" 2>/dev/null || echo 0; }
+log_count() { local n; n=$(grep -ac "$1" "$OUT/app.log" 2>/dev/null); echo "${n:-0}"; }
+wait_log_gt() { until_ok "[ \"\$(log_count '$1')\" -gt $2 ]" "${3:-20}"; }
+accepted() { docker exec "$BASTION_CONTAINER" sh -c "grep -c 'Accepted password' /tmp/sshd_2201.conf.log 2>/dev/null || true" | tr -d '\r\n'; }
+goto_dir() {
+  local n; n=$(log_count "PERF files-list-done")
+  $XI seq key ctrl+l sleep 0.4 type "$1" key Return
+  wait_log_gt "PERF files-list-done" "$n" "${2:-15}"
+  sleep 0.2
+}
+wait_local_part() {
+  local dir=$1 p
+  for _ in $(seq 75); do
+    for p in "$dir"/.*.nekopart; do
+      if [ -f "$p" ] && [ "$(stat -c %s "$p" 2>/dev/null || echo 0)" -gt 0 ]; then
+        sleep 0.3
+        return 0
+      fi
+    done
+    sleep 0.2
+  done
+  return 1
+}
+wait_srv_part() {
+  local dir=$1
+  for _ in $(seq 75); do
+    if [ -n "$(srv "ls -a '$dir' | grep nekopart")" ]; then
+      sleep 0.3
+      return 0
+    fi
+    sleep 0.2
+  done
+  return 1
+}
 # Press a key and give the app time.
 k() { key "$1" "${2:-0.5}"; }
 # Click at window-relative coordinates.
@@ -75,117 +108,133 @@ click() { $XI click $((WX+$1)) $((WY+$2)) "${3:-1}"; sleep "${4:-0.6}"; }
 
 # ---- local and server fixtures
 head -c 1048576 /dev/urandom > "$OUT/local/up.bin"
-head -c 15728640 /dev/urandom > "$OUT/local/big-up.bin"
-srv 'rm -rf ~/e2e ~/made-here; mkdir -p ~/e2e/many ~/e2e/doomed/sub ~/e2e/evil; head -c 15728640 /dev/urandom > ~/e2e/big30.bin'
+head -c 6291456 /dev/urandom > "$OUT/local/big-up.bin"
+srv 'rm -rf ~/e2e ~/made-here; mkdir -p ~/e2e/many ~/e2e/doomed/sub ~/e2e/evil; head -c 6291456 /dev/urandom > ~/e2e/big30.bin'
 srv 'cd ~/e2e/doomed && echo a > a.txt && echo b > sub/b.txt && echo c > sub/c.txt'
 srv "cd ~/e2e/many && awk 'BEGIN{for(i=1;i<=5000;i++) printf \"file-%05d.txt\\n\", i}' | xargs -n 500 touch"
 srv "cd ~/e2e/evil && touch \"\$(printf 'esc\\033[31mred\\342\\200\\256gpj.exe')\" plain.txt"
 check "the fixture has 5000 entries in the big folder" '[ "$(srv "ls ~/e2e/many | wc -l")" = 5000 ]'
 
+A0=$(accepted)
 start_app
-sleep 1.3
+sleep 2.0
 shot s00-first-window
-$XI key y; sleep 1.5
-$XI type "$PASSWORD"; $XI key Return; sleep 3
+$XI key y; sleep 2.0
+$XI seq type "$PASSWORD" key Return
+until_ok '[ "$(accepted)" -gt "$A0" ]' 15; sleep 0.5
 # ---- 1. a folder made through the terminal, then Files for this host
-$XI type 'mkdir ~/made-here && echo hello > ~/made-here/note.txt && echo MADE-OK'; $XI key Return; sleep 1
+$XI seq type 'mkdir ~/made-here && echo hello > ~/made-here/note.txt && echo MADE-OK' key Return
+until_ok 'srv "test -f ~/made-here/note.txt"' 10; sleep 0.2
 shot s01-terminal
-k ctrl+shift+p 0.6
-$XI type 'Open files for this host'; sleep 0.6
+$XI seq key ctrl+shift+p sleep 0.4 type 'Open files for this host' sleep 0.4
 shot s02-palette
-$XI key Return; sleep 2.5
+$XI key Return; sleep 1.8
 shot s03-files-password-prompt
-$XI type "$PASSWORD"; $XI key Return; sleep 3.5
+LD0=$(log_count "PERF files-list-done")
+$XI seq type "$PASSWORD" key Return
+wait_log_gt "PERF files-list-done" "$LD0" 15; sleep 0.3
 shot s04-files-home
-k F5 1.0
-$XI type 'made'; sleep 0.5
+LD0=$(log_count "PERF files-list-done")
+$XI key F5
+wait_log_gt "PERF files-list-done" "$LD0" 10; sleep 0.2
+$XI type 'made'; sleep 0.4
 shot s05-find-made-here
-k Return 1.5
+LD0=$(log_count "PERF files-list-done")
+$XI key Return
+wait_log_gt "PERF files-list-done" "$LD0" 10; sleep 0.2
 shot s06-inside-made-here
 check "the app log has no password" '! grep -q "$PASSWORD" "$OUT/app.log"'
 
 # ---- 2. upload (typed path: the platform picker is not there)
-k ctrl+u 1.0
+k ctrl+u 0.8
 shot s07-upload-path-dialog
-$XI type "$OUT/local/up.bin"; $XI key Return; sleep 1
+$XI seq type "$OUT/local/up.bin" key Return
 until_ok '[ "$(srv_sha /home/tester/made-here/up.bin)" = "$(local_sha "$OUT/local/up.bin")" ]' 25
 check "upload: the file on the server has the same SHA-256" '[ "$(srv_sha /home/tester/made-here/up.bin)" = "$(local_sha "$OUT/local/up.bin")" ]'
 shot s08-after-upload
 check "no temporary file is left on the server after the upload" '[ -z "$(srv "find /home/tester -name \"*.nekopart\"")" ]'
 
 # ---- 3. download it back
-k F5 1.0
-$XI type 'up.bin'; sleep 0.5
-k ctrl+d 1.0
+LD0=$(log_count "PERF files-list-done")
+$XI key F5
+wait_log_gt "PERF files-list-done" "$LD0" 10; sleep 0.2
+$XI type 'up.bin'; sleep 0.4
+k ctrl+d 0.8
 shot s09-download-path-dialog
-$XI type "$OUT/dl"; $XI key Return; sleep 1
+$XI seq type "$OUT/dl" key Return
 until_ok '[ "$(local_sha "$OUT/dl/up.bin")" = "$(local_sha "$OUT/local/up.bin")" ]' 25
 check "download: the file has the same SHA-256" '[ "$(local_sha "$OUT/dl/up.bin")" = "$(local_sha "$OUT/local/up.bin")" ]'
 shot s10-after-download
 
 # ---- 4. a conflict asks; Skip (the default) keeps the old file
 STAMP=$(stat -c %Y-%s "$OUT/dl/up.bin")
-k ctrl+d 1.0
-$XI type "$OUT/dl"; $XI key Return; sleep 2
+k ctrl+d 0.8
+$XI seq type "$OUT/dl" key Return sleep 1.5
 shot s11-conflict-dialog
-k Return 2.0
+k Return 1.2
 check "conflict: Skip left the old file as it was" '[ "$(stat -c %Y-%s "$OUT/dl/up.bin")" = "$STAMP" ] && [ "$(local_sha "$OUT/dl/up.bin")" = "$(local_sha "$OUT/local/up.bin")" ]'
 check "conflict: no copy was made beside it" '[ "$(ls "$OUT/dl" | wc -l)" = 1 ]'
 shot s12-after-skip
 
-# ---- 5. a 15 MB download, paused and resumed
-k ctrl+l 0.5
-$XI type '/home/tester/e2e'; $XI key Return; sleep 1.5
-$XI type 'big30'; sleep 0.5
-k ctrl+d 1.0
-$XI type "$OUT/dl"; $XI key Return; sleep 1.5
+# ---- 5. a 6 MB download, paused and resumed
+goto_dir '/home/tester/e2e'
+$XI type 'big30'; sleep 0.4
+k ctrl+d 0.8
+$XI seq type "$OUT/dl" key Return
+wait_local_part "$OUT/dl"
 shot s13-big-download-running
-click "${BTN_PAUSE_X:-912}" "${BTN_PAUSE_Y:-485}" 1 1.5
+click "${BTN_PAUSE_X:-912}" "${BTN_PAUSE_Y:-485}" 1 0.8
 PART=$(ls "$OUT"/dl/.big30.bin.*.nekopart 2>/dev/null | head -1)
-S1=$(size_of "$PART"); sleep 1.5; S2=$(size_of "$PART")
+S1=$(size_of "$PART"); sleep 1.2; S2=$(size_of "$PART")
 shot s14-paused
 check "pause: a partial file exists and it stopped growing ($S1 -> $S2)" '[ -n "$PART" ] && [ "$S1" -gt 0 ] && [ "$S1" = "$S2" ] && [ ! -e "$OUT/dl/big30.bin" ]'
-click "${BTN_PAUSE_X:-912}" "${BTN_PAUSE_Y:-485}" 1 1.0
-until_ok '[ -e "$OUT/dl/big30.bin" ]' 40
+click "${BTN_PAUSE_X:-912}" "${BTN_PAUSE_Y:-485}" 1 0.3
+until_ok '[ -e "$OUT/dl/big30.bin" ]' 30
 shot s15-resumed-done
 check "resume: the file completed with the same SHA-256" '[ "$(local_sha "$OUT/dl/big30.bin")" = "$(srv_sha /home/tester/e2e/big30.bin)" ]'
 check "no temporary file is left in the download folder" '[ -z "$(ls -a "$OUT/dl" | grep nekopart)" ]'
 
 # ---- 6. cancel in the middle, both directions
-k ctrl+d 1.0
-$XI type "$OUT/dl2"; $XI key Return; sleep 1.5
-click "${BTN_CANCEL_X:-967}" "${BTN_CANCEL_Y:-485}" 1 2.5
+k ctrl+d 0.8
+$XI seq type "$OUT/dl2" key Return
+wait_local_part "$OUT/dl2"
+CLN0=$(log_count "PERF files-row-cleaned")
+click "${BTN_CANCEL_X:-967}" "${BTN_CANCEL_Y:-485}" 1 0.3
+wait_log_gt "PERF files-row-cleaned" "$CLN0" 15; sleep 0.2
 shot s16-download-cancelled
 check "cancel (download): no temporary file and no result file" '[ -z "$(ls -a "$OUT/dl2" | grep -v "^\.\.\?$")" ]'
-k ctrl+u 1.0
-$XI type "$OUT/local/big-up.bin"; $XI key Return; sleep 1.5
-click "${BTN_CANCEL_X:-967}" "${BTN_CANCEL_Y:-485}" 1 3
+k ctrl+u 0.8
+$XI seq type "$OUT/local/big-up.bin" key Return
+wait_srv_part '/home/tester/e2e'
+CLN1=$(log_count "PERF files-row-cleaned")
+click "${BTN_CANCEL_X:-967}" "${BTN_CANCEL_Y:-485}" 1 0.3
+wait_log_gt "PERF files-row-cleaned" "$CLN1" 15; sleep 0.2
 shot s17-upload-cancelled
 check "cancel (upload): no temporary file and no result file on the server" '[ -z "$(srv "ls -a /home/tester/e2e | grep -E \"big-up|nekopart\"")" ]'
 
 # Both cancelled rows reached plain "Cancelled": the queue was asked whether a clean-up runs (the runs had
 # removed their own partial files, so no CleanedUp event comes) and the rows are not stuck on "removing partial
 # files" with Clear disabled. Clear finished then takes them away.
-check "cancel: both cancelled rows left the clean-up state" '[ "$(grep -ac "PERF files-row-cleaned" "$OUT/app.log")" -ge 2 ]'
-CL0=$(grep -ac "PERF files-row-cleared" "$OUT/app.log")
-click "${BTN_CLEARALL_X:-947}" "${BTN_CLEARALL_Y:-457}" 1 1.5
+check "cancel: both cancelled rows left the clean-up state" '[ "$(log_count "PERF files-row-cleaned")" -ge 2 ]'
+CL0=$(log_count "PERF files-row-cleared")
+click "${BTN_CLEARALL_X:-947}" "${BTN_CLEARALL_Y:-457}" 1 0.3
+wait_log_gt "PERF files-row-cleared" "$CL0" 10; sleep 0.2
 shot s17b-cleared
-check "cancel: Clear finished took the cancelled rows away" '[ "$(grep -ac "PERF files-row-cleared" "$OUT/app.log")" -gt "$CL0" ]'
+check "cancel: Clear finished took the cancelled rows away" '[ "$(log_count "PERF files-row-cleared")" -gt "$CL0" ]'
 
 # ---- 7. delete a folder with files (the danger dialog: Tab, then Return)
-k ctrl+l 0.5
-$XI type '/home/tester/e2e'; $XI key Return; sleep 1.5
-$XI type 'doomed'; sleep 0.5
-k Delete 1.0
+goto_dir '/home/tester/e2e'
+$XI type 'doomed'; sleep 0.4
+k Delete 0.8
 shot s18-delete-confirmation
-k Tab 0.4
-k Return 2.5
+$XI seq key Tab sleep 0.3 key Return
+until_ok '[ -z "$(srv "ls -d /home/tester/e2e/doomed 2>/dev/null")" ]' 15; sleep 0.2
 check "delete: the folder with its files is gone" '[ -z "$(srv "ls -d /home/tester/e2e/doomed 2>/dev/null")" ]'
 shot s19-after-delete
 
 # ---- 8. a hostile name
-k ctrl+l 0.5
-$XI type '/home/tester/e2e/evil'; $XI key Return; sleep 2
+goto_dir '/home/tester/e2e/evil'
+until_ok 'grep -aq "PERF files-name-drawn" "$OUT/app.log"' 10; sleep 0.2
 shot s20-hostile-name
 # The text the row is drawn with is in the trace (NEKOTERM_PERF): neither the escape character nor the
 # override is in it, and both are spelled out. Without `safe_name` the raw characters would be there.
@@ -195,12 +244,12 @@ check "the hostile name is drawn as harmless text" '[ "$DRAWN" = "esc⟦ESC⟧[3
 check "the app is still running after listing the hostile name" 'alive'
 
 # ---- 9. 5,000 entries
-k ctrl+l 0.5
-$XI type '/home/tester/e2e/many'; $XI key Return; sleep 4
+$XI seq key ctrl+l sleep 0.4 type '/home/tester/e2e/many' key Return
+until_ok 'grep -aq "files-list-done entries=5000" "$OUT/app.log"' 20; sleep 0.3
 shot s21-5000-entries
-k End 1.0
+k End 0.6
 shot s22-5000-entries-end
-k Prior 0.5; k Prior 0.5
+$XI seq key Prior sleep 0.3 key Prior sleep 0.3
 shot s23-5000-entries-pageup
 MS=$(awk '/PERF files-list-start/{s=$NF} /PERF files-list-done entries=5000/{printf "%.0f", $NF-s; exit}' "$OUT/app.log")
 echo "info: listing 5000 entries took ${MS:-?} ms (PERF trace, software rendering)"
@@ -209,23 +258,25 @@ check "the 5000-entry listing completed" 'grep -q "files-list-done entries=5000"
 # ---- 10. the connection is lost in the middle of a transfer: the pane keeps its queue, reconnects,
 #         and the transfer finishes from its partial file
 mkdir -p "$OUT/dl3"
-k ctrl+l 0.5
-$XI type '/home/tester/e2e'; $XI key Return; sleep 1.5
-$XI type 'big30'; sleep 0.5
-k ctrl+d 1.0
-$XI type "$OUT/dl3"; $XI key Return; sleep 1.8
+goto_dir '/home/tester/e2e'
+$XI type 'big30'; sleep 0.4
+k ctrl+d 0.8
+$XI seq type "$OUT/dl3" key Return
+wait_local_part "$OUT/dl3"
 docker exec "$BASTION_CONTAINER" sh -c "pkill -9 -f 'sshd-session.*tester'" >/dev/null 2>&1
-sleep 4
+sleep 2.5
 shot s24-connection-lost
 PART3=$(ls "$OUT"/dl3/.big30.bin.*.nekopart 2>/dev/null | head -1)
 check "connection lost: the partial file is still there and nothing was published" '[ -n "$PART3" ] && [ ! -e "$OUT/dl3/big30.bin" ]'
-k Return 3.0
+k Return 2.0
 shot s25-reconnect-password-prompt
-$XI type "$PASSWORD"; $XI key Return; sleep 4
+LD0=$(log_count "PERF files-list-done")
+$XI seq type "$PASSWORD" key Return
+wait_log_gt "PERF files-list-done" "$LD0" 15; sleep 0.3
 shot s26-reconnected
 # No click on Retry: while the pane waits for its connection the transfer waits too (it does not use up
 # its automatic retries), and it goes on from the partial file by itself once the pane is back.
-until_ok '[ -e "$OUT/dl3/big30.bin" ]' 60
+until_ok '[ -e "$OUT/dl3/big30.bin" ]' 40
 check "reconnect: the transfer finished with the same SHA-256" '[ "$(local_sha "$OUT/dl3/big30.bin")" = "$(srv_sha /home/tester/e2e/big30.bin)" ]'
 check "no temporary file is left after the retry" '[ -z "$(ls -a "$OUT/dl3" | grep nekopart)" ]'
 shot s28-after-reconnect-transfer
@@ -235,60 +286,63 @@ echo "info: transfers:"; echo "$RATE"
 # ---- 10b. a transfer that FAILED keeps its partial file for a retry; Clear removes it first, on both sides.
 #           The folder is made read-only while the data flows: the rename that publishes the file is refused.
 mkdir -p "$OUT/dl5"
-k ctrl+l 0.5
-$XI type '/home/tester/e2e'; $XI key Return; sleep 1.5
-$XI type 'big30'; sleep 0.5
-FA0=$(grep -ac "PERF files-transfer-failed" "$OUT/app.log")
-k ctrl+d 1.0
-$XI type "$OUT/dl5"; $XI key Return; sleep 1.5
+goto_dir '/home/tester/e2e'
+$XI type 'big30'; sleep 0.4
+FA0=$(log_count "PERF files-transfer-failed")
+k ctrl+d 0.8
+$XI seq type "$OUT/dl5" key Return
+wait_local_part "$OUT/dl5"
 chmod 555 "$OUT/dl5"
-until_ok '[ "$(grep -ac "PERF files-transfer-failed" "$OUT/app.log")" -gt "$FA0" ]' 40
+wait_log_gt "PERF files-transfer-failed" "$FA0" 40
 chmod 755 "$OUT/dl5"
 shot s27-failed-download
-check "failed download: it failed and its partial file is still there" '[ "$(grep -ac "PERF files-transfer-failed" "$OUT/app.log")" -gt "$FA0" ] && [ -n "$(ls -a "$OUT/dl5" | grep nekopart)" ]'
-SW0=$(grep -ac "PERF files-row-swept" "$OUT/app.log")
-click "${BTN_CLEAR_X:-969}" "${BTN_PAUSE_Y:-485}" 1 3
+check "failed download: it failed and its partial file is still there" '[ "$(log_count "PERF files-transfer-failed")" -gt "$FA0" ] && [ -n "$(ls -a "$OUT/dl5" | grep nekopart)" ]'
+SW0=$(log_count "PERF files-row-swept")
+click "${BTN_CLEAR_X:-969}" "${BTN_PAUSE_Y:-485}" 1 0.3
+wait_log_gt "PERF files-row-swept" "$SW0" 15; sleep 0.2
 shot s27b-failed-download-cleared
-check "failed download: Clear removed the partial file and the row" '[ "$(grep -ac "PERF files-row-swept" "$OUT/app.log")" -gt "$SW0" ] && [ -z "$(ls -a "$OUT/dl5" | grep nekopart)" ]'
+check "failed download: Clear removed the partial file and the row" '[ "$(log_count "PERF files-row-swept")" -gt "$SW0" ] && [ -z "$(ls -a "$OUT/dl5" | grep nekopart)" ]'
 srv 'mkdir -p ~/e2e/ro'
-k ctrl+l 0.5
-$XI type '/home/tester/e2e/ro'; $XI key Return; sleep 1.5
-FA1=$(grep -ac "PERF files-transfer-failed" "$OUT/app.log")
-k ctrl+u 1.0
-$XI type "$OUT/local/big-up.bin"; $XI key Return; sleep 1.5
+goto_dir '/home/tester/e2e/ro'
+FA1=$(log_count "PERF files-transfer-failed")
+k ctrl+u 0.8
+$XI seq type "$OUT/local/big-up.bin" key Return
+wait_srv_part '/home/tester/e2e/ro'
 srv 'chmod 555 ~/e2e/ro'
-until_ok '[ "$(grep -ac "PERF files-transfer-failed" "$OUT/app.log")" -gt "$FA1" ]' 40
+wait_log_gt "PERF files-transfer-failed" "$FA1" 40
 srv 'chmod 755 ~/e2e/ro'
 shot s27c-failed-upload
-check "failed upload: it failed and its partial file is on the server" '[ "$(grep -ac "PERF files-transfer-failed" "$OUT/app.log")" -gt "$FA1" ] && [ -n "$(srv "ls -a /home/tester/e2e/ro | grep nekopart")" ]'
-SW1=$(grep -ac "PERF files-row-swept" "$OUT/app.log")
-click "${BTN_CLEAR_X:-969}" "${BTN_PAUSE_Y:-485}" 1 4
+check "failed upload: it failed and its partial file is on the server" '[ "$(log_count "PERF files-transfer-failed")" -gt "$FA1" ] && [ -n "$(srv "ls -a /home/tester/e2e/ro | grep nekopart")" ]'
+SW1=$(log_count "PERF files-row-swept")
+click "${BTN_CLEAR_X:-969}" "${BTN_PAUSE_Y:-485}" 1 0.3
+wait_log_gt "PERF files-row-swept" "$SW1" 15; sleep 0.2
 shot s27d-failed-upload-cleared
-check "failed upload: Clear removed the partial file on the server" '[ "$(grep -ac "PERF files-row-swept" "$OUT/app.log")" -gt "$SW1" ] && [ -z "$(srv "ls -a /home/tester/e2e/ro | grep nekopart")" ]'
+check "failed upload: Clear removed the partial file on the server" '[ "$(log_count "PERF files-row-swept")" -gt "$SW1" ] && [ -z "$(srv "ls -a /home/tester/e2e/ro | grep nekopart")" ]'
 
 # ---- 12. closing the pane with a transfer running asks first; yes cancels it and the engine removes the
 #          partial file (the app waits for that, at most 5 seconds)
-k ctrl+u 1.0
-$XI type "$OUT/local/big-up.bin"; $XI key Return; sleep 1.5
-k ctrl+shift+w 1.0
+k ctrl+u 0.8
+$XI seq type "$OUT/local/big-up.bin" key Return
+wait_srv_part '/home/tester/e2e/ro'
+k ctrl+shift+w 0.8
 shot s29-close-pane-asks
-k Tab 0.4
-k Return 4.0
+$XI seq key Tab sleep 0.3 key Return
+until_ok '[ -z "$(srv "ls -a /home/tester/e2e/ro | grep -E \"big-up|nekopart\"")" ]' 15; sleep 0.3
 shot s29b-pane-closed
 check "close with a running transfer: no temporary file and no result file on the server" '[ -z "$(srv "ls -a /home/tester/e2e | grep -E \"big-up|nekopart\"")" ]'
 check "the app is alive after closing the pane" 'alive'
 
 # ---- 13. quitting with a transfer running asks first, cancels, waits for the clean-up and exits
-k ctrl+shift+p 0.6
-$XI type 'Open files for this host'; sleep 0.6
-$XI key Return; sleep 2.5
-$XI type "$PASSWORD"; $XI key Return; sleep 3.5
-k ctrl+u 1.0
-$XI type "$OUT/local/big-up.bin"; $XI key Return; sleep 1.5
-k ctrl+shift+q 1.0
+$XI seq key ctrl+shift+p sleep 0.4 type 'Open files for this host' sleep 0.4 key Return sleep 1.8
+LD0=$(log_count "PERF files-list-done")
+$XI seq type "$PASSWORD" key Return
+wait_log_gt "PERF files-list-done" "$LD0" 15; sleep 0.2
+k ctrl+u 0.8
+$XI seq type "$OUT/local/big-up.bin" key Return
+wait_srv_part '/home/tester'
+k ctrl+shift+q 0.8
 shot s29c-quit-asks
-k Tab 0.4
-k Return 0.5
+$XI seq key Tab sleep 0.3 key Return sleep 0.3
 until_ok '! alive' 15
 check "quit with a running transfer: the app exited after the confirmation" '! alive'
 check "quit: no temporary file and no result file on the server" '[ -z "$(srv "ls -a /home/tester | grep -E \"big-up|nekopart\"")" ]'
@@ -298,20 +352,22 @@ stop_app
 # ---- 13b. the window's close button is a quit request: it asks the same question and waits for the same
 #           clean-up (an X11 WM_DELETE_WINDOW client message, which is what a window manager sends)
 echo "=== phase 13b" >> "$OUT/app.log"
+A0=$(accepted)
 start_app
-sleep 1.3
-$XI type "$PASSWORD"; $XI key Return; sleep 3
-k ctrl+shift+p 0.6
-$XI type 'Open files for this host'; sleep 0.6
-$XI key Return; sleep 2.5
-$XI type "$PASSWORD"; $XI key Return; sleep 3.5
-k ctrl+u 1.0
-$XI type "$OUT/local/big-up.bin"; $XI key Return; sleep 1.5
-$XI close "$W"; sleep 1.0
+sleep 1.0
+$XI seq type "$PASSWORD" key Return
+until_ok '[ "$(accepted)" -gt "$A0" ]' 15; sleep 0.4
+$XI seq key ctrl+shift+p sleep 0.4 type 'Open files for this host' sleep 0.4 key Return sleep 1.8
+LD0=$(log_count "PERF files-list-done")
+$XI seq type "$PASSWORD" key Return
+wait_log_gt "PERF files-list-done" "$LD0" 15; sleep 0.2
+k ctrl+u 0.8
+$XI seq type "$OUT/local/big-up.bin" key Return
+wait_srv_part '/home/tester'
+$XI close "$W"; sleep 0.8
 shot s29d-window-close-asks
 check "window close with a running transfer: the app is still there (the question is open)" 'alive'
-k Tab 0.4
-k Return 0.5
+$XI seq key Tab sleep 0.3 key Return sleep 0.3
 until_ok '! alive' 15
 check "window close: the app exited after the confirmation" '! alive'
 check "window close: no temporary file and no result file on the server" '[ -z "$(srv "ls -a /home/tester | grep -E \"big-up|nekopart\"")" ]'
@@ -325,49 +381,50 @@ NEKOTERM_DATA_DIR="$OUT/data2" NEKOTERM_SEED_PORT="$PORT_MODERN" NEKOTERM_SEED_P
 export NEKOTERM_DATA_DIR="$OUT/data2"
 APP_ARGS=""
 unset NEKOTERM_FILES_RATE_LIMIT
-srv 'head -c 314572800 /dev/urandom > ~/e2e/big300.bin'
+srv 'head -c 67108864 /dev/urandom > ~/e2e/big64.bin'
 echo "=== phase 11" >> "$OUT/app.log"
-accepted() { docker exec "$BASTION_CONTAINER" sh -c "grep -c 'Accepted password' /tmp/sshd_2201.conf.log 2>/dev/null || true" | tr -d '\r\n'; }
 A0=$(accepted)
 start_app
-sleep 4   # the sidebar fills a moment after the window opens (more slowly on a busy machine)
+sleep 3.5   # the sidebar fills a moment after the window opens (more slowly on a busy machine)
 shot s30-bookmarks
 # The left panel has no switch bar above the bookmark list any more (the icon rail replaced it): rows start 32 px higher than in rc.4.
 click 100 86 3 0.8
 shot s31-bookmark-menu
-click "${MENU_FILES_X:-150}" "${MENU_FILES_Y:-155}" 1 3
+click "${MENU_FILES_X:-150}" "${MENU_FILES_Y:-155}" 1 2.0
 shot s32-unlock-for-files
-$XI type "$MASTER"; $XI key Return; sleep 4
+LD0=$(log_count "PERF files-list-done")
+$XI seq type "$MASTER" key Return
+until_ok '[ "$(accepted)" -gt "$A0" ]' 15
+wait_log_gt "PERF files-list-done" "$LD0" 15; sleep 0.3
 shot s33-files-from-bookmark
 check "a Files pane opened from the bookmark with its saved password: the server saw a new login ($A0 -> $(accepted))" '[ "$(accepted)" -gt "$A0" ]'
 # Nothing is typed unless the pane is there (the keys would go to a local shell).
 if [ "$(accepted)" -gt "$A0" ]; then
-k ctrl+u 1.0
-$XI type "$OUT/local/up.bin"; $XI key Return; sleep 1
+k ctrl+u 0.8
+$XI seq type "$OUT/local/up.bin" key Return
 until_ok '[ "$(srv_sha /home/tester/up.bin)" = "$(local_sha "$OUT/local/up.bin")" ]' 25
 check "upload through the bookmark's Files pane: same SHA-256" '[ "$(srv_sha /home/tester/up.bin)" = "$(local_sha "$OUT/local/up.bin")" ]'
 shot s34-bookmark-files-after-upload
-# A transfer with no rate limit, measured through the UI: 300 MB down (the PERF trace has the bytes, the
+# A transfer with no rate limit, measured through the UI: 64 MB down (the PERF trace has the bytes, the
 # engine's own running time and every redraw of the pane, which gives the redraws per second while it ran).
 mkdir -p "$OUT/dl4"
-k ctrl+l 0.5
-$XI type '/home/tester/e2e'; $XI key Return; sleep 1.5
-$XI type 'big300'; sleep 0.5
-k ctrl+d 1.0
-$XI type "$OUT/dl4"; $XI key Return; sleep 3
-until_ok '[ -e "$OUT/dl4/big300.bin" ]' 60
-sleep 1
-shot s35-300mb-download-done
-check "300 MB download through the UI: same SHA-256" '[ "$(local_sha "$OUT/dl4/big300.bin")" = "$(srv_sha /home/tester/e2e/big300.bin)" ]'
+goto_dir '/home/tester/e2e'
+$XI type 'big64'; sleep 0.4
+k ctrl+d 0.8
+$XI seq type "$OUT/dl4" key Return
+until_ok '[ -e "$OUT/dl4/big64.bin" ]' 40
+until_ok 'grep -aq "files-transfer-done bytes=67108864" "$OUT/app.log"' 10
+shot s35-64mb-download-done
+check "64 MB download through the UI: same SHA-256" '[ "$(local_sha "$OUT/dl4/big64.bin")" = "$(srv_sha /home/tester/e2e/big64.bin)" ]'
 awk '/=== phase 11/{p=1} p' "$OUT/app.log" > "$OUT/phase11.log"
-LINE=$(grep "files-transfer-done bytes=314572800" "$OUT/phase11.log" | tail -1)
+LINE=$(grep "files-transfer-done bytes=67108864" "$OUT/phase11.log" | tail -1)
 if [ -n "$LINE" ]; then
   EL=$(echo "$LINE" | sed 's/.*elapsed_ms=\([0-9]*\).*/\1/'); T=$(echo "$LINE" | awk '{print $NF}')
   RENDERS=$(awk -v t="$T" -v e="$EL" '/PERF files-render/ && $NF >= t - e - 100 && $NF <= t + 100 {n++} END {print n+0}' "$OUT/phase11.log")
-  echo "info: 300 MB download through the UI: ${EL} ms by the engine's clock = $(( 314572800 / 1000 / (EL + 1) )) MB/s; $RENDERS redraws of the pane while it ran ($(( RENDERS * 1000 / (EL + 1) )) per second)"
+  echo "info: 64 MB download through the UI: ${EL} ms by the engine's clock = $(( 67108864 / 1000 / (EL + 1) )) MB/s; $RENDERS redraws of the pane while it ran ($(( RENDERS * 1000 / (EL + 1) )) per second)"
 fi
 else
-  echo "FAIL: no Files pane came up, so the upload and the 300 MB download were not tried"; FAIL=1
+  echo "FAIL: no Files pane came up, so the upload and the 64 MB download were not tried"; FAIL=1
 fi
 # Close the pane with the app: nothing is running, so no question.
 check "no password in the app log (bookmark phase)" '! grep -aq "$PASSWORD" "$OUT/app.log"'
