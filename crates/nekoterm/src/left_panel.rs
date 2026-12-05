@@ -2075,20 +2075,27 @@ pub fn history_toggle(s: RailState) -> RailState {
     files_hide_some(s, place)
 }
 
-/// The running transfers count of the status bar (and the shortcut when History is not drawn):
-/// the file views come up as the Files icon brings them ([`files_show`]: collapsed sides open as
-/// they were, the views in no place join a file place), History the drawn tab. Never hides.
-/// In its own window it stays there (the root brings the window up).
+/// The History shortcut when History is not drawn: the file views come up as the Files icon
+/// brings them ([`files_show`]: collapsed sides open as they were, the views in no place join a
+/// file place), History the drawn tab. Never hides. In its own window it stays there (the root
+/// brings the window up).
 pub fn history_show(s: RailState) -> RailState {
-    let t = View::Transfers;
-    if s.floats.holds(t) || s.is_shown(t) {
+    file_view_show(s, View::Transfers)
+}
+
+/// File view `v` (This computer, Server or History) comes up as the drawn tab of its place, the
+/// file views brought as by the Files icon ([`files_show`]); one shown already, or in its own
+/// window, stays as it is. The status bar's running count brings up the list whose strip shows
+/// a running transfer this way (`transfer_strip::count_list`).
+pub fn file_view_show(s: RailState, v: View) -> RailState {
+    if s.floats.holds(v) || s.is_shown(v) {
         return s;
     }
-    let next = files_show(s, Some(t));
-    if next.is_shown(t) {
+    let next = files_show(s, Some(v));
+    if next.is_shown(v) {
         next
     } else {
-        s.show(s.home(t), PanelMode::alone(t))
+        s.show(s.home(v), PanelMode::alone(v))
     }
 }
 
@@ -2704,6 +2711,20 @@ pub fn strips_for(plan: &DockPlan) -> StripsAt {
         StripsAt::Merged
     } else {
         StripsAt::Each
+    }
+}
+
+/// The one expanded state ("+N more" / "Show less") of the merged strip, whose band holds the
+/// two strips (This computer's and the Server one), each with its own state. `prev` is the
+/// band's state at its last drawing (None: it was not drawn merged). Two that agree are it;
+/// when they differ, the one that changed since (a click, or a strip that folded itself as its
+/// rows shrank) decides, and both follow; a band drawn merged again with the two apart starts
+/// folded.
+pub fn merged_expanded(prev: Option<bool>, local: bool, server: bool) -> bool {
+    if local == server {
+        local
+    } else {
+        prev.is_some_and(|p| !p)
     }
 }
 
@@ -9459,6 +9480,25 @@ mod tests {
         assert!(!bottom_band_at(f32::NAN, 690.0, 38.0, 1000.0, 700.0));
     }
 
+    /// The merged strip has one expanded state: the strip that changed decides and the other
+    /// follows; a band drawn merged again with the two apart starts folded.
+    #[test]
+    fn the_merged_strip_has_one_expanded_state() {
+        // Agreeing: that is it, whatever it was.
+        assert!(merged_expanded(Some(false), true, true));
+        assert!(!merged_expanded(Some(true), false, false));
+        assert!(merged_expanded(None, true, true));
+        // "+N more" clicked in either: both expand.
+        assert!(merged_expanded(Some(false), true, false));
+        assert!(merged_expanded(Some(false), false, true));
+        // "Show less" in either, or one folded itself as its rows shrank: both fold.
+        assert!(!merged_expanded(Some(true), false, true));
+        assert!(!merged_expanded(Some(true), true, false));
+        // Merged again with the two apart (one was expanded while the lists sat apart): folded.
+        assert!(!merged_expanded(None, true, false));
+        assert!(!merged_expanded(None, false, true));
+    }
+
     #[test]
     fn one_strip_runs_under_the_two_lists_only_when_they_sit_side_by_side() {
         use View::LocalFiles;
@@ -9567,6 +9607,55 @@ mod tests {
         assert_eq!(b.arrange(), Arrange::SideBySide);
         assert_eq!(next.sides.left, None);
         assert_eq!(next.sides.right, None);
+
+        // The status bar's running count: Server, a tab behind History along the bottom, comes
+        // up there as the drawn tab (nothing moves to a side).
+        let s = with_bottom(
+            two(Some(PanelMode::BOOKMARKS), None),
+            Some(
+                PanelMode::FILES
+                    .with_tab(Files, Transfers)
+                    .activate(Transfers),
+            ),
+        );
+        let o = file_view_show(s, Files);
+        whole(o);
+        assert!(o.is_shown(Files), "{o:?}");
+        assert_eq!(o.sides.side_of(Files), Some(Side::Bottom));
+        assert_eq!(o.sides.left, Some(PanelMode::BOOKMARKS));
+        // Hidden while last along the bottom: it comes back there.
+        let h = s.hide(Files).hide(Transfers);
+        let o = file_view_show(h, Files);
+        whole(o);
+        assert_eq!(o.sides.side_of(Files), Some(Side::Bottom), "{o:?}");
+    }
+
+    /// Review finding: the status bar's running count brought up History, which hid the list
+    /// whose strip shows the running transfer (History and Server tabs of one place). The count
+    /// brings up that list: here Server is drawn after it.
+    #[test]
+    fn the_running_count_brings_up_the_list_that_shows_the_transfer() {
+        let s = two(
+            Some(PanelMode::BOOKMARKS),
+            Some(
+                PanelMode::FILES
+                    .with_tab(Files, Transfers)
+                    .activate(Transfers),
+            ),
+        );
+        assert!(s.is_shown(Transfers) && !s.is_shown(Files));
+        let o = file_view_show(s, Files);
+        assert!(o.is_shown(Files), "{o:?}");
+        assert!(!o.is_shown(Transfers));
+        assert_eq!(o.sides.left, Some(PanelMode::BOOKMARKS));
+        whole(o);
+        // Shown already: nothing changes; in its own window: stays there.
+        assert_eq!(file_view_show(o, Files), o);
+        let w = s.own_window(Files);
+        assert_eq!(file_view_show(w, Files), w);
+        // This computer the same way.
+        let l = file_view_show(s, View::LocalFiles);
+        assert!(l.is_shown(View::LocalFiles), "{l:?}");
     }
 }
 

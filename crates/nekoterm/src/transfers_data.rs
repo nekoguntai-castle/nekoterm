@@ -1,10 +1,10 @@
-//! The data behind every Transfers surface: the Transfers dialog and the Transfers view of the
-//! left panel each hold one `TransfersData`. It merges the live transfers (SFTP rows of every
-//! open Files view, in-band transfers of every terminal) with the persisted ledger, keeps itself
-//! fresh (a store subscription and a 250 ms tick while something runs), and carries out the
-//! actions a row offers (`transfers_view::row_actions`).
-
-use std::time::Duration;
+//! The data behind History (the Files place's tab, `transfers_panel.rs`): it merges the live
+//! transfers (SFTP rows of every open Files view, in-band transfers of every terminal) with the
+//! persisted ledger and carries out the actions a row offers (`transfers_view::row_actions`).
+//! It keeps itself fresh by change notifications only: a store subscription (the ledger) and the
+//! root's transfers-changed calls (`refresh_live`: a row starts, ends, is paused or cleared, in
+//! any window). Nothing History draws changes on a timer (what runs, whose bytes move, is in the
+//! strips), so it has no clock of its own.
 
 use std::collections::HashSet;
 
@@ -12,7 +12,7 @@ use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{Context, Task, WeakEntity, Window};
 use nekoterm_store::transfer_ledger::MAX_LEDGER_ENTRIES;
-use nekoterm_store::{Store, StoreEvent, TransferLedgerEntry, TransferStatus};
+use nekoterm_store::{Store, StoreEvent, TransferLedgerEntry};
 
 use crate::app::with_store;
 use crate::root::Root;
@@ -20,8 +20,6 @@ use crate::transfers_view::{
     LiveSource, RowAction, TransferSummary, UnifiedTransferRow, has_clearable, merge_unified_rows,
     row_actions, summarize_rows, without_resume_when_pending,
 };
-
-const LIVE_TICK: Duration = Duration::from_millis(250);
 
 pub struct TransfersData {
     root: WeakEntity<Root>,
@@ -37,7 +35,6 @@ pub struct TransfersData {
     load_gen: u64,
     store_sub: Option<(Store, nekoterm_store::settings::SubscriptionId)>,
     _store_task: Option<Task<()>>,
-    _live_tick: Option<Task<()>>,
 }
 
 impl Drop for TransfersData {
@@ -65,7 +62,6 @@ impl TransfersData {
             load_gen: 0,
             store_sub: None,
             _store_task: None,
-            _live_tick: None,
         };
         data.subscribe_store(cx);
         data.set_live_rows(initial_live, cx);
@@ -85,7 +81,6 @@ impl TransfersData {
     pub fn set_live_rows(&mut self, rows: Vec<UnifiedTransferRow>, cx: &mut Context<Self>) {
         self.live_rows = rows;
         self.recompute();
-        self.sync_live_ticker(cx);
         cx.notify();
     }
 
@@ -127,43 +122,7 @@ impl TransfersData {
         self.live_rows = self.collect_live(cx);
         self.pending_resumes = crate::window_hub::pending_resume_ids_across_windows(cx);
         self.recompute();
-        self.sync_live_ticker(cx);
         cx.notify();
-    }
-
-    fn any_running(&self) -> bool {
-        self.live_rows
-            .iter()
-            .any(|r| matches!(r.status, TransferStatus::Active | TransferStatus::Paused))
-    }
-
-    fn sync_live_ticker(&mut self, cx: &mut Context<Self>) {
-        let any_active = self.any_running();
-        if any_active && self._live_tick.is_none() {
-            self._live_tick = Some(cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor().timer(LIVE_TICK).await;
-                    let keep_going = this
-                        .update(cx, |d, cx| {
-                            d.live_rows = d.collect_live(cx);
-                            d.pending_resumes =
-                                crate::window_hub::pending_resume_ids_across_windows(cx);
-                            d.recompute();
-                            cx.notify();
-                            d.any_running()
-                        })
-                        .unwrap_or(false);
-                    if !keep_going {
-                        let _ = this.update(cx, |d, _| {
-                            d._live_tick = None;
-                        });
-                        break;
-                    }
-                }
-            }));
-        } else if !any_active {
-            self._live_tick = None;
-        }
     }
 
     pub fn reload_persisted(&mut self, cx: &mut Context<Self>) {
@@ -187,6 +146,11 @@ impl TransfersData {
                 this.loading = false;
                 if let Some(Ok(rows)) = res {
                     this.persisted_rows = rows;
+                    // The live rows as they are now, not as they were when the load started: a
+                    // transfer that started meanwhile has its ledger row in `rows` and would
+                    // otherwise be shown as an orphan until the next look.
+                    this.live_rows = this.collect_live(cx);
+                    this.pending_resumes = crate::window_hub::pending_resume_ids_across_windows(cx);
                     this.recompute();
                 }
                 cx.notify();
@@ -278,7 +242,7 @@ impl TransfersData {
 }
 
 /// Carry out `action` on the live transfer of `row` (Pause, Resume, Retry, Cancel), wherever the
-/// row is drawn (a Transfers view, a list's strip). False when the row offers no such live action
+/// row is drawn (History, a list's strip). False when the row offers no such live action
 /// or its browser or terminal is gone.
 pub fn perform_live(action: RowAction, row: &UnifiedTransferRow, cx: &mut gpui::App) -> bool {
     match (action, &row.live) {

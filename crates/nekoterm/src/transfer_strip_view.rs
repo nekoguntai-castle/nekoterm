@@ -22,7 +22,8 @@ use nekoterm_store::TransferStatus;
 use crate::files::board::RowState;
 use crate::root::Root;
 use crate::transfer_strip::{
-    Gone, Owner, Placement, STRIP_ROWS, Seen, StripList, StripState, Tracked, is_running, layout,
+    Gone, Owner, Placement, Seen, StripFooter, StripList, StripState, Tracked, expanded_max_h,
+    is_running, keeps_expanded, layout,
 };
 use crate::transfers_view::{
     LiveSource, RowAction, UnifiedTransferRow, action_key, detail_line, panel_detail_line,
@@ -310,33 +311,54 @@ impl StripData {
 pub struct TransferStrip {
     data: Entity<StripData>,
     list: StripList,
-    root: WeakEntity<Root>,
+    /// "+N more" was clicked: every row is drawn (scrolling past `expanded_max_h`) with "Show
+    /// less" below. Back to plain when the list changes or the rows fit in the plain strip
+    /// (`keeps_expanded`), checked whenever the rows change, drawn or not.
+    expanded: bool,
     _sub: Subscription,
 }
 
 impl TransferStrip {
-    pub fn new(
-        data: Entity<StripData>,
-        list: StripList,
-        root: WeakEntity<Root>,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let sub = cx.observe(&data, |_, _, cx| cx.notify());
+    pub fn new(data: Entity<StripData>, list: StripList, cx: &mut Context<Self>) -> Self {
+        let sub = cx.observe(&data, |this, data, cx| {
+            // Here, not only when drawn: a strip that shrank and grew again while not drawn
+            // (its list hidden) must not come back expanded.
+            let n = data
+                .read(cx)
+                .rows_for(this.list, cx.background_executor().now())
+                .len();
+            if !keeps_expanded(n) {
+                this.expanded = false;
+            }
+            cx.notify();
+        });
         TransferStrip {
             data,
             list,
-            root,
+            expanded: false,
             _sub: sub,
         }
     }
 
     /// What the list shows now (the Server list follows the focused terminal); set when the list
-    /// is drawn.
+    /// is drawn. Another list starts plain.
     pub fn set_list(&mut self, list: StripList, cx: &mut Context<Self>) {
         if self.list != list {
             self.list = list;
+            self.expanded = false;
             cx.notify();
         }
+    }
+
+    pub fn set_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {
+        if self.expanded != expanded {
+            self.expanded = expanded;
+            cx.notify();
+        }
+    }
+
+    pub fn expanded(&self) -> bool {
+        self.expanded
     }
 
     fn key(&self) -> &'static str {
@@ -471,16 +493,21 @@ impl TransferStrip {
 }
 
 impl Render for TransferStrip {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = cx.background_executor().now();
         let rows = self.data.read(cx).rows_for(self.list, now);
+        if !keeps_expanded(rows.len()) {
+            // Down to what the plain strip shows: the next burst starts plain (also done when
+            // the rows change, in `new`; this is the fallback).
+            self.expanded = false;
+        }
         let key = self.key();
         if rows.is_empty() {
             // No space at all.
             return div().id("transfer-strip-empty").into_any_element();
         }
         let p = palette::current(cx);
-        let (drawn, more) = layout(rows.len());
+        let (drawn, footer) = layout(rows.len(), self.expanded);
         let mut strip = div()
             .id("transfer-strip")
             .debug_selector(move || format!("transfer-strip-{key}"))
@@ -491,32 +518,48 @@ impl Render for TransferStrip {
             .bg(hsla(p.panel))
             .border_t_1()
             .border_color(hsla(p.border));
-        for (row, live) in rows.iter().take(drawn.min(STRIP_ROWS)) {
-            strip = strip.child(self.render_row(row, *live, &p));
-        }
-        if more > 0 {
-            let root = self.root.clone();
+        let drawn_rows = rows
+            .iter()
+            .take(drawn)
+            .map(|(row, live)| self.render_row(row, *live, &p));
+        if footer == StripFooter::Less {
+            // All of them, scrolling inside a bounded strip so the list above keeps its room.
             strip = strip.child(
                 div()
-                    .id("strip-more")
-                    .debug_selector(move || format!("transfer-strip-more-{key}"))
+                    .id("strip-rows")
                     .w_full()
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .border_t_1()
-                    .border_color(hsla(p.border))
-                    .text_size(px(11.0))
-                    .text_color(hsla(p.accent_fg))
-                    .cursor_pointer()
-                    .tooltip(chrome_tooltip("Open the History window", p))
-                    .on_click(move |_e, window, cx| {
-                        if let Some(r) = root.upgrade() {
-                            r.update(cx, |r, cx| r.open_transfers_window(window, cx));
-                        }
-                    })
-                    .child(format!("+{more} more")),
+                    .max_h(px(expanded_max_h(f32::from(window.viewport_size().height))))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .children(drawn_rows),
             );
+        } else {
+            strip = strip.children(drawn_rows);
         }
+        let (text, tip, expand) = match footer {
+            StripFooter::None => return strip.into_any_element(),
+            StripFooter::More(n) => (format!("+{n} more"), "Show them all here", true),
+            StripFooter::Less => ("Show less".to_string(), "Show the first three only", false),
+        };
+        let hover = p.hover;
+        strip = strip.child(
+            div()
+                .id("strip-more")
+                .debug_selector(move || format!("transfer-strip-more-{key}"))
+                .w_full()
+                .px(px(8.0))
+                .py(px(3.0))
+                .border_t_1()
+                .border_color(hsla(p.border))
+                .text_size(px(11.0))
+                .text_color(hsla(p.accent_fg))
+                .hover(move |s| s.bg(hsla(hover)))
+                .cursor_pointer()
+                .tooltip(chrome_tooltip(tip, p))
+                .on_click(cx.listener(move |this, _e, _w, cx| this.set_expanded(expand, cx)))
+                .child(text),
+        );
         strip.into_any_element()
     }
 }
@@ -596,5 +639,143 @@ mod gpui_tests {
         data.update(cx, |d, cx| d.refresh(cx));
         cx.run_until_parked();
         assert_eq!(notified.get(), 1);
+    }
+
+    /// "+N more" expands the strip in place to all its rows with "Show less" below (there is no
+    /// History window to open any more); "Show less" goes back to three. Once the rows fit in the
+    /// plain strip it is plain again, so a later burst starts collapsed.
+    #[gpui::test]
+    fn more_expands_the_strip_and_show_less_folds_it(cx: &mut TestAppContext) {
+        use std::cell::RefCell;
+        let ids: Rc<RefCell<Vec<String>>> =
+            Rc::new(RefCell::new((0..5).map(|i| format!("sftp:r{i}")).collect()));
+        let src_ids = ids.clone();
+        let source: StripSource = Rc::new(move |_, _| {
+            Some(StripLook {
+                rows: src_ids
+                    .borrow()
+                    .iter()
+                    .map(|id| {
+                        let mut r = row(TransferStatus::Active);
+                        r.id = id.clone();
+                        StripRow {
+                            row: r,
+                            place: Placement {
+                                route: StripRoute::Local,
+                                runner: Some(1),
+                            },
+                            owner: Owner::Browser(1),
+                        }
+                    })
+                    .collect(),
+                alive: Default::default(),
+            })
+        });
+        let data = cx.new(|_| StripData::new(source));
+        let d = data.clone();
+        let (strip, cx): (_, &mut gpui::VisualTestContext) =
+            cx.add_window_view(move |_, cx| TransferStrip::new(d, StripList::Local, cx));
+        cx.simulate_resize(gpui::size(px(400.0), px(600.0)));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            data.update(cx, |d, cx| d.refresh(cx));
+            cx.run_until_parked();
+            cx.update(|w, _| w.refresh());
+            cx.run_until_parked();
+        };
+        // What the strip draws, by the rule its render uses (the test context keeps the bounds
+        // of elements drawn in earlier frames, so a row no longer drawn cannot be seen missing).
+        let shown = |cx: &mut gpui::VisualTestContext| {
+            strip.read_with(cx, |s, cx| {
+                let now = cx.background_executor().now();
+                layout(s.data.read(cx).rows_for(s.list, now).len(), s.expanded)
+            })
+        };
+        draw(cx);
+        assert_eq!(
+            shown(cx),
+            (3, StripFooter::More(2)),
+            "three rows and a count"
+        );
+        assert!(cx.debug_bounds("strip-row-sftp:r0").is_some());
+        let more = cx
+            .debug_bounds("transfer-strip-more-local")
+            .expect("+2 more laid out");
+        cx.simulate_click(more.center(), gpui::Modifiers::none());
+        draw(cx);
+        assert!(strip.read_with(cx, |s, _| s.expanded()));
+        assert_eq!(shown(cx), (5, StripFooter::Less), "all five once expanded");
+        assert!(cx.debug_bounds("strip-row-sftp:r4").is_some());
+        let less = cx
+            .debug_bounds("transfer-strip-more-local")
+            .expect("Show less laid out");
+        cx.simulate_click(less.center(), gpui::Modifiers::none());
+        draw(cx);
+        assert!(!strip.read_with(cx, |s, _| s.expanded()));
+        assert_eq!(shown(cx), (3, StripFooter::More(2)));
+
+        // Expanded, then the rows shrink to three: plain again; a new burst starts collapsed.
+        strip.update(cx, |s, cx| s.set_expanded(true, cx));
+        ids.borrow_mut().truncate(3);
+        draw(cx);
+        assert!(!strip.read_with(cx, |s, _| s.expanded()));
+        assert_eq!(shown(cx), (3, StripFooter::None));
+        ids.borrow_mut()
+            .extend((6..9).map(|i| format!("sftp:r{i}")));
+        draw(cx);
+        assert_eq!(shown(cx), (3, StripFooter::More(3)));
+    }
+
+    /// Review finding: the strip went back to plain only when drawn, so one that shrank and
+    /// grew again while its list was hidden came back expanded. The rows' change resets it,
+    /// drawn or not (no window here: the strip is never drawn).
+    #[gpui::test]
+    fn a_strip_that_shrinks_unseen_is_plain_when_it_grows_again(cx: &mut TestAppContext) {
+        use std::cell::RefCell;
+        let ids: Rc<RefCell<Vec<String>>> =
+            Rc::new(RefCell::new((0..5).map(|i| format!("sftp:u{i}")).collect()));
+        let src_ids = ids.clone();
+        let source: StripSource = Rc::new(move |_, _| {
+            Some(StripLook {
+                rows: src_ids
+                    .borrow()
+                    .iter()
+                    .map(|id| {
+                        let mut r = row(TransferStatus::Active);
+                        r.id = id.clone();
+                        StripRow {
+                            row: r,
+                            place: Placement {
+                                route: StripRoute::Local,
+                                runner: Some(1),
+                            },
+                            owner: Owner::Browser(1),
+                        }
+                    })
+                    .collect(),
+                alive: Default::default(),
+            })
+        });
+        let data = cx.new(|_| StripData::new(source));
+        let d = data.clone();
+        let strip = cx.new(move |cx| TransferStrip::new(d, StripList::Local, cx));
+        data.update(cx, |d, cx| d.refresh(cx));
+        cx.run_until_parked();
+        strip.update(cx, |s, cx| s.set_expanded(true, cx));
+        assert!(strip.read_with(cx, |s, _| s.expanded()));
+        ids.borrow_mut().truncate(2);
+        data.update(cx, |d, cx| d.refresh(cx));
+        cx.run_until_parked();
+        assert!(
+            !strip.read_with(cx, |s, _| s.expanded()),
+            "reset without a draw"
+        );
+        ids.borrow_mut()
+            .extend((5..9).map(|i| format!("sftp:u{i}")));
+        data.update(cx, |d, cx| d.refresh(cx));
+        cx.run_until_parked();
+        assert!(
+            !strip.read_with(cx, |s, _| s.expanded()),
+            "a new burst starts plain"
+        );
     }
 }
