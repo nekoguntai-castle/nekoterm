@@ -5,11 +5,12 @@ on:
   # (including e2e) on the exact combined tree, and the nightly schedule below
   # re-runs the full suite on main.
   push:
-    branches: ['forgejo-mq/*']
-  # Affected e2e groups run on pull requests as well as forgejo-mq/*, schedule, and
-  # workflow_dispatch because forgejo-mq fast-paths up-to-date PRs without creating a
-  # forgejo-mq/* branch. Default pull_request types only (do not add `labeled`:
-  # forgejo-mq toggles mq/* labels on PRs, which would otherwise trigger spurious CI runs).
+    branches: ['forgejo-mq/**']
+  # Affected e2e groups run on pull requests as well as forgejo-mq/** (single-PR and
+  # batched forgejo-mq/batch/<id> branches), schedule, and workflow_dispatch because
+  # forgejo-mq fast-paths up-to-date PRs without creating a forgejo-mq/** branch. Default
+  # pull_request types only (do not add `labeled`: forgejo-mq toggles mq/* labels on PRs,
+  # which would otherwise trigger spurious CI runs).
   pull_request:
   schedule:
     # Nightly full run on main (including all e2e groups) at 00:00 HST / 10:00 UTC.
@@ -43,10 +44,11 @@ env:
 
 jobs:
   # Path-based filter and event policy: skips unaffected jobs on pull requests and merge-queue
-  # branches (`forgejo-mq/*`) while keeping passing status checks for branch protection. Affected
-  # `e2e` groups run on pull requests (as well as `forgejo-mq/*`, `schedule`, and
-  # `workflow_dispatch`) because `forgejo-mq` fast-paths up-to-date PRs without creating a
-  # `forgejo-mq/*` branch. Nightly schedules and manual runs always run the full suite.
+  # branches (`forgejo-mq/**`, including batched `forgejo-mq/batch/<id>` branches) while keeping
+  # passing status checks for branch protection. Affected `e2e` groups run on pull requests (as
+  # well as `forgejo-mq/**`, `schedule`, and `workflow_dispatch`) because `forgejo-mq` fast-paths
+  # up-to-date PRs without creating a `forgejo-mq/**` branch. Nightly schedules and manual runs
+  # always run the full suite.
   changes:
     name: changes
     runs-on: ubuntu-latest
@@ -84,6 +86,7 @@ jobs:
           bash scripts/ci/test-run-test-bins-parallel.sh
           bash scripts/ci/test-seed-features-match.sh
           bash scripts/ci/test-prune-target-cache.sh
+          bash scripts/ci/test-setup-ci-build-env.sh
           bash scripts/ci/e2e-run.sh check
           python3 scripts/ci/test-xwd2png.py
           python3 scripts/ci/test-xinput.py
@@ -188,6 +191,13 @@ jobs:
       - name: Restore third_party mtimes
         run: bash scripts/ci/restore-third-party-mtime.sh restore target
 
+      - name: Configure CI build environment
+        env:
+          SCCACHE_WEBDAV_ENDPOINT: ${{ vars.SCCACHE_WEBDAV_ENDPOINT }}
+          SCCACHE_WEBDAV_USERNAME: ${{ secrets.SCCACHE_WEBDAV_USERNAME }}
+          SCCACHE_WEBDAV_PASSWORD: ${{ secrets.SCCACHE_WEBDAV_PASSWORD }}
+        run: bash scripts/ci/setup-ci-build-env.sh --linker=none
+
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
@@ -205,6 +215,13 @@ jobs:
             target
           key: ${{ steps.cache.outputs.cache-primary-key }}
 
+      - name: Show sccache stats
+        if: always()
+        run: |
+          if [ "${RUSTC_WRAPPER:-}" = "sccache" ]; then
+            sccache --stop-server </dev/null || true
+          fi
+
   build:
     name: build
     needs: changes
@@ -213,8 +230,6 @@ jobs:
     container:
       image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:4a08a55df87c1d627642c46606da188a4e16c39ff4ee789fbf5ac93ae01c42a2
     timeout-minutes: 30
-    env:
-      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - name: Checkout
         uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
@@ -243,6 +258,13 @@ jobs:
 
       - name: Restore third_party mtimes
         run: bash scripts/ci/restore-third-party-mtime.sh restore target
+
+      - name: Configure CI build environment
+        env:
+          SCCACHE_WEBDAV_ENDPOINT: ${{ vars.SCCACHE_WEBDAV_ENDPOINT }}
+          SCCACHE_WEBDAV_USERNAME: ${{ secrets.SCCACHE_WEBDAV_USERNAME }}
+          SCCACHE_WEBDAV_PASSWORD: ${{ secrets.SCCACHE_WEBDAV_PASSWORD }}
+        run: bash scripts/ci/setup-ci-build-env.sh --linker=fast
 
       - name: Build GUI binary
         run: cargo build --profile ci-test -p nekoterm --features test-hooks
@@ -292,6 +314,13 @@ jobs:
             target
           key: ${{ steps.cache.outputs.cache-primary-key }}
 
+      - name: Show sccache stats
+        if: always()
+        run: |
+          if [ "${RUSTC_WRAPPER:-}" = "sccache" ]; then
+            sccache --stop-server </dev/null || true
+          fi
+
   build-update-hooks:
     name: build-update-hooks
     needs: changes
@@ -301,7 +330,6 @@ jobs:
       image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:4a08a55df87c1d627642c46606da188a4e16c39ff4ee789fbf5ac93ae01c42a2
     timeout-minutes: 30
     env:
-      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
       NEKOTERM_HOOKS_TARGET: target-update-hooks
       NEKOTERM_TEST_PROFILE: ci-test
     steps:
@@ -332,6 +360,13 @@ jobs:
 
       - name: Restore third_party mtimes
         run: bash scripts/ci/restore-third-party-mtime.sh restore target-update-hooks
+
+      - name: Configure CI build environment
+        env:
+          SCCACHE_WEBDAV_ENDPOINT: ${{ vars.SCCACHE_WEBDAV_ENDPOINT }}
+          SCCACHE_WEBDAV_USERNAME: ${{ secrets.SCCACHE_WEBDAV_USERNAME }}
+          SCCACHE_WEBDAV_PASSWORD: ${{ secrets.SCCACHE_WEBDAV_PASSWORD }}
+        run: bash scripts/ci/setup-ci-build-env.sh --linker=fast
 
       - name: Run update-hooks tests
         run: scripts/test-update-hooks.sh
@@ -392,6 +427,13 @@ jobs:
             target-update-hooks
           key: ${{ steps.cache-hooks.outputs.cache-primary-key }}
 
+      - name: Show sccache stats
+        if: always()
+        run: |
+          if [ "${RUSTC_WRAPPER:-}" = "sccache" ]; then
+            sccache --stop-server </dev/null || true
+          fi
+
   test:
     name: test
     needs: changes
@@ -401,7 +443,6 @@ jobs:
       image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:4a08a55df87c1d627642c46606da188a4e16c39ff4ee789fbf5ac93ae01c42a2
     timeout-minutes: 45
     env:
-      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
       NEKOTERM_TEST_PROFILE: ci-unit
     steps:
       - name: Checkout
@@ -431,6 +472,13 @@ jobs:
 
       - name: Restore third_party mtimes
         run: bash scripts/ci/restore-third-party-mtime.sh restore target
+
+      - name: Configure CI build environment
+        env:
+          SCCACHE_WEBDAV_ENDPOINT: ${{ vars.SCCACHE_WEBDAV_ENDPOINT }}
+          SCCACHE_WEBDAV_USERNAME: ${{ secrets.SCCACHE_WEBDAV_USERNAME }}
+          SCCACHE_WEBDAV_PASSWORD: ${{ secrets.SCCACHE_WEBDAV_PASSWORD }}
+        run: bash scripts/ci/setup-ci-build-env.sh --linker=fast
 
       # Pre-compile workspace tests with full CPU, then run test binaries in parallel.
       - name: Compile workspace tests
@@ -487,6 +535,14 @@ jobs:
             /usr/local/cargo/git
             target
           key: ${{ steps.cache.outputs.cache-primary-key }}
+
+      - name: Show sccache stats
+        if: always()
+        run: |
+          if [ "${RUSTC_WRAPPER:-}" = "sccache" ]; then
+            sccache --stop-server </dev/null || true
+          fi
+
   # Compile-checks and lints the whole workspace for Windows on ARM64 and x64
   # from Linux (scripts/ci/cross-windows.sh: cargo-xwin, clang, lld-link).
   # Nothing here runs a Windows binary. Uses the pre-baked Debian 13 + LLVM 19 +
@@ -669,8 +725,6 @@ jobs:
     container:
       image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:4a08a55df87c1d627642c46606da188a4e16c39ff4ee789fbf5ac93ae01c42a2
     timeout-minutes: 45
-    env:
-      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - name: Checkout
         uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
@@ -705,6 +759,14 @@ jobs:
       - name: Restore third_party mtimes
         if: hashFiles('crates/nekoterm-core/tests/fixture/fixture.sh') != ''
         run: bash scripts/ci/restore-third-party-mtime.sh restore target
+
+      - name: Configure CI build environment
+        if: hashFiles('crates/nekoterm-core/tests/fixture/fixture.sh') != ''
+        env:
+          SCCACHE_WEBDAV_ENDPOINT: ${{ vars.SCCACHE_WEBDAV_ENDPOINT }}
+          SCCACHE_WEBDAV_USERNAME: ${{ secrets.SCCACHE_WEBDAV_USERNAME }}
+          SCCACHE_WEBDAV_PASSWORD: ${{ secrets.SCCACHE_WEBDAV_PASSWORD }}
+        run: bash scripts/ci/setup-ci-build-env.sh --linker=fast
 
       # Build nekoterm-core once with --all-features for every Docker test target so
       # ssh-tests.sh, telnet-tests.sh and inband-tests.sh never recompile or contend on
@@ -806,14 +868,21 @@ jobs:
             target
           key: ${{ steps.cache.outputs.cache-primary-key }}
 
+      - name: Show sccache stats
+        if: always()
+        run: |
+          if [ "${RUSTC_WRAPPER:-}" = "sccache" ]; then
+            sccache --stop-server </dev/null || true
+          fi
+
   # Every scripts/e2e*.sh: the real app under Xvfb + software Vulkan, driven by synthetic input.
   # Which script runs in which group: scripts/ci/e2e-groups.txt (a new script is one line there; the
   # job fails if a script is listed nowhere). scripts/ci/e2e-run.sh fails a script that exits
   # non-zero, prints a FAIL or skip line, or reports no checks at all.
   #
-  # Runs affected groups on pull requests and merge-queue branches (`forgejo-mq/*`), and all
+  # Runs affected groups on pull requests and merge-queue branches (`forgejo-mq/**`), and all
   # groups on manual dispatches and the nightly main schedule (pull requests run affected `e2e`
-  # groups because `forgejo-mq` fast-paths up-to-date PRs without creating a `forgejo-mq/*`
+  # groups because `forgejo-mq` fast-paths up-to-date PRs without creating a `forgejo-mq/**`
   # branch). Uses the pre-baked Debian 13 image (nekoterm-ci-linux) and downloads the binaries
   # built once by `build` — no apt-get, no target cache restore, and no duplicate builds. On
   # failure the screenshots and logs are uploaded.
@@ -836,7 +905,6 @@ jobs:
       E2E_FIXTURES: ${{ matrix.fixtures }}
       NEKOTERM_CI_MATRIX: ${{ matrix.group }}
       E2E_JOBS: "5"
-      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - name: Check if group is affected
         id: gate
@@ -915,8 +983,8 @@ jobs:
           if-no-files-found: warn
 
   # Dedicated `gui` E2E group (no Docker fixtures). Runs when affected on pull requests and
-  # `forgejo-mq/*` branches (because `forgejo-mq` fast-paths up-to-date PRs without creating a
-  # `forgejo-mq/*` branch), and unconditionally on `schedule` and `workflow_dispatch`.
+  # `forgejo-mq/**` branches (because `forgejo-mq` fast-paths up-to-date PRs without creating a
+  # `forgejo-mq/**` branch), and unconditionally on `schedule` and `workflow_dispatch`.
   e2e-gui:
     name: e2e (gui)
     needs: [changes, build, build-update-hooks]
@@ -929,7 +997,6 @@ jobs:
       E2E_FIXTURES: "0"
       NEKOTERM_CI_MATRIX: "gui"
       E2E_JOBS: "5"
-      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - name: Checkout
         uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1

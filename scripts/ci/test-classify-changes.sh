@@ -130,6 +130,8 @@ check_case "test-cache-keys-match.sh -> all true" "ALL" $'scripts/ci/test-cache-
 check_case "run-test-bins-parallel.sh -> all true" "ALL" $'scripts/ci/run-test-bins-parallel.sh\n'
 check_case "test-run-test-bins-parallel.sh -> all true" "ALL" $'scripts/ci/test-run-test-bins-parallel.sh\n'
 check_case "test-seed-features-match.sh -> all true" "ALL" $'scripts/ci/test-seed-features-match.sh\n'
+check_case "setup-ci-build-env.sh -> all true" "ALL" $'scripts/ci/setup-ci-build-env.sh\n'
+check_case "test-setup-ci-build-env.sh -> all true" "ALL" $'scripts/ci/test-setup-ci-build-env.sh\n'
 check_case "core crate -> all job flags" "$CORE_SET" $'crates/nekoterm-core/src/lib.rs\n'
 check_case "Cargo.lock -> all job flags" "$CORE_SET" $'Cargo.lock\n'
 check_case "Cargo.lock + e2e-paths.sh -> all true" "ALL" $'Cargo.lock\nscripts/e2e-paths.sh\n'
@@ -188,6 +190,14 @@ check_policy_case "policy: mq push + UI file -> run all e2e" "push" "refs/heads/
   $'crates/nekoterm/src/app.rs\n'
 
 check_policy_case "policy: mq push + core update -> run e2e_gui only" "push" "refs/heads/forgejo-mq/108" \
+  "lint,rust_test,need_gui_bin,cross_windows,e2e_gui,run_e2e,need_gui_artifact" \
+  $'crates/nekoterm-core/src/update/mod.rs\n'
+
+check_policy_case "policy: mq batch push + UI file -> run all e2e" "push" "refs/heads/forgejo-mq/batch/1" \
+  "lint,rust_test,need_gui_bin,cross_windows,selftest,e2e_gui,e2e_ssh1,e2e_ssh2,e2e_mixed,run_e2e,need_gui_artifact" \
+  $'crates/nekoterm/src/app.rs\n'
+
+check_policy_case "policy: mq batch push + core update -> run e2e_gui only" "push" "refs/heads/forgejo-mq/batch/1" \
   "lint,rust_test,need_gui_bin,cross_windows,e2e_gui,run_e2e,need_gui_artifact" \
   $'crates/nekoterm-core/src/update/mod.rs\n'
 

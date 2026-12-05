@@ -8,6 +8,12 @@
 #     -f scripts/ci/images/nekoterm-ci-linux.Dockerfile .
 #   docker push <registry>/nekoguntai-castle/nekoterm-ci-linux:rust-1.98.1
 #   docker buildx imagetools inspect <registry>/nekoguntai-castle/nekoterm-ci-linux:rust-1.98.1 --format '{{.Manifest.Digest}}'
+#
+# Note: when updating the pinned image digest in .forgejo/workflows/ci.yml and
+# .forgejo/workflows/cache-warm.yml to an image that adds `mold`, bump the 4 linker-using
+# cache key versions (`build`, `update-hooks`, `test`, `ssh`) in lockstep across both
+# workflows. Cargo hashes RUSTFLAGS into dependency fingerprints, so an unbumped exact
+# cache hit on older `lld` caches would recompile dependencies on every PR without re-saving.
 FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
 ARG RUST_VERSION=1.98.1
@@ -20,7 +26,7 @@ RUN set -eux; \
     apt-get update -qq; \
     apt-get install -y -qq --no-install-recommends \
       nodejs git ca-certificates curl zstd \
-      build-essential pkg-config lld \
+      build-essential pkg-config lld mold \
       libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
       libwayland-dev libfontconfig-dev libvulkan1 libssl-dev \
       dbus-daemon python3 python3-dbus python3-gi openssl \
@@ -39,6 +45,7 @@ RUN set -eux; \
     cargo clippy --version; \
     cargo fmt --version; \
     ld.lld --version; \
+    mold --version; \
     docker --version; \
     python3 -c 'import PIL, dbus, gi; print("python deps ok")'; \
     chmod -R a+rX "${RUSTUP_HOME}" "${CARGO_HOME}"
@@ -61,6 +68,20 @@ RUN set -eux; \
     rm -f /tmp/pwsh.tar.gz; \
     pwsh -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'
 
+ARG SCCACHE_VERSION=0.21.0
+ARG SCCACHE_SHA256=178e37c0b0d48f8f95f72b6ea9e1f2c1327be93822dc98de36d25c851dc65c80
+RUN set -eux; \
+    [ "$(uname -m)" = x86_64 ]; \
+    curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 \
+      -o /tmp/sccache.tar.gz \
+      "https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VERSION}/sccache-v${SCCACHE_VERSION}-x86_64-unknown-linux-musl.tar.gz"; \
+    echo "${SCCACHE_SHA256}  /tmp/sccache.tar.gz" | sha256sum -c -; \
+    tar --no-same-owner --strip-components=1 -xzf /tmp/sccache.tar.gz \
+      -C /usr/local/bin "sccache-v${SCCACHE_VERSION}-x86_64-unknown-linux-musl/sccache"; \
+    chmod a+rx /usr/local/bin/sccache; \
+    rm -f /tmp/sccache.tar.gz; \
+    sccache --version
+
 LABEL org.opencontainers.image.title="nekoterm-ci-linux" \
-      org.opencontainers.image.description="Debian 13 CI image for NekoTerm (Rust ${RUST_VERSION}, lld, GUI/Vulkan/D-Bus/Docker test deps)" \
+      org.opencontainers.image.description="Debian 13 CI image for NekoTerm (Rust ${RUST_VERSION}, mold, lld, sccache ${SCCACHE_VERSION}, GUI/Vulkan/D-Bus/Docker test deps)" \
       org.opencontainers.image.version="${RUST_VERSION}"

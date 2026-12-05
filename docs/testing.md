@@ -83,9 +83,10 @@ and for the end-to-end script `NEKOTERM_UPDATE_TEST_TARGET`, `NEKOTERM_UPDATE_TE
 ## CI
 
 Forgejo Actions (`.forgejo/workflows/ci.yml`) runs on pull requests, pushes to merge-queue
-branches (`forgejo-mq/*`), a nightly `schedule` on `main`, and manual `workflow_dispatch`. A
+branches (`forgejo-mq/**`, covering both single-PR and batched `forgejo-mq/batch/<id>` branches),
+a nightly `schedule` on `main`, and manual `workflow_dispatch`. A
 `changes` job runs `scripts/ci/classify-changes.sh` (with `CI_APPLY_EVENT_POLICY=1`) on pull
-requests and `forgejo-mq/*` pushes so only the jobs affected by the changed paths run (nightly
+requests and `forgejo-mq/**` pushes so only the jobs affected by the changed paths run (nightly
 schedules and manual runs always run the full suite): `lint`
 (format check and clippy), `build` (GUI binary compiled under `[profile.ci-test]` with
 dependencies at `-O2` and workspace crates at `-O1`, and, when `e2e` runs, the UI-free
@@ -112,8 +113,8 @@ only for `docker`), restore caches with `actions/cache/restore`, prune final exe
 throwaway output dirs with `scripts/ci/prune-target-cache.sh` (keeping libraries, metadata,
 unchanged core/store test binaries, and `.ci-tree-stamp-*` stamps), and only write on a cache miss
 outside ephemeral merge-queue branches (`!startsWith(github.ref, 'refs/heads/forgejo-mq/')`) via
-`actions/cache/save`. Affected `e2e` groups run on pull requests as well as `forgejo-mq/*` branches
-(because `forgejo-mq` fast-paths up-to-date PRs without creating a `forgejo-mq/*` branch, so
+`actions/cache/save`. Affected `e2e` groups run on pull requests as well as `forgejo-mq/**` branches
+(because `forgejo-mq` fast-paths up-to-date PRs without creating a `forgejo-mq/**` branch, so
 up-to-date PRs merged via the fast-path remain gated by `e2e`), with full unfiltered `e2e` on
 nightly `schedule` and manual `workflow_dispatch`. (`labeled` events remain omitted from
 `on.pull_request` so `forgejo-mq`'s `mq/*` label updates do not re-trigger PR runs.) The toolchain is pinned in `rust-toolchain.toml`; helper scripts
@@ -121,19 +122,24 @@ live in `scripts/ci/`, including `scripts/ci/restore-third-party-mtime.sh`, a tw
 (`restore` before Cargo, `stamp` after Cargo succeeds) that restores fixed past mtimes
 (`2020-01-01T00:00:00Z`) on unchanged `third_party/*` crates as well as `crates/nekoterm-store` and
 `crates/nekoterm-core` when the target cache's tree stamp matches so Cargo skips rebuilding
-unchanged dependencies after checkout. A companion workflow (`.forgejo/workflows/cache-warm.yml`,
+unchanged dependencies after checkout, and `scripts/ci/setup-ci-build-env.sh`, which configures
+each Linux Rust build job:
+- **Fast linker selection** (`--linker=fast`): selects `mold` (`-C link-arg=-fuse-ld=mold`) automatically once the rebuilt `nekoterm-ci-linux` image is published, falling back to `lld` (`-C link-arg=-fuse-ld=lld`) when `mold` is not installed (`lint` uses `--linker=none`). Note: the follow-up PR that pins the rebuilt `nekoterm-ci-linux` image digest with `mold` must bump the 4 linker-using cache key versions (`build`, `update-hooks`, `test`, `ssh`) in lockstep in both `.forgejo/workflows/ci.yml` and `.forgejo/workflows/cache-warm.yml`, because Cargo hashes `RUSTFLAGS` into dependency fingerprints and an unbumped exact hit on old `lld` caches would recompile dependencies on every PR without re-saving.
+- **Optional shared `sccache` WebDAV cache**: when `vars.SCCACHE_WEBDAV_ENDPOINT` is configured (with optional `secrets.SCCACHE_WEBDAV_USERNAME` and `secrets.SCCACHE_WEBDAV_PASSWORD`, scoped only to the `Configure CI build environment` step so subsequent build/test processes never receive the credentials) and `sccache` is installed in the image, starts the `sccache` server and exports `RUSTC_WRAPPER=sccache`, `SCCACHE_IDLE_TIMEOUT=0`, and `SCCACHE_IGNORE_SERVER_IO_ERROR=1` (never writing credentials to `$GITHUB_ENV` or logs), stopping the server and printing hit-rate stats via `sccache --stop-server` at job end. If the endpoint is unset, `sccache` is absent, or `sccache --start-server` fails, the helper logs a notice/warning and continues cleanly without `sccache`.
+
+A companion workflow (`.forgejo/workflows/cache-warm.yml`,
 kept in sync with `ci.yml` by `scripts/ci/test-cache-keys-match.sh`) runs 6 compile-only warm jobs
 (`warm-lint`, `warm-build`, `warm-build-update-hooks`, `warm-test`, `warm-docker`,
 `warm-cross-windows`) on
 `main` pushes that touch `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `third_party/*`,
 `crates/nekoterm-core`, `crates/nekoterm-store`, Windows SDK
 inputs (`scripts/ci/setup-xwin.sh`, `scripts/ci/xwin-sysroot.sha256`), or `cache-warm.yml` itself
-so subsequent PRs land on warm caches.
+so subsequent PRs land on warm caches (and warm the shared `sccache` backend when enabled).
 
 ### End-to-end scripts in CI
 
 Every `scripts/e2e*.sh` runs in the `e2e` / `e2e (gui)` jobs for affected groups on pull requests
-and merge-queue branches (`forgejo-mq/*`) — ensuring up-to-date PRs merged via `forgejo-mq`'s
+and merge-queue branches (`forgejo-mq/**`) — ensuring up-to-date PRs merged via `forgejo-mq`'s
 fast-path are still gated by `e2e` — and unconditionally (full unfiltered `e2e`) on the nightly
 `main` schedule and manual `workflow_dispatch`. The job is a matrix of groups; which script belongs to which
 group is `scripts/ci/e2e-groups.txt`:
