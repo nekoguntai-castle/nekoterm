@@ -607,10 +607,13 @@ impl Root {
                 left_panel::QuickBack::Empty
             };
         }
+        // File views this takes off the sides are remembered where they were, for the Files
+        // icon to bring back (`LastSides::moved`).
+        let before = self.panel.sides;
         self.panel.sides = sides;
         self.panel_saved = saved;
         self.sync_widths(true, window, cx);
-        self.view_last = self.view_last.record(sides);
+        self.view_last = self.view_last.moved(before, sides, self.panel.floats);
         // A view that comes onto a side leaves its own window: never in both places. The
         // app-wide list changes first, so the panel save below (which leaves the views in windows
         // off the sides) keeps the view just docked.
@@ -688,8 +691,13 @@ impl Root {
         if let Some((side, mode)) =
             left_panel::with_bookmarks(self.panel.sides, self.view_last.get(View::Bookmarks))
         {
-            // For now only: the user's saved choice (`panel_saved`) is not touched.
+            // For now only: the user's saved choice (`panel_saved`) is not touched. A file
+            // place that gives way to the list is remembered for the Files icon.
+            let before = self.panel.sides;
             self.panel.sides = self.panel.sides.put(side, mode);
+            self.view_last = self
+                .view_last
+                .moved(before, self.panel.sides, self.panel.floats);
             self.sync_widths(true, window, cx);
             if !self.sidebar_visible {
                 self.set_sidebar_visible(true, window, cx);
@@ -892,6 +900,7 @@ impl Root {
     /// side, or sidebar visibility preferences and without stealing keyboard focus from the active
     /// terminal.
     pub(super) fn reveal_dock_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let before = self.panel.sides;
         let (next_panel, prefer_bookmarks, opened_sidebar) = left_panel::reveal_dock_files_state(
             self.panel,
             self.view_last.get(View::Files),
@@ -899,6 +908,11 @@ impl Root {
             self.files_reveal_opened_sidebar,
         );
         self.panel = next_panel;
+        // Recorded like any other change of the sides, so Server is never remembered hidden while
+        // it is docked.
+        self.view_last = self
+            .view_last
+            .moved(before, self.panel.sides, self.panel.floats);
         self.sync_widths(true, window, cx);
         self.prefer_bookmarks = prefer_bookmarks;
         if opened_sidebar != self.files_reveal_opened_sidebar {
