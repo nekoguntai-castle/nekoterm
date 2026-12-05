@@ -5,23 +5,45 @@ section of its own version in a "What's new" tab, once, the first time it runs a
 and the notes of a release are taken from the same section. One heading per version, `## ` and
 the version exactly as `nekoterm --version` prints it; plain lines and `- ` bullets only.
 
-## 0.1.0-rc.8
+## 0.1.0-rc.9
 
-Left panel and files
-- An icon rail at the left edge of the window switches the left panel between Bookmarks, Files, Recent, Transfers and Quick commands. Click a view to show it alone; Ctrl+click stacks a second view under the first. The rail stays visible when the panel is collapsed.
-- Transfers is now a left-panel view with running and recent transfers, and a badge on its icon counts running transfers. "Open in window" still opens the full Transfers window.
-- Drag files from the Files view onto a terminal pane. Local files work like a drop from Explorer. Server files dropped on an SSH terminal of the same host paste their paths.
-- The docked remote browser can follow the active SSH terminal's folder ("Follow terminal folder" in its menu, off by default), or jump there once with "Go to terminal folder".
-- A drop on a terminal pane makes it the active pane, so typing goes there.
-- The Files button is gone from the tab bar. Open files from the rail's Files icon, Ctrl+Shift+Y, the palette, or the pane and bookmark menus.
+0.1.0-rc.8 was never published, so this section covers everything since 0.1.0-rc.7.
+
+Panels and views
+- A toolbar of view icons (Bookmarks, Files, Recent, Quick commands) sits at the window's left edge. It can be attached to any edge of the window or float in a small window of its own. Icons only by default; Settings > Window can show their names.
+- Views dock on the left side, the right side, or along the bottom of the window. Drag an icon or a panel tab to where you want it: the outer edge of a side adds it alongside, the upper or lower quarter of a view stacks it above or below, the left or right quarter puts it beside, and the middle makes it a tab (file views together, Bookmarks with Recent) or puts it in that view's place. Each view can also go to a window of its own.
+- The Files icon holds three tabs: This computer, Server and History. Any of them can be dragged out to stand alone.
+- The Server view follows the focused terminal, and each terminal keeps its own place in it (folder, scroll, selection, filter).
+- The Files button is gone from the tab bar. Open files from the Files icon, Ctrl+Shift+Y, the palette, or the pane and bookmark menus.
+
+Files and transfers
+- A running transfer shows in a strip under the file list its files go to: the list you dropped on, the list whose Upload or Download button you pressed, or the Server list of the terminal a file was dropped on. When This computer and Server sit side by side, one strip runs under both. A finished transfer leaves the strip after 5 seconds; a failed one stays until you close it.
+- History lists finished, failed, cancelled and interrupted transfers, with Retry, Resume, Show in folder, filters by outcome and the whole list 50 at a time. The separate Transfers window is gone.
+- The status bar's transfer count brings up the list that holds a running transfer. A badge on the Files icon counts running transfers and turns red when one of another terminal failed.
+- Drag files from This computer or Server onto a terminal pane. Local files work like a drop from Explorer; server files dropped on an SSH terminal of the same host paste their paths. A drop on a pane makes it the active pane.
+- The Server view can follow the terminal's folder ("Follow terminal folder", off by default), or jump there once with "Go to terminal folder".
+- A transfer that waits for an answer nobody can give now says so, Skipped is shown as an outcome, and a resumed transfer says it resumed. A retried transfer gets its retry budget back once it makes real progress.
 
 Settings and look
-- Settings is split into 13 shorter pages by topic, such as Appearance, Background, Terminal, Shell and Window.
-- The Settings dialog can be resized from its right and bottom edges, remembers its size, and is larger by default. The first window opens at three quarters of the screen.
-- Theme colour edits show on the active terminal while you type them.
+- Settings is split into 13 shorter pages by topic. The dialog can be resized, remembers its size, and is larger by default; the first window opens at three quarters of the screen.
+- Settings shows when a value you set is not the one in force, and why, and where saved passwords are kept.
+- Theme colour edits show on the terminal while you type them.
 - The sidebar, tabs and toolbar can be see-through, with an opacity of their own (Background page).
+- Status that lasts (such as a lost connection) stays visible instead of flashing past as a toast.
+
+Sessions and connections
+- Restore last session reopens every window, not just the first.
+- SSH tabs to the same host share one connection in one consistent way; port forwards stay with the tab that asked for them, and the shared chip explains what is shared.
+- An SSH, RDP or stream tab whose connection went down behaves the same way in every case and says what happened.
+- Broadcast typing says why it stopped whenever it stops.
+- Edited RDP, VNC and stream bookmarks reconnect to the edited host.
+- An editor that went stale warns you and saves only what you changed.
 
 Fixes
+- The AI API key is no longer passed to shells, ProxyCommand, editors or file managers.
+- Pending agent-forwarding questions move with a tab to another window.
+- Sync: a run that finishes after a newer one no longer moves the stamp back; Remember passphrase says when it did not take effect; a sync that finishes after the vault locked still records itself.
+- The Quick commands shortcut no longer saves a temporary panel layout as your choice.
 - Dropped paths are quoted safely for the fish shell too.
 - On Windows, a file name with a colon gets the right error message.
 
