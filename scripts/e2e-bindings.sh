@@ -145,7 +145,7 @@ check "nothing ran before the confirmation" '[ ! -e "$MARK" ]'
 key Escape 1.0
 shot 07-after-cancel
 check "cancelling ran nothing" '[ ! -e "$MARK" ]'
-key ctrl+alt+j 1.5
+key ctrl+alt+j 2.0   # wait past UNATTENDED_TAB_GRACE (1500 ms) so Tab is not swallowed
 key Tab 0.4; key Return 3.0
 shot 08-confirmed-and-run
 check "confirming ran the bookmark" '[ -e "$MARK" ]'
@@ -197,7 +197,7 @@ check "the key is not in the settings" '[ "$(dbq "SELECT count(*) FROM settings 
 # --- 7. a jump host bookmark changed under a confirmed shortcut asks again
 rm -f "$HMARK"
 start_app
-key ctrl+alt+l 1.5
+key ctrl+alt+l 2.0   # wait past UNATTENDED_TAB_GRACE (1500 ms) so Tab is not swallowed
 shot 13-jump-first-use
 key Tab 0.4; key Return 3.0
 shot 14-jump-confirmed-and-failed
@@ -220,7 +220,7 @@ key Return 1.0
 check "Enter alone did not confirm it" '[ ! -e "$HMARK" ]'
 key Escape 1.0
 check "cancelling ran nothing" '[ ! -e "$HMARK" ]'
-key ctrl+alt+l 1.5
+key ctrl+alt+l 2.0   # wait past UNATTENDED_TAB_GRACE (1500 ms) so Tab is not swallowed
 key Tab 0.4; key Return 3.0
 shot 16-jump-host-confirmed
 check "confirming ran it (the jump host's proxy command is what the dialog showed)" '[ -e "$HMARK" ]'
@@ -241,7 +241,7 @@ shot 17-reconnect-asks-bookmark-changed
 check "the changed bookmark was not started before the question was answered" '[ ! -e "$HMARK" ]'
 key Escape 1.0
 check "cancelling the reconnect ran nothing" '[ ! -e "$HMARK" ]'
-key Return 1.5
+key Return 2.0   # wait past UNATTENDED_TAB_GRACE (1500 ms) so Tab is not swallowed
 key Tab 0.4; key Return 3.0
 check "confirming the reconnect started the changed bookmark" '[ -e "$HMARK" ]'
 shot 18-reconnect-confirmed
