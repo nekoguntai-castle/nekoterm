@@ -127,6 +127,7 @@ check_case "restore-third-party-mtime.sh -> all true" "ALL" $'scripts/ci/restore
 check_case "test-cache-keys-match.sh -> all true" "ALL" $'scripts/ci/test-cache-keys-match.sh\n'
 check_case "run-test-bins-parallel.sh -> all true" "ALL" $'scripts/ci/run-test-bins-parallel.sh\n'
 check_case "test-run-test-bins-parallel.sh -> all true" "ALL" $'scripts/ci/test-run-test-bins-parallel.sh\n'
+check_case "test-seed-features-match.sh -> all true" "ALL" $'scripts/ci/test-seed-features-match.sh\n'
 check_case "core crate -> all job flags" "$CORE_SET" $'crates/nekoterm-core/src/lib.rs\n'
 check_case "Cargo.lock -> all job flags" "$CORE_SET" $'Cargo.lock\n'
 check_case "Cargo.lock + e2e-paths.sh -> all true" "ALL" $'Cargo.lock\nscripts/e2e-paths.sh\n'
