@@ -1955,8 +1955,12 @@ impl Root {
         let stored = match side {
             Side::Left => self.sidebar_width,
             Side::Right => self.right_width,
-            // Across the whole window: the width it was drawn at, else the window's.
-            Side::Bottom => f32::from(window.viewport_size().width),
+            // Across the window (beside a toolbar attached left or right): the width it was
+            // drawn at, else that span's.
+            Side::Bottom => {
+                let (a, b) = self.bottom_span(window);
+                b - a
+            }
         };
         self.stack_cell(side).get().map_or(stored, |m| m.2)
     }
@@ -3423,9 +3427,11 @@ impl Root {
         // The row of the sides and the terminal ends where the bottom dock (and its grip) starts.
         let row_y1 = ry1 - self.bottom_taken(window);
         let in_row_y = y >= ry0 && y < row_y1;
+        // Attached left or right, the toolbar runs the body's whole height (beside the dock too).
+        let in_body_y = y >= body.y && y < body.y + body.h;
         let on_toolbar = match self.rail.edge() {
-            Some(Edge::Left) => in_row_y && x < rx0,
-            Some(Edge::Right) => in_row_y && x >= rx1,
+            Some(Edge::Left) => in_body_y && x < rx0,
+            Some(Edge::Right) => in_body_y && x >= rx1,
             Some(Edge::Top) => y >= body.y && y < ry0,
             Some(Edge::Bottom) => y >= ry1 && y < body.y + body.h,
             None => false,
@@ -3437,11 +3443,14 @@ impl Root {
         if left_panel::bottom_band_at(x, y, self.bottom_band_span(window), ry1) {
             return Some(Zone::Edge(Side::Bottom));
         }
-        // In the bottom dock: its places across the whole window width.
+        // In the bottom dock: its places across its span (the window's width, or from a toolbar
+        // attached left or right to the other edge).
         let bottom_h = self.bottom_drawn_height(window);
-        if bottom_h > 0.0 && y >= ry1 - bottom_h && y < ry1 && x >= 0.0 && x < vw {
+        let (bx0, bx1) = self.bottom_span(window);
+        if bottom_h > 0.0 && y >= ry1 - bottom_h && y < ry1 && x >= bx0 && x < bx1 {
             let fy = (y - (ry1 - bottom_h)) / bottom_h;
-            let fx = if vw > 1.0 { x / vw } else { 0.5 };
+            let bw = bx1 - bx0;
+            let fx = if bw > 1.0 { (x - bx0) / bw } else { 0.5 };
             return self.zone_in_side(Side::Bottom, fx, fy);
         }
         if !in_row_y || x < rx0 || x >= rx1 {
@@ -3966,12 +3975,11 @@ impl Root {
             ),
             None => (self.side_drawn_width(side, window), {
                 let ins = self.rail_insets();
-                f32::from(window.viewport_size().height)
-                    - crate::ui::tabs::TAB_BAR_HEIGHT
-                    - self.toolbar_height()
-                    - ins.top
-                    - ins.bottom
-                    - self.bottom_drawn_height(window)
+                left_panel::side_height(
+                    self.body_rect(window).h,
+                    ins.top + ins.bottom,
+                    self.bottom_taken(window),
+                )
             }),
         };
         let full_h = h;
@@ -4675,21 +4683,24 @@ impl Root {
             return Vec::new();
         }
         const STRIP: f32 = left_panel::EDGE_STRIP;
-        // Inside the toolbar when it is attached on that side (the strips are in the same row).
-        let ins = self.rail_insets();
+        // Drawn in the body row, which is inside a toolbar attached left or right.
         Side::BOTH
             .into_iter()
             .map(|side| {
                 let band = self
                     .zone_band(Zone::Edge(side), self.edge_label(side), cx)
+                    .debug_selector(move || match side {
+                        Side::Right => "dock-edge-right".to_string(),
+                        _ => "dock-edge-left".to_string(),
+                    })
                     .absolute()
                     .top_0()
                     .bottom_0()
                     .w(px(STRIP))
                     .occlude();
                 match side {
-                    Side::Right => band.right(px(ins.right)),
-                    _ => band.left(px(ins.left)),
+                    Side::Right => band.right_0(),
+                    _ => band.left_0(),
                 }
                 .into_any_element()
             })
@@ -4709,14 +4720,14 @@ impl Root {
         if self.rail_drag.is_none() || !cx.has_active_drag() {
             return None;
         }
-        // Window x; the column it is drawn in spans the window's width.
+        // Window x; the column it is drawn in starts inside a toolbar attached left (at 0 else).
         let (a, b) = self.bottom_band_span(window)?;
         let ins = self.rail_insets();
         Some(
             self.zone_band(Zone::Edge(Side::Bottom), self.edge_label(Side::Bottom), cx)
                 .debug_selector(|| "dock-bottom-band".to_string())
                 .absolute()
-                .left(px(a))
+                .left(px(a - ins.left))
                 .w(px(b - a))
                 .bottom(px(ins.bottom))
                 .h(px(left_panel::BOTTOM_BAND))

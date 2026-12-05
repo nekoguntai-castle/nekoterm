@@ -3544,28 +3544,23 @@ impl Root {
     /// The height the bottom dock's body is drawn at (0 when it is not drawn: nothing docked
     /// there, or the sides collapsed): the user's height fitted to the window
     /// (`left_panel::bottom_height`, its grip left out of the room). Taken from the terminal area
-    /// and both sides, never from the tab bar, toolbars or status bar.
-    /// What the bottom dock leaves above it: a toolbar attached left or right stands above it
-    /// whole (`left_panel::bottom_keep_above`).
-    fn bottom_keep_above(&self) -> f32 {
-        use crate::rail_place::{Edge, Orientation};
-        let toolbar = matches!(self.rail.edge(), Some(Edge::Left | Edge::Right)).then(|| {
-            crate::rail_place::length(
-                Orientation::Vertical,
-                self.rail_labels(),
-                &crate::rail_window::names(),
-            )
-        });
-        crate::left_panel::bottom_keep_above(toolbar)
-    }
-
+    /// and both sides, never from the tab bar, toolbars or status bar (a toolbar attached left or
+    /// right runs the body's whole height beside the dock: `left_panel::bottom_span`).
     pub(crate) fn bottom_drawn_height(&self, window: &Window) -> f32 {
         if !(self.sidebar_visible && self.panel.sides.bottom.is_some()) {
             return 0.0;
         }
         let ins = self.rail_insets();
         let room = self.body_rect(window).h - ins.top - ins.bottom - crate::ui::split::GRIP_WIDTH;
-        crate::left_panel::bottom_height(self.bottom_height, room, self.bottom_keep_above())
+        crate::left_panel::bottom_height(self.bottom_height, room)
+    }
+
+    /// Where the bottom dock runs across the window (window x, from and to): between a toolbar
+    /// attached left or right and the other edge, else the whole width
+    /// (`left_panel::bottom_span`).
+    pub(crate) fn bottom_span(&self, window: &Window) -> (f32, f32) {
+        let ins = self.rail_insets();
+        crate::left_panel::bottom_span(f32::from(window.viewport_size().width), ins.left, ins.right)
     }
 
     /// What the bottom dock takes from the body's height: its body and its grip (0 when it is
@@ -11096,7 +11091,6 @@ impl Root {
             y + crate::ui::split::GRIP_WIDTH / 2.0,
             bottom,
             room,
-            self.bottom_keep_above(),
         );
         if (h - self.bottom_height).abs() > 0.5 {
             self.bottom_height = h;
@@ -14328,9 +14322,10 @@ impl Render for Root {
                     .flex_1()
                     .min_h_0()
                     .w_full();
-                // The toolbar where it is attached: at the window's left or right edge in this row,
-                // or above or below it (taking height from the terminal area). Floating: in its
-                // own window (`rail_window`).
+                // The toolbar where it is attached: at the window's left or right edge beside this
+                // row and the bottom dock (the body's whole height), or above or below them
+                // (taking height from the terminal area). Floating: in its own window
+                // (`rail_window`).
                 use crate::rail_place::Edge;
                 let rail = self.rail(cx);
                 let (mut rail_left, mut rail_right, mut rail_top, mut rail_bottom) =
@@ -14342,7 +14337,6 @@ impl Render for Root {
                     Some(Edge::Bottom) => rail_bottom = rail,
                     None => {}
                 }
-                row = row.children(rail_left);
                 // The drag cancelled (Esc): the zones go.
                 if (self.rail_drag.is_some() || self.rail_grip) && !cx.has_active_drag() {
                     self.rail_drag = None;
@@ -14361,6 +14355,7 @@ impl Render for Root {
                         .child(
                             div()
                                 .id("side-left")
+                                .debug_selector(|| "side-left".to_string())
                                 .w(px(left_w))
                                 .flex_none()
                                 .h_full()
@@ -14512,12 +14507,13 @@ impl Render for Root {
                         }
                         d.child(drawer)
                     })
-                    .children(rail_right)
                     .children(edges);
-                // The bottom dock (the owner's design, step 5): across the whole window width
-                // under the terminal area and both sides, above a toolbar attached at the bottom
-                // and the status bar, with its height grip on its top edge. Only in a terminal
-                // window: a view's own window draws that view alone (`view_window_content`).
+                // The bottom dock (the owner's design, step 5): under the terminal area and both
+                // sides, above a toolbar attached at the bottom and the status bar, with its
+                // height grip on its top edge; across the whole window width, or from a toolbar
+                // attached left or right to the other edge (`left_panel::bottom_span`). Only in a
+                // terminal window: a view's own window draws that view alone
+                // (`view_window_content`).
                 let bottom_h = self.bottom_drawn_height(window);
                 self.bottom_drawn = bottom_h > 0.0;
                 if bottom_h <= 0.0 {
@@ -14577,7 +14573,31 @@ impl Render for Root {
                         )
                 });
                 let bottom_band = self.bottom_edge_zone(window, cx);
-                if rail_top.is_some()
+                if rail_left.is_some() || rail_right.is_some() {
+                    // Attached left or right: the toolbar runs the body's whole height, and the
+                    // row and the bottom dock share the column beside it.
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .children(rail_left)
+                        .child(
+                            div()
+                                .relative()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .min_h_0()
+                                .child(row)
+                                .children(bottom_dock)
+                                .children(bottom_band),
+                        )
+                        .children(rail_right)
+                        .into_any_element()
+                } else if rail_top.is_some()
                     || rail_bottom.is_some()
                     || bottom_dock.is_some()
                     || bottom_band.is_some()
@@ -18528,8 +18548,8 @@ mod gpui_tests {
     }
 
     /// The bottom dock (the owner's design, step 5): a rail icon dragged onto the band along the
-    /// window's bottom edge docks its view there, drawn across the whole window width under the
-    /// terminal area; its grip changes its height (saved); dragged back to the left edge strip it
+    /// window's bottom edge docks its view there, drawn under the terminal area from the toolbar
+    /// (attached left, the default) to the window's right edge; its grip changes its height (saved); dragged back to the left edge strip it
     /// leaves the bottom. Dragged with the mouse, as on screen. (A gpui test: runs on Linux, not
     /// on Windows.) `debug_bounds` keeps entries of earlier frames, so what is gone is checked in
     /// the state.
@@ -18602,11 +18622,24 @@ mod gpui_tests {
         let bm = cx
             .debug_bounds("left-bookmarks")
             .expect("Bookmarks still on the left");
-        assert_eq!(dock.origin.x, px(0.0), "from the window's left edge");
+        // The toolbar is attached left (the default): it runs the whole height beside the dock,
+        // which goes from it to the window's right edge.
+        let ins = cx.update(|_, app| root.read(app).rail_insets());
+        assert!(ins.left > 0.0, "{ins:?}");
         assert!(
-            (f32::from(dock.size.width) - vw).abs() < 1.0,
-            "across the whole window ({:?})",
+            (f32::from(dock.origin.x) - ins.left).abs() < 0.5,
+            "from the toolbar ({:?})",
+            dock.origin.x
+        );
+        assert!(
+            (f32::from(dock.size.width) - (vw - ins.left)).abs() < 1.0,
+            "to the window's right edge ({:?})",
             dock.size.width
+        );
+        let rail = cx.debug_bounds("left-rail").expect("toolbar drawn");
+        assert!(
+            rail.origin.y + rail.size.height >= dock.origin.y + dock.size.height - px(0.5),
+            "the toolbar beside the dock: {rail:?} / {dock:?}"
         );
         assert!(
             dock.origin.y >= bm.origin.y + bm.size.height,
@@ -18733,12 +18766,16 @@ mod gpui_tests {
         bottom_refresh(cx);
     }
 
-    /// Review finding: a tall bottom dock hid the end of a toolbar attached at the left (the
-    /// toolbar stands beside the sides, above the dock). With names on the buttons and the dock
-    /// as tall as it goes, every button and the grip stay above the dock.
+    /// The owner's layout: a toolbar attached left or right runs the body's whole height (from
+    /// under the tab bar down to the status bar) and the bottom dock sits between it and the
+    /// other edge; the dock's height no longer leaves the toolbar's length above it. With names
+    /// on the buttons (the wider, longer toolbar) and the dock as tall as it goes, on the left
+    /// and on the right: every button and the grip are drawn, the toolbar takes its drops (none)
+    /// beside the dock, the dock's zones start at the toolbar, the sides keep their height.
     #[gpui::test]
-    fn a_tall_bottom_dock_leaves_a_left_toolbar_whole(cx: &mut TestAppContext) {
-        use crate::left_panel::{Icon, PanelMode};
+    fn a_side_toolbar_runs_the_whole_height_beside_the_bottom_dock(cx: &mut TestAppContext) {
+        use crate::left_panel::{BOTTOM_KEEP_ABOVE, Icon, PanelMode, Side, View, Zone};
+        use crate::rail_place::{Edge, Place};
         let (root, cx) = open_test_root(cx);
         cx.update(|window, app| {
             root.update(app, |r, cx| {
@@ -18750,33 +18787,233 @@ mod gpui_tests {
                 r.resize_all(window, cx);
             })
         });
-        with_bottom_dock(&root, PanelMode::QUICK_COMMANDS, 100_000.0, cx);
-        let dock = cx.debug_bounds("dock-bottom").expect("dock drawn");
-        assert!(f32::from(dock.size.height) > 200.0, "{:?}", dock.size);
-        for icon in Icon::RAIL {
-            let b = cx
-                .debug_bounds(Box::leak(format!("rail-{}", icon.key()).into_boxed_str()))
-                .unwrap_or_else(|| panic!("{icon:?} drawn"));
+        let vw = cx.update(|window, _| f32::from(window.viewport_size().width));
+        let labelled = crate::rail_place::length(
+            crate::rail_place::Orientation::Vertical,
+            true,
+            &crate::rail_window::names(),
+        );
+        for edge in [Edge::Left, Edge::Right] {
+            cx.update(|window, app| {
+                root.update(app, |r, cx| r.rail_moved(Place::Attached(edge), window, cx))
+            });
+            with_bottom_dock(&root, PanelMode::QUICK_COMMANDS, 100_000.0, cx);
+            let (body, ins, side_h) = cx.update(|window, app| {
+                let r = root.read(app);
+                let b = r.body_rect(window);
+                let side_h = b.h - r.bottom_taken(window);
+                (b, r.rail_insets(), side_h)
+            });
+            let t = if edge == Edge::Left {
+                ins.left
+            } else {
+                ins.right
+            };
+            assert_eq!(t, crate::rail_place::metrics::LABELED_W, "{edge:?}");
+            // As tall as it goes: the terminal's share above it, not the toolbar's length.
+            let room = body.h - crate::ui::split::GRIP_WIDTH;
+            let h = cx.update(|window, app| root.read(app).bottom_drawn_height(window));
+            assert_eq!(h, room - BOTTOM_KEEP_ABOVE, "{edge:?}");
+            assert!(h > room - labelled, "{edge:?}: {h}");
+            // The toolbar: the body's whole height, at its edge.
+            let rail = cx.debug_bounds("left-rail").expect("toolbar drawn");
+            assert!((f32::from(rail.origin.y) - body.y).abs() < 0.5, "{rail:?}");
             assert!(
-                b.origin.y + b.size.height <= dock.origin.y + px(0.5),
-                "{icon:?} above the dock: {b:?} / {dock:?}"
+                (f32::from(rail.size.height) - body.h).abs() < 0.5,
+                "{rail:?}"
+            );
+            assert!((f32::from(rail.size.width) - t).abs() < 0.5, "{rail:?}");
+            let rail_x = if edge == Edge::Left { 0.0 } else { vw - t };
+            assert!((f32::from(rail.origin.x) - rail_x).abs() < 0.5, "{rail:?}");
+            for icon in Icon::RAIL {
+                let b = cx
+                    .debug_bounds(Box::leak(format!("rail-{}", icon.key()).into_boxed_str()))
+                    .unwrap_or_else(|| panic!("{icon:?} drawn"));
+                assert!(b.origin.y + b.size.height <= rail.origin.y + rail.size.height);
+            }
+            let grip = cx.debug_bounds("rail-grip").expect("grip");
+            assert!(grip.origin.y + grip.size.height <= rail.origin.y + rail.size.height);
+            // The dock: from the toolbar to the other edge, under the sides.
+            let dock = cx.debug_bounds("side-bottom").expect("dock drawn");
+            let dock_x = if edge == Edge::Left { t } else { 0.0 };
+            assert!((f32::from(dock.origin.x) - dock_x).abs() < 0.5, "{dock:?}");
+            assert!(
+                (f32::from(dock.size.width) - (vw - t)).abs() < 0.5,
+                "{edge:?}: {dock:?}"
+            );
+            assert!((f32::from(dock.size.height) - h).abs() < 0.5, "{dock:?}");
+            let bm = cx
+                .debug_bounds("left-bookmarks")
+                .expect("Bookmarks on the left");
+            assert!(
+                dock.origin.y >= bm.origin.y + bm.size.height,
+                "under the left side"
+            );
+            // The left side keeps the body's height less the dock's.
+            let side = cx.debug_bounds("side-left").expect("left side");
+            assert!(
+                (f32::from(side.size.height) - side_h).abs() < 0.5,
+                "{side:?} / {side_h}"
+            );
+            // Drops: on the toolbar beside the dock, nothing; in the dock, its quarters and
+            // middle counted from where it is drawn (a fifth of its width in from either end
+            // is beside its view; counted across the whole window it would be its middle);
+            // the edge strip of the body row inside the toolbar.
+            let y_dock = f32::from(dock.origin.y) + h / 2.0;
+            let zone = |x: f32, y: f32, cx: &mut VisualTestContext| {
+                cx.update(|window, app| root.read(app).zone_at((x, y), window))
+            };
+            assert_eq!(zone(rail_x + t / 2.0, y_dock, cx), None, "{edge:?}");
+            let (dx, dw) = (f32::from(dock.origin.x), f32::from(dock.size.width));
+            assert_eq!(
+                zone(dx + dw * 0.2, y_dock, cx),
+                Some(Zone::Left(View::QuickCommands)),
+                "{edge:?}"
+            );
+            assert_eq!(
+                zone(dx + dw * 0.8, y_dock, cx),
+                Some(Zone::Right(View::QuickCommands)),
+                "{edge:?}"
+            );
+            assert_eq!(
+                zone(dx + dw * 0.5, y_dock, cx),
+                Some(Zone::Middle(View::QuickCommands)),
+                "{edge:?}"
+            );
+            let strip_y = body.y + 40.0;
+            assert_eq!(
+                zone(
+                    if edge == Edge::Left {
+                        t + 10.0
+                    } else {
+                        vw - t - 10.0
+                    },
+                    strip_y,
+                    cx
+                ),
+                Some(Zone::Edge(if edge == Edge::Left {
+                    Side::Left
+                } else {
+                    Side::Right
+                })),
+                "{edge:?}"
             );
         }
-        let grip = cx.debug_bounds("rail-grip").expect("grip");
-        assert!(grip.origin.y + grip.size.height <= dock.origin.y + px(0.5));
-        // And a click there reaches the toolbar: the zone under the last button is none (the
-        // toolbar), not the dock.
-        let last = cx
-            .debug_bounds(Box::leak(
-                format!("rail-{}", Icon::RAIL[3].key()).into_boxed_str(),
-            ))
-            .expect("drawn")
-            .center();
-        let z = cx.update(|window, app| {
-            root.read(app)
-                .zone_at((f32::from(last.x), f32::from(last.y)), window)
+        // At the bottom or floating: across the whole width again.
+        for place in [Place::Attached(Edge::Bottom), Place::Floating] {
+            cx.update(|window, app| root.update(app, |r, cx| r.rail_moved(place, window, cx)));
+            bottom_refresh(cx);
+            let dock = cx.debug_bounds("side-bottom").expect("dock drawn");
+            assert_eq!(dock.origin.x, px(0.0), "{place:?}");
+            assert!(
+                (f32::from(dock.size.width) - vw).abs() < 0.5,
+                "{place:?}: {dock:?}"
+            );
+            if place == Place::Attached(Edge::Bottom) {
+                // The toolbar at the bottom stays under the dock.
+                let rail = cx.debug_bounds("left-rail").expect("toolbar drawn");
+                assert!(
+                    dock.origin.y + dock.size.height <= rail.origin.y + px(0.5),
+                    "dock above the toolbar: {dock:?} / {rail:?}"
+                );
+            }
+        }
+    }
+
+    /// Review hardening: the band along the bottom and the side edge strips are drawn in the
+    /// column beside a toolbar attached left or right (placed from window x less the toolbar),
+    /// while `zone_at` hit-tests in window x. With the toolbar on the left and on the right, names
+    /// on, no dock along the bottom: points inside each drawn band get that band's zone, and a
+    /// point just outside the bottom band does not.
+    #[gpui::test]
+    fn the_drawn_bands_beside_a_side_toolbar_match_their_drop_zones(cx: &mut TestAppContext) {
+        use crate::left_panel::{PanelMode, Side, Sides, Zone};
+        use crate::rail_place::{Edge, Place};
+        let (root, cx) = open_test_root(cx);
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                let mut s = (*r.settings).clone();
+                s.extra
+                    .insert(crate::rail_place::keys::LABELS.to_string(), true.into());
+                r.settings = Arc::new(s);
+                r.set_sides(Sides::left_only(PanelMode::BOOKMARKS), window, cx);
+                r.resize_all(window, cx);
+            })
         });
-        assert_eq!(z, None, "on the toolbar");
+        bottom_refresh(cx);
+        let none = gpui::Modifiers::none;
+        let zone = |p: (f32, f32), cx: &mut VisualTestContext| {
+            cx.update(|window, app| root.read(app).zone_at(p, window))
+        };
+        for edge in [Edge::Left, Edge::Right] {
+            cx.update(|window, app| {
+                root.update(app, |r, cx| r.rail_moved(Place::Attached(edge), window, cx))
+            });
+            bottom_refresh(cx);
+            assert_eq!(
+                cx.update(|window, app| root.read(app).bottom_drawn_height(window)),
+                0.0
+            );
+            // An icon held and moved: the bands are drawn.
+            let icon = cx
+                .debug_bounds("rail-quick_commands")
+                .expect("icon drawn")
+                .center();
+            cx.simulate_mouse_down(icon, MouseButton::Left, none());
+            let away = if edge == Edge::Left {
+                px(30.0)
+            } else {
+                px(-30.0)
+            };
+            cx.simulate_mouse_move(
+                point(icon.x + away, icon.y + px(4.0)),
+                Some(MouseButton::Left),
+                none(),
+            );
+            bottom_refresh(cx);
+            let checks = [
+                ("dock-bottom-band", Zone::Edge(Side::Bottom)),
+                ("dock-edge-left", Zone::Edge(Side::Left)),
+                ("dock-edge-right", Zone::Edge(Side::Right)),
+            ];
+            for (name, want) in checks {
+                let b = cx
+                    .debug_bounds(name)
+                    .unwrap_or_else(|| panic!("{name} drawn ({edge:?})"));
+                let (x0, y0) = (f32::from(b.origin.x), f32::from(b.origin.y));
+                let (x1, y1) = (x0 + f32::from(b.size.width), y0 + f32::from(b.size.height));
+                for (x, y) in [
+                    ((x0 + x1) / 2.0, (y0 + y1) / 2.0),
+                    (x0 + 2.0, y1 - 2.0),
+                    (x1 - 2.0, y1 - 2.0),
+                    (x0 + 2.0, y0 + 2.0),
+                ] {
+                    assert_eq!(
+                        zone((x, y), cx),
+                        Some(want),
+                        "{edge:?}: {name} {b:?} at ({x}, {y})"
+                    );
+                }
+                if want == Zone::Edge(Side::Bottom) {
+                    for x in [x0 - 2.0, x1 + 2.0] {
+                        assert_ne!(
+                            zone((x, y1 - 2.0), cx),
+                            Some(want),
+                            "{edge:?}: just outside the band at {x}"
+                        );
+                    }
+                }
+            }
+            // Let go over the toolbar: nothing happens.
+            let on_rail = cx.debug_bounds("left-rail").expect("toolbar").center();
+            cx.simulate_mouse_move(on_rail, Some(MouseButton::Left), none());
+            cx.simulate_mouse_up(on_rail, MouseButton::Left, none());
+            bottom_refresh(cx);
+            root.read_with(cx, |r, _| {
+                assert_eq!(r.panel.sides.bottom, None, "{edge:?}");
+                assert!(r.rail_drag.is_none(), "{edge:?}");
+            });
+        }
     }
 
     /// Review finding: the band along the bottom stole other zones. Over the sides it is gone
@@ -18851,7 +19088,7 @@ mod gpui_tests {
             assert!(r.view_on_screen(View::LocalFiles));
             assert_eq!(r.local_strip_at(), LocalStripAt::Local);
         });
-        cx.simulate_resize(size(px(1000.0), px(200.0)));
+        cx.simulate_resize(size(px(1000.0), px(170.0)));
         bottom_refresh(cx);
         let h = cx.update(|window, app| root.read(app).bottom_drawn_height(window));
         assert_eq!(h, 0.0, "too short to draw the dock");
