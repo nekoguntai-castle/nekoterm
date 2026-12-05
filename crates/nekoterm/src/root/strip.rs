@@ -31,16 +31,14 @@ pub(crate) struct Strips {
 impl Strips {
     pub fn new(cx: &mut Context<Root>) -> Strips {
         let root = cx.weak_entity();
-        let data = cx.new(|_| StripData::for_root(root.clone()));
+        let data = cx.new(|_| StripData::for_root(root));
         let local = {
-            let (data, root) = (data.clone(), root.clone());
-            cx.new(|cx| TransferStrip::new(data, StripList::Local, root, cx))
+            let data = data.clone();
+            cx.new(|cx| TransferStrip::new(data, StripList::Local, cx))
         };
         let server = {
             let data = data.clone();
-            cx.new(|cx| {
-                TransferStrip::new(data, StripList::Server(ServerShown::default()), root, cx)
-            })
+            cx.new(|cx| TransferStrip::new(data, StripList::Server(ServerShown::default()), cx))
         };
         Strips {
             data,
@@ -140,9 +138,9 @@ impl Root {
         }
     }
 
-    /// The count on the Server rail icon: transfers of the Server list that wait for their
-    /// terminal to be focused, running ones and failed ones not yet dismissed.
-    pub(super) fn strip_unfocused(&self, cx: &gpui::App) -> Unfocused {
+    /// Where the window's running transfers go (their recorded routes): the in-band ones of its
+    /// terminals, then the unfinished rows of its browsers.
+    pub(super) fn running_places(&self, cx: &gpui::App) -> Vec<Placement> {
         let mut running: Vec<Placement> = Vec::new();
         for (id, ps) in self.ws.panes() {
             if let Some(tv) = ps.view.terminal(cx)
@@ -169,6 +167,13 @@ impl Root {
                     .map(|route| Placement { route, runner }),
             );
         }
+        running
+    }
+
+    /// The count on the Server rail icon: transfers of the Server list that wait for their
+    /// terminal to be focused, running ones and failed ones not yet dismissed.
+    pub(super) fn strip_unfocused(&self, cx: &gpui::App) -> Unfocused {
+        let running = self.running_places(cx);
         let alive = |p: PaneId| self.ws.pane(p).is_some();
         let failed = self.strips.data.read(cx).failed_places();
         Unfocused::of(&running, &failed, &alive, self.server_shown(cx))

@@ -2012,20 +2012,27 @@ pub fn history_toggle(s: RailState) -> RailState {
     files_hide_some(s, place)
 }
 
-/// The running transfers count of the status bar (and the shortcut when History is not drawn):
-/// the file views come up as the Files icon brings them ([`files_show`]: collapsed sides open as
-/// they were, the views in no place join a file place), History the drawn tab. Never hides.
-/// In its own window it stays there (the root brings the window up).
+/// The History shortcut when History is not drawn: the file views come up as the Files icon
+/// brings them ([`files_show`]: collapsed sides open as they were, the views in no place join a
+/// file place), History the drawn tab. Never hides. In its own window it stays there (the root
+/// brings the window up).
 pub fn history_show(s: RailState) -> RailState {
-    let t = View::Transfers;
-    if s.floats.holds(t) || s.is_shown(t) {
+    file_view_show(s, View::Transfers)
+}
+
+/// File view `v` (This computer, Server or History) comes up as the drawn tab of its place, the
+/// file views brought as by the Files icon ([`files_show`]); one shown already, or in its own
+/// window, stays as it is. The status bar's running count brings up the list whose strip shows
+/// a running transfer this way (`transfer_strip::count_list`).
+pub fn file_view_show(s: RailState, v: View) -> RailState {
+    if s.floats.holds(v) || s.is_shown(v) {
         return s;
     }
-    let next = files_show(s, Some(t));
-    if next.is_shown(t) {
+    let next = files_show(s, Some(v));
+    if next.is_shown(v) {
         next
     } else {
-        s.show(s.home(t), PanelMode::alone(t))
+        s.show(s.home(v), PanelMode::alone(v))
     }
 }
 
@@ -8779,6 +8786,34 @@ mod tests {
         ] {
             assert_eq!(st.floats, s.floats, "{st:?}");
         }
+    }
+
+    /// Review finding: the status bar's running count brought up History, which hid the list
+    /// whose strip shows the running transfer (History and Server tabs of one place). The count
+    /// brings up that list: here Server is drawn after it.
+    #[test]
+    fn the_running_count_brings_up_the_list_that_shows_the_transfer() {
+        let s = two(
+            Some(PanelMode::BOOKMARKS),
+            Some(
+                PanelMode::FILES
+                    .with_tab(Files, Transfers)
+                    .activate(Transfers),
+            ),
+        );
+        assert!(s.is_shown(Transfers) && !s.is_shown(Files));
+        let o = file_view_show(s, Files);
+        assert!(o.is_shown(Files), "{o:?}");
+        assert!(!o.is_shown(Transfers));
+        assert_eq!(o.sides.left, Some(PanelMode::BOOKMARKS));
+        whole(o);
+        // Shown already: nothing changes; in its own window: stays there.
+        assert_eq!(file_view_show(o, Files), o);
+        let w = s.own_window(Files);
+        assert_eq!(file_view_show(w, Files), w);
+        // This computer the same way.
+        let l = file_view_show(s, View::LocalFiles);
+        assert!(l.is_shown(View::LocalFiles), "{l:?}");
     }
 }
 
