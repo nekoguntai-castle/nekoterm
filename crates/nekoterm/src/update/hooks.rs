@@ -117,3 +117,18 @@ pub fn no_shell_hint() -> bool {
         false
     }
 }
+
+// Verifies the default-build hook functions themselves; Cargo feature-unification leaks
+// across workspace crates are caught by `scripts/ci/check-no-test-hooks.sh --check-features`.
+#[cfg(all(test, not(any(feature = "test-hooks", feature = "update-test-hooks"))))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_build_disables_all_test_hooks() {
+        assert!(banner().is_none());
+        assert!(files_rate_limit().is_none());
+        assert!(offer_seconds().is_none());
+        assert!(!no_shell_hint());
+    }
+}

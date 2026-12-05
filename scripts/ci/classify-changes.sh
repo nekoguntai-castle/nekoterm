@@ -291,6 +291,7 @@ while IFS= read -r f || [ -n "$f" ]; do
     | scripts/ci/test-cache-keys-match.sh \
     | scripts/ci/run-test-bins-parallel.sh \
     | scripts/ci/test-run-test-bins-parallel.sh \
+    | scripts/ci/test-seed-features-match.sh \
     | scripts/ci/classify-changes.sh \
     | scripts/ci/test-classify-changes.sh \
     | *)
