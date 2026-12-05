@@ -66,7 +66,7 @@ for _ in $(seq 50); do [ -e "/tmp/.X11-unix/X$N" ] && break; sleep 0.1; done
 XI="python3 $ROOT/scripts/xinput.py"
 FAIL=0
 check() { if eval "$2"; then echo "ok:   $1"; else echo "FAIL: $1"; FAIL=1; fi; }
-shot() { xwd -id "$W" -out "$OUT/$1.xwd" 2>/dev/null && python3 "$ROOT/scripts/xwd2png.py" "$OUT/$1.xwd" "$OUT/$1.png" && rm -f "$OUT/$1.xwd"; }
+. "$ROOT/scripts/lib-shot.sh"
 key() { $XI key "$1"; sleep "${2:-0.25}"; }
 alive() { kill -0 "$APP" 2>/dev/null; }
 wait_for() { for _ in $(seq $(( ${3:-15} * 5 ))); do grep -aqF -- "$2" "$1" 2>/dev/null && return 0; sleep 0.2; done; return 1; }
@@ -108,14 +108,14 @@ check "three panes on three ttys" '[ "$(sort -u "$OUT/t1" "$OUT/t2" "$OUT/t3" | 
 
 # --- 1. broadcast to the tab: one command, three shells
 palette "broadcast typing to this"
-shot b02-broadcast-on
+shot_png b02-broadcast-on
 check "the bar and the receiving panes' borders are drawn ($(bcpx b02-broadcast-on) px of the broadcast colour)" '[ "$(bcpx b02-broadcast-on)" -gt 5000 ]'
 run "echo M1 >> \"\$O/bc.\$(tty | tr / _)\"" 1.0
 check "typed once, ran in all three (pane 1: $(cnt bc 1), pane 2: $(cnt bc 2), pane 3: $(cnt bc 3))" '[ "$(cnt bc 1)" = 1 ] && [ "$(cnt bc 2)" = 1 ] && [ "$(cnt bc 3)" = 1 ]'
 
 # --- 2. stop: the active pane alone
 palette "stop broadcast typing"
-shot b03-stopped
+shot_png b03-stopped
 check "after Stop no broadcast colour is left ($(bcpx b03-stopped) px)" '[ "$(bcpx b03-stopped)" = 0 ]'
 run "echo M2 >> \"\$O/bc.\$(tty | tr / _)\"" 1.0
 check "after Stop only the active pane ran it (pane 1: $(cnt bc 1), pane 2: $(cnt bc 2), pane 3: $(cnt bc 3))" '[ "$(cnt bc 1)" = 1 ] && [ "$(cnt bc 2)" = 1 ] && [ "$(cnt bc 3)" = 2 ]'
@@ -234,7 +234,7 @@ F0=$(failed); A0=$(accepted)
 palette "broadcast typing to this" 0.5
 run "echo M6 >> \"\$O/bc.\$(tty | tr / _)\"" 1.0
 run "stty -icanon -echo; cat -v > \"\$O/pr.\$(tty | tr / _)\"" 0.5
-shot b11-prompt-pane-excluded
+shot_png b11-prompt-pane-excluded
 check "the receiving panes and the bar are drawn ($(bcpx b11-prompt-pane-excluded) px)" '[ "$(bcpx b11-prompt-pane-excluded)" -gt 5000 ]'
 check "the two shells ran the command ($(cnt bc 5), $(cnt bc 6))" '[ "$(cnt bc 5)" = 1 ] && [ "$(cnt bc 6)" = 1 ]'
 check "sshd saw no login attempt from the prompt pane (failed $F0 -> $(failed), accepted $A0 -> $(accepted))" '[ "$(failed)" = "$F0" ] && [ "$(accepted)" = "$A0" ]'
@@ -275,7 +275,7 @@ check "scope all reached the hidden first tab: ($(cnt bc 1), $(cnt bc 2), $(cnt 
 check "...and the other tab's local pane, and this tab's two ($(cnt bc 4), $(cnt bc 5), $(cnt bc 6))" '[ "$(cnt bc 4)" = 1 ] && [ "$(cnt bc 5)" = 2 ] && [ "$(cnt bc 6)" = 2 ]'
 check "...and no failed login attempt in all" '[ "$(failed)" = "$F0" ]'
 key ctrl+Tab 1.0
-shot b16-first-tab-still-broadcasting
+shot_png b16-first-tab-still-broadcasting
 check "the first tab shows the bar and the borders ($(bcpx b16-first-tab-still-broadcasting) px)" '[ "$(bcpx b16-first-tab-still-broadcasting)" -gt 5000 ]'
 key ctrl+shift+z 1.0
 shot b17-zoomed-hidden-panes-receive
@@ -285,13 +285,13 @@ key ctrl+shift+z 1.0
 # A tab created now does not join.
 key ctrl+shift+t 1.5
 ident 7
-shot b18-new-tab-not-joined
+shot_png b18-new-tab-not-joined
 run "echo M9 >> \"\$O/bc.\$(tty | tr / _)\"" 1.2
 check "the new tab's pane typed alone ($(cnt bc 7) there; the others unchanged $(cnt bc 1) $(cnt bc 3) $(cnt bc 4))" '[ "$(cnt bc 7)" = 1 ] && [ "$(cnt bc 1)" = 4 ] && [ "$(cnt bc 3)" = 5 ] && [ "$(cnt bc 4)" = 2 ]'
 check "the bar is still there ($(bcpx b18-new-tab-not-joined) px)" '[ "$(bcpx b18-new-tab-not-joined)" -gt 2000 ]'
 # The Stop button on the bar: below the tab bar, at the right.
 $XI click $((WX+962)) $((WY+47)); sleep 0.8
-shot b19-stopped-by-the-button
+shot_png b19-stopped-by-the-button
 check "the bar's Stop button ended it ($(bcpx b19-stopped-by-the-button) px)" '[ "$(bcpx b19-stopped-by-the-button)" = 0 ]'
 
 # --- 8. a background tab closes while a tab-scope broadcast runs, and a pane made later does not join
@@ -308,13 +308,13 @@ shot b21-late-pane-this-pane-only
 key alt+shift+Up 0.6
 for _ in $(seq 40); do pid_alive "$OUT/pid10" || break; sleep 0.5; done
 sleep 1.0
-shot b22-background-tab-closed
+shot_png b22-background-tab-closed
 check "the background tab's shell exited (it closed)" '! pid_alive "$OUT/pid10"'
 check "the broadcast of the shown tab is still on ($(bcpx b22-background-tab-closed) px)" '[ "$(bcpx b22-background-tab-closed)" -gt 2000 ]'
 run "echo M10 >> \"\$O/bc.\$(tty | tr / _)\"" 1.2
 check "it reached its two members and not the pane made after it began ($(cnt bc 7), $(cnt bc 8), $(cnt bc 9))" '[ "$(cnt bc 7)" = 2 ] && [ "$(cnt bc 8)" = 1 ] && [ "$(cnt bc 9)" = 0 ]'
 key ctrl+Tab 1.0
-shot b23-switched-tabs
+shot_png b23-switched-tabs
 check "showing another tab ended the tab-scope broadcast ($(bcpx b23-switched-tabs) px)" '[ "$(bcpx b23-switched-tabs)" = 0 ]'
 key ctrl+shift+Tab 1.0
 
@@ -322,7 +322,7 @@ key ctrl+shift+Tab 1.0
 run "read -s S; echo got-\$S > \"\$O/secret.out\"" 0.6
 palette "broadcast typing to this" 0.5
 $XI type "SECRETXYZ"; key Return 1.0
-shot b24-secret-not-broadcast
+shot_png b24-secret-not-broadcast
 check "the typing pane got its own secret" 'grep -qx "got-SECRETXYZ" "$OUT/secret.out"'
 check "the broadcast ended: the two others left, and no broadcast colour is left ($(bcpx b24-secret-not-broadcast) px)" '[ "$(bcpx b24-secret-not-broadcast)" = 0 ]'
 key alt+shift+Left 0.6

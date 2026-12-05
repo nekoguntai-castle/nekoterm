@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Convert an `xwd` dump (ZPixmap, 24/32 bpp) to PNG using Pillow. Usage: xwd2png.py in.xwd out.png"""
+"""Convert `xwd` dumps (ZPixmap, 24/32 bpp) to PNG using Pillow.
+
+Usage:
+  xwd2png.py in.xwd out.png
+  xwd2png.py --batch <dir>
+"""
+import os
 import struct
 import sys
 
@@ -37,6 +43,8 @@ def decode_xwd(data):
      ncolors, win_w, win_h, win_x, win_y, border) = struct.unpack(">25I", data[:100])
     if bpp not in (24, 32) or fmt != 2:
         sys.exit(f"unsupported xwd format: bpp={bpp} format={fmt}")
+    if width == 0 or height == 0:
+        sys.exit(f"invalid xwd dimensions: {width}x{height}")
     pix_off = header_size + ncolors * 12
     if header_size < 100 or pix_off > len(data):
         sys.exit(f"truncated xwd data: len={len(data)} header={header_size} ncolors={ncolors}")
@@ -66,14 +74,48 @@ def decode_xwd(data):
     return Image.frombytes("RGB", (width, height), bytes(out))
 
 
-def main(src, dst):
+def convert_file(src, dst):
     with open(src, "rb") as f:
         data = f.read()
     img = decode_xwd(data)
     img.save(dst, compress_level=1)
 
 
+def main(src, dst):
+    convert_file(src, dst)
+
+
+def batch_convert(directory):
+    if not os.path.isdir(directory):
+        sys.exit(f"not a directory: {directory}")
+    converted = 0
+    failed = 0
+    for dirpath, dirnames, filenames in os.walk(directory):
+        dirnames.sort()
+        filenames.sort()
+        for name in filenames:
+            if not name.endswith(".xwd"):
+                continue
+            src = os.path.join(dirpath, name)
+            if os.path.islink(src):
+                continue
+            dst = src[:-4] + ".png"
+            try:
+                convert_file(src, dst)
+                os.remove(src)
+                converted += 1
+            except (SystemExit, Exception) as exc:
+                failed += 1
+                print(f"xwd2png: failed to convert {src}: {exc}", file=sys.stderr)
+    return converted, failed
+
+
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
+    if len(sys.argv) == 3 and sys.argv[1] == "--batch":
+        _, failed = batch_convert(sys.argv[2])
+        if failed:
+            sys.exit(1)
+    elif len(sys.argv) == 3:
+        main(sys.argv[1], sys.argv[2])
+    else:
         sys.exit(__doc__)
-    main(sys.argv[1], sys.argv[2])

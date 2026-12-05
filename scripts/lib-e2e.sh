@@ -24,7 +24,7 @@ XI="python3 $ROOT/scripts/xinput.py"
 MASTER="correct horse battery staple"
 FAIL=0
 check() { if eval "$2"; then echo "ok:   $1"; else echo "FAIL: $1"; FAIL=1; fi; }
-shot() { xwd -id "$W" -out "$OUT/$1.xwd" 2>/dev/null && python3 "$ROOT/scripts/xwd2png.py" "$OUT/$1.xwd" "$OUT/$1.png" && rm -f "$OUT/$1.xwd"; }
+. "$ROOT/scripts/lib-shot.sh"
 key() { $XI key "$1"; sleep "${2:-0.25}"; }
 alive() { [ -n "${APP:-}" ] && kill -0 "$APP" 2>/dev/null; }
 seed() { # seed [VAR=value ...]: write the stream bookmarks into the throwaway data directory

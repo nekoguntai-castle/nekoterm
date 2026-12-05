@@ -76,7 +76,7 @@ open_quick() { key ctrl+comma 1.8; click 165 392 0.8; }
 # Find the vertical centre of the primary blue "Add" button (same row as Delete) directly from
 # the window so font wrapping in the intro/empty-state text cannot shift clicks off the row.
 btn_y() {
-  shot _btny >/dev/null 2>&1 || true
+  shot_png _btny >/dev/null 2>&1 || true
   python3 -W ignore - "$OUT/_btny.png" "$(dbq "SELECT count(*) FROM quick_commands")" <<'PY'
 import sys
 from PIL import Image
@@ -323,10 +323,10 @@ check "holding the chord for 2 s is one run, not one per repeat ($(reps), want 4
 # --- 9. palette: Up wraps to the last row and that row is on screen
 rm -f "$OUT/last"
 key ctrl+shift+p 0.8
-shot q25-palette-open
+shot_png q25-palette-open
 python3 "$ROOT/scripts/xband.py" "$OUT/q25-palette-open.png" $((WX + 500)) > "$OUT/bands-before.txt"
 key Up 0.6
-shot q26-palette-after-up
+shot_png q26-palette-after-up
 python3 "$ROOT/scripts/xband.py" "$OUT/q26-palette-after-up.png" $((WX + 500)) > "$OUT/bands-after.txt"
 check "the list shows a highlighted row after Up (bands before: $(tr '\n' ' ' < "$OUT/bands-before.txt"); after: $(tr '\n' ' ' < "$OUT/bands-after.txt"))" '[ -s "$OUT/bands-before.txt" ] && [ "$(comm -23 <(sort "$OUT/bands-before.txt") <(sort "$OUT/bands-after.txt") | wc -l)" = 0 ]'
 key Return 1.2

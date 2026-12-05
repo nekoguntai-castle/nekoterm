@@ -53,7 +53,7 @@ for _ in $(seq 50); do [ -e "/tmp/.X11-unix/X$N" ] && break; sleep 0.1; done
 XI="python3 $ROOT/scripts/xinput.py"
 FAIL=0
 check() { if eval "$2"; then echo "ok:   $1"; else echo "FAIL: $1"; FAIL=1; fi; }
-shot() { xwd -id "$W" -out "$OUT/$1.xwd" && python3 "$ROOT/scripts/xwd2png.py" "$OUT/$1.xwd" "$OUT/$1.png" && rm -f "$OUT/$1.xwd"; }
+. "$ROOT/scripts/lib-shot.sh"
 key() { $XI key "$1"; sleep "${2:-0.25}"; }
 alive() { kill -0 "$APP" 2>/dev/null; }
 reloads() { grep -c '^PERF sidebar-reload-start' "$OUT/app.log"; }
@@ -93,7 +93,7 @@ shot 05-group-created
 # --- create an SSH bookmark through the editor (keyboard only)
 key ctrl+shift+o 1.2
 $XI type "Fixture"; sleep 0.4
-shot 06-editor-title-only
+shot_png 06-editor-title-only
 # "Red" is the theme's danger colour, which the palette lightens until it reads on dark grounds
 # (default theme: about #ea8482), so match by hue (red well above green and blue), not by a fixed
 # dark red. The warning yellow (red - green about 40) stays out.
@@ -157,11 +157,11 @@ shot 21-settings-themes
 # Clicking "NekoTerm Light" only previews it: the terminal behind the dialog turns light (right of the dialog, dimmed by the
 # backdrop), the dialog and the window chrome around it stay dark until Apply.
 $XI click $((WX+320)) $((WY+224)); sleep 1.2
-shot 22-light-theme-previewed
+shot_png 22-light-theme-previewed
 check "a clicked theme is previewed on the terminal (light, even dimmed by the backdrop)" '[ "$(lum "$OUT/22-light-theme-previewed.png" 940 300)" -gt 90 ]'
 check "...but the dialog and the sidebar keep the saved dark theme until Apply" '[ "$(lum "$OUT/22-light-theme-previewed.png" 200 500)" -lt 80 ] && [ "$(lum "$OUT/22-light-theme-previewed.png" 50 300)" -lt 80 ]'
 $XI click $((WX+536)) $((WY+400)); sleep 1.2
-shot 23-light-theme-applied
+shot_png 23-light-theme-applied
 check "Apply made the whole window light" '[ "$(lum "$OUT/23-light-theme-applied.png" 200 500)" -gt 150 ]'
 # import an .itermcolors file from the store's test fixtures
 $XI click $((WX+600)) $((WY+529)); sleep 0.3; $XI type "$ROOT/crates/nekoterm-store/tests/fixtures/Dracula.itermcolors"; sleep 0.3
@@ -195,7 +195,7 @@ shot 31-import-tab
 # worker: on a busy runner, later than a fixed sleep. So find the row in a screenshot (the selected
 # segment is the accent-filled one) and wait for it to move before clicking a segment in it.
 seg_y() { # NAME: shot, then the middle row of the selected segment ('' when not found)
-  shot "$1"
+  shot_png "$1"
   python3 -W ignore - "$OUT/$1.png" <<'PY' 2>/dev/null
 import sys
 from PIL import Image
@@ -231,7 +231,7 @@ import_file() {
 import_file "$EXPORTED" 479 31b-import
 # The clicked segment is now the selected (accent-filled) one.
 seg_selected() { # NAME X: is the segment around X accent-filled (a row below the label, X-30..X+30) in a fresh shot
-  shot "$1"
+  shot_png "$1"
   python3 -W ignore -c "
 import sys
 from PIL import Image
@@ -290,7 +290,7 @@ shot 41-import-hostile-preview-needs-confirmation
 $XI click $((WX+752)) $((WY+580)); sleep 1.5
 check "an unconfirmed risky import changed nothing" "[ \"\$(DBQ \"SELECT count(*) FROM bookmarks WHERE host = 'evil.example'\")\" = 0 ]"
 $XI move $((WX+500)) $((WY+400)); $XI wheel down 10; sleep 0.6
-shot 42-import-hostile-review-and-confirm
+shot_png 42-import-hostile-review-and-confirm
 # The dialog is scrolled to its end, so how far down the red review box (and the tick box in it, 21 px
 # above its bottom border) sits depends on how many lines the warnings below it wrap to, which depends
 # on the font. Find the box's bottom border in the screenshot (the last red pixel in a column that no
@@ -315,9 +315,9 @@ NEKOTERM_DATA_DIR="$OUT/data-enc" NEKOTERM_IMPORT_FILE="$ENC" NEKOTERM_SEED_PASS
 key ctrl+shift+p 0.8; $XI type "import"; sleep 0.4; key Return 1.5
 $XI click $((WX+239)) $((WY+221)); sleep 0.8
 $XI click $((WX+380)) $((WY+179)); sleep 0.3; $XI key ctrl+a
-shot 45a-import-tab-no-file-yet
+shot_png 45a-import-tab-no-file-yet
 $XI type "$ENC"; sleep 3.0
-shot 45b-import-tab-file-chosen-passphrase-field-shown
+shot_png 45b-import-tab-file-chosen-passphrase-field-shown
 check "the passphrase field appeared once the file was chosen (before any preview)" '[ "$(region_diff "$OUT/45a-import-tab-no-file-yet.png" "$OUT/45b-import-tab-file-chosen-passphrase-field-shown.png" 150 350 860 430)" -gt 300 ]'
 key Escape 1.0
 

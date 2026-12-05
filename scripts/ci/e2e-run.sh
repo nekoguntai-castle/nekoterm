@@ -31,7 +31,7 @@
 # stays small.
 set -uo pipefail
 
-ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 GROUPS_FILE=${E2E_GROUPS_FILE:-$ROOT/scripts/ci/e2e-groups.txt}
 WORKFLOW=${E2E_WORKFLOW:-$ROOT/.forgejo/workflows/ci.yml}
 OUTROOT=$ROOT/target/e2e-out
@@ -128,6 +128,54 @@ fixtures_stop_all() {
   done < <(docker volume ls --filter label=nekoterm-ci=1 --format '{{.Name}}' 2>/dev/null | grep -E "^nekoterm-ci-${_pat}-" || true)
 }
 
+evaluate_script() {
+  local s=$1 out=$2 log=$3 status=$4 secs=$5 res_out=${6:-}
+  local checks nfail nskip allowed why="" script_failed=0 summary_line has_xwd=""
+  checks=$(grep -cE '^(ok:|PASS)' "$log")
+  nfail=$(grep -cE '^FAIL' "$log")
+  grep -E '^skip' "$log" >"$log.skips" || true
+  while IFS= read -r allowed; do
+    [ -n "$allowed" ] && { grep -vF -- "$allowed" "$log.skips" >"$log.skips2"; mv "$log.skips2" "$log.skips"; }
+  done < <(allowed_skips "$s")
+  nskip=$(wc -l <"$log.skips")
+  rm -f "$log.skips"
+  [ "$status" -eq 0 ] || why="exit status $status"
+  [ "$checks" -gt 0 ] || why="${why:+$why, }reported no checks"
+  [ "$nfail" -eq 0 ] || why="${why:+$why, }$nfail FAIL line(s)"
+  [ "$nskip" -eq 0 ] || why="${why:+$why, }$nskip skipped check(s)"
+  if [ -n "$why" ]; then
+    script_failed=1
+    summary_line="FAILED  $s: $why ($checks ok, ${secs}s)"
+  else
+    summary_line="passed  $s: $checks checks, ${secs}s"
+  fi
+  if [ -d "$out" ]; then
+    if [ "$script_failed" -ne 0 ]; then
+      has_xwd=$(find "$out" -type f -name '*.xwd' 2>/dev/null || true)
+      if [ -n "$has_xwd" ]; then
+        python3 "$ROOT/scripts/xwd2png.py" --batch "$out" || true
+      fi
+    else
+      find "$out" -type f -name '*.xwd' -delete 2>/dev/null || true
+    fi
+  fi
+  # The 300 MB download of e2e-sftp-browser and the like are not worth uploading.
+  find "$out" -type f -size +5M -delete 2>/dev/null
+  # Sockets, pipes and links (the app's control socket, the fake serial device) make the artifact
+  # upload fail.
+  find "$out" ! -type f ! -type d -delete 2>/dev/null
+  if [ -n "$res_out" ]; then
+    printf '%s\n%s\n%s\n' "$script_failed" "$why" "$summary_line" >"$res_out"
+  else
+    summary+=("$summary_line")
+    if [ "$script_failed" -ne 0 ]; then
+      failed=1
+      echo "e2e-run: FAILED $s: $why"
+      grep -E '^(FAIL|skip)' "$log" | head -20
+    fi
+  fi
+}
+
 # Allow unit tests to source helper functions without executing the CLI entrypoint.
 if [ "${BASH_SOURCE[0]}" != "$0" ]; then
   return 0
@@ -155,6 +203,7 @@ if [ "${E2E_FIXTURES:-0}" = 1 ]; then
   export NEKOTERM_TELNET_IMAGE="nekoterm-telnetd-fixture:${NEKOTERM_FIXTURE_ID:-e2e}"
   # Only reuse the built image when tagged with a unique per-run id (removed by cleanup).
   [ -z "${NEKOTERM_FIXTURE_ID:-}" ] || export NEKOTERM_FIXTURE_REUSE_IMAGE=1
+  export NEKOTERM_FIXTURE_MODERN_ONLY=${NEKOTERM_FIXTURE_MODERN_ONLY:-1}
 fi
 BASE_FID=${NEKOTERM_FIXTURE_ID:-}
 
@@ -177,6 +226,9 @@ scripts=$(entries | awk -v g="$GROUP" '$1 == g { print $2 }')
 # A short prefix in front of every line would hide the script's own output; keep it plain.
 export DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-unix:path=/nonexistent}
 export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -1)}
+export NEKOTERM_E2E_DEFER_PNG=${NEKOTERM_E2E_DEFER_PNG:-1}
+export NEKOTERM_XINPUT_TYPE_DELAY=${NEKOTERM_XINPUT_TYPE_DELAY:-0.01}
+export NEKOTERM_XINPUT_KEY_DELAY=${NEKOTERM_XINPUT_KEY_DELAY:-0.02}
 # As root, real sudo never asks for a password, so e2e-logging.sh would skip its sudo-prompt case;
 # the stand-in asks like sudo does. Non-root runs (a developer's machine) use the real one.
 [ "$(id -u)" != 0 ] || export PATH="$ROOT/scripts/ci/shims:$PATH"
@@ -211,44 +263,6 @@ run_script_cmd() {
     env_prefix=(env "NEKOTERM_BIN=$ROOT/target/update-hooks/release/nekoterm")
   fi
   timeout -k 30 "${E2E_SCRIPT_TIMEOUT:-1500}" "${env_prefix[@]}" "${prefix[@]}" bash "$ROOT/scripts/$s" "$out"
-}
-
-evaluate_script() {
-  local s=$1 out=$2 log=$3 status=$4 secs=$5 res_out=${6:-}
-  local checks nfail nskip allowed why="" script_failed=0 summary_line
-  checks=$(grep -cE '^(ok:|PASS)' "$log")
-  nfail=$(grep -cE '^FAIL' "$log")
-  grep -E '^skip' "$log" >"$log.skips" || true
-  while IFS= read -r allowed; do
-    [ -n "$allowed" ] && { grep -vF -- "$allowed" "$log.skips" >"$log.skips2"; mv "$log.skips2" "$log.skips"; }
-  done < <(allowed_skips "$s")
-  nskip=$(wc -l <"$log.skips")
-  rm -f "$log.skips"
-  [ "$status" -eq 0 ] || why="exit status $status"
-  [ "$checks" -gt 0 ] || why="${why:+$why, }reported no checks"
-  [ "$nfail" -eq 0 ] || why="${why:+$why, }$nfail FAIL line(s)"
-  [ "$nskip" -eq 0 ] || why="${why:+$why, }$nskip skipped check(s)"
-  if [ -n "$why" ]; then
-    script_failed=1
-    summary_line="FAILED  $s: $why ($checks ok, ${secs}s)"
-  else
-    summary_line="passed  $s: $checks checks, ${secs}s"
-  fi
-  # The 300 MB download of e2e-sftp-browser and the like are not worth uploading.
-  find "$out" -type f -size +5M -delete 2>/dev/null
-  # Sockets, pipes and links (the app's control socket, the fake serial device) make the artifact
-  # upload fail.
-  find "$out" ! -type f ! -type d -delete 2>/dev/null
-  if [ -n "$res_out" ]; then
-    printf '%s\n%s\n%s\n' "$script_failed" "$why" "$summary_line" >"$res_out"
-  else
-    summary+=("$summary_line")
-    if [ "$script_failed" -ne 0 ]; then
-      failed=1
-      echo "e2e-run: FAILED $s: $why"
-      grep -E '^(FAIL|skip)' "$log" | head -20
-    fi
-  fi
 }
 
 remove_active_at() {
