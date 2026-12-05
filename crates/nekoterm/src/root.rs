@@ -1042,6 +1042,9 @@ pub struct Root {
     sidebar_width: f32,
     /// The right side's width (saved: `left_panel::keys::RIGHT_WIDTH`).
     right_width: f32,
+    /// The bottom dock's height as the user set it (`ui.bottom_height`); drawn fitted to the
+    /// window (`left_panel::bottom_height`), never written back smaller by a short window.
+    bottom_height: f32,
     ai_panel: Entity<crate::ai_panel::AiPanel>,
     ai_panel_visible: bool,
     widgets_panel: Entity<crate::widgets_panel::WidgetsPanel>,
@@ -1072,7 +1075,7 @@ pub struct Root {
     /// icon let go over it from the floating toolbar lands (`zone_at`), with the side's layout
     /// they were drawn for (bands drawn for another layout, another arrangement included, are
     /// not used).
-    zone_bands: [std::cell::RefCell<ZoneBands>; 2],
+    zone_bands: [std::cell::RefCell<ZoneBands>; 3],
     /// Each side's width before it was widened for two places side by side, and the width it
     /// was widened to (given back when the pair breaks or is stacked; `left_panel::Widened`,
     /// `sync_widths`).
@@ -1097,6 +1100,8 @@ pub struct Root {
     files_stack: Rc<Cell<Option<(f32, f32, f32, f32)>>>,
     /// The right side's body, as `left_stack`.
     right_stack: Rc<Cell<Option<(f32, f32, f32, f32)>>>,
+    /// Where the bottom dock's body last painted (as `right_stack`).
+    bottom_stack: Rc<Cell<Option<(f32, f32, f32, f32)>>>,
     /// The browser the Files view's toolbar acts on (the one clicked or typed in last).
     files_active: crate::left_panel::Which,
     /// In a panel too short for bookmarks and files both: the user asked for the bookmarks.
@@ -1114,6 +1119,7 @@ pub struct Root {
     last_plan: left::PlanCell,
     /// The right side's, as `last_plan`.
     right_last_plan: left::PlanCell,
+    bottom_last_plan: left::PlanCell,
     /// What the remote side draws besides its path line, header, list and count line, as last
     /// measured, and the measured height of that side and of its list.
     remote_extra: f32,
@@ -1694,6 +1700,7 @@ impl Root {
             sidebar_forced: false,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             right_width: DEFAULT_SIDEBAR_WIDTH,
+            bottom_height: crate::left_panel::BOTTOM_DEFAULT_H,
             ai_panel: ai_panel.clone(),
             ai_panel_visible: false,
             widgets_panel: widgets_panel.clone(),
@@ -1720,6 +1727,7 @@ impl Root {
             left_stack: Rc::new(Cell::new(None)),
             files_stack: Rc::new(Cell::new(None)),
             right_stack: Rc::new(Cell::new(None)),
+            bottom_stack: Rc::new(Cell::new(None)),
             files_active: Default::default(),
             prefer_bookmarks: false,
             panel_loaded: false,
@@ -1728,6 +1736,7 @@ impl Root {
             focus_seen: None,
             last_plan: Rc::new(Cell::new(None)),
             right_last_plan: Rc::new(Cell::new(None)),
+            bottom_last_plan: Rc::new(Cell::new(None)),
             remote_extra: 0.0,
             remote_side: Rc::new(Cell::new(None)),
             local_strip: Rc::new(Cell::new(None)),
@@ -3522,6 +3531,30 @@ impl Root {
         )
     }
 
+    /// The height the bottom dock's body is drawn at (0 when it is not drawn: nothing docked
+    /// there, or the sides collapsed): the user's height fitted to the window
+    /// (`left_panel::bottom_height`, its grip left out of the room). Taken from the terminal area
+    /// and both sides, never from the tab bar, toolbars or status bar.
+    pub(crate) fn bottom_drawn_height(&self, window: &Window) -> f32 {
+        if !(self.sidebar_visible && self.panel.sides.bottom.is_some()) {
+            return 0.0;
+        }
+        let ins = self.rail_insets();
+        let room = self.body_rect(window).h - ins.top - ins.bottom - crate::ui::split::GRIP_WIDTH;
+        crate::left_panel::bottom_height(self.bottom_height, room)
+    }
+
+    /// What the bottom dock takes from the body's height: its body and its grip (0 when it is
+    /// not drawn).
+    pub(crate) fn bottom_taken(&self, window: &Window) -> f32 {
+        let h = self.bottom_drawn_height(window);
+        if h > 0.0 {
+            h + crate::ui::split::GRIP_WIDTH
+        } else {
+            0.0
+        }
+    }
+
     fn content_size(&self, window: &Window) -> gpui::Size<gpui::Pixels> {
         let r = self.tile_rect(window);
         gpui::size(px(r.w), px(r.h))
@@ -3535,7 +3568,7 @@ impl Root {
         let t = crate::rail_place::tile_rect(
             (f32::from(vp.width), f32::from(vp.height)),
             TAB_BAR_HEIGHT + self.toolbar_height(),
-            self.status_bar_height(),
+            self.status_bar_height() + self.bottom_taken(window),
             self.rail_insets(),
             l,
             r,
@@ -11039,7 +11072,8 @@ impl Root {
         let (l, r) = self.drawn_side_widths(window);
         let ins = self.rail_insets();
         let x = match side {
-            Side::Left => ins.left + l + dx,
+            // The bottom dock has its own grip (`nudge_bottom_height`).
+            Side::Left | Side::Bottom => ins.left + l + dx,
             Side::Right => {
                 f32::from(window.viewport_size().width)
                     - self.active_right_drawer_width(window)
@@ -11049,6 +11083,53 @@ impl Root {
         };
         self.set_side_width(side, x, window, cx);
         self.save_side_widths(cx);
+    }
+
+    /// Follow a drag of the bottom dock's grip: `y` is the pointer in window coordinates. The
+    /// dock gets what is below the pointer (`left_panel::bottom_height_at`: at least its least
+    /// height, leaving the terminal area its share above).
+    fn set_bottom_height(&mut self, y: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let ins = self.rail_insets();
+        let body = self.body_rect(window);
+        let bottom = body.y + body.h - ins.bottom;
+        let room = body.h - ins.top - ins.bottom - crate::ui::split::GRIP_WIDTH;
+        // The grip's middle follows the pointer.
+        let h = crate::left_panel::bottom_height_at(
+            y + crate::ui::split::GRIP_WIDTH / 2.0,
+            bottom,
+            room,
+        );
+        if (h - self.bottom_height).abs() > 0.5 {
+            self.bottom_height = h;
+            self.resize_all(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// The bottom dock's grip moved by `dy` from where it is drawn (a keyboard nudge).
+    fn nudge_bottom_height(&mut self, dy: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let ins = self.rail_insets();
+        let body = self.body_rect(window);
+        let top = body.y + body.h - ins.bottom - self.bottom_taken(window);
+        self.set_bottom_height(top + crate::ui::split::GRIP_WIDTH / 2.0 + dy, window, cx);
+        self.save_bottom_height(cx);
+    }
+
+    /// Save the bottom dock's height as the user set it (`ui.bottom_height`), on its own.
+    fn save_bottom_height(&mut self, cx: &mut Context<Self>) {
+        let h = self.bottom_height.max(crate::left_panel::BOTTOM_MIN_H);
+        app::with_store(
+            cx,
+            move |s| {
+                let _ = s.store().update_settings(|st| {
+                    st.extra.insert(
+                        crate::left_panel::keys::BOTTOM_HEIGHT.to_string(),
+                        serde_json::json!(h),
+                    );
+                });
+            },
+            |_, _, _| {},
+        );
     }
 
     /// Save both sides' widths (a drag of one can set the other to the width it is drawn at).
@@ -14430,8 +14511,75 @@ impl Render for Root {
                     })
                     .children(rail_right)
                     .children(edges);
-                if rail_top.is_some() || rail_bottom.is_some() {
+                // The bottom dock (the owner's design, step 5): across the whole window width
+                // under the terminal area and both sides, above a toolbar attached at the bottom
+                // and the status bar, with its height grip on its top edge. Only in a terminal
+                // window: a view's own window draws that view alone (`view_window_content`).
+                let bottom_h = self.bottom_drawn_height(window);
+                if bottom_h <= 0.0 {
+                    // Not drawn: no drop bands left from an earlier layout.
+                    self.zone_bands[crate::left_panel::Side::Bottom.index()]
+                        .borrow_mut()
+                        .1
+                        .clear();
+                }
+                let bottom_dock = (bottom_h > 0.0).then(|| {
+                    let (d1, d2, d3) = (this.clone(), this.clone(), this.clone());
                     div()
+                        .id("dock-bottom")
+                        .debug_selector(|| "dock-bottom".to_string())
+                        .w_full()
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            splitter_handle(
+                                "bottom-dock-grip",
+                                Axis::Vertical,
+                                left::DRAG_BOTTOM_GRIP,
+                                &p,
+                                None,
+                                move |y, window, cx| {
+                                    d1.update(cx, |r, cx| r.set_bottom_height(y, window, cx))
+                                },
+                                move |_w, cx| d2.update(cx, |r, cx| r.save_bottom_height(cx)),
+                                move |dy, window, cx| {
+                                    d3.update(cx, |r, cx| r.nudge_bottom_height(dy, window, cx))
+                                },
+                            )
+                            .debug_selector(|| "bottom-dock-grip".to_string()),
+                        )
+                        .child(
+                            div()
+                                .id("side-bottom")
+                                .debug_selector(|| "side-bottom".to_string())
+                                .w_full()
+                                .h(px(bottom_h))
+                                .flex_none()
+                                .bg(p.chrome(p.panel))
+                                .text_color(hsla(p.text))
+                                // The same keyboard home as the sides' views.
+                                .capture_any_mouse_down(cx.listener(|this, _e, window, cx| {
+                                    this.pointer_in(Region::Sidebar, window, cx)
+                                }))
+                                .capture_any_mouse_up(cx.listener(|this, _e, window, cx| {
+                                    this.drop_in(Region::Sidebar, window, cx)
+                                }))
+                                .child(self.side_column(
+                                    crate::left_panel::Side::Bottom,
+                                    window,
+                                    cx,
+                                )),
+                        )
+                });
+                let bottom_band = self.bottom_edge_zone(cx);
+                if rail_top.is_some()
+                    || rail_bottom.is_some()
+                    || bottom_dock.is_some()
+                    || bottom_band.is_some()
+                {
+                    div()
+                        .relative()
                         .flex()
                         .flex_col()
                         .flex_1()
@@ -14439,7 +14587,9 @@ impl Render for Root {
                         .w_full()
                         .children(rail_top)
                         .child(row)
+                        .children(bottom_dock)
                         .children(rail_bottom)
+                        .children(bottom_band)
                         .into_any_element()
                 } else {
                     row.into_any_element()
@@ -16807,6 +16957,7 @@ mod cmd_f_routing_tests {
                     r.panel.sides = crate::left_panel::Sides {
                         left: Some(crate::left_panel::PanelMode::LOCAL_FILES),
                         right: None,
+                        bottom: None,
                     };
                     r.sidebar_visible = true;
                     r.ensure_local(window, cx);
@@ -17552,6 +17703,7 @@ mod gpui_tests {
                 let saved = crate::left_panel::Sides {
                     left: Some(local_with_bookmarks),
                     right: None,
+                    bottom: None,
                 };
                 r.panel.sides = saved;
                 r.panel_saved = saved;
@@ -17971,6 +18123,7 @@ mod gpui_tests {
                         Sides {
                             left: left_of(dragged, from_left),
                             right: Some(PanelMode::alone(alone)),
+                            bottom: None,
                         },
                         window,
                         cx,
@@ -18028,6 +18181,7 @@ mod gpui_tests {
                         Sides {
                             left: left_of(dragged, from_left),
                             right: Some(PanelMode::alone(alone)),
+                            bottom: None,
                         },
                         window,
                         cx,
@@ -18099,6 +18253,7 @@ mod gpui_tests {
                                 .activate(View::LocalFiles),
                         ),
                         right: Some(PanelMode::alone(View::Files)),
+                        bottom: None,
                     },
                     window,
                     cx,
@@ -18226,6 +18381,7 @@ mod gpui_tests {
                     Sides {
                         left: None,
                         right: Some(PanelMode::alone(View::Bookmarks)),
+                        bottom: None,
                     },
                     window,
                     cx,
@@ -18276,6 +18432,7 @@ mod gpui_tests {
                     Sides {
                         left: Some(PanelMode::alone(View::Files)),
                         right: None,
+                        bottom: None,
                     },
                     window,
                     cx,
@@ -18370,6 +18527,178 @@ mod gpui_tests {
                 r.sidebar_width
             );
         });
+    }
+
+    /// The bottom dock (the owner's design, step 5): a rail icon dragged onto the band along the
+    /// window's bottom edge docks its view there, drawn across the whole window width under the
+    /// terminal area; its grip changes its height (saved); dragged back to the left edge strip it
+    /// leaves the bottom. Dragged with the mouse, as on screen. (A gpui test: runs on Linux, not
+    /// on Windows.) `debug_bounds` keeps entries of earlier frames, so what is gone is checked in
+    /// the state.
+    #[gpui::test]
+    fn an_icon_dropped_on_the_bottom_band_docks_along_the_bottom(cx: &mut TestAppContext) {
+        use crate::left_panel::{PanelMode, Side, View};
+        let (root, cx) = open_test_root(cx);
+        let refresh = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        };
+        let none = gpui::Modifiers::none;
+        // Press on `from`, move a little (the drag starts), then to `to`, and let go there.
+        // `to` is asked for once the drag is under way (the bands are drawn only then).
+        let drag = |from: gpui::Point<gpui::Pixels>,
+                    to: &dyn Fn(&mut VisualTestContext) -> gpui::Point<gpui::Pixels>,
+                    cx: &mut VisualTestContext| {
+            cx.simulate_mouse_down(from, MouseButton::Left, none());
+            cx.simulate_mouse_move(
+                point(from.x + px(20.0), from.y + px(4.0)),
+                Some(MouseButton::Left),
+                none(),
+            );
+            refresh(cx);
+            let to = to(cx);
+            cx.simulate_mouse_move(
+                point((from.x + to.x) / 2.0, (from.y + to.y) / 2.0),
+                Some(MouseButton::Left),
+                none(),
+            );
+            refresh(cx);
+            cx.simulate_mouse_move(to, Some(MouseButton::Left), none());
+            refresh(cx);
+            cx.simulate_mouse_up(to, MouseButton::Left, none());
+            refresh(cx);
+        };
+        let vw = cx.update(|window, _| f32::from(window.viewport_size().width));
+        root.read_with(cx, |r, _| {
+            assert_eq!(r.panel.sides.bottom, None, "empty at first")
+        });
+
+        // Quick commands onto the band along the bottom.
+        let icon = cx
+            .debug_bounds("rail-quick_commands")
+            .expect("icon drawn")
+            .center();
+        drag(
+            icon,
+            &|cx| {
+                cx.debug_bounds("dock-bottom-band")
+                    .expect("the bottom band is drawn while an icon is dragged")
+                    .center()
+            },
+            cx,
+        );
+        root.read_with(cx, |r, _| {
+            assert_eq!(r.panel.sides.bottom, Some(PanelMode::QUICK_COMMANDS));
+            assert_eq!(
+                r.panel_saved.bottom,
+                Some(PanelMode::QUICK_COMMANDS),
+                "saved"
+            );
+            assert_eq!(
+                r.panel.sides.side_of(View::QuickCommands),
+                Some(Side::Bottom)
+            );
+        });
+        let dock = cx.debug_bounds("side-bottom").expect("bottom dock drawn");
+        let bm = cx
+            .debug_bounds("left-bookmarks")
+            .expect("Bookmarks still on the left");
+        assert_eq!(dock.origin.x, px(0.0), "from the window's left edge");
+        assert!(
+            (f32::from(dock.size.width) - vw).abs() < 1.0,
+            "across the whole window ({:?})",
+            dock.size.width
+        );
+        assert!(
+            dock.origin.y >= bm.origin.y + bm.size.height,
+            "under the left side"
+        );
+        let h0 = f32::from(dock.size.height);
+        assert!(
+            (h0 - crate::left_panel::BOTTOM_DEFAULT_H).abs() < 1.0,
+            "its default height ({h0})"
+        );
+        let quick = cx
+            .debug_bounds("left-quick-commands-body")
+            .expect("Quick commands drawn");
+        assert!(quick.origin.y >= dock.origin.y, "drawn in the dock");
+        // The terminal area gave up the dock's height.
+        let tile_bottom = cx.update(|window, app| {
+            root.update(app, |r, _| {
+                let t = r.tile_rect(window);
+                t.y + t.h
+            })
+        });
+        assert!(tile_bottom <= f32::from(dock.origin.y), "{tile_bottom}");
+
+        // The grip on its top edge: 60 px up makes the dock 60 px taller, and is saved.
+        let grip = cx
+            .debug_bounds("bottom-dock-grip")
+            .expect("grip drawn")
+            .center();
+        cx.simulate_mouse_down(grip, MouseButton::Left, none());
+        cx.simulate_mouse_move(
+            point(grip.x, grip.y - px(30.0)),
+            Some(MouseButton::Left),
+            none(),
+        );
+        refresh(cx);
+        cx.simulate_mouse_move(
+            point(grip.x, grip.y - px(60.0)),
+            Some(MouseButton::Left),
+            none(),
+        );
+        refresh(cx);
+        cx.simulate_mouse_up(point(grip.x, grip.y - px(60.0)), MouseButton::Left, none());
+        refresh(cx);
+        let h1 = root.read_with(cx, |r, _| r.bottom_height);
+        assert!((h1 - (h0 + 60.0)).abs() < 3.0, "{h0} -> {h1}");
+        let dock = cx.debug_bounds("side-bottom").expect("bottom dock drawn");
+        assert!((f32::from(dock.size.height) - h1).abs() < 1.0);
+        let stored = cx.update(|_, app| {
+            app.global::<Services>()
+                .store()
+                .settings()
+                .ok()
+                .and_then(|s| {
+                    s.extra
+                        .get(crate::left_panel::keys::BOTTOM_HEIGHT)
+                        .and_then(|v| v.as_f64())
+                })
+        });
+        assert!(
+            stored.is_some_and(|s| (s as f32 - h1).abs() < 1.0),
+            "saved: {stored:?}"
+        );
+
+        // Back to the left edge strip: off the bottom, onto the left side.
+        let icon = cx
+            .debug_bounds("rail-quick_commands")
+            .expect("icon drawn")
+            .center();
+        let left_strip = cx.update(|window, app| {
+            root.update(app, |r, _| {
+                let ins = r.rail_insets();
+                let body = r.body_rect(window);
+                point(px(ins.left + 10.0), px(body.y + 80.0))
+            })
+        });
+        drag(icon, &|_| left_strip, cx);
+        root.read_with(cx, |r, _| {
+            assert_eq!(r.panel.sides.bottom, None, "left the bottom");
+            assert!(
+                r.panel
+                    .sides
+                    .left
+                    .is_some_and(|m| m.holds(View::QuickCommands)),
+                "{:?}",
+                r.panel.sides
+            );
+        });
+        // The terminal has its height back.
+        let tile_h = cx.update(|window, app| root.update(app, |r, _| r.tile_rect(window).h));
+        assert!(tile_h > h1, "{tile_h}");
     }
 
     /// The Files icon (the owner's design, step 3a): a click opens This computer, Server and
@@ -18647,6 +18976,7 @@ mod gpui_tests {
                     Sides {
                         left: Some(PanelMode::alone(View::LocalFiles)),
                         right: None,
+                        bottom: None,
                     },
                     window,
                     cx,
@@ -18759,6 +19089,7 @@ mod gpui_tests {
                     Sides {
                         left: Some(PanelMode::alone(View::Files)),
                         right: None,
+                        bottom: None,
                     },
                     window,
                     cx,

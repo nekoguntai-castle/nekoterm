@@ -1952,6 +1952,33 @@ static REGISTRY: &[SettingInfo] = &[
         "The left place's share of the right side's width when its two places sit side by side",
     ),
     row(
+        "ui.bottom_views",
+        Kind::Text,
+        DefaultValue::Absent(&DefaultValue::Text("")),
+        None,
+        "Bottom dock views",
+        "The views docked along the bottom of the window, left to right (up to two places, the same names as Left panel views, comma separated); empty means nothing there; a view also listed on a side stays on that side",
+    ),
+    row(
+        "ui.bottom_beside_split",
+        Kind::Float { min: 0.0, max: 1.0 },
+        DefaultValue::Absent(&DefaultValue::Float(0.5)),
+        None,
+        "Bottom dock split",
+        "The left place's share of the bottom dock's width when it holds two places (they always sit side by side there)",
+    ),
+    row(
+        "ui.bottom_height",
+        Kind::Float {
+            min: 120.0,
+            max: 100_000.0,
+        },
+        DefaultValue::Absent(&DefaultValue::Float(240.0)),
+        None,
+        "Bottom dock height",
+        "Height of the bottom dock when views are docked there; a window too short for it draws it lower",
+    ),
+    row(
         "ui.files_follow_terminal",
         Kind::Bool,
         DefaultValue::Absent(&DefaultValue::Bool(false)),
