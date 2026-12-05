@@ -1125,7 +1125,7 @@ pub fn broadcast_recent_changed(excluding: Option<WindowId>, cx: &mut App) {
 }
 
 /// Notify all other open windows that live transfer state or active transfer counts changed so
-/// their status bar badges, Widgets panels, and open Transfers dialogs refresh immediately.
+/// their status bar badges, Widgets panels, History tabs and transfer strips refresh immediately.
 pub fn broadcast_transfers_changed(excluding: Option<WindowId>, cx: &mut App) {
     for (id, handle, _) in live_windows(cx) {
         if excluding == Some(id) {

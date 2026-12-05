@@ -434,8 +434,6 @@ pub enum DialogKind {
     Containers,
     /// Manage user-configured stdio MCP servers (`ui.mcp_servers`).
     McpServers,
-    /// Unified transfer ledger and live SFTP + in-band transfer manager.
-    Transfers,
     /// Any other dialog entity (it must emit `AppRequest` and provide its focus handle).
     Custom {
         view: gpui::AnyView,

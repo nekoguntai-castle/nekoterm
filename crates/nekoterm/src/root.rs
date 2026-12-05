@@ -485,7 +485,6 @@ pub(crate) enum ModalRole {
     General,
     Settings,
     Sync,
-    Transfers,
     Link,
     X11Trust,
     AgentFwdTrust,
@@ -1045,6 +1044,11 @@ pub struct Root {
     /// The bottom dock's height as the user set it (`ui.bottom_height`); drawn fitted to the
     /// window (`left_panel::bottom_height`), never written back smaller by a short window.
     bottom_height: f32,
+    /// The window's height at the last drawing (caps the merged strip's band when expanded).
+    viewport_h: f32,
+    /// The merged strip's one expanded state at its last drawing; None when it was not drawn
+    /// (`left_panel::merged_expanded`).
+    merged_expanded: Option<bool>,
     ai_panel: Entity<crate::ai_panel::AiPanel>,
     ai_panel_visible: bool,
     widgets_panel: Entity<crate::widgets_panel::WidgetsPanel>,
@@ -1242,11 +1246,11 @@ pub struct Root {
     update: Entity<crate::update::UpdateController>,
     /// The details dialog while it is open (gone from here once it is closed).
     update_dialog: Option<gpui::WeakEntity<crate::update::dialog::UpdateDialog>>,
-    /// The unified Transfers dialog while open, for live refresh notifications.
-    transfers_dialog: Option<gpui::WeakEntity<crate::transfers_view::TransfersDialog>>,
     /// The Transfers view of the left panel while the panel shows it (made on first show,
-    /// dropped when it is not shown any more so its refresh ticker stops).
+    /// dropped when it is not shown any more so its store subscription goes).
     transfers_panel: Option<Entity<crate::transfers_panel::TransfersPanel>>,
+    /// History's chip and rows drawn, kept while the panel above is dropped and made again.
+    history_view: std::rc::Rc<std::cell::Cell<crate::transfers_view::HistoryView>>,
     /// The transfer strips under the docked lists and what they hold (`root/strip.rs`).
     strips: strip::Strips,
     /// The half holding the Transfers view was folded to a bar at the last draw.
@@ -1701,6 +1705,8 @@ impl Root {
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             right_width: DEFAULT_SIDEBAR_WIDTH,
             bottom_height: crate::left_panel::BOTTOM_DEFAULT_H,
+            viewport_h: 0.0,
+            merged_expanded: None,
             ai_panel: ai_panel.clone(),
             ai_panel_visible: false,
             widgets_panel: widgets_panel.clone(),
@@ -1794,8 +1800,8 @@ impl Root {
             session_save_gen: 0,
             update: update.clone(),
             update_dialog: None,
-            transfers_dialog: None,
             transfers_panel: None,
+            history_view: Default::default(),
             strips: strip::Strips::new(cx),
             transfers_folded: false,
             pending_ledger_resumes: PendingLedgerResumes::default(),
@@ -3601,10 +3607,10 @@ impl Root {
             &model,
             &self.palette,
             Some(move |window: &mut Window, cx: &mut gpui::App| {
-                // The running count opens History (the file views, History drawn), as the
-                // History shortcut does; a second click never hides it.
+                // The running count brings up the file list whose strip shows a running
+                // transfer (History when only Files panes run); a second click never hides it.
                 let _ = root_transfers.update(cx, |this, cx| {
-                    this.show_transfers_view(window, cx);
+                    this.show_running_transfers(window, cx);
                 });
             }),
             Some(move |window: &mut Window, cx: &mut gpui::App| {
@@ -7618,9 +7624,6 @@ impl Root {
             ModalRole::UnlockQueue(_) => self.cancel_pending(cx),
             ModalRole::Settings => self.refresh_toolbar_refs(cx),
             ModalRole::Sync => crate::window_hub::on_sync_dialog_closed(self.window_id, cx),
-            ModalRole::Transfers => {
-                self.transfers_dialog = None;
-            }
             ModalRole::General
             | ModalRole::X11Trust
             | ModalRole::AgentFwdTrust
@@ -9190,22 +9193,6 @@ impl Root {
         out
     }
 
-    pub(crate) fn set_transfers_dialog(
-        &mut self,
-        dialog: gpui::WeakEntity<crate::transfers_view::TransfersDialog>,
-    ) {
-        self.transfers_dialog = Some(dialog);
-    }
-
-    /// Open the full history window (the History view's "Open history window"); one already
-    /// open stays.
-    pub(crate) fn open_transfers_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.modals.iter().any(|m| m.role == ModalRole::Transfers) {
-            return;
-        }
-        self.open_dialog(DialogKind::Transfers, window, cx);
-    }
-
     pub(crate) fn collect_all_live_transfers(
         &self,
         cx: &gpui::App,
@@ -9218,13 +9205,6 @@ impl Root {
     }
 
     pub(crate) fn refresh_transfers_from_other_window(&mut self, cx: &mut Context<Self>) {
-        if let Some(d_weak) = self.transfers_dialog.clone() {
-            cx.defer(move |cx| {
-                if let Some(d) = d_weak.upgrade() {
-                    d.update(cx, |d, cx| d.refresh_live(cx));
-                }
-            });
-        }
         if let Some(panel) = self.transfers_panel.clone() {
             cx.defer(move |cx| panel.update(cx, |p, cx| p.refresh_live(cx)));
         }
@@ -13979,6 +13959,7 @@ impl Root {
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.viewport_h = f32::from(window.viewport_size().height);
         self.check_term_menu(window, cx);
         self.check_tab_menu(window, cx);
         self.check_shell_menu(window, cx);
@@ -17621,7 +17602,6 @@ mod gpui_tests {
         let about = DialogKind::About;
         let settings = DialogKind::Settings(SettingsSection::Appearance);
         let settings_quick_new = DialogKind::SettingsQuickNew;
-        let transfers = DialogKind::Transfers;
         let drop_upload = DialogKind::DropUpload(crate::drop_upload_dialog::DropUploadSpec {
             host_label: "web-01".into(),
             summary: "notes.txt".into(),
@@ -17660,11 +17640,6 @@ mod gpui_tests {
                 "settings-quick-new",
                 crate::ui::modal::backdrop_dismisses(&settings_quick_new),
                 settings_quick_new,
-            ),
-            (
-                "transfers",
-                crate::ui::modal::backdrop_dismisses(&transfers),
-                transfers,
             ),
             (
                 "drop-upload",
