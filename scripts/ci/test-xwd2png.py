@@ -150,6 +150,50 @@ def main():
     bad_bpp = make_xwd(2, 2, 24, 0, 0xFF0000, 0x00FF00, 0x0000FF, make_pixels(2, 2))
     bad_bpp = bad_bpp[:44] + struct.pack(">I", 16) + bad_bpp[48:]
     expect_exit("unsupported bpp", lambda: xwd2png.decode_xwd(bad_bpp))
+    zero_dim = make_xwd(0, 0, 32, 0, 0xFF0000, 0x00FF00, 0x0000FF, [])
+    expect_exit("zero dimensions (0x0)", lambda: xwd2png.decode_xwd(zero_dim))
+    zero_w = make_xwd(0, 4, 32, 0, 0xFF0000, 0x00FF00, 0x0000FF, [])
+    expect_exit("zero width (0x4)", lambda: xwd2png.decode_xwd(zero_w))
+    zero_h = make_xwd(4, 0, 32, 0, 0xFF0000, 0x00FF00, 0x0000FF, [])
+    expect_exit("zero height (4x0)", lambda: xwd2png.decode_xwd(zero_h))
+
+    # --batch conversion: converts all *.xwd recursively, removes .xwd, keeps non-xwd files,
+    # and continues converting valid files even if one .xwd is truncated.
+    with tempfile.TemporaryDirectory() as tmp:
+        sub = os.path.join(tmp, "nested")
+        os.makedirs(sub)
+        f1 = os.path.join(tmp, "a.xwd")
+        f2 = os.path.join(sub, "b.xwd")
+        keep = os.path.join(tmp, "keep.log")
+        for p in (f1, f2):
+            with open(p, "wb") as f:
+                f.write(buf)
+        with open(keep, "w", encoding="utf-8") as f:
+            f.write("ok\n")
+        converted, failed = xwd2png.batch_convert(tmp)
+        assert (converted, failed) == (2, 0), f"expected (2, 0), got {(converted, failed)}"
+        assert not os.path.exists(f1) and not os.path.exists(f2), "converted .xwd should be removed"
+        assert os.path.exists(keep), "non-xwd file must be preserved"
+        for png_path in (os.path.join(tmp, "a.png"), os.path.join(sub, "b.png")):
+            with Image.open(png_path) as png:
+                assert png.mode == "RGB"
+                assert png.size == (17, 11)
+                assert png.tobytes() == ref_decode(buf)
+
+        # Resilience: one truncated .xwd must not stop another valid .xwd from converting.
+        bad_xwd = os.path.join(tmp, "00-bad.xwd")
+        good_xwd = os.path.join(tmp, "01-good.xwd")
+        with open(bad_xwd, "wb") as f:
+            f.write(b"\x00" * 12)
+        with open(good_xwd, "wb") as f:
+            f.write(buf)
+        converted2, failed2 = xwd2png.batch_convert(tmp)
+        assert (converted2, failed2) == (1, 1), f"expected (1, 1), got {(converted2, failed2)}"
+        assert os.path.exists(os.path.join(tmp, "01-good.png"))
+        assert not os.path.exists(good_xwd)
+    print("ok: --batch recursive conversion and partial-failure resilience")
+
+    expect_exit("--batch missing dir", lambda: xwd2png.batch_convert("/nonexistent-xwd2png-dir"))
 
 
 if __name__ == "__main__":

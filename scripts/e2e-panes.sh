@@ -63,7 +63,7 @@ XI="python3 $ROOT/scripts/xinput.py"
 FAIL=0
 PRIVATE_X=${PRIVATE_X:-738}; PRIVATE_Y=${PRIVATE_Y:-88}
 check() { if eval "$2"; then echo "ok:   $1"; else echo "FAIL: $1"; FAIL=1; fi; }
-shot() { xwd -id "$W" -out "$OUT/$1.xwd" 2>/dev/null && python3 "$ROOT/scripts/xwd2png.py" "$OUT/$1.xwd" "$OUT/$1.png" && rm -f "$OUT/$1.xwd"; }
+. "$ROOT/scripts/lib-shot.sh"
 key() { $XI key "$1"; sleep "${2:-0.25}"; }
 alive() { kill -0 "$APP" 2>/dev/null; }
 accepted() { docker exec "$BASTION_CONTAINER" sh -c "grep -c 'Accepted password' /tmp/sshd_2201.conf.log 2>/dev/null || true" | tr -d '\r\n'; }
@@ -172,20 +172,20 @@ shot p06-after-keyboard-resize
 # --- 5. zoom
 run "stty size > \"\$O/z_before\"" 0.6
 key ctrl+shift+z 1.0
-shot p07-zoomed
+shot_png p07-zoomed
 run "stty size > \"\$O/z_zoomed\"" 0.6
 check "zoom: the pane fills the tab ($(cols "$OUT/z_before") -> $(cols "$OUT/z_zoomed") columns)" '[ "$(cols "$OUT/z_zoomed")" -gt "$(( $(cols "$OUT/z_before") + 20 ))" ]'
 key ctrl+shift+z 1.0
 run "stty size > \"\$O/z_after\"" 0.6
 check "zoom again: the size is back ($(cols "$OUT/z_after"))" '[ "$(cols "$OUT/z_after")" = "$(cols "$OUT/z_before")" ]'
-shot p08-unzoomed
+shot_png p08-unzoomed
 check "zoomed: the chip is drawn in the pane ($(chippx p07-zoomed) accent pixels) and the tab says zoom ($(tabpx p07-zoomed))" '[ "$(chippx p07-zoomed)" -gt 150 ] && [ "$(tabpx p07-zoomed)" -gt 20 ]'
 check "not zoomed: no chip and no tab marker ($(chippx p08-unzoomed), $(tabpx p08-unzoomed))" '[ "$(chippx p08-unzoomed)" = 0 ] && [ "$(tabpx p08-unzoomed)" = 0 ]'
 key ctrl+shift+z 0.8
-shot p08b-zoomed-again
+shot_png p08b-zoomed-again
 check "zoomed again: the chip is back ($(chippx p08b-zoomed-again))" '[ "$(chippx p08b-zoomed-again)" -gt 150 ]'
 $XI click $((WX+950)) $((WY+625)); sleep 0.8
-shot p08c-chip-clicked
+shot_png p08c-chip-clicked
 run "stty size > \"\$O/z_chip\"" 0.6
 check "a click on the chip ended the zoom (columns $(cols "$OUT/z_chip") = $(cols "$OUT/z_before"), chip and marker gone)" '[ "$(cols "$OUT/z_chip")" = "$(cols "$OUT/z_before")" ] && [ "$(chippx p08c-chip-clicked)" = 0 ] && [ "$(tabpx p08c-chip-clicked)" = 0 ]'
 # Right-click menu on the active pane (pane 1; no selection, three panes, no SSH). Zoom pane (z) and

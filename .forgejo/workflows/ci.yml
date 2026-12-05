@@ -86,6 +86,7 @@ jobs:
           bash scripts/ci/test-prune-target-cache.sh
           bash scripts/ci/e2e-run.sh check
           python3 scripts/ci/test-xwd2png.py
+          python3 scripts/ci/test-xinput.py
 
       - name: Classify changed files
         id: filter
@@ -834,7 +835,7 @@ jobs:
     env:
       E2E_FIXTURES: ${{ matrix.fixtures }}
       NEKOTERM_CI_MATRIX: ${{ matrix.group }}
-      E2E_JOBS: "4"
+      E2E_JOBS: "5"
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - name: Check if group is affected
@@ -927,7 +928,7 @@ jobs:
     env:
       E2E_FIXTURES: "0"
       NEKOTERM_CI_MATRIX: "gui"
-      E2E_JOBS: "4"
+      E2E_JOBS: "5"
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - name: Checkout
