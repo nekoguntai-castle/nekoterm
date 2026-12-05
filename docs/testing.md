@@ -157,9 +157,15 @@ line starting with `skip` (a case that did not run must not look like a pass). E
 listed as `allow-skip` lines (none today: the CI image pre-bakes PowerShell 7.7.0, with
 `scripts/ci/install-pwsh.sh` as a fallback in `gui` if `pwsh` is missing, pinned by the sha256 GitHub
 publishes for the release asset, so the pwsh part of `test-shell-snippets.sh` runs; the Windows runs
-stay in `pwsh_snippet.rs`). Every script of a group runs even after one failed; in CI, `E2E_JOBS=4`
-runs up to four scripts concurrently per group (staggered by 2 seconds to reduce Xvfb display-picking
-races, with non-interleaved grouped logs printed as each script finishes). `e2e-run.sh` also
+stay in `pwsh_snippet.rs`). Every script of a group runs even after one failed; in CI, `E2E_JOBS=5`
+runs up to five scripts concurrently per group (staggered by 2 seconds to reduce Xvfb display-picking
+races, with non-interleaved grouped logs printed as each script finishes). To avoid redundant work in
+CI, `e2e-run.sh` exports `NEKOTERM_E2E_DEFER_PNG=1` (visual-review `shot` calls keep raw `.xwd` dumps
+and only batch-encode them to `.png` via `scripts/xwd2png.py --batch` if the script fails, deleting
+them on pass; pixel-asserted screenshots always use `shot_png` immediately), `NEKOTERM_XINPUT_TYPE_DELAY=0.01`,
+`NEKOTERM_XINPUT_KEY_DELAY=0.02`, and (for fixture groups) `NEKOTERM_FIXTURE_MODERN_ONLY=1` so SSH
+E2E scripts spin up only `bastion` on port 2201 with ed25519 keys (`e2e-ssh.sh` opts back into the
+full fixture for keyboard-interactive and multi-prompt ports). `e2e-run.sh` also
 refuses a `target/release/nekoterm` whose `--version` says
 "test hooks", and stops starting scripts after 30 minutes (`E2E_GROUP_BUDGET`): the rest are listed as
 "NOT RUN" and fail the group. On failure the job uploads the numbered screenshots and the logs
