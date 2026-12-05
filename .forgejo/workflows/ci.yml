@@ -25,10 +25,12 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_NET_RETRY: "5"
   # Cargo.toml sets fat LTO + codegen-units=1 + panic=abort for shipped release binaries;
-  # override in CI so test/selftest builds stay optimized (-O2, debug_assertions=false) without
-  # spending minutes per binary in LTO, and set panic=unwind so `cargo build --release` and
-  # `cargo test --release` share compiled dependencies instead of compiling the dependency graph
-  # twice. Real releases (.github/workflows/release.yml) still use Cargo.toml as-is.
+  # override in CI for jobs that still use `--release` (e.g. `docker`) so builds stay optimized
+  # (-O2, debug_assertions=false) without spending minutes per binary in LTO, and set panic=unwind
+  # so `cargo build --release` and `cargo test --release` share compiled dependencies. GUI/hook
+  # builds (`build`, `build-update-hooks`) use `[profile.ci-test]`, workspace unit tests (`test`)
+  # use `[profile.ci-unit]`, and real releases (.github/workflows/release.yml) still use Cargo.toml
+  # as-is.
   CARGO_PROFILE_RELEASE_LTO: "off"
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
   CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
@@ -81,6 +83,7 @@ jobs:
           bash scripts/ci/test-e2e-run.sh
           bash scripts/ci/test-run-test-bins-parallel.sh
           bash scripts/ci/test-seed-features-match.sh
+          bash scripts/ci/test-prune-target-cache.sh
           bash scripts/ci/e2e-run.sh check
           python3 scripts/ci/test-xwd2png.py
 
@@ -176,10 +179,10 @@ jobs:
             /usr/local/cargo/registry/cache
             /usr/local/cargo/git
             target
-          key: ${{ runner.os }}-trixie-lint-v4-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
+          key: ${{ runner.os }}-trixie-lint-v5-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**', 'crates/nekoterm-store/Cargo.toml', 'crates/nekoterm-store/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-trixie-lint-v4-
-            ${{ runner.os }}-trixie-lint-v3-
+            ${{ runner.os }}-trixie-lint-v5-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
+            ${{ runner.os }}-trixie-lint-v5-
 
       - name: Restore third_party mtimes
         run: bash scripts/ci/restore-third-party-mtime.sh restore target
@@ -229,9 +232,10 @@ jobs:
             /usr/local/cargo/registry/cache
             /usr/local/cargo/git
             target
-          key: ${{ runner.os }}-trixie-build-v5-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
+          key: ${{ runner.os }}-trixie-build-v6-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**', 'crates/nekoterm-store/Cargo.toml', 'crates/nekoterm-store/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-trixie-build-v5-
+            ${{ runner.os }}-trixie-build-v6-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
+            ${{ runner.os }}-trixie-build-v6-
 
       - name: Check Rust toolchain
         run: scripts/ci/setup-rust.sh
@@ -240,7 +244,7 @@ jobs:
         run: bash scripts/ci/restore-third-party-mtime.sh restore target
 
       - name: Build GUI binary
-        run: cargo build --release -p nekoterm --features test-hooks
+        run: cargo build --profile ci-test -p nekoterm --features test-hooks
 
       # Share the Debian 13 GUI binary and seed test binary with `selftest` and `e2e` so the
       # workspace is compiled once instead of rebuilding `nekoterm` in every GUI job.
@@ -254,9 +258,9 @@ jobs:
         run: |
           rm -rf "$STAGE_DIR"
           mkdir -p "$STAGE_DIR"
-          cp target/release/nekoterm "$STAGE_DIR/nekoterm"
+          cp target/ci-test/nekoterm "$STAGE_DIR/nekoterm"
           if { [ "$EVENT_NAME" != "push" ] || [[ "$REF" == refs/heads/forgejo-mq/* ]]; } && [ "$RUN_E2E" = "true" ]; then
-            seed_bin=$(cargo test --release -p nekoterm-seed --lib --no-run --message-format=json \
+            seed_bin=$(cargo test --profile ci-test -p nekoterm-seed --lib --no-run --message-format=json \
               | python3 -c 'import json,sys; bins=[d["executable"] for l in sys.stdin if l.startswith("{") for d in [json.loads(l)] if d.get("reason")=="compiler-artifact" and d.get("profile",{}).get("test") and d.get("executable")]; print(bins[-1] if bins else "")')
             [ -n "$seed_bin" ] && [ -x "$seed_bin" ] || { echo "could not locate nekoterm-seed test binary" >&2; exit 1; }
             cp "$seed_bin" "$STAGE_DIR/nekoterm-seed-tests"
@@ -271,6 +275,10 @@ jobs:
           name: nekoterm-linux-bin
           path: ${{ runner.temp }}/ci-bin
           retention-days: 1
+
+      - name: Prune target cache
+        if: "!startsWith(github.ref, 'refs/heads/forgejo-mq/') && steps.cache.outputs.cache-hit != 'true'"
+        run: bash scripts/ci/prune-target-cache.sh target
 
       - name: Save cargo and target cache
         if: "!startsWith(github.ref, 'refs/heads/forgejo-mq/') && steps.cache.outputs.cache-hit != 'true'"
@@ -313,9 +321,10 @@ jobs:
             /usr/local/cargo/registry/cache
             /usr/local/cargo/git
             target-update-hooks
-          key: ${{ runner.os }}-trixie-update-hooks-v6-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
+          key: ${{ runner.os }}-trixie-update-hooks-v7-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**', 'crates/nekoterm-store/Cargo.toml', 'crates/nekoterm-store/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-trixie-update-hooks-v6-
+            ${{ runner.os }}-trixie-update-hooks-v7-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
+            ${{ runner.os }}-trixie-update-hooks-v7-
 
       - name: Check Rust toolchain
         run: scripts/ci/setup-rust.sh
@@ -367,6 +376,10 @@ jobs:
           path: ${{ runner.temp }}/ci-hooks-bin
           retention-days: 1
 
+      - name: Prune update-hooks target cache
+        if: "!startsWith(github.ref, 'refs/heads/forgejo-mq/') && steps.cache-hooks.outputs.cache-hit != 'true'"
+        run: bash scripts/ci/prune-target-cache.sh target-update-hooks
+
       - name: Save cargo and update-hooks target cache
         if: "!startsWith(github.ref, 'refs/heads/forgejo-mq/') && steps.cache-hooks.outputs.cache-hit != 'true'"
         uses: https://data.forgejo.org/actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
@@ -388,7 +401,7 @@ jobs:
     timeout-minutes: 45
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
-      NEKOTERM_TEST_PROFILE: ci-test
+      NEKOTERM_TEST_PROFILE: ci-unit
     steps:
       - name: Checkout
         uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
@@ -407,9 +420,10 @@ jobs:
             /usr/local/cargo/registry/cache
             /usr/local/cargo/git
             target
-          key: ${{ runner.os }}-trixie-test-v5-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
+          key: ${{ runner.os }}-trixie-test-v6-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**', 'crates/nekoterm-store/Cargo.toml', 'crates/nekoterm-store/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-trixie-test-v5-
+            ${{ runner.os }}-trixie-test-v6-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
+            ${{ runner.os }}-trixie-test-v6-
 
       - name: Check Rust toolchain
         run: scripts/ci/setup-rust.sh
@@ -423,7 +437,7 @@ jobs:
         env:
           ARTIFACTS_JSON: ${{ runner.temp }}/test-artifacts.json
         run: |
-          if ! cargo test --profile ci-test --workspace --no-run --message-format=json > "$ARTIFACTS_JSON"; then
+          if ! cargo test --profile ci-unit --workspace --no-run --message-format=json > "$ARTIFACTS_JSON"; then
             python3 - "$ARTIFACTS_JSON" <<'PY' || true
           import json, sys
           with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
@@ -452,11 +466,15 @@ jobs:
         run: |
           set -euo pipefail
           TEST_JOBS=6 bash scripts/ci/run-test-bins-parallel.sh "$RUNNER_TEMP/test-artifacts.json"
-          cargo test --profile ci-test --workspace --doc
+          cargo test --profile ci-unit --workspace --doc
           scripts/ci/check-no-test-hooks.sh --check-features
 
       - name: Stamp third_party trees
         run: bash scripts/ci/restore-third-party-mtime.sh stamp target
+
+      - name: Prune target cache
+        if: "!startsWith(github.ref, 'refs/heads/forgejo-mq/') && steps.cache.outputs.cache-hit != 'true'"
+        run: bash scripts/ci/prune-target-cache.sh target
 
       - name: Save cargo and target cache
         if: "!startsWith(github.ref, 'refs/heads/forgejo-mq/') && steps.cache.outputs.cache-hit != 'true'"
@@ -532,10 +550,10 @@ jobs:
         uses: https://data.forgejo.org/actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: target
-          key: ${{ runner.os }}-trixie-cross-target-v4-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
+          key: ${{ runner.os }}-trixie-cross-target-v5-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**', 'crates/nekoterm-store/Cargo.toml', 'crates/nekoterm-store/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-trixie-cross-target-v4-
-            ${{ runner.os }}-trixie-cross-target-v3-
+            ${{ runner.os }}-trixie-cross-target-v5-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
+            ${{ runner.os }}-trixie-cross-target-v5-
 
       - name: Check Rust toolchain
         run: scripts/ci/setup-rust.sh
@@ -674,10 +692,10 @@ jobs:
             /usr/local/cargo/registry/cache
             /usr/local/cargo/git
             target
-          key: ${{ runner.os }}-trixie-ssh-v4-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
+          key: ${{ runner.os }}-trixie-ssh-v5-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-trixie-ssh-v4-
-            ${{ runner.os }}-trixie-ssh-v3-
+            ${{ runner.os }}-trixie-ssh-v5-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
+            ${{ runner.os }}-trixie-ssh-v5-
 
       - name: Check Rust toolchain
         if: hashFiles('crates/nekoterm-core/tests/fixture/fixture.sh') != ''
@@ -771,6 +789,10 @@ jobs:
       - name: Container runtime check
         if: failure() || github.event_name == 'workflow_dispatch'
         run: scripts/ci/docker-check.sh
+
+      - name: Prune target cache
+        if: "hashFiles('crates/nekoterm-core/tests/fixture/fixture.sh') != '' && !startsWith(github.ref, 'refs/heads/forgejo-mq/') && steps.cache.outputs.cache-hit != 'true'"
+        run: bash scripts/ci/prune-target-cache.sh target
 
       - name: Save cargo and target cache
         if: "hashFiles('crates/nekoterm-core/tests/fixture/fixture.sh') != '' && !startsWith(github.ref, 'refs/heads/forgejo-mq/') && steps.cache.outputs.cache-hit != 'true'"

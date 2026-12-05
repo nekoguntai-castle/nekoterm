@@ -166,6 +166,12 @@ extract_job_attr() {
         print raw
         exit
       }
+      if (attr == "test_profile" && in_env && raw ~ /^      NEKOTERM_TEST_PROFILE:[[:space:]]*/) {
+        sub(/^      NEKOTERM_TEST_PROFILE:[[:space:]]*/, "", raw)
+        sub(/[[:space:]]+$/, "", raw)
+        print raw
+        exit
+      }
     }
   ' "$file"
 }
@@ -432,8 +438,8 @@ check_pair() {
     echo "ok: CARGO_PROFILE_* and CARGO_INCREMENTAL match"
   fi
 
-  # c & d. Container images and job-level RUSTFLAGS for every warmed job pair.
-  local pair warm_job ci_job ci_img warm_img ci_rf warm_rf
+  # c & d. Container images, job-level RUSTFLAGS, and NEKOTERM_TEST_PROFILE for every warmed job pair.
+  local pair warm_job ci_job ci_img warm_img ci_rf warm_rf ci_tp warm_tp
   for pair in \
     "warm-lint:lint" \
     "warm-build:build" \
@@ -461,6 +467,15 @@ check_pair() {
       fail=1
     else
       echo "ok: job-level RUSTFLAGS matches for $warm_job <-> $ci_job"
+    fi
+
+    ci_tp=$(extract_job_attr "$ci_yml" "$ci_job" test_profile)
+    warm_tp=$(extract_job_attr "$warm_yml" "$warm_job" test_profile)
+    if [ "$ci_tp" != "$warm_tp" ]; then
+      echo "FAIL: job-level NEKOTERM_TEST_PROFILE mismatch for $warm_job ($warm_tp) vs $ci_job ($ci_tp)"
+      fail=1
+    else
+      echo "ok: job-level NEKOTERM_TEST_PROFILE matches for $warm_job <-> $ci_job"
     fi
   done
 
@@ -554,7 +569,13 @@ EOF
 
   # 2. Mismatched path: or restore-keys:.
   cp "$ci_src" "$tmp/ci2.yml"
-  sed 's/trixie-lint-v3-/trixie-lint-v99-/' "$warm_src" > "$tmp/warm2.yml"
+  awk '
+    !done && /trixie-lint-v5-\r?$/ {
+      sub(/trixie-lint-v5-/, "trixie-lint-v99-")
+      done = 1
+    }
+    { print }
+  ' "$warm_src" > "$tmp/warm2.yml"
   ! cmp -s "$warm_src" "$tmp/warm2.yml" || { echo "FAIL: mutation 2 was a no-op"; return 1; }
   expect_fail "mismatched restore-keys in cache-warm.yml" "$tmp/ci2.yml" "$tmp/warm2.yml" \
     "actions/cache (path, key, restore-keys) tuples differ"
@@ -641,6 +662,21 @@ EOF
   ! cmp -s "$ci_src" "$tmp/ci9.yml" || { echo "FAIL: mutation 9 was a no-op"; return 1; }
   expect_fail "actions/cache/save mismatched path vs restore" "$tmp/ci9.yml" "$tmp/warm9.yml" \
     "actions/cache/save path mismatch"
+
+  # 10. Mismatched job-level NEKOTERM_TEST_PROFILE on warm-test.
+  cp "$ci_src" "$tmp/ci10.yml"
+  awk '
+    /^  warm-test:/ { in_wt = 1 }
+    in_wt && !done && /NEKOTERM_TEST_PROFILE:[[:space:]]*ci-unit/ {
+      sub(/ci-unit/, "ci-test")
+      done = 1
+      in_wt = 0
+    }
+    { print }
+  ' "$warm_src" > "$tmp/warm10.yml"
+  ! cmp -s "$warm_src" "$tmp/warm10.yml" || { echo "FAIL: mutation 10 was a no-op"; return 1; }
+  expect_fail "mismatched job-level NEKOTERM_TEST_PROFILE on warm-test" "$tmp/ci10.yml" "$tmp/warm10.yml" \
+    "job-level NEKOTERM_TEST_PROFILE mismatch for warm-test"
 
   return "$fail"
 }
