@@ -286,6 +286,8 @@ while IFS= read -r f || [ -n "$f" ]; do
     .forgejo/workflows/ci.yml \
     | .forgejo/workflows/cache-warm.yml \
     | scripts/ci/setup-rust.sh \
+    | scripts/ci/setup-ci-build-env.sh \
+    | scripts/ci/test-setup-ci-build-env.sh \
     | scripts/ci/restore-third-party-mtime.sh \
     | scripts/ci/test-restore-third-party-mtime.sh \
     | scripts/ci/prune-target-cache.sh \

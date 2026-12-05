@@ -176,6 +176,128 @@ extract_job_attr() {
   ' "$file"
 }
 
+extract_job_build_env_cmd() {
+  local file=$1 job=$2
+  awk -v job="$job" '
+    {
+      raw = $0
+      sub(/\r$/, "", raw)
+    }
+    raw ~ /^jobs:/ { in_jobs = 1; next }
+    in_jobs && raw ~ /^[^[:space:]#]/ { in_jobs = 0; in_job = 0 }
+    in_jobs && raw ~ /^  [A-Za-z0-9_-]+:/ {
+      name = raw
+      sub(/^  /, "", name)
+      sub(/:.*/, "", name)
+      in_job = (name == job)
+      in_steps = 0
+      next
+    }
+    in_job && raw ~ /^    steps:/ { in_steps = 1; next }
+    in_job && raw ~ /^    [A-Za-z0-9_-]+:/ && raw !~ /^    steps:/ { in_steps = 0; next }
+    in_job && in_steps && raw ~ /setup-ci-build-env\.sh/ && raw !~ /^[[:space:]]*#/ && raw !~ /^[[:space:]]*(-[[:space:]]+)?name:[[:space:]]*/ {
+      line = raw
+      sub(/[[:space:]]*#.*$/, "", line)
+      sub(/^[[:space:]]*(run:[[:space:]]*)?(bash[[:space:]]+)?/, "", line)
+      sub(/[[:space:]]+$/, "", line)
+      if (line != "") print line
+    }
+  ' "$file"
+}
+
+extract_job_sccache_env() {
+  local file=$1 job=$2
+  awk -v job="$job" '
+    {
+      raw = $0
+      sub(/\r$/, "", raw)
+    }
+    raw ~ /^jobs:/ { in_jobs = 1; next }
+    in_jobs && raw ~ /^[^[:space:]#]/ { in_jobs = 0; in_job = 0; in_steps = 0; in_cfg_step = 0; in_step_env = 0 }
+    in_jobs && raw ~ /^  [A-Za-z0-9_-]+:/ {
+      name = raw
+      sub(/^  /, "", name)
+      sub(/:.*/, "", name)
+      in_job = (name == job)
+      in_steps = 0
+      in_cfg_step = 0
+      in_step_env = 0
+      next
+    }
+    in_job && raw ~ /^    steps:/ { in_steps = 1; in_cfg_step = 0; in_step_env = 0; next }
+    in_job && raw ~ /^    [A-Za-z0-9_-]+:/ && raw !~ /^    steps:/ { in_steps = 0; in_cfg_step = 0; in_step_env = 0; next }
+    in_job && in_steps {
+      if (raw ~ /^[[:space:]]*$/ || raw ~ /^[[:space:]]*#/) {
+        next
+      }
+      if (raw ~ /^      -[[:space:]]+/) {
+        in_step_env = 0
+        t = raw
+        sub(/^      -[[:space:]]+/, "", t)
+        sub(/[[:space:]]*#.*$/, "", t)
+        sub(/[[:space:]]+$/, "", t)
+        in_cfg_step = (t == "name: Configure CI build environment")
+        next
+      }
+      if (!in_cfg_step) {
+        next
+      }
+      if (raw ~ /^        env:[[:space:]]*(#.*)?$/) {
+        in_step_env = 1
+        next
+      }
+      if (raw ~ /^        [A-Za-z0-9_-]+:/) {
+        in_step_env = 0
+        next
+      }
+      if (in_step_env && raw ~ /^          SCCACHE_WEBDAV_[A-Za-z0-9_]+:[[:space:]]*/) {
+        line = raw
+        sub(/^          /, "", line)
+        sub(/[[:space:]]*#.*$/, "", line)
+        sub(/[[:space:]]+$/, "", line)
+        print line
+      }
+    }
+  ' "$file" | LC_ALL=C sort
+}
+
+extract_push_branches() {
+  awk '
+    {
+      raw = $0
+      sub(/\r$/, "", raw)
+    }
+    raw ~ /^on:/ { in_on = 1; in_push = 0; in_branches = 0; next }
+    in_on && raw ~ /^[^[:space:]#]/ { in_on = 0; in_push = 0; in_branches = 0 }
+    in_on && raw ~ /^  push:/ { in_push = 1; in_branches = 0; next }
+    in_on && raw ~ /^  [A-Za-z0-9_-]+:/ && raw !~ /^  push:/ { in_push = 0; in_branches = 0 }
+    in_push && raw ~ /^    branches:[[:space:]]*\[/ {
+      val = raw
+      sub(/^    branches:[[:space:]]*\[/, "", val)
+      sub(/\][[:space:]]*(#.*)?$/, "", val)
+      n = split(val, parts, ",")
+      for (i = 1; i <= n; i++) {
+        b = parts[i]
+        sub(/^[[:space:]]+/, "", b)
+        sub(/[[:space:]]+$/, "", b)
+        gsub(/^["'\'']|["'\'']$/, "", b)
+        if (b != "") print b
+      }
+      next
+    }
+    in_push && raw ~ /^    branches:[[:space:]]*(#.*)?$/ { in_branches = 1; next }
+    in_push && raw ~ /^    [A-Za-z0-9_-]+:/ && raw !~ /^    branches:/ { in_branches = 0 }
+    in_branches && raw ~ /^      -[[:space:]]+/ {
+      b = raw
+      sub(/^      -[[:space:]]+/, "", b)
+      sub(/[[:space:]]*#.*$/, "", b)
+      sub(/[[:space:]]*$/, "", b)
+      gsub(/^["'\'']|["'\'']$/, "", b)
+      if (b != "") print b
+    }
+  ' "$1" | LC_ALL=C sort -u
+}
+
 extract_push_paths() {
   awk '
     {
@@ -523,6 +645,48 @@ check_pair() {
     echo "ok: all $save_count actions/cache/save steps pair with same-job restore and guard forgejo-mq/* + cache-hit"
   fi
 
+  # g. setup-ci-build-env.sh invocation and SCCACHE_WEBDAV_* env vars stay in sync across Linux build pairs.
+  local ci_be warm_be ci_sc warm_sc
+  for pair in \
+    "warm-lint:lint" \
+    "warm-build:build" \
+    "warm-build-update-hooks:build-update-hooks" \
+    "warm-test:test" \
+    "warm-docker:docker"
+  do
+    warm_job=${pair%%:*}
+    ci_job=${pair#*:}
+
+    ci_be=$(extract_job_build_env_cmd "$ci_yml" "$ci_job")
+    warm_be=$(extract_job_build_env_cmd "$warm_yml" "$warm_job")
+    if [ -z "$ci_be" ] || [ -z "$warm_be" ] || [ "$ci_be" != "$warm_be" ]; then
+      echo "FAIL: setup-ci-build-env.sh mismatch for $warm_job ($warm_be) vs $ci_job ($ci_be)"
+      fail=1
+    else
+      echo "ok: setup-ci-build-env.sh matches for $warm_job <-> $ci_job"
+    fi
+
+    ci_sc=$(extract_job_sccache_env "$ci_yml" "$ci_job")
+    warm_sc=$(extract_job_sccache_env "$warm_yml" "$warm_job")
+    if [ -z "$ci_sc" ] || [ -z "$warm_sc" ] || [ "$ci_sc" != "$warm_sc" ]; then
+      echo "FAIL: SCCACHE_WEBDAV_* env mismatch for $warm_job vs $ci_job"
+      diff -u <(printf '%s\n' "$ci_sc") <(printf '%s\n' "$warm_sc") || true
+      fail=1
+    else
+      echo "ok: SCCACHE_WEBDAV_* env matches for $warm_job <-> $ci_job"
+    fi
+  done
+
+  # h. ci.yml on.push.branches must include 'forgejo-mq/**' so batched merge-queue branches trigger CI.
+  local ci_branches
+  ci_branches=$(extract_push_branches "$ci_yml")
+  if printf '%s\n' "$ci_branches" | grep -qxF "forgejo-mq/**"; then
+    echo "ok: $ci_yml on.push.branches includes forgejo-mq/**"
+  else
+    echo "FAIL: $ci_yml on.push.branches missing 'forgejo-mq/**' (found: $(printf '%s' "$ci_branches" | tr '\n' ' '))"
+    fail=1
+  fi
+
   return "$fail"
 }
 
@@ -677,6 +841,43 @@ EOF
   ! cmp -s "$warm_src" "$tmp/warm10.yml" || { echo "FAIL: mutation 10 was a no-op"; return 1; }
   expect_fail "mismatched job-level NEKOTERM_TEST_PROFILE on warm-test" "$tmp/ci10.yml" "$tmp/warm10.yml" \
     "job-level NEKOTERM_TEST_PROFILE mismatch for warm-test"
+
+  # 11. Mismatched setup-ci-build-env.sh flag on warm-build.
+  cp "$ci_src" "$tmp/ci11.yml"
+  awk '
+    /^  warm-build:/ { in_wb = 1 }
+    in_wb && !done && /setup-ci-build-env\.sh --linker=fast/ {
+      sub(/--linker=fast/, "--linker=none")
+      done = 1
+      in_wb = 0
+    }
+    { print }
+  ' "$warm_src" > "$tmp/warm11.yml"
+  ! cmp -s "$warm_src" "$tmp/warm11.yml" || { echo "FAIL: mutation 11 was a no-op"; return 1; }
+  expect_fail "mismatched setup-ci-build-env.sh flag on warm-build" "$tmp/ci11.yml" "$tmp/warm11.yml" \
+    "setup-ci-build-env.sh mismatch for warm-build"
+
+  # 12. Missing SCCACHE_WEBDAV_ENDPOINT on warm-build.
+  cp "$ci_src" "$tmp/ci12.yml"
+  awk '
+    /^  warm-build:/ { in_wb = 1 }
+    in_wb && !done && /SCCACHE_WEBDAV_ENDPOINT:/ {
+      done = 1
+      in_wb = 0
+      next
+    }
+    { print }
+  ' "$warm_src" > "$tmp/warm12.yml"
+  ! cmp -s "$warm_src" "$tmp/warm12.yml" || { echo "FAIL: mutation 12 was a no-op"; return 1; }
+  expect_fail "missing SCCACHE_WEBDAV_ENDPOINT on warm-build" "$tmp/ci12.yml" "$tmp/warm12.yml" \
+    "SCCACHE_WEBDAV_* env mismatch for warm-build"
+
+  # 13. ci.yml on.push.branches regressed from forgejo-mq/** to forgejo-mq/*.
+  sed "s|forgejo-mq/\*\*|forgejo-mq/*|" "$ci_src" > "$tmp/ci13.yml"
+  cp "$warm_src" "$tmp/warm13.yml"
+  ! cmp -s "$ci_src" "$tmp/ci13.yml" || { echo "FAIL: mutation 13 was a no-op"; return 1; }
+  expect_fail "ci.yml on.push.branches regressed to single-star forgejo-mq/*" "$tmp/ci13.yml" "$tmp/warm13.yml" \
+    "on.push.branches missing 'forgejo-mq/**'"
 
   return "$fail"
 }
