@@ -26,6 +26,16 @@ incremental = false
 [profile.ci-test.package."*"]
 opt-level = 2
 
+# Faster CI unit-test profile: inherits ci-test (deps at -O2, nekoterm-core and
+# nekoterm-store at -O1 so byte-loop and Argon2/SQLite tests stay fast) while
+# compiling the large `nekoterm` GUI crate at opt-level = 0 to skip LLVM
+# optimization passes on the unit-test binary.
+[profile.ci-unit]
+inherits = "ci-test"
+
+[profile.ci-unit.package.nekoterm]
+opt-level = 0
+
 # xattr 0.2.3 (pulled in by gpui) does not compile against current libc on
 # Linux: it references `libc::ENOATTR`, which libc only defines for the BSDs
 # and macOS. The patched copy in third_party/xattr maps it to ENODATA, which is

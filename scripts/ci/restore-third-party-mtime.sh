@@ -4,11 +4,16 @@
 # which have no external include_str!/include_bytes! outside their own directories)
 # after actions/checkout resets file mtimes to `now` on CI cache hits:
 #   restore [target_dir ...]   run BEFORE Cargo; backdates matching tracked crate
-#                              trees to 2020-01-01T00:00:00Z only when every target
-#                              dir has a matching stamp, otherwise clears mismatched
-#                              stamps and leaves source mtimes untouched.
-#   stamp   [target_dir ...]   run AFTER Cargo succeeds; writes HEAD:<dir> tree hash
-#                              stamps for clean tracked crate dirs.
+#                              compile inputs (Cargo.toml, build.rs if present, src/**)
+#                              to 2020-01-01T00:00:00Z only when every target dir has a
+#                              matching stamp, otherwise clears mismatched stamps and
+#                              leaves source mtimes untouched.
+#   stamp   [target_dir ...]   run AFTER Cargo succeeds; writes combined HEAD object
+#                              stamps for clean tracked crate compile inputs.
+#
+# Tracking only compile inputs (Cargo.toml, build.rs, src/) matches the workflow
+# hashFiles(...) inputs so edits to tests/ or README.md do not invalidate cached
+# library mtimes.
 #
 # Usage: scripts/ci/restore-third-party-mtime.sh <restore|stamp> [target_dir ...]
 set -euo pipefail
@@ -97,11 +102,21 @@ for entry in "${entries[@]}"; do
   d=${entry%%:*}
   stamp_name=${entry#*:}
 
-  if ! cur_tree=$(git rev-parse --verify "HEAD:$d" 2>/dev/null); then
+  cur_parts=()
+  short_sig=""
+  for rel in Cargo.toml build.rs src; do
+    if obj=$(git rev-parse --verify "HEAD:$d/$rel" 2>/dev/null); then
+      cur_parts+=("$rel=$obj")
+      short_sig="${short_sig:+$short_sig,}$rel=${obj:0:8}"
+    fi
+  done
+
+  if [ "${#cur_parts[@]}" -eq 0 ]; then
     continue
   fi
+  cur_tree=$(IFS=';'; printf '%s' "${cur_parts[*]}")
 
-  if [ -n "$(git status --porcelain -- "$d")" ]; then
+  if [ -n "$(git status --porcelain -- "$d/Cargo.toml" "$d/build.rs" "$d/src")" ]; then
     for t in "${targets[@]}"; do
       rm -f "$t/$stamp_name"
     done
@@ -109,7 +124,13 @@ for entry in "${entries[@]}"; do
     continue
   fi
 
-  if [ -z "$(find "$d" -type f -print -quit)" ]; then
+  has_file=0
+  if [ -f "$d/Cargo.toml" ] || [ -f "$d/build.rs" ]; then
+    has_file=1
+  elif [ -d "$d/src" ] && [ -n "$(find "$d/src" -type f -print -quit)" ]; then
+    has_file=1
+  fi
+  if [ "$has_file" -eq 0 ]; then
     continue
   fi
 
@@ -126,16 +147,24 @@ for entry in "${entries[@]}"; do
     done
 
     if [ "$checked" -gt 0 ] && [ "$all_match" -eq 1 ]; then
-      find "$d" -type f -exec touch -d "$FIXED_MTIME" {} +
-      echo "restore-third-party-mtime: restored $d (tree ${cur_tree:0:12})"
+      touch_files=()
+      [ -f "$d/Cargo.toml" ] && touch_files+=("$d/Cargo.toml")
+      [ -f "$d/build.rs" ] && touch_files+=("$d/build.rs")
+      if [ "${#touch_files[@]}" -gt 0 ]; then
+        touch -d "$FIXED_MTIME" "${touch_files[@]}"
+      fi
+      if [ -d "$d/src" ]; then
+        find "$d/src" -type f -exec touch -d "$FIXED_MTIME" {} +
+      fi
+      echo "restore-third-party-mtime: restored $d ($short_sig)"
     else
-      echo "restore-third-party-mtime: mismatch $d (tree ${cur_tree:0:12}; left checkout mtime)"
+      echo "restore-third-party-mtime: mismatch $d ($short_sig; left checkout mtime)"
     fi
   else
     for t in "${targets[@]}"; do
       mkdir -p "$t"
       printf '%s\n' "$cur_tree" > "$t/$stamp_name"
     done
-    echo "restore-third-party-mtime: stamped $d (tree ${cur_tree:0:12})"
+    echo "restore-third-party-mtime: stamped $d ($short_sig)"
   fi
 done
