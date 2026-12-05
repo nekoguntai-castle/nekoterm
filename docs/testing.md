@@ -69,8 +69,8 @@ the app more cautious or point it at throwaway data: `NEKOTERM_DATA_DIR`, `NEKOT
 
 `NEKOTERM_FILES_RATE_LIMIT` (bytes per second for every Files transfer), `NEKOTERM_OFFER_SECONDS` (the "save password?" countdown) and
 `NEKOTERM_NO_SHELL_HINT` (no shell integration toast over screenshots) are read only by a build with the cargo feature `test-hooks`
-(`cargo build --release -p nekoterm --features test-hooks`; `update-test-hooks` includes it); a normal build ignores them. The CI `build`
-job builds the binary the end-to-end scripts run that way, `scripts/ci/e2e-run.sh` refuses a binary whose `--version` does not say
+(`cargo build --release -p nekoterm --features test-hooks`, or `--profile ci-test` as used by CI; `update-test-hooks` includes it); a normal build ignores them. The CI `build`
+job builds the binary the end-to-end scripts run under `[profile.ci-test]` with `--features test-hooks`, `scripts/ci/e2e-run.sh` refuses a binary whose `--version` does not say
 "test hooks" or says "update test hooks" (that one is for `scripts/e2e-update.sh` only), and `scripts/ci/check-no-test-hooks.sh` still
 fails if a normal `--workspace --all-targets` build says "test hooks". To run an e2e script by hand, build with that feature first.
 
@@ -86,16 +86,18 @@ branches (`forgejo-mq/*`), a nightly `schedule` on `main`, and manual `workflow_
 `changes` job runs `scripts/ci/classify-changes.sh` (with `CI_APPLY_EVENT_POLICY=1`) on pull
 requests and `forgejo-mq/*` pushes so only the jobs affected by the changed paths run (nightly
 schedules and manual runs always run the full suite): `lint`
-(format check and clippy), `build` (release GUI binary and, when `e2e` runs, the UI-free
+(format check and clippy), `build` (GUI binary compiled under `[profile.ci-test]` with
+dependencies at `-O2` and workspace crates at `-O1`, and, when `e2e` runs, the UI-free
 `crates/nekoterm-seed` `nekoterm-seed-tests` helper for `selftest` and `e2e`, whose
 `nekoterm-core` feature set is kept aligned with `crates/nekoterm/Cargo.toml` by
 `scripts/ci/test-seed-features-match.sh`), `build-update-hooks` (runs in parallel whenever
 `rust_test` or `e2e (gui)` runs: executes `scripts/test-update-hooks.sh` in `target-update-hooks/`
-under the `trixie-update-hooks-v6-` cache, builds `nekoterm --features update-test-hooks` with
-the `--version` `"update test hooks"` control check, and uploads `nekoterm-update-hooks-bin`
-when `e2e (gui)` will run), `test` (compiles
-workspace tests once under `[profile.ci-test]` with dependencies at `-O2` and workspace crates at
-`-O1` without debuginfo, then runs compiled test binaries in parallel via
+under the `trixie-update-hooks-v7-` cache, builds `nekoterm --features update-test-hooks` with
+the `--version` `"update test hooks"` control check under `[profile.ci-test]`, and uploads
+`nekoterm-update-hooks-bin` when `e2e (gui)` will run), `test` (compiles
+workspace tests once under `[profile.ci-unit]` — inheriting `[profile.ci-test]` with `nekoterm` at
+`-O0` while `nekoterm-core`/`nekoterm-store` stay at `-O1` and third-party dependencies stay at
+`-O2` — then runs compiled test binaries in parallel via
 `scripts/ci/run-test-bins-parallel.sh`, doctests, and `scripts/ci/check-no-test-hooks.sh --check-features`
 to verify via `cargo metadata` that default workspace features never enable `test-hooks` or
 `update-test-hooks`), `cross-windows`
@@ -103,7 +105,11 @@ to verify via `cargo metadata` that default workspace features never enable `tes
 `selftest` (headless GUI under Xvfb + lavapipe, uploads `result.json` and the screenshot),
 `docker` (container runtime check; runs the SSH, telnet and in-band integration tests),
 `e2e` (`ssh-1`, `ssh-2`, `mixed`), and `e2e (gui)` (dedicated `e2e-gui` job for `scripts/e2e*.sh`,
-below). Caching jobs restore caches with `actions/cache/restore` and only write on a cache miss
+below). Caching jobs use two-level cache keys (dependency/toolchain/`third_party` hash plus a
+second-level hash of `crates/nekoterm-core` and `crates/nekoterm-store`, or `crates/nekoterm-core`
+only for `docker`), restore caches with `actions/cache/restore`, prune final executables and
+throwaway output dirs with `scripts/ci/prune-target-cache.sh` (keeping libraries, metadata,
+unchanged core/store test binaries, and `.ci-tree-stamp-*` stamps), and only write on a cache miss
 outside ephemeral merge-queue branches (`!startsWith(github.ref, 'refs/heads/forgejo-mq/')`) via
 `actions/cache/save`. Affected `e2e` groups run on pull requests as well as `forgejo-mq/*` branches
 (because `forgejo-mq` fast-paths up-to-date PRs without creating a `forgejo-mq/*` branch, so
@@ -118,7 +124,8 @@ unchanged dependencies after checkout. A companion workflow (`.forgejo/workflows
 kept in sync with `ci.yml` by `scripts/ci/test-cache-keys-match.sh`) runs 6 compile-only warm jobs
 (`warm-lint`, `warm-build`, `warm-build-update-hooks`, `warm-test`, `warm-docker`,
 `warm-cross-windows`) on
-`main` pushes that touch `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `third_party/*`, Windows SDK
+`main` pushes that touch `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `third_party/*`,
+`crates/nekoterm-core`, `crates/nekoterm-store`, Windows SDK
 inputs (`scripts/ci/setup-xwin.sh`, `scripts/ci/xwin-sysroot.sha256`), or `cache-warm.yml` itself
 so subsequent PRs land on warm caches.
 
@@ -165,9 +172,9 @@ on the `docker-socket` runner: the runner mounts the host's podman socket into t
 `docker-cli` from Debian works against it, and the existing wrappers (`docker-publish-all.sh`,
 `forward-ports.sh`) bring published ports to the job's `127.0.0.1`. The `gui` group runs in the
 dedicated `e2e-gui` job on `ubuntu-latest` in the same container image. Every group downloads the
-release `nekoterm` (and `nekoterm-seed-tests`) built once by `build` instead of compiling `nekoterm`
+`ci-test` `nekoterm` (and `nekoterm-seed-tests`) built once by `build` instead of compiling `nekoterm`
 again; `e2e (gui)` depends on `build` and `build-update-hooks` (which always runs whenever
-`e2e_gui == 'true'`, using the `trixie-update-hooks-v6-` cache) and unconditionally downloads
+`e2e_gui == 'true'`, using the `trixie-update-hooks-v7-` cache) and unconditionally downloads
 `nekoterm-update-hooks-bin` with zero cache restore or compilation.
 
 **Seeded profiles and the What's new tab.** The app opens a What's new tab by itself when the profile

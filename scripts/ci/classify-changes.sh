@@ -288,6 +288,8 @@ while IFS= read -r f || [ -n "$f" ]; do
     | scripts/ci/setup-rust.sh \
     | scripts/ci/restore-third-party-mtime.sh \
     | scripts/ci/test-restore-third-party-mtime.sh \
+    | scripts/ci/prune-target-cache.sh \
+    | scripts/ci/test-prune-target-cache.sh \
     | scripts/ci/test-cache-keys-match.sh \
     | scripts/ci/run-test-bins-parallel.sh \
     | scripts/ci/test-run-test-bins-parallel.sh \
