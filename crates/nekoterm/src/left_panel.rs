@@ -74,6 +74,9 @@ pub mod keys {
     /// The bottom dock's left place's share of the window width (its two places side by side;
     /// Server with This computer keep `SBS_SPLIT`).
     pub const BOTTOM_BESIDE_SPLIT: &str = "ui.bottom_beside_split";
+    /// The bottom dock's divider when its two places are drawn one above the other (side by
+    /// side refused in a narrow window): the upper one's share, as `SPLIT` is for the left.
+    pub const BOTTOM_SPLIT: &str = "ui.bottom_split";
     /// The bottom dock's height in logical pixels ([`super::bottom_height`] fits it to the
     /// window). Written on its own when its grip is let go, as the sides' widths are.
     pub const BOTTOM_HEIGHT: &str = "ui.bottom_height";
@@ -138,6 +141,12 @@ pub mod notes {
     pub const STACKED: (&str, &str) = (
         "stacked",
         "Side by side is chosen, but the panel is too narrow for two lists: drag its inner edge (toward the terminal) to widen it.",
+    );
+    /// The same line along the bottom: the dock is as wide as the window, which is what is
+    /// too narrow there.
+    pub const STACKED_BOTTOM: (&str, &str) = (
+        "stacked",
+        "Along the bottom the two lists sit side by side, but the window is too narrow for two lists: widen the window.",
     );
     /// After the This computer | Server switch, when only one list fits.
     pub const ONE_AT_A_TIME: (&str, &str) = (
@@ -376,6 +385,25 @@ fn refused_of(i: &DockInput) -> bool {
 
 /// The side width that fits two lists side by side, with room for the side's own edge and grip
 /// (the measured body is a little narrower than the stored width).
+/// The line above two browsers drawn stacked though side by side is chosen, on `side` (along
+/// the bottom only the window can be widened).
+pub fn stacked_note(side: Side) -> (&'static str, &'static str) {
+    match side {
+        Side::Bottom => notes::STACKED_BOTTOM,
+        Side::Left | Side::Right => notes::STACKED,
+    }
+}
+
+/// What the arrangement action says along the bottom, where it changes nothing: the two lists
+/// sit side by side there, or would in a wider window (`refused`: drawn stacked now).
+pub fn bottom_arrange_toast(refused: bool) -> &'static str {
+    if refused {
+        "Along the bottom the two lists sit side by side once the window is wide enough for two lists. Until then they are stacked."
+    } else {
+        "Along the bottom the two lists always sit side by side."
+    }
+}
+
 pub fn side_by_side_width() -> f32 {
     2.0 * metrics::MIN_LIST_W + metrics::GRIP + 12.0
 }
@@ -2622,8 +2650,18 @@ pub const BOTTOM_DEFAULT_H: f32 = 240.0;
 /// The least height the bottom dock is given (a browser's path, header and a couple of rows);
 /// a window too short for it and [`BOTTOM_KEEP_ABOVE`] gets less (see [`bottom_height`]).
 pub const BOTTOM_MIN_H: f32 = 120.0;
-/// What the bottom dock always leaves above it for the terminal area and the sides.
+/// What the bottom dock always leaves above it for the terminal area and the sides (more with a
+/// toolbar attached left or right: [`bottom_keep_above`]).
 pub const BOTTOM_KEEP_ABOVE: f32 = 160.0;
+
+/// What the bottom dock leaves above it: [`BOTTOM_KEEP_ABOVE`], or the length of a toolbar
+/// attached at the left or right edge (`toolbar`) when that is more, since that toolbar stands
+/// beside the sides, above the dock, and must keep all its buttons and its grip.
+pub fn bottom_keep_above(toolbar: Option<f32>) -> f32 {
+    toolbar
+        .filter(|t| t.is_finite())
+        .map_or(BOTTOM_KEEP_ABOVE, |t| t.max(BOTTOM_KEEP_ABOVE))
+}
 
 /// A height read from the settings (`keys::BOTTOM_HEIGHT`): a number, never below the least
 /// height. None for anything else (the default is kept).
@@ -2636,9 +2674,9 @@ pub fn stored_bottom_height(v: f64) -> Option<f32> {
 /// [`BOTTOM_KEEP_ABOVE`] above it, at least [`BOTTOM_MIN_H`] while the window has room for that,
 /// else what is left (0 in a window shorter than what it keeps above). The stored height is not
 /// changed by a short window: it comes back when the window grows.
-pub fn bottom_height(stored: f32, room: f32) -> f32 {
+pub fn bottom_height(stored: f32, room: f32, keep_above: f32) -> f32 {
     let room = sane(room);
-    let most = (room - BOTTOM_KEEP_ABOVE).max(0.0);
+    let most = (room - keep_above).max(0.0);
     let want = if stored.is_finite() {
         stored.max(BOTTOM_MIN_H)
     } else {
@@ -2651,24 +2689,40 @@ pub fn bottom_height(stored: f32, room: f32) -> f32 {
 /// that ends at `bottom` and is `room` high: what is below the pointer, kept between the least
 /// height and what leaves [`BOTTOM_KEEP_ABOVE`] (the least height when the window is too short
 /// for both: that is stored, and drawn as [`bottom_height`] fits it).
-pub fn bottom_height_at(pointer: f32, bottom: f32, room: f32) -> f32 {
+pub fn bottom_height_at(pointer: f32, bottom: f32, room: f32, keep_above: f32) -> f32 {
     if !pointer.is_finite() || !bottom.is_finite() {
         return BOTTOM_DEFAULT_H;
     }
-    let most = (sane(room) - BOTTOM_KEEP_ABOVE).max(BOTTOM_MIN_H);
+    let most = (sane(room) - keep_above).max(BOTTOM_MIN_H);
     (bottom - pointer).clamp(BOTTOM_MIN_H, most)
 }
 
+/// The height of the band along the window's bottom edge that docks a dragged view along the
+/// bottom: thin, so the lower quarters of the views above it keep their drops.
+pub const BOTTOM_BAND: f32 = 22.0;
+
+/// Where the band along the bottom runs across (window x): under the terminal area only, between
+/// the two sides as drawn (`left_w`, `right_w`; the right one with the drawer beside it), and
+/// clear of the left and right edge strips, in a body row from `start` to `end`. None: no room.
+pub fn bottom_band_span(start: f32, end: f32, left_w: f32, right_w: f32) -> Option<(f32, f32)> {
+    let a = start + left_w.max(EDGE_STRIP);
+    let b = end - right_w.max(EDGE_STRIP);
+    ([a, b].iter().all(|v| v.is_finite()) && b > a).then_some((a, b))
+}
+
 /// Is `(x, y)` on the band along the window's bottom edge that docks a dragged view along the
-/// bottom ("Dock along the bottom")? The body row runs from `start` to `end` across (the
-/// toolbar left out) and ends at `bottom`; the band is [`EDGE_STRIP`] high and leaves the
-/// corners to the left and right edge strips.
-pub fn bottom_band_at(x: f32, y: f32, start: f32, end: f32, bottom: f32) -> bool {
-    [x, y, start, end, bottom].iter().all(|v| v.is_finite())
+/// bottom ("Dock along the bottom")? It runs across `span` ([`bottom_band_span`]) and is
+/// [`BOTTOM_BAND`] high, up from `bottom`, the end of the body row. Only while no dock is drawn
+/// along the bottom: a drawn dock takes drops by its own zones.
+pub fn bottom_band_at(x: f32, y: f32, span: Option<(f32, f32)>, bottom: f32) -> bool {
+    let Some((start, end)) = span else {
+        return false;
+    };
+    [x, y, bottom].iter().all(|v| v.is_finite())
         && y < bottom
-        && y >= bottom - EDGE_STRIP
-        && x >= start + EDGE_STRIP
-        && x < end - EDGE_STRIP
+        && y >= bottom - BOTTOM_BAND
+        && x >= start
+        && x < end
 }
 
 /// The drop zones of the bottom dock: its places sit side by side, so a view's upper and lower
@@ -2711,20 +2765,6 @@ pub fn strips_for(plan: &DockPlan) -> StripsAt {
         StripsAt::Merged
     } else {
         StripsAt::Each
-    }
-}
-
-/// The one expanded state ("+N more" / "Show less") of the merged strip, whose band holds the
-/// two strips (This computer's and the Server one), each with its own state. `prev` is the
-/// band's state at its last drawing (None: it was not drawn merged). Two that agree are it;
-/// when they differ, the one that changed since (a click, or a strip that folded itself as its
-/// rows shrank) decides, and both follow; a band drawn merged again with the two apart starts
-/// folded.
-pub fn merged_expanded(prev: Option<bool>, local: bool, server: bool) -> bool {
-    if local == server {
-        local
-    } else {
-        prev.is_some_and(|p| !p)
     }
 }
 
@@ -3753,7 +3793,7 @@ impl Docking {
                 .map_or(d.right_beside_split, clamp_split),
             bottom_beside_split: get_f64(keys::BOTTOM_BESIDE_SPLIT)
                 .map_or(d.bottom_beside_split, clamp_split),
-            bottom_split: d.bottom_split,
+            bottom_split: split(keys::BOTTOM_SPLIT, d.bottom_split),
             pair_arrange: old_arrange.unwrap_or_default(),
         }
         .with_pair_of(sides)
@@ -3773,7 +3813,7 @@ impl Docking {
     /// `view_window` state, so a terminal window's panel save can never put an old list back.
     /// `floats` here is that state's list: a view in its own window is left out of the sides
     /// written, so a panel save made from a copy that lags behind never docks it again on disk.
-    pub fn to_settings(self) -> [(&'static str, Option<serde_json::Value>); 14] {
+    pub fn to_settings(self) -> [(&'static str, Option<serde_json::Value>); 15] {
         let list = |m: Option<PanelMode>| m.map_or_else(String::new, PanelMode::to_list);
         let sides = self.floats.strip(self.sides);
         // The old key: the browser pair's preference (older versions read it for the pair), from
@@ -3808,6 +3848,10 @@ impl Docking {
             (
                 keys::BOTTOM_BESIDE_SPLIT,
                 Some(f64::from(self.bottom_beside_split).into()),
+            ),
+            (
+                keys::BOTTOM_SPLIT,
+                Some(f64::from(self.bottom_split).into()),
             ),
         ]
     }
@@ -4432,6 +4476,16 @@ mod tests {
         assert!((back.beside_split - 0.4).abs() < 1e-6);
         assert!((back.right_beside_split - 0.65).abs() < 1e-6);
         assert!((back.bottom_beside_split - 0.3).abs() < 1e-6);
+        // Review finding: the bottom's stacked divider was not saved, and every settings reload
+        // (any window's save) put it back to the default.
+        assert!((back.bottom_split - 0.4).abs() < 1e-6);
+        let cur = Docking {
+            bottom_split: 0.25,
+            ..s
+        };
+        let (reloaded, _) = on_reload(Some((cur, cur.sides)), read_back(&written(cur)), 2, 1, 0)
+            .expect("a newer read applies");
+        assert!((reloaded.bottom_split - 0.25).abs() < 1e-6);
         for side in Side::BOTH {
             let m = back.sides.get(side).expect("both sides");
             assert_eq!(m.arrange(), Arrange::SideBySide, "{side:?}");
@@ -9425,78 +9479,131 @@ mod tests {
     #[test]
     fn the_bottom_height_fits_the_window_and_is_kept_for_a_taller_one() {
         // The user's height while it fits.
-        assert_eq!(bottom_height(300.0, 800.0), 300.0);
+        assert_eq!(bottom_height(300.0, 800.0, BOTTOM_KEEP_ABOVE), 300.0);
         // Never under the least height while the window has room...
-        assert_eq!(bottom_height(50.0, 800.0), BOTTOM_MIN_H);
+        assert_eq!(bottom_height(50.0, 800.0, BOTTOM_KEEP_ABOVE), BOTTOM_MIN_H);
         // ...and never more than leaves the terminal its share above.
-        assert_eq!(bottom_height(700.0, 800.0), 800.0 - BOTTOM_KEEP_ABOVE);
+        assert_eq!(
+            bottom_height(700.0, 800.0, BOTTOM_KEEP_ABOVE),
+            800.0 - BOTTOM_KEEP_ABOVE
+        );
         // A window too short for both: what is left, down to nothing.
-        assert_eq!(bottom_height(240.0, 200.0), 40.0);
-        assert_eq!(bottom_height(240.0, 100.0), 0.0);
-        assert_eq!(bottom_height(f32::NAN, 800.0), BOTTOM_DEFAULT_H);
-        assert_eq!(bottom_height(240.0, f32::NAN), 0.0);
+        assert_eq!(bottom_height(240.0, 200.0, BOTTOM_KEEP_ABOVE), 40.0);
+        assert_eq!(bottom_height(240.0, 100.0, BOTTOM_KEEP_ABOVE), 0.0);
+        assert_eq!(
+            bottom_height(f32::NAN, 800.0, BOTTOM_KEEP_ABOVE),
+            BOTTOM_DEFAULT_H
+        );
+        assert_eq!(bottom_height(240.0, f32::NAN, BOTTOM_KEEP_ABOVE), 0.0);
         // The stored value is not changed by drawing: a taller window gets it back.
         let stored = 500.0;
-        assert!(bottom_height(stored, 400.0) < stored);
-        assert_eq!(bottom_height(stored, 1200.0), stored);
+        assert!(bottom_height(stored, 400.0, BOTTOM_KEEP_ABOVE) < stored);
+        assert_eq!(bottom_height(stored, 1200.0, BOTTOM_KEEP_ABOVE), stored);
         // The grip: what is below the pointer, between the least height and the cap.
-        assert_eq!(bottom_height_at(500.0, 800.0, 760.0), 300.0);
-        assert_eq!(bottom_height_at(790.0, 800.0, 760.0), BOTTOM_MIN_H);
         assert_eq!(
-            bottom_height_at(0.0, 800.0, 760.0),
+            bottom_height_at(500.0, 800.0, 760.0, BOTTOM_KEEP_ABOVE),
+            300.0
+        );
+        assert_eq!(
+            bottom_height_at(790.0, 800.0, 760.0, BOTTOM_KEEP_ABOVE),
+            BOTTOM_MIN_H
+        );
+        assert_eq!(
+            bottom_height_at(0.0, 800.0, 760.0, BOTTOM_KEEP_ABOVE),
             760.0 - BOTTOM_KEEP_ABOVE
         );
-        assert_eq!(bottom_height_at(0.0, 800.0, 100.0), BOTTOM_MIN_H);
-        assert_eq!(bottom_height_at(f32::NAN, 800.0, 760.0), BOTTOM_DEFAULT_H);
+        assert_eq!(
+            bottom_height_at(0.0, 800.0, 100.0, BOTTOM_KEEP_ABOVE),
+            BOTTOM_MIN_H
+        );
+        assert_eq!(
+            bottom_height_at(f32::NAN, 800.0, 760.0, BOTTOM_KEEP_ABOVE),
+            BOTTOM_DEFAULT_H
+        );
         // Read from the settings: a number, at least the least height.
         assert_eq!(stored_bottom_height(300.0), Some(300.0));
         assert_eq!(stored_bottom_height(10.0), Some(BOTTOM_MIN_H));
         assert_eq!(stored_bottom_height(f64::NAN), None);
         assert_eq!(stored_bottom_height(-5.0), None);
+        // Review finding: a toolbar attached left or right (beside the sides, above the dock)
+        // lost its last buttons under a tall dock. It is kept whole above the dock.
+        let labelled = crate::rail_place::length(
+            crate::rail_place::Orientation::Vertical,
+            true,
+            &crate::rail_window::names(),
+        );
+        assert!(labelled > BOTTOM_KEEP_ABOVE, "{labelled}");
+        let keep = bottom_keep_above(Some(labelled));
+        assert_eq!(keep, labelled);
+        assert_eq!(bottom_keep_above(None), BOTTOM_KEEP_ABOVE);
+        assert_eq!(bottom_keep_above(Some(40.0)), BOTTOM_KEEP_ABOVE);
+        assert_eq!(bottom_keep_above(Some(f32::NAN)), BOTTOM_KEEP_ABOVE);
+        assert_eq!(bottom_height(700.0, 800.0, keep), 800.0 - labelled);
+        assert_eq!(bottom_height_at(0.0, 800.0, 760.0, keep), 760.0 - labelled);
     }
 
     #[test]
     fn the_bottom_band_runs_between_the_side_strips_along_the_body_bottom() {
-        // A body row from x 38 to 1000, ending at y 700.
-        assert!(bottom_band_at(500.0, 690.0, 38.0, 1000.0, 700.0));
-        assert!(bottom_band_at(
-            500.0,
-            700.0 - EDGE_STRIP,
-            38.0,
-            1000.0,
-            700.0
-        ));
+        // A body row from x 38 to 1000, ending at y 700; no side drawn.
+        let span = bottom_band_span(38.0, 1000.0, 0.0, 0.0);
+        assert_eq!(span, Some((38.0 + EDGE_STRIP, 1000.0 - EDGE_STRIP)));
+        assert!(bottom_band_at(500.0, 690.0, span, 700.0));
+        assert!(bottom_band_at(500.0, 700.0 - BOTTOM_BAND, span, 700.0));
         assert!(!bottom_band_at(
             500.0,
-            700.0 - EDGE_STRIP - 1.0,
-            38.0,
-            1000.0,
+            700.0 - BOTTOM_BAND - 1.0,
+            span,
             700.0
         ));
-        assert!(!bottom_band_at(500.0, 700.0, 38.0, 1000.0, 700.0));
+        assert!(!bottom_band_at(500.0, 700.0, span, 700.0));
         // The corners are the side strips'.
-        assert!(!bottom_band_at(40.0, 690.0, 38.0, 1000.0, 700.0));
-        assert!(!bottom_band_at(990.0, 690.0, 38.0, 1000.0, 700.0));
-        assert!(!bottom_band_at(f32::NAN, 690.0, 38.0, 1000.0, 700.0));
+        assert!(!bottom_band_at(40.0, 690.0, span, 700.0));
+        assert!(!bottom_band_at(990.0, 690.0, span, 700.0));
+        assert!(!bottom_band_at(f32::NAN, 690.0, span, 700.0));
+        // Review finding: the band covered the bottom 56 px of both sides. With the sides drawn
+        // it runs under the terminal area only, and is thin.
+        let span = bottom_band_span(38.0, 1000.0, 260.0, 300.0);
+        assert_eq!(span, Some((298.0, 700.0)));
+        assert!(
+            !bottom_band_at(200.0, 690.0, span, 700.0),
+            "the left side's"
+        );
+        assert!(
+            !bottom_band_at(800.0, 690.0, span, 700.0),
+            "the right side's"
+        );
+        assert!(bottom_band_at(500.0, 690.0, span, 700.0));
+        const { assert!(BOTTOM_BAND <= 24.0) };
+        // No terminal area left between the sides: no band.
+        assert_eq!(bottom_band_span(38.0, 590.0, 260.0, 300.0), None);
+        assert!(!bottom_band_at(400.0, 690.0, None, 700.0));
     }
 
-    /// The merged strip has one expanded state: the strip that changed decides and the other
-    /// follows; a band drawn merged again with the two apart starts folded.
+    /// Review finding: along the bottom a pair drawn stacked in a narrow window was told to widen
+    /// the side, and the arrangement action said they always sit side by side.
     #[test]
-    fn the_merged_strip_has_one_expanded_state() {
-        // Agreeing: that is it, whatever it was.
-        assert!(merged_expanded(Some(false), true, true));
-        assert!(!merged_expanded(Some(true), false, false));
-        assert!(merged_expanded(None, true, true));
-        // "+N more" clicked in either: both expand.
-        assert!(merged_expanded(Some(false), true, false));
-        assert!(merged_expanded(Some(false), false, true));
-        // "Show less" in either, or one folded itself as its rows shrank: both fold.
-        assert!(!merged_expanded(Some(true), false, true));
-        assert!(!merged_expanded(Some(true), true, false));
-        // Merged again with the two apart (one was expanded while the lists sat apart): folded.
-        assert!(!merged_expanded(None, true, false));
-        assert!(!merged_expanded(None, false, true));
+    fn the_bottom_tells_to_widen_the_window_when_its_pair_is_stacked() {
+        assert!(stacked_note(Side::Bottom).1.contains("widen the window"));
+        assert!(!stacked_note(Side::Bottom).1.contains("inner edge"));
+        for side in Side::BOTH {
+            assert_eq!(stacked_note(side), notes::STACKED);
+        }
+        assert!(bottom_arrange_toast(true).contains("Until then they are stacked"));
+        assert!(bottom_arrange_toast(false).contains("always"));
+        // A narrow bottom pair is drawn stacked, as the note says.
+        let pair = Sides {
+            bottom: Some(PanelMode::pair(View::LocalFiles, Files)),
+            ..Sides::EMPTY
+        }
+        .normalized()
+        .bottom
+        .expect("bottom");
+        let p = plan(&DockInput {
+            width: 300.0,
+            height: BOTTOM_DEFAULT_H,
+            ..input((300.0, 720.0), pair)
+        });
+        assert!(p.side_by_side_refused);
     }
 
     #[test]

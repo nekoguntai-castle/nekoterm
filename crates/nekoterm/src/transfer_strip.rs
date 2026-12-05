@@ -104,6 +104,9 @@ pub struct ServerShown {
 pub enum StripList {
     Local,
     Server(ServerShown),
+    /// The one strip under This computer and Server side by side (the owner's design, step 5):
+    /// the rows of either list, in one list with one row limit.
+    Both(ServerShown),
 }
 
 /// Does the strip of `list` show a transfer placed at `p`? `alive`: is that terminal still open.
@@ -111,6 +114,9 @@ pub enum StripList {
 /// browser that runs it.
 pub fn shows_in(p: Placement, alive: &dyn Fn(PaneId) -> bool, list: StripList) -> bool {
     match (p.route, list) {
+        (_, StripList::Both(s)) => {
+            shows_in(p, alive, StripList::Local) || shows_in(p, alive, StripList::Server(s))
+        }
         (StripRoute::Local, StripList::Local) => true,
         (StripRoute::Server(Some(t)), StripList::Server(s)) if alive(t) => s.terminal == Some(t),
         (StripRoute::Server(_), StripList::Server(s)) => {
@@ -612,6 +618,38 @@ mod tests {
         let t = PaneId::alloc();
         assert!(shows_in(p, &all_alive, StripList::Local));
         assert!(!shows_in(p, &all_alive, server(t, 7)));
+    }
+
+    /// The one strip under the two lists side by side shows what either would, nothing more.
+    #[test]
+    fn the_strip_under_both_lists_shows_the_rows_of_either() {
+        let (t1, t2) = (PaneId::alloc(), PaneId::alloc());
+        let both = |t: PaneId, b: u64| {
+            StripList::Both(ServerShown {
+                terminal: Some(t),
+                browser: Some(b),
+            })
+        };
+        let local = Placement {
+            route: StripRoute::Local,
+            runner: Some(7),
+        };
+        let up = Placement {
+            route: StripRoute::Server(Some(t1)),
+            runner: Some(7),
+        };
+        let pane = Placement {
+            route: StripRoute::FilesPane,
+            runner: Some(7),
+        };
+        for p in [local, up, pane] {
+            let either =
+                shows_in(p, &all_alive, StripList::Local) || shows_in(p, &all_alive, server(t1, 7));
+            assert_eq!(shows_in(p, &all_alive, both(t1, 7)), either, "{p:?}");
+        }
+        assert!(shows_in(local, &all_alive, both(t2, 7)));
+        // The Server list shows another terminal: its upload is not in the merged strip either.
+        assert!(!shows_in(up, &all_alive, both(t2, 7)));
     }
 
     #[test]

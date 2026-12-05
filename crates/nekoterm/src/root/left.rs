@@ -208,7 +208,10 @@ impl Root {
 
     /// Is `v` on screen (on a side, the sides open)? Not whether it is folded to a bar.
     pub(super) fn view_on_screen(&self, v: View) -> bool {
-        self.sidebar_visible && self.panel.sides.shows(v)
+        // Along the bottom of a window too short to draw the dock: not on screen.
+        self.sidebar_visible
+            && self.panel.sides.shows(v)
+            && (self.bottom_drawn || self.panel.sides.side_of(v) != Some(Side::Bottom))
     }
 
     /// Is the files area (the Server view, This computer, or both, on either side) on screen?
@@ -335,9 +338,15 @@ impl Root {
         {
             self.right_width = w;
         }
-        // The bottom dock's height as the user set it (fitted to the window when drawn).
+        // The bottom dock's height as the user set it (fitted to the window when drawn); a read
+        // older than its own last write (or while one is in flight) is not taken.
         if let Some(h) =
             f(left_panel::keys::BOTTOM_HEIGHT).and_then(left_panel::stored_bottom_height)
+            && crate::files_follow::reload_applies(
+                read_gen,
+                self.bottom_written_gen,
+                self.bottom_pending_writes,
+            )
             && (h - self.bottom_height).abs() > 0.5
         {
             self.bottom_height = h;
@@ -2198,9 +2207,12 @@ impl Root {
         if self.panel.sides.browsers_side() == Some(Side::Bottom) {
             // Along the bottom the two lists always sit side by side; the pair's preference for
             // the sides is not changed by it.
+            let refused = self
+                .side_plan(Side::Bottom)
+                .is_some_and(|p| p.side_by_side_refused);
             self.toast(
                 ToastLevel::Info,
-                "Along the bottom the two lists always sit side by side.".into(),
+                left_panel::bottom_arrange_toast(refused).into(),
                 cx,
             );
             return;
@@ -3407,9 +3419,8 @@ impl Root {
         if on_toolbar {
             return None;
         }
-        // The band along the bottom (between the left and right strips) wins over the dock
-        // under it, as the side strips win over their sides.
-        if left_panel::bottom_band_at(x, y, rx0, rx1, ry1) {
+        // The band along the bottom, under the terminal area, while no dock is drawn there.
+        if left_panel::bottom_band_at(x, y, self.bottom_band_span(window), ry1) {
             return Some(Zone::Edge(Side::Bottom));
         }
         // In the bottom dock: its places across the whole window width.
@@ -3445,6 +3456,20 @@ impl Root {
         };
         let fx = if sw > 1.0 { (x - x0) / sw } else { 0.5 };
         self.zone_in_side(side, fx, frac)
+    }
+
+    /// Where the band along the bottom runs across (window x), or None: not while a dock is
+    /// drawn along the bottom (its own zones take the drops), else under the terminal area
+    /// between the sides as drawn (`left_panel::bottom_band_span`).
+    pub(super) fn bottom_band_span(&self, window: &Window) -> Option<(f32, f32)> {
+        if self.bottom_drawn_height(window) > 0.0 {
+            return None;
+        }
+        let vw = f32::from(window.viewport_size().width);
+        let ins = self.rail_insets();
+        let (l, r) = self.drawn_side_widths(window);
+        let drawer = self.active_right_drawer_width(window);
+        left_panel::bottom_band_span(ins.left, vw - ins.right, l, r + drawer)
     }
 
     /// The zone at `fx` of `side`'s width and `fy` of its height, as its bands were last drawn
@@ -4662,20 +4687,25 @@ impl Root {
     /// added to): over the bottom of the body (the bottom dock when it is drawn), above a toolbar
     /// attached at the bottom, between the left and right edge strips (they keep the corners;
     /// `left_panel::bottom_band_at` is the same rule for a drop from another window).
-    pub(super) fn bottom_edge_zone(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    pub(super) fn bottom_edge_zone(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
         if self.rail_drag.is_none() || !cx.has_active_drag() {
             return None;
         }
-        const STRIP: f32 = left_panel::EDGE_STRIP;
+        // Window x; the column it is drawn in spans the window's width.
+        let (a, b) = self.bottom_band_span(window)?;
         let ins = self.rail_insets();
         Some(
             self.zone_band(Zone::Edge(Side::Bottom), self.edge_label(Side::Bottom), cx)
                 .debug_selector(|| "dock-bottom-band".to_string())
                 .absolute()
-                .left(px(ins.left + STRIP))
-                .right(px(ins.right + STRIP))
+                .left(px(a))
+                .w(px(b - a))
                 .bottom(px(ins.bottom))
-                .h(px(STRIP))
+                .h(px(left_panel::BOTTOM_BAND))
                 .occlude()
                 .into_any_element(),
         )
@@ -4701,39 +4731,27 @@ impl Root {
     }
 
     /// The one transfer strip under This computer and Server side by side (the owner's design,
-    /// step 5): across both lists, This computer's rows and then the Server list's, each row with
-    /// its direction; the strips' own rules (leaving, failed rows, "+N more") are unchanged.
+    /// step 5): across both lists, one list of the rows of either, each row with its direction;
+    /// the strips' own rules (leaving, failed rows, "+N more") are unchanged.
     /// Drawn only when both lists are (`left_panel::strips_for`), so This computer's strip is
     /// never also under the Server list (`local_strip_at` is `Local` then) and no transfer shows
     /// twice. Measured as This computer's strip is: its height is in the plan (`local_extra`),
     /// so both lists keep their rows above it.
     fn merged_strip_el(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        // One expanded state for the band: the two strips follow the one that changed.
-        let (l, s) = (self.strips.local.clone(), self.strips.server.clone());
-        let expanded = left_panel::merged_expanded(
-            self.merged_expanded,
-            l.read(cx).expanded(),
-            s.read(cx).expanded(),
-        );
-        l.update(cx, |t, cx| t.set_expanded(expanded, cx));
-        s.update(cx, |t, cx| t.set_expanded(expanded, cx));
-        self.merged_expanded = Some(expanded);
-        let local = self.strip_el(Which::Local, cx);
-        let server = self.strip_el(Which::Remote, cx);
-        // Expanded, the band as a whole keeps to one strip's cap (it scrolls past it), not two.
-        let cap = crate::transfer_strip::expanded_max_h(self.viewport_h);
+        // One strip of its own (`StripList::Both`): one list of rows, one row limit, one "+N
+        // more" and one expanded state; what it shows follows the Server list's terminal.
+        let list = crate::transfer_strip::StripList::Both(self.server_shown(cx));
+        let both = self.strips.both.clone();
+        both.update(cx, |s, cx| s.set_list(list, cx));
         div()
-            .id("files-merged-strip")
             .debug_selector(|| "files-merged-strip".to_string())
-            .when(expanded, |d| d.max_h(px(cap)).overflow_y_scroll())
             .relative()
             .flex_none()
             .w_full()
             .flex()
             .flex_col()
             .child(Self::measure(self.local_strip.clone(), cx.entity()))
-            .child(local)
-            .child(server)
+            .child(both)
             .into_any_element()
     }
 
@@ -4820,7 +4838,7 @@ impl Root {
         // Side by side chosen but the panel is too narrow: one line says why they are stacked
         // (its height is in the plan, `metrics::NOTE_BAR`).
         let note = plan.side_by_side_refused.then(|| {
-            let (note, tip) = left_panel::notes::STACKED;
+            let (note, tip) = left_panel::stacked_note(side);
             div()
                 .debug_selector(|| "files-sbs-refused-line".to_string())
                 .h(px(left_panel::metrics::NOTE_BAR))
@@ -4907,9 +4925,6 @@ impl Root {
         // The two lists side by side: one strip under the pair across both, with the rows of
         // either (`left_panel::strips_for`); neither list draws its own.
         let merged = left_panel::strips_for(plan) == left_panel::StripsAt::Merged;
-        if !merged {
-            self.merged_expanded = None;
-        }
         // The two browsers in the order of their views: the first one has a fixed size (the
         // split is its share), the second takes the rest.
         let (first, first_part, second, second_part) = if plan.local_first {

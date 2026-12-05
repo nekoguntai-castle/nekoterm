@@ -1044,11 +1044,14 @@ pub struct Root {
     /// The bottom dock's height as the user set it (`ui.bottom_height`); drawn fitted to the
     /// window (`left_panel::bottom_height`), never written back smaller by a short window.
     bottom_height: f32,
-    /// The window's height at the last drawing (caps the merged strip's band when expanded).
-    viewport_h: f32,
-    /// The merged strip's one expanded state at its last drawing; None when it was not drawn
-    /// (`left_panel::merged_expanded`).
-    merged_expanded: Option<bool>,
+    /// Was the bottom dock drawn with some height at the last drawing? A dock whose views a very
+    /// short window draws at 0 px holds nothing on screen (`view_on_screen`). True until the
+    /// first drawing.
+    bottom_drawn: bool,
+    /// The read generation at which the last `ui.bottom_height` write landed, and how many are
+    /// in flight: a reload read before it (an older value) does not put the height back.
+    bottom_written_gen: Option<u64>,
+    bottom_pending_writes: u32,
     ai_panel: Entity<crate::ai_panel::AiPanel>,
     ai_panel_visible: bool,
     widgets_panel: Entity<crate::widgets_panel::WidgetsPanel>,
@@ -1705,8 +1708,9 @@ impl Root {
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             right_width: DEFAULT_SIDEBAR_WIDTH,
             bottom_height: crate::left_panel::BOTTOM_DEFAULT_H,
-            viewport_h: 0.0,
-            merged_expanded: None,
+            bottom_drawn: true,
+            bottom_written_gen: None,
+            bottom_pending_writes: 0,
             ai_panel: ai_panel.clone(),
             ai_panel_visible: false,
             widgets_panel: widgets_panel.clone(),
@@ -3541,13 +3545,27 @@ impl Root {
     /// there, or the sides collapsed): the user's height fitted to the window
     /// (`left_panel::bottom_height`, its grip left out of the room). Taken from the terminal area
     /// and both sides, never from the tab bar, toolbars or status bar.
+    /// What the bottom dock leaves above it: a toolbar attached left or right stands above it
+    /// whole (`left_panel::bottom_keep_above`).
+    fn bottom_keep_above(&self) -> f32 {
+        use crate::rail_place::{Edge, Orientation};
+        let toolbar = matches!(self.rail.edge(), Some(Edge::Left | Edge::Right)).then(|| {
+            crate::rail_place::length(
+                Orientation::Vertical,
+                self.rail_labels(),
+                &crate::rail_window::names(),
+            )
+        });
+        crate::left_panel::bottom_keep_above(toolbar)
+    }
+
     pub(crate) fn bottom_drawn_height(&self, window: &Window) -> f32 {
         if !(self.sidebar_visible && self.panel.sides.bottom.is_some()) {
             return 0.0;
         }
         let ins = self.rail_insets();
         let room = self.body_rect(window).h - ins.top - ins.bottom - crate::ui::split::GRIP_WIDTH;
-        crate::left_panel::bottom_height(self.bottom_height, room)
+        crate::left_panel::bottom_height(self.bottom_height, room, self.bottom_keep_above())
     }
 
     /// What the bottom dock takes from the body's height: its body and its grip (0 when it is
@@ -11078,6 +11096,7 @@ impl Root {
             y + crate::ui::split::GRIP_WIDTH / 2.0,
             bottom,
             room,
+            self.bottom_keep_above(),
         );
         if (h - self.bottom_height).abs() > 0.5 {
             self.bottom_height = h;
@@ -11098,6 +11117,7 @@ impl Root {
     /// Save the bottom dock's height as the user set it (`ui.bottom_height`), on its own.
     fn save_bottom_height(&mut self, cx: &mut Context<Self>) {
         let h = self.bottom_height.max(crate::left_panel::BOTTOM_MIN_H);
+        self.bottom_pending_writes = self.bottom_pending_writes.saturating_add(1);
         app::with_store(
             cx,
             move |s| {
@@ -11108,7 +11128,10 @@ impl Root {
                     );
                 });
             },
-            |_, _, _| {},
+            |root: &mut Root, _, cx| {
+                root.bottom_pending_writes = root.bottom_pending_writes.saturating_sub(1);
+                root.bottom_written_gen = Some(crate::window_hub::current_read_gen(cx));
+            },
         );
     }
 
@@ -13959,7 +13982,6 @@ impl Root {
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.viewport_h = f32::from(window.viewport_size().height);
         self.check_term_menu(window, cx);
         self.check_tab_menu(window, cx);
         self.check_shell_menu(window, cx);
@@ -14497,6 +14519,7 @@ impl Render for Root {
                 // and the status bar, with its height grip on its top edge. Only in a terminal
                 // window: a view's own window draws that view alone (`view_window_content`).
                 let bottom_h = self.bottom_drawn_height(window);
+                self.bottom_drawn = bottom_h > 0.0;
                 if bottom_h <= 0.0 {
                     // Not drawn: no drop bands left from an earlier layout.
                     self.zone_bands[crate::left_panel::Side::Bottom.index()]
@@ -14553,7 +14576,7 @@ impl Render for Root {
                                 )),
                         )
                 });
-                let bottom_band = self.bottom_edge_zone(cx);
+                let bottom_band = self.bottom_edge_zone(window, cx);
                 if rail_top.is_some()
                     || rail_bottom.is_some()
                     || bottom_dock.is_some()
@@ -18676,6 +18699,296 @@ mod gpui_tests {
         assert!(tile_h > h1, "{tile_h}");
     }
 
+    /// Helpers for the bottom dock's tests: draw again, and put `bottom` along the bottom
+    /// (Bookmarks on the left) at the stored height `h`.
+    fn bottom_refresh(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+
+    fn with_bottom_dock(
+        root: &Entity<Root>,
+        bottom: crate::left_panel::PanelMode,
+        h: f32,
+        cx: &mut VisualTestContext,
+    ) {
+        use crate::left_panel::{PanelMode, Sides};
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                r.bottom_height = h;
+                r.set_sides(
+                    Sides {
+                        left: Some(PanelMode::BOOKMARKS),
+                        right: None,
+                        bottom: Some(bottom),
+                    }
+                    .normalized(),
+                    window,
+                    cx,
+                );
+                r.resize_all(window, cx);
+            })
+        });
+        bottom_refresh(cx);
+    }
+
+    /// Review finding: a tall bottom dock hid the end of a toolbar attached at the left (the
+    /// toolbar stands beside the sides, above the dock). With names on the buttons and the dock
+    /// as tall as it goes, every button and the grip stay above the dock.
+    #[gpui::test]
+    fn a_tall_bottom_dock_leaves_a_left_toolbar_whole(cx: &mut TestAppContext) {
+        use crate::left_panel::{Icon, PanelMode};
+        let (root, cx) = open_test_root(cx);
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                let mut s = (*r.settings).clone();
+                s.extra
+                    .insert(crate::rail_place::keys::LABELS.to_string(), true.into());
+                r.settings = Arc::new(s);
+                assert!(r.rail_labels());
+                r.resize_all(window, cx);
+            })
+        });
+        with_bottom_dock(&root, PanelMode::QUICK_COMMANDS, 100_000.0, cx);
+        let dock = cx.debug_bounds("dock-bottom").expect("dock drawn");
+        assert!(f32::from(dock.size.height) > 200.0, "{:?}", dock.size);
+        for icon in Icon::RAIL {
+            let b = cx
+                .debug_bounds(Box::leak(format!("rail-{}", icon.key()).into_boxed_str()))
+                .unwrap_or_else(|| panic!("{icon:?} drawn"));
+            assert!(
+                b.origin.y + b.size.height <= dock.origin.y + px(0.5),
+                "{icon:?} above the dock: {b:?} / {dock:?}"
+            );
+        }
+        let grip = cx.debug_bounds("rail-grip").expect("grip");
+        assert!(grip.origin.y + grip.size.height <= dock.origin.y + px(0.5));
+        // And a click there reaches the toolbar: the zone under the last button is none (the
+        // toolbar), not the dock.
+        let last = cx
+            .debug_bounds(Box::leak(
+                format!("rail-{}", Icon::RAIL[3].key()).into_boxed_str(),
+            ))
+            .expect("drawn")
+            .center();
+        let z = cx.update(|window, app| {
+            root.read(app)
+                .zone_at((f32::from(last.x), f32::from(last.y)), window)
+        });
+        assert_eq!(z, None, "on the toolbar");
+    }
+
+    /// Review finding: the band along the bottom stole other zones. Over the sides it is gone
+    /// (the lower quarter of a short lowest place stacks below it), and over a drawn dock the
+    /// dock's own zones take the drop.
+    #[gpui::test]
+    fn the_bottom_band_leaves_the_sides_and_a_drawn_dock_their_zones(cx: &mut TestAppContext) {
+        use crate::left_panel::{PanelMode, Sides, View, Zone};
+        let (root, cx) = open_test_root(cx);
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                r.set_sides(
+                    Sides {
+                        left: Some(PanelMode::pair(View::Bookmarks, View::QuickCommands)),
+                        right: None,
+                        bottom: None,
+                    },
+                    window,
+                    cx,
+                )
+            })
+        });
+        bottom_refresh(cx);
+        let (x, y) = cx.update(|window, app| {
+            let r = root.read(app);
+            let ins = r.rail_insets();
+            let body = r.body_rect(window);
+            let (l, _) = r.drawn_side_widths(window);
+            (ins.left + l * 0.6, body.y + body.h - ins.bottom - 10.0)
+        });
+        let z = cx.update(|window, app| root.read(app).zone_at((x, y), window));
+        assert_eq!(z, Some(Zone::Below(View::QuickCommands)), "lower quarter");
+
+        // A dock 120 px high: its own zones all the way down, the band is not drawn over it.
+        with_bottom_dock(&root, PanelMode::QUICK_COMMANDS, 120.0, cx);
+        let dock = cx.debug_bounds("side-bottom").expect("dock drawn");
+        assert!((f32::from(dock.size.height) - 120.0).abs() < 1.0);
+        let cx_ = f32::from(dock.origin.x + dock.size.width / 2.0);
+        for fy in [0.1, 0.5, 0.95] {
+            let y = f32::from(dock.origin.y) + 120.0 * fy;
+            let z = cx.update(|window, app| root.read(app).zone_at((cx_, y), window));
+            assert_eq!(z, Some(Zone::Middle(View::QuickCommands)), "at {fy}");
+        }
+        let span = cx.update(|window, app| root.read(app).bottom_band_span(window));
+        assert_eq!(span, None, "no band over a drawn dock");
+    }
+
+    /// Review finding: a dock a very short window draws at 0 px still counted as on screen, so
+    /// This computer's strip went under a list that was not drawn. Not drawn: not on screen, and
+    /// its strip goes under the Server list.
+    #[gpui::test]
+    fn a_dock_drawn_at_no_height_holds_nothing_on_screen(cx: &mut TestAppContext) {
+        use crate::left_panel::{PanelMode, Sides, View};
+        use crate::transfer_strip::LocalStripAt;
+        let (root, cx) = open_test_root(cx);
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                r.set_sides(
+                    Sides {
+                        left: Some(PanelMode::FILES),
+                        right: None,
+                        bottom: Some(PanelMode::LOCAL_FILES),
+                    }
+                    .normalized(),
+                    window,
+                    cx,
+                )
+            })
+        });
+        bottom_refresh(cx);
+        root.read_with(cx, |r, _| {
+            assert!(r.view_on_screen(View::LocalFiles));
+            assert_eq!(r.local_strip_at(), LocalStripAt::Local);
+        });
+        cx.simulate_resize(size(px(1000.0), px(200.0)));
+        bottom_refresh(cx);
+        let h = cx.update(|window, app| root.read(app).bottom_drawn_height(window));
+        assert_eq!(h, 0.0, "too short to draw the dock");
+        root.read_with(cx, |r, _| {
+            assert!(!r.view_on_screen(View::LocalFiles));
+            assert!(r.view_on_screen(View::Files));
+            assert_eq!(r.local_strip_at(), LocalStripAt::Server);
+        });
+        // Taller again: drawn, on screen.
+        cx.simulate_resize(size(px(1000.0), px(640.0)));
+        bottom_refresh(cx);
+        root.read_with(cx, |r, _| {
+            assert!(r.view_on_screen(View::LocalFiles));
+            assert_eq!(r.local_strip_at(), LocalStripAt::Local);
+        });
+    }
+
+    /// Review finding: a settings reload read before the bottom height's own write put the old
+    /// height back. A reload older than that write is not taken; a newer one is.
+    #[gpui::test]
+    fn an_older_reload_does_not_put_the_bottom_height_back(cx: &mut TestAppContext) {
+        use crate::left_panel::{PanelMode, keys};
+        let (root, cx) = open_test_root(cx);
+        with_bottom_dock(&root, PanelMode::QUICK_COMMANDS, 240.0, cx);
+        let before = cx.update(|_, app| crate::window_hub::current_read_gen(app));
+        cx.update(|_, app| {
+            root.update(app, |r, cx| {
+                r.bottom_height = 300.0;
+                r.save_bottom_height(cx);
+            })
+        });
+        bottom_refresh(cx);
+        let written = root
+            .read_with(cx, |r, _| r.bottom_written_gen)
+            .expect("the write landed");
+        let with_h = |h: f64| {
+            let mut s = AppSettings::default();
+            s.extra.insert(keys::BOTTOM_HEIGHT.to_string(), h.into());
+            s
+        };
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                r.load_panel(&with_h(240.0), Some(before.min(written)), window, cx)
+            })
+        });
+        root.read_with(cx, |r, _| assert_eq!(r.bottom_height, 300.0, "older read"));
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                r.load_panel(&with_h(260.0), Some(written + 1), window, cx)
+            })
+        });
+        root.read_with(cx, |r, _| assert_eq!(r.bottom_height, 260.0, "newer read"));
+    }
+
+    /// The sides collapsed (Ctrl+Shift+B) or a narrow window: the dock goes with them and the
+    /// terminal gets its height back.
+    #[gpui::test]
+    fn collapsing_the_sides_gives_the_terminal_the_docks_height(cx: &mut TestAppContext) {
+        use crate::left_panel::PanelMode;
+        let (root, cx) = open_test_root(cx);
+        let tile_h = |cx: &mut VisualTestContext| {
+            cx.update(|window, app| root.read(app).tile_rect(window).h)
+        };
+        let open = tile_h(cx);
+        with_bottom_dock(&root, PanelMode::QUICK_COMMANDS, 240.0, cx);
+        let docked = tile_h(cx);
+        assert!(open - docked >= 240.0, "{open} -> {docked}");
+        cx.update(|window, app| root.update(app, |r, cx| r.set_sidebar_visible(false, window, cx)));
+        bottom_refresh(cx);
+        assert_eq!(tile_h(cx), open, "collapsed");
+        let h = cx.update(|window, app| root.read(app).bottom_drawn_height(window));
+        assert_eq!(h, 0.0);
+        root.read_with(cx, |r, _| {
+            assert_eq!(
+                r.panel.sides.bottom,
+                Some(PanelMode::QUICK_COMMANDS),
+                "kept"
+            )
+        });
+        cx.update(|window, app| root.update(app, |r, cx| r.set_sidebar_visible(true, window, cx)));
+        bottom_refresh(cx);
+        assert_eq!(tile_h(cx), docked, "back");
+        // A window under 900 px: collapsed too.
+        cx.simulate_resize(size(px(850.0), px(640.0)));
+        bottom_refresh(cx);
+        let h = cx.update(|window, app| root.read(app).bottom_drawn_height(window));
+        assert_eq!(h, 0.0, "narrow");
+    }
+
+    /// A shorter window draws the dock lower; the stored height stays, and comes back when the
+    /// window is taller again.
+    #[gpui::test]
+    fn a_shorter_window_keeps_the_stored_bottom_height(cx: &mut TestAppContext) {
+        use crate::left_panel::PanelMode;
+        let (root, cx) = open_test_root(cx);
+        with_bottom_dock(&root, PanelMode::QUICK_COMMANDS, 400.0, cx);
+        let drawn = |cx: &mut VisualTestContext| {
+            cx.update(|window, app| root.read(app).bottom_drawn_height(window))
+        };
+        assert_eq!(drawn(cx), 400.0);
+        cx.simulate_resize(size(px(1000.0), px(420.0)));
+        bottom_refresh(cx);
+        assert!(drawn(cx) < 400.0 && drawn(cx) > 0.0, "{}", drawn(cx));
+        root.read_with(cx, |r, _| assert_eq!(r.bottom_height, 400.0));
+        cx.simulate_resize(size(px(1000.0), px(900.0)));
+        bottom_refresh(cx);
+        assert_eq!(drawn(cx), 400.0);
+        root.read_with(cx, |r, _| assert_eq!(r.bottom_height, 400.0));
+    }
+
+    /// A toolbar attached at the bottom: the dock sits above it, across the window.
+    #[gpui::test]
+    fn the_dock_sits_above_a_toolbar_attached_at_the_bottom(cx: &mut TestAppContext) {
+        use crate::left_panel::{Icon, PanelMode};
+        use crate::rail_place::{Edge, Place};
+        let (root, cx) = open_test_root(cx);
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                r.rail_moved(Place::Attached(Edge::Bottom), window, cx)
+            })
+        });
+        with_bottom_dock(&root, PanelMode::QUICK_COMMANDS, 200.0, cx);
+        let dock = cx.debug_bounds("side-bottom").expect("dock drawn");
+        let vw = cx.update(|window, _| f32::from(window.viewport_size().width));
+        assert_eq!(dock.origin.x, px(0.0));
+        assert!((f32::from(dock.size.width) - vw).abs() < 1.0);
+        let icon = cx
+            .debug_bounds(Box::leak(
+                format!("rail-{}", Icon::RAIL[0].key()).into_boxed_str(),
+            ))
+            .expect("toolbar drawn");
+        assert!(
+            icon.origin.y >= dock.origin.y + dock.size.height - px(0.5),
+            "toolbar under the dock: {icon:?} / {dock:?}"
+        );
+    }
+
     /// The Files icon (the owner's design, step 3a): a click opens This computer, Server and
     /// History as tabs of one place, in that order; dragged to the right edge, the three move
     /// there as that one place; a click hides them and the next brings them back there. Driven
@@ -19085,6 +19398,123 @@ mod gpui_tests {
             "the download shows under the Server list"
         );
         assert!(cx.debug_bounds("strip-row-sftp:down").is_some());
+    }
+
+    /// The two lists side by side (here along the bottom) draw ONE strip under the pair (the
+    /// owner's design, step 5): the rows of either list in one list with one row limit and one
+    /// "+N more"; neither list draws a strip of its own.
+    #[gpui::test]
+    fn the_lists_side_by_side_draw_one_strip_with_the_rows_of_both(cx: &mut TestAppContext) {
+        use crate::left_panel::{PanelMode, Sides, View};
+        use crate::transfer_strip::{Owner, Placement, StripList, StripRoute};
+        use crate::transfer_strip_view::{StripLook, StripRow};
+        use nekoterm_store::{TransferDirection, TransferProtocol, TransferStatus};
+        let (root, cx) = open_test_root(cx);
+        // The test window has no terminal for the Server list to show, so every row here goes to
+        // This computer; that the merged list holds the rows of either list is the pure test
+        // `the_strip_under_both_lists_shows_the_rows_of_either` (transfer_strip.rs).
+        let row = |id: &str, direction| {
+            crate::transfers_view::row_from_ledger(&nekoterm_store::TransferLedgerEntry {
+                id: id.into(),
+                protocol: TransferProtocol::Sftp,
+                direction,
+                host_key: String::new(),
+                host_label: "srv.example".into(),
+                name: format!("{id}.bin"),
+                local_path: "/tmp/x".into(),
+                remote_path: "/srv/x".into(),
+                total_bytes: Some(1000),
+                done_bytes: 400,
+                checkpoint_acked: 0,
+                is_dir: false,
+                status: TransferStatus::Active,
+                error_text: String::new(),
+                partial_name: String::new(),
+                local_dev: None,
+                local_ino: None,
+                write_seq: 0,
+                created_at: 1,
+                updated_at: 1,
+            })
+        };
+        // Five downloads to This computer.
+        let mut rows = Vec::new();
+        for i in 0..5 {
+            rows.push(StripRow {
+                row: row(&format!("sftp:down{i}"), TransferDirection::Download),
+                place: Placement {
+                    route: StripRoute::Local,
+                    runner: Some(1),
+                },
+                owner: Owner::Browser(1),
+            });
+        }
+        let data = root.read_with(cx, |r, _| r.strips.data.clone());
+        cx.update(|window, app| {
+            data.update(app, |d, _| {
+                d.set_source(Rc::new(move |_, _| {
+                    Some(StripLook {
+                        rows: rows.clone(),
+                        alive: Default::default(),
+                    })
+                }))
+            });
+            root.update(app, |r, cx| {
+                r.set_sides(
+                    Sides {
+                        left: Some(PanelMode::BOOKMARKS),
+                        right: None,
+                        bottom: Some(PanelMode::pair(View::LocalFiles, View::Files)),
+                    }
+                    .normalized(),
+                    window,
+                    cx,
+                );
+                r.refresh_transfers_from_other_window(cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("files-local-side").is_some(),
+            "This computer"
+        );
+        assert!(cx.debug_bounds("files-remote-side").is_some(), "Server");
+        let band = cx.debug_bounds("files-merged-strip").expect("one strip");
+        let local = cx.debug_bounds("files-local-side").expect("This computer");
+        let server = cx.debug_bounds("files-remote-side").expect("Server");
+        assert!(band.origin.x <= local.origin.x.min(server.origin.x) + px(1.0));
+        assert!(
+            band.origin.x + band.size.width + px(1.0)
+                >= (local.origin.x + local.size.width).max(server.origin.x + server.size.width),
+            "across both lists"
+        );
+        assert!(cx.debug_bounds("transfer-strip-both").is_some());
+        // Never drawn in this test: the lists' own strips.
+        assert!(cx.debug_bounds("transfer-strip-local").is_none());
+        assert!(cx.debug_bounds("transfer-strip-server").is_none());
+        // One list of five rows; three drawn and one "+2 more".
+        let shown = cx.update(|_, app| {
+            let now = app.background_executor().now();
+            let shown = root.read(app).server_shown(app);
+            data.read(app).rows_for(StripList::Both(shown), now)
+        });
+        assert_eq!(shown.len(), 5);
+        assert!(
+            cx.debug_bounds("transfer-strip-more-both").is_some(),
+            "+N more"
+        );
+        assert!(cx.debug_bounds("transfer-strip-more-local").is_none());
+        assert!(cx.debug_bounds("transfer-strip-more-server").is_none());
+        let drawn = shown
+            .iter()
+            .filter(|(r, _)| {
+                cx.debug_bounds(Box::leak(format!("strip-row-{}", r.id).into_boxed_str()))
+                    .is_some()
+            })
+            .count();
+        assert_eq!(drawn, 3, "one row limit for the two lists");
     }
 
     /// A docked browser's own starts go to the Server list from the moment it is attached (a

@@ -1968,6 +1968,14 @@ static REGISTRY: &[SettingInfo] = &[
         "The left place's share of the bottom dock's width when it holds two places (they always sit side by side there)",
     ),
     row(
+        "ui.bottom_split",
+        Kind::Float { min: 0.0, max: 1.0 },
+        DefaultValue::Absent(&DefaultValue::Float(0.4)),
+        None,
+        "Bottom dock stacked split",
+        "The upper place's share of the bottom dock's height when a window too narrow for side by side draws its two places one above the other",
+    ),
+    row(
         "ui.bottom_height",
         Kind::Float {
             min: 120.0,
