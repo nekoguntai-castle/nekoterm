@@ -135,11 +135,22 @@ pub fn reveal_needs_confirmation(vault_backend: bool, already_confirmed: bool) -
     !vault_backend && !already_confirmed
 }
 
-/// Whether the vault should lock now. `minutes == 0` means never.
-pub fn auto_lock_due(last_activity: Instant, now: Instant, minutes: u32) -> bool {
-    minutes != 0
-        && now.saturating_duration_since(last_activity)
-            >= Duration::from_secs(u64::from(minutes) * 60)
+/// Resolve the vault auto-lock idle duration from `minutes` (`0` means never).
+/// When enabled (`minutes > 0`), `override_secs` (from `NEKOTERM_AUTOLOCK_SECONDS` in
+/// `test-hooks` builds) replaces `minutes * 60`.
+pub fn auto_lock_duration(minutes: u32, override_secs: Option<u64>) -> Option<Duration> {
+    if minutes == 0 {
+        return None;
+    }
+    let secs = override_secs
+        .filter(|&s| s >= 1)
+        .unwrap_or_else(|| u64::from(minutes) * 60);
+    Some(Duration::from_secs(secs))
+}
+
+/// Whether the vault should lock now for a resolved idle duration. `None` means never.
+pub fn auto_lock_due(last_activity: Instant, now: Instant, limit: Option<Duration>) -> bool {
+    limit.is_some_and(|d| now.saturating_duration_since(last_activity) >= d)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1959,13 +1970,49 @@ mod tests {
     fn auto_lock_timing() {
         let t0 = Instant::now();
         let later = t0 + Duration::from_secs(5 * 60);
-        assert!(auto_lock_due(t0, later, 5));
-        assert!(!auto_lock_due(t0, later - Duration::from_secs(1), 5));
-        assert!(!auto_lock_due(t0, later, 0), "0 means never");
+        assert!(auto_lock_due(t0, later, auto_lock_duration(5, None)));
+        assert!(!auto_lock_due(
+            t0,
+            later - Duration::from_secs(1),
+            auto_lock_duration(5, None),
+        ));
         assert!(
-            !auto_lock_due(later, t0, 5),
+            !auto_lock_due(t0, later, auto_lock_duration(0, None)),
+            "0 means never"
+        );
+        assert!(
+            !auto_lock_due(later, t0, auto_lock_duration(5, None)),
             "clock going backwards does not lock"
         );
+    }
+
+    #[test]
+    fn auto_lock_override_applies_only_when_enabled() {
+        assert_eq!(auto_lock_duration(0, None), None);
+        assert_eq!(
+            auto_lock_duration(0, Some(5)),
+            None,
+            "auto_lock_minutes == 0 stays disabled even with override"
+        );
+        assert_eq!(auto_lock_duration(1, None), Some(Duration::from_secs(60)));
+        assert_eq!(auto_lock_duration(1, Some(5)), Some(Duration::from_secs(5)));
+        assert_eq!(
+            auto_lock_duration(15, Some(5)),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            auto_lock_duration(1, Some(0)),
+            Some(Duration::from_secs(60)),
+            "0 override falls back to minutes"
+        );
+
+        let t0 = Instant::now();
+        let disabled = auto_lock_duration(0, Some(5));
+        assert!(!auto_lock_due(t0, t0 + Duration::from_secs(600), disabled));
+
+        let overridden = auto_lock_duration(1, Some(5));
+        assert!(!auto_lock_due(t0, t0 + Duration::from_secs(4), overridden));
+        assert!(auto_lock_due(t0, t0 + Duration::from_secs(5), overridden));
     }
 
     #[test]
