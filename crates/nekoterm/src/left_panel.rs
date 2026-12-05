@@ -2755,17 +2755,29 @@ pub const BOTTOM_DEFAULT_H: f32 = 240.0;
 /// The least height the bottom dock is given (a browser's path, header and a couple of rows);
 /// a window too short for it and [`BOTTOM_KEEP_ABOVE`] gets less (see [`bottom_height`]).
 pub const BOTTOM_MIN_H: f32 = 120.0;
-/// What the bottom dock always leaves above it for the terminal area and the sides (more with a
-/// toolbar attached left or right: [`bottom_keep_above`]).
+/// What the bottom dock always leaves above it for the terminal area and the sides. A toolbar
+/// attached left or right is not above the dock (it runs the body's whole height beside it:
+/// [`bottom_span`]), so it asks for nothing more.
 pub const BOTTOM_KEEP_ABOVE: f32 = 160.0;
 
-/// What the bottom dock leaves above it: [`BOTTOM_KEEP_ABOVE`], or the length of a toolbar
-/// attached at the left or right edge (`toolbar`) when that is more, since that toolbar stands
-/// beside the sides, above the dock, and must keep all its buttons and its grip.
-pub fn bottom_keep_above(toolbar: Option<f32>) -> f32 {
-    toolbar
-        .filter(|t| t.is_finite())
-        .map_or(BOTTOM_KEEP_ABOVE, |t| t.max(BOTTOM_KEEP_ABOVE))
+/// Where the bottom dock runs across a window `win_w` wide (window x, from and to): between a
+/// toolbar attached at the left or right edge and the other edge (that toolbar runs the body's
+/// whole height, from under the tab bar down to the status bar, beside the sides and the dock);
+/// across the whole width with the toolbar at the top or the bottom, or floating. `left` and
+/// `right` are what the attached toolbar takes at each edge (`rail_place::insets`).
+pub fn bottom_span(win_w: f32, left: f32, right: f32) -> (f32, f32) {
+    let w = sane(win_w);
+    let l = sane(left).min(w);
+    let r = sane(right).min(w - l);
+    (l, w - r)
+}
+
+/// The height a left or right side is planned at before it is first drawn: the window's body
+/// (`body_h`: below the tab bar and the global toolbar, above the status bar) less a toolbar
+/// attached at the top or the bottom (`toolbar`) and what the bottom dock takes with its grip
+/// (`dock`); never below 0. A toolbar attached left or right takes no height.
+pub fn side_height(body_h: f32, toolbar: f32, dock: f32) -> f32 {
+    (sane(body_h) - sane(toolbar) - sane(dock)).max(0.0)
 }
 
 /// A height read from the settings (`keys::BOTTOM_HEIGHT`): a number, never below the least
@@ -2779,9 +2791,9 @@ pub fn stored_bottom_height(v: f64) -> Option<f32> {
 /// [`BOTTOM_KEEP_ABOVE`] above it, at least [`BOTTOM_MIN_H`] while the window has room for that,
 /// else what is left (0 in a window shorter than what it keeps above). The stored height is not
 /// changed by a short window: it comes back when the window grows.
-pub fn bottom_height(stored: f32, room: f32, keep_above: f32) -> f32 {
+pub fn bottom_height(stored: f32, room: f32) -> f32 {
     let room = sane(room);
-    let most = (room - keep_above).max(0.0);
+    let most = (room - BOTTOM_KEEP_ABOVE).max(0.0);
     let want = if stored.is_finite() {
         stored.max(BOTTOM_MIN_H)
     } else {
@@ -2794,11 +2806,11 @@ pub fn bottom_height(stored: f32, room: f32, keep_above: f32) -> f32 {
 /// that ends at `bottom` and is `room` high: what is below the pointer, kept between the least
 /// height and what leaves [`BOTTOM_KEEP_ABOVE`] (the least height when the window is too short
 /// for both: that is stored, and drawn as [`bottom_height`] fits it).
-pub fn bottom_height_at(pointer: f32, bottom: f32, room: f32, keep_above: f32) -> f32 {
+pub fn bottom_height_at(pointer: f32, bottom: f32, room: f32) -> f32 {
     if !pointer.is_finite() || !bottom.is_finite() {
         return BOTTOM_DEFAULT_H;
     }
-    let most = (sane(room) - keep_above).max(BOTTOM_MIN_H);
+    let most = (sane(room) - BOTTOM_KEEP_ABOVE).max(BOTTOM_MIN_H);
     (bottom - pointer).clamp(BOTTOM_MIN_H, most)
 }
 
@@ -9598,67 +9610,105 @@ mod tests {
     #[test]
     fn the_bottom_height_fits_the_window_and_is_kept_for_a_taller_one() {
         // The user's height while it fits.
-        assert_eq!(bottom_height(300.0, 800.0, BOTTOM_KEEP_ABOVE), 300.0);
+        assert_eq!(bottom_height(300.0, 800.0), 300.0);
         // Never under the least height while the window has room...
-        assert_eq!(bottom_height(50.0, 800.0, BOTTOM_KEEP_ABOVE), BOTTOM_MIN_H);
+        assert_eq!(bottom_height(50.0, 800.0), BOTTOM_MIN_H);
         // ...and never more than leaves the terminal its share above.
-        assert_eq!(
-            bottom_height(700.0, 800.0, BOTTOM_KEEP_ABOVE),
-            800.0 - BOTTOM_KEEP_ABOVE
-        );
+        assert_eq!(bottom_height(700.0, 800.0), 800.0 - BOTTOM_KEEP_ABOVE);
         // A window too short for both: what is left, down to nothing.
-        assert_eq!(bottom_height(240.0, 200.0, BOTTOM_KEEP_ABOVE), 40.0);
-        assert_eq!(bottom_height(240.0, 100.0, BOTTOM_KEEP_ABOVE), 0.0);
-        assert_eq!(
-            bottom_height(f32::NAN, 800.0, BOTTOM_KEEP_ABOVE),
-            BOTTOM_DEFAULT_H
-        );
-        assert_eq!(bottom_height(240.0, f32::NAN, BOTTOM_KEEP_ABOVE), 0.0);
+        assert_eq!(bottom_height(240.0, 200.0), 40.0);
+        assert_eq!(bottom_height(240.0, 100.0), 0.0);
+        assert_eq!(bottom_height(f32::NAN, 800.0), BOTTOM_DEFAULT_H);
+        assert_eq!(bottom_height(240.0, f32::NAN), 0.0);
         // The stored value is not changed by drawing: a taller window gets it back.
         let stored = 500.0;
-        assert!(bottom_height(stored, 400.0, BOTTOM_KEEP_ABOVE) < stored);
-        assert_eq!(bottom_height(stored, 1200.0, BOTTOM_KEEP_ABOVE), stored);
+        assert!(bottom_height(stored, 400.0) < stored);
+        assert_eq!(bottom_height(stored, 1200.0), stored);
         // The grip: what is below the pointer, between the least height and the cap.
+        assert_eq!(bottom_height_at(500.0, 800.0, 760.0), 300.0);
+        assert_eq!(bottom_height_at(790.0, 800.0, 760.0), BOTTOM_MIN_H);
         assert_eq!(
-            bottom_height_at(500.0, 800.0, 760.0, BOTTOM_KEEP_ABOVE),
-            300.0
-        );
-        assert_eq!(
-            bottom_height_at(790.0, 800.0, 760.0, BOTTOM_KEEP_ABOVE),
-            BOTTOM_MIN_H
-        );
-        assert_eq!(
-            bottom_height_at(0.0, 800.0, 760.0, BOTTOM_KEEP_ABOVE),
+            bottom_height_at(0.0, 800.0, 760.0),
             760.0 - BOTTOM_KEEP_ABOVE
         );
-        assert_eq!(
-            bottom_height_at(0.0, 800.0, 100.0, BOTTOM_KEEP_ABOVE),
-            BOTTOM_MIN_H
-        );
-        assert_eq!(
-            bottom_height_at(f32::NAN, 800.0, 760.0, BOTTOM_KEEP_ABOVE),
-            BOTTOM_DEFAULT_H
-        );
+        assert_eq!(bottom_height_at(0.0, 800.0, 100.0), BOTTOM_MIN_H);
+        assert_eq!(bottom_height_at(f32::NAN, 800.0, 760.0), BOTTOM_DEFAULT_H);
         // Read from the settings: a number, at least the least height.
         assert_eq!(stored_bottom_height(300.0), Some(300.0));
         assert_eq!(stored_bottom_height(10.0), Some(BOTTOM_MIN_H));
         assert_eq!(stored_bottom_height(f64::NAN), None);
         assert_eq!(stored_bottom_height(-5.0), None);
-        // Review finding: a toolbar attached left or right (beside the sides, above the dock)
-        // lost its last buttons under a tall dock. It is kept whole above the dock.
+    }
+
+    /// The owner's layout: a toolbar attached left or right runs the body's whole height, and
+    /// the bottom dock sits between it and the other edge. With the toolbar at the top or the
+    /// bottom, or floating, the dock keeps the whole width. Its height no longer depends on the
+    /// toolbar's length (it is not above the dock).
+    #[test]
+    fn the_bottom_dock_runs_between_a_side_toolbar_and_the_other_edge() {
+        use crate::rail_place::{Edge, Place, insets};
+        let w = 1000.0;
+        for labels in [false, true] {
+            let t = crate::rail_place::thickness(crate::rail_place::Orientation::Vertical, labels);
+            let l = insets(Place::Attached(Edge::Left), labels);
+            assert_eq!(
+                bottom_span(w, l.left, l.right),
+                (t, w),
+                "left, labels {labels}"
+            );
+            let r = insets(Place::Attached(Edge::Right), labels);
+            assert_eq!(
+                bottom_span(w, r.left, r.right),
+                (0.0, w - t),
+                "right, labels {labels}"
+            );
+            for place in [
+                Place::Attached(Edge::Top),
+                Place::Attached(Edge::Bottom),
+                Place::Floating,
+            ] {
+                let i = insets(place, labels);
+                assert_eq!(bottom_span(w, i.left, i.right), (0.0, w), "{place:?}");
+            }
+        }
+        // A window narrower than the toolbar, or nonsense: never inverted.
+        assert_eq!(bottom_span(20.0, 38.0, 0.0), (20.0, 20.0));
+        assert_eq!(bottom_span(100.0, 60.0, 60.0), (60.0, 60.0));
+        assert_eq!(bottom_span(f32::NAN, 38.0, 0.0), (0.0, 0.0));
+        assert_eq!(bottom_span(1000.0, f32::NAN, -5.0), (0.0, 1000.0));
+        // The labelled toolbar is longer than what the dock leaves above it: the dock's height
+        // still only keeps the terminal's share (the toolbar is beside it, not above).
         let labelled = crate::rail_place::length(
             crate::rail_place::Orientation::Vertical,
             true,
             &crate::rail_window::names(),
         );
         assert!(labelled > BOTTOM_KEEP_ABOVE, "{labelled}");
-        let keep = bottom_keep_above(Some(labelled));
-        assert_eq!(keep, labelled);
-        assert_eq!(bottom_keep_above(None), BOTTOM_KEEP_ABOVE);
-        assert_eq!(bottom_keep_above(Some(40.0)), BOTTOM_KEEP_ABOVE);
-        assert_eq!(bottom_keep_above(Some(f32::NAN)), BOTTOM_KEEP_ABOVE);
-        assert_eq!(bottom_height(700.0, 800.0, keep), 800.0 - labelled);
-        assert_eq!(bottom_height_at(0.0, 800.0, 760.0, keep), 760.0 - labelled);
+        assert_eq!(bottom_height(700.0, 800.0), 800.0 - BOTTOM_KEEP_ABOVE);
+        assert_eq!(
+            bottom_height_at(0.0, 800.0, 760.0),
+            760.0 - BOTTOM_KEEP_ABOVE
+        );
+    }
+
+    /// Review hardening: before a side is first drawn its plan used the window's height less
+    /// the tab bar, the toolbars and the dock's body, so it counted the status bar and the
+    /// dock's grip as the side's. Now: the body (the status bar already left out) less a top or
+    /// bottom toolbar and the dock with its grip.
+    #[test]
+    fn a_side_is_planned_at_the_body_less_the_toolbar_and_the_dock_with_its_grip() {
+        let grip = crate::ui::split::GRIP_WIDTH;
+        // No dock, no toolbar across: the whole body.
+        assert_eq!(side_height(560.0, 0.0, 0.0), 560.0);
+        // A toolbar attached at the top or the bottom (38 px) and a 240 px dock with its grip.
+        assert_eq!(
+            side_height(560.0, 38.0, 240.0 + grip),
+            560.0 - 38.0 - 240.0 - grip
+        );
+        // Never below 0, and nonsense counts as 0.
+        assert_eq!(side_height(100.0, 38.0, 240.0), 0.0);
+        assert_eq!(side_height(f32::NAN, 0.0, 0.0), 0.0);
+        assert_eq!(side_height(560.0, f32::NAN, -5.0), 560.0);
     }
 
     #[test]
