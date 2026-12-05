@@ -38,6 +38,32 @@ pub enum StripRoute {
     FilesPane,
 }
 
+/// A docked file list a strip is drawn under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CountList {
+    Local,
+    Server,
+}
+
+/// The list the status bar's running count brings up: the one whose strip shows a running
+/// transfer, by the route recorded on it. With several, the Server list of the focused
+/// terminal when one of them goes there, else the first. None when nothing that runs goes to a
+/// docked list (only Files panes run): the count then brings up History.
+pub fn count_list(running: &[StripRoute], focused: Option<PaneId>) -> Option<CountList> {
+    if focused.is_some()
+        && running
+            .iter()
+            .any(|r| matches!(r, StripRoute::Server(Some(p)) if Some(*p) == focused))
+    {
+        return Some(CountList::Server);
+    }
+    running.iter().find_map(|r| match r {
+        StripRoute::Local => Some(CountList::Local),
+        StripRoute::Server(_) => Some(CountList::Server),
+        StripRoute::FilesPane => None,
+    })
+}
+
 /// Where an in-band transfer (ZMODEM and the like) goes: a download lands on this computer, an
 /// upload goes to the server of the terminal it runs in.
 pub fn inband_route(direction: TransferDirection, terminal: PaneId) -> StripRoute {
@@ -246,6 +272,24 @@ pub fn layout(n: usize, expanded: bool) -> (usize, StripFooter) {
 /// later burst of transfers starts collapsed again.
 pub fn keeps_expanded(n: usize) -> bool {
     n > STRIP_ROWS
+}
+
+/// About the height of one strip row (two lines and a bar); for the expanded strip's bound.
+pub const STRIP_ROW_H: f32 = 44.0;
+/// The most rows an expanded strip shows before its rows scroll.
+pub const EXPANDED_ROWS: usize = 6;
+/// The most of the window's height an expanded strip takes, so the list above keeps most of
+/// its room on a short window.
+pub const EXPANDED_WINDOW_SHARE: f32 = 0.3;
+
+/// The height an expanded strip's rows may take in a window `window_h` tall: about
+/// [`EXPANDED_ROWS`] rows or [`EXPANDED_WINDOW_SHARE`] of the window, whichever is smaller (and
+/// never under one row). The window, not the list, sets it: the list's own height shrinks as
+/// the strip grows.
+pub fn expanded_max_h(window_h: f32) -> f32 {
+    (EXPANDED_ROWS as f32 * STRIP_ROW_H)
+        .min(window_h * EXPANDED_WINDOW_SHARE)
+        .max(STRIP_ROW_H)
 }
 
 /// One transfer as the live lists show it now.
@@ -1095,6 +1139,18 @@ mod tests {
         assert!(!keeps_expanded(0));
     }
 
+    /// Review finding: an expanded strip could take 240 px of a short window. It is bounded by
+    /// about six rows or a share of the window, whichever is smaller.
+    #[test]
+    fn an_expanded_strip_takes_six_rows_or_a_share_of_the_window() {
+        let six = EXPANDED_ROWS as f32 * STRIP_ROW_H;
+        assert_eq!(expanded_max_h(2000.0), six);
+        assert_eq!(expanded_max_h(600.0), 600.0 * EXPANDED_WINDOW_SHARE);
+        assert!(expanded_max_h(600.0) < six);
+        // A tiny window still shows one row.
+        assert_eq!(expanded_max_h(50.0), STRIP_ROW_H);
+    }
+
     // ---------------------------------------------------------------- review round
 
     #[test]
@@ -1307,5 +1363,27 @@ mod tests {
         assert_eq!(files_badge_text(3, u(2, 1)).as_deref(), Some("3!"));
         assert_eq!(files_badge_text(0, u(0, 2)).as_deref(), Some("!"));
         assert_eq!(files_badge_text(12, u(0, 1)).as_deref(), Some("9+!"));
+    }
+
+    /// The status bar's running count brings up the list whose strip shows a running transfer:
+    /// the focused terminal's Server list when one goes there, else the first one's list.
+    #[test]
+    fn the_running_count_goes_to_the_list_of_a_running_transfer() {
+        let (t1, t2) = (PaneId::alloc(), PaneId::alloc());
+        assert_eq!(count_list(&[], Some(t1)), None);
+        assert_eq!(count_list(&[StripRoute::FilesPane], Some(t1)), None);
+        assert_eq!(
+            count_list(&[StripRoute::FilesPane, StripRoute::Local], None),
+            Some(CountList::Local)
+        );
+        assert_eq!(
+            count_list(&[StripRoute::Server(None)], None),
+            Some(CountList::Server)
+        );
+        // Several: the focused terminal's Server list wins over the first one.
+        let both = [StripRoute::Local, StripRoute::Server(Some(t2))];
+        assert_eq!(count_list(&both, Some(t2)), Some(CountList::Server));
+        assert_eq!(count_list(&both, Some(t1)), Some(CountList::Local));
+        assert_eq!(count_list(&both, None), Some(CountList::Local));
     }
 }

@@ -1221,8 +1221,10 @@ pub struct Root {
     /// The details dialog while it is open (gone from here once it is closed).
     update_dialog: Option<gpui::WeakEntity<crate::update::dialog::UpdateDialog>>,
     /// The Transfers view of the left panel while the panel shows it (made on first show,
-    /// dropped when it is not shown any more so its refresh ticker stops).
+    /// dropped when it is not shown any more so its store subscription goes).
     transfers_panel: Option<Entity<crate::transfers_panel::TransfersPanel>>,
+    /// History's chip and rows drawn, kept while the panel above is dropped and made again.
+    history_view: std::rc::Rc<std::cell::Cell<crate::transfers_view::HistoryView>>,
     /// The transfer strips under the docked lists and what they hold (`root/strip.rs`).
     strips: strip::Strips,
     /// The half holding the Transfers view was folded to a bar at the last draw.
@@ -1766,6 +1768,7 @@ impl Root {
             update: update.clone(),
             update_dialog: None,
             transfers_panel: None,
+            history_view: Default::default(),
             strips: strip::Strips::new(cx),
             transfers_folded: false,
             pending_ledger_resumes: PendingLedgerResumes::default(),
@@ -3547,10 +3550,10 @@ impl Root {
             &model,
             &self.palette,
             Some(move |window: &mut Window, cx: &mut gpui::App| {
-                // The running count opens History (the file views, History drawn), as the
-                // History shortcut does; a second click never hides it.
+                // The running count brings up the file list whose strip shows a running
+                // transfer (History when only Files panes run); a second click never hides it.
                 let _ = root_transfers.update(cx, |this, cx| {
-                    this.show_transfers_view(window, cx);
+                    this.show_running_transfers(window, cx);
                 });
             }),
             Some(move |window: &mut Window, cx: &mut gpui::App| {

@@ -31,12 +31,22 @@ use crate::view::TerminalView;
 pub const NO_ANSWER_TEXT: &str = "Nobody answered; the file that was there was kept";
 const REMOVE_LABEL: &str = "\u{00d7}";
 
-/// Does a row with this status belong in History: everything that does not run or wait any
-/// more (finished, skipped, failed, cancelled, interrupted). Active and paused rows are in the
-/// strips; a ledger row still marked active with no live handle here is another process's.
-pub fn in_history(status: TransferStatus) -> bool {
-    !matches!(status, TransferStatus::Active | TransferStatus::Paused)
+/// Does a row belong in History: everything that is not running in this process (any window):
+/// finished, skipped, failed, cancelled, interrupted, and an orphan (a ledger row still marked
+/// active or paused with no live handle here: another process's transfer, or one whose last
+/// state never reached the ledger), which History shows as "Not running in this window".
+/// What runs here is in the strips.
+pub fn in_history(live: bool, status: TransferStatus) -> bool {
+    !is_running(live, status)
 }
+
+/// A ledger row marked active or paused that nothing in this process runs ([`in_history`]).
+pub fn is_orphan(live: bool, status: TransferStatus) -> bool {
+    !live && matches!(status, TransferStatus::Active | TransferStatus::Paused)
+}
+
+/// What History says about an orphan row ([`is_orphan`]).
+pub const ORPHAN_TEXT: &str = "Not running in this window";
 
 /// The chips at the top of History.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -77,9 +87,11 @@ impl TransferFilter {
         }
     }
 
-    /// Only History's rows match (never one that runs).
-    pub fn matches(self, status: TransferStatus) -> bool {
-        in_history(status)
+    /// Only History's rows match (never one that runs here). `live`: the row has a live handle
+    /// in this process. An orphan counts as interrupted (it was cut off as far as this window
+    /// can tell).
+    pub fn matches(self, live: bool, status: TransferStatus) -> bool {
+        in_history(live, status)
             && match self {
                 TransferFilter::All => true,
                 TransferFilter::Done => {
@@ -88,7 +100,9 @@ impl TransferFilter {
                 TransferFilter::Failed => {
                     matches!(status, TransferStatus::Failed | TransferStatus::Cancelled)
                 }
-                TransferFilter::Interrupted => status == TransferStatus::Interrupted,
+                TransferFilter::Interrupted => {
+                    status == TransferStatus::Interrupted || is_orphan(live, status)
+                }
             }
     }
 }
@@ -165,13 +179,6 @@ impl UnifiedTransferRow {
             updated_at: self.updated_at,
         }
     }
-}
-
-/// Whether a non-live persisted row may be removed with `×`. Rows still marked `Active` or
-/// `Paused` without a local live handle may belong to another open window or process and must
-/// not be deleted from the ledger out from under it.
-pub fn can_remove_persisted_row(status: TransferStatus) -> bool {
-    !matches!(status, TransferStatus::Active | TransferStatus::Paused)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -321,14 +328,16 @@ pub fn row_from_inband(
     }
 }
 
-fn status_sort_rank(status: TransferStatus) -> u8 {
-    match status {
-        TransferStatus::Active | TransferStatus::Paused => 0,
-        TransferStatus::Interrupted => 1,
-        TransferStatus::Completed
-        | TransferStatus::Skipped
-        | TransferStatus::Failed
-        | TransferStatus::Cancelled => 2,
+/// The order of the merged list: what runs here first (the strips draw it), then what waits to
+/// be resumed (interrupted rows and orphans), then the rest; newest first within each.
+fn sort_rank(row: &UnifiedTransferRow) -> u8 {
+    let live = row.live.is_some();
+    if is_running(live, row.status) {
+        0
+    } else if row.status == TransferStatus::Interrupted || is_orphan(live, row.status) {
+        1
+    } else {
+        2
     }
 }
 
@@ -353,8 +362,8 @@ pub fn merge_unified_rows(
         out.push(row_from_ledger(entry));
     }
     out.sort_by(|a, b| {
-        status_sort_rank(a.status)
-            .cmp(&status_sort_rank(b.status))
+        sort_rank(a)
+            .cmp(&sort_rank(b))
             .then_with(|| b.updated_at.cmp(&a.updated_at))
             .then_with(|| b.created_at.cmp(&a.created_at))
             .then_with(|| b.id.cmp(&a.id))
@@ -431,6 +440,7 @@ pub fn detail_line(row: &UnifiedTransferRow) -> String {
                 "Running".to_string()
             });
         }
+        None if is_orphan(false, row.status) => parts.push(ORPHAN_TEXT.to_string()),
         None => parts.push(row.status.label().to_string()),
     }
     match row.total_bytes {
@@ -572,9 +582,9 @@ pub fn actions_for(
                     _ => {}
                 }
             }
-            if can_remove_persisted_row(status) {
-                out.push(RowAction::Remove);
-            }
+            // Any row nothing here runs can be taken out, an orphan (`is_orphan`) included: no
+            // window of this process owns it.
+            out.push(RowAction::Remove);
         }
     }
     out
@@ -692,7 +702,7 @@ pub fn history_counts(rows: &[UnifiedTransferRow]) -> HistoryCounts {
     let mut c = HistoryCounts::default();
     for r in rows {
         for f in TransferFilter::ALL {
-            if f.matches(r.status) {
+            if f.matches(r.live.is_some(), r.status) {
                 match f {
                     TransferFilter::All => c.all += 1,
                     TransferFilter::Done => c.done += 1,
@@ -713,10 +723,59 @@ pub fn history_list(
     limit: usize,
 ) -> (Vec<usize>, usize) {
     let all: Vec<usize> = (0..rows.len())
-        .filter(|&i| filter.matches(rows[i].status))
+        .filter(|&i| filter.matches(rows[i].live.is_some(), rows[i].status))
         .collect();
     let more = all.len().saturating_sub(limit);
     (all.into_iter().take(limit).collect(), more)
+}
+
+/// What the reader chose in History: the chip and how many rows are drawn. The window's root
+/// keeps it, so it survives History being rebuilt (a tab switch drops the panel while it is not
+/// drawn) for the rest of the session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HistoryView {
+    pub filter: TransferFilter,
+    /// Rows drawn: a multiple of `HISTORY_PAGE`, at least one page.
+    pub limit: usize,
+}
+
+impl Default for HistoryView {
+    fn default() -> Self {
+        HistoryView {
+            filter: TransferFilter::All,
+            limit: HISTORY_PAGE,
+        }
+    }
+}
+
+impl HistoryView {
+    /// Another chip: back to one page.
+    pub fn with_filter(self, filter: TransferFilter) -> Self {
+        if filter == self.filter {
+            return self;
+        }
+        HistoryView {
+            filter,
+            limit: HISTORY_PAGE,
+        }
+    }
+
+    pub fn more(self) -> Self {
+        HistoryView {
+            limit: self.limit.saturating_add(HISTORY_PAGE),
+            ..self
+        }
+    }
+
+    /// The list now has `n` rows for the chip: a limit past them shrinks to the pages they need
+    /// (at least one), so rows that come later are not all drawn at once without "Show more".
+    pub fn clamped(self, n: usize) -> Self {
+        let pages = n.div_ceil(HISTORY_PAGE).max(1);
+        HistoryView {
+            limit: self.limit.min(pages * HISTORY_PAGE).max(HISTORY_PAGE),
+            ..self
+        }
+    }
 }
 
 pub fn more_text(n: usize) -> String {
@@ -747,6 +806,7 @@ pub fn badge_tip(running: usize) -> Option<String> {
 pub fn panel_detail_line(row: &UnifiedTransferRow) -> String {
     let mut parts: Vec<String> = Vec::new();
     match (&row.live, row.status) {
+        (None, st) if is_orphan(false, st) => parts.push(ORPHAN_TEXT.to_string()),
         (
             Some(LiveSource::Sftp {
                 row_state, online, ..
@@ -874,6 +934,15 @@ mod tests {
         }
     }
 
+    /// `r` with a live handle in this process (an in-band one: no app needed to make it).
+    fn here(mut r: UnifiedTransferRow) -> UnifiedTransferRow {
+        r.live = Some(LiveSource::Inband {
+            term: WeakEntity::new_invalid(),
+            cancelling: false,
+        });
+        r
+    }
+
     fn live_row(
         id: &str,
         protocol: TransferProtocol,
@@ -989,27 +1058,27 @@ mod tests {
     fn filter_tabs_select_expected_subsets_across_protocols() {
         let rows = merge_unified_rows(
             &[
-                live_row(
+                here(live_row(
                     "sftp:run",
                     TransferProtocol::Sftp,
                     TransferStatus::Active,
                     100,
                     10,
-                ),
-                live_row(
+                )),
+                here(live_row(
                     "sftp:pause",
                     TransferProtocol::Sftp,
                     TransferStatus::Paused,
                     200,
                     20,
-                ),
-                live_row(
+                )),
+                here(live_row(
                     "inband:trz",
                     TransferProtocol::Trzsz,
                     TransferStatus::Active,
                     300,
                     30,
-                ),
+                )),
             ],
             &[
                 ledger_entry(
@@ -1069,12 +1138,11 @@ mod tests {
         );
     }
 
-    /// A running row is not in History; the same row is, once it has finished (or failed, or
-    /// was cut off), and a paused one only when it no longer has a live handle and was marked
-    /// interrupted.
+    /// A row running here is not in History; the same row is, once it has finished (or failed,
+    /// or was cut off).
     #[test]
     fn a_running_row_appears_in_history_once_it_finishes() {
-        let mut r = row_of("x", TransferStatus::Active, 1);
+        let mut r = here(row_of("x", TransferStatus::Active, 1));
         let listed = |r: &UnifiedTransferRow| {
             !history_list(std::slice::from_ref(r), TransferFilter::All, 10)
                 .0
@@ -1093,11 +1161,93 @@ mod tests {
             r.status = st;
             assert!(listed(&r), "{st:?}");
         }
-        // No chip finds a running row either.
+        // No chip finds a row running here either.
         for f in TransferFilter::ALL {
-            assert!(!f.matches(TransferStatus::Active), "{f:?}");
-            assert!(!f.matches(TransferStatus::Paused), "{f:?}");
+            assert!(!f.matches(true, TransferStatus::Active), "{f:?}");
+            assert!(!f.matches(true, TransferStatus::Paused), "{f:?}");
         }
+    }
+
+    /// Review finding: a ledger row marked active or paused that nothing in this process runs
+    /// (another process's, or one whose last state never reached the ledger) was shown nowhere.
+    /// It is in History under Interrupted, says so, and offers Remove only.
+    #[test]
+    fn an_orphan_active_row_is_in_history_as_not_running_here() {
+        for st in [TransferStatus::Active, TransferStatus::Paused] {
+            let orphan = row_from_ledger(&ledger_entry(
+                "sftp:o",
+                TransferProtocol::Sftp,
+                TransferDirection::Download,
+                st,
+                5,
+            ));
+            assert!(is_orphan(false, st));
+            assert!(in_history(false, st));
+            assert!(!in_history(true, st), "running here: the strips show it");
+            let rows = std::slice::from_ref(&orphan);
+            assert_eq!(history_list(rows, TransferFilter::All, 10).0, [0]);
+            assert_eq!(history_list(rows, TransferFilter::Interrupted, 10).0, [0]);
+            assert!(history_list(rows, TransferFilter::Done, 10).0.is_empty());
+            assert!(history_list(rows, TransferFilter::Failed, 10).0.is_empty());
+            assert_eq!(history_counts(rows).interrupted, 1);
+            assert_eq!(row_actions(&orphan), vec![RowAction::Remove]);
+            assert!(panel_detail_line(&orphan).starts_with(ORPHAN_TEXT));
+            assert!(detail_line(&orphan).starts_with(ORPHAN_TEXT));
+            // The same row with a live handle here is not in History at all.
+            assert!(
+                history_list(&[here(orphan.clone())], TransferFilter::All, 10)
+                    .0
+                    .is_empty()
+            );
+        }
+    }
+
+    /// History's order: what waits to be resumed (interrupted rows, orphans) first, then the
+    /// rest; newest first within each.
+    #[test]
+    fn history_lists_what_waits_first_then_newest_first() {
+        let rows = merge_unified_rows(
+            &[here(row_of("live-done", TransferStatus::Completed, 9))],
+            &[
+                ledger_entry(
+                    "old-int",
+                    TransferProtocol::Sftp,
+                    TransferDirection::Upload,
+                    TransferStatus::Interrupted,
+                    1,
+                ),
+                ledger_entry(
+                    "orphan",
+                    TransferProtocol::Sftp,
+                    TransferDirection::Upload,
+                    TransferStatus::Active,
+                    2,
+                ),
+                ledger_entry(
+                    "new-fail",
+                    TransferProtocol::Sftp,
+                    TransferDirection::Upload,
+                    TransferStatus::Failed,
+                    8,
+                ),
+                ledger_entry(
+                    "mid-done",
+                    TransferProtocol::Sftp,
+                    TransferDirection::Upload,
+                    TransferStatus::Completed,
+                    5,
+                ),
+            ],
+        );
+        let ids: Vec<&str> = history_list(&rows, TransferFilter::All, 10)
+            .0
+            .into_iter()
+            .map(|i| rows[i].id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            ["orphan", "old-int", "live-done", "new-fail", "mid-done"]
+        );
     }
 
     #[test]
@@ -1118,6 +1268,24 @@ mod tests {
             history_list(&rows, TransferFilter::Failed, HISTORY_PAGE),
             (vec![], 0)
         );
+    }
+
+    #[test]
+    fn the_history_view_pages_resets_on_a_chip_and_shrinks_with_the_list() {
+        let v = HistoryView::default();
+        assert_eq!((v.filter, v.limit), (TransferFilter::All, HISTORY_PAGE));
+        let v = v.more().more();
+        assert_eq!(v.limit, HISTORY_PAGE * 3);
+        // Enough rows for all three pages: kept.
+        assert_eq!(v.clamped(HISTORY_PAGE * 2 + 1), v);
+        // Fewer: the pages they need, at least one.
+        assert_eq!(v.clamped(HISTORY_PAGE + 1).limit, HISTORY_PAGE * 2);
+        assert_eq!(v.clamped(3).limit, HISTORY_PAGE);
+        assert_eq!(v.clamped(0).limit, HISTORY_PAGE);
+        // Another chip: one page; the same chip: nothing changes.
+        assert_eq!(v.with_filter(TransferFilter::All), v);
+        let f = v.with_filter(TransferFilter::Failed);
+        assert_eq!((f.filter, f.limit), (TransferFilter::Failed, HISTORY_PAGE));
     }
 
     #[test]
@@ -1197,7 +1365,8 @@ mod tests {
     fn detail_line_names_the_state_progress_and_error() {
         let mut r = live_row("a", TransferProtocol::Sftp, TransferStatus::Active, 500, 1);
         let line = detail_line(&r);
-        assert!(line.contains("Active"));
+        // No live handle here: an orphan, said so.
+        assert!(line.starts_with(ORPHAN_TEXT), "{line}");
         assert!(line.contains("50%"));
         r.status = TransferStatus::Failed;
         r.error_text = "permission denied".into();
@@ -1207,14 +1376,7 @@ mod tests {
     }
 
     #[test]
-    fn persisted_row_removal_guard_and_checkpoint_roundtrip() {
-        assert!(!can_remove_persisted_row(TransferStatus::Active));
-        assert!(!can_remove_persisted_row(TransferStatus::Paused));
-        assert!(can_remove_persisted_row(TransferStatus::Interrupted));
-        assert!(can_remove_persisted_row(TransferStatus::Completed));
-        assert!(can_remove_persisted_row(TransferStatus::Failed));
-        assert!(can_remove_persisted_row(TransferStatus::Cancelled));
-
+    fn a_saved_row_survives_a_checkpoint_roundtrip() {
         let mut e = ledger_entry(
             "sftp:dir",
             TransferProtocol::Sftp,
@@ -1299,9 +1461,10 @@ mod tests {
             vec![Remove]
         );
         assert_eq!(saved(sftp, TransferStatus::Completed, true), vec![Remove]);
-        // A row another window may still own is not removed from here.
-        assert!(saved(sftp, TransferStatus::Active, true).is_empty());
-        assert!(saved(sftp, TransferStatus::Paused, true).is_empty());
+        // An orphan (marked active or paused, nothing here runs it): Remove, never Resume or
+        // Retry (another process may still be writing its partial file).
+        assert_eq!(saved(sftp, TransferStatus::Active, true), vec![Remove]);
+        assert_eq!(saved(sftp, TransferStatus::Paused, true), vec![Remove]);
     }
 
     #[test]
@@ -1402,7 +1565,13 @@ mod tests {
 
     #[test]
     fn panel_detail_is_short_and_ends_with_the_host() {
-        let mut r = live_row("a", TransferProtocol::Sftp, TransferStatus::Active, 500, 1);
+        let mut r = here(live_row(
+            "a",
+            TransferProtocol::Sftp,
+            TransferStatus::Active,
+            500,
+            1,
+        ));
         let d = panel_detail_line(&r);
         assert!(d.starts_with("50%"), "{d}");
         assert!(d.ends_with("srv.example"), "{d}");
@@ -1504,9 +1673,17 @@ mod tests {
         let s = summarize_rows(&rows);
         assert_eq!((s.active, s.history), (0, 1));
         assert!(has_clearable(&rows));
-        assert!(TransferFilter::Done.matches(TransferStatus::Skipped));
-        assert!(!TransferFilter::Failed.matches(TransferStatus::Skipped));
-        assert!(can_remove_persisted_row(TransferStatus::Skipped));
+        assert!(TransferFilter::Done.matches(false, TransferStatus::Skipped));
+        assert!(!TransferFilter::Failed.matches(false, TransferStatus::Skipped));
+        assert_eq!(
+            actions_for(
+                ActionSource::Saved,
+                TransferProtocol::Sftp,
+                TransferStatus::Skipped,
+                true
+            ),
+            vec![RowAction::Remove]
+        );
         assert_eq!(TransferStatus::Skipped.label(), "Skipped");
         assert!(TransferStatus::Skipped.is_terminal());
         assert!(detail_line(&rows[0]).starts_with("Skipped"));

@@ -2818,7 +2818,7 @@ impl Root {
 
     /// Keep the Transfers view only while it is on screen: made when it first shows, dropped when
     /// the sides are collapsed, show something else, or fold its half to a bar (its store
-    /// subscription and refresh tick go with it).
+    /// subscription goes with it; its chip and page stay in `history_view`).
     pub(super) fn sync_transfers_panel(&mut self, cx: &mut Context<Self>) {
         let need = self.panel.floats.holds(View::Transfers)
             || left_panel::transfers_panel_needed(
@@ -2829,14 +2829,16 @@ impl Root {
         if need && self.transfers_panel.is_none() {
             let live = self.collect_all_live_transfers(cx);
             let root = cx.weak_entity();
-            self.transfers_panel =
-                Some(cx.new(|cx| crate::transfers_panel::TransfersPanel::new(root, live, cx)));
+            let view = self.history_view.clone();
+            self.transfers_panel = Some(
+                cx.new(|cx| crate::transfers_panel::TransfersPanel::new(root, live, view, cx)),
+            );
         } else if !need && self.transfers_panel.is_some() {
             self.transfers_panel = None;
         }
     }
 
-    /// The History shortcut (the old Transfers one, also the status bar's transfer count): the
+    /// The History shortcut (the old Transfers one): the
     /// file views with History the drawn tab, or hidden when it is drawn already
     /// (`left_panel::history_toggle`). In its own window: that window comes up.
     pub(super) fn toggle_transfers_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2847,13 +2849,27 @@ impl Root {
         self.apply_rail(next, window, cx);
     }
 
-    /// The running transfers count of the status bar: History comes up (its window, else the
-    /// file views with History drawn, `left_panel::history_show`); never hides it.
-    pub(crate) fn show_transfers_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.bring_up_view_window(View::Transfers, cx) {
+    /// The running transfers count of the status bar: the file list whose strip shows a running
+    /// transfer comes up, by the route recorded on it (`transfer_strip::count_list`: the focused
+    /// terminal's Server list when one goes there, else the first one's list), as the drawn tab
+    /// (`left_panel::file_view_show`); History when only Files panes run. A list in its own
+    /// window: that window comes up. Never hides anything; the History shortcut stays History's.
+    pub(crate) fn show_running_transfers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let routes: Vec<crate::transfer_strip::StripRoute> = self
+            .running_places(cx)
+            .into_iter()
+            .map(|p| p.route)
+            .collect();
+        let focused = self.ws.active_pane().map(|(id, _)| id);
+        let v = match crate::transfer_strip::count_list(&routes, focused) {
+            Some(crate::transfer_strip::CountList::Local) => View::LocalFiles,
+            Some(crate::transfer_strip::CountList::Server) => View::Files,
+            None => View::Transfers,
+        };
+        if self.bring_up_view_window(v, cx) {
             return;
         }
-        let next = left_panel::history_show(self.rail_state());
+        let next = left_panel::file_view_show(self.rail_state(), v);
         self.apply_rail(next, window, cx);
     }
 
