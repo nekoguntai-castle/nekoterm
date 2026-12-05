@@ -1697,8 +1697,10 @@ impl Sides {
 /// Where each view was docked last: a hidden view comes back there (first time: the left). Kept
 /// for the session only.
 ///
-/// It also keeps where the Files icon last hid the file views ([`FilesBack`]): the places that
-/// held them, so its next click brings them back as they were.
+/// It also keeps where file views were when they were taken off the sides ([`FilesBack`]): the
+/// places that held them and how they sat, so the Files icon (and the History shortcut) brings
+/// them back as they were, whatever hid them (the Files icon, the History shortcut, a tab's x,
+/// another view's icon taking their side, an icon opening collapsed sides afresh).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct LastSides {
     sides: [Side; 6],
@@ -1710,19 +1712,10 @@ impl LastSides {
         self.sides[v.index()]
     }
 
-    /// The places of the file views in `sides` remembered, for the Files icon to bring back
-    /// ([`files_hide`] records them as it hides them).
-    fn with_files(self, sides: Sides) -> LastSides {
-        LastSides {
-            files: FilesBack::of(sides),
-            ..self
-        }
-    }
-
     /// The value after the settings were read again: `old` and `new` are the saved sides before
-    /// and after. The panel's own write read back keeps where the Files icon hid the file
-    /// views; another layout (an import, an edit of the settings file) forgets it, as it is
-    /// not the layout they were hidden from (as [`QuickBack::after_load`]).
+    /// and after. The panel's own write read back keeps where the file views were hidden from;
+    /// another layout (an import, an edit of the settings file) forgets it, as it is not the
+    /// layout they were hidden from (as [`QuickBack::after_load`]).
     pub fn after_load(self, old: Sides, new: Sides) -> LastSides {
         if old == new {
             self
@@ -1734,46 +1727,149 @@ impl LastSides {
         }
     }
 
+    /// The sides changed from `before` to `after` (`floats`: the views in their own windows
+    /// after it): the file views `before` held that are on no side now and in no window were
+    /// hidden, so their places are remembered ([`FilesBack::hiding`]); then [`LastSides::record`].
+    /// The changes that can hide a view go through here ([`RailState::with`],
+    /// `Root::show_sides`, the bookmark shortcuts' reveal), so however a file view leaves the
+    /// sides, the Files icon brings it back to its place (the owner's report: a pair side by
+    /// side came back as one place of tabs after the side was taken by another icon).
+    pub fn moved(self, before: Sides, after: Sides, floats: Floats) -> LastSides {
+        let gone = View::FILES
+            .into_iter()
+            .filter(|v| before.holds(*v) && !after.holds(*v) && !floats.holds(*v))
+            .fold(0, |b, v| b | v.bit());
+        LastSides {
+            files: self.files.hiding(before, gone),
+            ..self
+        }
+        .record(after)
+    }
+
     /// Every view `sides` holds (a tab that is not active too: that is where it is) is
-    /// remembered on its side. Sides that hold a file view make where the Files icon hid them
-    /// stale (they moved, or came back), so that is forgotten: its next click brings them where
-    /// they were last. [`files_hide`] remembers after it took them off, so its own record stays.
+    /// remembered on its side, and where the file views were hidden from follows `sides`
+    /// ([`FilesBack::seen`]): a hidden one on a side again is no longer hidden, and it is
+    /// forgotten once it is no longer true. Collapsed sides keep their views, so they never make
+    /// it stale (a settings reload records them).
     pub fn record(mut self, sides: Sides) -> LastSides {
         for side in Side::ALL {
             for v in sides.get(side).into_iter().flat_map(PanelMode::members) {
                 self.sides[v.index()] = side;
             }
         }
-        if View::FILES.into_iter().any(|v| sides.holds(v)) {
-            self.files = FilesBack::default();
-        }
+        self.files = self.files.seen(sides);
         self
     }
 }
 
 /// The places that held file views (This computer, Server, History), per side and position
-/// (0: the first place, 1: the second; the bottom dock is the third side), as the Files icon
-/// found them last: what its next click brings back, and how each side's two places sat
-/// (stacked or side by side).
+/// (0: the first place, 1: the second; the bottom dock is the third side), as they were when
+/// some of them (`hidden`, none: nothing remembered) were taken off the sides: what the Files
+/// icon's next click brings back, and how each side's two places sat (stacked or side by side,
+/// the side's own arrangement: a side too narrow draws a pair stacked for now without
+/// changing it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub struct FilesBack([[Option<Cell>; 2]; 3], [Arrange; 3]);
+pub struct FilesBack {
+    cells: [[Option<Cell>; 2]; 3],
+    arrange: [Arrange; 3],
+    hidden: u8,
+}
+
+/// The file views `sides` holds.
+fn file_views_in(sides: Sides) -> u8 {
+    View::FILES
+        .into_iter()
+        .filter(|v| sides.holds(*v))
+        .fold(0, |b, v| b | v.bit())
+}
 
 impl FilesBack {
-    fn of(sides: Sides) -> FilesBack {
-        let mut out = FilesBack::default();
+    fn of(sides: Sides, hidden: u8) -> FilesBack {
+        let mut out = FilesBack {
+            hidden,
+            ..FilesBack::default()
+        };
         for (i, side) in Side::ALL.into_iter().enumerate() {
             if let Some(m) = sides.get(side) {
                 for (k, c) in m.cells().enumerate() {
                     if c.active.family() == Family::Files {
-                        out.0[i][k] = Some(c);
+                        out.cells[i][k] = Some(c);
                     }
                 }
-                if out.0[i].iter().any(Option::is_some) {
-                    out.1[i] = m.arrange();
+                if out.cells[i].iter().any(Option::is_some) {
+                    out.arrange[i] = m.arrange();
                 }
             }
         }
         out
+    }
+
+    /// Is anything remembered?
+    fn is_set(self) -> bool {
+        self.hidden != 0
+    }
+
+    /// The file views of `gone` were just taken off `before`. When something is remembered and
+    /// true of `before` (`gone` left out: they are where it says, or this very change was
+    /// recorded already, as the app records a change twice), it holds their places: they join
+    /// the hidden ones. Else `before`'s file places are what is remembered.
+    fn hiding(self, before: Sides, gone: u8) -> FilesBack {
+        if gone == 0 {
+            return self;
+        }
+        let rest = FilesBack {
+            hidden: self.hidden & !gone,
+            ..self
+        };
+        if self.is_set() && rest.true_of(before, gone) {
+            FilesBack {
+                hidden: self.hidden | gone,
+                ..self
+            }
+        } else {
+            FilesBack::of(before, gone)
+        }
+    }
+
+    /// What is remembered after `sides` were recorded: hidden views on a side again are no
+    /// longer hidden; with none left hidden, or no longer true of `sides` (one of them, come
+    /// back or never hidden, is not where it remembers it: moved on purpose), nothing.
+    fn seen(self, sides: Sides) -> FilesBack {
+        if !self.is_set() {
+            return self;
+        }
+        let next = FilesBack {
+            hidden: self.hidden & !file_views_in(sides),
+            ..self
+        };
+        if next.is_set() && next.true_of(sides, 0) {
+            next
+        } else {
+            FilesBack::default()
+        }
+    }
+
+    /// Is it true of `sides`: no hidden view is on a side, and the docked file views (but those
+    /// of `skip`) stand where it remembers them (the same side, in places with the same file
+    /// views)?
+    fn true_of(self, sides: Sides, skip: u8) -> bool {
+        let docked = file_views_in(sides);
+        if self.hidden & docked != 0 {
+            return false;
+        }
+        let checked = docked & !skip;
+        let now = FilesBack::of(sides, 0);
+        (0..3).all(|i| {
+            let places = |cells: [Option<Cell>; 2]| {
+                cells
+                    .into_iter()
+                    .flatten()
+                    .map(|c| c.members & checked)
+                    .filter(|m| *m != 0)
+                    .collect::<Vec<u8>>()
+            };
+            places(now.cells[i]) == places(self.cells[i])
+        })
     }
 
     /// The side of the first place remembered (left first), even when every view of it is now
@@ -1781,14 +1877,19 @@ impl FilesBack {
     fn side(self) -> Option<Side> {
         Side::ALL
             .into_iter()
-            .zip(self.0)
+            .zip(self.cells)
             .find(|(_, cells)| cells.iter().any(Option::is_some))
             .map(|(s, _)| s)
     }
 
     /// The active view of the first place remembered.
     fn active(self) -> Option<View> {
-        self.0.iter().flatten().flatten().map(|c| c.active).next()
+        self.cells
+            .iter()
+            .flatten()
+            .flatten()
+            .map(|c| c.active)
+            .next()
     }
 }
 
@@ -1920,13 +2021,16 @@ impl RailState {
         self.sides.side_of(v).unwrap_or(self.last.get(v))
     }
 
-    /// `sides` on screen; a window that showed one of their views closes ([`Floats::off`]).
+    /// `sides` on screen; a window that showed one of their views closes ([`Floats::off`]). File
+    /// views it takes off the sides are remembered where they were ([`LastSides::moved`]): from
+    /// collapsed sides too, whose views an icon that opens them afresh drops.
     fn with(self, sides: Sides) -> RailState {
+        let floats = self.floats.off(sides);
         RailState {
             sides,
             open: true,
-            last: self.last.record(sides),
-            floats: self.floats.off(sides),
+            last: self.last.moved(self.sides, sides, floats),
+            floats,
         }
     }
 
@@ -2156,16 +2260,13 @@ pub fn files_hide(s: RailState) -> RailState {
 }
 
 /// [`files_hide`] for the file views of `bits` only (the History shortcut hides the views of
-/// History's place). Where the file views were is remembered; when others stay docked that is
-/// forgotten again ([`LastSides::record`]), and the icon's next click hides those.
+/// History's place). Where the file views were is remembered ([`LastSides::moved`]), also
+/// while others stay docked (the next click of the icon hides those, the one after brings
+/// them all back as they were). Collapsed sides keep the views, so nothing is remembered then.
 fn files_hide_some(s: RailState, bits: u8) -> RailState {
     if !files_docked(s) {
         return s;
     }
-    let s = RailState {
-        last: s.last.with_files(s.sides),
-        ..s
-    };
     let rest = sides_without(s.sides, bits);
     if rest.is_empty() {
         s.collapsed()
@@ -2175,8 +2276,9 @@ fn files_hide_some(s: RailState, bits: u8) -> RailState {
 }
 
 /// The Files icon brings the file views up: collapsed sides that hold some open as they were;
-/// else the places the icon last hid them from come back ([`FilesBack`]: the same sides, places,
-/// tabs and active tab; the side's other views fill the other place, a third gives way); else
+/// the places they were last hidden from come back ([`FilesBack`]: the same sides, places,
+/// tabs, active tab and arrangement; the side's other views fill the other place, a third gives
+/// way; also when some file views stayed docked); with none remembered and none docked,
 /// one place holding This computer, Server and History as tabs, This computer drawn, on the side
 /// Server was on last (the left at first), in place of what that side showed (as a click on one
 /// view's icon shows it alone).
@@ -2198,10 +2300,13 @@ pub fn files_show(s: RailState, active: Option<View>) -> RailState {
             bottom: None,
         }
     };
-    if !held {
-        let back = s.last.files;
+    // Where file views were hidden from (by anything, `LastSides::moved`): their places come
+    // back. Still true of these sides ([`LastSides::record`]), so the file views docked now
+    // stand where it remembers them.
+    let back = s.last.files;
+    if back.is_set() {
         for (i, side) in Side::ALL.into_iter().enumerate() {
-            let remembered = back.0[i].map(|c| {
+            let remembered = back.cells[i].map(|c| {
                 c.and_then(|c| views_in(c.members & !free).try_fold(c, |c, v| c.without(v)))
             });
             if remembered.iter().all(Option::is_none) {
@@ -2214,7 +2319,7 @@ pub fn files_show(s: RailState, active: Option<View>) -> RailState {
                 .collect();
             // Two places again: as they sat (side by side comes back side by side).
             if let Some(m) = PanelMode::from_cells(cells) {
-                sides = sides.put(side, m.arranged(back.1[i]));
+                sides = sides.put(side, m.arranged(back.arrange[i]));
             }
         }
     }
@@ -5149,8 +5254,16 @@ mod tests {
         quick_toggle(s, s.sides, prev)
     }
 
+    /// What the sides show, open or not, and the windows: the state less where hidden file
+    /// views were (`FilesBack`, remembered by any change that hides one).
     fn panel(p: RailState) -> RailState {
-        p
+        RailState {
+            last: LastSides {
+                files: FilesBack::default(),
+                ..p.last
+            },
+            ..p
+        }
     }
 
     #[test]
@@ -5158,7 +5271,10 @@ mod tests {
         use View::LocalFiles;
         // A click shows This computer alone (in place of Server).
         let server = rs(PanelMode::FILES, true);
-        assert_eq!(click(server, LocalFiles), rs(PanelMode::LOCAL_FILES, true));
+        assert_eq!(
+            panel(click(server, LocalFiles)),
+            rs(PanelMode::LOCAL_FILES, true)
+        );
         // Dropped on the lower half of Server it stacks under it; on This computer's upper half,
         // Server goes above it.
         assert_eq!(
@@ -5172,8 +5288,8 @@ mod tests {
         );
         // In the pair, Hide takes one; the other stays alone.
         let both = rs(PanelMode::BOTH_BROWSERS, true);
-        assert_eq!(choose(both, Files, Choice::Hide), local);
-        assert_eq!(choose(both, LocalFiles, Choice::Hide), server);
+        assert_eq!(panel(choose(both, Files, Choice::Hide)), local);
+        assert_eq!(panel(choose(both, LocalFiles, Choice::Hide)), server);
         // The menu reorders the pair (Server above This computer) and docks either elsewhere.
         assert_eq!(
             menu_choices(both, Files),
@@ -5292,7 +5408,10 @@ mod tests {
     #[test]
     fn transfers_is_shown_clicked_stacked_and_hidden_like_any_other_view() {
         let s = rs(PanelMode::FILES, true);
-        assert_eq!(click(s, Transfers), rs(PanelMode::alone(Transfers), true));
+        assert_eq!(
+            panel(click(s, Transfers)),
+            rs(PanelMode::alone(Transfers), true)
+        );
         assert_eq!(
             place(s, Transfers, Zone::Below(Files)),
             rs(PanelMode::pair(Files, Transfers), true)
@@ -5318,12 +5437,12 @@ mod tests {
             ]
         );
         assert_eq!(
-            choose(s, Transfers, Choice::Dock(Side::Left)),
+            panel(choose(s, Transfers, Choice::Dock(Side::Left))),
             rs(PanelMode::alone(Transfers), true)
         );
         let both = rs(PanelMode::pair(Files, Transfers), true);
         assert_eq!(
-            choose(both, Transfers, Choice::Hide),
+            panel(choose(both, Transfers, Choice::Hide)),
             rs(PanelMode::FILES, true)
         );
     }
@@ -5600,7 +5719,7 @@ mod tests {
             saved,
             QuickBack::Unknown,
         );
-        assert_eq!(s, rs(PanelMode::QUICK_COMMANDS, true));
+        assert_eq!(panel(s), rs(PanelMode::QUICK_COMMANDS, true));
         assert_eq!(
             p,
             QuickBack::Was(PanelMode::BOOKMARKS),
@@ -6046,7 +6165,7 @@ mod tests {
         // From another mode: the drawer alone, and that mode is remembered.
         let (s, p) = qt(rs(PanelMode::BOOKMARKS_FILES, true), prev);
         assert_eq!(
-            (s, p),
+            (panel(s), p),
             (
                 rs(PanelMode::QUICK_COMMANDS, true),
                 QuickBack::Was(PanelMode::BOOKMARKS_FILES)
@@ -6171,7 +6290,7 @@ mod tests {
             rs(PanelMode::pair(Files, Recent), true)
         );
         assert_eq!(
-            choose(files, Recent, Choice::Dock(Side::Left)),
+            panel(choose(files, Recent, Choice::Dock(Side::Left))),
             rs(PanelMode::RECENT, true)
         );
         // Dock right: alone there, the left side keeps its view.
@@ -6186,7 +6305,7 @@ mod tests {
             rs(PanelMode::pair(Files, Bookmarks), true)
         );
         assert_eq!(
-            choose(pair, Files, Choice::Hide),
+            panel(choose(pair, Files, Choice::Hide)),
             rs(PanelMode::BOOKMARKS, true)
         );
         assert_eq!(
@@ -9904,5 +10023,484 @@ mod sidebar_tests {
         let files = Sides::left_only(PanelMode::FILES);
         assert!(!transfers_panel_needed(true, files, false));
         assert!(!transfers_panel_needed(true, Sides::default(), false));
+    }
+}
+
+#[cfg(test)]
+mod side_by_side_kept_tests {
+    //! The owner's report (rc.9): This computer and Server side by side on the right, the rail
+    //! clicked around; the pair came back as one place with the two as tabs. File views taken
+    //! off the sides by anything but the Files icon (another icon taking their side, an icon
+    //! opening collapsed sides afresh, the History shortcut hiding part of them, a tab's x) were
+    //! not remembered, and a settings reload of collapsed sides forgot what was: the Files icon
+    //! then built its first-time place of tabs.
+    use super::*;
+    use View::{Bookmarks, Files, LocalFiles, QuickCommands, Recent, Transfers};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Act {
+        Icon(View),
+        FilesIcon,
+        /// The panel's own write read back (`Root::load_panel`).
+        Reload,
+        /// Ctrl+Shift+B: the sides collapse or open, keeping their views.
+        Toggle,
+        CloseTab(View),
+        History,
+        /// Server revealed for a file drop on a terminal (`Root::reveal_dock_files`): put on a
+        /// side for now, nothing remembered or saved.
+        Reveal,
+    }
+
+    fn reload(s: RailState) -> RailState {
+        let d = Docking {
+            sides: s.sides,
+            ..Docking::default()
+        };
+        let w: std::collections::HashMap<&'static str, serde_json::Value> = d
+            .to_settings()
+            .into_iter()
+            .filter_map(|(k, v)| v.map(|v| (k, v)))
+            .collect();
+        let back = Docking::from_settings(
+            |k| w.get(k).and_then(|v| v.as_str()).map(str::to_string),
+            |k| w.get(k).and_then(|v| v.as_f64()),
+        );
+        RailState {
+            sides: back.sides,
+            last: s.last.after_load(s.sides, back.sides).record(back.sides),
+            ..s
+        }
+    }
+
+    /// What `Root::apply_rail` makes of a rail transition: it takes the state decided
+    /// (`next.last` included) and, with the sides open, shows them through `Root::show_sides`,
+    /// which runs `LastSides::moved` again from the sides it had.
+    fn root_apply(s: RailState, next: RailState) -> RailState {
+        if !next.open {
+            return next;
+        }
+        RailState {
+            last: next.last.moved(s.sides, next.sides, next.floats),
+            ..next
+        }
+    }
+
+    fn reveal(s: RailState) -> RailState {
+        let panel = Docking {
+            sides: s.sides,
+            floats: s.floats,
+            // The pair's own preference: the owner put them side by side.
+            pair_arrange: Arrange::SideBySide,
+            ..Docking::default()
+        };
+        let (next, _, _) = reveal_dock_files_state(panel, s.last.get(Files), s.open, false);
+        RailState {
+            sides: next.sides,
+            open: true,
+            last: s.last.moved(s.sides, next.sides, next.floats),
+            floats: next.floats,
+        }
+    }
+
+    fn step(s: RailState, a: Act) -> RailState {
+        match a {
+            Act::Icon(v) => root_apply(s, click(s, v)),
+            Act::FilesIcon => root_apply(s, files_click(s)),
+            Act::Reload => reload(s),
+            Act::Toggle => RailState { open: !s.open, ..s },
+            Act::CloseTab(v) => root_apply(s, close_tab(s, v)),
+            Act::History => root_apply(s, history_toggle(s)),
+            Act::Reveal => reveal(s),
+        }
+    }
+
+    /// This computer and Server side by side on the right, History with This computer or on
+    /// the left, the left side holding nothing or a view of each kind.
+    fn starts() -> Vec<RailState> {
+        let mut out = Vec::new();
+        for left in [
+            None,
+            Some(PanelMode::BOOKMARKS),
+            Some(PanelMode::RECENT),
+            Some(PanelMode::alone(Transfers)),
+            Some(PanelMode::pair(Bookmarks, Transfers)),
+        ] {
+            for history_right in [false, true] {
+                let a = PanelMode::alone(LocalFiles);
+                let a = if history_right {
+                    a.with_tab(LocalFiles, Transfers).activate(LocalFiles)
+                } else {
+                    a
+                };
+                let right = a.next_to(LocalFiles, Files, false, Arrange::SideBySide);
+                let left = if history_right {
+                    left.and_then(|m| m.without(Transfers))
+                } else {
+                    left
+                };
+                let sides = Sides {
+                    left,
+                    right: Some(right),
+                    bottom: None,
+                };
+                out.push(RailState {
+                    sides,
+                    open: true,
+                    last: LastSides::default().record(sides),
+                    floats: Floats::NONE,
+                });
+            }
+        }
+        // As the owner built it: the Files icon, then This computer's tab dragged to the right
+        // edge, then Server's on its right quarter.
+        let base = RailState {
+            sides: Sides::default(),
+            open: true,
+            last: LastSides::default(),
+            floats: Floats::NONE,
+        };
+        let s = files_click(base);
+        let s = place(s, LocalFiles, Zone::Edge(Side::Right));
+        out.push(place(s, Files, Zone::Right(LocalFiles)));
+        out
+    }
+
+    /// Where the right side holds both browsers, they are two places side by side.
+    fn pair_kept(s: RailState) -> bool {
+        s.sides.right.is_none_or(|m| {
+            !(m.holds(Files) && m.holds(LocalFiles))
+                || (m.arrange() == Arrange::SideBySide && m.cell_of(Files) != m.cell_of(LocalFiles))
+        })
+    }
+
+    /// The shortest sequence of `acts` (up to `depth`) after which the pair is lost.
+    fn first_loss(acts: &[Act], depth: usize) -> Option<String> {
+        for s0 in starts() {
+            assert_eq!(
+                s0.sides.right.map(PanelMode::arrange),
+                Some(Arrange::SideBySide),
+                "{s0:?}"
+            );
+            let mut level = vec![(s0, Vec::<Act>::new())];
+            for _ in 0..=depth {
+                let mut next = Vec::new();
+                for (s, path) in level {
+                    whole(s);
+                    if !pair_kept(s) {
+                        return Some(format!("{path:?}\nstart {s0:?}\nnow {s:?}"));
+                    }
+                    for a in acts {
+                        let mut p = path.clone();
+                        p.push(*a);
+                        next.push((step(s, *a), p));
+                    }
+                }
+                level = next;
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn a_pair_side_by_side_survives_every_sequence_of_rail_clicks_and_reloads() {
+        use Act::*;
+        let sets: [(&str, &[Act], usize); 4] = [
+            (
+                "the bookmark icons, Quick commands, the Files icon, reloads, Ctrl+Shift+B",
+                &[
+                    Icon(Bookmarks),
+                    Icon(Recent),
+                    Icon(QuickCommands),
+                    FilesIcon,
+                    Reload,
+                    Toggle,
+                ],
+                6,
+            ),
+            (
+                "with History's tab closed and the History shortcut",
+                &[
+                    Icon(Bookmarks),
+                    Icon(Recent),
+                    FilesIcon,
+                    Reload,
+                    Toggle,
+                    CloseTab(Transfers),
+                    History,
+                ],
+                5,
+            ),
+            (
+                "with the browsers' tabs closed",
+                &[
+                    Icon(Bookmarks),
+                    FilesIcon,
+                    Reload,
+                    CloseTab(LocalFiles),
+                    CloseTab(Files),
+                    History,
+                ],
+                5,
+            ),
+            (
+                "with Server revealed for a file drop",
+                &[
+                    Icon(Bookmarks),
+                    FilesIcon,
+                    Reveal,
+                    History,
+                    Reload,
+                    CloseTab(LocalFiles),
+                ],
+                5,
+            ),
+        ];
+        for (name, acts, depth) in sets {
+            if let Some(lost) = first_loss(acts, depth) {
+                panic!("{name}: lost after {lost}");
+            }
+        }
+    }
+
+    /// The right side holds This computer and Server in places of their own, side by side,
+    /// This computer on the left (History, which the Files icon always brings, may be a tab).
+    fn pair_beside(s: RailState) -> bool {
+        s.sides.right.is_some_and(|m| {
+            m.arrange() == Arrange::SideBySide
+                && m.cell_of(LocalFiles) == Some(0)
+                && m.cell_of(Files) == Some(1)
+        })
+    }
+
+    fn pair_right(left: Option<PanelMode>) -> RailState {
+        let right = PanelMode::pair(LocalFiles, Files).arranged(Arrange::SideBySide);
+        let sides = Sides {
+            left,
+            right: Some(right),
+            bottom: None,
+        };
+        RailState {
+            sides,
+            open: true,
+            last: LastSides::default().record(sides),
+            floats: Floats::NONE,
+        }
+    }
+
+    #[test]
+    fn the_files_icon_hiding_the_only_views_then_a_reload_keeps_their_places() {
+        // The Files icon hides the only views on screen: the sides collapse and keep them. The
+        // reload of that write records the collapsed sides; the Bookmarks icon opens the list
+        // alone; the Files icon brings the pair back side by side, beside the list.
+        let s = pair_right(None);
+        let hidden = files_click(s);
+        assert!(!hidden.open);
+        let s = reload(hidden);
+        let s = click(s, Bookmarks);
+        assert_eq!(s.sides.right, None, "{s:?}");
+        let back = files_click(s);
+        assert!(pair_beside(back), "{back:?}");
+        assert_eq!(back.sides.left, Some(PanelMode::BOOKMARKS));
+    }
+
+    #[test]
+    fn an_icon_opening_collapsed_sides_afresh_keeps_the_file_places() {
+        // Ctrl+Shift+B, then Recent's icon: Recent opens alone (what the collapsed sides kept
+        // does not come back with it); the Files icon brings the pair back as it sat.
+        let s = RailState {
+            open: false,
+            ..pair_right(Some(PanelMode::BOOKMARKS))
+        };
+        let s = click(s, Recent);
+        assert_eq!(s.sides.left, Some(PanelMode::RECENT));
+        assert_eq!(s.sides.right, None);
+        let back = files_click(s);
+        assert!(pair_beside(back), "{back:?}");
+    }
+
+    #[test]
+    fn an_icon_taking_the_side_of_the_pair_keeps_its_places() {
+        // Bookmarks docked on the right last: its icon takes the right side; the Files icon
+        // brings the pair back beside each other (the list gives way).
+        let s = pair_right(None);
+        let s = RailState {
+            last: s.last.record(Sides {
+                left: None,
+                right: Some(PanelMode::BOOKMARKS),
+                bottom: None,
+            }),
+            ..s
+        };
+        let s = click(s, Bookmarks);
+        assert_eq!(s.sides.right, Some(PanelMode::BOOKMARKS));
+        let back = files_click(s);
+        assert!(pair_beside(back), "{back:?}");
+    }
+
+    #[test]
+    fn history_hiding_its_place_keeps_the_pair_for_the_next_history() {
+        // History joins This computer's place (drawn), the shortcut hides that place (Server
+        // stays), the next shortcut brings it back beside Server, side by side.
+        let s = pair_right(None);
+        let shown = history_toggle(s);
+        let m = shown.sides.right.expect("right");
+        assert!(
+            m.shows(Transfers) && m.arrange() == Arrange::SideBySide,
+            "{m:?}"
+        );
+        let hidden = history_toggle(shown);
+        assert_eq!(hidden.sides.right, Some(PanelMode::alone(Files)));
+        let back = history_toggle(hidden);
+        assert_eq!(back.sides, shown.sides, "{back:?}");
+        // The Files icon after it: hides Server too, then brings all of them back.
+        let all = files_click(files_click(hidden));
+        assert_eq!(
+            all.sides.right.map(PanelMode::arrange),
+            Some(Arrange::SideBySide)
+        );
+        assert_ne!(
+            all.sides.right.and_then(|m| m.cell_of(Files)),
+            all.sides.right.and_then(|m| m.cell_of(LocalFiles))
+        );
+    }
+
+    #[test]
+    fn a_closed_browser_tab_comes_back_to_its_own_place() {
+        // This computer's x, then the Files icon twice (Server hidden, then all of them back):
+        // This computer comes back in its own place beside Server, not as Server's tab.
+        let s = close_tab(pair_right(None), LocalFiles);
+        assert_eq!(s.sides.right, Some(PanelMode::alone(Files)));
+        let back = files_click(files_click(s));
+        let m = back.sides.right.expect("right");
+        assert_eq!(m.arrange(), Arrange::SideBySide, "{m:?}");
+        assert_ne!(m.cell_of(Files), m.cell_of(LocalFiles), "{m:?}");
+    }
+
+    /// Review finding: the app runs `LastSides::moved` twice for one rail change
+    /// (`RailState::with`, then `Root::show_sides` from the sides it had). With Bookmarks on the
+    /// left (the sides never collapse), This computer's x, then the Files icon: the second pass
+    /// remembered Server alone, and the next click brought This computer back as Server's tab.
+    #[test]
+    fn the_memory_is_the_same_when_the_app_records_a_change_twice() {
+        let s = pair_right(Some(PanelMode::BOOKMARKS));
+        let s = root_apply(s, close_tab(s, LocalFiles));
+        let hidden = root_apply(s, files_click(s));
+        assert_eq!(hidden.sides.left, Some(PanelMode::BOOKMARKS));
+        assert_eq!(hidden.sides.right, None);
+        let once = files_click(s).last;
+        assert_eq!(hidden.last, once, "recorded twice is recorded once");
+        let back = root_apply(hidden, files_click(hidden));
+        assert!(pair_beside(back), "{back:?}");
+        // The same through History: its place hidden, then Server by the Files icon.
+        let s = pair_right(Some(PanelMode::BOOKMARKS));
+        let s = root_apply(s, history_toggle(s));
+        let s = root_apply(s, history_toggle(s));
+        let s = root_apply(s, files_click(s));
+        let back = root_apply(s, files_click(s));
+        assert!(pair_beside(back), "{back:?}");
+    }
+
+    /// Review finding: Server revealed for a file drop is put on a side without a record, so a
+    /// remembered hidden Server is docked; the Files icon's next hide forgot This computer's
+    /// place and the pair came back as tabs.
+    #[test]
+    fn server_revealed_while_hidden_keeps_the_pair() {
+        let s = pair_right(Some(PanelMode::BOOKMARKS));
+        let s = root_apply(s, files_click(s));
+        assert_eq!(s.sides.right, None);
+        let s = reveal(s);
+        assert_eq!(s.sides.right, Some(PanelMode::FILES));
+        let s = root_apply(s, files_click(s));
+        let back = root_apply(s, files_click(s));
+        assert!(pair_beside(back), "{back:?}");
+        whole(back);
+    }
+
+    /// Second review finding: Server revealed while remembered hidden, then docked on the left
+    /// by its menu: the memory still put it on the right, and the Files icon (hide, then show)
+    /// took it off the left again to rebuild the old pair. A view moved on purpose wins.
+    #[test]
+    fn a_revealed_server_moved_on_purpose_stays_where_it_was_put() {
+        let s = pair_right(Some(PanelMode::BOOKMARKS));
+        let s = root_apply(s, files_click(s));
+        let s = reveal(s);
+        assert_eq!(s.sides.right, Some(PanelMode::FILES));
+        let s = root_apply(s, choose(s, Files, Choice::Dock(Side::Left)));
+        assert_eq!(s.sides.side_of(Files), Some(Side::Left), "{s:?}");
+        let s = root_apply(s, files_click(s));
+        let back = root_apply(s, files_click(s));
+        assert_eq!(back.sides.side_of(Files), Some(Side::Left), "{back:?}");
+        whole(back);
+    }
+
+    /// One change that brings a hidden view back and takes another file view off ("Show local
+    /// files" while This computer is remembered hidden): recorded twice, as the app does, it
+    /// comes out the same as once.
+    #[test]
+    fn a_change_that_brings_one_back_and_hides_another_records_the_same_twice() {
+        let s = pair_right(Some(PanelMode::BOOKMARKS));
+        let s = root_apply(s, close_tab(s, LocalFiles));
+        assert!(s.last.files.is_set());
+        let once = local_instead(s);
+        assert!(
+            once.sides.holds(LocalFiles) && !once.sides.holds(Files),
+            "{once:?}"
+        );
+        assert_eq!(root_apply(s, once).last, once.last);
+        // And a reveal of Server while This computer is hidden, then This computer's x again.
+        let s = pair_right(Some(PanelMode::BOOKMARKS));
+        let s = root_apply(s, files_click(s));
+        let s = reveal(s);
+        let next = files_click(s);
+        assert_eq!(root_apply(s, next).last, next.last);
+    }
+
+    /// A view put in its own window is not hidden: the Files icon leaves it there, and what it
+    /// brings back never docks it again.
+    #[test]
+    fn a_file_view_in_its_own_window_stays_there() {
+        let s = pair_right(Some(PanelMode::BOOKMARKS));
+        let s = s.own_window(Files);
+        let s = root_apply(s, files_click(s));
+        assert!(!s.sides.holds(LocalFiles) && s.floats.holds(Files), "{s:?}");
+        let back = root_apply(s, files_click(s));
+        assert!(
+            back.floats.holds(Files) && !back.sides.holds(Files),
+            "{back:?}"
+        );
+        assert_eq!(
+            back.sides.side_of(LocalFiles),
+            Some(Side::Right),
+            "{back:?}"
+        );
+        whole(back);
+    }
+
+    /// No view twice, Bookmarks and Recent on one side (as the rail tests check).
+    fn whole(st: RailState) {
+        for v in View::RAIL {
+            let on = Side::ALL
+                .into_iter()
+                .filter(|sd| st.sides.get(*sd).is_some_and(|m| m.holds(v)))
+                .count();
+            assert!(on <= 1, "{v:?} twice: {st:?}");
+            assert!(!(st.sides.holds(v) && st.floats.holds(v)), "{st:?}");
+        }
+    }
+
+    #[test]
+    fn what_is_remembered_is_forgotten_once_a_file_view_moves() {
+        // Hidden by History, then Server dragged to the left: the right side's old places are
+        // no longer true; the next History brings This computer and History where they were
+        // last, with Server (no pair to restore on the right).
+        let s = history_toggle(history_toggle(pair_right(Some(PanelMode::BOOKMARKS))));
+        assert!(s.last.files.is_set());
+        let moved = place(s, Files, Zone::Edge(Side::Left));
+        assert!(!moved.last.files.is_set(), "{moved:?}");
+        // Brought back by another way (a tab's x, then the History shortcut): forgotten too.
+        let s = history_toggle(history_toggle(pair_right(None)));
+        let again = history_toggle(s);
+        assert!(!again.last.files.is_set(), "{again:?}");
     }
 }
