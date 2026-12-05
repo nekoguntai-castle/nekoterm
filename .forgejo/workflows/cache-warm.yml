@@ -10,6 +10,10 @@ on:
       - 'third_party/*/Cargo.toml'
       - 'third_party/*/build.rs'
       - 'third_party/*/src/**'
+      - 'crates/nekoterm-core/Cargo.toml'
+      - 'crates/nekoterm-core/src/**'
+      - 'crates/nekoterm-store/Cargo.toml'
+      - 'crates/nekoterm-store/src/**'
       - 'scripts/ci/setup-xwin.sh'
       - 'scripts/ci/xwin-sysroot.sha256'
       - '.forgejo/workflows/cache-warm.yml'
@@ -60,10 +64,10 @@ jobs:
             /usr/local/cargo/registry/cache
             /usr/local/cargo/git
             target
-          key: ${{ runner.os }}-trixie-lint-v4-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
+          key: ${{ runner.os }}-trixie-lint-v5-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**', 'crates/nekoterm-store/Cargo.toml', 'crates/nekoterm-store/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-trixie-lint-v4-
-            ${{ runner.os }}-trixie-lint-v3-
+            ${{ runner.os }}-trixie-lint-v5-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
+            ${{ runner.os }}-trixie-lint-v5-
 
       - name: Restore third_party mtimes
         run: bash scripts/ci/restore-third-party-mtime.sh restore target
@@ -99,9 +103,10 @@ jobs:
             /usr/local/cargo/registry/cache
             /usr/local/cargo/git
             target
-          key: ${{ runner.os }}-trixie-build-v5-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
+          key: ${{ runner.os }}-trixie-build-v6-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**', 'crates/nekoterm-store/Cargo.toml', 'crates/nekoterm-store/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-trixie-build-v5-
+            ${{ runner.os }}-trixie-build-v6-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
+            ${{ runner.os }}-trixie-build-v6-
 
       - name: Check Rust toolchain
         run: scripts/ci/setup-rust.sh
@@ -111,11 +116,14 @@ jobs:
 
       - name: Build GUI and seed binaries
         run: |
-          cargo build --release -p nekoterm --features test-hooks
-          cargo test --release -p nekoterm-seed --lib --no-run
+          cargo build --profile ci-test -p nekoterm --features test-hooks
+          cargo test --profile ci-test -p nekoterm-seed --lib --no-run
 
       - name: Stamp third_party trees
         run: bash scripts/ci/restore-third-party-mtime.sh stamp target
+
+      - name: Prune target cache
+        run: bash scripts/ci/prune-target-cache.sh target
 
   warm-build-update-hooks:
     name: warm-build-update-hooks
@@ -144,9 +152,10 @@ jobs:
             /usr/local/cargo/registry/cache
             /usr/local/cargo/git
             target-update-hooks
-          key: ${{ runner.os }}-trixie-update-hooks-v6-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
+          key: ${{ runner.os }}-trixie-update-hooks-v7-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**', 'crates/nekoterm-store/Cargo.toml', 'crates/nekoterm-store/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-trixie-update-hooks-v6-
+            ${{ runner.os }}-trixie-update-hooks-v7-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
+            ${{ runner.os }}-trixie-update-hooks-v7-
 
       - name: Check Rust toolchain
         run: scripts/ci/setup-rust.sh
@@ -163,6 +172,9 @@ jobs:
       - name: Stamp third_party trees
         run: bash scripts/ci/restore-third-party-mtime.sh stamp target-update-hooks
 
+      - name: Prune update-hooks target cache
+        run: bash scripts/ci/prune-target-cache.sh target-update-hooks
+
   warm-test:
     name: warm-test
     runs-on: ubuntu-latest
@@ -171,7 +183,7 @@ jobs:
     timeout-minutes: 45
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
-      NEKOTERM_TEST_PROFILE: ci-test
+      NEKOTERM_TEST_PROFILE: ci-unit
     steps:
       - name: Checkout
         uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
@@ -189,9 +201,10 @@ jobs:
             /usr/local/cargo/registry/cache
             /usr/local/cargo/git
             target
-          key: ${{ runner.os }}-trixie-test-v5-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
+          key: ${{ runner.os }}-trixie-test-v6-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**', 'crates/nekoterm-store/Cargo.toml', 'crates/nekoterm-store/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-trixie-test-v5-
+            ${{ runner.os }}-trixie-test-v6-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
+            ${{ runner.os }}-trixie-test-v6-
 
       - name: Check Rust toolchain
         run: scripts/ci/setup-rust.sh
@@ -201,10 +214,13 @@ jobs:
 
       - name: Compile workspace test targets
         shell: bash
-        run: cargo test --profile ci-test --workspace --no-run
+        run: cargo test --profile ci-unit --workspace --no-run
 
       - name: Stamp third_party trees
         run: bash scripts/ci/restore-third-party-mtime.sh stamp target
+
+      - name: Prune target cache
+        run: bash scripts/ci/prune-target-cache.sh target
 
   warm-docker:
     name: warm-docker
@@ -231,10 +247,10 @@ jobs:
             /usr/local/cargo/registry/cache
             /usr/local/cargo/git
             target
-          key: ${{ runner.os }}-trixie-ssh-v4-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
+          key: ${{ runner.os }}-trixie-ssh-v5-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-trixie-ssh-v4-
-            ${{ runner.os }}-trixie-ssh-v3-
+            ${{ runner.os }}-trixie-ssh-v5-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
+            ${{ runner.os }}-trixie-ssh-v5-
 
       - name: Check Rust toolchain
         run: scripts/ci/setup-rust.sh
@@ -264,6 +280,9 @@ jobs:
 
       - name: Stamp third_party trees
         run: bash scripts/ci/restore-third-party-mtime.sh stamp target
+
+      - name: Prune target cache
+        run: bash scripts/ci/prune-target-cache.sh target
 
   warm-cross-windows:
     name: warm-cross-windows
@@ -304,10 +323,10 @@ jobs:
         uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: target
-          key: ${{ runner.os }}-trixie-cross-target-v4-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}
+          key: ${{ runner.os }}-trixie-cross-target-v5-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**', 'crates/nekoterm-store/Cargo.toml', 'crates/nekoterm-store/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-trixie-cross-target-v4-
-            ${{ runner.os }}-trixie-cross-target-v3-
+            ${{ runner.os }}-trixie-cross-target-v5-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
+            ${{ runner.os }}-trixie-cross-target-v5-
 
       - name: Check Rust toolchain
         run: scripts/ci/setup-rust.sh

@@ -124,6 +124,8 @@ check_case "unknown file fail-safe" "ALL" $'docs/testing.md\nsome/unrecognized/f
 check_case "ci.yml -> all true" "ALL" $'.forgejo/workflows/ci.yml\n'
 check_case "cache-warm.yml -> all true" "ALL" $'.forgejo/workflows/cache-warm.yml\n'
 check_case "restore-third-party-mtime.sh -> all true" "ALL" $'scripts/ci/restore-third-party-mtime.sh\n'
+check_case "prune-target-cache.sh -> all true" "ALL" $'scripts/ci/prune-target-cache.sh\n'
+check_case "test-prune-target-cache.sh -> all true" "ALL" $'scripts/ci/test-prune-target-cache.sh\n'
 check_case "test-cache-keys-match.sh -> all true" "ALL" $'scripts/ci/test-cache-keys-match.sh\n'
 check_case "run-test-bins-parallel.sh -> all true" "ALL" $'scripts/ci/run-test-bins-parallel.sh\n'
 check_case "test-run-test-bins-parallel.sh -> all true" "ALL" $'scripts/ci/test-run-test-bins-parallel.sh\n'
