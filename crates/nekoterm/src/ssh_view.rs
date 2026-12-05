@@ -913,6 +913,8 @@ struct PendingSshDropUpload {
     expected_dest: Destination,
     target_dir: Option<String>,
     paths: Vec<PathBuf>,
+    /// The list the upload shows under (the terminal it was dropped on).
+    route: crate::transfer_strip::StripRoute,
 }
 
 /// Remove queued uploads whose confirmed destination no longer matches `target`, returning how
@@ -2910,6 +2912,7 @@ impl SshView {
         expected_dest: Destination,
         target_dir: Option<String>,
         paths: Vec<PathBuf>,
+        route: crate::transfer_strip::StripRoute,
         cx: &mut Context<Self>,
     ) -> bool {
         if !self.files_mode || paths.is_empty() {
@@ -2929,7 +2932,9 @@ impl SshView {
                 return false;
             }
             let remote = target_dir.map(nekoterm_core::ssh::sftp::RemotePath::from);
-            return f.update(cx, |f, cx| f.queue_or_upload_paths(remote, paths, cx));
+            return f.update(cx, |f, cx| {
+                f.queue_or_upload_paths(remote, paths, route, cx)
+            });
         }
         if matches!(self.state, State::Connecting | State::Authenticating) {
             if self.pending_drop_uploads.len() >= crate::drop_escape::MAX_PENDING_DROP_UPLOADS {
@@ -2942,6 +2947,7 @@ impl SshView {
                 expected_dest,
                 target_dir,
                 paths,
+                route,
             });
             return true;
         }
@@ -2958,6 +2964,7 @@ impl SshView {
         expected_dest: Destination,
         target_dir: Option<String>,
         paths: Vec<PathBuf>,
+        route: crate::transfer_strip::StripRoute,
         cx: &mut Context<Self>,
     ) -> bool {
         if !self.files_mode || paths.is_empty() {
@@ -2979,6 +2986,7 @@ impl SshView {
             expected_dest,
             target_dir,
             paths,
+            route,
         });
         true
     }
@@ -4275,7 +4283,7 @@ impl SshView {
                     let remote = item
                         .target_dir
                         .map(nekoterm_core::ssh::sftp::RemotePath::from);
-                    f.queue_or_upload_paths(remote, item.paths, cx);
+                    f.queue_or_upload_paths(remote, item.paths, item.route, cx);
                 }
             });
             if dropped > 0 {
@@ -7577,6 +7585,7 @@ mod forward_end_tests {
                     dest_b,
                     Some("/tmp".into()),
                     vec![PathBuf::from("/local/a.txt")],
+                    crate::transfer_strip::StripRoute::Server(None),
                     cx,
                 ));
                 assert!(!v.has_pending_drop_uploads());
@@ -7586,6 +7595,7 @@ mod forward_end_tests {
                     dest_a,
                     Some("/tmp".into()),
                     vec![PathBuf::from("/local/a.txt")],
+                    crate::transfer_strip::StripRoute::Server(None),
                     cx,
                 ));
                 assert!(v.has_pending_drop_uploads());
@@ -7620,16 +7630,19 @@ mod drop_upload_queue_tests {
                 expected_dest: dest_a.clone(),
                 target_dir: Some("/srv".into()),
                 paths: vec![PathBuf::from("/local/one.txt")],
+                route: crate::transfer_strip::StripRoute::Server(None),
             },
             PendingSshDropUpload {
                 expected_dest: dest_b.clone(),
                 target_dir: None,
                 paths: vec![PathBuf::from("/local/two.txt")],
+                route: crate::transfer_strip::StripRoute::Server(None),
             },
             PendingSshDropUpload {
                 expected_dest: dest_a_port,
                 target_dir: Some("/tmp".into()),
                 paths: vec![PathBuf::from("/local/three.txt")],
+                route: crate::transfer_strip::StripRoute::Server(None),
             },
         ];
 
