@@ -87,13 +87,18 @@ branches (`forgejo-mq/*`), a nightly `schedule` on `main`, and manual `workflow_
 requests and `forgejo-mq/*` pushes so only the jobs affected by the changed paths run (nightly
 schedules and manual runs always run the full suite): `lint`
 (format check and clippy), `build` (release GUI binary and, when `e2e` runs, the UI-free
-`crates/nekoterm-seed` `nekoterm-seed-tests` helper for `selftest` and `e2e`), `test` (compiles
+`crates/nekoterm-seed` `nekoterm-seed-tests` helper for `selftest` and `e2e`, whose
+`nekoterm-core` feature set is kept aligned with `crates/nekoterm/Cargo.toml` by
+`scripts/ci/test-seed-features-match.sh`), `build-update-hooks` (runs in parallel whenever
+`rust_test` or `e2e (gui)` runs: executes `scripts/test-update-hooks.sh` in `target-update-hooks/`
+under the `trixie-update-hooks-v6-` cache, builds `nekoterm --features update-test-hooks` with
+the `--version` `"update test hooks"` control check, and uploads `nekoterm-update-hooks-bin`
+when `e2e (gui)` will run), `test` (compiles
 workspace tests once under `[profile.ci-test]` with dependencies at `-O2` and workspace crates at
 `-O1` without debuginfo, then runs compiled test binaries in parallel via
-`scripts/ci/run-test-bins-parallel.sh`, doctests, and `scripts/ci/check-no-test-hooks.sh --profile ci-test`
-in `target/` concurrently with update-hook checks in `target-update-hooks/` via
-`NEKOTERM_HOOKS_TARGET`, and uploads the `update-test-hooks` binaries as `nekoterm-update-hooks-bin`
-when `e2e (gui)` will run), `cross-windows`
+`scripts/ci/run-test-bins-parallel.sh`, doctests, and `scripts/ci/check-no-test-hooks.sh --check-features`
+to verify via `cargo metadata` that default workspace features never enable `test-hooks` or
+`update-test-hooks`), `cross-windows`
 (compile and clippy for both Windows targets from Linux, see [windows-arm64.md](windows-arm64.md)),
 `selftest` (headless GUI under Xvfb + lavapipe, uploads `result.json` and the screenshot),
 `docker` (container runtime check; runs the SSH, telnet and in-band integration tests),
@@ -110,8 +115,9 @@ live in `scripts/ci/`, including `scripts/ci/restore-third-party-mtime.sh`, a tw
 (`2020-01-01T00:00:00Z`) on unchanged `third_party/*` crates as well as `crates/nekoterm-store` and
 `crates/nekoterm-core` when the target cache's tree stamp matches so Cargo skips rebuilding
 unchanged dependencies after checkout. A companion workflow (`.forgejo/workflows/cache-warm.yml`,
-kept in sync with `ci.yml` by `scripts/ci/test-cache-keys-match.sh`) runs 5 compile-only warm jobs
-(`warm-lint`, `warm-build`, `warm-test`, `warm-docker`, `warm-cross-windows`) on
+kept in sync with `ci.yml` by `scripts/ci/test-cache-keys-match.sh`) runs 6 compile-only warm jobs
+(`warm-lint`, `warm-build`, `warm-build-update-hooks`, `warm-test`, `warm-docker`,
+`warm-cross-windows`) on
 `main` pushes that touch `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `third_party/*`, Windows SDK
 inputs (`scripts/ci/setup-xwin.sh`, `scripts/ci/xwin-sysroot.sha256`), or `cache-warm.yml` itself
 so subsequent PRs land on warm caches.
@@ -160,10 +166,9 @@ on the `docker-socket` runner: the runner mounts the host's podman socket into t
 `forward-ports.sh`) bring published ports to the job's `127.0.0.1`. The `gui` group runs in the
 dedicated `e2e-gui` job on `ubuntu-latest` in the same container image. Every group downloads the
 release `nekoterm` (and `nekoterm-seed-tests`) built once by `build` instead of compiling `nekoterm`
-again; when `test` ran, `e2e (gui)` downloads the `update-test-hooks` binaries built by `test`
-(`nekoterm-update-hooks-bin`) with zero cache restore or compilation, and only falls back to building
-with the shared `trixie-update-hooks-v5-` restore-only cache when `test` was skipped (for example
-a PR touching only `scripts/e2e-update.sh`).
+again; `e2e (gui)` depends on `build` and `build-update-hooks` (which always runs whenever
+`e2e_gui == 'true'`, using the `trixie-update-hooks-v6-` cache) and unconditionally downloads
+`nekoterm-update-hooks-bin` with zero cache restore or compilation.
 
 **Seeded profiles and the What's new tab.** The app opens a What's new tab by itself when the profile
 already existed (a settings row or a bookmark) and no version is stored (`docs/features/updates.md`).

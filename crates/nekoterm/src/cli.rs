@@ -444,6 +444,12 @@ mod tests {
         assert!(HELP.contains("--third-party") && LICENSE_POINTER.contains("--third-party"));
     }
 
+    #[cfg(not(any(feature = "test-hooks", feature = "update-test-hooks")))]
+    #[test]
+    fn version_text_has_no_test_hooks_in_default_build() {
+        assert!(!version_text().contains("test hooks"));
+    }
+
     #[test]
     fn third_party_text_lists_crates_and_licences() {
         let t = third_party_text().replace("\r\n", "\n");

@@ -437,6 +437,7 @@ check_pair() {
   for pair in \
     "warm-lint:lint" \
     "warm-build:build" \
+    "warm-build-update-hooks:build-update-hooks" \
     "warm-test:test" \
     "warm-docker:docker" \
     "warm-cross-windows:cross-windows"
