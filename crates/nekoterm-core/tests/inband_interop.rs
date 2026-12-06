@@ -885,24 +885,47 @@ async fn wait_echo(t: &mut Term, cmd: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn xmodem_variants_download_and_upload_pty() {
-    run_xmodem_variants(Via::Pty).await;
+async fn xmodem_checksum_pty() {
+    run_xmodem_variant(Via::Pty, XmodemKind::Checksum).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn xmodem_variants_download_and_upload_ssh() {
-    run_xmodem_variants(Via::Ssh).await;
+async fn xmodem_crc_pty() {
+    run_xmodem_variant(Via::Pty, XmodemKind::Crc).await;
 }
 
-async fn run_xmodem_variants(via: Via) {
+#[tokio::test(flavor = "multi_thread")]
+async fn xmodem_1k_pty() {
+    run_xmodem_variant(Via::Pty, XmodemKind::OneK).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn xmodem_checksum_ssh() {
+    run_xmodem_variant(Via::Ssh, XmodemKind::Checksum).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn xmodem_crc_ssh() {
+    run_xmodem_variant(Via::Ssh, XmodemKind::Crc).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn xmodem_1k_ssh() {
+    run_xmodem_variant(Via::Ssh, XmodemKind::OneK).await;
+}
+
+async fn run_xmodem_variant(via: Via, variant: XmodemKind) {
     let fx = ifx!();
     let mut t = Term::open(fx, via, opts()).await;
-    for (flags, kind, len) in [
-        ("", XmodemKind::Checksum, 3000u64),
-        ("-k", XmodemKind::OneK, 5000),
-        ("-k", XmodemKind::OneK, 1),
-        ("", XmodemKind::Checksum, 128),
-    ] {
+    let downloads: &[(&str, XmodemKind, u64)] = match variant {
+        XmodemKind::Checksum => &[
+            ("", XmodemKind::Checksum, 3000),
+            ("", XmodemKind::Checksum, 128),
+        ],
+        XmodemKind::Crc => &[],
+        XmodemKind::OneK => &[("-k", XmodemKind::OneK, 5000), ("-k", XmodemKind::OneK, 1)],
+    };
+    for &(flags, kind, len) in downloads {
         // Remote sends with sx; we receive. (sx sends 128-byte blocks without -k.)
         let name = format!("x{len}{}", flags.trim());
         let sha = t.make_remote(&name, len, 0).await;
@@ -938,11 +961,15 @@ async fn run_xmodem_variants(via: Via) {
     }
     // (Checksum-mode `rx` is left out: about one run in five it exits without answering the first EOT,
     // and the sender's retry then reaches the shell as Ctrl-D; see the README.)
-    for (flags, proto, len) in [
-        ("-c", Protocol::Xmodem(XmodemKind::Crc), 3000usize),
-        ("-c", Protocol::Xmodem(XmodemKind::OneK), 10_000),
-        ("-c", Protocol::Xmodem(XmodemKind::Crc), 129),
-    ] {
+    let uploads: &[(&str, Protocol, usize)] = match variant {
+        XmodemKind::Checksum => &[],
+        XmodemKind::Crc => &[
+            ("-c", Protocol::Xmodem(XmodemKind::Crc), 3000),
+            ("-c", Protocol::Xmodem(XmodemKind::Crc), 129),
+        ],
+        XmodemKind::OneK => &[("-c", Protocol::Xmodem(XmodemKind::OneK), 10_000)],
+    };
+    for &(flags, proto, len) in uploads {
         let d = Rng::new(len as u64).bytes(len);
         let src = tmpdir();
         let p = src.path().join("xup.bin");

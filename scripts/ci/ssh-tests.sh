@@ -48,11 +48,13 @@ ports=$(echo "$env_out" | sed -n 's/^PORT_[A-Z_0-9]*=//p')
 # excluding benchmarks and in-band tests (handled by inband-tests.sh). Non-fixture unit and
 # integration tests already run in the `test` job. Using --all-features keeps one unified
 # nekoterm-core build across ssh-tests.sh, telnet-tests.sh and inband-tests.sh.
+test_names=()
 test_args=()
 while IFS= read -r name; do
   case "$name" in
     common | inband_* | perf_benches | *_bench | *_bench_*) continue ;;
   esac
+  test_names+=("$name")
   test_args+=(--test "$name")
 done < <(
   grep -rl 'fx!(' "$ROOT"/crates/nekoterm-core/tests/ \
@@ -65,16 +67,64 @@ if [ "${#test_args[@]}" -eq 0 ]; then
   exit 1
 fi
 
+profile=${NEKOTERM_DOCKER_PROFILE:-release}
+if [ "$profile" = "release" ]; then
+  profile_args=(--release)
+else
+  profile_args=(--profile "$profile")
+fi
+
+# Pre-compile all SSH test binaries once, then run each binary concurrently in its own process
+# (their container files/markers are disjoint, and ssh_leaks checks process-local FDs/tasks).
+cargo test "${profile_args[@]}" -p nekoterm-core --all-features "${test_args[@]}" --no-run
+
+WORK=$(mktemp -d)
+cleanup_work() { rm -rf "$WORK"; stop; }
+trap cleanup_work EXIT
+
+: >"$LOG"
+pids=()
 set +e
-cargo test --release -p nekoterm-core --all-features "${test_args[@]}" --no-fail-fast -- --nocapture 2>&1 | tee "$LOG"
-status=${PIPESTATUS[0]}
+for name in "${test_names[@]}"; do
+  # Cap per-binary concurrency so 5 parallel binaries do not oversubscribe the
+  # shared bastion/inner sshd daemons (ssh-tests still finishes well ahead of inband-tests).
+  threads=2
+  [ "$name" = "ssh_docker" ] && threads=3
+  cargo test "${profile_args[@]}" -p nekoterm-core --all-features --test "$name" --no-fail-fast -- --nocapture --test-threads "$threads" >"$WORK/$name.log" 2>&1 &
+  pids+=($!)
+done
+
+status=0
+for pid in "${pids[@]}"; do
+  wait "$pid"
+  st=$?
+  [ "$st" -eq 0 ] || status="$st"
+done
 set -e
+
+logs=()
+for name in "${test_names[@]}"; do
+  logs+=("$WORK/$name.log")
+done
+cat "${logs[@]}" | tee "$LOG"
 [ "$status" -eq 0 ] || exit "$status"
+if grep -E 'test result: FAILED' "$LOG"; then
+  echo "ssh-tests: failures" >&2
+  exit 1
+fi
 
 if grep -E 'SKIPPED|^SKIP:' "$LOG"; then
   echo "ssh-tests: tests were skipped; the fixture must be available in CI" >&2
   exit 1
 fi
+for name in "${test_names[@]}"; do
+  b_ran=$(awk '/Running tests\/ssh_/ { ssh = 1; next } /Running / { ssh = 0 }
+    ssh && /^test result: ok\./ { n += $4 } END { print n + 0 }' "$WORK/$name.log")
+  if [ "$b_ran" -eq 0 ]; then
+    echo "ssh-tests: no SSH integration test ran in $name" >&2
+    exit 1
+  fi
+done
 # Guard against the SSH test binaries compiling to nothing (feature off, renamed).
 ran=$(awk '/Running tests\/ssh_/ { ssh = 1; next } /Running / { ssh = 0 }
   ssh && /^test result: ok\./ { n += $4 } END { print n + 0 }' "$LOG")
