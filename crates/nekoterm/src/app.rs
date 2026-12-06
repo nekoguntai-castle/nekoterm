@@ -217,6 +217,14 @@ pub fn all_fonts(cx: &mut gpui::App) -> Arc<Vec<String>> {
     if let Some(g) = cx.try_global::<FontsGlobal>() {
         return g.0.clone();
     }
+    #[cfg(test)]
+    let list = {
+        static TEST_FONTS: std::sync::OnceLock<Arc<Vec<String>>> = std::sync::OnceLock::new();
+        TEST_FONTS
+            .get_or_init(|| Arc::new(cx.text_system().all_font_names()))
+            .clone()
+    };
+    #[cfg(not(test))]
     let list = Arc::new(cx.text_system().all_font_names());
     cx.set_global(FontsGlobal(list.clone()));
     list

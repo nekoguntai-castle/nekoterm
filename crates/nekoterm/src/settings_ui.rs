@@ -193,6 +193,19 @@ struct MonoFonts {
 
 impl gpui::Global for MonoFonts {}
 
+fn compute_installed_monospace(names: &[String], window: &Window) -> Vec<String> {
+    let ts = window.text_system().clone();
+    let size = px(16.0);
+    monospace_families(names, &mut |name| {
+        let id = ts.resolve_font(&gpui::font(gpui::SharedString::from(name.to_string())));
+        let w: Vec<Option<f32>> = ['i', 'W', 'm', '.']
+            .iter()
+            .map(|c| ts.advance(id, size, *c).ok().map(|s| f32::from(s.width)))
+            .collect();
+        same_widths(&w)
+    })
+}
+
 fn installed_monospace(names: &[String], window: &Window, cx: &mut gpui::App) -> Vec<String> {
     if let Some(m) = cx
         .try_global::<MonoFonts>()
@@ -200,16 +213,20 @@ fn installed_monospace(names: &[String], window: &Window, cx: &mut gpui::App) ->
     {
         return m.mono.clone();
     }
-    let ts = window.text_system().clone();
-    let size = px(16.0);
-    let mono = monospace_families(names, &mut |name| {
-        let id = ts.resolve_font(&gpui::font(gpui::SharedString::from(name.to_string())));
-        let w: Vec<Option<f32>> = ['i', 'W', 'm', '.']
-            .iter()
-            .map(|c| ts.advance(id, size, *c).ok().map(|s| f32::from(s.width)))
-            .collect();
-        same_widths(&w)
-    });
+    #[cfg(test)]
+    let mono = {
+        static TEST_MONO: std::sync::OnceLock<(Vec<String>, Vec<String>)> =
+            std::sync::OnceLock::new();
+        let (cached_names, cached) =
+            TEST_MONO.get_or_init(|| (names.to_vec(), compute_installed_monospace(names, window)));
+        if cached_names.as_slice() == names {
+            cached.clone()
+        } else {
+            compute_installed_monospace(names, window)
+        }
+    };
+    #[cfg(not(test))]
+    let mono = compute_installed_monospace(names, window);
     cx.set_global(MonoFonts {
         from: names.len(),
         mono: mono.clone(),
