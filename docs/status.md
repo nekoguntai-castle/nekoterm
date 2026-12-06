@@ -1,34 +1,29 @@
 # Status
 
-Back to the [README](../README.md). This is the status list the README carried before it was shortened; the current
-state of every item is in [TRACKER.md](TRACKER.md), which wins where the two differ.
+Back to the [README](../README.md) · Live engineering tracker: [TRACKER.md](TRACKER.md) · Future releases: [ROADMAP.md](ROADMAP.md).
 
-Working (verified by running it under Xvfb/lavapipe):
+This page summarizes what is working and verified in the `v0.1.0` codebase, along with known limits and unverified areas. Where details differ, [TRACKER.md](TRACKER.md) is the authoritative engineering record.
 
-- SSH tabs (see [usage.md](usage.md#ssh)), including jump hosts, proxies and ssh_config via the core library
-- local terminal tabs, new/close/switch by keyboard and click, OSC titles on tabs
-- 16/256/truecolor, bold, italic, underline, strikethrough, dim, inverse, wide (CJK) cells
-- block cursor with focus state (hollow when unfocused), selection with mouse
-- keyboard input incl. arrows, Home/End, PageUp/Down, F-keys, Ctrl/Alt combos, application cursor mode, keypad operators in application keypad mode, IME / dead-key composition (preedit drawn at the cursor; only unit-tested, not tried with a real IME)
-- mouse reporting for full-screen programs (modes 1000, 1002, 1003 with default, UTF-8 and SGR encodings), Shift bypasses it for local selection; the wheel sends arrow keys only on the alternate screen without a mouse mode
-- combining marks, variation selectors and ZWJ sequences are drawn
-- clipboard copy and bracketed paste
-- scrollback with wheel and Shift+PageUp/PageDown, resize recomputes cols/rows for Term and PTY
-- idle terminals do not repaint
+## Working and verified
 
-Partial / missing:
-- built but not yet verified on screen (rc.1 #1, #3, #4, `feat/context-menu-files-button`): the right-click menu in the terminal (copy, paste, select all, copy as one line, open link, search the web, pane actions; with mouse reporting on, a plain right click goes to the program and Shift+right-click opens the menu; setting `ui.right_click`, "Right-click": menu or copy / paste), the Files button on SSH panes with Ctrl+Shift+Y, and the quieter border of the active pane while the keyboard is elsewhere
+- **Linux x86_64 (Xvfb/lavapipe + Docker SSH/Telnet fixtures + E2E suite)**:
+  - Local PTY sessions (with async-signal-safe spawn and `pidfd` wakeups), shell discovery, OSC 133 command marks, sticky prompt, duration badges, semantic output selection, inline graphics (Kitty, Sixel, iTerm2), asciinema `.cast` export, Kitty keyboard protocol, font ligatures, write-only-by-default OSC 52 clipboard, OSC 9/777/99 notifications, and keyword highlights/triggers.
+  - SSH client (`russh` 0.66.1 with post-quantum kex, connection sharing/multiplexing, agent forwarding with host-key consent, X11 forwarding, live port-forward tunnels, jump hosts, SOCKS5/HTTP proxies, ProxyCommand, `known_hosts` manager, `~/.ssh/config` discovery/import, keygen & `ssh-copy-id`, remote resource monitor, Docker/Kubernetes shell discovery).
+  - Dual-pane dockable Files / SFTP browser (This computer, Server, History) with per-terminal remote place memory, Follow terminal folder, directory compare & 5-preset sync, cross-restart SFTP resume ledger, edit-in-local-editor, `chmod`, pinned remote folders, drag-and-drop onto terminal panes, and in-band ZMODEM/XMODEM/YMODEM/trzsz transfers.
+  - Telnet and Serial tabs with login automation and session logging (password-prompt redaction, rotation).
+  - Native pure-Rust RDP (TLS-only) and VNC panes with `rdp://` and `vnc://` deep links.
+  - Workspace shell: custom title bar or system title bar, dockable icon rail (all four edges or floating), left/right/bottom docks and own-window views, tiled and floating/cascaded splits, arrange/snap presets, multi-window with tab tear-off/re-attach, cross-tab/window broadcast typing, Quick Commands v2, saved workspace layouts, opt-in session restore, live-preview theme editor, window transparency/backdrops, background images, and `en`/`ja` translations.
+  - Security & sync: destination-bound secrets in the encrypted Argon2id + XChaCha20-Poly1305 vault (and D-Bus secret service harness), Private tabs, local-first encrypted sync (`nekoterm-sync-v1`) with 3-way conflict preview and optional watch-folder auto-sync, minisign-verified update checks, opt-in AI assistant drawer, and read-only `nekoterm --mcp` stdio server.
+- **Windows ARM64 & Windows x64**:
+  - Verified on the Windows ARM64 test machine: ConPTY backend (bundled Microsoft ConPTY components with kernel32 fallback, job-object teardown with detached GUI survival), shell discovery (`pwsh`, Windows PowerShell, `cmd`, WSL, Git Bash), SSH + OpenSSH named-pipe agent / Pageant / ProxyCommand, `known_hosts` and vault owner-only DACLs, X11 forwarding against VcXsrv, `--selftest` latency and rendering on GPU hardware, single-instance hand-over, and per-user packaging (`Setup`, portable single-file exe, `.zip`).
+  - Windows x64 builds in CI and passes package/install smoke tests under ARM64 emulation.
 
-- no urxvt (1015) mouse encoding (alacritty_terminal does not expose it), no focus reporting, no OSC 52 clipboard, no bell
-- keypad digits and the keypad Enter cannot be told from the main keys through gpui's key events, so application keypad mode covers only the keypad operators
-- cursor blink is a setting (off by default); it only runs while the terminal is focused, the window is active and the cursor visible
-- bookmark drag and drop in the sidebar is written but was not verified headlessly (XTest cannot start a gpui drag here); Move up / Move down / Move to group are the tested path
-- the native file picker behind the "Browse..." buttons (theme import, bookmark editor key file) was not opened headlessly and is unverified; typing the path is the tested route
-- the OS keychain backend (secret storage, "Reveal" confirmation) was only unit tested: the sandbox has no keychain, so every end-to-end script runs with the encrypted vault
-- only English is available as a language; only SSH and local sessions open (other bookmark types are listed read-only)
-- the SSH agent forwarding, compression and explicit cipher lists of a bookmark are stored but not applied by the SSH core yet (the tab says so)
-- double, dotted and dashed underlines are drawn as a single underline
-- no font size change, no preferences, no theme file loading yet (the `Theme` struct is the single place to add it)
-- SSH: SFTP engine and transfer queue in the core, with the Files pane on top of them (see [sftp-files.md](features/sftp-files.md); version 1: one remote listing, no local-side browser); no agent forwarding, bookmarks or saved passwords in the bare `--ssh` mode; no GUI for port forwards (the core API has them)
-- telnet and serial: no connect-timeout or keepalive setting in the editor (the engine has them), no zmodem; serial never ran on real hardware
-- macOS and Windows are untested; Windows has a ConPTY backend, shell discovery, an embedded manifest and Windows paths that compile but never ran ([windows-arm64.md](windows-arm64.md))
+## Known limits and unverified areas in `v0.1.0`
+
+- **Unsigned binaries**: Windows and macOS binaries are not yet Authenticode-signed or Apple-notarized (planned for `v0.2.0`), so SmartScreen and Gatekeeper warn on first launch; downloads are signed with minisign (`packaging/minisign.pub`).
+- **RDP TLS-only**: `CredSSP` / NLA (Network Level Authentication) is planned for `v0.2.0`; Windows hosts requiring NLA are not supported in `v0.1.0`.
+- **macOS hardware verification**: macOS `.dmg` builds, `Cmd` keybindings, `libproc` CWD tracking, deep links, and `.dmg` in-place updater scripts compile and pass unit tests in CI, but have not yet been verified on physical Apple hardware.
+- **Real OS keychains & CJK IME**: automated tests exercise the encrypted vault and private fake secret-service harnesses rather than live OS keychains; IME preedit and composition are unit-tested and have had limited real-world testing with physical CJK IMEs.
+- **Serial hardware & non-OpenSSH servers**: serial tabs are tested against PTY pairs rather than physical serial adapters; SSH/SFTP and Telnet suites run primarily against OpenSSH and busybox `telnetd`.
+- **Live in-place self-updates**: tested end-to-end against local hook fixtures; live signed self-upgrades on installed Windows, macOS, and Linux binaries need post-tag real-world validation.
+- **Minor input & emulation bounds**: `urxvt` (1015) mouse encoding is not exposed by `alacritty_terminal`; double/dotted/dashed underlines draw as a single underline; `gpui` does not distinguish keypad digits/Enter from main-keyboard keys in application keypad mode.
