@@ -328,7 +328,12 @@ impl Encrypted {
     }
 
     /// NekoTerm patch: the application consumed `bytes`; give that much window back to the peer.
-    pub fn credit_window(&mut self, channel: ChannelId, bytes: u32, target: u32) -> Result<(), crate::Error> {
+    pub fn credit_window(
+        &mut self,
+        channel: ChannelId,
+        bytes: u32,
+        target: u32,
+    ) -> Result<(), crate::Error> {
         if let Some(channel) = self.channels.get_mut(&channel) {
             let add = bytes.min(target.saturating_sub(channel.sender_window_size));
             if add > 0 {
