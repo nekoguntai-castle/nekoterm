@@ -731,25 +731,41 @@ impl Inner {
 
     /// The connection that made restricted authorization `generation` ended.
     fn generator_lost(&self, generation: u64) {
-        {
-            let mut slot = lock(&self.restricted);
-            if slot.as_ref().map(|r| r.generation) != Some(generation) {
-                return;
-            }
-            *slot = None;
+        // Lock order `core -> restricted` matches `ensure_restricted`, `watch`, and `shutdown`.
+        let mut c = lock(&self.core);
+        if c.stopped || c.halted {
+            return;
         }
+        let mut slot = lock(&self.restricted);
+        if slot.as_ref().map(|r| r.generation) != Some(generation) {
+            return;
+        }
+        *slot = None;
         let r = X11Refusal::RestrictedLost(
             "the connection to the X server that made the restricted authorization was lost \
              (was it restarted?); X clients are refused until the next shell makes a new one"
                 .into(),
         );
-        let mut c = lock(&self.core);
-        if c.stopped {
-            return;
-        }
         c.degraded = true;
         c.last = Some(r.clone());
         self.emit(X11Event::Unavailable(r));
+    }
+
+    /// Record server acceptance of `x11-req`, unless forwarding was halted or stopped while waiting.
+    fn confirm_session(&self, grant: &mut X11Grant) -> bool {
+        let mut c = lock(&self.core);
+        if c.halted || c.stopped {
+            grant.released = true;
+            self.release(&mut c, false);
+            return false;
+        }
+        c.confirmed += 1;
+        grant.confirmed = true;
+        c.ended_pending = true;
+        // The clock starts now, when the server accepted, not when we began asking.
+        c.started.get_or_insert_with(Instant::now);
+        self.emit(X11Event::Active);
+        true
     }
 
     /// The authorization to put in a channel's setup: the restricted cookie, or the user's own.
@@ -932,7 +948,7 @@ impl X11Forwarder {
         let i = &self.inner;
         {
             let mut c = lock(&i.core);
-            if c.halted {
+            if c.halted || c.stopped {
                 // Stopped on purpose: this session goes on without forwarding.
                 return Ok(None);
             }
@@ -980,15 +996,11 @@ impl X11Forwarder {
         .await;
         match sent {
             Ok(true) => {
-                let mut c = lock(&i.core);
-                c.confirmed += 1;
-                grant.confirmed = true;
-                c.ended_pending = true;
-                // The clock starts now, when the server accepted, not when we began asking.
-                c.started.get_or_insert_with(Instant::now);
-                i.emit(X11Event::Active);
-                drop(c);
-                Ok(Some(grant))
+                if i.confirm_session(&mut grant) {
+                    Ok(Some(grant))
+                } else {
+                    Ok(None)
+                }
             }
             Ok(false) => {
                 {
@@ -1452,5 +1464,82 @@ mod tests {
             }
         }
         assert_eq!(ended2, 1, "shutdown after clean end must not double-emit");
+    }
+
+    #[tokio::test]
+    async fn stale_generator_lost_does_not_poison_new_generation_or_emit_when_halted() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let f = forwarder();
+            let i = &f.inner;
+            let mut rx = f.subscribe();
+            let (a, _b) = tokio::io::duplex(64);
+            let (_rd, wr) = tokio::io::split(Box::new(a) as Box<dyn LocalIo>);
+            *lock(&i.restricted) = Some(Restricted {
+                generation: 2,
+                cookie: Zeroizing::new(vec![2; 16]),
+                _generator: wr,
+                monitor: tokio::spawn(async {}),
+            });
+
+            // Stale generation 1 must be ignored without clearing generation 2 or setting degraded.
+            i.generator_lost(1);
+            assert!(lock(&i.restricted).is_some());
+            assert!(!lock(&i.core).degraded);
+            assert!(rx.try_recv().is_err());
+
+            // Matching generation 2 transitions to degraded and emits Unavailable.
+            i.generator_lost(2);
+            assert!(lock(&i.restricted).is_none());
+            assert!(lock(&i.core).degraded);
+            assert!(matches!(rx.try_recv(), Ok(X11Event::Unavailable(_))));
+
+            // Halted forwarder ignores generator_lost even if a slot existed.
+            f.halt();
+            while rx.try_recv().is_ok() {}
+            let (a2, _b2) = tokio::io::duplex(64);
+            let (_rd2, wr2) = tokio::io::split(Box::new(a2) as Box<dyn LocalIo>);
+            *lock(&i.restricted) = Some(Restricted {
+                generation: 3,
+                cookie: Zeroizing::new(vec![3; 16]),
+                _generator: wr2,
+                monitor: tokio::spawn(async {}),
+            });
+            i.generator_lost(3);
+            assert!(lock(&i.restricted).is_some());
+            assert!(rx.try_recv().is_err());
+        })
+        .await
+        .expect("timed out");
+    }
+
+    #[test]
+    fn confirm_session_after_halt_or_stop_returns_false_and_does_not_emit_active() {
+        let f = forwarder();
+        let i = &f.inner;
+        let mut rx = f.subscribe();
+        let mut grant = i.arm().expect("armed");
+        assert!(matches!(rx.try_recv(), Ok(X11Event::Requested)));
+
+        f.halt();
+        assert!(matches!(rx.try_recv(), Ok(X11Event::Ended)));
+
+        assert!(!i.confirm_session(&mut grant));
+        assert_eq!(lock(&i.core).confirmed, 0);
+        assert_eq!(lock(&i.core).armed, 0);
+        assert!(grant.released);
+        assert!(rx.try_recv().is_err());
+        drop(grant);
+        assert_eq!(f.status().state, X11State::Halted);
+
+        let f2 = forwarder();
+        let i2 = &f2.inner;
+        let mut rx2 = f2.subscribe();
+        let mut grant2 = i2.arm().expect("armed");
+        assert!(matches!(rx2.try_recv(), Ok(X11Event::Requested)));
+        f2.shutdown();
+        assert!(!i2.confirm_session(&mut grant2));
+        assert_eq!(lock(&i2.core).confirmed, 0);
+        assert_eq!(lock(&i2.core).armed, 0);
+        assert!(rx2.try_recv().is_err());
     }
 }
