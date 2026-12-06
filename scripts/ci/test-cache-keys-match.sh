@@ -172,6 +172,12 @@ extract_job_attr() {
         print raw
         exit
       }
+      if (attr == "docker_profile" && in_env && raw ~ /^      NEKOTERM_DOCKER_PROFILE:[[:space:]]*/) {
+        sub(/^      NEKOTERM_DOCKER_PROFILE:[[:space:]]*/, "", raw)
+        sub(/[[:space:]]+$/, "", raw)
+        print raw
+        exit
+      }
     }
   ' "$file"
 }
@@ -560,8 +566,8 @@ check_pair() {
     echo "ok: CARGO_PROFILE_*, CARGO_INCREMENTAL, and NEKOTERM_GIT_COMMIT match"
   fi
 
-  # c & d. Container images, job-level RUSTFLAGS, and NEKOTERM_TEST_PROFILE for every warmed job pair.
-  local pair warm_job ci_job ci_img warm_img ci_rf warm_rf ci_tp warm_tp
+  # c & d. Container images, job-level RUSTFLAGS, and NEKOTERM_{TEST,DOCKER}_PROFILE for every warmed job pair.
+  local pair warm_job ci_job ci_img warm_img ci_rf warm_rf ci_tp warm_tp ci_dp warm_dp
   for pair in \
     "warm-lint:lint" \
     "warm-build:build" \
@@ -598,11 +604,21 @@ check_pair() {
     else
       echo "ok: job-level NEKOTERM_TEST_PROFILE matches for $warm_job <-> $ci_job"
     fi
+
+    ci_dp=$(extract_job_attr "$ci_yml" "$ci_job" docker_profile)
+    warm_dp=$(extract_job_attr "$warm_yml" "$warm_job" docker_profile)
+    if [ "$ci_dp" != "$warm_dp" ]; then
+      echo "FAIL: job-level NEKOTERM_DOCKER_PROFILE mismatch for $warm_job ($warm_dp) vs $ci_job ($ci_dp)"
+      fail=1
+    else
+      echo "ok: job-level NEKOTERM_DOCKER_PROFILE matches for $warm_job <-> $ci_job"
+    fi
   done
 
-  # e. Every literal path inside hashFiles(...) in cache-warm.yml and cache-warm.yml itself
-  #    must appear under on.push.paths in cache-warm.yml.
-  local push_paths hash_paths p checked=0
+  # e. Every dependency/toolchain/CI-infra literal path inside hashFiles(...) in cache-warm.yml
+  #    and cache-warm.yml itself must be covered by on.push.paths in cache-warm.yml; crates/*/src/**
+  #    is intentionally excluded because WebDAV sccache warms Rust source edits on PR/MQ runs.
+  local push_paths hash_paths p covered checked=0
   push_paths=$(extract_push_paths "$warm_yml")
   hash_paths=$(extract_hashfiles_paths "$warm_yml")
 
@@ -612,8 +628,21 @@ check_pair() {
   else
     while IFS= read -r p; do
       [ -n "$p" ] || continue
+      if [[ "$p" =~ ^crates/[^/]+/src/ ]]; then
+        continue
+      fi
       checked=$((checked + 1))
+      covered=0
       if printf '%s\n' "$push_paths" | grep -qxF "$p"; then
+        covered=1
+      elif [[ "$p" == third_party/* ]] && printf '%s\n' "$push_paths" | grep -qxF "third_party/**"; then
+        covered=1
+      elif [[ "$p" =~ ^crates/[^/]+/Cargo\.toml$ ]] && printf '%s\n' "$push_paths" | grep -qxF "crates/*/Cargo.toml"; then
+        covered=1
+      elif [[ "$p" == scripts/ci/* ]] && printf '%s\n' "$push_paths" | grep -qxF "scripts/ci/**"; then
+        covered=1
+      fi
+      if [ "$covered" -eq 1 ]; then
         echo "ok: on.push.paths covers $p"
       else
         echo "FAIL: $warm_yml on.push.paths missing $p"
@@ -621,6 +650,13 @@ check_pair() {
       fi
     done < <(printf '%s\n.forgejo/workflows/cache-warm.yml\n' "$hash_paths" | LC_ALL=C sort -u)
     [ "$checked" -gt 0 ] || { echo "FAIL: checked 0 push paths"; fail=1; }
+  fi
+
+  if printf '%s\n' "$push_paths" | grep -qE '^crates/(\*|[^/]+)/src/'; then
+    echo "FAIL: $warm_yml on.push.paths should not trigger on ordinary Rust source paths (crates/*/src/**)"
+    fail=1
+  else
+    echo "ok: $warm_yml on.push.paths excludes ordinary Rust source edits"
   fi
 
   # f. Every actions/cache/save step in ci.yml must pair with a same-job restore step,
@@ -644,13 +680,14 @@ check_pair() {
     echo "ok: all $save_count actions/cache/save steps pair with same-job restore and guard forgejo-mq/* + cache-hit"
   fi
 
-  # g. setup-ci-build-env.sh invocation and SCCACHE_WEBDAV_* env vars stay in sync across Linux build pairs.
+  # g. setup-ci-build-env.sh invocation and SCCACHE_WEBDAV_* env vars stay in sync across all build pairs.
   local ci_be warm_be ci_sc warm_sc
   for pair in \
     "warm-lint:lint" \
     "warm-build:build" \
     "warm-test:test" \
-    "warm-docker:docker"
+    "warm-docker:docker" \
+    "warm-cross-windows:cross-windows"
   do
     warm_job=${pair%%:*}
     ci_job=${pair#*:}
@@ -883,6 +920,31 @@ EOF
   ! cmp -s "$warm_src" "$tmp/warm14.yml" || { echo "FAIL: mutation 14 was a no-op"; return 1; }
   expect_fail "mismatched NEKOTERM_GIT_COMMIT" "$tmp/ci14.yml" "$tmp/warm14.yml" \
     "CARGO_PROFILE_*/CARGO_INCREMENTAL env vars differ"
+
+  # 15. Mismatched NEKOTERM_DOCKER_PROFILE on warm-docker.
+  cp "$ci_src" "$tmp/ci15.yml"
+  awk '
+    /^  warm-docker:/ { in_wd = 1 }
+    in_wd && !done && /NEKOTERM_DOCKER_PROFILE:[[:space:]]*ci-test/ {
+      sub(/ci-test/, "release")
+      done = 1
+      in_wd = 0
+    }
+    { print }
+  ' "$warm_src" > "$tmp/warm15.yml"
+  ! cmp -s "$warm_src" "$tmp/warm15.yml" || { echo "FAIL: mutation 15 was a no-op"; return 1; }
+  expect_fail "mismatched job-level NEKOTERM_DOCKER_PROFILE on warm-docker" "$tmp/ci15.yml" "$tmp/warm15.yml" \
+    "job-level NEKOTERM_DOCKER_PROFILE mismatch for warm-docker"
+
+  # 16. Ordinary Rust source path added back to cache-warm.yml on.push.paths.
+  cp "$ci_src" "$tmp/ci16.yml"
+  awk '
+    /^    paths:/ { print; print "      - '\''crates/nekoterm-core/src/**'\''"; next }
+    { print }
+  ' "$warm_src" > "$tmp/warm16.yml"
+  ! cmp -s "$warm_src" "$tmp/warm16.yml" || { echo "FAIL: mutation 16 was a no-op"; return 1; }
+  expect_fail "Rust source path in cache-warm.yml on.push.paths" "$tmp/ci16.yml" "$tmp/warm16.yml" \
+    "on.push.paths should not trigger on ordinary Rust source paths"
 
   return "$fail"
 }

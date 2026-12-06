@@ -201,6 +201,82 @@ while IFS= read -r f || [ -n "$f" ]; do
       e2e_gui=true
       ;;
 
+    # GUI auto-update UI & fixture binary (e2e-update.sh in gui).
+    crates/nekoterm/src/update/* \
+    | crates/nekoterm/src/bin/nekoterm-update-fixture.rs)
+      lint=true
+      rust_test=true
+      cross_windows=true
+      e2e_gui=true
+      ;;
+
+    # Telnet / serial / session-logging stream views (e2e-serial in gui; e2e-telnet, e2e-logging, e2e-deep-links in mixed).
+    crates/nekoterm/src/streams/* \
+    | crates/nekoterm/src/telnet_view.rs \
+    | crates/nekoterm/src/serial_view.rs)
+      lint=true
+      rust_test=true
+      cross_windows=true
+      e2e_gui=true
+      e2e_mixed=true
+      ;;
+
+    # SFTP Files pane, transfer strip/panel, and drag-and-drop upload UI (e2e-sftp-browser in ssh-2).
+    crates/nekoterm/src/files/* \
+    | crates/nekoterm/src/transfers_*.rs \
+    | crates/nekoterm/src/transfer_strip*.rs \
+    | crates/nekoterm/src/drop_*.rs)
+      lint=true
+      rust_test=true
+      cross_windows=true
+      e2e_ssh2=true
+      ;;
+
+    # X11 forwarding and SSH agent forwarding UI (e2e-x11 in ssh-1, e2e-ssh in ssh-2).
+    crates/nekoterm/src/x11*.rs \
+    | crates/nekoterm/src/agent_fwd*.rs)
+      lint=true
+      rust_test=true
+      cross_windows=true
+      e2e_ssh1=true
+      e2e_ssh2=true
+      ;;
+
+    # Single-instance IPC, deep links, and CLI argument handling (gui + e2e-app/e2e-paths in ssh-2 + e2e-deep-links/e2e-logging in mixed).
+    crates/nekoterm/src/single_instance/* \
+    | crates/nekoterm/src/deep_link.rs \
+    | crates/nekoterm/src/cli.rs)
+      lint=true
+      rust_test=true
+      cross_windows=true
+      e2e_gui=true
+      e2e_ssh2=true
+      e2e_mixed=true
+      ;;
+
+    # AI panel and MCP settings UI: AiPanel::new runs on every window open and
+    # subscribes to SettingsGlobal -> mcp_modal::load_servers (exercised by selftest and e2e-paths in ssh-2).
+    crates/nekoterm/src/ai/* \
+    | crates/nekoterm/src/ai_panel.rs \
+    | crates/nekoterm/src/mcp/* \
+    | crates/nekoterm/src/mcp_modal.rs)
+      lint=true
+      rust_test=true
+      cross_windows=true
+      selftest=true
+      e2e_ssh2=true
+      ;;
+
+    # Crash reporting, remote desktop, and standalone MCP server (not constructed in Root::new; unit-tested & cross-compiled).
+    crates/nekoterm/src/report/* \
+    | crates/nekoterm/src/report_ui.rs \
+    | crates/nekoterm/src/remote_desktop*.rs \
+    | crates/nekoterm/src/mcp_server.rs)
+      lint=true
+      rust_test=true
+      cross_windows=true
+      ;;
+
     # UI, store, terminal emulator, and embedded licence/changelog texts.
     crates/nekoterm-store/* \
     | crates/nekoterm/* \
