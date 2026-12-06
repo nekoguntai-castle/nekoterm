@@ -4454,53 +4454,6 @@ impl SettingsDialog {
             seg("cur-beam", "Beam", CursorStyle::Beam, cx),
             seg("cur-underline", "Underline", CursorStyle::Underline, cx),
         ];
-        let mouse_preset = MousePreset::of(&self.s);
-        let mouse_preset_segs: Vec<crate::ui::widgets::Seg> = vec![
-            segment(
-                "mouse-wt",
-                "Windows Terminal",
-                mouse_preset == MousePreset::WindowsTerminal,
-                p,
-                cx.listener(|this, _e, _w, cx| {
-                    this.apply_mouse_preset(MousePreset::WindowsTerminal, cx);
-                }),
-            ),
-            segment(
-                "mouse-putty",
-                "PuTTY",
-                mouse_preset == MousePreset::PuTTY,
-                p,
-                cx.listener(|this, _e, _w, cx| {
-                    this.apply_mouse_preset(MousePreset::PuTTY, cx);
-                }),
-            ),
-        ];
-        let mut mouse_preset_row = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .child(segmented("mouse-preset", p, mouse_preset_segs));
-        if mouse_preset == MousePreset::Custom {
-            mouse_preset_row = mouse_preset_row.child(
-                div()
-                    .id("mouse-custom-pill")
-                    .flex_none()
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(4.0))
-                    .bg(hsla(p.panel))
-                    .border_1()
-                    .border_color(hsla(p.border))
-                    .text_size(px(12.0))
-                    .text_color(hsla(p.text_dim))
-                    .child("Custom")
-                    .tooltip(crate::ui::tooltip::tooltip(
-                        "Copy on select and Right-click are set independently.",
-                        *p,
-                    )),
-            );
-        }
         let rc_chosen = crate::term_menu::chosen(&self.s);
         let rc_seg = |id: &'static str,
                       label: &'static str,
@@ -4755,176 +4708,231 @@ impl SettingsDialog {
                     let list = self.render_themes(p, cx);
                     self.setting_row_stacked("theme_id", list, p, cx)
                 })
-            .child(section_title(t(locale, Msg::FontSection), p))
-            // The sample shows the font and cursor below it in the theme chosen above.
-            .child(preview)
-            .child(self.setting_row(
-                "font_family",
-                form_row(
-                    t(locale, Msg::FontFamily),
-                    Some("Pick an installed monospace font, or type any name".into()),
-                    font_col,
+                .child(section_title(t(locale, Msg::FontSection), p))
+                // The sample shows the font and cursor below it in the theme chosen above.
+                .child(preview)
+                .child(self.setting_row(
+                    "font_family",
+                    form_row(
+                        t(locale, Msg::FontFamily),
+                        Some("Pick an installed monospace font, or type any name".into()),
+                        font_col,
+                        p,
+                    ),
                     p,
-                ),
-                p,
-                cx,
-            ))
-            .child(self.setting_row(
-                "font_size",
-                form_row(t(locale, Msg::FontSize), None, self.size.clone(), p),
-                p,
-                cx,
-            ))
-            .child(self.check_row(
-                crate::ligatures::KEY,
-                checkbox(
-                    "font-ligatures",
-                    "Font ligatures",
-                    crate::ligatures::enabled(&self.s),
-                    true,
+                    cx,
+                ))
+                .child(self.setting_row(
+                    "font_size",
+                    form_row(t(locale, Msg::FontSize), None, self.size.clone(), p),
                     p,
-                    cx.listener(move |this, _e, _w, cx| {
-                        let on = !crate::ligatures::enabled(&this.s);
-                        this.queue(
-                            crate::ligatures::KEY,
-                            move |s| crate::ligatures::set_enabled(s, on),
-                            cx,
-                        )
-                    }),
-                ),
-                p,
-                cx,
-            ))
-            .child(self.setting_row_stacked(
-                "cursor_style",
-                form_row_stacked(t(locale, Msg::CursorLabel), None, segmented("cursor-style", p, segs), p),
-                p,
-                cx,
-            ))
-            .child(self.check_row("cursor_blink", checkbox(
-                    "cursor-blink",
-                    t(locale, Msg::CursorBlink),
-                    blink,
-                    true,
+                    cx,
+                ))
+                .child(self.check_row(
+                    crate::ligatures::KEY,
+                    checkbox(
+                        "font-ligatures",
+                        "Font ligatures",
+                        crate::ligatures::enabled(&self.s),
+                        true,
+                        p,
+                        cx.listener(move |this, _e, _w, cx| {
+                            let on = !crate::ligatures::enabled(&this.s);
+                            this.queue(
+                                crate::ligatures::KEY,
+                                move |s| crate::ligatures::set_enabled(s, on),
+                                cx,
+                            )
+                        }),
+                    ),
                     p,
-                    cx.listener(move |this, _e, _w, cx| {
-                        this.queue("cursor_blink", move |s| s.cursor_blink = !blink, cx)
-                    }),
-                ),
-                p,
-                cx,
-            ))
-            ,
+                    cx,
+                ))
+                .child(self.setting_row_stacked(
+                    "cursor_style",
+                    form_row_stacked(
+                        t(locale, Msg::CursorLabel),
+                        None,
+                        segmented("cursor-style", p, segs),
+                        p,
+                    ),
+                    p,
+                    cx,
+                ))
+                .child(self.check_row(
+                    "cursor_blink",
+                    checkbox(
+                        "cursor-blink",
+                        t(locale, Msg::CursorBlink),
+                        blink,
+                        true,
+                        p,
+                        cx.listener(move |this, _e, _w, cx| {
+                            this.queue("cursor_blink", move |s| s.cursor_blink = !blink, cx)
+                        }),
+                    ),
+                    p,
+                    cx,
+                )),
             SettingsSection::Background => page
                 .child(preview)
                 .child(self.render_background(p, cx))
-            .child(self.setting_row(
-                crate::ui::tiles::UNFOCUSED_DIM_KEY,
-                form_row(
-                    "Unfocused pane dimming",
-                    Some("0% off, up to 50% when a tab has two or more panes".into()),
-                    dim_control,
+                .child(self.setting_row(
+                    crate::ui::tiles::UNFOCUSED_DIM_KEY,
+                    form_row(
+                        "Unfocused pane dimming",
+                        Some("0% off, up to 50% when a tab has two or more panes".into()),
+                        dim_control,
+                        p,
+                    ),
                     p,
-                ),
-                p,
-                cx,
-            ))
-            ,
+                    cx,
+                )),
             SettingsSection::Shell => page
-            .child(section_title(t(locale, Msg::ShellIntegrationSection), p))
-            .child(self.check_row(
-                crate::appearance::STICKY_PROMPT_KEY,
-                checkbox(
-                    "sticky-prompt",
-                    "Show sticky prompt header when scrolled inside a command block",
-                    crate::appearance::sticky_prompt(&self.s),
-                    true,
+                .child(section_title(t(locale, Msg::ShellIntegrationSection), p))
+                .child(self.check_row(
+                    crate::appearance::STICKY_PROMPT_KEY,
+                    checkbox(
+                        "sticky-prompt",
+                        "Show sticky prompt header when scrolled inside a command block",
+                        crate::appearance::sticky_prompt(&self.s),
+                        true,
+                        p,
+                        cx.listener(move |this, _e, _w, cx| {
+                            let on = !crate::appearance::sticky_prompt(&this.s);
+                            this.queue(
+                                crate::appearance::STICKY_PROMPT_KEY,
+                                move |s| {
+                                    if on {
+                                        s.extra.remove(crate::appearance::STICKY_PROMPT_KEY);
+                                    } else {
+                                        s.extra.insert(
+                                            crate::appearance::STICKY_PROMPT_KEY.to_string(),
+                                            false.into(),
+                                        );
+                                    }
+                                },
+                                cx,
+                            )
+                        }),
+                    ),
                     p,
-                    cx.listener(move |this, _e, _w, cx| {
-                        let on = !crate::appearance::sticky_prompt(&this.s);
-                        this.queue(
-                            crate::appearance::STICKY_PROMPT_KEY,
-                            move |s| {
-                                if on {
-                                    s.extra.remove(crate::appearance::STICKY_PROMPT_KEY);
-                                } else {
-                                    s.extra.insert(
-                                        crate::appearance::STICKY_PROMPT_KEY.to_string(),
-                                        false.into(),
-                                    );
-                                }
-                            },
-                            cx,
-                        )
-                    }),
-                ),
-                p,
-                cx,
-            ))
-            .child(self.check_row("ui.shell_new_in_cwd", checkbox(
-                    "shell-new-in-cwd",
-                    t(locale, Msg::NewInCwd),
-                    crate::shell_ui::new_in_cwd(&self.s),
-                    true,
+                    cx,
+                ))
+                .child(self.check_row(
+                    "ui.shell_new_in_cwd",
+                    checkbox(
+                        "shell-new-in-cwd",
+                        t(locale, Msg::NewInCwd),
+                        crate::shell_ui::new_in_cwd(&self.s),
+                        true,
+                        p,
+                        cx.listener(move |this, _e, _w, cx| {
+                            let on = !crate::shell_ui::new_in_cwd(&this.s);
+                            this.queue(
+                                crate::shell_ui::NEW_IN_CWD_KEY,
+                                move |s| {
+                                    if on {
+                                        s.extra.remove(crate::shell_ui::NEW_IN_CWD_KEY);
+                                    } else {
+                                        s.extra.insert(
+                                            crate::shell_ui::NEW_IN_CWD_KEY.to_string(),
+                                            false.into(),
+                                        );
+                                    }
+                                },
+                                cx,
+                            )
+                        }),
+                    ),
                     p,
-                    cx.listener(move |this, _e, _w, cx| {
-                        let on = !crate::shell_ui::new_in_cwd(&this.s);
-                        this.queue(
-                            crate::shell_ui::NEW_IN_CWD_KEY,
-                            move |s| {
-                                if on {
-                                    s.extra.remove(crate::shell_ui::NEW_IN_CWD_KEY);
-                                } else {
-                                    s.extra.insert(
-                                        crate::shell_ui::NEW_IN_CWD_KEY.to_string(),
-                                        false.into(),
-                                    );
-                                }
-                            },
-                            cx,
-                        )
-                    }),
-                ),
-                p,
-                cx,
-            ))
-            .child(form_row(
-                "Directory and prompt marks",
-                Some(
-                    "off until you add a few lines to your shell; NekoTerm never changes it".into(),
-                ),
-                button(
-                    "shell-setup-open",
-                    "Show shell integration setup",
-                    ButtonKind::Secondary,
-                    true,
+                    cx,
+                ))
+                .child(form_row(
+                    "Directory and prompt marks",
+                    Some(
+                        "off until you add a few lines to your shell; NekoTerm never changes it"
+                            .into(),
+                    ),
+                    button(
+                        "shell-setup-open",
+                        "Show shell integration setup",
+                        ButtonKind::Secondary,
+                        true,
+                        p,
+                        cx.listener(|_this, _e, _w, cx| {
+                            cx.emit(AppRequest::Open(DialogKind::ShellSetup))
+                        }),
+                    ),
                     p,
-                    cx.listener(|_this, _e, _w, cx| {
-                        cx.emit(AppRequest::Open(DialogKind::ShellSetup))
-                    }),
-                ),
-                p,
-            ))
-            .child(section_title(t(locale, Msg::LocalShellSection), p))
-            .child(self.setting_row(
-                "default_shell",
-                form_row(
-                    t(locale, Msg::ShellLabel),
-                    Some("empty uses the system default".into()),
-                    shell_col,
+                ))
+                .child(section_title(t(locale, Msg::LocalShellSection), p))
+                .child(self.setting_row(
+                    "default_shell",
+                    form_row(
+                        t(locale, Msg::ShellLabel),
+                        Some("empty uses the system default".into()),
+                        shell_col,
+                        p,
+                    ),
                     p,
-                ),
-                p,
-                cx,
-            ))
-            .child(self.setting_row(
-                "default_shell_args",
-                form_row(t(locale, Msg::ShellArgsLabel), None, args_col, p),
-                p,
-                cx,
-            ))
-            ,
-            _ => page
+                    cx,
+                ))
+                .child(self.setting_row(
+                    "default_shell_args",
+                    form_row(t(locale, Msg::ShellArgsLabel), None, args_col, p),
+                    p,
+                    cx,
+                )),
+            _ => {
+                let mouse_preset = MousePreset::of(&self.s);
+                let mouse_preset_segs: Vec<crate::ui::widgets::Seg> = vec![
+                    segment(
+                        "mouse-wt",
+                        "Windows Terminal",
+                        mouse_preset == MousePreset::WindowsTerminal,
+                        p,
+                        cx.listener(|this, _e, _w, cx| {
+                            this.apply_mouse_preset(MousePreset::WindowsTerminal, cx);
+                        }),
+                    ),
+                    segment(
+                        "mouse-putty",
+                        "PuTTY",
+                        mouse_preset == MousePreset::PuTTY,
+                        p,
+                        cx.listener(|this, _e, _w, cx| {
+                            this.apply_mouse_preset(MousePreset::PuTTY, cx);
+                        }),
+                    ),
+                ];
+                let mut mouse_preset_row = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(segmented("mouse-preset", p, mouse_preset_segs));
+                if mouse_preset == MousePreset::Custom {
+                    mouse_preset_row = mouse_preset_row.child(
+                        div()
+                            .id("mouse-custom-pill")
+                            .flex_none()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(hsla(p.panel))
+                            .border_1()
+                            .border_color(hsla(p.border))
+                            .text_size(px(12.0))
+                            .text_color(hsla(p.text_dim))
+                            .child("Custom")
+                            .tooltip(crate::ui::tooltip::tooltip(
+                                "Copy on select and Right-click are set independently.",
+                                *p,
+                            )),
+                    );
+                }
+                page
             .child(section_title(t(locale, Msg::BehaviourSection), p))
             .child(self.setting_row(
                 "scrollback_lines",
@@ -5130,7 +5138,7 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
-            ,
+            }
         }
     }
 
