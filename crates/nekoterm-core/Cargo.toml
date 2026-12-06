@@ -56,7 +56,25 @@ socket2 = { version = "0.6", optional = true, features = ["all"] }
 serialport = { version = "4", optional = true, default-features = false }
 getrandom = { version = "0.4", optional = true }
 rand = { version = "0.10", optional = true }
-russh = { version = "0.65.4", optional = true, default-features = false, features = ["flate2", "rsa", "ring", "dsa", "des"] }
+russh = { version = "0.66.1", optional = true, default-features = false, features = [
+    "ring",
+    "flate2",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "cipher-3des",
+    "kex-dh",
+    "kex-ecdh",
+    "kex-mlkem",
+    "kex-mlkem-nistp",
+    "kex-sntrup",
+    "key-ecdsa",
+    "key-mldsa",
+    "key-rsa",
+    "key-dsa",
+    "key-encryption",
+    "hash-sha1",
+] }
 des = { version = "0.9", optional = true }
 flate2 = { version = "1.0.15", optional = true }
 zeroize = { version = "1.9.2", optional = true }

@@ -12,7 +12,7 @@ Back to the [README](../README.md). Windows details (prerequisites, shaders, pac
 | `crates/nekoterm-core` | UI-agnostic library: local PTY sessions, SSH client sessions (`ssh` feature, built on russh), telnet, serial and log engines (see its [README](../crates/nekoterm-core/README.md)) |
 | `third_party/xattr` | patched copy of `xattr` 0.2.3 (see "The xattr patch" below) |
 | `third_party/alacritty_terminal` | `alacritty_terminal` 0.26.0 plus two counters on the grid (lines scrolled into history, resets) that command marks need (`NEKOTERM.md` there) |
-| `third_party/russh` | `russh` 0.65.4 plus a small patch for per-channel flow control (`NEKOTERM.md` and `NEKOTERM.patch` there) |
+| `third_party/russh` | `russh` 0.66.1 plus a small patch for per-channel flow control (`NEKOTERM.md` and `NEKOTERM.patch` there) |
 
 ## Build
 
