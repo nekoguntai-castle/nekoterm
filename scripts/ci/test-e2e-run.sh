@@ -600,4 +600,104 @@ check "evaluate_script (passed) skips xwd2png.py --batch completely" 0 $?
 check "evaluate_script (passed) deletes deferred .xwd without touching asserted .png" 0 $?
 check "evaluate_script (passed) records script_failed=0" "0" "$(sed -n 1p "$TMP/eval-pass.res")"
 
+# 10. LP_NUM_THREADS default and override in configure_e2e_env().
+FAKE_ROOT=$TMP/fake-root
+mkdir -p "$FAKE_ROOT/target/release" "$FAKE_ROOT/target/update-hooks/release" "$FAKE_ROOT/scripts/ci"
+cp "$ROOT/scripts/ci/e2e-groups.txt" "$FAKE_ROOT/scripts/ci/e2e-groups.txt"
+lp_default=$(env -i PATH="$PATH" bash -c '. "'"$E2E_RUN"'"; ROOT="'"$FAKE_ROOT"'"; configure_e2e_env; printf %s "$LP_NUM_THREADS"')
+check "configure_e2e_env sets default LP_NUM_THREADS=2" "2" "$lp_default"
+lp_override=$(env -i PATH="$PATH" LP_NUM_THREADS=4 bash -c '. "'"$E2E_RUN"'"; ROOT="'"$FAKE_ROOT"'"; configure_e2e_env; printf %s "$LP_NUM_THREADS"')
+check "configure_e2e_env preserves explicit LP_NUM_THREADS" "4" "$lp_override"
+
+# 11. NEKOTERM_UPDATE_FIXTURE_BIN detection prefers target/release over target/update-hooks/release.
+cat > "$FAKE_ROOT/target/update-hooks/release/nekoterm-update-fixture" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+chmod +x "$FAKE_ROOT/target/update-hooks/release/nekoterm-update-fixture"
+fix_fallback=$(env -i PATH="$PATH" bash -c '. "'"$E2E_RUN"'"; ROOT="'"$FAKE_ROOT"'"; configure_e2e_env; printf %s "${NEKOTERM_UPDATE_FIXTURE_BIN:-}"')
+check "NEKOTERM_UPDATE_FIXTURE_BIN falls back to target/update-hooks/release" "$FAKE_ROOT/target/update-hooks/release/nekoterm-update-fixture" "$fix_fallback"
+
+cat > "$FAKE_ROOT/target/release/nekoterm-update-fixture" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+chmod +x "$FAKE_ROOT/target/release/nekoterm-update-fixture"
+fix_primary=$(env -i PATH="$PATH" bash -c '. "'"$E2E_RUN"'"; ROOT="'"$FAKE_ROOT"'"; configure_e2e_env; printf %s "${NEKOTERM_UPDATE_FIXTURE_BIN:-}"')
+check "NEKOTERM_UPDATE_FIXTURE_BIN prefers target/release" "$FAKE_ROOT/target/release/nekoterm-update-fixture" "$fix_primary"
+
+# 12. check_nekoterm_test_hooks accepts both test hooks and update test hooks, refuses normal builds.
+cat > "$FAKE_ROOT/target/release/nekoterm" <<'EOF'
+#!/bin/sh
+echo "nekoterm 0.1.0"
+EOF
+chmod +x "$FAKE_ROOT/target/release/nekoterm"
+env -i PATH="$PATH" bash -c '. "'"$E2E_RUN"'"; ROOT="'"$FAKE_ROOT"'"; check_nekoterm_test_hooks "$ROOT/target/release/nekoterm"' >/dev/null 2>&1
+[ $? -ne 0 ]
+check "check_nekoterm_test_hooks refuses build without test hooks" 0 $?
+
+cat > "$FAKE_ROOT/target/release/nekoterm" <<'EOF'
+#!/bin/sh
+echo "nekoterm 0.1.0 (test hooks ON (this is not a release build))"
+EOF
+chmod +x "$FAKE_ROOT/target/release/nekoterm"
+env -i PATH="$PATH" bash -c '. "'"$E2E_RUN"'"; ROOT="'"$FAKE_ROOT"'"; check_nekoterm_test_hooks "$ROOT/target/release/nekoterm"' >/dev/null 2>&1
+check "check_nekoterm_test_hooks accepts test-hooks build" 0 $?
+
+cat > "$FAKE_ROOT/target/release/nekoterm" <<'EOF'
+#!/bin/sh
+echo "nekoterm 0.1.0 (update test hooks ON (this is not a release build))"
+EOF
+chmod +x "$FAKE_ROOT/target/release/nekoterm"
+env -i PATH="$PATH" bash -c '. "'"$E2E_RUN"'"; ROOT="'"$FAKE_ROOT"'"; check_nekoterm_test_hooks "$ROOT/target/release/nekoterm"' >/dev/null 2>&1
+check "check_nekoterm_test_hooks accepts update-test-hooks build" 0 $?
+
+# 13. run_script_cmd sets NEKOTERM_BIN for e2e-update.sh and unsets NEKOTERM_UPDATE_TEST_* for other scripts.
+cat > "$FAKE_ROOT/scripts/e2e-update.sh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s|%s\n' "${NEKOTERM_BIN:-}" "${NEKOTERM_UPDATE_TEST_BASE:-}" > "$1/update.env"
+EOF
+cat > "$FAKE_ROOT/scripts/e2e-other.sh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s|%s|%s|%s|%s|%s\n' \
+  "${NEKOTERM_UPDATE_TEST_BASE:-}" \
+  "${NEKOTERM_UPDATE_TEST_KEY:-}" \
+  "${NEKOTERM_UPDATE_TEST_TARGET:-}" \
+  "${NEKOTERM_UPDATE_TEST_DELAY_MS:-}" \
+  "${NEKOTERM_UPDATE_TEST_INSTALLER_LOG:-}" \
+  "${NEKOTERM_UPDATE_TEST_INSTALLER_FAIL:-}" > "$1/other.env"
+EOF
+mkdir -p "$TMP/run-out"
+
+# When target/release/nekoterm has update test hooks and target/update-hooks/release/nekoterm is absent:
+env -i PATH="$PATH" NEKOTERM_UPDATE_TEST_BASE="http://127.0.0.1:1234" \
+  bash -c '. "'"$E2E_RUN"'"; ROOT="'"$FAKE_ROOT"'"; GROUPS_FILE="'"$FAKE_ROOT"'/scripts/ci/e2e-groups.txt"; run_script_cmd e2e-update.sh "'"$TMP/run-out"'"'
+check "run_script_cmd e2e-update.sh exits 0 (release update-hooks bin)" 0 $?
+check "run_script_cmd e2e-update.sh uses target/release/nekoterm when it has update test hooks" \
+  "$FAKE_ROOT/target/release/nekoterm|http://127.0.0.1:1234" "$(cat "$TMP/run-out/update.env")"
+
+# When target/update-hooks/release/nekoterm exists, it takes precedence for e2e-update.sh:
+cat > "$FAKE_ROOT/target/update-hooks/release/nekoterm" <<'EOF'
+#!/bin/sh
+echo "nekoterm 0.1.0 (update test hooks ON (this is not a release build))"
+EOF
+chmod +x "$FAKE_ROOT/target/update-hooks/release/nekoterm"
+env -i PATH="$PATH" NEKOTERM_UPDATE_TEST_BASE="http://127.0.0.1:5678" \
+  bash -c '. "'"$E2E_RUN"'"; ROOT="'"$FAKE_ROOT"'"; GROUPS_FILE="'"$FAKE_ROOT"'/scripts/ci/e2e-groups.txt"; run_script_cmd e2e-update.sh "'"$TMP/run-out"'"'
+check "run_script_cmd e2e-update.sh prefers target/update-hooks/release/nekoterm when present" \
+  "$FAKE_ROOT/target/update-hooks/release/nekoterm|http://127.0.0.1:5678" "$(cat "$TMP/run-out/update.env")"
+
+# For any non-update script, all NEKOTERM_UPDATE_TEST_* variables are unset:
+env -i PATH="$PATH" \
+  NEKOTERM_UPDATE_TEST_BASE="http://127.0.0.1:9999" \
+  NEKOTERM_UPDATE_TEST_KEY="key" \
+  NEKOTERM_UPDATE_TEST_TARGET="windows-x64" \
+  NEKOTERM_UPDATE_TEST_DELAY_MS="100" \
+  NEKOTERM_UPDATE_TEST_INSTALLER_LOG="/tmp/inst.log" \
+  NEKOTERM_UPDATE_TEST_INSTALLER_FAIL="1" \
+  bash -c '. "'"$E2E_RUN"'"; ROOT="'"$FAKE_ROOT"'"; GROUPS_FILE="'"$FAKE_ROOT"'/scripts/ci/e2e-groups.txt"; run_script_cmd e2e-other.sh "'"$TMP/run-out"'"'
+check "run_script_cmd non-update script exits 0" 0 $?
+check "run_script_cmd unsets all NEKOTERM_UPDATE_TEST_* vars for non-update scripts" \
+  "|||||" "$(cat "$TMP/run-out/other.env")"
+
 exit $fail

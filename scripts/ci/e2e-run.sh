@@ -176,6 +176,85 @@ evaluate_script() {
   fi
 }
 
+resolve_update_fixture_bin() {
+  if [ -n "${NEKOTERM_UPDATE_FIXTURE_BIN:-}" ]; then
+    printf '%s\n' "$NEKOTERM_UPDATE_FIXTURE_BIN"
+  elif [ -x "$ROOT/target/release/nekoterm-update-fixture" ]; then
+    printf '%s\n' "$ROOT/target/release/nekoterm-update-fixture"
+  elif [ -x "$ROOT/target/update-hooks/release/nekoterm-update-fixture" ]; then
+    printf '%s\n' "$ROOT/target/update-hooks/release/nekoterm-update-fixture"
+  fi
+}
+
+resolve_update_nekoterm_bin() {
+  if [ -x "$ROOT/target/update-hooks/release/nekoterm" ]; then
+    printf '%s\n' "$ROOT/target/update-hooks/release/nekoterm"
+  elif [ -x "$ROOT/target/release/nekoterm" ]; then
+    case "$("$ROOT/target/release/nekoterm" --version 2>&1)" in
+      *"update test hooks"*) printf '%s\n' "$ROOT/target/release/nekoterm" ;;
+    esac
+  fi
+}
+
+check_nekoterm_test_hooks() {
+  local bin=${1:-$ROOT/target/release/nekoterm}
+  [ -x "$bin" ] || { echo "e2e-run: ${bin#"$ROOT/"} is not built" >&2; return 1; }
+  # The binary must be the e2e build (cargo feature `test-hooks` or `update-test-hooks`, which
+  # implies `test-hooks`). For non-update scripts, `run_script_cmd` unsets all
+  # `NEKOTERM_UPDATE_TEST_*` variables so update hooks remain inert; `scripts/ci/check-no-test-hooks.sh`
+  # separately gates that normal and release builds have neither feature.
+  case "$("$bin" --version 2>&1)" in
+    *"test hooks"*) return 0 ;;
+    *) echo "e2e-run: ${bin#"$ROOT/"} was built without the cargo feature test-hooks (cargo build --release -p nekoterm --features test-hooks); the scripts need its overrides" >&2; return 1 ;;
+  esac
+}
+
+configure_e2e_env() {
+  # A short prefix in front of every line would hide the script's own output; keep it plain.
+  export DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-unix:path=/nonexistent}
+  export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -1)}
+  export LP_NUM_THREADS=${LP_NUM_THREADS:-2}
+  export NEKOTERM_E2E_DEFER_PNG=${NEKOTERM_E2E_DEFER_PNG:-1}
+  export NEKOTERM_XINPUT_TYPE_DELAY=${NEKOTERM_XINPUT_TYPE_DELAY:-0.01}
+  export NEKOTERM_XINPUT_KEY_DELAY=${NEKOTERM_XINPUT_KEY_DELAY:-0.02}
+  # As root, real sudo never asks for a password, so e2e-logging.sh would skip its sudo-prompt case;
+  # the stand-in asks like sudo does. Non-root runs (a developer's machine) use the real one.
+  [ "$(id -u)" != 0 ] || export PATH="$ROOT/scripts/ci/shims:$PATH"
+  # When pre-built seed/fixture test binaries are present (uploaded by the `build` job in CI), route
+  # `cargo test ... -- --ignored` directly to them with no Cargo build/cache.
+  if [ -z "${NEKOTERM_SEED_BIN:-}" ] && [ -x "$ROOT/target/release/nekoterm-seed-tests" ]; then
+    export NEKOTERM_SEED_BIN="$ROOT/target/release/nekoterm-seed-tests"
+  fi
+  local fixture_bin
+  fixture_bin=$(resolve_update_fixture_bin)
+  if [ -n "$fixture_bin" ]; then
+    export NEKOTERM_UPDATE_FIXTURE_BIN="$fixture_bin"
+  fi
+  if { [ -n "${NEKOTERM_SEED_BIN:-}" ] && [ -x "$NEKOTERM_SEED_BIN" ]; } \
+     || { [ -n "${NEKOTERM_UPDATE_FIXTURE_BIN:-}" ] && [ -x "$NEKOTERM_UPDATE_FIXTURE_BIN" ]; }; then
+    export PATH="$ROOT/scripts/ci/shims-seed:$PATH"
+  fi
+}
+
+run_script_cmd() {
+  local s=$1 out=$2
+  local prefix=() env_prefix=() update_bin=""
+  if [ "$(id -u)" = 0 ] && wants_drop_dac "$s"; then prefix=(setpriv --bounding-set=-dac_override); fi
+  if [ "$s" = "e2e-update.sh" ]; then
+    update_bin=$(resolve_update_nekoterm_bin)
+    if [ -n "$update_bin" ]; then
+      env_prefix=(env "NEKOTERM_BIN=$update_bin")
+    fi
+    timeout -k 30 "${E2E_SCRIPT_TIMEOUT:-1500}" "${env_prefix[@]}" "${prefix[@]}" bash "$ROOT/scripts/$s" "$out"
+  else
+    (
+      unset NEKOTERM_UPDATE_TEST_BASE NEKOTERM_UPDATE_TEST_KEY NEKOTERM_UPDATE_TEST_TARGET \
+        NEKOTERM_UPDATE_TEST_DELAY_MS NEKOTERM_UPDATE_TEST_INSTALLER_LOG NEKOTERM_UPDATE_TEST_INSTALLER_FAIL
+      timeout -k 30 "${E2E_SCRIPT_TIMEOUT:-1500}" "${prefix[@]}" bash "$ROOT/scripts/$s" "$out"
+    )
+  fi
+}
+
 # Allow unit tests to source helper functions without executing the CLI entrypoint.
 if [ "${BASH_SOURCE[0]}" != "$0" ]; then
   return 0
@@ -223,47 +302,8 @@ check_list || exit 1
 scripts=$(entries | awk -v g="$GROUP" '$1 == g { print $2 }')
 [ -n "$scripts" ] || { echo "e2e-run: no script in group '$GROUP'" >&2; exit 1; }
 
-# A short prefix in front of every line would hide the script's own output; keep it plain.
-export DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-unix:path=/nonexistent}
-export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -1)}
-export NEKOTERM_E2E_DEFER_PNG=${NEKOTERM_E2E_DEFER_PNG:-1}
-export NEKOTERM_XINPUT_TYPE_DELAY=${NEKOTERM_XINPUT_TYPE_DELAY:-0.01}
-export NEKOTERM_XINPUT_KEY_DELAY=${NEKOTERM_XINPUT_KEY_DELAY:-0.02}
-# As root, real sudo never asks for a password, so e2e-logging.sh would skip its sudo-prompt case;
-# the stand-in asks like sudo does. Non-root runs (a developer's machine) use the real one.
-[ "$(id -u)" != 0 ] || export PATH="$ROOT/scripts/ci/shims:$PATH"
-# When pre-built seed/fixture test binaries are present (uploaded by the `build` job in CI), route
-# `cargo test ... -- --ignored` directly to them with no Cargo build/cache.
-if [ -z "${NEKOTERM_SEED_BIN:-}" ] && [ -x "$ROOT/target/release/nekoterm-seed-tests" ]; then
-  export NEKOTERM_SEED_BIN="$ROOT/target/release/nekoterm-seed-tests"
-fi
-if [ -z "${NEKOTERM_UPDATE_FIXTURE_BIN:-}" ] && [ -x "$ROOT/target/update-hooks/release/nekoterm-update-fixture" ]; then
-  export NEKOTERM_UPDATE_FIXTURE_BIN="$ROOT/target/update-hooks/release/nekoterm-update-fixture"
-fi
-if { [ -n "${NEKOTERM_SEED_BIN:-}" ] && [ -x "$NEKOTERM_SEED_BIN" ]; } \
-   || { [ -n "${NEKOTERM_UPDATE_FIXTURE_BIN:-}" ] && [ -x "$NEKOTERM_UPDATE_FIXTURE_BIN" ]; }; then
-  export PATH="$ROOT/scripts/ci/shims-seed:$PATH"
-fi
-[ -x "$ROOT/target/release/nekoterm" ] || { echo "e2e-run: target/release/nekoterm is not built" >&2; exit 1; }
-# The binary must be the e2e build (cargo feature `test-hooks`: the NEKOTERM_FILES_RATE_LIMIT,
-# NEKOTERM_OFFER_SECONDS, NEKOTERM_AUTOLOCK_SECONDS and NEKOTERM_NO_SHELL_HINT overrides the scripts rely on) and must not be the
-# update-hooks build (a local server, an extra trusted key; scripts/ci/check-no-test-hooks.sh gates that
-# a normal build has neither).
-case "$("$ROOT/target/release/nekoterm" --version 2>&1)" in
-  *"update test hooks"*) echo "e2e-run: target/release/nekoterm says it has the update test hooks; refusing to run" >&2; exit 1 ;;
-  *"test hooks"*) ;;
-  *) echo "e2e-run: target/release/nekoterm was built without the cargo feature test-hooks (cargo build --release -p nekoterm --features test-hooks); the scripts need its overrides" >&2; exit 1 ;;
-esac
-
-run_script_cmd() {
-  local s=$1 out=$2
-  local prefix=() env_prefix=()
-  if [ "$(id -u)" = 0 ] && wants_drop_dac "$s"; then prefix=(setpriv --bounding-set=-dac_override); fi
-  if [ "$s" = "e2e-update.sh" ] && [ -x "$ROOT/target/update-hooks/release/nekoterm" ]; then
-    env_prefix=(env "NEKOTERM_BIN=$ROOT/target/update-hooks/release/nekoterm")
-  fi
-  timeout -k 30 "${E2E_SCRIPT_TIMEOUT:-1500}" "${env_prefix[@]}" "${prefix[@]}" bash "$ROOT/scripts/$s" "$out"
-}
+configure_e2e_env
+check_nekoterm_test_hooks "$ROOT/target/release/nekoterm" || exit 1
 
 remove_active_at() {
   local pos=$1 i
