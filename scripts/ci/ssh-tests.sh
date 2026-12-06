@@ -86,7 +86,11 @@ trap cleanup_work EXIT
 pids=()
 set +e
 for name in "${test_names[@]}"; do
-  cargo test "${profile_args[@]}" -p nekoterm-core --all-features --test "$name" --no-fail-fast -- --nocapture >"$WORK/$name.log" 2>&1 &
+  # Cap per-binary concurrency so 5 parallel binaries do not oversubscribe the
+  # shared bastion/inner sshd daemons (ssh-tests still finishes well ahead of inband-tests).
+  threads=2
+  [ "$name" = "ssh_docker" ] && threads=3
+  cargo test "${profile_args[@]}" -p nekoterm-core --all-features --test "$name" --no-fail-fast -- --nocapture --test-threads "$threads" >"$WORK/$name.log" 2>&1 &
   pids+=($!)
 done
 

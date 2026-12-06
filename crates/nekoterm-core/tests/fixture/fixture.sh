@@ -51,6 +51,7 @@ PrintMotd no
 StrictModes no
 MaxStartups 200:30:400
 PerSourcePenalties no
+UseDNS no
 LoginGraceTime 30
 MaxSessions 100
 ClientAliveInterval 0
@@ -99,6 +100,7 @@ PrintMotd no
 StrictModes no
 MaxStartups 200:30:400
 PerSourcePenalties no
+UseDNS no
 LoginGraceTime 30
 MaxSessions 100
 ClientAliveInterval 0
