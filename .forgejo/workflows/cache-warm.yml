@@ -40,7 +40,7 @@ jobs:
     name: warm-lint
     runs-on: ubuntu-latest
     container:
-      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:13fb3a85f37fdef07805c2281e948c4ad48fe7d82ca58e15a1b8a10422d93727
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:c8238aa647436ef6f03c28bcb890099105c72f5a897d4433387944e2841cdb17
     timeout-minutes: 30
     steps:
       - name: Checkout
@@ -94,7 +94,7 @@ jobs:
     name: warm-build
     runs-on: ubuntu-latest
     container:
-      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:13fb3a85f37fdef07805c2281e948c4ad48fe7d82ca58e15a1b8a10422d93727
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:c8238aa647436ef6f03c28bcb890099105c72f5a897d4433387944e2841cdb17
     timeout-minutes: 30
     steps:
       - name: Checkout
@@ -154,7 +154,7 @@ jobs:
     name: warm-test
     runs-on: ubuntu-latest
     container:
-      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:13fb3a85f37fdef07805c2281e948c4ad48fe7d82ca58e15a1b8a10422d93727
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:c8238aa647436ef6f03c28bcb890099105c72f5a897d4433387944e2841cdb17
     timeout-minutes: 45
     env:
       NEKOTERM_TEST_PROFILE: ci-unit
@@ -215,7 +215,7 @@ jobs:
     name: warm-docker
     runs-on: ubuntu-latest
     container:
-      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:13fb3a85f37fdef07805c2281e948c4ad48fe7d82ca58e15a1b8a10422d93727
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:c8238aa647436ef6f03c28bcb890099105c72f5a897d4433387944e2841cdb17
     timeout-minutes: 30
     env:
       NEKOTERM_DOCKER_PROFILE: ci-test
@@ -291,7 +291,7 @@ jobs:
     name: warm-cross-windows (${{ matrix.target }})
     runs-on: ubuntu-latest
     container:
-      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-cross@sha256:3d6a2e74d83bf4a616ef935803eef9a224cc95b12e41412f69d1138ac64dc0ac
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-cross@sha256:19062bcb911e5e98d879820ead6950b47925cb85d87a4aa1bb90f071640f5f71
     timeout-minutes: 60
     strategy:
       fail-fast: false
