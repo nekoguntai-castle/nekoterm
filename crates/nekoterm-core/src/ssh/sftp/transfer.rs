@@ -1295,6 +1295,14 @@ async fn source_changed(
 /// `names` is the directory's name set when the file is one of a tree (temporary names are
 /// reserved in it). `follow_src`: the source may be reached through a link (the user named
 /// it, or the policy is Follow); otherwise a link swapped in after the listing is refused.
+fn rewind_bytes(tracker: &Tracker, n: u64) {
+    let _ = tracker.counters.bytes_done.fetch_update(
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+        |c| Some(c.saturating_sub(n)),
+    );
+}
+
 pub(crate) async fn transfer_file(
     run: &Run,
     src: &Place,
@@ -1303,28 +1311,49 @@ pub(crate) async fn transfer_file(
     names: Option<&Arc<Mutex<NameSet>>>,
     follow_src: bool,
 ) -> Result<FileOutcome, SftpError> {
+    transfer_file_counted(run, src, dst, src_info, names, follow_src)
+        .await
+        .0
+}
+
+pub(crate) async fn transfer_file_counted(
+    run: &Run,
+    src: &Place,
+    dst: &Dest,
+    src_info: &Info,
+    names: Option<&Arc<Mutex<NameSet>>>,
+    follow_src: bool,
+) -> (Result<FileOutcome, SftpError>, u64) {
     let (mut passes, mut replans) = (0, 0);
     let mut info = src_info.clone();
+    let mut counted = 0u64;
     loop {
-        match transfer_pass(run, src, dst, &info, names, follow_src).await? {
-            Pass::Done(o) => return Ok(o),
-            Pass::Again => {
+        match transfer_pass(run, src, dst, &info, names, follow_src, &mut counted).await {
+            Ok(Pass::Done(o)) => return (Ok(o), counted),
+            Ok(Pass::Again) => {
                 passes += 1;
                 if passes >= MAX_PASSES {
-                    return Err(SftpError::Conflict {
-                        path: dst.display(),
-                    });
+                    return (
+                        Err(SftpError::Conflict {
+                            path: dst.display(),
+                        }),
+                        counted,
+                    );
                 }
             }
-            Pass::Replan(i) => {
+            Ok(Pass::Replan(i)) => {
                 replans += 1;
                 if replans > MAX_REPLANS {
-                    return Err(SftpError::SourceChanged {
-                        path: src.display(),
-                    });
+                    return (
+                        Err(SftpError::SourceChanged {
+                            path: src.display(),
+                        }),
+                        counted,
+                    );
                 }
                 info = i;
             }
+            Err(e) => return (Err(e), counted),
         }
     }
 }
@@ -1336,6 +1365,7 @@ async fn transfer_pass(
     src_info: &Info,
     names: Option<&Arc<Mutex<NameSet>>>,
     follow_src: bool,
+    counted: &mut u64,
 ) -> Result<Pass, SftpError> {
     let o = &*run.opts;
     if let Err(s) = precheck(run) {
@@ -1887,8 +1917,13 @@ async fn transfer_pass(
     };
     run.temps.sweep_superseded(&sessions).await;
 
-    if start > 0 {
-        run.tracker.add_bytes(start);
+    let extra = start.saturating_sub(*counted);
+    if extra > 0 {
+        run.tracker.add_bytes(extra);
+        *counted = start;
+    } else if start < *counted {
+        rewind_bytes(&run.tracker, *counted - start);
+        *counted = start;
     }
     let (res, out) = pump(
         run,
@@ -1904,6 +1939,7 @@ async fn transfer_pass(
     )
     .await;
     let bytes_written = out.written;
+    *counted = bytes_written;
     // Whatever the outcome (done, failed, a lost connection, a pause, a cancel): the contiguous end of what
     // was acknowledged. The file may be longer (pipelined writes leave what is beyond a failed one).
     run.temps.set_acked(dst, bytes_written);
@@ -1916,6 +1952,10 @@ async fn transfer_pass(
                 close_writer(&writer).await;
                 close_reader(&reader).await;
                 let _ = run.temps.remove_partial_of(dst).await;
+                if *counted > 0 {
+                    rewind_bytes(&run.tracker, *counted);
+                    *counted = 0;
+                }
                 return Ok(Pass::Replan(i));
             }
             Err(e) => Err(e),
@@ -1930,6 +1970,10 @@ async fn transfer_pass(
                 close_writer(&writer).await;
                 close_reader(&reader).await;
                 let _ = run.temps.remove_partial_of(dst).await;
+                if *counted > 0 {
+                    rewind_bytes(&run.tracker, *counted);
+                    *counted = 0;
+                }
                 return Ok(Pass::Replan(i));
             }
             Err(SftpError::SizeMismatch {
@@ -3812,5 +3856,147 @@ mod resume_head_tests {
         assert!(!tail_matches(&src, &dst, 1000, 64 * 1024).await.unwrap());
         // Nothing there yet: nothing to compare, the copy starts from the beginning anyway.
         assert!(tail_matches(&src, &dst, 0, 0).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn pass_again_on_fin_exists_does_not_double_count_into_max_total_bytes() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let d = tempfile::tempdir().unwrap();
+            let src_path = d.path().join("src.bin");
+            let dst_dir = d.path().join("dst");
+            std::fs::create_dir(&dst_dir).unwrap();
+            let payload = vec![b'a'; 100];
+            std::fs::write(&src_path, &payload).unwrap();
+            let dst_file = dst_dir.join("out.bin");
+
+            let meta = std::fs::metadata(&src_path).unwrap();
+            let info = Info::from_meta(&meta);
+            let asks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let dst_race = dst_file.clone();
+            let raced = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let raced_cb = raced.clone();
+            let tracker = Arc::new(Tracker::new(
+                Duration::from_millis(10),
+                Box::new(move |_| {
+                    if !raced_cb.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        let _ = std::fs::write(&dst_race, b"appeared-mid-copy");
+                    }
+                }),
+            ));
+            let dst = Dest::for_place(&Place::Local(dst_file.clone()), true, &Arc::default())
+                .await
+                .unwrap();
+            struct RenameResolver(Arc<std::sync::atomic::AtomicUsize>);
+            impl ConflictResolver for RenameResolver {
+                fn resolve<'a>(
+                    &'a self,
+                    _c: &'a Conflict,
+                ) -> std::pin::Pin<
+                    Box<dyn std::future::Future<Output = ConflictDecision> + Send + 'a>,
+                > {
+                    Box::pin(async move {
+                        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        ConflictDecision {
+                            action: ConflictAction::Rename,
+                            apply_to_all: false,
+                        }
+                    })
+                }
+            }
+            let opts = Arc::new(TransferOptions {
+                conflict: ConflictPolicy::Ask,
+                resolver: Some(Arc::new(RenameResolver(asks.clone()))),
+                max_total_bytes: Some(150),
+                keep_partial_on_failure: false,
+                ..TransferOptions::default()
+            });
+            let run = Run {
+                opts,
+                ctl: ControlToken::new(),
+                tracker: tracker.clone(),
+                ask: Arc::new(tokio::sync::Mutex::new(())),
+                temps: TempFiles::new(),
+                umask: 0o022,
+                files: None,
+                fctl: FileControl::new(),
+                label: None,
+            };
+            let (res, counted) =
+                transfer_file_counted(&run, &Place::Local(src_path), &dst, &info, None, false)
+                    .await;
+            assert!(matches!(res, Ok(FileOutcome::Completed { .. })), "{res:?}");
+            assert_eq!(asks.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(counted, 100);
+            let done = tracker
+                .counters
+                .bytes_done
+                .load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(done, 100, "bytes_done must stay 100 even after Pass::Again");
+        })
+        .await
+        .expect("pass_again_on_fin_exists_does_not_double_count_into_max_total_bytes timed out");
+    }
+
+    #[tokio::test]
+    async fn pass_replan_does_not_double_count_into_max_total_bytes() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let d = tempfile::tempdir().unwrap();
+            let src_path = d.path().join("src.bin");
+            let dst_dir = d.path().join("dst");
+            std::fs::create_dir(&dst_dir).unwrap();
+            std::fs::write(&src_path, vec![b'a'; 100]).unwrap();
+            let meta = std::fs::metadata(&src_path).unwrap();
+            let info = Info::from_meta(&meta);
+
+            let src_race = src_path.clone();
+            let raced = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let raced_cb = raced.clone();
+            let tracker = Arc::new(Tracker::new(
+                Duration::from_millis(10),
+                Box::new(move |_| {
+                    if !raced_cb.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        // Change size slightly so source_changed triggers Pass::Replan.
+                        let _ = std::fs::write(&src_race, vec![b'b'; 105]);
+                    }
+                }),
+            ));
+            let dst = Dest::for_place(
+                &Place::Local(dst_dir.join("out.bin")),
+                true,
+                &Arc::default(),
+            )
+            .await
+            .unwrap();
+            let opts = Arc::new(TransferOptions {
+                conflict: ConflictPolicy::Overwrite,
+                max_total_bytes: Some(150),
+                keep_partial_on_failure: false,
+                ..TransferOptions::default()
+            });
+            let run = Run {
+                opts,
+                ctl: ControlToken::new(),
+                tracker: tracker.clone(),
+                ask: Arc::new(tokio::sync::Mutex::new(())),
+                temps: TempFiles::new(),
+                umask: 0o022,
+                files: None,
+                fctl: FileControl::new(),
+                label: None,
+            };
+            let (res, counted) =
+                transfer_file_counted(&run, &Place::Local(src_path), &dst, &info, None, false)
+                    .await;
+            assert!(matches!(res, Ok(FileOutcome::Completed { .. })), "{res:?}");
+            assert!(raced.load(std::sync::atomic::Ordering::SeqCst));
+            assert_eq!(counted, 105);
+            let done = tracker
+                .counters
+                .bytes_done
+                .load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(done, 105, "bytes_done must stay 105 after Pass::Replan");
+        })
+        .await
+        .expect("pass_replan_does_not_double_count_into_max_total_bytes timed out");
     }
 }
