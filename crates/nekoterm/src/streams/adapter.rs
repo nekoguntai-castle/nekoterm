@@ -849,7 +849,7 @@ mod input_path_tests {
         let mut r = rig(SessionState::Running, Flavour::Telnet);
         let core = r.core.clone();
         let t = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(60));
+            std::thread::sleep(Duration::from_millis(5));
             core.try_send(stream::SessionEvent::Data(Bytes::from_static(b"out")))
                 .expect("send");
         });
@@ -860,7 +860,7 @@ mod input_path_tests {
         t.join().expect("thread");
         let session = r.c.session.clone();
         let t = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(60));
+            std::thread::sleep(Duration::from_millis(5));
             session.typed(b"k");
         });
         assert_eq!(

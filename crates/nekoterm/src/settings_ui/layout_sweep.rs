@@ -153,11 +153,10 @@ fn sweep_page(
         Host { dialog }
     });
     cx.simulate_resize(size(px(win.0), px(win.1)));
-    redraw(cx);
     let dialog = host.read_with(cx, |h, _| h.dialog.clone());
     if let Some(prep) = prep {
+        cx.run_until_parked();
         dialog.update(cx, |d, _| prep(d));
-        redraw(cx);
     }
     let at = format!("{section:?} at {}x{}", win.0, win.1);
     let mut res = PageResult::default();
@@ -276,11 +275,12 @@ fn sweep_page(
         }
         res.rows = res.rows.max(drawn.len());
         res.segmented = res.segmented.max(measured_segs);
+        let step = (f32::from(pane.size.height) * 0.75).max(240.0);
         let max = dialog.read_with(cx, |d, _| f32::from(d.scroll.max_offset().height));
         if offset >= max {
             break;
         }
-        offset = (offset + 240.0).min(max);
+        offset = (offset + step).min(max);
     }
     res
 }
