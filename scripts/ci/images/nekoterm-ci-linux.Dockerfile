@@ -82,6 +82,19 @@ RUN set -eux; \
     rm -f /tmp/sccache.tar.gz; \
     sccache --version
 
+ARG NEXTEST_VERSION=0.9.152
+ARG NEXTEST_SHA256=521c5f790ed07ee69d0a88403d9d86a8c8ab27977f12fc73f22aa4e7e14a0f71
+RUN set -eux; \
+    [ "$(uname -m)" = x86_64 ]; \
+    curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 \
+      -o /tmp/nextest.tar.gz \
+      "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/cargo-nextest-${NEXTEST_VERSION}-x86_64-unknown-linux-musl.tar.gz"; \
+    echo "${NEXTEST_SHA256}  /tmp/nextest.tar.gz" | sha256sum -c -; \
+    tar --no-same-owner -xzf /tmp/nextest.tar.gz -C /usr/local/bin cargo-nextest; \
+    chmod a+rx /usr/local/bin/cargo-nextest; \
+    rm -f /tmp/nextest.tar.gz; \
+    cargo nextest --version
+
 LABEL org.opencontainers.image.title="nekoterm-ci-linux" \
-      org.opencontainers.image.description="Debian 13 CI image for NekoTerm (Rust ${RUST_VERSION}, mold, lld, sccache ${SCCACHE_VERSION}, GUI/Vulkan/D-Bus/Docker test deps)" \
+      org.opencontainers.image.description="Debian 13 CI image for NekoTerm (Rust ${RUST_VERSION}, mold, lld, sccache ${SCCACHE_VERSION}, nextest ${NEXTEST_VERSION}, GUI/Vulkan/D-Bus/Docker test deps)" \
       org.opencontainers.image.version="${RUST_VERSION}"

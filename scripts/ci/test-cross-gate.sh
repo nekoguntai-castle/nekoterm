@@ -68,5 +68,93 @@ if [ "$got" -ne 2 ]; then echo "FAIL: an empty sysroot is refused (exit $got, wa
 bash "$VERIFY" "$TMP/does-not-exist" "$TMP/none.sha256" >"$TMP/out" 2>&1; got=$?
 if [ "$got" -ne 2 ]; then echo "FAIL: a missing sysroot is refused (exit $got, wanted 2)"; fail=1; else echo "ok:   a missing sysroot is refused"; fi
 
+# Baked sysroot auto-detection, XWIN_CACHE_DIR override, and VERIFIED_SHA256 fast-path / fail-closed.
+PIN_FILE="$ROOT/scripts/ci/xwin-sysroot.sha256"
+PINNED_URL=$(sed -n 's/^url[[:space:]][[:space:]]*//p' "$PIN_FILE" | head -n1 | tr -d '[:space:]')
+PINNED_SHA=$(grep -E '^[0-9a-f]{64}[[:space:]]*$' "$PIN_FILE" | head -n1 | tr -d '[:space:]')
+BAKED="$TMP/baked"
+for a in aarch64 x86_64; do
+  mkdir -p "$BAKED/windows-msvc-sysroot/windows-msvc-sysroot/lib/$a-unknown-windows-msvc"
+  touch "$BAKED/windows-msvc-sysroot/windows-msvc-sysroot/lib/$a-unknown-windows-msvc/kernel32.lib"
+done
+mkdir -p "$BAKED/windows-msvc-sysroot/windows-msvc-sysroot/include"
+touch "$BAKED/windows-msvc-sysroot/windows-msvc-sysroot/include/windows.h" "$BAKED/windows-msvc-sysroot/windows-msvc-sysroot/include/Windows.h"
+printf '%s\n' "$PINNED_URL" >"$BAKED/windows-msvc-sysroot/DONE"
+printf '%s\n' "$PINNED_SHA" >"$BAKED/windows-msvc-sysroot/VERIFIED_SHA256"
+
+# Explicit XWIN_CACHE_DIR must still override the baked SDK and enforce the licence gate.
+env XWIN_CACHE_DIR="$TMP/override" CROSS_BAKED_XWIN_DIR="$BAKED" CROSS_GATE_ONLY=1 NEKOTERM_ACCEPT_MS_SDK_LICENSE= \
+  bash "$SCRIPT" aarch64-pc-windows-msvc >"$TMP/out" 2>&1; got=$?
+if [ "$got" -ne 2 ]; then
+  echo "FAIL: explicit XWIN_CACHE_DIR overrides baked SDK and refuses empty cache (exit $got, wanted 2)"; sed 's/^/    /' "$TMP/out"; fail=1
+else
+  echo "ok:   explicit XWIN_CACHE_DIR overrides baked SDK and enforces licence gate"
+fi
+
+# Explicitly empty XWIN_CACHE_DIR must also not auto-select the baked SDK.
+mkdir -p "$TMP/empty-xdg"
+env XWIN_CACHE_DIR="" XDG_CACHE_HOME="$TMP/empty-xdg" CROSS_BAKED_XWIN_DIR="$BAKED" CROSS_GATE_ONLY=1 NEKOTERM_ACCEPT_MS_SDK_LICENSE= \
+  bash "$SCRIPT" aarch64-pc-windows-msvc >"$TMP/out" 2>&1; got=$?
+if [ "$got" -ne 2 ]; then
+  echo "FAIL: explicitly empty XWIN_CACHE_DIR does not fall back to baked SDK (exit $got, wanted 2)"; sed 's/^/    /' "$TMP/out"; fail=1
+else
+  echo "ok:   explicitly empty XWIN_CACHE_DIR does not fall back to baked SDK"
+fi
+
+# Stub all tools ahead of PATH so we exercise the verification path without running real cargo-xwin.
+STUB_BIN="$TMP/stub-bin"; mkdir -p "$STUB_BIN"
+for t in cargo-xwin clang lld-link llvm-lib rustup; do
+  printf '#!/bin/sh\nexit 0\n' >"$STUB_BIN/$t"; chmod +x "$STUB_BIN/$t"
+done
+cat >"$STUB_BIN/cargo" <<'EOF'
+#!/bin/sh
+printf '%s\n' "${XWIN_CACHE_DIR:-}" >"${STUB_XWIN_ENV_OUT:?}"
+exit 0
+EOF
+chmod +x "$STUB_BIN/cargo"
+
+env -u XWIN_CACHE_DIR CROSS_BAKED_XWIN_DIR="$BAKED" NEKOTERM_ACCEPT_MS_SDK_LICENSE= \
+  STUB_XWIN_ENV_OUT="$TMP/cargo-xwin-env" PATH="$STUB_BIN:$PATH" \
+  bash "$SCRIPT" aarch64-pc-windows-msvc >"$TMP/out" 2>&1; got=$?
+if [ "$got" -ne 0 ] || ! grep -qF "cross-windows: using pre-verified baked Windows sysroot ($PINNED_SHA)" "$TMP/out" \
+   || [ "$(cat "$TMP/cargo-xwin-env" 2>/dev/null)" != "$BAKED" ]; then
+  echo "FAIL: baked sysroot fast-path + XWIN_CACHE_DIR export (exit $got)"; sed 's/^/    /' "$TMP/out"; fail=1
+else
+  echo "ok:   baked sysroot fast-path succeeds without hashing and exports XWIN_CACHE_DIR"
+fi
+
+# Mismatched VERIFIED_SHA256 must fail closed (falls through to verify-xwin-sysroot.sh).
+printf '0000000000000000000000000000000000000000000000000000000000000000\n' >"$BAKED/windows-msvc-sysroot/VERIFIED_SHA256"
+env -u XWIN_CACHE_DIR CROSS_BAKED_XWIN_DIR="$BAKED" NEKOTERM_ACCEPT_MS_SDK_LICENSE= \
+  STUB_XWIN_ENV_OUT="$TMP/cargo-xwin-env" PATH="$STUB_BIN:$PATH" \
+  bash "$SCRIPT" aarch64-pc-windows-msvc >"$TMP/out" 2>&1; got=$?
+if [ "$got" -ne 2 ]; then
+  echo "FAIL: mismatched VERIFIED_SHA256 fails closed (exit $got, wanted 2)"; sed 's/^/    /' "$TMP/out"; fail=1
+else
+  echo "ok:   mismatched VERIFIED_SHA256 fails closed"
+fi
+
+# Absent VERIFIED_SHA256 must fail closed.
+rm -f "$BAKED/windows-msvc-sysroot/VERIFIED_SHA256"
+env -u XWIN_CACHE_DIR CROSS_BAKED_XWIN_DIR="$BAKED" NEKOTERM_ACCEPT_MS_SDK_LICENSE= \
+  STUB_XWIN_ENV_OUT="$TMP/cargo-xwin-env" PATH="$STUB_BIN:$PATH" \
+  bash "$SCRIPT" aarch64-pc-windows-msvc >"$TMP/out" 2>&1; got=$?
+if [ "$got" -ne 2 ]; then
+  echo "FAIL: absent VERIFIED_SHA256 fails closed (exit $got, wanted 2)"; sed 's/^/    /' "$TMP/out"; fail=1
+else
+  echo "ok:   absent VERIFIED_SHA256 fails closed"
+fi
+
+# CROSS_VERIFY_SYSROOT=force must bypass the fast-path even when VERIFIED_SHA256 matches.
+printf '%s\n' "$PINNED_SHA" >"$BAKED/windows-msvc-sysroot/VERIFIED_SHA256"
+env -u XWIN_CACHE_DIR CROSS_BAKED_XWIN_DIR="$BAKED" CROSS_VERIFY_SYSROOT=force NEKOTERM_ACCEPT_MS_SDK_LICENSE= \
+  STUB_XWIN_ENV_OUT="$TMP/cargo-xwin-env" PATH="$STUB_BIN:$PATH" \
+  bash "$SCRIPT" aarch64-pc-windows-msvc >"$TMP/out" 2>&1; got=$?
+if [ "$got" -ne 2 ]; then
+  echo "FAIL: CROSS_VERIFY_SYSROOT=force bypasses fast-path (exit $got, wanted 2)"; sed 's/^/    /' "$TMP/out"; fail=1
+else
+  echo "ok:   CROSS_VERIFY_SYSROOT=force bypasses fast-path"
+fi
+
 [ "$fail" -eq 0 ] && echo "test-cross-gate: OK"
 exit "$fail"
