@@ -848,7 +848,7 @@ impl ImportExportDialog {
                         cx.notify();
                     }
                     FieldEvent::Submit => this.start_export(false, window, cx),
-                    FieldEvent::Cancel => cx.emit(AppRequest::CloseDialog),
+                    FieldEvent::Cancel => this.request_close(cx),
                 },
             ));
         }
@@ -864,7 +864,7 @@ impl ImportExportDialog {
                     this.schedule_inspect(window, cx);
                 }
                 FieldEvent::Submit => this.inspect(window, cx, false),
-                FieldEvent::Cancel => cx.emit(AppRequest::CloseDialog),
+                FieldEvent::Cancel => this.request_close(cx),
             },
         ));
         subs.push(cx.subscribe_in(
@@ -873,7 +873,7 @@ impl ImportExportDialog {
             |this, _f, ev: &FieldEvent, window, cx| match ev {
                 FieldEvent::Changed => this.options_changed(cx),
                 FieldEvent::Submit => this.start_preview(window, cx),
-                FieldEvent::Cancel => cx.emit(AppRequest::CloseDialog),
+                FieldEvent::Cancel => this.request_close(cx),
             },
         ));
         let d = ImportExportDialog {
@@ -1318,9 +1318,19 @@ impl ImportExportDialog {
             .collect()
     }
 
+    fn is_busy(&self) -> bool {
+        self.state.busy() || matches!(self.export_state, ExportState::Working)
+    }
+
+    fn request_close(&self, cx: &mut Context<Self>) {
+        if !self.is_busy() {
+            cx.emit(AppRequest::CloseDialog);
+        }
+    }
+
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if dialog_key(ev, window, cx) == Some(ModalKey::Cancel) {
-            cx.emit(AppRequest::CloseDialog);
+            self.request_close(cx);
             cx.stop_propagation();
         }
     }
@@ -1743,12 +1753,14 @@ impl Render for ImportExportDialog {
                         "import-ssh-config",
                         "Import from ~/.ssh/config...",
                         ButtonKind::Secondary,
-                        true,
+                        !self.is_busy(),
                         &p,
-                        cx.listener(|_t, _e, _w, cx| {
-                            cx.emit(AppRequest::Open(DialogKind::SshConfigImport {
-                                preselect: None,
-                            }))
+                        cx.listener(|this, _e, _w, cx| {
+                            if !this.is_busy() {
+                                cx.emit(AppRequest::Open(DialogKind::SshConfigImport {
+                                    preselect: None,
+                                }))
+                            }
                         }),
                     )),
             )
@@ -1799,9 +1811,9 @@ impl Render for ImportExportDialog {
                 "close",
                 "Close",
                 ButtonKind::Secondary,
-                true,
+                !self.is_busy(),
                 &p,
-                cx.listener(|_t, _e, _w, cx| cx.emit(AppRequest::CloseDialog)),
+                cx.listener(|this, _e, _w, cx| this.request_close(cx)),
             ))
             .into_any_element();
         div()
@@ -2284,5 +2296,79 @@ mod tests {
         assert!(e.locked, "{e:?}");
         assert!(!path.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn escape_and_close_are_ignored_while_importing_or_exporting(cx: &mut gpui::TestAppContext) {
+        use gpui::{AppContext, VisualTestContext};
+        struct Host {
+            dialog: Entity<ImportExportDialog>,
+            closes: usize,
+            _sub: Subscription,
+        }
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(self.dialog.clone())
+            }
+        }
+        let svc = Services::new(Store::open_in_memory().unwrap());
+        cx.update(|app| app.set_global(svc));
+        let (host, cx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
+            let dialog = cx.new(|cx| ImportExportDialog::new(window, cx));
+            let _sub = cx.subscribe(&dialog, |this: &mut Host, _d, ev: &AppRequest, _cx| {
+                if matches!(ev, AppRequest::CloseDialog) {
+                    this.closes += 1;
+                }
+            });
+            Host {
+                dialog,
+                closes: 0,
+                _sub,
+            }
+        });
+        cx.run_until_parked();
+        let dialog = host.read_with(cx, |h, _| h.dialog.clone());
+
+        // While Importing, Escape and request_close must be ignored.
+        cx.update(|window, app| {
+            dialog.update(app, |d, cx| {
+                d.tab = Tab::Import;
+                d.state = ImportState::Importing;
+                assert!(d.is_busy());
+                d.request_close(cx);
+                window.focus(&d.focus);
+            });
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        host.read_with(cx, |h, _| {
+            assert_eq!(h.closes, 0, "must not close while Importing");
+        });
+
+        // While ExportState::Working, Escape and request_close must also be ignored.
+        dialog.update(cx, |d, cx| {
+            d.state = ImportState::Idle;
+            d.export_state = ExportState::Working;
+            assert!(d.is_busy());
+            d.request_close(cx);
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        host.read_with(cx, |h, _| {
+            assert_eq!(h.closes, 0, "must not close while ExportState::Working");
+        });
+
+        // Once idle, Escape closes the dialog.
+        dialog.update(cx, |d, _| {
+            d.export_state = ExportState::Idle;
+            assert!(!d.is_busy());
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        host.read_with(cx, |h, _| {
+            assert_eq!(h.closes, 1, "Escape must close once idle");
+        });
     }
 }

@@ -1418,9 +1418,10 @@ impl SettingsDialog {
             }),
         );
         // An import (or another window / modal like MCP Servers) changed the settings: resync live rows.
-        subs.push(cx.observe_global::<crate::app::SettingsGlobal>(
-            |this: &mut SettingsDialog, cx| {
-                this.env_resync(cx);
+        subs.push(cx.observe_global_in::<crate::app::SettingsGlobal>(
+            window,
+            |this: &mut SettingsDialog, window, cx| {
+                this.env_resync(Some(window), cx);
                 this.sync_resync(cx);
             },
         ));
@@ -2145,7 +2146,7 @@ impl SettingsDialog {
     }
 
     /// One store call that applies `writes` in order.
-    fn write_all(&mut self, writes: Vec<Write>, cx: &mut Context<Self>) {
+    pub(super) fn write_all(&mut self, writes: Vec<Write>, cx: &mut Context<Self>) -> u64 {
         let seq = self.writes.begin();
         self.resync_gen += 1;
         with_store(
@@ -2159,8 +2160,12 @@ impl SettingsDialog {
             },
             move |this, r, cx| {
                 let (failed, snap) = match r {
-                    Some(Ok(saved)) => (false, saved),
+                    Some(Ok(saved)) => {
+                        this.json.commit_pending_baseline(seq);
+                        (false, saved)
+                    }
                     Some(Err(err)) => {
+                        this.json.drop_pending_baseline(seq);
                         let (e, current) = *err;
                         cx.emit(AppRequest::Toast(
                             ToastLevel::Error,
@@ -2171,11 +2176,15 @@ impl SettingsDialog {
                         ));
                         (true, current)
                     }
-                    None => (false, None),
+                    None => {
+                        this.json.drop_pending_baseline(seq);
+                        (false, None)
+                    }
                 };
                 this.finish_tracked_write(seq, failed, snap, cx);
             },
         );
+        seq
     }
 
     fn finish_tracked_write(
@@ -2208,11 +2217,13 @@ impl SettingsDialog {
                 } else {
                     self.apply_resync(&saved, cx);
                 }
+                self.json_on_writes_settled(true, cx);
             }
             WriteFinish::Settle(None) => {
                 if std::mem::take(&mut self.resync_deferred) {
                     self.resync_from_store(cx);
                 }
+                self.json_on_writes_settled(false, cx);
             }
             WriteFinish::Reconcile(current) => {
                 let persisted = current.unwrap_or_else(|| (*crate::app::settings(cx)).clone());
@@ -2226,6 +2237,7 @@ impl SettingsDialog {
     fn reconcile_from_persisted(&mut self, persisted: AppSettings, cx: &mut Context<Self>) {
         self.theme_apply_checks.next();
         self.s = persisted;
+        self.json.abort_pending_on_reconcile(&self.s);
         self.keymap = Keymap::from_overrides(&self.s.keybindings);
         self.kb_base = self.s.keybindings.clone();
         self.key_edit = KeyEdit::Idle;
@@ -2744,6 +2756,7 @@ impl SettingsDialog {
                     if !d.theme_op.begin() {
                         return;
                     }
+                    let deleted_id = id.clone();
                     with_store(
                         cx,
                         move |svc| {
@@ -2752,12 +2765,9 @@ impl SettingsDialog {
                                 .map(|_| String::new())
                                 .map_err(|e| crate::app::describe_store_error(&e))
                         },
-                        |this, r, cx| {
+                        move |this, r, cx| {
                             if matches!(r, Some(Ok(_))) {
-                                this.preview_theme(
-                                    nekoterm_store::theme::DEFAULT_DARK_ID.to_string(),
-                                    cx,
-                                );
+                                this.on_theme_deleted(&deleted_id, cx);
                             }
                             this.theme_op_done(r, "Theme deleted.", false, cx)
                         },
@@ -2765,6 +2775,23 @@ impl SettingsDialog {
                 });
             }),
         })));
+    }
+
+    fn on_theme_deleted(&mut self, deleted_id: &str, cx: &mut Context<Self>) {
+        if self.s.theme_id == deleted_id {
+            let deleted_for_store = deleted_id.to_string();
+            self.queue(
+                "theme_id",
+                move |s| {
+                    if s.theme_id == deleted_for_store {
+                        s.theme_id = nekoterm_store::theme::DEFAULT_DARK_ID.to_string();
+                    }
+                },
+                cx,
+            );
+            self.flush(cx);
+        }
+        self.preview_theme(nekoterm_store::theme::DEFAULT_DARK_ID.to_string(), cx);
     }
 
     fn theme_op_done(
@@ -2953,22 +2980,47 @@ impl SettingsDialog {
 
     fn replace_conflict(&mut self, cx: &mut Context<Self>) {
         if let KeyEdit::Conflict(c) = std::mem::take(&mut self.key_edit) {
-            if let Err(e) = self.keymap.unbind(&c.other) {
+            let mut staged = self.keymap.clone();
+            if let Err(e) = staged.unbind(&c.other) {
                 // The other action must keep its shortcut (settings, palette): keep the old binding.
                 self.key_msg = Some(e.to_string());
                 cx.notify();
                 return;
             }
             let action_title = self.action_title(&c.action);
-            let other_title = self.action_title(&c.other);
-            match self.keymap.rebind_confirmed(&c.action, &c.chord) {
-                Ok(_) => {
-                    self.key_msg = Some(format!(
-                        "\"{action_title}\" now uses it; \"{other_title}\" is unbound."
-                    ));
-                    self.persist_keymap(Some((&c.action, &c.chord)), cx);
+            let mut unbound_actions = std::collections::HashSet::from([c.other.clone()]);
+            let mut unbound_titles = vec![self.action_title(&c.other)];
+            loop {
+                match staged.rebind_confirmed(&c.action, &c.chord) {
+                    Ok(_) => {
+                        self.keymap = staged;
+                        let unbound_msg = unbound_titles
+                            .into_iter()
+                            .map(|t| format!("\"{t}\""))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        self.key_msg = Some(format!(
+                            "\"{action_title}\" now uses it; {unbound_msg} is unbound."
+                        ));
+                        self.persist_keymap(Some((&c.action, &c.chord)), cx);
+                        break;
+                    }
+                    Err(BindError::Conflict(next_other)) => {
+                        if !unbound_actions.insert(next_other.clone()) {
+                            self.key_msg = Some(BindError::Conflict(next_other).to_string());
+                            break;
+                        }
+                        if let Err(e) = staged.unbind(&next_other) {
+                            self.key_msg = Some(e.to_string());
+                            break;
+                        }
+                        unbound_titles.push(self.action_title(&next_other));
+                    }
+                    Err(e) => {
+                        self.key_msg = Some(e.to_string());
+                        break;
+                    }
                 }
-                Err(e) => self.key_msg = Some(e.to_string()),
             }
         }
         cx.notify();
@@ -3091,9 +3143,41 @@ impl SettingsDialog {
         ))
     }
 
+    fn set_toolbar_position(
+        &mut self,
+        position: nekoterm_store::toolbar::ToolbarPosition,
+        cx: &mut Context<Self>,
+    ) {
+        self.queue(
+            "toolbar.position",
+            move |s| {
+                let mut c = nekoterm_store::toolbar::load_from_settings(s);
+                c.position = position;
+                nekoterm_store::toolbar::save_to_settings(s, &c);
+            },
+            cx,
+        );
+    }
+
+    fn set_toolbar_label_mode(
+        &mut self,
+        label_mode: nekoterm_store::toolbar::ToolbarLabelMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.queue(
+            "toolbar.label_mode",
+            move |s| {
+                let mut c = nekoterm_store::toolbar::load_from_settings(s);
+                c.label_mode = label_mode;
+                nekoterm_store::toolbar::save_to_settings(s, &c);
+            },
+            cx,
+        );
+    }
+
     fn toolbar_row(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         use nekoterm_store::toolbar::{
-            SETTING_KEY, ToolbarLabelMode, ToolbarPosition, load_from_settings, save_to_settings,
+            SETTING_KEY, ToolbarLabelMode, ToolbarPosition, load_from_settings,
         };
         let cfg = load_from_settings(&self.s);
         let pos_segs = vec![
@@ -3103,15 +3187,7 @@ impl SettingsDialog {
                 cfg.position == ToolbarPosition::Hidden,
                 p,
                 cx.listener(|this, _e, _w, cx| {
-                    this.queue(
-                        SETTING_KEY,
-                        |s| {
-                            let mut c = load_from_settings(s);
-                            c.position = ToolbarPosition::Hidden;
-                            save_to_settings(s, &c);
-                        },
-                        cx,
-                    );
+                    this.set_toolbar_position(ToolbarPosition::Hidden, cx);
                 }),
             ),
             segment(
@@ -3120,15 +3196,7 @@ impl SettingsDialog {
                 cfg.position == ToolbarPosition::Top,
                 p,
                 cx.listener(|this, _e, _w, cx| {
-                    this.queue(
-                        SETTING_KEY,
-                        |s| {
-                            let mut c = load_from_settings(s);
-                            c.position = ToolbarPosition::Top;
-                            save_to_settings(s, &c);
-                        },
-                        cx,
-                    );
+                    this.set_toolbar_position(ToolbarPosition::Top, cx);
                 }),
             ),
         ];
@@ -3139,15 +3207,7 @@ impl SettingsDialog {
                 cfg.label_mode == ToolbarLabelMode::Icons,
                 p,
                 cx.listener(|this, _e, _w, cx| {
-                    this.queue(
-                        SETTING_KEY,
-                        |s| {
-                            let mut c = load_from_settings(s);
-                            c.label_mode = ToolbarLabelMode::Icons;
-                            save_to_settings(s, &c);
-                        },
-                        cx,
-                    );
+                    this.set_toolbar_label_mode(ToolbarLabelMode::Icons, cx);
                 }),
             ),
             segment(
@@ -3156,15 +3216,7 @@ impl SettingsDialog {
                 cfg.label_mode == ToolbarLabelMode::IconsAndLabels,
                 p,
                 cx.listener(|this, _e, _w, cx| {
-                    this.queue(
-                        SETTING_KEY,
-                        |s| {
-                            let mut c = load_from_settings(s);
-                            c.label_mode = ToolbarLabelMode::IconsAndLabels;
-                            save_to_settings(s, &c);
-                        },
-                        cx,
-                    );
+                    this.set_toolbar_label_mode(ToolbarLabelMode::IconsAndLabels, cx);
                 }),
             ),
             segment(
@@ -3173,15 +3225,7 @@ impl SettingsDialog {
                 cfg.label_mode == ToolbarLabelMode::Labels,
                 p,
                 cx.listener(|this, _e, _w, cx| {
-                    this.queue(
-                        SETTING_KEY,
-                        |s| {
-                            let mut c = load_from_settings(s);
-                            c.label_mode = ToolbarLabelMode::Labels;
-                            save_to_settings(s, &c);
-                        },
-                        cx,
-                    );
+                    this.set_toolbar_label_mode(ToolbarLabelMode::Labels, cx);
                 }),
             ),
         ];
@@ -5211,7 +5255,13 @@ impl SettingsDialog {
                 );
             list = list.child(crate::ui::widgets::focus_ring_edge(row, p));
         }
-        let shown = themes.iter().find(|t| t.id == self.pick.chosen()).cloned();
+        let shown = (!themes.is_empty())
+            .then(|| crate::appearance::find_theme(&themes, self.pick.chosen()).clone());
+        if let Some(ref t) = shown
+            && t.id != self.pick.chosen()
+        {
+            self.pick.follow(&t.id);
+        }
         self.te_sync(shown.as_ref(), cx);
         let cur = shown.map(|t| self.te_shown(t));
         let mut right = div().flex().flex_col().flex_1().min_w(px(0.0)).gap(px(8.0));
@@ -5315,32 +5365,6 @@ impl SettingsDialog {
                 right = right.child(editor);
             }
             right = right
-                .child(section_title("Import", p))
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(6.0))
-                        .child(div().flex_1().child(self.import_path.clone()))
-                        .child(button(
-                            "theme-browse",
-                            "Browse...",
-                            ButtonKind::Secondary,
-                            true,
-                            p,
-                            cx.listener(|this, _e, _w, cx| this.browse_import(cx)),
-                        ))
-                        .child(button(
-                            "theme-import",
-                            "Import",
-                            ButtonKind::Secondary,
-                            true,
-                            p,
-                            cx.listener(|this, _e, _w, cx| {
-                                let p = this.import_path.read(cx).text().trim().to_string();
-                                this.import_from(p.into(), cx);
-                            }),
-                        )),
-                )
                 .child(section_title("Export the selected theme", p))
                 .child(
                     div()
@@ -5370,6 +5394,31 @@ impl SettingsDialog {
                         )),
                 );
         }
+        right = right.child(section_title("Import", p)).child(
+            div()
+                .flex()
+                .gap(px(6.0))
+                .child(div().flex_1().child(self.import_path.clone()))
+                .child(button(
+                    "theme-browse",
+                    "Browse...",
+                    ButtonKind::Secondary,
+                    true,
+                    p,
+                    cx.listener(|this, _e, _w, cx| this.browse_import(cx)),
+                ))
+                .child(button(
+                    "theme-import",
+                    "Import",
+                    ButtonKind::Secondary,
+                    true,
+                    p,
+                    cx.listener(|this, _e, _w, cx| {
+                        let p = this.import_path.read(cx).text().trim().to_string();
+                        this.import_from(p.into(), cx);
+                    }),
+                )),
+        );
         if let Some((ok, m)) = &self.themes_msg {
             right = right.child(message(m.clone(), if *ok { p.ok } else { p.danger }));
         }
@@ -6781,5 +6830,161 @@ mod merge_tests {
             .insert("open_bookmark:id=ext".into(), "ctrl-alt-k".into());
         super::clear_all_keybindings(&mut s);
         assert!(s.keybindings.is_empty());
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn toolbar_position_and_label_mode_queued_together_both_persist(cx: &mut gpui::TestAppContext) {
+        use super::{SettingsDialog, SettingsSection};
+        use gpui::{VisualTestContext, px, size};
+        use nekoterm_store::toolbar::{ToolbarLabelMode, ToolbarPosition, load_from_settings};
+
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let svc = crate::app::Services::new(store);
+        cx.update(|app| app.set_global(svc.clone()));
+
+        let (dialog, cx): (_, &mut VisualTestContext) = cx
+            .add_window_view(|window, cx| SettingsDialog::new(SettingsSection::Window, window, cx));
+        cx.simulate_resize(size(px(1000.0), px(640.0)));
+        cx.run_until_parked();
+
+        dialog.update(cx, |d, cx| {
+            d.set_toolbar_position(ToolbarPosition::Top, cx);
+            d.set_toolbar_label_mode(ToolbarLabelMode::Labels, cx);
+            assert!(d.pending.contains_key("toolbar.position"));
+            assert!(d.pending.contains_key("toolbar.label_mode"));
+            d.flush(cx);
+        });
+        cx.run_until_parked();
+
+        let saved = svc.store().settings().unwrap();
+        let cfg = load_from_settings(&saved);
+        assert_eq!(cfg.position, ToolbarPosition::Top);
+        assert_eq!(cfg.label_mode, ToolbarLabelMode::Labels);
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn replace_conflict_is_atomic_on_essential_second_conflict_and_multiway_non_essential(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::{KeyEdit, PendingConflict, SettingsDialog, SettingsSection};
+        use crate::actions::{Action, Keymap};
+        use gpui::{VisualTestContext, px, size};
+
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let svc = crate::app::Services::new(store);
+        cx.update(|app| app.set_global(svc));
+
+        let (dialog, cx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
+            SettingsDialog::new(SettingsSection::Keybindings, window, cx)
+        });
+        cx.simulate_resize(size(px(1000.0), px(640.0)));
+        cx.run_until_parked();
+
+        // Case 1: two-way conflict where the second conflicting action is essential (Settings) -> must NOT unbind first action!
+        dialog.update(cx, |d, cx| {
+            let essential_chord = Keymap::from_overrides(&BTreeMap::new())
+                .chords(&Action::Settings)
+                .first()
+                .expect("Settings default chord")
+                .to_string_canonical();
+            let mut overrides = BTreeMap::new();
+            overrides.insert(Action::ToggleSidebar.text(), essential_chord.clone());
+            d.keymap = Keymap::from_overrides(&overrides);
+            let before = d.keymap.overrides();
+            d.key_edit = KeyEdit::Conflict(PendingConflict {
+                action: Action::CloseTab,
+                chord: essential_chord,
+                other: Action::ToggleSidebar,
+            });
+            d.replace_conflict(cx);
+            assert_eq!(
+                d.keymap.overrides(),
+                before,
+                "failing on second essential conflict must leave self.keymap completely untouched"
+            );
+            assert!(d.key_msg.is_some());
+        });
+
+        // Case 2: two-way conflict where both conflicting actions are non-essential -> both unbound atomically!
+        dialog.update(cx, |d, cx| {
+            let mut overrides = BTreeMap::new();
+            overrides.insert(Action::ToggleSidebar.text(), "alt-7".into());
+            overrides.insert(Action::FocusSidebar.text(), "alt-7".into());
+            d.keymap = Keymap::from_overrides(&overrides);
+            d.key_edit = KeyEdit::Conflict(PendingConflict {
+                action: Action::FocusSearch,
+                chord: "alt-7".into(),
+                other: Action::ToggleSidebar,
+            });
+            d.replace_conflict(cx);
+            assert!(d.keymap.chords(&Action::ToggleSidebar).is_empty());
+            assert!(d.keymap.chords(&Action::FocusSidebar).is_empty());
+            assert_eq!(d.keymap.chords(&Action::FocusSearch).len(), 1);
+        });
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn deleting_active_theme_resets_saved_theme_id_and_render_themes_never_blanks(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::{SettingsDialog, SettingsSection};
+        use gpui::{VisualTestContext, px, size};
+        use nekoterm_store::theme::{DEFAULT_DARK_ID, builtin_themes};
+
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let custom = store
+            .duplicate_theme(DEFAULT_DARK_ID, "Custom Active")
+            .unwrap();
+        store
+            .update_settings(|s| s.theme_id = custom.id.clone())
+            .unwrap();
+        let all_themes = store.list_themes().unwrap();
+        let saved = store.settings().unwrap();
+        let svc = crate::app::Services::new(store);
+        cx.update(|app| {
+            app.set_global(svc.clone());
+            app.set_global(crate::app::SettingsGlobal(std::sync::Arc::new(saved)));
+            app.set_global(crate::app::ThemesGlobal(std::sync::Arc::new(all_themes)));
+        });
+
+        let (dialog, cx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
+            SettingsDialog::new(SettingsSection::Appearance, window, cx)
+        });
+        cx.simulate_resize(size(px(1000.0), px(640.0)));
+        cx.run_until_parked();
+
+        // Simulate deleting the active custom theme from ThemesGlobal before pick updates:
+        // render_themes must fall back via find_theme and follow the fallback id.
+        cx.update(|_, app| {
+            app.set_global(crate::app::ThemesGlobal(std::sync::Arc::new(
+                builtin_themes(),
+            )));
+        });
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        dialog.read_with(cx, |d, _| {
+            assert_eq!(d.pick.chosen(), DEFAULT_DARK_ID);
+        });
+
+        // Also verify delete_selected's callback resets active s.theme_id in store to DEFAULT_DARK_ID.
+        let custom2 = svc
+            .store()
+            .duplicate_theme(DEFAULT_DARK_ID, "Custom Active 2")
+            .unwrap();
+        svc.store()
+            .update_settings(|s| s.theme_id = custom2.id.clone())
+            .unwrap();
+        dialog.update(cx, |d, cx| {
+            d.s.theme_id = custom2.id.clone();
+            d.on_theme_deleted(&custom2.id, cx);
+            assert_eq!(d.s.theme_id, DEFAULT_DARK_ID);
+            assert_eq!(d.pick.chosen(), DEFAULT_DARK_ID);
+        });
+        cx.run_until_parked();
+        assert_eq!(svc.store().settings().unwrap().theme_id, DEFAULT_DARK_ID);
     }
 }
