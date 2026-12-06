@@ -100,6 +100,8 @@ pub struct FindBar {
     scan_task: Option<gpui::Task<()>>,
     /// Show the current match when the running search ends.
     scroll_after: bool,
+    /// Deferred step requested while a search scan is still running.
+    pending_step: Option<bool>,
     /// The rows were renumbered (a resize, a new session): search again after a pause.
     pub(super) needs_search: bool,
     /// The height the bar was laid out at, last frame (0 before its first frame): a narrow pane
@@ -169,6 +171,7 @@ impl TerminalView {
             debounce: None,
             scan_task: None,
             scroll_after: false,
+            pending_step: None,
             needs_search: false,
             bar_h: Default::default(),
         });
@@ -204,6 +207,7 @@ impl TerminalView {
     fn find_query_changed(&mut self, cx: &mut Context<Self>) {
         let Some(f) = self.find.as_mut() else { return };
         let text = f.field.read(cx).text().to_string();
+        f.pending_step = None;
         f.finder.set_query(&text);
         // Typing is not a search per key: one starts when the typing pauses.
         self.find_debounced(true, cx);
@@ -240,6 +244,7 @@ impl TerminalView {
         f.debounce = None;
         f.refresh_task = None;
         f.scan_task = None;
+        f.pending_step = None;
         f.scroll_after = scroll;
         f.seen_bytes = t.shared.bytes.load(Ordering::Relaxed);
         f.finder.prepare();
@@ -280,8 +285,27 @@ impl TerminalView {
             return true;
         }
         f.scan_task = None;
-        if f.scroll_after {
+        let pending_step = f.pending_step.take();
+        let bytes_changed =
+            !f.finder.query().is_empty() && t.shared.bytes.load(Ordering::Relaxed) != f.seen_bytes;
+        let need_followup = f.needs_search || bytes_changed;
+        let mut scrolled = false;
+        if let Some(forward) = pending_step {
+            let step = if forward {
+                f.finder.next()
+            } else {
+                f.finder.previous()
+            };
+            if step != Step::None {
+                self.find_scroll_to_current(cx);
+                scrolled = true;
+            }
+        }
+        if !scrolled && self.find.as_ref().is_some_and(|f| f.scroll_after) {
             self.find_scroll_to_current(cx);
+        }
+        if need_followup {
+            self.find_follow_output(cx);
         }
         cx.notify();
         false
@@ -299,7 +323,7 @@ impl TerminalView {
         };
         let Some(f) = self.find.as_mut() else { return };
         if f.finder.query().is_empty()
-            || bytes == f.seen_bytes
+            || (bytes == f.seen_bytes && !f.needs_search)
             || f.finder.is_scanning()
             || f.finder.is_stale()
             || f.debounce.is_some()
@@ -329,6 +353,10 @@ impl TerminalView {
     pub(super) fn find_mark_stale(&mut self) {
         if let Some(f) = self.find.as_mut() {
             f.needs_search = true;
+            f.scan_task = None;
+            f.refresh_task = None;
+            f.pending_step = None;
+            f.finder.abort_scan();
             f.finder.invalidate_incremental();
         }
     }
@@ -362,11 +390,20 @@ impl TerminalView {
 
     /// Go to the next or previous match and show it.
     pub(super) fn find_step(&mut self, forward: bool, cx: &mut Context<Self>) {
-        // A query typed a moment ago is searched now, not after the pause.
-        if self.find.as_ref().is_some_and(|f| f.finder.is_stale()) {
+        // A query typed a moment ago or marked stale is searched now, not after the pause.
+        if self
+            .find
+            .as_ref()
+            .is_some_and(|f| f.finder.is_stale() || f.needs_search)
+        {
             self.find_start(false, cx);
         }
         let Some(f) = self.find.as_mut() else { return };
+        if f.finder.is_scanning() {
+            f.pending_step = Some(forward);
+            cx.notify();
+            return;
+        }
         let step = if forward {
             f.finder.next()
         } else {
@@ -681,5 +718,166 @@ mod tests {
             7,
             "three lines laid out"
         );
+    }
+
+    #[cfg(not(windows))]
+    struct TestHost {
+        view: Entity<TerminalView>,
+    }
+
+    #[cfg(not(windows))]
+    impl Render for TestHost {
+        fn render(
+            &mut self,
+            _w: &mut gpui::Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            div().size_full().child(self.view.clone())
+        }
+    }
+
+    #[cfg(not(windows))]
+    struct DummySession;
+    #[cfg(not(windows))]
+    impl crate::session::Session for DummySession {
+        fn write(&self, _data: &[u8]) {}
+        fn resize(&self, _cols: u16, _rows: u16) {}
+        fn close(&self) {}
+    }
+
+    #[cfg(not(windows))]
+    struct ChannelEvents(std::sync::mpsc::Receiver<crate::session::SessionEvent>);
+    #[cfg(not(windows))]
+    impl crate::session::EventSource for ChannelEvents {
+        fn recv(&mut self) -> Option<crate::session::SessionEvent> {
+            self.0.recv().ok()
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn spawn_find_view(
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        Entity<TerminalView>,
+        std::sync::mpsc::Sender<crate::session::SessionEvent>,
+        &mut gpui::VisualTestContext,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let view = cx.update(|app| {
+            app.new(|cx| {
+                TerminalView::from_connected_with(
+                    TermSettings::default(),
+                    std::sync::Arc::new(crate::theme::Theme::default()),
+                    "find-test".into(),
+                    crate::session::Connected {
+                        session: std::sync::Arc::new(DummySession),
+                        events: Box::new(ChannelEvents(rx)),
+                    },
+                    None,
+                    40,
+                    6,
+                    cx,
+                )
+            })
+        });
+        let v2 = view.clone();
+        let (_, vcx) = cx.add_window_view(move |_, _| TestHost { view: v2 });
+        (view, tx, vcx)
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn find_mark_stale_cancels_scan_and_step_defers_while_scanning(cx: &mut gpui::TestAppContext) {
+        let (view, tx, vcx) = spawn_find_view(cx);
+        let mut payload = String::new();
+        for i in 0..60 {
+            payload.push_str(&format!("alpha beta {i}\r\n"));
+        }
+        tx.send(crate::session::SessionEvent::Output(bytes::Bytes::from(
+            payload,
+        )))
+        .expect("send");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, app| {
+            view.read(app)
+                .terminal()
+                .is_some_and(|t| t.shared.bytes.load(Ordering::Relaxed) == 0)
+        }) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        vcx.update(|window, app| {
+            view.update(app, |v, cx| {
+                v.open_find(window, cx);
+                let f = v.find.as_mut().expect("find bar");
+                f.finder.set_query("alpha");
+                v.find_start(false, cx);
+            });
+        });
+
+        // Simulate an in-flight scan by injecting a fresh multi-step scan state and calling find_step.
+        vcx.update(|_, app| {
+            view.update(app, |v, cx| {
+                let anchor = {
+                    let t = v.lifecycle.terminal().expect("term").term.lock();
+                    find::viewport_anchor(&t)
+                };
+                let f = v.find.as_mut().expect("find bar");
+                let before_idx = f.finder.current_index();
+                assert!(before_idx.is_some());
+                // Switch query to "beta", begin a scan without finishing, then step.
+                f.finder.set_query("beta");
+                f.finder.prepare();
+                f.finder.begin(anchor);
+                assert!(f.finder.is_scanning());
+                // Step while scanning must record pending_step rather than stepping old "alpha" matches.
+                v.find_step(false, cx);
+                let f = v.find.as_ref().expect("find bar");
+                assert_eq!(f.pending_step, Some(false));
+                assert_eq!(f.finder.current_index(), before_idx);
+
+                // Finishing the slice executes the deferred step on "beta" matches.
+                assert!(!v.find_slice(cx));
+                let f = v.find.as_ref().expect("find bar");
+                assert_eq!(f.pending_step, None);
+                assert!(f.finder.current().is_some());
+            });
+        });
+
+        // Verify find_mark_stale aborts scan + clears tasks, and find_slice detects mid-scan bytes.
+        vcx.update(|_, app| {
+            view.update(app, |v, cx| {
+                let anchor = {
+                    let t = v.lifecycle.terminal().expect("term").term.lock();
+                    find::viewport_anchor(&t)
+                };
+                let f = v.find.as_mut().expect("find bar");
+                f.finder.begin(anchor);
+                f.scan_task = Some(cx.spawn(async move |_, _| {}));
+                f.refresh_task = Some(cx.spawn(async move |_, _| {}));
+                assert!(f.finder.is_scanning());
+                v.find_mark_stale();
+                let f = v.find.as_ref().expect("find bar");
+                assert!(!f.finder.is_scanning());
+                assert!(f.scan_task.is_none());
+                assert!(f.refresh_task.is_none());
+                assert!(f.needs_search);
+
+                // Now simulate output arriving during scan: seen_bytes < shared.bytes triggers follow-up.
+                v.find_start(false, cx);
+                let shared = v.lifecycle.terminal().expect("term").shared.clone();
+                shared.bytes.fetch_add(10, Ordering::Relaxed);
+                let f = v.find.as_mut().expect("find bar");
+                f.finder.begin(anchor);
+                assert!(!v.find_slice(cx));
+                let f = v.find.as_ref().expect("find bar");
+                assert!(
+                    f.refresh_task.is_some()
+                        || f.seen_bytes == shared.bytes.load(Ordering::Relaxed),
+                    "find_slice must schedule or run follow-up search when bytes arrived mid-scan"
+                );
+            });
+        });
     }
 }
