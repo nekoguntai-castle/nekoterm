@@ -86,28 +86,42 @@ Forgejo Actions (`.forgejo/workflows/ci.yml`) runs on pull requests, pushes to m
 branches (`forgejo-mq/**`, covering both single-PR and batched `forgejo-mq/batch/<id>` branches),
 a nightly `schedule` on `main`, and manual `workflow_dispatch`. A
 `changes` job runs `scripts/ci/classify-changes.sh` (with `CI_APPLY_EVENT_POLICY=1`) on pull
-requests and `forgejo-mq/**` pushes so only the jobs affected by the changed paths run (nightly
-schedules and manual runs always run the full suite): `lint`
-(format check and clippy), `build` (GUI binary compiled under `[profile.ci-test]` with
-dependencies at `-O2` and workspace crates at `-O1`, and, when `e2e` runs, the UI-free
-`crates/nekoterm-seed` `nekoterm-seed-tests` helper for `selftest` and `e2e`, whose
-`nekoterm-core` feature set is kept aligned with `crates/nekoterm/Cargo.toml` by
-`scripts/ci/test-seed-features-match.sh`), `build-update-hooks` (runs in parallel whenever
-`rust_test` or `e2e (gui)` runs: executes `scripts/test-update-hooks.sh` in `target-update-hooks/`
-under the `trixie-update-hooks-v7-` cache, builds `nekoterm --features update-test-hooks` with
-the `--version` `"update test hooks"` control check under `[profile.ci-test]`, and uploads
-`nekoterm-update-hooks-bin` when `e2e (gui)` will run), `test` (compiles
-workspace tests once under `[profile.ci-unit]` — inheriting `[profile.ci-test]` with `nekoterm` at
-`-O0` while `nekoterm-core`/`nekoterm-store` stay at `-O1` and third-party dependencies stay at
-`-O2` — then runs compiled test binaries in parallel via
-`scripts/ci/run-test-bins-parallel.sh`, doctests, and `scripts/ci/check-no-test-hooks.sh --check-features`
-to verify via `cargo metadata` that default workspace features never enable `test-hooks` or
-`update-test-hooks`), `cross-windows`
-(compile and clippy for both Windows targets from Linux, see [windows-arm64.md](windows-arm64.md)),
-`selftest` (headless GUI under Xvfb + lavapipe, uploads `result.json` and the screenshot),
-`docker` (container runtime check; runs the SSH, telnet and in-band integration tests),
-`e2e` (`ssh-1`, `ssh-2`, `mixed`), and `e2e (gui)` (dedicated `e2e-gui` job for `scripts/e2e*.sh`,
-below). Caching jobs use two-level cache keys (dependency/toolchain/`third_party` hash plus a
+requests and `forgejo-mq/**` pushes so only the jobs and E2E groups affected by the changed paths
+run (including conservative subsystem-to-E2E targeting for isolated modules under
+`crates/nekoterm/src/`, `crates/nekoterm-report/`, and `crates/nekoterm-ipc/`, while shared UI
+files and unknown paths fail safe to all 4 E2E groups; nightly schedules and manual runs always run
+the full suite):
+- `lint`: format check and clippy (`--workspace --all-targets -- -D warnings`).
+- `build`: builds `libnekoterm` + `nekoterm` (`--features update-test-hooks` under
+  `[profile.ci-test]`, with dependencies at `-O2`, workspace crates at `-O1`, and `NEKOTERM_GIT_COMMIT`
+  pinned to a sentinel in CI so WebDAV `sccache` caches `libnekoterm` across commits), runs
+  `scripts/test-update-hooks.sh` in the same target dir, stages `nekoterm-update-fixture`, and
+  builds the UI-free `crates/nekoterm-seed` `nekoterm-seed-tests` helper (whose `nekoterm-core`
+  feature set is kept aligned with `crates/nekoterm/Cargo.toml` by
+  `scripts/ci/test-seed-features-match.sh`). Non-update E2E scripts have all
+  `NEKOTERM_UPDATE_TEST_*` variables unset by `scripts/ci/e2e-run.sh`.
+- `test`: compiles and runs workspace unit/integration tests under `[profile.ci-unit]` — inheriting
+  `[profile.ci-test]` so `nekoterm-core`, `nekoterm-store`, `nekoterm-report`,
+  `nekoterm-term-core`, `nekoterm-ipc`, and `nekoterm-ui` compile at `-O1` and third-party
+  dependencies stay at `-O2`, while only `nekoterm` itself compiles at `-O0`. Auto-detects
+  `cargo-nextest` (`.config/nextest.toml`, `[profile.ci]`) when installed in the container image,
+  falling back transparently to `scripts/ci/run-test-bins-parallel.sh` (which prioritizes `nekoterm`
+  first), then runs workspace doctests and `scripts/ci/check-no-test-hooks.sh --check-features`.
+- `cross-windows`: a 2-job parallel matrix (`aarch64-pc-windows-msvc`, `x86_64-pc-windows-msvc`)
+  running `scripts/ci/cross-windows.sh --target <triple>` (compile and clippy for Windows from
+  Linux, see [windows-arm64.md](windows-arm64.md)). Auto-uses `/opt/xwin-sdk` (skipping the
+  `xwin-sdk` cache restore/save) when baked into `nekoterm-ci-cross` and uses WebDAV `sccache`
+  (`setup-ci-build-env.sh --linker=none`) when `sccache` is installed in the image.
+- `selftest`: headless GUI under Xvfb + lavapipe, uploads `result.json` and the screenshot.
+- `docker`: container runtime check under `NEKOTERM_DOCKER_PROFILE=ci-test` (sharing WebDAV
+  `sccache` objects with `build`); prebuilds `nekoterm-core` once and runs the SSH (5 parallel
+  binaries), telnet, and in-band (parallel `inband_suite` + `inband_interop` with per-variant
+  XMODEM tests) suites concurrently.
+- `e2e` (`ssh-1`, `ssh-2`, `mixed`) and `e2e (gui)`: headless GUI scripts under Xvfb + lavapipe
+  with `LP_NUM_THREADS=2` and event-driven `test-hooks` readiness/SSH markers (`E2E_READY`,
+  `E2E_EVENT`) replacing blind sleeps.
+
+Caching jobs use two-level cache keys (dependency/toolchain/`third_party` hash plus a
 second-level hash of `crates/nekoterm-core` and `crates/nekoterm-store`, or `crates/nekoterm-core`
 only for `docker`), restore caches with `actions/cache/restore`, prune final executables and
 throwaway output dirs with `scripts/ci/prune-target-cache.sh` (keeping libraries, metadata,
@@ -120,21 +134,21 @@ nightly `schedule` and manual `workflow_dispatch`. (`labeled` events remain omit
 `on.pull_request` so `forgejo-mq`'s `mq/*` label updates do not re-trigger PR runs.) The toolchain is pinned in `rust-toolchain.toml`; helper scripts
 live in `scripts/ci/`, including `scripts/ci/restore-third-party-mtime.sh`, a two-phase helper
 (`restore` before Cargo, `stamp` after Cargo succeeds) that restores fixed past mtimes
-(`2020-01-01T00:00:00Z`) on unchanged `third_party/*` crates as well as `crates/nekoterm-store` and
-`crates/nekoterm-core` when the target cache's tree stamp matches so Cargo skips rebuilding
+(`2020-01-01T00:00:00Z`) on unchanged `third_party/*` crates and self-contained internal crates
+(`nekoterm-store`, `nekoterm-core`, `nekoterm-report`, `nekoterm-term-core`, `nekoterm-ipc`,
+`nekoterm-ui`, plus independent `tests/` stamps) when the target cache's tree stamp matches so Cargo skips rebuilding
 unchanged dependencies after checkout, and `scripts/ci/setup-ci-build-env.sh`, which configures
 each Linux Rust build job:
-- **Fast linker selection** (`--linker=fast`): selects `mold` (`-C link-arg=-fuse-ld=mold`) automatically once the rebuilt `nekoterm-ci-linux` image is published, falling back to `lld` (`-C link-arg=-fuse-ld=lld`) when `mold` is not installed (`lint` uses `--linker=none`). Note: the follow-up PR that pins the rebuilt `nekoterm-ci-linux` image digest with `mold` must bump the 4 linker-using cache key versions (`build`, `update-hooks`, `test`, `ssh`) in lockstep in both `.forgejo/workflows/ci.yml` and `.forgejo/workflows/cache-warm.yml`, because Cargo hashes `RUSTFLAGS` into dependency fingerprints and an unbumped exact hit on old `lld` caches would recompile dependencies on every PR without re-saving.
+- **Fast linker selection** (`--linker=fast`): selects `mold` (`-C link-arg=-fuse-ld=mold`) automatically when installed, falling back to `lld` (`-C link-arg=-fuse-ld=lld`) when `mold` is not installed (`lint` and `cross-windows` use `--linker=none`).
 - **Optional shared `sccache` WebDAV cache**: when `vars.SCCACHE_WEBDAV_ENDPOINT` is configured (with optional `secrets.SCCACHE_WEBDAV_USERNAME` and `secrets.SCCACHE_WEBDAV_PASSWORD`, scoped only to the `Configure CI build environment` step so subsequent build/test processes never receive the credentials) and `sccache` is installed in the image, starts the `sccache` server and exports `RUSTC_WRAPPER=sccache`, `SCCACHE_IDLE_TIMEOUT=0`, and `SCCACHE_IGNORE_SERVER_IO_ERROR=1` (never writing credentials to `$GITHUB_ENV` or logs), stopping the server and printing hit-rate stats via `sccache --stop-server` at job end. If the endpoint is unset, `sccache` is absent, or `sccache --start-server` fails, the helper logs a notice/warning and continues cleanly without `sccache`.
 
 A companion workflow (`.forgejo/workflows/cache-warm.yml`,
-kept in sync with `ci.yml` by `scripts/ci/test-cache-keys-match.sh`) runs 6 compile-only warm jobs
-(`warm-lint`, `warm-build`, `warm-build-update-hooks`, `warm-test`, `warm-docker`,
-`warm-cross-windows`) on
-`main` pushes that touch `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `third_party/*`,
-`crates/nekoterm-core`, `crates/nekoterm-store`, Windows SDK
-inputs (`scripts/ci/setup-xwin.sh`, `scripts/ci/xwin-sysroot.sha256`), or `cache-warm.yml` itself
-so subsequent PRs land on warm caches (and warm the shared `sccache` backend when enabled).
+kept in sync with `ci.yml` by `scripts/ci/test-cache-keys-match.sh`) runs compile-only warm jobs
+(`warm-lint`, `warm-build`, `warm-test`, `warm-docker`, and 2-target `warm-cross-windows`) on
+`main` pushes that touch dependency, toolchain, or CI-infrastructure inputs (`Cargo.toml`,
+`Cargo.lock`, `crates/*/Cargo.toml`, `rust-toolchain.toml`, `third_party/**`, Windows SDK
+inputs, CI Dockerfiles, or the workflows themselves) — excluding ordinary Rust source edits that
+are already warmed during PR/MQ runs via WebDAV `sccache`.
 
 ### End-to-end scripts in CI
 
