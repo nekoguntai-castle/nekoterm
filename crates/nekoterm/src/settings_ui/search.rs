@@ -564,7 +564,8 @@ impl SettingsDialog {
                     let f = self.s.font_family.clone();
                     let field = self.font.read(cx).field().clone();
                     field.update(cx, |t, cx| t.set_text(&f, cx));
-                    self.font_warn = None;
+                    self.font_typed = false;
+                    self.held_changed.remove("font_family");
                 }
                 "font_size" => {
                     let v = f64::from(self.s.font_size);

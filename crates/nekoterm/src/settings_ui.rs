@@ -234,17 +234,50 @@ fn installed_monospace(names: &[String], window: &Window, cx: &mut gpui::App) ->
     mono
 }
 /// Warning text for a typed font family that is not installed (it is still accepted).
+/// `"monospace"` is the built-in default meaning "best installed monospace font".
 pub fn font_warning(name: &str, installed: &[String]) -> Option<String> {
     let n = name.trim();
     if n.is_empty() {
         return Some("Enter a font family name.".into());
     }
-    if installed.iter().any(|i| i == n) {
+    if n == "monospace" || installed.iter().any(|i| i == n) {
         None
     } else {
         Some(format!(
             "\"{n}\" is not installed; the terminal falls back to another font."
         ))
+    }
+}
+
+/// Combined mouse preset on Settings -> Terminal derived from `copy_on_select` and
+/// `ui.right_click` (`docs/ui-design.md` §9.7).
+#[allow(clippy::upper_case_acronyms)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MousePreset {
+    WindowsTerminal,
+    PuTTY,
+    Custom,
+}
+
+impl MousePreset {
+    pub fn from_settings(copy_on_select: bool, right_click: crate::term_menu::RightClick) -> Self {
+        match (copy_on_select, right_click) {
+            (false, crate::term_menu::RightClick::Menu) => MousePreset::WindowsTerminal,
+            (true, crate::term_menu::RightClick::Copy) => MousePreset::PuTTY,
+            _ => MousePreset::Custom,
+        }
+    }
+
+    pub fn of(s: &AppSettings) -> Self {
+        Self::from_settings(s.copy_on_select, crate::term_menu::chosen(s))
+    }
+
+    pub fn pair(self) -> Option<(bool, crate::term_menu::RightClick)> {
+        match self {
+            MousePreset::WindowsTerminal => Some((false, crate::term_menu::RightClick::Menu)),
+            MousePreset::PuTTY => Some((true, crate::term_menu::RightClick::Copy)),
+            MousePreset::Custom => None,
+        }
     }
 }
 
@@ -750,7 +783,6 @@ pub struct SettingsDialog {
     theme_apply_checks: crate::bg_image::Latest,
     // widgets
     font: Entity<Combo>,
-    font_warn: Option<String>,
     size: Entity<NumberField>,
     scrollback: Entity<NumberField>,
     hist_conn: Entity<NumberField>,
@@ -1083,26 +1115,27 @@ impl SettingsDialog {
         subs.push(
             cx.subscribe(&font, |this, c, ev: &ComboEvent, cx| match ev {
                 ComboEvent::Picked(name) => {
-                    this.font_warn = font_warning(name, &this.fonts);
+                    this.font_typed = false;
+                    this.held_changed.remove("font_family");
                     this.set_font(name.clone(), cx);
                     cx.notify();
                 }
                 ComboEvent::Typed => {
                     this.font_typed = true;
-                    // Only a name that is installed is used while typing; any other name waits for
-                    // Enter, a pick or leaving the field (a half-typed name would restyle the
-                    // terminal with a fallback font).
+                    // Only a name that is installed (or the built-in "monospace" default) is used
+                    // while typing; any other name waits for Enter, a pick or leaving the field
+                    // (a half-typed name would restyle the terminal with a fallback font).
                     let name = c.read(cx).field().read(cx).text().trim().to_string();
-                    this.font_warn = font_warning(&name, &this.fonts);
-                    if this.fonts.contains(&name) {
+                    if name == "monospace" || this.fonts.contains(&name) {
                         this.queue("font_family", move |s| s.font_family = name.clone(), cx);
                     }
                     cx.notify();
                 }
                 ComboEvent::Submit => {
                     let name = c.read(cx).field().read(cx).text().trim().to_string();
-                    this.font_warn = font_warning(&name, &this.fonts);
                     if !name.is_empty() {
+                        this.font_typed = false;
+                        this.held_changed.remove("font_family");
                         this.set_font(name, cx);
                     }
                     cx.notify();
@@ -1506,7 +1539,6 @@ impl SettingsDialog {
             writes: WriteTracker::default(),
             theme_apply_checks: Default::default(),
             font,
-            font_warn: None,
             size,
             scrollback,
             hist_conn,
@@ -2258,21 +2290,56 @@ impl SettingsDialog {
         cx.emit(AppRequest::Toast(level, text.into()));
     }
 
+    /// Live warning for the current text in the font field (always derived from the field so it
+    /// can never go stale across typing, combo picks, resets, or resyncs).
+    pub(super) fn font_warn(&self, cx: &App) -> Option<String> {
+        let name = self.font.read(cx).field().read(cx).text();
+        font_warning(name, &self.fonts)
+    }
+
     /// Apply the family typed in the font field (left unfinished by Enter or a pick).
-    fn commit_font_text(&mut self, cx: &mut Context<Self>) {
-        let name = self
-            .font
-            .read(cx)
-            .field()
-            .read(cx)
-            .text()
-            .trim()
-            .to_string();
-        if !name.is_empty() && name != self.s.font_family {
-            self.font_warn = font_warning(&name, &self.fonts);
+    /// Restores the field from `self.s.font_family` when cleared empty (or unchanged after trim)
+    /// so an invalid empty edit never leaves a stale warning or drops a held resync.
+    pub(super) fn commit_font_text(&mut self, cx: &mut Context<Self>) {
+        let raw = self.font.read(cx).field().read(cx).text().to_string();
+        let name = raw.trim().to_string();
+        if name.is_empty() {
+            self.sync_widgets(&["font_family"], cx);
+            cx.notify();
+        } else if name != self.s.font_family {
             self.set_font(name, cx);
             cx.notify();
+        } else if raw != name {
+            self.sync_widgets(&["font_family"], cx);
+            cx.notify();
         }
+    }
+
+    /// Apply a mouse preset by queueing `copy_on_select` and `ui.right_click` separately so they
+    /// flush in one transaction while still composing cleanly with individual overrides.
+    pub(super) fn apply_mouse_preset(&mut self, preset: MousePreset, cx: &mut Context<Self>) {
+        let Some((copy_on_select, right_click)) = preset.pair() else {
+            return;
+        };
+        self.queue(
+            "copy_on_select",
+            move |s| s.copy_on_select = copy_on_select,
+            cx,
+        );
+        self.queue(
+            crate::term_menu::KEY,
+            move |s| {
+                if right_click == crate::term_menu::RightClick::Menu {
+                    s.extra.remove(crate::term_menu::KEY);
+                } else {
+                    s.extra.insert(
+                        crate::term_menu::KEY.to_string(),
+                        crate::term_menu::serialize(right_click).into(),
+                    );
+                }
+            },
+            cx,
+        );
     }
 
     fn set_font(&mut self, name: String, cx: &mut Context<Self>) {
@@ -4387,6 +4454,53 @@ impl SettingsDialog {
             seg("cur-beam", "Beam", CursorStyle::Beam, cx),
             seg("cur-underline", "Underline", CursorStyle::Underline, cx),
         ];
+        let mouse_preset = MousePreset::of(&self.s);
+        let mouse_preset_segs: Vec<crate::ui::widgets::Seg> = vec![
+            segment(
+                "mouse-wt",
+                "Windows Terminal",
+                mouse_preset == MousePreset::WindowsTerminal,
+                p,
+                cx.listener(|this, _e, _w, cx| {
+                    this.apply_mouse_preset(MousePreset::WindowsTerminal, cx);
+                }),
+            ),
+            segment(
+                "mouse-putty",
+                "PuTTY",
+                mouse_preset == MousePreset::PuTTY,
+                p,
+                cx.listener(|this, _e, _w, cx| {
+                    this.apply_mouse_preset(MousePreset::PuTTY, cx);
+                }),
+            ),
+        ];
+        let mut mouse_preset_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(segmented("mouse-preset", p, mouse_preset_segs));
+        if mouse_preset == MousePreset::Custom {
+            mouse_preset_row = mouse_preset_row.child(
+                div()
+                    .id("mouse-custom-pill")
+                    .flex_none()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(4.0))
+                    .bg(hsla(p.panel))
+                    .border_1()
+                    .border_color(hsla(p.border))
+                    .text_size(px(12.0))
+                    .text_color(hsla(p.text_dim))
+                    .child("Custom")
+                    .tooltip(crate::ui::tooltip::tooltip(
+                        "Copy on select and Right-click are set independently.",
+                        *p,
+                    )),
+            );
+        }
         let rc_chosen = crate::term_menu::chosen(&self.s);
         let rc_seg = |id: &'static str,
                       label: &'static str,
@@ -4552,8 +4666,8 @@ impl SettingsDialog {
             .flex_col()
             .gap(px(4.0))
             .child(self.font.clone());
-        if let Some(w) = &self.font_warn {
-            font_col = font_col.child(message(w.clone(), p.warn));
+        if let Some(w) = self.font_warn(cx) {
+            font_col = font_col.child(message(w, p.warn));
         }
         let active_theme = self.sample_theme(cx);
         let preview_spec = preview::PreviewSpec::from_settings(&self.s, &active_theme, &self.fonts);
@@ -4822,6 +4936,12 @@ impl SettingsDialog {
                 ),
                 p,
                 cx,
+            ))
+            .child(form_row_stacked(
+                "Mouse preset",
+                Some("Sets automatic copy on selection and right-click behaviour together.".into()),
+                mouse_preset_row,
+                p,
             ))
             .child(self.check_row("copy_on_select", checkbox(
                     "copy-on-select",
@@ -6195,12 +6315,54 @@ mod tests {
     fn font_names_are_checked_against_the_installed_list() {
         let inst = s(&["DejaVu Sans Mono"]);
         assert_eq!(font_warning("DejaVu Sans Mono", &inst), None);
+        assert_eq!(font_warning("monospace", &inst), None);
         assert!(
             font_warning("Nope", &inst)
                 .expect("warn")
                 .contains("not installed")
         );
         assert!(font_warning("  ", &inst).is_some());
+    }
+
+    #[test]
+    fn mouse_preset_derives_and_maps_copy_on_select_and_right_click() {
+        use crate::term_menu::{KEY as RC_KEY, RightClick, serialize};
+
+        assert_eq!(
+            MousePreset::from_settings(false, RightClick::Menu),
+            MousePreset::WindowsTerminal
+        );
+        assert_eq!(
+            MousePreset::from_settings(true, RightClick::Copy),
+            MousePreset::PuTTY
+        );
+        assert_eq!(
+            MousePreset::from_settings(true, RightClick::Menu),
+            MousePreset::Custom
+        );
+        assert_eq!(
+            MousePreset::from_settings(false, RightClick::Copy),
+            MousePreset::Custom
+        );
+
+        assert_eq!(
+            MousePreset::WindowsTerminal.pair(),
+            Some((false, RightClick::Menu))
+        );
+        assert_eq!(MousePreset::PuTTY.pair(), Some((true, RightClick::Copy)));
+        assert_eq!(MousePreset::Custom.pair(), None);
+
+        let mut s = AppSettings::default();
+        assert_eq!(MousePreset::of(&s), MousePreset::WindowsTerminal);
+
+        let (cos, rc) = MousePreset::PuTTY.pair().unwrap();
+        s.copy_on_select = cos;
+        s.extra.insert(RC_KEY.to_string(), serialize(rc).into());
+        assert_eq!(MousePreset::of(&s), MousePreset::PuTTY);
+
+        // Diverging either setting enters Custom.
+        s.copy_on_select = false;
+        assert_eq!(MousePreset::of(&s), MousePreset::Custom);
     }
 
     #[test]

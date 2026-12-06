@@ -929,7 +929,7 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Absent(&DefaultValue::Text("auto")),
         Some(Page::Window),
         "Language",
-        "Interface language. Automatic follows your system locale",
+        "Interface language. Automatic follows your system locale (Japanese covers core labels; Chinese and Spanish currently show English)",
     )
     .keywords(&[
         "language",

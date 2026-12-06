@@ -781,7 +781,7 @@ impl RemoteDesktopView {
             Ok(pair) => pair,
             Err(e) => {
                 self.pending_save = None;
-                self.phase = Phase::Down(Reason::Other(e.to_string()));
+                self.phase = Phase::Down(reason_from_message(self.plan.protocol, &e.to_string()));
                 cx.notify();
                 return;
             }
@@ -899,7 +899,7 @@ impl RemoteDesktopView {
                     if !self.is_connected() {
                         self.down_state.attempt_ended(false, Instant::now());
                     }
-                    self.phase = Phase::Down(reason_from_message(&msg));
+                    self.phase = Phase::Down(reason_from_message(self.plan.protocol, &msg));
                 }
                 cx.notify();
                 (false, need_pw_prompt)
@@ -1863,9 +1863,11 @@ impl Render for RemoteDesktopView {
     }
 }
 
-fn reason_from_message(msg: &str) -> Reason {
+fn reason_from_message(protocol: RemoteDesktopProtocol, msg: &str) -> Reason {
     let lower = msg.to_ascii_lowercase();
-    if lower.contains("timed out") {
+    if protocol == RemoteDesktopProtocol::Rdp && lower.contains("credssp") {
+        Reason::RdpCredSspUnsupported
+    } else if lower.contains("timed out") {
         Reason::TimedOut
     } else if lower.contains("connection refused") {
         Reason::Refused
@@ -1964,6 +1966,28 @@ mod tests {
         assert_eq!(keystroke_to_rdp_scancode("up"), Some((0x48, true)));
         assert_eq!(keystroke_to_rdp_scancode("f12"), Some((0x58, false)));
         assert_eq!(keystroke_to_rdp_scancode("unknown-key"), None);
+    }
+
+    #[test]
+    fn rdp_credssp_errors_map_to_plain_english_unsupported_reason() {
+        for msg in [
+            "Server requires CredSSP/NLA",
+            "Server requires TLS with user authentication (CredSSP/NLA)",
+            "Negotiation failed: CredSSP/NLA required",
+        ] {
+            let reason = reason_from_message(RemoteDesktopProtocol::Rdp, msg);
+            assert_eq!(reason, Reason::RdpCredSspUnsupported, "{msg}");
+            let shown = reason.shown();
+            assert!(shown.headline.contains("CredSSP/NLA"));
+            assert!(shown.headline.contains("TLS-only"));
+
+            // Untrusted VNC error strings mentioning CredSSP must never show the RDP banner.
+            assert_eq!(
+                reason_from_message(RemoteDesktopProtocol::Vnc, msg),
+                Reason::Other(msg.to_string()),
+                "VNC must not map {msg} to RdpCredSspUnsupported"
+            );
+        }
     }
 }
 

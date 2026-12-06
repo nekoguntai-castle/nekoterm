@@ -84,6 +84,14 @@ impl Protocol {
         self == Protocol::Serial
     }
 
+    /// Brief non-focusable hint shown under the options row when a protocol has a caveat.
+    pub fn protocol_hint(self) -> Option<&'static str> {
+        match self {
+            Protocol::Rdp => Some("RDP uses TLS-only (non-NLA hosts)."),
+            _ => None,
+        }
+    }
+
     /// The protocol an address in the history belongs to.
     pub fn of_text(text: &str) -> Protocol {
         let l = text.trim_start().to_ascii_lowercase();
@@ -723,6 +731,18 @@ mod tests {
         assert!(Protocol::Ssh.uses_user() && Protocol::Rdp.uses_user());
         assert!(!Protocol::Telnet.uses_user() && !Protocol::Vnc.uses_user());
         assert!(Protocol::Serial.uses_baud() && !Protocol::Serial.uses_port());
+        assert_eq!(
+            Protocol::Rdp.protocol_hint(),
+            Some("RDP uses TLS-only (non-NLA hosts).")
+        );
+        for p in [
+            Protocol::Ssh,
+            Protocol::Telnet,
+            Protocol::Serial,
+            Protocol::Vnc,
+        ] {
+            assert_eq!(p.protocol_hint(), None);
+        }
     }
 
     #[test]
