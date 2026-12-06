@@ -19444,6 +19444,74 @@ mod gpui_tests {
         assert!(back.holds(View::Files), "Server back: {back:?}");
     }
 
+    /// Round 2 review: a file view that leaves the app-wide list of own windows for another
+    /// reason than its window closed by the user (another window docked it, or put This
+    /// computer in its window) was marked closed in every window, and their next Files icon
+    /// brought it back as a tab though nobody closed it. Only `close_by_user` marks it.
+    #[gpui::test]
+    fn a_file_window_left_by_another_way_is_not_closed_by_the_user(cx: &mut TestAppContext) {
+        use crate::left_panel::{Arrange, Icon, PanelMode, Sides, View, Zone};
+        let (root, cx) = open_test_root(cx);
+        let refresh = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        };
+        let click = |id: &'static str, cx: &mut VisualTestContext| {
+            let Some(at) = cx.debug_bounds(id) else {
+                panic!("{id} is not drawn");
+            };
+            let at = at.center();
+            cx.simulate_click(at, gpui::Modifiers::none());
+            refresh(cx);
+        };
+        let sides = |cx: &mut VisualTestContext| root.read_with(cx, |r, _| r.panel.sides);
+        let pair = PanelMode::alone(View::LocalFiles).next_to(
+            View::LocalFiles,
+            View::Files,
+            false,
+            Arrange::SideBySide,
+        );
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                r.set_sides(
+                    Sides {
+                        left: Some(PanelMode::BOOKMARKS),
+                        right: Some(pair),
+                        bottom: None,
+                    },
+                    window,
+                    cx,
+                )
+            })
+        });
+        refresh(cx);
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                r.rail_drop(Icon::One(View::Files), Zone::OwnWindow, window, cx)
+            })
+        });
+        refresh(cx);
+        assert!(root.read_with(cx, |r, _| r.panel.floats.holds(View::Files)));
+        // Another window takes Server out of its own window (as a dock there does): the list
+        // changes, nobody closed the window.
+        cx.update(|_, app| {
+            let cur = crate::view_window::floats(app);
+            crate::view_window::change(cur, cur.without(View::Files), app)
+        });
+        refresh(cx);
+        let now = sides(cx);
+        assert!(!now.holds(View::Files), "{now:?}");
+        click("rail-files", cx);
+        click("rail-files", cx);
+        let back = sides(cx);
+        assert!(back.holds(View::LocalFiles), "{back:?}");
+        assert!(
+            !back.holds(View::Files),
+            "Server not closed by the user: {back:?}"
+        );
+    }
+
     /// Review finding: a settings reload read before the bottom height's own write put the old
     /// height back. A reload older than that write is not taken; a newer one is.
     #[gpui::test]

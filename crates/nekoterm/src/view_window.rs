@@ -476,6 +476,8 @@ fn apply(cx: &mut App) {
             }
         });
     }
+    // Followed by every window: the closes are taken.
+    cx.set_global(ClosedByUser::default());
     reconcile(cx);
 }
 
@@ -697,7 +699,7 @@ fn open(v: View, cx: &mut App) {
         Err(err) => {
             eprintln!("nekoterm: could not open a window for {}: {err}", v.label());
             // Never a view that is "in a window" with no window: back to the rail.
-            cx.defer(move |cx| close_by_user(v, cx));
+            cx.defer(move |cx| back_to_rail(v, cx));
         }
     }
 }
@@ -758,7 +760,7 @@ pub fn follow_active(cx: &mut App) {
 /// system closed it): a view goes back to the rail, the toolbar back to the window's edge.
 fn give_up(kind: Kind, cx: &mut App) {
     match kind {
-        Kind::View(v) => close_by_user(v, cx),
+        Kind::View(v) => back_to_rail(v, cx),
         Kind::Toolbar => crate::rail_window::back_to_edge(cx),
     }
 }
@@ -844,9 +846,34 @@ fn save_place(kind: Kind, r: Rect, cx: &mut App) {
 /// The user closed the window of `v`: the view goes back to the rail, hidden. Taken off the
 /// app-wide list (not a terminal window's copy, which may lag behind), then [`reconcile`] closes
 /// the window.
+/// Every terminal window then counts it as closed by the user (the Files icon brings a file view
+/// back, [`closed_by_user`]).
 pub fn close_by_user(v: View, cx: &mut App) {
+    let by_user = closed_by_user(cx).with(v);
+    cx.set_global(ClosedByUser(by_user));
+    back_to_rail(v, cx);
+}
+
+/// The window of `v` could not be opened or kept: the view goes back to the rail, hidden, as
+/// [`close_by_user`] but not closed by the user.
+fn back_to_rail(v: View, cx: &mut App) {
     let cur = floats(cx);
     change(cur, cur.without(v), cx);
+}
+
+/// The views whose windows the user closed since the list was last followed ([`apply`]):
+/// only these count as closed by the user when they leave the list (not a view docked from its
+/// window, or a window another view took).
+#[derive(Default)]
+struct ClosedByUser(Floats);
+
+impl Global for ClosedByUser {}
+
+/// The views whose windows the user closed, not yet followed by every terminal window.
+pub fn closed_by_user(cx: &App) -> Floats {
+    cx.try_global::<ClosedByUser>()
+        .map(|g| g.0)
+        .unwrap_or_default()
 }
 
 /// Put the keyboard in `target`, drawn in the window of `v`, and bring that window up (the
