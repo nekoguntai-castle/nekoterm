@@ -4080,7 +4080,10 @@ dependencies = [
  "libc",
  "memchr",
  "nekoterm-core",
+ "nekoterm-ipc",
+ "nekoterm-report",
  "nekoterm-store",
+ "nekoterm-term-core",
  "raw-window-handle",
  "serde",
  "serde_json",
@@ -4131,6 +4134,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "nekoterm-ipc"
+version = "0.1.0-rc.10"
+dependencies = [
+ "futures",
+ "getrandom 0.4.3",
+ "hmac 0.13.0",
+ "libc",
+ "nekoterm-core",
+ "nekoterm-store",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+]
+
+[[package]]
+name = "nekoterm-report"
+version = "0.1.0-rc.10"
+dependencies = [
+ "nekoterm-store",
+ "serde_json",
+]
+
+[[package]]
 name = "nekoterm-seed"
 version = "0.1.0-rc.2"
 dependencies = [
@@ -4172,6 +4199,16 @@ dependencies = [
  "windows-sys 0.61.2",
  "zbus",
  "zeroize",
+]
+
+[[package]]
+name = "nekoterm-term-core"
+version = "0.1.0-rc.10"
+dependencies = [
+ "alacritty_terminal",
+ "nekoterm-core",
+ "nekoterm-store",
+ "serde_json",
 ]
 
 [[package]]

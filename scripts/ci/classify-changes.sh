@@ -243,7 +243,8 @@ while IFS= read -r f || [ -n "$f" ]; do
       ;;
 
     # Single-instance IPC, deep links, and CLI argument handling (gui + e2e-app/e2e-paths in ssh-2 + e2e-deep-links/e2e-logging in mixed).
-    crates/nekoterm/src/single_instance/* \
+    crates/nekoterm-ipc/* \
+    | crates/nekoterm/src/single_instance/* \
     | crates/nekoterm/src/deep_link.rs \
     | crates/nekoterm/src/cli.rs)
       lint=true
@@ -268,7 +269,8 @@ while IFS= read -r f || [ -n "$f" ]; do
       ;;
 
     # Crash reporting, remote desktop, and standalone MCP server (not constructed in Root::new; unit-tested & cross-compiled).
-    crates/nekoterm/src/report/* \
+    crates/nekoterm-report/* \
+    | crates/nekoterm/src/report/* \
     | crates/nekoterm/src/report_ui.rs \
     | crates/nekoterm/src/remote_desktop*.rs \
     | crates/nekoterm/src/mcp_server.rs)
@@ -277,8 +279,9 @@ while IFS= read -r f || [ -n "$f" ]; do
       cross_windows=true
       ;;
 
-    # UI, store, terminal emulator, and embedded licence/changelog texts.
+    # UI, store, terminal-core crate, terminal emulator, and embedded licence/changelog texts.
     crates/nekoterm-store/* \
+    | crates/nekoterm-term-core/* \
     | crates/nekoterm/* \
     | third_party/alacritty_terminal/* \
     | CHANGES.md \

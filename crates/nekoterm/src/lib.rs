@@ -25,12 +25,10 @@ mod bg_image;
 mod binding_trust;
 mod cli;
 mod clock;
-mod close_ask;
 mod confirm;
 mod conn_mode;
 mod connect;
 mod containers_ui;
-mod deep_link;
 mod dialogs;
 mod disconnect;
 mod discover;
@@ -43,10 +41,8 @@ mod files;
 mod files_follow;
 mod files_place;
 mod files_toggle;
-mod find;
 mod forwards_dialog;
 mod forwards_ui;
-mod history;
 mod host_question;
 mod i18n;
 mod import_export;
@@ -61,11 +57,9 @@ mod ligatures;
 mod mark_cache;
 mod mcp_modal;
 mod mcp_server;
-mod mouse;
 mod native_window;
 mod notice_view;
 mod notifications;
-mod osc52;
 mod pacer;
 mod palette_view;
 mod pane_question;
@@ -85,11 +79,9 @@ mod readable;
 mod recent;
 mod reconnect;
 mod remote_desktop_view;
-mod report;
 mod report_ui;
 mod root;
 mod route_identity;
-mod runs;
 mod secrets_ui;
 mod selftest;
 mod session;
@@ -99,10 +91,8 @@ mod settings_ui;
 mod share_chip;
 mod shell_hint;
 mod shell_picker;
-mod shell_state;
 mod shell_ui;
 mod sidebar;
-mod single_instance;
 mod snapshot;
 mod ssh_import;
 mod ssh_session;
@@ -137,6 +127,30 @@ mod widgets_panel;
 mod window_hub;
 mod x11;
 mod x11_dialog;
+
+pub(crate) use nekoterm_ipc::{deep_link, single_instance};
+pub(crate) use nekoterm_report as report;
+pub(crate) use nekoterm_term_core::{find, history, mouse, osc52, runs, shell_state};
+
+pub(crate) mod close_ask {
+    pub(crate) use nekoterm_term_core::close_ask::*;
+
+    #[cfg(test)]
+    thread_local! {
+        /// For app tests whose shell sits idle at its prompt but that need the "still running"
+        /// question (quit, close): every live session asks.
+        pub static ASK_FOR_EVERY_LIVE_SESSION: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+    }
+
+    #[cfg(test)]
+    pub fn needs_question(live: bool, session: Session) -> bool {
+        if live && ASK_FOR_EVERY_LIVE_SESSION.with(std::cell::Cell::get) {
+            return true;
+        }
+        nekoterm_term_core::close_ask::needs_question(live, session)
+    }
+}
 
 use gpui::Application;
 use std::path::PathBuf;
