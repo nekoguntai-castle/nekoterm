@@ -82,7 +82,7 @@ wait_local_part() {
   for _ in $(seq 75); do
     for p in "$dir"/.*.nekopart; do
       if [ -f "$p" ] && [ "$(stat -c %s "$p" 2>/dev/null || echo 0)" -gt 0 ]; then
-        sleep 0.3
+        sleep 0.6
         return 0
       fi
     done
@@ -94,7 +94,7 @@ wait_srv_part() {
   local dir=$1
   for _ in $(seq 75); do
     if [ -n "$(srv "ls -a '$dir' | grep nekopart")" ]; then
-      sleep 0.3
+      sleep 0.6
       return 0
     fi
     sleep 0.2
