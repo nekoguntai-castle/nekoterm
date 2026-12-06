@@ -64,7 +64,7 @@ unset NEKOTERM_INBAND_TESTS
 #   2. inband_interop::xmodem_variants_download_and_upload_pty (sx/rx over PTY)
 #   3. inband_interop::xmodem_variants_download_and_upload_ssh (sx/rx over SSH)
 #   4. inband_interop::ymodem_batch_download_and_upload (sb/rb only, ~50 s)
-#   5. remaining inband_interop tests serialized (keeps zmodem pkill cancel tests isolated)
+#   5. remaining inband_interop tests in parallel (each test uses a unique work dir and cwd-scoped kills)
 cargo test --release -p nekoterm-core --all-features \
   --lib \
   --test inband_suite --test inband_regress --test inband_interop \
@@ -101,7 +101,7 @@ cargo test --release -p nekoterm-core --all-features --test inband_interop \
 pid4=$!
 
 cargo test --release -p nekoterm-core --all-features --test inband_interop \
-  --no-fail-fast -- --skip xmodem_variants_download_and_upload_pty --skip xmodem_variants_download_and_upload_ssh --skip ymodem_batch_download_and_upload --nocapture --test-threads 1 >"$WORK/5-interop.log" 2>&1 &
+  --no-fail-fast -- --skip xmodem_variants_download_and_upload_pty --skip xmodem_variants_download_and_upload_ssh --skip ymodem_batch_download_and_upload --nocapture --test-threads 6 >"$WORK/5-interop.log" 2>&1 &
 pid5=$!
 
 wait "$pid1"; st1=$?

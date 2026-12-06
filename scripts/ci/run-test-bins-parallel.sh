@@ -87,18 +87,19 @@ def pkg_name_from(pkg_id, manifest_dir, target_name):
 def priority(target_name, pkg_name):
     n = (target_name or "").lower()
     p = (pkg_name or "").lower()
-    if n in ("inband_suite", "sftp_suite", "keychain_unlock", "keychain_split"):
+    if (
+        n in ("nekoterm", "inband_suite", "sftp_suite", "keychain_unlock", "keychain_split")
+        or p == "nekoterm"
+    ):
         return 0
     if n in ("keychain_hang", "nekoterm_store") or p == "nekoterm-store":
         return 1
     if n == "nekoterm_core" or p == "nekoterm-core":
         return 2
-    if n == "nekoterm" or p == "nekoterm":
-        return 3
     for kw in ("keychain", "store", "core", "ssh", "sftp", "update", "telnet", "inband"):
         if kw in n or kw in p:
-            return 4
-    return 5
+            return 3
+    return 4
 
 stream = sys.stdin if sys.argv[1] == "-" else open(sys.argv[1], "r", encoding="utf-8", errors="replace")
 seen = set()
@@ -185,6 +186,8 @@ function priority(targetName, pkgName) {
   const n = (targetName || "").toLowerCase();
   const p = (pkgName || "").toLowerCase();
   if (
+    n === "nekoterm" ||
+    p === "nekoterm" ||
     n === "inband_suite" ||
     n === "sftp_suite" ||
     n === "keychain_unlock" ||
@@ -194,11 +197,10 @@ function priority(targetName, pkgName) {
   }
   if (n === "keychain_hang" || n === "nekoterm_store" || p === "nekoterm-store") return 1;
   if (n === "nekoterm_core" || p === "nekoterm-core") return 2;
-  if (n === "nekoterm" || p === "nekoterm") return 3;
   for (const kw of ["keychain", "store", "core", "ssh", "sftp", "update", "telnet", "inband"]) {
-    if (n.includes(kw) || p.includes(kw)) return 4;
+    if (n.includes(kw) || p.includes(kw)) return 3;
   }
-  return 5;
+  return 4;
 }
 
 const src = process.env.ARTIFACTS_SRC || "-";
