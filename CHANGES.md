@@ -5,6 +5,17 @@ section of its own version in a "What's new" tab, once, the first time it runs a
 and the notes of a release are taken from the same section. One heading per version, `## ` and
 the version exactly as `nekoterm --version` prints it; plain lines and `- ` bullets only.
 
+## 0.1.0-rc.10
+
+Panels and views
+- The Files icon now brings back exactly what was on screen when you hid it. Two file views side by side come back side by side, two tabs come back as tabs with the same tab showing, and after "Show local files" only This computer comes back.
+- File views side by side no longer turn into tabs after clicking other toolbar icons (Bookmarks, Recent) back and forth.
+- A file view you closed (its tab's x, or closing its own window) comes back the next time the Files icon shows the file views, until you place a view somewhere on purpose.
+- With the toolbar on the left or right edge, it now runs the window's whole height, and the bottom dock sits beside it.
+
+Fixes
+- In the bookmarks search, pressing Down and Enter right after typing now opens the first result of the search, not a row of the list from before it.
+
 ## 0.1.0-rc.9
 
 0.1.0-rc.8 was never published, so this section covers everything since 0.1.0-rc.7.
