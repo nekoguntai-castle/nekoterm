@@ -5,6 +5,36 @@ section of its own version in a "What's new" tab, once, the first time it runs a
 and the notes of a release are taken from the same section. One heading per version, `## ` and
 the version exactly as `nekoterm --version` prints it; plain lines and `- ` bullets only.
 
+## 0.1.0
+
+First official release of NekoTerm, a native, GPU-rendered terminal and remote-access client written in Rust.
+
+Terminal
+- Local shells on PTY (Unix) and ConPTY (Windows) with 16/256/truecolor, CJK and combining characters, configurable font ligatures, and Kitty keyboard protocol support.
+- Inline graphics (Kitty graphics, Sixel, iTerm2), OSC 133 command marks (clickable output blocks, sticky prompt, duration badges, prompt jump), and asciinema .cast recording and export.
+- Scrollback regex search, per-pane font zoom, clickable OSC 8 and plain URLs, write-only-by-default OSC 52 clipboard, desktop notifications, and keyword highlight and trigger rules.
+
+SSH and remote access
+- Post-quantum key exchange, password/key/agent/keyboard-interactive login, SSH connection sharing across splits and Files views, opt-in agent and X11 forwarding with host-key-bound consent, and a live Tunnels manager for local, remote, and dynamic port forwards.
+- Jump hosts, SOCKS5/HTTP proxies, ProxyCommand, known_hosts manager, ~/.ssh/config discovery and import, built-in SSH keygen and ssh-copy-id, opt-in remote resource monitor bar, and Docker/Kubernetes container shell discovery.
+- Telnet and Serial tabs with login automation and session logging (password-prompt redaction and rotation), plus native pure-Rust RDP (TLS-only) and VNC panes.
+
+Files and transfers
+- Dockable dual-pane Files and SFTP browser (This computer, Server, History) with per-terminal remote folder memory, Follow terminal folder, directory compare and sync, pinned remote folders, edit-in-local-editor, chmod, and drag-and-drop onto terminal panes.
+- Cross-restart SFTP resume ledger, safe temporary-file publishing, and in-band ZMODEM, XMODEM, YMODEM, and trzsz file transfers.
+
+Workspace and appearance
+- Dockable view rail (left, right, top, bottom edge, or floating window), left/right/bottom docks and own-window views, tiled and floating split panes with drag-to-rearrange, arrange presets, snap zones, and unfocused pane dimming.
+- Custom title bar with tab strip (including Windows 11 Snap Layouts) or system title bar, customizable global toolbar with drag-and-drop editing and widgets, saved workspace layouts, multi-window support with tab tear-off, cross-window broadcast typing, and Quick Commands v2 with placeholder variables.
+- Live-preview custom theme editor, .itermcolors import, window transparency and backdrop effects (Acrylic and Mica), background images, and English and Japanese translations.
+
+Security and sync
+- Destination-bound secrets in the OS keychain or an auto-locking Argon2id + XChaCha20-Poly1305 vault, Private tabs with session-only host-key trust, untrusted server name sanitization, and local redacted diagnostic reports.
+- Local-first encrypted file sync (nekoterm-sync-v1) with three-way conflict preview and optional watch-folder auto-sync, plus an opt-in AI assistant drawer and a read-only nekoterm --mcp server.
+
+Platforms and updates
+- Release packages for Windows (ARM64 and x64 installer, portable exe, and zip), Linux (x64 and arm64 tarball), and macOS (arm64 and x64 disk image), signed with minisign and checked by the built-in updater.
+
 ## 0.1.0-rc.10
 
 Panels and views
