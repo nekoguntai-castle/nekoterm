@@ -709,10 +709,21 @@ mod tests {
             }
         }
         let mut found = std::collections::BTreeSet::new();
-        walk(
-            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
-            &mut found,
-        );
+        // Walk every app/UI/leaf crate under `crates/*/src` except `nekoterm-store` (which owns
+        // the registry definitions themselves).
+        let crates_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates/ parent");
+        for entry in std::fs::read_dir(crates_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.file_name().and_then(|n| n.to_str()) == Some("nekoterm-store") {
+                continue;
+            }
+            let src = path.join("src");
+            if src.is_dir() {
+                walk(&src, &mut found);
+            }
+        }
         for key in &found {
             assert!(
                 reg::find(key).is_some(),
