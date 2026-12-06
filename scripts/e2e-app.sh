@@ -147,7 +147,7 @@ key Down 0.3; key Down 0.3; shot 16-sidebar-selection
 R0=$(reloads)
 HK_EV=$(log_count "E2E_EVENT ssh_prompt kind=host_key")
 key Return 0.0
-wait_log_gt "E2E_EVENT ssh_prompt kind=host_key" "$HK_EV" 15; sleep 1.1   # YesNoKeys quiet period (1.0s)
+wait_log_gt "E2E_EVENT ssh_prompt kind=host_key" "$HK_EV" 15; sleep 1.4   # YesNoKeys quiet period (1.0s)
 shot 17-host-key-prompt
 CONN_EV=$(log_count "E2E_EVENT ssh_state=connected")
 key y 0.0

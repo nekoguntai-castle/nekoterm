@@ -79,7 +79,7 @@ wait_log_gt() {
 wait_log_gt "E2E_EVENT ssh_prompt kind=host_key" 0 15; sleep 0.25
 $XI move $((WX+500)) $((WY+300))
 shot 1-unknown-host-key
-sleep 1.0   # YesNoKeys quiet period (1.0s)
+sleep 1.25  # YesNoKeys quiet period (1.0s)
 PW_EV=$(log_count "E2E_EVENT ssh_prompt kind=password")
 $XI key y
 wait_log_gt "E2E_EVENT ssh_prompt kind=password" "$PW_EV" 15; sleep 0.25
@@ -98,7 +98,7 @@ END_EV=$(log_count "E2E_EVENT ssh_state=ended")
 docker exec "$BASTION_CONTAINER" sh -c "pkill -9 -f 'sshd-session.*tester'" >/dev/null 2>&1
 wait_log_gt "E2E_EVENT ssh_state=ended" "$END_EV" 15; sleep 0.25
 shot 4-disconnected
-sleep 1.0   # LetterGate quiet period (1.0s)
+sleep 1.25  # LetterGate quiet period (1.0s)
 PW_EV=$(log_count "E2E_EVENT ssh_prompt kind=password")
 $XI key Return
 wait_log_gt "E2E_EVENT ssh_prompt kind=password" "$PW_EV" 15; sleep 0.25
@@ -152,7 +152,7 @@ sshd_log() { docker exec "$1" sh -c "grep -c 'Accepted keyboard-interactive' /tm
 KBD0=$(sshd_log "$BASTION_CONTAINER"); MP0=$(sshd_log "$MP_CONTAINER")
 HK_EV=$(log_count "E2E_EVENT ssh_prompt kind=host_key")
 $XI key ctrl+shift+g; sleep 0.4; $XI type "kbd"; $XI key Return
-wait_log_gt "E2E_EVENT ssh_prompt kind=host_key" "$HK_EV" 15; sleep 1.1   # YesNoKeys quiet period (1.0s)
+wait_log_gt "E2E_EVENT ssh_prompt kind=host_key" "$HK_EV" 15; sleep 1.4   # YesNoKeys quiet period (1.0s)
 KBD_EV=$(log_count "E2E_EVENT ssh_prompt kind=kbd_interactive")
 $XI key y
 wait_log_gt "E2E_EVENT ssh_prompt kind=kbd_interactive" "$KBD_EV" 15; sleep 0.25
@@ -168,7 +168,7 @@ $XI key Return; sleep 0.5   # a live session asks before its tab closes; the que
 # Two rounds (password, then a verification code).
 HK_EV=$(log_count "E2E_EVENT ssh_prompt kind=host_key")
 $XI key ctrl+shift+g; sleep 0.4; $XI type "kbdmulti"; $XI key Return
-wait_log_gt "E2E_EVENT ssh_prompt kind=host_key" "$HK_EV" 15; sleep 1.1   # YesNoKeys quiet period (1.0s)
+wait_log_gt "E2E_EVENT ssh_prompt kind=host_key" "$HK_EV" 15; sleep 1.4   # YesNoKeys quiet period (1.0s)
 KBD_EV=$(log_count "E2E_EVENT ssh_prompt kind=kbd_interactive")
 $XI key y
 wait_log_gt "E2E_EVENT ssh_prompt kind=kbd_interactive" "$KBD_EV" 15; sleep 0.25
@@ -199,7 +199,7 @@ wait_log_gt "E2E_EVENT ssh_state=failed" "$FAIL_EV" 15; sleep 0.25
 shot 14-prompt-cancelled
 PW1=$(docker exec "$BASTION_CONTAINER" sh -c "grep -c 'Accepted password' /tmp/sshd_2201.conf.log 2>/dev/null || true" | tr -d '\r\n')
 check "cancelling the password prompt logged nothing in" "[ \"$PW1\" = \"$PW0\" ]"
-sleep 1.0   # LetterGate quiet period (1.0s)
+sleep 1.25  # LetterGate quiet period (1.0s)
 PW_EV=$(log_count "E2E_EVENT ssh_prompt kind=password")
 $XI key Return   # retry: the prompt is back
 wait_log_gt "E2E_EVENT ssh_prompt kind=password" "$PW_EV" 15; sleep 0.25

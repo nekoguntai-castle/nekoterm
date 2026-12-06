@@ -116,7 +116,7 @@ check "the fixture has 5000 entries in the big folder" '[ "$(srv "ls ~/e2e/many 
 A0=$(accepted)
 HK_EV=$(log_count "E2E_EVENT ssh_prompt kind=host_key")
 start_app
-wait_log_gt "E2E_EVENT ssh_prompt kind=host_key" "$HK_EV" 15; sleep 1.1   # YesNoKeys quiet period (1.0s)
+wait_log_gt "E2E_EVENT ssh_prompt kind=host_key" "$HK_EV" 15; sleep 1.4   # YesNoKeys quiet period (1.0s)
 shot s00-first-window
 PW_EV=$(log_count "E2E_EVENT ssh_prompt kind=password")
 $XI key y
@@ -274,7 +274,7 @@ wait_log_gt "E2E_EVENT ssh_state=ended" "$END_EV" 15; sleep 0.25
 shot s24-connection-lost
 PART3=$(ls "$OUT"/dl3/.big30.bin.*.nekopart 2>/dev/null | head -1)
 check "connection lost: the partial file is still there and nothing was published" '[ -n "$PART3" ] && [ ! -e "$OUT/dl3/big30.bin" ]'
-sleep 1.0   # LetterGate quiet period (1.0s)
+sleep 1.25  # LetterGate quiet period (1.0s)
 PW_EV=$(log_count "E2E_EVENT ssh_prompt kind=password")
 k Return 0.0
 wait_log_gt "E2E_EVENT ssh_prompt kind=password" "$PW_EV" 15; sleep 0.25
