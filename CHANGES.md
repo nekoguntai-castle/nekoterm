@@ -12,12 +12,12 @@ First official release of NekoTerm, a native, GPU-rendered terminal and remote-a
 Terminal
 - Local shells on PTY (Unix) and ConPTY (Windows) with 16/256/truecolor, CJK and combining characters, configurable font ligatures, and Kitty keyboard protocol support.
 - Inline graphics (Kitty graphics, Sixel, iTerm2), OSC 133 command marks (clickable output blocks, sticky prompt, duration badges, prompt jump), and asciinema .cast recording and export.
-- Scrollback regex search, per-pane font zoom, clickable OSC 8 and plain URLs, write-only-by-default OSC 52 clipboard, desktop notifications, and keyword highlight and trigger rules.
+- Scrollback regex search, per-pane font zoom, clickable OSC 8 and plain URLs, write-only-by-default OSC 52 clipboard, in-app OSC 9/777/99 notifications, and keyword highlight and trigger rules.
 
 SSH and remote access
 - Post-quantum key exchange, password/key/agent/keyboard-interactive login, SSH connection sharing across splits and Files views, opt-in agent and X11 forwarding with host-key-bound consent, and a live Tunnels manager for local, remote, and dynamic port forwards.
 - Jump hosts, SOCKS5/HTTP proxies, ProxyCommand, known_hosts manager, ~/.ssh/config discovery and import, built-in SSH keygen and ssh-copy-id, opt-in remote resource monitor bar, and Docker/Kubernetes container shell discovery.
-- Telnet and Serial tabs with login automation and session logging (password-prompt redaction and rotation), plus native pure-Rust RDP (TLS-only) and VNC panes.
+- Telnet (with login automation) and Serial tabs, session logging (password-prompt redaction and rotation), plus native pure-Rust RDP (TLS-only) and VNC panes.
 
 Files and transfers
 - Dockable dual-pane Files and SFTP browser (This computer, Server, History) with per-terminal remote folder memory, Follow terminal folder, directory compare and sync, pinned remote folders, edit-in-local-editor, chmod, and drag-and-drop onto terminal panes.

@@ -16,8 +16,9 @@ milestones.
 | --- | --- |
 | Windows ARM64 | primary shipping target; native builds, per-user installer (`Setup`), single-file portable exe, and `.zip` verified on the Windows ARM64 test machine |
 | Windows x64 | built in CI and smoke-tested under emulation; same installer, portable exe, and `.zip` packages |
-| Linux x86_64 / arm64 | main development platform; all features and end-to-end suites run here; per-user `.tar.gz` packages built in CI |
-| macOS arm64 / x64 | `.dmg` packages and Metal builds produced in CI (`Cmd` keybindings, `libproc` CWD, deep links, in-app `.dmg` updater); not yet verified on Apple hardware |
+| Linux x86_64 | main development platform; all features, unit tests, and end-to-end suites run here; per-user `.tar.gz` packages built in release CI |
+| Linux arm64 | per-user `.tar.gz` packages built and verified in release CI (no automated test/E2E runner yet) |
+| macOS arm64 / x64 | `.dmg` packages and Metal builds produced in release CI (`Cmd` keybindings, `libproc` CWD, deep links, in-app `.dmg` updater); not yet verified on Apple hardware |
 
 ## Features
 
@@ -34,7 +35,7 @@ milestones.
   [X11 forwarding](docs/features/x11-forwarding.md) with host-key-bound consent; live port-forwarding Tunnels manager
   (local, remote, dynamic); jump hosts, SOCKS5/HTTP proxies and ProxyCommand; `known_hosts` viewer/manager;
   `~/.ssh/config` host discovery and import; built-in SSH keygen and `ssh-copy-id`; opt-in remote resource monitor bar;
-  Docker and Kubernetes container shell discovery; Telnet and Serial tabs with login automation and
+  Docker and Kubernetes container shell discovery; Telnet (with login automation) and Serial tabs, plus
   [session logging](docs/features/telnet-serial-logging.md); native pure-Rust RDP (TLS-only) and VNC panes.
 - **Files & transfers**: dockable dual-pane [Files / SFTP browser](docs/features/sftp-files.md) (This computer, Server,
   History) with per-terminal remote place memory and optional "Follow terminal folder", directory compare and 5-preset
@@ -76,7 +77,7 @@ and signed with minisign (`packaging/minisign.pub`, key id `EA8BA53E8E3CAB99`):
   - `NekoTerm-Setup-<version>-<arch>.exe`: per-user installer with uninstall, no administrator rights required
   - `NekoTerm-portable-<version>-<arch>.exe`: single-file portable exe, run from any folder
   - `NekoTerm-<version>-windows-<arch>.zip`: archive with `install.ps1` and `uninstall.ps1`
-  - Each file includes `.sha256` and `.minisig` files. Details are in [docs/windows-arm64.md](docs/windows-arm64.md).
+  - Each published file includes a `.minisig` signature (local `release.ps1` runs also write `.sha256` files). Details are in [docs/windows-arm64.md](docs/windows-arm64.md).
 - **Linux** (`x64`, `arm64`):
   - `NekoTerm-<version>-linux-<arch>.tar.gz` (per-user archive with `install-manifest.txt` for in-app updates) + `.minisig`.
 - **macOS** (`arm64`, `x64`):
@@ -119,7 +120,7 @@ More, including workspace crate layout and the `xattr` patch: [docs/building.md]
 | --- | --- |
 | Ctrl+Shift+T / Ctrl+Shift+W | new local tab / close the pane (or the tab when it has one pane) |
 | Ctrl+Shift+N | new window |
-| Ctrl+Shift+G | quick connect (`user@host[:port]`, SSH config alias, `telnet://`, `serial:`) |
+| Ctrl+Shift+G | quick connect (`user@host[:port]`, SSH config alias, `telnet://`, `serial:`, `rdp://`, `vnc://`) |
 | Ctrl+Shift+P | command palette: every action with its shortcut |
 | Ctrl+Shift+F | find in the terminal |
 | Ctrl+Shift+B / Ctrl+Shift+L | toggle sidebar / search bookmarks |

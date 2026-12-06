@@ -51,7 +51,7 @@ Rules the code enforces, each written at the top of the file named:
 |---|---|---|---|---|
 | `v0.1.0` final polish: main window bounds persistence | Windows | `feat/main-window-bounds` | in progress | Persist and restore main terminal window position/size across launches (`v0.1.0` polish) |
 | `v0.1.0` final polish: RDP label and polish | Windows | `fix/v010-rdp-label-and-polish` | in progress | Clear TLS-only RDP labelling and pre-`v0.1.0` UI polish |
-| `v0.1.0` final polish: public docs, roadmap, release notes & dependency licences | Windows | `docs/v010-roadmap-and-docs` | in progress | Create `docs/ROADMAP.md`, overhaul `README.md`, update `docs/status.md` & `docs/TRACKER.md`, draft `## 0.1.0` in `CHANGES.md`, regenerate `docs/licences.md` |
+| `v0.1.0` final polish: public docs, roadmap, release notes & dependency licences | Windows | `docs/v010-roadmap-and-docs` | merged | Create `docs/ROADMAP.md`, overhaul `README.md`, update `docs/status.md` & `docs/TRACKER.md`, draft `## 0.1.0` in `CHANGES.md`, regenerate `docs/licences.md` |
 | PR 1: Store startup, schema v8 columns/indexes, and query optimizations | macOS | `perf/store-startup-and-queries` | merged (PR 138) | Startup snapshot in one read tx (`load_startup_snapshot`), WAL/foreign_keys/migration fast-paths, `temp_store=MEMORY` + `cache_size` + statement cache, schema v8 denormalised `env_label`/`profile_id` + query indexes (dropping redundant v1 indexes), `search_bookmark_ids`, single-pass `update_raw_with_stored`, `prepare_cached` across store modules, `close_gracefully` on app quit |
 | PR 5: Session logging, SFTP, and core I/O optimizations | Linux | `perf/logging-and-sftp-io` | merged (PR 142) | Session log `BufWriter`, reusable buffers, cached timestamps, `Bytes` zero-copy, ASCII fast path, idle condvar wait, lock-free `has_trouble`, `memchr` + `[u8; 4]` `Utf8Clean`; SFTP `FXP_WRITE` pre-size, `ChannelIo::split`, writer coalescing, atomic `last_rx_ms`, zero-copy pump upload/download, atomic `Pipe` credits + `Drop`, atomic progress throttle, `fold_key`/`NameSet::claim` fast paths, SSH runtime blocking thread cap, forward 256 KiB arena; stream/WinPTY arena + passthrough, stack `pin!`, `memchr` in telnet/inband/OSC, lazy inband writer |
 | PR 2: Files pane scaling (lazy drag, O(1) selection count, fast safe_name, incremental sort) | Linux | `perf/files-pane-scaling` | merged (PR 149) | Lazy `.on_drag` with `DragData` resolved on drag start (`rows.rs`, `drag.rs`, `mod.rs`, `local.rs`), `Selection::entries_in_order` + `visible_count` `(listing_id, revision)` cache (`model.rs`), fast-path `safe_name` and compact `FileEntry` (`raw: Box<[u8]>`, `Option<Box<str>>` for `shown`/`fold`), incremental `Listing::batch` merge + dropped duplicate `LocalView::on_msg` sort, and `Board::trim_finished` cap (`MAX_FINISHED_ROWS = 500`, `board.rs`) |
@@ -342,7 +342,7 @@ Web and mobile are a separate future project.
 ## Never verified anywhere
 
 State these as unverified in any PR that touches them, until someone has run them:
-- macOS: nothing has been built or run.
+- macOS: `.dmg` release bundles compile and verify in `.github/workflows/release.yml`, but running and testing on physical Apple hardware has not been verified yet.
 - A real OS keychain backend (tests use a fake external store).
 - Input methods (IME), drag and drop from other applications, the native file picker.
 - SSH and SFTP against servers other than OpenSSH; telnet against servers other than busybox telnetd.
