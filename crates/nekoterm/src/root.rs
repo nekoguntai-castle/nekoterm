@@ -1594,9 +1594,7 @@ impl Root {
     pub(crate) fn new_with_detached(
         window: &mut Window,
         cx: &mut Context<Self>,
-        detached: panes::DetachedTab<PaneState>,
-        quick_saves: Vec<(PaneId, crate::quick_save::TakenEntry)>,
-        asks: MovedAsks,
+        bundle: crate::window_hub::TabTransferBundle,
         custom_titlebar: bool,
     ) -> Root {
         let mut root = Self::new_shell_init(window, cx, custom_titlebar);
@@ -1607,32 +1605,15 @@ impl Root {
             .clone();
         match phase {
             crate::window_hub::StorePhase::Opening => {}
-            crate::window_hub::StorePhase::Ready {
-                profile_existed,
-                temporary,
-            } => {
-                root.profile_existed = profile_existed;
-                root.temporary = temporary;
-                root.phase = Phase::Ready;
-                let (settings, themes, profiles, layouts) = {
-                    let rt = cx.global::<crate::window_hub::AppRuntime>();
-                    (
-                        rt.settings.clone(),
-                        rt.themes.clone(),
-                        rt.profiles.clone(),
-                        rt.layouts.clone(),
-                    )
-                };
-                root.layouts = layouts;
-                root.apply_settings(settings, themes, profiles, None, window, cx);
-                root.sidebar.update(cx, |s, cx| s.reload(cx));
-                root.quick_drawer.update(cx, |q, cx| q.reload(cx));
+            crate::window_hub::StorePhase::Ready { .. } => {
+                root.apply_runtime_store_ready(window, cx);
             }
             crate::window_hub::StorePhase::Failed(f) => {
                 root.phase = Phase::Failed(f);
             }
         }
-        root.adopt_detached_tab(detached, quick_saves, asks, None, window, cx);
+        root.startup_restored = true;
+        let _ = root.adopt_detached_tab(bundle, None, None, window, cx);
         root
     }
 
@@ -1671,7 +1652,9 @@ impl Root {
         let widgets_panel = cx.new(|cx| crate::widgets_panel::WidgetsPanel::new(window, cx));
         let quick_drawer = cx.new(|cx| crate::quick_drawer::QuickDrawer::new(window, cx));
         let toasts = cx.new(|_| ToastHost::new(palette));
-        cx.set_global(app::ToastHostGlobal(toasts.downgrade()));
+        if crate::window_hub::window_count(cx) == 0 || window.is_window_active() {
+            cx.set_global(app::ToastHostGlobal(toasts.downgrade()));
+        }
         let window_id = window.window_handle().window_id();
         // The window's gate goes with it (ui/focus.rs `WindowGates`).
         cx.on_release(move |_, cx| crate::ui::focus::WindowGates::forget(window_id, cx))
@@ -1932,7 +1915,9 @@ impl Root {
                     // Any key release while another window is active will not arrive here.
                     this.key_repeat.clear();
                     let mut changed = false;
-                    if cx.has_active_drag() && this.active_tab_drag.is_some() {
+                    let over_other_window = if cx.has_active_drag()
+                        && this.active_tab_drag.is_some()
+                    {
                         // Cancel stale tab drags (e.g. Alt-Tab mid-drag) unless the pointer is
                         // actively over another NekoTerm window waiting to receive the drop.
                         let pos = window.mouse_position();
@@ -1946,22 +1931,39 @@ impl Root {
                         let win_bounds = window.bounds();
                         let global_pt =
                             gpui::point(win_bounds.origin.x + pos.x, win_bounds.origin.y + pos.y);
-                        let over_other = !in_win
+                        !in_win
                             && crate::window_hub::window_at_global_point(
                                 global_pt,
                                 this.window_id,
                                 cx,
                             )
-                            .is_some();
-                        if !over_other {
+                            .is_some()
+                    } else {
+                        false
+                    };
+                    if !over_other_window {
+                        if cx.has_active_drag() {
                             cx.stop_active_drag(window);
-                            this.active_tab_drag = None;
-                            this.tab_tear_off_hint.set(false);
+                            changed = true;
                         }
-                        this.tab_drag_hover = None;
-                        this.pane_drag_hover = None;
-                        this.float_drag = None;
-                        this.snap_preview = None;
+                        if this.active_tab_drag.take().is_some() {
+                            changed = true;
+                        }
+                        if this.tab_tear_off_hint.get() {
+                            this.tab_tear_off_hint.set(false);
+                            changed = true;
+                        }
+                    }
+                    if this.tab_drag_hover.take().is_some() {
+                        changed = true;
+                    }
+                    if this.pane_drag_hover.take().is_some() {
+                        changed = true;
+                    }
+                    if this.float_drag.take().is_some() {
+                        changed = true;
+                    }
+                    if this.snap_preview.take().is_some() {
                         changed = true;
                     }
                     if let Some((ed, _)) = &this.toolbar_editor {
@@ -2261,7 +2263,7 @@ impl Root {
         cx.notify();
     }
 
-    pub(crate) fn on_runtime_store_ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn apply_runtime_store_ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (profile_existed, temporary, settings, themes, profiles, layouts) = {
             let rt = cx.global::<crate::window_hub::AppRuntime>();
             let (profile_existed, temporary) = match rt.store_phase {
@@ -2287,6 +2289,11 @@ impl Root {
         self.apply_settings(settings, themes, profiles, None, window, cx);
         self.sidebar.update(cx, |s, cx| s.reload(cx));
         self.quick_drawer.update(cx, |q, cx| q.reload(cx));
+        self.refresh_toolbar_refs(cx);
+    }
+
+    pub(crate) fn on_runtime_store_ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_runtime_store_ready(window, cx);
         self.open_initial(window, cx);
         self.pump_external(window, cx);
         self.finish_deferred_only_dir_fallback(window, cx);
@@ -2383,6 +2390,9 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.unlock_queue_modal().is_some() || !self.pending.is_empty() {
+            self.start_pending(window, cx);
+        }
         let fs: Vec<_> = self
             .modals
             .iter()
@@ -3507,7 +3517,7 @@ impl Root {
     /// Re-apply this window's single-instance globals when this window becomes active so
     /// background windows cannot leave stale `WindowStatus`/palette values. (The keyboard gate is
     /// not one of them: every window has its own, `publish_gate`.)
-    fn sync_window_globals(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn sync_window_globals(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.publish_gate(window, cx);
         if !self.owns_window_globals(window, cx) {
             return;
@@ -3818,11 +3828,15 @@ impl Root {
     ) -> Option<gpui::Size<gpui::Pixels>> {
         if let Placement::ReplaceInPlace(target) = at {
             let area = self.tile_box(window);
-            let r = self
+            let tab = self
                 .ws
                 .tab_index_of(target)
-                .and_then(|i| self.ws.tabs.get(i))
-                .and_then(|t| t.layout.as_ref()?.rect_of(area, target))?;
+                .and_then(|i| self.ws.tabs.get(i))?;
+            let r = tab
+                .layout
+                .as_ref()
+                .and_then(|l| l.rect_of(area, target))
+                .or_else(|| tab.floating_pane(target).map(|fp| fp.rect.to_pixels(area)))?;
             return Some(gpui::size(px(r.w), px(r.h)));
         }
         let Placement::Split { target, axis } = at else {
@@ -5343,6 +5357,7 @@ impl Root {
             return;
         }
         if let Pane::RemoteDesktop(v) = &ps.view {
+            v.update(cx, |v, _| v.mark_reconnect());
             match ps.live_bookmark_id(cx).map(str::to_string) {
                 Some(b) => self.connect_bookmark(
                     b,
@@ -6108,7 +6123,10 @@ impl Root {
         }
         let idx = self.ws.tab_index_by_id(tab_id)?;
         let headers = self.tab_dock_headers(tab_id, cx);
-        Some((self.ws.tabs[idx].layout.clone(), headers))
+        Some((
+            crate::ui::dock::effective_source_layout(&self.ws.tabs[idx]),
+            headers,
+        ))
     }
 
     pub(crate) fn has_active_docked_transfers_on_last_tab(&self, cx: &gpui::App) -> bool {
@@ -6174,7 +6192,7 @@ impl Root {
         tab_id: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<(crate::window_hub::DetachedPayload, Option<String>)> {
+    ) -> Option<(crate::window_hub::TabTransferBundle, Option<String>)> {
         if self.closing_window || !self.modals.is_empty() {
             return None;
         }
@@ -6250,50 +6268,88 @@ impl Root {
                 self.refresh_palette(window, cx);
             }
             self.select(self.ws.active, window, cx);
+            self.schedule_session_save(cx);
         } else {
             self.prune_orphaned_pending_drop_uploads(cx);
         }
         cx.notify();
-        Some(((detached, quick_saves, moved_asks), pending_toast))
+        Some((
+            crate::window_hub::TabTransferBundle {
+                detached,
+                quick_saves,
+                asks: moved_asks,
+            },
+            pending_toast,
+        ))
     }
 
     pub(crate) fn adopt_detached_tab(
         &mut self,
-        mut detached: panes::DetachedTab<PaneState>,
-        quick_saves: Vec<(PaneId, crate::quick_save::TakenEntry)>,
-        asks: MovedAsks,
+        mut bundle: crate::window_hub::TabTransferBundle,
         slot: Option<usize>,
+        dock: Option<(PaneId, crate::ui::tiles::Dir)>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> u64 {
-        for (id, state) in &mut detached.panes {
+    ) -> Result<u64, Box<crate::window_hub::TabTransferBundle>> {
+        let prev_active = self.ws.active;
+        for (id, state) in &mut bundle.detached.panes {
             let sub =
                 self.subscribe_pane(*id, &state.view, state.history_target.as_ref(), window, cx);
             state._sub = Some(sub);
         }
-        let idx = self.ws.insert_tab(detached, slot);
+        let idx = self.ws.insert_tab(bundle.detached, slot);
         let inserted_tab_id = self.ws.tabs[idx].id;
-        self.quick_saves.insert_entries(quick_saves);
-        self.x11_asks.extend(asks.x11);
-        self.agent_fwd_asks.extend(asks.agent_fwd);
-        self.select(idx, window, cx);
+        if let Some((target, dir)) = dock
+            && !self.dock_tab_onto(inserted_tab_id, target, dir, window, cx)
+        {
+            let mut rolled_back =
+                self.ws
+                    .take_tab(idx)
+                    .unwrap_or_else(|| crate::ui::panes::DetachedTab {
+                        tab: crate::ui::panes::Tab {
+                            id: inserted_tab_id,
+                            title: String::new(),
+                            origin: target,
+                            name: None,
+                            layout: None,
+                            floating: Vec::new(),
+                            active: target,
+                            zoomed: None,
+                        },
+                        panes: Default::default(),
+                    });
+            for (_, state) in &mut rolled_back.panes {
+                state._sub = None;
+            }
+            if !self.ws.is_empty() {
+                let restore_idx = prev_active.min(self.ws.tabs.len() - 1);
+                self.select(restore_idx, window, cx);
+            }
+            cx.notify();
+            return Err(Box::new(crate::window_hub::TabTransferBundle {
+                detached: rolled_back,
+                quick_saves: bundle.quick_saves,
+                asks: bundle.asks,
+            }));
+        }
+        let recheck = self.quick_saves.insert_entries(bundle.quick_saves);
+        for id in recheck {
+            self.quick_established(id, cx);
+        }
+        self.x11_asks.extend(bundle.asks.x11);
+        self.agent_fwd_asks.extend(bundle.asks.agent_fwd);
+        if dock.is_none() {
+            self.select(idx, window, cx);
+        }
         self.derive_broadcast_flags(cx);
         self.pump_x11_asks(window, cx);
         self.sync_share_roster(cx);
         self.pump_agent_fwd_asks(window, cx);
+        if dock.is_none() {
+            self.schedule_session_save(cx);
+        }
         cx.notify();
-        inserted_tab_id
-    }
-
-    pub(crate) fn dock_tab_onto_public(
-        &mut self,
-        tab_id: u64,
-        pane: PaneId,
-        dir: crate::ui::tiles::Dir,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.dock_tab_onto(tab_id, pane, dir, window, cx);
+        Ok(inserted_tab_id)
     }
 
     #[cfg(all(test, not(windows)))]
@@ -6339,6 +6395,80 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         self.run_action(a, window, cx);
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn toolbar_live_state_for_test(
+        &self,
+        cx: &gpui::App,
+    ) -> crate::ui::toolbar::ToolbarLiveState {
+        self.toolbar_live_state(cx)
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn status_bar_model_for_test(
+        &self,
+        cx: &gpui::App,
+    ) -> Option<crate::status_bar::StatusBarModel> {
+        self.status_bar_model(cx)
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn fleet_summary_for_test(
+        &self,
+        cx: &gpui::App,
+    ) -> crate::widgets_panel::FleetSummary {
+        self.fleet_summary(cx)
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn run_toolbar_widget_for_test(
+        &mut self,
+        kind: nekoterm_store::toolbar::ToolbarWidgetKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_toolbar_widget(kind, window, cx);
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn run_send_text_for_test(
+        &mut self,
+        text: String,
+        enter: bool,
+        shown: bool,
+        unattended: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_send_text(text, enter, shown, unattended, window, cx);
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn known_quick_commands_for_test(&self) -> &std::collections::HashSet<String> {
+        &self.known_quick_commands
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn toasts_entity_id_for_test(&self) -> gpui::EntityId {
+        self.toasts.entity_id()
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn toggle_float_active_for_test(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_float_active(window, cx);
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn enable_status_bar_for_test(&mut self, on: bool, cx: &mut Context<Self>) {
+        let mut s = (*self.settings).clone();
+        crate::status_bar::set_enabled(&mut s, on);
+        self.settings = Arc::new(s);
+        cx.notify();
     }
 
     #[cfg(all(test, not(windows)))]
@@ -6455,6 +6585,39 @@ impl Root {
         ));
         let tab_id = *self.tab_ids_for_test().last().expect("inserted tab");
         (tab_id, view)
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn active_tab_id_for_test(&self) -> Option<u64> {
+        self.ws.tabs.get(self.ws.active).map(|t| t.id)
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn queue_x11_ask_for_test(
+        &mut self,
+        req: crate::x11::AskRequest,
+        pane: gpui::WeakEntity<SshView>,
+    ) {
+        self.x11_asks.push_back((req, pane));
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn queue_agent_fwd_ask_for_test(
+        &mut self,
+        req: crate::agent_fwd::AskRequest,
+        pane: gpui::WeakEntity<SshView>,
+    ) {
+        self.agent_fwd_asks.push_back((req, pane));
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn x11_ask_count_for_test(&self) -> usize {
+        self.x11_asks.len()
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn agent_fwd_ask_count_for_test(&self) -> usize {
+        self.agent_fwd_asks.len()
     }
 
     /// What closing `panes` does to unfinished transfers of their file browsers or in-band
@@ -7072,7 +7235,7 @@ impl Root {
     }
 
     /// Move gpui focus to whoever owns the keyboard, if it is not there already.
-    fn sync_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn sync_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.follow_terminal_check(cx);
         self.sync_focus_with(false, window, cx);
     }
@@ -7540,8 +7703,11 @@ impl Root {
                 });
             }
             AppRequest::QuickCommandsChanged => {
-                self.quick_drawer.update(cx, |q, cx| q.reload(cx));
-                self.refresh_toolbar_refs(cx);
+                self.on_quick_commands_changed(cx);
+                let wid = self.window_id;
+                cx.defer(move |cx| {
+                    crate::window_hub::broadcast_quick_commands_changed(Some(wid), cx);
+                });
             }
             AppRequest::CustomizeToolbar(cfg) => {
                 self.open_toolbar_editor(Some(cfg), window, cx);
@@ -8072,6 +8238,22 @@ impl Root {
         Some(id)
     }
 
+    pub(crate) fn on_quick_commands_changed(&mut self, cx: &mut Context<Self>) {
+        self.quick_drawer.update(cx, |q, cx| q.reload(cx));
+        self.refresh_toolbar_refs(cx);
+        cx.notify();
+    }
+
+    fn cancel_all_drags(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_pane_drag(window, cx);
+        self.active_tab_drag = None;
+        self.tab_drag_hover = None;
+        self.tab_tear_off_hint.set(false);
+        if cx.has_active_drag() {
+            cx.stop_active_drag(window);
+        }
+    }
+
     /// Show `dialog` as the topmost modal (called by `dialogs::open`). Returns its id: everything
     /// attached to the dialog afterwards (callbacks, backdrop) is attached by that id.
     pub(crate) fn push_modal<T>(
@@ -8085,6 +8267,7 @@ impl Root {
     where
         T: Render + Focusable + EventEmitter<AppRequest>,
     {
+        self.cancel_all_drags(window, cx);
         // Every modal is this root's window's (a subscription bound to a view window would die
         // with it, leaving the terminal stuck behind the modal). The id returned here is what the
         // caller attaches its callbacks to, so a push cannot be deferred: a request from a view
@@ -8180,9 +8363,10 @@ impl Root {
         view: AnyView,
         focus: FocusHandle,
         prev: Option<FocusHandle>,
-        window: &Window,
-        cx: &gpui::App,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> u64 {
+        self.cancel_all_drags(window, cx);
         let id = self.next_modal;
         self.next_modal += 1;
         let place = self.saved_place_now(prev, window, cx);
@@ -8313,6 +8497,9 @@ impl Root {
                 Dest::Pane { id: pane, .. } => {
                     self.cancel_pane_drop_uploads(pane, cx);
                     self.abort_auto_reconnect(pane, cx);
+                }
+                Dest::Replace(id) | Dest::ReplaceInPlace(id) => {
+                    self.end_reconnect(id, cx);
                 }
                 _ => {}
             }
@@ -10714,12 +10901,15 @@ impl Root {
             );
             return;
         }
+        self.cancel_pane_drag(window, cx);
         self.intent = Some(Intent::ActivePane);
+        self.sync_pane_visibility(cx);
         self.broadcast_reconcile(true, cx);
         self.apply_sizes(window, cx);
         self.apply_to_panes(window, cx);
         self.refresh_titles(window, cx);
         self.sync_focus(window, cx);
+        self.schedule_session_save(cx);
         cx.notify();
     }
 
@@ -10756,6 +10946,7 @@ impl Root {
             .is_some_and(|l| l.drag_divider(area, &d.path, d.index, pos))
         {
             self.apply_sizes(window, cx);
+            self.schedule_session_save(cx);
             cx.notify();
         }
     }
@@ -10775,6 +10966,7 @@ impl Root {
             self.broadcast_reconcile(true, cx);
             self.apply_sizes(window, cx);
             self.refresh_titles(window, cx);
+            self.schedule_session_save(cx);
             cx.notify();
         }
     }
@@ -10912,13 +11104,10 @@ impl Root {
     }
 
     fn cancel_pane_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let had_drag = self.float_drag.is_some()
-            || self.snap_preview.is_some()
-            || self.pane_drag_hover.is_some();
         self.float_drag = None;
         self.snap_preview = None;
         self.pane_drag_hover = None;
-        if had_drag && cx.has_active_drag() {
+        if cx.has_active_drag() && self.active_tab_drag.is_none() {
             cx.stop_active_drag(window);
         }
     }
@@ -11930,9 +12119,13 @@ impl Root {
             if matches!(dest, Dest::Files(Placement::Dock)) {
                 self.cancel_dock_opening(&files_toggle::HostKey::Bookmark(bookmark_id), cx);
             }
-            if let Dest::Pane { id, .. } = dest {
-                self.cancel_pane_drop_uploads(id, cx);
-                self.abort_auto_reconnect(id, cx);
+            match dest {
+                Dest::Pane { id, .. } => {
+                    self.cancel_pane_drop_uploads(id, cx);
+                    self.abort_auto_reconnect(id, cx);
+                }
+                Dest::Replace(id) | Dest::ReplaceInPlace(id) => self.end_reconnect(id, cx),
+                _ => {}
             }
             self.toast(
                 ToastLevel::Error,
@@ -11986,18 +12179,15 @@ impl Root {
                 return;
             }
         }
-        // A Reconnect tab's connect answered: its next press may retry. If the placeholder is
-        // gone (closed meanwhile, or already replaced by an earlier press) nothing is opened.
+        // If a Reconnect placeholder was closed or already replaced while `prepare` ran, nothing
+        // is opened. Keep `ReconnectGate` busy while `Prepared::NeedsUnlock` waits in `pending`.
         if let Dest::Replace(old) | Dest::ReplaceInPlace(old) = &dest {
             let old = *old;
-            let notice = self.ws.pane(old).and_then(|p| match &p.view {
-                Pane::Notice(v) => Some(v.clone()),
-                _ => None,
-            });
-            if let Some(v) = &notice {
-                v.update(cx, |v, cx| v.end_reconnect(cx));
-            }
-            if stale_replace(&dest, notice.is_some()) {
+            let has_notice = self
+                .ws
+                .pane(old)
+                .is_some_and(|p| matches!(&p.view, Pane::Notice(_)));
+            if stale_replace(&dest, has_notice) {
                 match r {
                     Prepared::Stream(plan) => plan.release_password(),
                     Prepared::RemoteDesktop(plan) => plan.release_password(),
@@ -12135,6 +12325,11 @@ impl Root {
             );
             return;
         }
+        let keep_reconnect_busy = matches!(r, Prepared::NeedsUnlock { .. }) && !auto;
+        let replace_id = match &dest {
+            Dest::Replace(old) | Dest::ReplaceInPlace(old) => Some(*old),
+            _ => None,
+        };
         match r {
             Prepared::Ssh {
                 bookmark,
@@ -12163,10 +12358,17 @@ impl Root {
                 let target_independent = target_pane
                     .as_ref()
                     .is_some_and(|v| v.read(cx).is_independent());
+                let existing_independent = match &dest {
+                    Dest::Pane { id, .. } => self.pane_any(*id).is_some_and(
+                        |p| matches!(&p.view, Pane::Ssh(v) if v.read(cx).is_independent()),
+                    ),
+                    _ => false,
+                };
                 let is_files = dest_is_files(&dest, existing_is_files);
                 let force_new_connection =
                     matches!(dest, Dest::NewTabFresh | Dest::Pane { fresh: true, .. })
-                        || (is_files && target_independent);
+                        || target_independent
+                        || existing_independent;
                 let mut start = SshStart {
                     opts: plan.options,
                     label: if bookmark.title.is_empty() {
@@ -12518,6 +12720,9 @@ impl Root {
                 }
                 self.toast(ToastLevel::Error, msg, cx);
             }
+        }
+        if !keep_reconnect_busy && let Some(old) = replace_id {
+            self.end_reconnect(old, cx);
         }
     }
 
@@ -13370,7 +13575,12 @@ impl Root {
                             cx.stop_propagation();
                         })
                         .on_click(move |_e, window, cx| {
-                            t_dock_btn.update(cx, |r, cx| r.toggle_float_pane(id, window, cx))
+                            t_dock_btn.update(cx, |r, cx| {
+                                if r.focus_state(window, cx).blocks_content() {
+                                    return;
+                                }
+                                r.toggle_float_pane(id, window, cx);
+                            })
                         })
                         .child("Dock"),
                 );
@@ -13412,7 +13622,12 @@ impl Root {
                         cx.stop_propagation();
                     })
                     .on_click(move |_e, window, cx| {
-                        t_close.update(cx, |r, cx| r.request_close_pane(id, window, cx))
+                        t_close.update(cx, |r, cx| {
+                            if r.focus_state(window, cx).blocks_content() {
+                                return;
+                            }
+                            r.request_close_pane(id, window, cx);
+                        })
                     })
                     .child("\u{00D7}"),
             );
@@ -15054,8 +15269,8 @@ fn take_moved_asks<T>(
 
 /// The pending questions that travel with a tab to another window.
 pub(crate) struct MovedAsks {
-    x11: Vec<(crate::x11::AskRequest, gpui::WeakEntity<SshView>)>,
-    agent_fwd: Vec<(crate::agent_fwd::AskRequest, gpui::WeakEntity<SshView>)>,
+    pub(crate) x11: Vec<(crate::x11::AskRequest, gpui::WeakEntity<SshView>)>,
+    pub(crate) agent_fwd: Vec<(crate::agent_fwd::AskRequest, gpui::WeakEntity<SshView>)>,
 }
 
 pub(crate) fn right_drawer_width(viewport_width: f32) -> f32 {
@@ -16961,6 +17176,369 @@ mod tests {
                 assert!(!r.sidebar_pref);
                 assert_eq!(r.focus_state(window, cx).owner(), Layer::Terminal);
             });
+        });
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn floating_session_reconnect_plan_placement_and_needs_unlock_gate(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::notice_view::{NoticeEvent, NoticeKind, NoticeView};
+        use crate::update::restore::{TabKind, TabRecord};
+        use gpui::{VisualTestContext, px, size};
+
+        let (root, cx): (_, &mut VisualTestContext) =
+            cx.add_window_view(super::Root::new_ready_for_test);
+        cx.simulate_resize(size(px(1200.0), px(700.0)));
+        cx.run_until_parked();
+
+        root.update_in(cx, |r, window, cx| {
+            let p1 = add_test_notice_tab(r, "tiled", window, cx);
+            let notice = cx.new(|cx| {
+                NoticeView::new(
+                    NoticeKind::SessionReconnect {
+                        record: TabRecord {
+                            title: "srv".into(),
+                            name: None,
+                            kind: TabKind::Bookmark { id: "bm-1".into() },
+                        },
+                        error: None,
+                    },
+                    cx,
+                )
+            });
+            let sub = cx.subscribe_in(&notice, window, |_, _, _: &NoticeEvent, _, _| {});
+            let fp_id = crate::ui::panes::PaneId::alloc();
+            assert!(r.push_tab(
+                fp_id,
+                super::Pane::Notice(notice.clone()),
+                "srv".into(),
+                None,
+                Default::default(),
+                Default::default(),
+                None,
+                sub,
+                super::Placement::Split {
+                    target: p1,
+                    axis: super::Axis::Horizontal,
+                },
+                window,
+                cx,
+            ));
+            r.toggle_float_pane(fp_id, window, cx);
+            assert!(r.ws.tabs[0].floating_pane(fp_id).is_some());
+
+            // D5a: plan_placement for ReplaceInPlace on a floating pane must succeed with its rect.
+            let sz = r.plan_placement(
+                crate::ui::panes::PaneId::alloc(),
+                super::Placement::ReplaceInPlace(fp_id),
+                window,
+                cx,
+            );
+            assert!(sz.is_some(), "floating ReplaceInPlace must resolve size");
+
+            // D5c: NeedsUnlock in on_prepared keeps ReconnectGate busy while queued in pending,
+            // and cancel_pending releases it.
+            assert!(notice.update(cx, |v, cx| v.begin_reconnect(cx)));
+            r.on_prepared(
+                "bm-1".into(),
+                super::Dest::ReplaceInPlace(fp_id),
+                None,
+                false,
+                super::Prepared::NeedsUnlock {
+                    bookmark_title: "srv".into(),
+                },
+                window,
+                cx,
+            );
+            assert!(!r.pending.is_empty());
+            assert!(
+                !notice.update(cx, |v, cx| v.begin_reconnect(cx)),
+                "ReconnectGate must remain busy while waiting in pending"
+            );
+            r.cancel_pending(cx);
+            assert!(
+                notice.update(cx, |v, cx| v.begin_reconnect(cx)),
+                "cancel_pending must clear ReconnectGate"
+            );
+            r.end_reconnect(fp_id, cx);
+        });
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn push_modal_cancels_float_drag_and_blocks_pane_drops(cx: &mut gpui::TestAppContext) {
+        use super::{FloatDragKind, FloatDragSession, tab_menu::PaneDragHover};
+        use crate::ui::floating::{FloatRect, SnapZone};
+        use gpui::{VisualTestContext, px, size};
+
+        let (root, cx): (_, &mut VisualTestContext) =
+            cx.add_window_view(super::Root::new_ready_for_test);
+        cx.simulate_resize(size(px(1200.0), px(700.0)));
+        cx.run_until_parked();
+
+        root.update_in(cx, |r, window, cx| {
+            let p1 = add_test_notice_tab(r, "t1", window, cx);
+            let p2 = add_test_notice_split(r, p1, "t1b", window, cx);
+            let _p3 = add_test_notice_tab(r, "t2", window, cx);
+            let tab2_id = r.ws.tabs[1].id;
+            r.select(0, window, cx);
+            r.toggle_float_pane(p2, window, cx);
+
+            r.float_drag = Some(FloatDragSession {
+                pane_id: p2,
+                kind: FloatDragKind::Move,
+                start_rect: FloatRect::new(0.2, 0.2, 0.4, 0.4),
+                start_x: 100.0,
+                start_y: 100.0,
+            });
+            r.snap_preview = Some((p2, SnapZone::LeftHalf));
+            r.pane_drag_hover = Some(PaneDragHover::Tab {
+                pane: p2,
+                tab_id: tab2_id,
+            });
+
+            // Opening a modal cancels active float/pane drags.
+            r.run_action(Action::ShowAbout, window, cx);
+            assert!(r.float_drag.is_none());
+            assert!(r.snap_preview.is_none());
+            assert!(r.pane_drag_hover.is_none());
+
+            // While modal is open, drop_pane_on_tab / drop_pane_on_new_tab must be refused.
+            r.drop_pane_on_tab(p2, tab2_id, window, cx);
+            assert_eq!(r.ws.tab_index_of(p2), Some(0));
+            r.drop_pane_on_new_tab(p2, window, cx);
+            assert_eq!(r.ws.tabs.len(), 2);
+        });
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn unlock_elsewhere_resumes_pending_and_closes_standalone_unlock_dialog(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{VisualTestContext, px, size};
+
+        let (root, cx): (_, &mut VisualTestContext) =
+            cx.add_window_view(super::Root::new_ready_for_test);
+        cx.simulate_resize(size(px(1200.0), px(700.0)));
+        cx.run_until_parked();
+
+        let p1 = root.update_in(cx, |r, window, cx| add_test_notice_tab(r, "t1", window, cx));
+        cx.run_until_parked();
+
+        // 1) Queue an UnlockQueue pending item, then simulate another window unlocking.
+        root.update_in(cx, |r, window, cx| {
+            r.on_prepared(
+                "missing-bm".into(),
+                super::Dest::ReplaceInPlace(p1),
+                None,
+                false,
+                super::Prepared::NeedsUnlock {
+                    bookmark_title: "missing".into(),
+                },
+                window,
+                cx,
+            );
+            assert!(r.unlock_queue_modal().is_some());
+            assert!(!r.pending.is_empty());
+
+            r.on_vault_unlocked_elsewhere(window, cx);
+            assert!(r.unlock_queue_modal().is_none());
+            assert!(r.pending.is_empty());
+        });
+        cx.run_until_parked();
+
+        // 2) A standalone Unlock dialog (not an UnlockQueue) also closes on unlock elsewhere.
+        root.update_in(cx, |r, window, cx| {
+            r.open_dialog(
+                DialogKind::Unlock {
+                    reason: "unlock".into(),
+                },
+                window,
+                cx,
+            );
+            assert_eq!(r.modals.len(), 1);
+            r.on_vault_unlocked_elsewhere(window, cx);
+        });
+        cx.run_until_parked();
+        root.read_with(cx, |r, _| {
+            assert_eq!(
+                r.modals.len(),
+                0,
+                "D7a: standalone Unlock dialog must close when vault unlocks elsewhere"
+            );
+        });
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn c7_split_of_independent_non_files_ssh_pane_stays_independent(cx: &mut gpui::TestAppContext) {
+        use gpui::{VisualTestContext, px, size};
+        use nekoterm_store::model::SshSession;
+        use nekoterm_store::{Bookmark, Session};
+
+        let (root, cx): (_, &mut VisualTestContext) =
+            cx.add_window_view(super::Root::new_ready_for_test);
+        cx.simulate_resize(size(px(1200.0), px(700.0)));
+        cx.run_until_parked();
+
+        root.update_in(cx, |r, window, cx| {
+            let bm = Bookmark::new(
+                "host.example",
+                Session::Ssh(SshSession {
+                    host: "host.example".into(),
+                    port: 22,
+                    username: "user".into(),
+                    ..Default::default()
+                }),
+            );
+            let bm = crate::app::services(cx)
+                .unwrap()
+                .store()
+                .create_bookmark(bm)
+                .unwrap();
+
+            let mut start = test_ssh_start("host.example", Some(&bm.id));
+            start.force_new_connection = true;
+            let parent_id = r
+                .open_ssh_at(
+                    start,
+                    Default::default(),
+                    Default::default(),
+                    None,
+                    super::Placement::NewTab,
+                    window,
+                    cx,
+                )
+                .expect("open parent ssh");
+            let parent_view = match &r.ws.pane(parent_id).unwrap().view {
+                super::Pane::Ssh(v) => v.clone(),
+                _ => panic!("expected ssh pane"),
+            };
+            assert!(parent_view.read(cx).is_independent());
+
+            let svc = crate::app::services(cx).unwrap();
+            let prepared = crate::connect::flow::prepare(&svc, &bm.id, &Default::default(), None);
+            let fp = prepared.trust().map(|t| t.fingerprint.clone());
+            if let Some(ps) = r.pane_any_mut(parent_id) {
+                ps.fingerprint = fp.clone();
+            }
+            let before_count = r.ws.tabs[0].all_panes().len();
+            r.on_prepared(
+                bm.id.clone(),
+                super::Dest::Split {
+                    target: parent_id,
+                    axis: super::Axis::Horizontal,
+                },
+                fp,
+                false,
+                prepared,
+                window,
+                cx,
+            );
+            let panes = r.ws.tabs[0].all_panes();
+            assert_eq!(panes.len(), before_count + 1);
+            let child_id = panes.into_iter().find(|id| *id != parent_id).unwrap();
+            let child_view = match &r.ws.pane(child_id).unwrap().view {
+                super::Pane::Ssh(v) => v.clone(),
+                _ => panic!("expected child ssh pane"),
+            };
+            assert!(
+                child_view.read(cx).is_independent(),
+                "C7: split of independent SSH pane must stay independent even when non-Files"
+            );
+        });
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn g5_connect_pane_with_mode_marks_remote_desktop_for_reconnect(cx: &mut gpui::TestAppContext) {
+        use crate::remote_desktop_view::{
+            RemoteDesktopPlan, RemoteDesktopView, RemoteDesktopViewEvent,
+        };
+        use gpui::{VisualTestContext, px, size};
+        use nekoterm_core::remote_desktop::RemoteDesktopProtocol;
+
+        let (root, cx): (_, &mut VisualTestContext) =
+            cx.add_window_view(super::Root::new_ready_for_test);
+        cx.simulate_resize(size(px(1200.0), px(700.0)));
+        cx.run_until_parked();
+
+        let pane_and_view = root.update_in(cx, |r, window, cx| {
+            let bm = nekoterm_store::Bookmark::new(
+                "rdp",
+                nekoterm_store::Session::Vnc(nekoterm_store::model::VncSession {
+                    host: "127.0.0.1".into(),
+                    port: 5900,
+                    ..Default::default()
+                }),
+            );
+            let bm = crate::app::services(cx)
+                .unwrap()
+                .store()
+                .create_bookmark(bm)
+                .unwrap();
+
+            // Start as RDP with a username and no password -> enters Phase::NeedPassword (live,
+            // non-down, with restart_guard disarmed) so restart() is rejected unless mark_reconnect()
+            // was called.
+            let plan = RemoteDesktopPlan {
+                protocol: RemoteDesktopProtocol::Rdp,
+                host: "127.0.0.1".into(),
+                port: 3389,
+                username: "alice".into(),
+                domain: None,
+                password: None,
+                width: 800,
+                height: 600,
+                view_only: false,
+                scale_to_fit: false,
+                tls_accept_self_signed: false,
+                label: "rdp".into(),
+                bookmark_id: Some(bm.id.clone()),
+                trust: None,
+                terminal: Default::default(),
+                notices: Vec::new(),
+                private: false,
+            };
+            let settings = r.term_settings(&Default::default(), cx);
+            let tid = r.theme_id_of(&Default::default(), None, true).to_string();
+            let theme = r.renderer_theme(&tid, settings.min_contrast);
+            let view = cx.new(|cx| RemoteDesktopView::new(plan, settings, theme, None, window, cx));
+            let id = crate::ui::panes::PaneId::alloc();
+            let sub = cx.subscribe_in(&view, window, |_, _, _: &RemoteDesktopViewEvent, _, _| {});
+            let svc = crate::app::services(cx).unwrap();
+            let fp = crate::connect::flow::prepare(&svc, &bm.id, &Default::default(), None)
+                .trust()
+                .map(|t| t.fingerprint.clone());
+            assert!(r.push_tab(
+                id,
+                super::Pane::RemoteDesktop(view.clone()),
+                "rdp".into(),
+                Some(bm.id.clone()),
+                Default::default(),
+                Default::default(),
+                None,
+                sub,
+                super::Placement::NewTab,
+                window,
+                cx,
+            ));
+            if let Some(ps) = r.pane_any_mut(id) {
+                ps.fingerprint = fp;
+            }
+            assert!(view.read(cx).has_prompt());
+            r.connect_pane_with_mode(id, false, false, window, cx);
+            (id, view)
+        });
+        cx.run_until_parked();
+        root.read_with(cx, |_, cx| {
+            assert!(
+                !pane_and_view.1.read(cx).has_prompt(),
+                "G5: connect_pane_with_mode must call mark_reconnect so restart transitions off NeedPassword"
+            );
         });
     }
 }
