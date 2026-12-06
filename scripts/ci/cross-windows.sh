@@ -38,10 +38,10 @@
 # variable.
 #
 # Environment:
-#   XWIN_CACHE_DIR                      cache location (cargo-xwin's own variable)
+#   XWIN_CACHE_DIR                      cache location (cargo-xwin's own variable; defaults to /opt/xwin-sdk when baked, else ~/.cache/cargo-xwin)
 #   NEKOTERM_ACCEPT_MS_SDK_LICENSE=1    allow the first download, see above
 #   CROSS_SKIP_CLIPPY=1                 only `check`, no clippy
-#   CROSS_VERIFY_SYSROOT=0              skip the sysroot checksum and cache-release check (local runs only; CI always checks)
+#   CROSS_VERIFY_SYSROOT=0              skip the sysroot checksum and cache-release check (local runs only; CI always checks); =force re-hashes even a baked /opt/xwin-sdk
 #   XWIN_MSVC_SYSROOT_DOWNLOAD_URL      sysroot release to download (default: the pinned "url" line)
 #   CROSS_BUILD=1                       also `cargo xwin build -p nekoterm` (debug) per target
 #   CARGO_TARGET_DIR                    use a RAM disk or a scratch directory for the (large) output
@@ -65,6 +65,10 @@ for tool in cargo cargo-xwin clang lld-link llvm-lib rustup; do
   command -v "$tool" >/dev/null 2>&1 || die "$tool not found on PATH"
 done
 
+BAKED_SDK=${CROSS_BAKED_XWIN_DIR:-/opt/xwin-sdk}
+if [ -z "${XWIN_CACHE_DIR+x}" ] && [ -f "$BAKED_SDK/windows-msvc-sysroot/DONE" ]; then
+  export XWIN_CACHE_DIR="$BAKED_SDK"
+fi
 CACHE=${XWIN_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/cargo-xwin}
 
 # The licence gate is checked for every requested target, not once for "a cache directory
@@ -137,7 +141,16 @@ $target
   fi
   # The sysroot exists now: stop unless it is the recorded one (once per run is enough).
   if [ "${CROSS_VERIFY_SYSROOT:-1}" != "0" ] && [ -z "$VERIFIED" ]; then
-    scripts/ci/verify-xwin-sysroot.sh "$SYSROOT/windows-msvc-sysroot" || die "Windows sysroot checksum check failed"
+    PINNED_SHA=$(grep -E '^[0-9a-f]{64}[[:space:]]*$' "$PIN_FILE" 2>/dev/null | head -n1 | tr -d '[:space:]')
+    BAKED_SHA=""
+    if [ "${CROSS_VERIFY_SYSROOT:-1}" != "force" ] && [ "$CACHE" = "$BAKED_SDK" ] && [ -f "$SYSROOT/VERIFIED_SHA256" ]; then
+      BAKED_SHA=$(tr -d '[:space:]' <"$SYSROOT/VERIFIED_SHA256")
+    fi
+    if [ -n "$PINNED_SHA" ] && [ "$BAKED_SHA" = "$PINNED_SHA" ] && [ -f "$SYSROOT/DONE" ] && [ "$(tr -d '[:space:]' <"$SYSROOT/DONE")" = "$XWIN_MSVC_SYSROOT_DOWNLOAD_URL" ]; then
+      echo "cross-windows: using pre-verified baked Windows sysroot ($BAKED_SHA)"
+    else
+      scripts/ci/verify-xwin-sysroot.sh "$SYSROOT/windows-msvc-sysroot" || die "Windows sysroot checksum check failed"
+    fi
     VERIFIED=1
   fi
   INC="$SYSROOT/windows-msvc-sysroot/include"

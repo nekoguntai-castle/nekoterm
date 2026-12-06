@@ -1,0 +1,9 @@
+# cargo-nextest configuration for CI runs (`cargo nextest run --profile ci`).
+
+[profile.ci]
+fail-fast = false
+retries = 0
+slow-timeout = { period = "30s", terminate-after = 4 }
+status-level = "fail"
+final-status-level = "slow"
+test-threads = "num-cpus"
