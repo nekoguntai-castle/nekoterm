@@ -11,7 +11,6 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use rustls::DigitallySignedStruct;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::ring::default_provider;
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature};
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use sha2::{Digest, Sha256};
@@ -1632,6 +1631,7 @@ struct RdpCertVerifier {
     accept_self_signed: bool,
     callback: Option<CertVerifyCallback>,
     platform: Option<Arc<dyn ServerCertVerifier>>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
 }
 
 impl std::fmt::Debug for RdpCertVerifier {
@@ -1694,7 +1694,7 @@ impl ServerCertVerifier for RdpCertVerifier {
             message,
             cert,
             dss,
-            &default_provider().signature_verification_algorithms,
+            &self.provider.signature_verification_algorithms,
         )
     }
 
@@ -1708,12 +1708,12 @@ impl ServerCertVerifier for RdpCertVerifier {
             message,
             cert,
             dss,
-            &default_provider().signature_verification_algorithms,
+            &self.provider.signature_verification_algorithms,
         )
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        default_provider()
+        self.provider
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -1722,7 +1722,7 @@ impl ServerCertVerifier for RdpCertVerifier {
 fn build_tls_connector(
     config: &RemoteDesktopConfig,
 ) -> Result<tokio_rustls::TlsConnector, RemoteDesktopError> {
-    let provider = Arc::new(default_provider());
+    let provider = Arc::new(crate::tls_crypto_provider());
     let platform = if !config.tls_accept_self_signed && config.cert_verifier.is_none() {
         rustls_platform_verifier::Verifier::new(Arc::clone(&provider))
             .ok()
@@ -1736,6 +1736,7 @@ fn build_tls_connector(
         accept_self_signed: config.tls_accept_self_signed,
         callback: config.cert_verifier.clone(),
         platform,
+        provider: Arc::clone(&provider),
     });
     let tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
