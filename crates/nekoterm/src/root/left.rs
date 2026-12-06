@@ -663,11 +663,8 @@ impl Root {
         if next == s {
             return;
         }
-        if next.floats != s.floats {
-            self.apply_rail(next, window, cx);
-        } else {
-            self.set_sides(next.sides, window, cx);
-        }
+        // A placement on purpose: recorded as decided (`LastSides::placed`).
+        self.apply_rail(next, window, cx);
     }
 
     /// Is `v` anywhere: on a side, or in its own window?
@@ -2732,6 +2729,7 @@ impl Root {
         let hover = p.hover;
         div()
             .id(id)
+            .debug_selector(move || id.to_string())
             .px(px(8.0))
             .h(px(22.0))
             .flex()
@@ -3100,6 +3098,10 @@ impl Root {
             return;
         }
         self.set_sides(next.sides, window, cx);
+        // Recorded once, as decided: `show_sides` ran `LastSides::moved` again from the sides it
+        // had, which would merge into what a placement on purpose forgot
+        // (`LastSides::placed`).
+        self.view_last = next.last;
         // Sides that are already the saved ones and hidden: the call above opens them.
         if !self.sidebar_visible {
             self.set_sidebar_visible(true, window, cx);

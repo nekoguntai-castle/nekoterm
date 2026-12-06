@@ -19311,6 +19311,75 @@ mod gpui_tests {
         kept(cx, "after a reveal");
     }
 
+    /// The owner's decision: the Files icon's hide, then its show, brings back exactly what was
+    /// on screen at the hide. Bookmarks on the left, the pair side by side on the right: This
+    /// computer's tab x, then "Show local files" on Server (a placement on purpose), then the
+    /// Files icon twice: what was on screen comes back (History beside This computer), not the
+    /// places remembered from before.
+    /// Then three tabs in one place, Server drawn: the same tabs and drawn tab come back. (A
+    /// gpui test: runs on Linux, not on Windows.)
+    #[gpui::test]
+    fn the_files_icon_brings_back_exactly_what_was_on_screen(cx: &mut TestAppContext) {
+        use crate::left_panel::{Arrange, PanelMode, Sides, View};
+        let (root, cx) = open_test_root(cx);
+        let refresh = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        };
+        let click = |id: &'static str, cx: &mut VisualTestContext| {
+            let Some(at) = cx.debug_bounds(id) else {
+                panic!("{id} is not drawn");
+            };
+            let at = at.center();
+            cx.simulate_click(at, gpui::Modifiers::none());
+            refresh(cx);
+        };
+        let set = |right: PanelMode, cx: &mut VisualTestContext| {
+            cx.update(|window, app| {
+                root.update(app, |r, cx| {
+                    r.set_sides(
+                        Sides {
+                            left: Some(PanelMode::BOOKMARKS),
+                            right: Some(right),
+                            bottom: None,
+                        },
+                        window,
+                        cx,
+                    )
+                })
+            });
+            refresh(cx);
+        };
+        let sides = |cx: &mut VisualTestContext| root.read_with(cx, |r, _| r.panel.sides);
+        // History a tab of This computer's place (a tab row: its x is drawn).
+        let with_history = PanelMode::alone(View::LocalFiles)
+            .with_tab(View::LocalFiles, View::Transfers)
+            .activate(View::LocalFiles)
+            .next_to(View::LocalFiles, View::Files, false, Arrange::SideBySide);
+        set(with_history, cx);
+        click("panel-tab-close-local_files", cx);
+        click("files-show-local", cx);
+        let shown = sides(cx);
+        let m = shown.right.expect("the right side");
+        assert_eq!(m.cell_of(View::LocalFiles), Some(1), "{shown:?}");
+        assert!(!m.holds(View::Files), "{shown:?}");
+        click("rail-files", cx);
+        assert!(!sides(cx).holds(View::LocalFiles), "{:?}", sides(cx));
+        click("rail-files", cx);
+        assert_eq!(sides(cx), shown, "after Show local files");
+        // Three tabs in one place, Server drawn.
+        let tabs = PanelMode::alone(View::LocalFiles)
+            .with_tab(View::LocalFiles, View::Files)
+            .with_tab(View::LocalFiles, View::Transfers)
+            .activate(View::Files);
+        set(tabs, cx);
+        let shown = sides(cx);
+        click("rail-files", cx);
+        click("rail-files", cx);
+        assert_eq!(sides(cx), shown, "tabs");
+    }
+
     /// Review finding: a settings reload read before the bottom height's own write put the old
     /// height back. A reload older than that write is not taken; a newer one is.
     #[gpui::test]
