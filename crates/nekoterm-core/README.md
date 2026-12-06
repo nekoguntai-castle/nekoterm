@@ -86,7 +86,7 @@ the reasoning and the numbers are in the header of `src/pty/coalesce.rs`.
 
 ## SSH (`ssh` feature)
 
-`nekoterm_core::ssh` is an SSH client built on [`russh`](https://crates.io/crates/russh) 0.65 (no UI, no
+`nekoterm_core::ssh` is an SSH client built on [`russh`](https://crates.io/crates/russh) 0.66 (no UI, no
 terminal reads). The GUI enables it. All connections share **one**
 multi-thread tokio runtime (`ssh::runtime`, 2 to 4 workers); async callers can also use their own.
 
@@ -134,7 +134,7 @@ conn.remove_forward(id).await?;
   russh's channel empty and queues the data. The window is handed back to the server only when the consumer took the bytes
   (shell: the frame was delivered to the 8-frame events channel; forward: written to the socket; stream: read). A consumer that
   stops reading therefore stops *its own* remote sender after about 4 MiB and nothing else: other shells, other forwards, new channel
-  opens, keystrokes and keepalives keep working, and memory stays bounded by the window. Stock russh 0.65 cannot do this (it
+  opens, keystrokes and keepalives keep working, and memory stays bounded by the window. Stock russh 0.66 cannot do this (it
   refills the window on arrival and then blocks the whole connection task on a full 100-slot channel), so the workspace uses a
   small patched copy, `third_party/russh` (see `NEKOTERM.md` there). Input, resize and close use separate queues: closing a
   shell works even while input is blocked on a full remote window.
@@ -239,11 +239,15 @@ warning is recorded), `${ENV}` expansion, canonicalisation, `ControlMaster`, GSS
 
 Modern mode (default), in preference order:
 
-* kex: `mlkem768x25519-sha256`, `curve25519-sha256`, `curve25519-sha256@libssh.org`, `ecdh-sha2-nistp256`, `ecdh-sha2-nistp384`,
-  `ecdh-sha2-nistp521`, `diffie-hellman-group-exchange-sha256`, `diffie-hellman-group18-sha512`, `diffie-hellman-group17-sha512`,
-  `diffie-hellman-group16-sha512`, `diffie-hellman-group15-sha512`, `diffie-hellman-group14-sha256` (plus the `ext-info-c` and
-  `kex-strict-c-v00@openssh.com` protocol extensions)
-* host key: `ssh-ed25519`, `ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384`, `ecdsa-sha2-nistp521`, `rsa-sha2-512`, `rsa-sha2-256`
+* kex: `mlkem768x25519-sha256`, `sntrup761x25519-sha512`, `sntrup761x25519-sha512@openssh.com`,
+  `mlkem768nistp256-sha256`, `mlkem1024nistp384-sha384`, `curve25519-sha256`,
+  `curve25519-sha256@libssh.org`, `ecdh-sha2-nistp256`, `ecdh-sha2-nistp384`, `ecdh-sha2-nistp521`,
+  `diffie-hellman-group-exchange-sha256`, `diffie-hellman-group18-sha512`,
+  `diffie-hellman-group17-sha512`, `diffie-hellman-group16-sha512`, `diffie-hellman-group15-sha512`,
+  `diffie-hellman-group14-sha256` (plus the `ext-info-c` and `kex-strict-c-v00@openssh.com`
+  protocol extensions)
+* host key: `ssh-ed25519`, `ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384`, `ecdsa-sha2-nistp521`,
+  `rsa-sha2-512`, `rsa-sha2-256`, `ssh-mldsa44-ed25519`, `ssh-mldsa87-p384`
 * cipher: `chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com`, `aes128-gcm@openssh.com`, `aes256-ctr`, `aes192-ctr`, `aes128-ctr`
 * mac: `hmac-sha2-512-etm@openssh.com`, `hmac-sha2-256-etm@openssh.com`, `hmac-sha2-512`, `hmac-sha2-256`
 * compression: `none`, `zlib@openssh.com`
@@ -256,7 +260,7 @@ Legacy mode (`legacy_algorithms = true`) offers all of the above, then adds:
 * mac: `hmac-sha1-etm@openssh.com`, `hmac-sha1`
 
 `ssh::algorithms::names(legacy)` returns exactly these lists (a unit test pins "modern has no SHA-1/CBC/ssh-rsa/ssh-dss, legacy is a
-superset"). Anything russh 0.65.4 does not implement (blowfish, arcfour, `sntrup761x25519`, pre-auth `zlib`, ...) is not offered in either mode.
+superset"). Anything russh 0.66.1 does not implement (blowfish, arcfour, pre-auth `zlib`, ...) is not offered in either mode.
 
 ### X11 forwarding
 
