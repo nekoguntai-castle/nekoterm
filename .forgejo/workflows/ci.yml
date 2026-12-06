@@ -27,12 +27,12 @@ env:
   CARGO_NET_RETRY: "5"
   NEKOTERM_GIT_COMMIT: "000000000000"
   # Cargo.toml sets fat LTO + codegen-units=1 + panic=abort for shipped release binaries;
-  # override in CI for jobs that still use `--release` (e.g. `docker`) so builds stay optimized
+  # override in CI for any invocation that uses `--release` so builds stay optimized
   # (-O2, debug_assertions=false) without spending minutes per binary in LTO, and set panic=unwind
   # so `cargo build --release` and `cargo test --release` share compiled dependencies. GUI/hook
-  # builds (`build`) use `[profile.ci-test]`, workspace unit tests (`test`)
-  # use `[profile.ci-unit]`, and real releases (.github/workflows/release.yml) still use Cargo.toml
-  # as-is.
+  # builds (`build`) and container integration tests (`docker`) use `[profile.ci-test]`, workspace
+  # unit tests (`test`) use `[profile.ci-unit]`, and real releases (.github/workflows/release.yml)
+  # still use Cargo.toml as-is.
   CARGO_PROFILE_RELEASE_LTO: "off"
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
   CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
@@ -386,12 +386,17 @@ jobs:
           SCCACHE_WEBDAV_PASSWORD: ${{ secrets.SCCACHE_WEBDAV_PASSWORD }}
         run: bash scripts/ci/setup-ci-build-env.sh --linker=fast
 
-      # Pre-compile workspace tests with full CPU, then run test binaries in parallel.
+      # Pre-compile workspace tests with full CPU when falling back to the parallel binary runner;
+      # cargo-nextest compiles and executes in one pass below.
       - name: Compile workspace tests
         shell: bash
         env:
           ARTIFACTS_JSON: ${{ runner.temp }}/test-artifacts.json
         run: |
+          if command -v cargo-nextest >/dev/null 2>&1; then
+            echo "cargo-nextest detected; next step will compile and run tests"
+            exit 0
+          fi
           if ! cargo test --profile ci-unit --workspace --no-run --message-format=json > "$ARTIFACTS_JSON"; then
             python3 - "$ARTIFACTS_JSON" <<'PY' || true
           import json, sys
@@ -420,7 +425,11 @@ jobs:
           NEKOTERM_INBAND_TESTS: skip
         run: |
           set -euo pipefail
-          TEST_JOBS=6 bash scripts/ci/run-test-bins-parallel.sh "$RUNNER_TEMP/test-artifacts.json"
+          if command -v cargo-nextest >/dev/null 2>&1; then
+            cargo nextest run --profile ci --cargo-profile ci-unit --workspace
+          else
+            TEST_JOBS=6 bash scripts/ci/run-test-bins-parallel.sh "$RUNNER_TEMP/test-artifacts.json"
+          fi
           cargo test --profile ci-unit --workspace --doc
           scripts/ci/check-no-test-hooks.sh --check-features
 
@@ -457,13 +466,17 @@ jobs:
   # its content is pinned by scripts/ci/xwin-sysroot.sha256 (checked by
   # scripts/ci/verify-xwin-sysroot.sh) and cached on that file.
   cross-windows:
-    name: cross-windows
+    name: cross-windows (${{ matrix.target }})
     needs: changes
     if: needs.changes.outputs.cross_windows == 'true'
     runs-on: ubuntu-latest
     container:
       image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-cross@sha256:3d6a2e74d83bf4a616ef935803eef9a224cc95b12e41412f69d1138ac64dc0ac
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-pc-windows-msvc, x86_64-pc-windows-msvc]
     env:
       # Setting this to 1 accepts, on behalf of whoever owns this repository,
       # Microsoft's licences for the MSVC CRT and the Windows SDK, which
@@ -495,34 +508,52 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-trixie-cross-registry-v3-
 
+      - name: Check for pre-baked Windows SDK
+        id: xwin_sdk
+        run: |
+          if [ -f /opt/xwin-sdk/windows-msvc-sysroot/DONE ]; then
+            echo "baked=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "baked=false" >> "$GITHUB_OUTPUT"
+          fi
+
       # The MSVC CRT and Windows SDK sysroot that cargo-xwin downloads (several
       # GB). Keyed on the cargo-xwin pin and the recorded sysroot checksum only: the
       # download does not depend on our code, so a source change never fetches it
       # again. cross-windows.sh verifies the restored or downloaded tree against the
       # checksum, so a stale or different cache fails instead of being used.
+      # Skipped when the container image already bakes /opt/xwin-sdk.
       - name: Restore Windows SDK cache
         id: cache-xwin
+        if: steps.xwin_sdk.outputs.baked != 'true'
         uses: https://data.forgejo.org/actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/cargo-xwin
           key: ${{ runner.os }}-xwin-sdk-${{ hashFiles('scripts/ci/setup-xwin.sh', 'scripts/ci/xwin-sysroot.sha256') }}
 
-      # Compiled output for both targets; keyed on the dependency set.
+      # Compiled output per target; keyed on the dependency set.
       - name: Restore target cache
         id: cache-target
         uses: https://data.forgejo.org/actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: target
-          key: ${{ runner.os }}-trixie-cross-target-v5-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**', 'crates/nekoterm-store/Cargo.toml', 'crates/nekoterm-store/src/**') }}
+          key: ${{ runner.os }}-trixie-cross-${{ matrix.target }}-target-v6-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**', 'crates/nekoterm-store/Cargo.toml', 'crates/nekoterm-store/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-trixie-cross-target-v5-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
-            ${{ runner.os }}-trixie-cross-target-v5-
+            ${{ runner.os }}-trixie-cross-${{ matrix.target }}-target-v6-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
+            ${{ runner.os }}-trixie-cross-${{ matrix.target }}-target-v6-
 
       - name: Check Rust toolchain
         run: scripts/ci/setup-rust.sh
 
       - name: Restore third_party mtimes
         run: bash scripts/ci/restore-third-party-mtime.sh restore target
+
+      - name: Configure CI build environment
+        env:
+          SCCACHE_WEBDAV_ENDPOINT: ${{ vars.SCCACHE_WEBDAV_ENDPOINT }}
+          SCCACHE_WEBDAV_USERNAME: ${{ secrets.SCCACHE_WEBDAV_USERNAME }}
+          SCCACHE_WEBDAV_PASSWORD: ${{ secrets.SCCACHE_WEBDAV_PASSWORD }}
+        run: bash scripts/ci/setup-ci-build-env.sh --linker=none
 
       - name: Check cargo-xwin
         run: scripts/ci/setup-xwin.sh
@@ -531,9 +562,16 @@ jobs:
         run: scripts/ci/test-cross-gate.sh
 
       - name: Cross-check for Windows
+        env:
+          BAKED_XWIN: ${{ steps.xwin_sdk.outputs.baked }}
         run: |
           export PATH="$LLVM_BIN:$CARGO_HOME/bin:$PATH"
-          scripts/ci/cross-windows.sh aarch64-pc-windows-msvc x86_64-pc-windows-msvc
+          if [ "$BAKED_XWIN" != "true" ]; then
+            export XWIN_CACHE_DIR="$HOME/.cache/cargo-xwin"
+          else
+            unset XWIN_CACHE_DIR
+          fi
+          scripts/ci/cross-windows.sh --target "${{ matrix.target }}"
 
       - name: Stamp third_party trees
         run: bash scripts/ci/restore-third-party-mtime.sh stamp target
@@ -549,7 +587,7 @@ jobs:
           key: ${{ steps.cache-registry.outputs.cache-primary-key }}
 
       - name: Save Windows SDK cache
-        if: "!startsWith(github.ref, 'refs/heads/forgejo-mq/') && steps.cache-xwin.outputs.cache-hit != 'true'"
+        if: "steps.xwin_sdk.outputs.baked != 'true' && !startsWith(github.ref, 'refs/heads/forgejo-mq/') && steps.cache-xwin.outputs.cache-hit != 'true'"
         uses: https://data.forgejo.org/actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/cargo-xwin
@@ -561,6 +599,14 @@ jobs:
         with:
           path: target
           key: ${{ steps.cache-target.outputs.cache-primary-key }}
+
+      - name: Show sccache stats
+        if: always()
+        run: |
+          if [ "${RUSTC_WRAPPER:-}" = "sccache" ] && command -v sccache >/dev/null 2>&1; then
+            sccache --show-stats </dev/null || true
+            sccache --stop-server </dev/null || true
+          fi
 
   # Runs in the pre-baked Debian 13 image using the GUI binary built by `build`:
   # no apt-get, no Rust cache restore, and no duplicate compilation.
@@ -631,6 +677,8 @@ jobs:
     container:
       image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:13fb3a85f37fdef07805c2281e948c4ad48fe7d82ca58e15a1b8a10422d93727
     timeout-minutes: 45
+    env:
+      NEKOTERM_DOCKER_PROFILE: ci-test
     steps:
       - name: Checkout
         uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
@@ -653,10 +701,10 @@ jobs:
             /usr/local/cargo/registry/cache
             /usr/local/cargo/git
             target
-          key: ${{ runner.os }}-trixie-ssh-v6-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**') }}
+          key: ${{ runner.os }}-trixie-ssh-v7-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-trixie-ssh-v6-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
-            ${{ runner.os }}-trixie-ssh-v6-
+            ${{ runner.os }}-trixie-ssh-v7-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
+            ${{ runner.os }}-trixie-ssh-v7-
 
       - name: Check Rust toolchain
         if: hashFiles('crates/nekoterm-core/tests/fixture/fixture.sh') != ''
@@ -696,7 +744,7 @@ jobs:
           if [ -f crates/nekoterm-core/tests/fixture/inband-fixture.sh ]; then
             test_args+=(--test inband_suite --test inband_regress --test inband_interop)
           fi
-          cargo test --release -p nekoterm-core --all-features "${test_args[@]}" --no-run
+          cargo test --profile "$NEKOTERM_DOCKER_PROFILE" -p nekoterm-core --all-features "${test_args[@]}" --no-run
 
       - name: Stamp third_party trees
         if: hashFiles('crates/nekoterm-core/tests/fixture/fixture.sh') != ''
