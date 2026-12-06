@@ -285,6 +285,10 @@ struct Offered {
     /// Hops whose saved password went out as a keyboard-interactive answer, with the prompt text
     /// it answered: the same prompt asked again is a refusal, another one is not.
     passwords_by_kbd: HashMap<usize, String>,
+    /// Last target keyboard-interactive password prompt answered by the user per hop, so a typo
+    /// retry on the same prompt replaces the mistyped capture instead of counting as a second
+    /// distinct password prompt or offering the mistyped password to save.
+    typed_kbd_prompts: HashMap<usize, String>,
     passphrases: HashSet<(usize, PathBuf)>,
 }
 
@@ -555,6 +559,9 @@ impl Prompter for SavedSecretsPrompter {
                     offered.passwords_by_kbd.insert(idx, prompt.clone());
                 }
                 let again = offered.passwords_by_kbd.get(&idx) == Some(&prompt);
+                if !first && again {
+                    offered.passwords_by_kbd.remove(&idx);
+                }
                 (first, !first && again)
             };
             if first {
@@ -575,14 +582,24 @@ impl Prompter for SavedSecretsPrompter {
                 && let Some([a]) = ans.as_deref()
                 && !a.is_empty()
             {
-                // Keep the first typed answer of keyboard-interactive; count the rounds, so that
-                // more than one (an expiry flow, two PAM modules) offers nothing.
+                // Keep the first typed answer across distinct prompts (an expiry flow, two PAM
+                // modules: more than one round offers nothing), but replace the mistyped answer
+                // when the user retries the exact same prompt.
+                let same_typed_prompt = {
+                    let mut offered = lock(&self.offered);
+                    let prev = offered.typed_kbd_prompts.insert(idx, prompt);
+                    prev.as_deref() == offered.typed_kbd_prompts.get(&idx).map(String::as_str)
+                };
                 let mut c = lock(&self.capture);
                 if c.password_via != Some(VIA_KBD) {
                     c.password = Some(a.clone());
                     c.password_via = Some(VIA_KBD);
+                    c.kbd_password_rounds += 1;
+                } else if same_typed_prompt && c.kbd_password_rounds == 1 {
+                    c.password = Some(a.clone());
+                } else {
+                    c.kbd_password_rounds += 1;
                 }
-                c.kbd_password_rounds += 1;
             }
             ans
         })
@@ -1508,5 +1525,79 @@ mod tests {
             key_bm_a1, key_quick,
             "bookmark and quick-connect must not cross-pool"
         );
+    }
+
+    #[test]
+    fn three_round_kbd_int_refusal_then_typo_then_real_password_never_offers_typo() {
+        // Round 1: saved wrong password -> Round 2: user mistypes "kbd" -> Round 3: user enters "kbd2".
+        let inner = Typed::new(None);
+        let (p, cap) = make(inner.clone(), saved(&[(0, "wrong-saved")], &[]));
+
+        let r1 = answers(block_on(p.keyboard_interactive(kbd(
+            0,
+            1,
+            &[("Password:", false)],
+        ))));
+        assert_eq!(r1, vec!["wrong-saved"]);
+        assert_eq!(inner.asked.load(Ordering::SeqCst), 0);
+
+        let r2 = answers(block_on(p.keyboard_interactive(kbd(
+            0,
+            1,
+            &[("Password:", false)],
+        ))));
+        assert_eq!(r2, vec!["kbd"]);
+        assert_eq!(inner.asked.load(Ordering::SeqCst), 1);
+
+        let r3 = answers(block_on(p.keyboard_interactive(kbd(
+            0,
+            1,
+            &[("Password:", false)],
+        ))));
+        assert_eq!(r3, vec!["kbd2"]);
+        assert_eq!(inner.asked.load(Ordering::SeqCst), 2);
+
+        let c = lock(&cap).take();
+        assert!(c.saved_password_refused);
+        assert_eq!(
+            text(&c.password).as_deref(),
+            Some("kbd2"),
+            "mistyped Round 2 password must be replaced by Round 3 retry on the same prompt"
+        );
+        assert_eq!(c.kbd_password_rounds, 1);
+        assert_eq!(c.offer_via(), Some(VIA_KBD));
+
+        // If Round 3 asks a distinct second password prompt instead, offer_via() must be None
+        // (and refusal accounting still ran only once).
+        let inner2 = Typed::new(None);
+        let (p2, cap2) = make(inner2, saved(&[(0, "wrong-saved")], &[]));
+        assert_eq!(
+            answers(block_on(p2.keyboard_interactive(kbd(
+                0,
+                1,
+                &[("Password:", false)],
+            )))),
+            vec!["wrong-saved"]
+        );
+        assert_eq!(
+            answers(block_on(p2.keyboard_interactive(kbd(
+                0,
+                1,
+                &[("Password:", false)],
+            )))),
+            vec!["kbd"]
+        );
+        assert_eq!(
+            answers(block_on(p2.keyboard_interactive(kbd(
+                0,
+                1,
+                &[("Enter login password:", false)],
+            )))),
+            vec!["kbd2"]
+        );
+        let c2 = lock(&cap2).take();
+        assert!(c2.saved_password_refused);
+        assert_eq!(c2.kbd_password_rounds, 2);
+        assert_eq!(c2.offer_via(), None);
     }
 }

@@ -478,20 +478,6 @@ impl Store {
         Ok(Some(leased))
     }
 
-    /// Re-record the binding row of `key` under `mac_key` for `value` (migration to a store that
-    /// keeps a different key).
-    pub(crate) fn rebind_secret(
-        &self,
-        key: &SecretKey,
-        value: &SecretString,
-        mac_key: &MacKey,
-    ) -> Result<()> {
-        self.with_tx(|tx| match get_raw(tx, &key.owner)? {
-            Some(b) => bind_on(tx, &b, key, value, mac_key),
-            None => Ok(()),
-        })
-    }
-
     /// The destination a bookmark points at now.
     pub fn bookmark_destination(&self, bookmark_id: &str) -> Result<Destination> {
         let b = self.get_bookmark(bookmark_id)?;
