@@ -25,7 +25,10 @@ test-hooks = []
 
 [dependencies]
 nekoterm-core = { path = "../nekoterm-core", default-features = false, features = ["ssh", "telnet", "serial", "update", "inband", "remote-desktop", "ai", "mcp"] }
+nekoterm-ipc = { path = "../nekoterm-ipc" }
+nekoterm-report = { path = "../nekoterm-report" }
 nekoterm-store = { path = "../nekoterm-store" }
+nekoterm-term-core = { path = "../nekoterm-term-core" }
 alacritty_terminal = "=0.26.0"
 url = "2"
 # gpui's default `windows-manifest` feature embeds its own RT_MANIFEST #1, which collides with ours
@@ -41,7 +44,7 @@ serde = { version = "1", features = ["derive"] }
 tokio = { version = "1.54.1", features = ["sync", "time"] }
 unicode-width = "0.2"
 unicode-segmentation = "1"
-# The hand-over challenge (single_instance): a keyed hash, as the store uses.
+# Keyed hashes (binding_trust.rs, files/edit.rs).
 hmac = "0.13"
 sha2 = "0.11"
 # The key mixed into the names of partly copied files (files/mod.rs).

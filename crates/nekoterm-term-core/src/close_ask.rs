@@ -98,13 +98,6 @@ impl From<nekoterm_core::platform::SessionProcs> for Others {
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    /// For app tests whose shell sits idle at its prompt but that need the "still running"
-    /// question (quit, close): every live session asks.
-    pub static ASK_FOR_EVERY_LIVE_SESSION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 /// Is `program` (a path or a name) an interactive shell, one that sits at its prompt when the OS
 /// shows it alone in its terminal's foreground? (`wsl.exe` is not: the Linux programs it runs are
 /// not Windows processes the OS can see.)
@@ -133,10 +126,6 @@ pub fn is_known_shell(program: &str) -> bool {
 /// Is a question needed to close this session? `live`: the session has not ended (an ended one
 /// has nothing to lose, whatever it was).
 pub fn needs_question(live: bool, session: Session) -> bool {
-    #[cfg(test)]
-    if live && ASK_FOR_EVERY_LIVE_SESSION.with(std::cell::Cell::get) {
-        return true;
-    }
     live && match session {
         Session::Remote => true,
         Session::Local(l) => {

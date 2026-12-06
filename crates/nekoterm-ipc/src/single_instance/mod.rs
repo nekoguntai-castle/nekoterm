@@ -24,7 +24,7 @@
 //! can read; run on Windows: see `docs/windows-arm64.md`). The request is one JSON line, the
 //! answer is `ok` or a sentence.
 
-use crate::ssh_view::SshArgs;
+use crate::SshArgs;
 use futures::channel::mpsc;
 use serde::{Deserialize, Serialize};
 use std::fs::{File, TryLockError};

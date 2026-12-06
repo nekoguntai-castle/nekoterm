@@ -1,0 +1,3 @@
+# nekoterm-report
+
+UI-agnostic problem report assembly and redaction for NekoTerm. Builds the redacted report text from build/OS facts, non-sensitive settings, diagnostic log lines, and in-memory seen connection names (`redact`, `seen`), without any GUI or network dependency.

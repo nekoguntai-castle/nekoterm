@@ -1,0 +1,14 @@
+[package]
+name = "nekoterm-term-core"
+version = "0.1.0-rc.10"
+license = "PolyForm-Noncommercial-1.0.0"
+edition = "2024"
+description = "UI-agnostic terminal state, search, mouse encoding, history carry-over, and OSC 52 policy for NekoTerm"
+
+[dependencies]
+alacritty_terminal = "=0.26.0"
+nekoterm-core = { path = "../nekoterm-core", default-features = false }
+nekoterm-store = { path = "../nekoterm-store" }
+
+[dev-dependencies]
+serde_json = "1.0.154"

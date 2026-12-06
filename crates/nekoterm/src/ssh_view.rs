@@ -46,15 +46,7 @@ use nekoterm_store::lease::Leased;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-/// What the user asked for on the command line or in quick connect.
-#[derive(Clone, Debug, Default)]
-pub struct SshArgs {
-    /// `[user@]host[:port]` or an ssh_config alias.
-    pub target: String,
-    pub port: Option<u16>,
-    pub user: Option<String>,
-    pub identity_files: Vec<PathBuf>,
-}
+pub use nekoterm_ipc::SshArgs;
 
 /// Why a target with a password in it is refused (the text never repeats the password).
 pub const PASSWORD_IN_TARGET: &str = "A password cannot be part of the address: it would show up in the window title, the tab and the log, and be sent as the user name. Type user@host; NekoTerm asks for the password securely when the server needs it.";

@@ -138,6 +138,7 @@ impl Finder {
     }
 
     #[cfg(test)]
+    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.matches.len()
     }
@@ -165,7 +166,6 @@ impl Finder {
             .take_while(move |(_, m)| m.start.row <= last)
     }
 
-    #[cfg(test)]
     /// Search the whole grid again, all at once (what the tests and a caller with nothing else to
     /// do use). The bar uses [`Finder::begin`] and [`Finder::advance`] in time slices instead.
     pub fn search<T>(&mut self, term: &Term<T>, anchor: Pos) {
@@ -389,6 +389,7 @@ impl Finder {
     }
 
     /// Go to the next match; after the last one, the first.
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Step {
         self.step(true)
     }

@@ -1,0 +1,24 @@
+[package]
+name = "nekoterm-ipc"
+version = "0.1.0-rc.10"
+license = "PolyForm-Noncommercial-1.0.0"
+edition = "2024"
+description = "UI-agnostic single-instance hand-over IPC and deep-link parsing for NekoTerm"
+
+[dependencies]
+futures = "0.3"
+hmac = "0.13"
+nekoterm-store = { path = "../nekoterm-store" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[target.'cfg(windows)'.dependencies]
+getrandom = "0.4"
+nekoterm-core = { path = "../nekoterm-core", default-features = false }
+
+[dev-dependencies]
+tempfile = "3"

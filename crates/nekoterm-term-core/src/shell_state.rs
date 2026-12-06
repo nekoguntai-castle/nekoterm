@@ -738,6 +738,19 @@ mod tests {
     use nekoterm_core::shell_integration::OscScanner;
     use nekoterm_core::shell_integration::ShellEvent;
 
+    fn screen_text<T: EventListener>(term: &Term<T>) -> String {
+        let grid = term.grid();
+        let mut s = String::new();
+        for l in 0..grid.screen_lines() {
+            let row = &grid[Line(l as i32)];
+            for c in 0..grid.columns() {
+                s.push(row[Column(c)].c);
+            }
+            s.push('\n');
+        }
+        s
+    }
+
     struct Dims(usize, usize);
     impl Dimensions for Dims {
         fn total_lines(&self) -> usize {
@@ -1205,7 +1218,7 @@ mod tests {
         );
         assert_eq!(r.st.marks.records().len(), 1);
         assert_eq!(r.prompt_row_text(0), "$ p");
-        let before = crate::snapshot::screen_text(&r.term);
+        let before = screen_text(&r.term);
         assert!(!before.contains("zzz"), "{before:?}");
         r.feed(b"\x1b[?2026l");
         assert_eq!(r.proc.sync_bytes_count(), 0);
@@ -1214,7 +1227,7 @@ mod tests {
             "$ p",
             "still right after the update ends"
         );
-        assert!(crate::snapshot::screen_text(&r.term).contains("zzz"));
+        assert!(screen_text(&r.term).contains("zzz"));
     }
 
     #[test]
