@@ -46,7 +46,7 @@ impl Client {
                 TlsConfig::builder()
                     .root_certs(RootCerts::PlatformVerifier)
                     .unversioned_rustls_crypto_provider(std::sync::Arc::new(
-                        rustls::crypto::ring::default_provider(),
+                        crate::tls_crypto_provider(),
                     ))
                     .build(),
             );
