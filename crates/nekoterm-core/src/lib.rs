@@ -44,3 +44,16 @@ pub use spec::{
 
 /// Reduced stack size (256 KiB) for simple, non-recursive I/O worker threads.
 pub(crate) const IO_THREAD_STACK: usize = 256 * 1024;
+
+/// Shared TLS crypto provider for `ureq` and `tokio-rustls`.
+///
+/// `rustls` 0.23.48 deprecated the `ring` provider in favour of `aws-lc-rs` (for post-quantum
+/// key exchange), but `aws-lc-sys` needs CMake/Go tooling absent from the Windows cross-check
+/// CI image. Keeping a single seam makes a future switch to `aws-lc-rs` a one-line change.
+#[cfg(any(feature = "ai", feature = "remote-desktop", feature = "update"))]
+pub(crate) fn tls_crypto_provider() -> rustls::crypto::CryptoProvider {
+    #[allow(deprecated)]
+    {
+        rustls::crypto::ring::default_provider()
+    }
+}

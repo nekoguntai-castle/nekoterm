@@ -489,9 +489,7 @@ fn build_agent(allow_loopback_http: bool) -> Agent {
         .tls_config(
             TlsConfig::builder()
                 .root_certs(RootCerts::PlatformVerifier)
-                .unversioned_rustls_crypto_provider(Arc::new(
-                    rustls::crypto::ring::default_provider(),
-                ))
+                .unversioned_rustls_crypto_provider(Arc::new(crate::tls_crypto_provider()))
                 .build(),
         );
     if allow_loopback_http {
