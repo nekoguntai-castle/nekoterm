@@ -55,8 +55,8 @@ Host *
 CFG
 export NEKOTERM_SSH_CONFIG="$OUT/ssh_config" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts"
 unset SSH_AUTH_SOCK
-# The engine's own limiter makes a 6 MB transfer last about six seconds, long enough to pause/cancel.
-export NEKOTERM_FILES_RATE_LIMIT=${NEKOTERM_FILES_RATE_LIMIT:-1000000}
+# The engine's own limiter makes a 6 MB transfer last ~4.2 seconds, long enough to pause/cancel/fail.
+export NEKOTERM_FILES_RATE_LIMIT=${NEKOTERM_FILES_RATE_LIMIT:-1500000}
 export NEKOTERM_PERF=1
 APP_ARGS="ssh fixture"
 . "$ROOT/scripts/lib-e2e.sh"
@@ -66,10 +66,8 @@ srv() { docker exec -i -u tester "$BASTION_CONTAINER" sh -c "$1"; }
 srv_sha() { srv "sha256sum '$1' 2>/dev/null" | cut -d' ' -f1; }
 local_sha() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
 # Wait until a command succeeds, up to N seconds.
-until_ok() { for _ in $(seq $(( ${2:-20} * 5 ))); do eval "$1" >/dev/null 2>&1 && return 0; sleep 0.2; done; return 1; }
+until_ok() { for _ in $(seq $(( ${2:-20} * 20 ))); do eval "$1" >/dev/null 2>&1 && return 0; sleep 0.05; done; return 1; }
 size_of() { stat -c %s "$1" 2>/dev/null || echo 0; }
-log_count() { local n; n=$(grep -ac "$1" "$OUT/app.log" 2>/dev/null); echo "${n:-0}"; }
-wait_log_gt() { until_ok "[ \"\$(log_count '$1')\" -gt $2 ]" "${3:-20}"; }
 accepted() { docker exec "$BASTION_CONTAINER" sh -c "grep -c 'Accepted password' /tmp/sshd_2201.conf.log 2>/dev/null || true" | tr -d '\r\n'; }
 goto_dir() {
   local n; n=$(log_count "PERF files-list-done")
@@ -79,25 +77,25 @@ goto_dir() {
 }
 wait_local_part() {
   local dir=$1 p
-  for _ in $(seq 75); do
+  for _ in $(seq 300); do
     for p in "$dir"/.*.nekopart; do
       if [ -f "$p" ] && [ "$(stat -c %s "$p" 2>/dev/null || echo 0)" -gt 0 ]; then
         sleep 0.6
         return 0
       fi
     done
-    sleep 0.2
+    sleep 0.05
   done
   return 1
 }
 wait_srv_part() {
   local dir=$1
-  for _ in $(seq 75); do
+  for _ in $(seq 300); do
     if [ -n "$(srv "ls -a '$dir' | grep nekopart")" ]; then
       sleep 0.6
       return 0
     fi
-    sleep 0.2
+    sleep 0.05
   done
   return 1
 }
@@ -116,19 +114,26 @@ srv "cd ~/e2e/evil && touch \"\$(printf 'esc\\033[31mred\\342\\200\\256gpj.exe')
 check "the fixture has 5000 entries in the big folder" '[ "$(srv "ls ~/e2e/many | wc -l")" = 5000 ]'
 
 A0=$(accepted)
+HK_EV=$(log_count "E2E_EVENT ssh_prompt kind=host_key")
 start_app
-sleep 2.0
+wait_log_gt "E2E_EVENT ssh_prompt kind=host_key" "$HK_EV" 15; sleep 1.4   # YesNoKeys quiet period (1.0s)
 shot s00-first-window
-$XI key y; sleep 2.0
+PW_EV=$(log_count "E2E_EVENT ssh_prompt kind=password")
+$XI key y
+wait_log_gt "E2E_EVENT ssh_prompt kind=password" "$PW_EV" 15; sleep 0.25
+CONN_EV=$(log_count "E2E_EVENT ssh_state=connected")
 $XI seq type "$PASSWORD" key Return
-until_ok '[ "$(accepted)" -gt "$A0" ]' 15; sleep 0.5
+wait_log_gt "E2E_EVENT ssh_state=connected" "$CONN_EV" 15
+until_ok '[ "$(accepted)" -gt "$A0" ]' 15; sleep 0.3
 # ---- 1. a folder made through the terminal, then Files for this host
 $XI seq type 'mkdir ~/made-here && echo hello > ~/made-here/note.txt && echo MADE-OK' key Return
 until_ok 'srv "test -f ~/made-here/note.txt"' 10; sleep 0.2
 shot s01-terminal
 $XI seq key ctrl+shift+p sleep 0.4 type 'Open files for this host' sleep 0.4
 shot s02-palette
-$XI key Return; sleep 1.8
+PW_EV=$(log_count "E2E_EVENT ssh_prompt kind=password")
+$XI key Return
+wait_log_gt "E2E_EVENT ssh_prompt kind=password" "$PW_EV" 15; sleep 0.25
 shot s03-files-password-prompt
 LD0=$(log_count "PERF files-list-done")
 $XI seq type "$PASSWORD" key Return
@@ -263,12 +268,16 @@ $XI type 'big30'; sleep 0.4
 k ctrl+d 0.8
 $XI seq type "$OUT/dl3" key Return
 wait_local_part "$OUT/dl3"
+END_EV=$(log_count "E2E_EVENT ssh_state=ended")
 docker exec "$BASTION_CONTAINER" sh -c "pkill -9 -f 'sshd-session.*tester'" >/dev/null 2>&1
-sleep 2.5
+wait_log_gt "E2E_EVENT ssh_state=ended" "$END_EV" 15; sleep 0.25
 shot s24-connection-lost
 PART3=$(ls "$OUT"/dl3/.big30.bin.*.nekopart 2>/dev/null | head -1)
 check "connection lost: the partial file is still there and nothing was published" '[ -n "$PART3" ] && [ ! -e "$OUT/dl3/big30.bin" ]'
-k Return 2.0
+sleep 1.25  # LetterGate quiet period (1.0s)
+PW_EV=$(log_count "E2E_EVENT ssh_prompt kind=password")
+k Return 0.0
+wait_log_gt "E2E_EVENT ssh_prompt kind=password" "$PW_EV" 15; sleep 0.25
 shot s25-reconnect-password-prompt
 LD0=$(log_count "PERF files-list-done")
 $XI seq type "$PASSWORD" key Return
@@ -333,7 +342,9 @@ check "close with a running transfer: no temporary file and no result file on th
 check "the app is alive after closing the pane" 'alive'
 
 # ---- 13. quitting with a transfer running asks first, cancels, waits for the clean-up and exits
-$XI seq key ctrl+shift+p sleep 0.4 type 'Open files for this host' sleep 0.4 key Return sleep 1.8
+PW_EV=$(log_count "E2E_EVENT ssh_prompt kind=password")
+$XI seq key ctrl+shift+p sleep 0.4 type 'Open files for this host' sleep 0.4 key Return
+wait_log_gt "E2E_EVENT ssh_prompt kind=password" "$PW_EV" 15; sleep 0.25
 LD0=$(log_count "PERF files-list-done")
 $XI seq type "$PASSWORD" key Return
 wait_log_gt "PERF files-list-done" "$LD0" 15; sleep 0.2
@@ -353,11 +364,16 @@ stop_app
 #           clean-up (an X11 WM_DELETE_WINDOW client message, which is what a window manager sends)
 echo "=== phase 13b" >> "$OUT/app.log"
 A0=$(accepted)
+PW_EV=$(log_count "E2E_EVENT ssh_prompt kind=password")
 start_app
-sleep 1.0
+wait_log_gt "E2E_EVENT ssh_prompt kind=password" "$PW_EV" 15; sleep 0.25
+CONN_EV=$(log_count "E2E_EVENT ssh_state=connected")
 $XI seq type "$PASSWORD" key Return
-until_ok '[ "$(accepted)" -gt "$A0" ]' 15; sleep 0.4
-$XI seq key ctrl+shift+p sleep 0.4 type 'Open files for this host' sleep 0.4 key Return sleep 1.8
+wait_log_gt "E2E_EVENT ssh_state=connected" "$CONN_EV" 15
+until_ok '[ "$(accepted)" -gt "$A0" ]' 15; sleep 0.25
+PW_EV=$(log_count "E2E_EVENT ssh_prompt kind=password")
+$XI seq key ctrl+shift+p sleep 0.4 type 'Open files for this host' sleep 0.4 key Return
+wait_log_gt "E2E_EVENT ssh_prompt kind=password" "$PW_EV" 15; sleep 0.25
 LD0=$(log_count "PERF files-list-done")
 $XI seq type "$PASSWORD" key Return
 wait_log_gt "PERF files-list-done" "$LD0" 15; sleep 0.2
@@ -384,13 +400,14 @@ unset NEKOTERM_FILES_RATE_LIMIT
 srv 'head -c 67108864 /dev/urandom > ~/e2e/big64.bin'
 echo "=== phase 11" >> "$OUT/app.log"
 A0=$(accepted)
+SB_EV=$(log_count "E2E_READY sidebar")
 start_app
-sleep 3.5   # the sidebar fills a moment after the window opens (more slowly on a busy machine)
+wait_log_gt "E2E_READY sidebar" "$SB_EV" 15; sleep 0.25
 shot s30-bookmarks
 # The left panel has no switch bar above the bookmark list any more (the icon rail replaced it): rows start 32 px higher than in rc.4.
-click 100 86 3 0.8
+click 100 86 3 0.6
 shot s31-bookmark-menu
-click "${MENU_FILES_X:-150}" "${MENU_FILES_Y:-155}" 1 2.0
+click "${MENU_FILES_X:-150}" "${MENU_FILES_Y:-155}" 1 0.8
 shot s32-unlock-for-files
 LD0=$(log_count "PERF files-list-done")
 $XI seq type "$MASTER" key Return

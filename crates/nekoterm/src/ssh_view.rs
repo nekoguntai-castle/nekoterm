@@ -3562,6 +3562,18 @@ impl SshView {
     }
 
     fn make_prompt(&mut self, req: PromptReq, cx: &mut Context<Self>) {
+        #[cfg(feature = "test-hooks")]
+        {
+            let kind = match &req {
+                PromptReq::Password { .. } => "password",
+                PromptReq::Passphrase { .. } => "passphrase",
+                PromptReq::Kbd { .. } => "kbd_interactive",
+                PromptReq::Unknown { .. } => "host_key",
+                PromptReq::Changed { .. } => "host_key_changed",
+                PromptReq::User { .. } => "username",
+            };
+            eprintln!("E2E_EVENT ssh_prompt kind={kind}");
+        }
         if matches!(
             req,
             PromptReq::Password { .. }
@@ -3669,6 +3681,8 @@ impl SshView {
             matches!(&p.req, Some(PromptReq::Kbd { req, .. }) if p.cur + 1 < req.prompts.len());
         if more {
             p.cur += 1;
+            #[cfg(feature = "test-hooks")]
+            eprintln!("E2E_EVENT ssh_prompt kind=kbd_interactive");
             cx.emit(SshEvent::WantsFocus);
         } else {
             self.down_state.answered = Some(p.id);
@@ -3864,6 +3878,8 @@ impl SshView {
         }
         cx.emit(SshEvent::WantsFocus);
         cx.emit(SshEvent::Established);
+        #[cfg(feature = "test-hooks")]
+        eprintln!("E2E_EVENT ssh_state=connected");
         cx.emit(SshEvent::TitleChanged);
         cx.notify();
     }
@@ -4000,6 +4016,8 @@ impl SshView {
                 }
                 cx.emit(SshEvent::WantsFocus);
                 cx.emit(SshEvent::Established);
+                #[cfg(feature = "test-hooks")]
+                eprintln!("E2E_EVENT ssh_state=connected");
                 cx.emit(SshEvent::TitleChanged);
                 cx.notify();
             }
@@ -4017,6 +4035,8 @@ impl SshView {
                     self.files_down(&why, cx);
                     let reason = Reason::ConnectionLost(why.clone());
                     self.state = State::Ended(SessionEnd::Lost(why));
+                    #[cfg(feature = "test-hooks")]
+                    eprintln!("E2E_EVENT ssh_state=ended");
                     self.maybe_schedule_auto_reconnect(&reason, cx);
                     cx.emit(SshEvent::WantsFocus);
                     cx.emit(SshEvent::TitleChanged);
@@ -4043,6 +4063,8 @@ impl SshView {
                     self.files_down(&why, cx);
                 }
                 self.state = State::Failed(reason.clone());
+                #[cfg(feature = "test-hooks")]
+                eprintln!("E2E_EVENT ssh_state=failed");
                 if let Ok(mut c) = self.capture.lock() {
                     drop(c.take());
                 }
@@ -4158,11 +4180,15 @@ impl SshView {
             self.auto_reconnect.cancel();
             self._auto_reconnect_task = None;
             self.state = State::Closed;
+            #[cfg(feature = "test-hooks")]
+            eprintln!("E2E_EVENT ssh_state=closed");
             cx.emit(SshEvent::Close);
         } else {
             let reason = Reason::from_end(Transport::Ssh, &end, true);
             let retryable = crate::reconnect::is_retryable_end(Transport::Ssh, &end, &reason);
             self.state = State::Ended(end);
+            #[cfg(feature = "test-hooks")]
+            eprintln!("E2E_EVENT ssh_state=ended");
             if retryable {
                 self.maybe_schedule_auto_reconnect(&reason, cx);
             } else {
@@ -4318,6 +4344,8 @@ impl SshView {
             self.files_down("cancelled", cx);
         }
         self.state = State::Failed(Reason::Cancelled);
+        #[cfg(feature = "test-hooks")]
+        eprintln!("E2E_EVENT ssh_state=failed");
         cx.emit(SshEvent::WantsFocus);
         cx.emit(SshEvent::TitleChanged);
         cx.notify();

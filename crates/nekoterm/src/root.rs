@@ -1269,6 +1269,10 @@ pub struct Root {
     /// File browsers in this window that were closed with transfers running: forwarded to
     /// `window_hub` on non-last window close or drained on app quit.
     cleanups: Vec<futures::channel::oneshot::Receiver<bool>>,
+    #[cfg(feature = "test-hooks")]
+    e2e_window_ready: bool,
+    #[cfg(feature = "test-hooks")]
+    e2e_sidebar_ready: bool,
 }
 
 /// The short name of the shell a plain local tab starts (`tab_label::shell_short_name`): the
@@ -1818,6 +1822,10 @@ impl Root {
             _sidebar_sub: None,
             _quick_drawer_sub: None,
             cleanups: Vec::new(),
+            #[cfg(feature = "test-hooks")]
+            e2e_window_ready: false,
+            #[cfg(feature = "test-hooks")]
+            e2e_sidebar_ready: false,
         };
         crate::window_hub::register_window(window, cx.weak_entity(), cx);
         // A tree that loads or changes redraws the marks that depend on it; a sidebar context
@@ -13976,6 +13984,17 @@ impl Root {
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "test-hooks")]
+        {
+            if self.startup_restored && !self.e2e_window_ready {
+                self.e2e_window_ready = true;
+                eprintln!("E2E_READY window");
+            }
+            if self.seen_tree_gen > 0 && !self.e2e_sidebar_ready {
+                self.e2e_sidebar_ready = true;
+                eprintln!("E2E_READY sidebar");
+            }
+        }
         self.check_term_menu(window, cx);
         self.check_tab_menu(window, cx);
         self.check_shell_menu(window, cx);

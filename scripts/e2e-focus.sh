@@ -57,89 +57,117 @@ check() { if eval "$2"; then echo "ok:   $1"; else echo "FAIL: $1"; FAIL=1; fi; 
 . "$ROOT/scripts/lib-shot.sh"
 key() { $XI key "$1"; sleep "${2:-0.25}"; }
 alive() { kill -0 "$APP" 2>/dev/null; }
+log_count() { local n; n=$(grep -acF -- "$1" "$OUT/app.log" 2>/dev/null); echo "${n:-0}"; }
+wait_log_gt() {
+  local pat=$1 prev=${2:-0} secs=${3:-20}
+  for _ in $(seq $(( secs * 20 ))); do
+    [ "$(log_count "$pat")" -gt "$prev" ] && return 0
+    sleep 0.05
+  done
+  return 1
+}
+wait_file() {
+  local path=$1 secs=${2:-15}
+  for _ in $(seq $(( secs * 20 ))); do
+    [ -e "$path" ] && return 0
+    sleep 0.05
+  done
+  return 1
+}
 
+R0=$(log_count "E2E_READY window")
 "$BIN" >>"$OUT/app.log" 2>&1 & APP=$!
-W=""; for _ in $(seq 150); do W=$(xwininfo -root -tree | grep -E '1000x640' | grep -oE '0x[0-9a-f]+' | head -1); [ -n "$W" ] && break; sleep 0.1; done
+W=""; for _ in $(seq 300); do W=$(xwininfo -root -tree | grep -E '1000x640' | grep -oE '0x[0-9a-f]+' | head -1); [ -n "$W" ] && break; sleep 0.05; done
 [ -z "$W" ] && { echo "no window"; cat "$OUT/app.log"; exit 1; }
 ( while kill -0 $APP 2>/dev/null; do xprop -id "$W" -set WM_NAME poke 2>/dev/null; sleep 0.1; done ) & POKER=$!
 WX=$(xwininfo -id "$W" | awk '/Absolute upper-left X/{print $4}'); WY=$(xwininfo -id "$W" | awk '/Absolute upper-left Y/{print $4}')
-sleep 1.2
+if wait_log_gt "E2E_READY window" "$R0" 10; then sleep 0.2; else sleep 1.0; fi
 $XI move $((WX+600)) $((WY+300))
 
 # Tab 1: a shell that echoes what it receives, line by line, into a file.
-$XI type "tee \$O/leak1.txt"; key Return 0.5
+$XI type "tee \$O/leak1.txt"; key Return 0.4
 
 # --- 1 + 5: a second tab ends while Settings is open over it
-key ctrl+shift+t 1.5
-$XI type "sleep 4; exit"; key Return 0.3
-key ctrl+comma 1.5
+rm -f "$OUT/rel1" "$OUT/exited1"
+key ctrl+shift+t 1.0
+$XI type "while [ ! -f \"\$O/rel1\" ]; do sleep 0.05; done; touch \"\$O/exited1\"; exit"; key Return 0.3
+key ctrl+comma 0.8
 shot 01-settings-open
-sleep 5
+touch "$OUT/rel1"
+wait_file "$OUT/exited1" 10; sleep 0.4
 shot 02-after-tab2-exit
-$XI type "zxcvb"; sleep 0.8
+$XI type "zxcvb"; sleep 0.5
 check "app alive after a key was typed while Settings was open and the other tab ended" alive
 check "no re-entrancy panic in the log" '! grep -q "while it is already being updated" "$OUT/app.log"'
-key Escape 0.4   # the typed letters sit in the search field: the first Escape clears it, the second closes Settings
-key Escape 0.8
+key Escape 0.3   # the typed letters sit in the search field: the first Escape clears it, the second closes Settings
+key Escape 0.6
 shot 03-settings-closed
-key Return 0.8
+key Return 0.5
 check "keys typed into Settings did not reach the shell under it" '! grep -q "zxcvb" "$OUT/leak1.txt"'
 shot 04-back-in-shell
 
 # --- 2: palette and confirmation also own the keyboard
-key ctrl+shift+p 0.8
-$XI type "mnbvc"; sleep 0.5
+key ctrl+shift+p 0.6
+$XI type "mnbvc"; sleep 0.4
 shot 05-palette
-key Escape 0.5
-key Return 0.8
+key Escape 0.4
+key Return 0.5
 check "keys typed into the command palette did not reach the shell" '! grep -q "mnbvc" "$OUT/leak1.txt"'
 # typing in the shell still works after all the dialogs
-$XI type "echo back-in-shell"; key Return 0.5
-$XI type "kjhgf"; key Return 0.8
+$XI type "echo back-in-shell"; key Return 0.4
+$XI type "kjhgf"; key Return 0.5
 check "the shell receives keys again once the dialogs are closed" 'grep -q "kjhgf" "$OUT/leak1.txt"'
-key ctrl+d 0.8
+key ctrl+d 0.5
 
 # --- 3: an SSH prompt arriving in a background tab
 $XI type "tee \$O/bg.txt"; key Return 0.3
-key ctrl+shift+g 1.0
-$XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.3
+HK_EV=$(log_count "E2E_EVENT ssh_prompt kind=host_key")
+key ctrl+shift+g 0.6
+$XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.25
 key Return 0.0
 key ctrl+shift+Tab 0.0         # to the other tab right away, before the host-key prompt arrives
-sleep 3
+wait_log_gt "E2E_EVENT ssh_prompt kind=host_key" "$HK_EV" 15; sleep 0.25
 shot 06-prompt-in-background-tab
-$XI type "background-ok"; key Return 0.5
-key ctrl+d 0.8
+$XI type "background-ok"; key Return 0.4
+key ctrl+d 0.5
 check "a prompt in a background tab did not take the keyboard from the shell in front" 'grep -q "background-ok" "$OUT/bg.txt" 2>/dev/null'
-key ctrl+Tab 1.6   # the quiet period of the question restarts when its tab comes to the front
+key ctrl+Tab 1.2   # the quiet period of the question restarts when its tab comes to the front (1.0s QuietGate)
 shot 07-prompt-after-switching-to-its-tab
-sleep 1.5; key y 2.5
-$XI type "$PASSWORD"; key Return 3.0
+PW_EV=$(log_count "E2E_EVENT ssh_prompt kind=password")
+key y 0.0
+wait_log_gt "E2E_EVENT ssh_prompt kind=password" "$PW_EV" 15; sleep 0.25
+CONN_EV=$(log_count "E2E_EVENT ssh_state=connected")
+$XI type "$PASSWORD"; key Return 0.0
+wait_log_gt "E2E_EVENT ssh_state=connected" "$CONN_EV" 15; sleep 0.35
 shot 08-connected
-$XI type "echo CONNECTED-$((6*7))"; key Return 1.0
+$XI type "echo CONNECTED-$((6*7))"; key Return 0.6
 shot 09-connected-shell
 
 # --- 4: a prompt arrives while Settings is open
-key ctrl+shift+g 1.0
-$XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.3
+HK_EV=$(log_count "E2E_EVENT ssh_prompt kind=host_key")
+key ctrl+shift+g 0.6
+$XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.25
 key Return 0.0
 key ctrl+comma 0.0
-sleep 3
+wait_log_gt "E2E_EVENT ssh_prompt kind=host_key" "$HK_EV" 15; sleep 0.25
 shot 10-settings-over-prompt
-$XI type "q"; sleep 0.8
+$XI type "q"; sleep 0.5
 check "app alive after a key typed over a dialog while a prompt arrived" alive
-key Escape 0.4   # clears the "q" typed into the search field
-key Escape 0.8
+key Escape 0.3   # clears the "q" typed into the search field
+key Escape 1.3   # closing Settings returns focus -> YesNoKeys restarts quiet period (1.0s)
 shot 11-prompt-after-settings-closed
-sleep 1.5; key y 2.0
+PW_EV=$(log_count "E2E_EVENT ssh_prompt kind=password")
+key y 0.0
+wait_log_gt "E2E_EVENT ssh_prompt kind=password" "$PW_EV" 15; sleep 0.25
 shot 12-after-yes
-key Escape 0.5
+key Escape 0.4
 
 # --- 5: close the tab in front while a confirmation is open
-key ctrl+shift+t 1.0
-$XI type "sleep 600"; key Return 0.5   # an idle shell would close without a question
-key ctrl+shift+w 1.0
+key ctrl+shift+t 0.8
+$XI type "sleep 600"; key Return 0.4   # an idle shell would close without a question
+key ctrl+shift+w 0.6
 shot 13-confirm-or-closed
-key Escape 0.5
+key Escape 0.4
 check "app alive at the end" alive
 # --- 6: an in-tab prompt is not modal for the rest of the window (ui/focus.rs rule 5). With a password
 # prompt up in the active tab, a click on the sidebar search gives the search the keyboard: what is typed
@@ -147,95 +175,103 @@ check "app alive at the end" alive
 # tab's content) hands the keyboard to the prompt again.
 accepted() { docker exec "$BASTION_CONTAINER" sh -c "grep -c 'Accepted password' /tmp/sshd_2201.conf.log 2>/dev/null || true" | tr -d '\r\n'; }
 failed_logins() { docker exec "$BASTION_CONTAINER" sh -c "grep -c 'Failed password' /tmp/sshd_2201.conf.log 2>/dev/null || true" | tr -d '\r\n'; }
-key ctrl+shift+g 1.0
-$XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.3
-key Return 3.5
+PW_EV=$(log_count "E2E_EVENT ssh_prompt kind=password")
+key ctrl+shift+g 0.6
+$XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.25
+key Return 0.0
+wait_log_gt "E2E_EVENT ssh_prompt kind=password" "$PW_EV" 15; sleep 0.25
 shot 14-password-prompt-in-the-active-tab
 P_FAIL0=$(failed_logins); P_ACC0=$(accepted)
 # The left panel has no switch bar (the icon rail replaced it): the search box is the first row under the tab bar.
-$XI click $((WX+90)) $((WY+51)); sleep 0.8
-$XI type "searchtext"; sleep 0.5
+$XI click $((WX+90)) $((WY+51)); sleep 0.4
+$XI type "searchtext"; sleep 0.3
 shot 15-typed-after-clicking-the-search-box
-key Return 2.0
+key Return 0.6
 shot 16-enter-in-the-search-box
 check "6: Enter in the sidebar search was not sent to the server as a password" '[ "$(failed_logins)" = "$P_FAIL0" ]'
-key Escape 0.8
+key Escape 0.5
 shot 17-escape-returns-to-the-tab
-$XI type "$PASSWORD"; key Return 4.0
+CONN_EV=$(log_count "E2E_EVENT ssh_state=connected")
+$XI type "$PASSWORD"; key Return 0.0
+wait_log_gt "E2E_EVENT ssh_state=connected" "$CONN_EV" 15; sleep 0.35
 shot 18-password-typed-into-the-prompt-again
 check "6: after Esc the prompt has the keyboard again and the password logs in" '[ "$(accepted)" -gt "$P_ACC0" ]'
 # Reconnect on a live tab asks first (it ends the running session); cancelling leaves the session alone.
 docker exec "$BASTION_CONTAINER" sh -c "rm -f /home/*/f8-alive" >/dev/null 2>&1
-key ctrl+shift+p 0.8; $XI type "reconnect this"; sleep 0.4; key Return 1.2
+key ctrl+shift+p 0.5; $XI type "reconnect this"; sleep 0.3; key Return 0.7
 shot 18b-reconnect-asks-first
-key Escape 0.8
-$XI type "touch f8-alive"; key Return 1.5
+key Escape 0.5
+$XI type "touch f8-alive"; key Return 0.8
 check "6: reconnect on a live tab asked first, and cancelling left the session running" 'docker exec "$BASTION_CONTAINER" sh -c "ls /home/*/f8-alive" >/dev/null 2>&1'
-key ctrl+d 1.0
+key ctrl+d 0.6
 
 # --- 7: rapid tab switching with a prompt arriving in a background tab, then stacked modals and a tab that
 # ends underneath (the guarantees of true modals under the changed model). A fresh app, so the tab count is known.
 kill $APP 2>/dev/null; wait $APP 2>/dev/null; kill $POKER 2>/dev/null; sleep 0.15
+R0=$(log_count "E2E_READY window")
 "$BIN" >>"$OUT/app.log" 2>&1 & APP=$!
-W=""; for _ in $(seq 150); do W=$(xwininfo -root -tree | grep -E '1000x640' | grep -oE '0x[0-9a-f]+' | head -1); [ -n "$W" ] && break; sleep 0.1; done
+W=""; for _ in $(seq 300); do W=$(xwininfo -root -tree | grep -E '1000x640' | grep -oE '0x[0-9a-f]+' | head -1); [ -n "$W" ] && break; sleep 0.05; done
 [ -z "$W" ] && { echo "no window"; exit 1; }
 ( while kill -0 $APP 2>/dev/null; do xprop -id "$W" -set WM_NAME poke 2>/dev/null; sleep 0.1; done ) & POKER=$!
 WX=$(xwininfo -id "$W" | awk '/Absolute upper-left X/{print $4}'); WY=$(xwininfo -id "$W" | awk '/Absolute upper-left Y/{print $4}')
-sleep 1.2
+if wait_log_gt "E2E_READY window" "$R0" 10; then sleep 0.2; else sleep 1.0; fi
 $XI move $((WX+600)) $((WY+300))
-$XI type "tee \$O/t1.txt"; key Return 0.8
-key ctrl+shift+t 1.5
-$XI type "tee \$O/t2.txt"; key Return 0.8
-key ctrl+shift+g 1.0
-$XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.3
+$XI type "tee \$O/t1.txt"; key Return 0.5
+key ctrl+shift+t 1.0
+$XI type "tee \$O/t2.txt"; key Return 0.5
+PR_EV=$(log_count "E2E_EVENT ssh_prompt kind=")
+key ctrl+shift+g 0.6
+$XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.25
 key Return 0.0
 # 16 rapid switches from tab 3 end on tab 1 (16 mod 3 = 1 step forward) while the prompt arrives.
 for i in $(seq 16); do $XI key ctrl+Tab; sleep 0.05; done
-sleep 3
+wait_log_gt "E2E_EVENT ssh_prompt kind=" "$PR_EV" 15; sleep 0.25
 F7=$(failed_logins)
-$XI type "rapidX"; key Return 0.8
+$XI type "rapidX"; key Return 0.5
 shot 19-after-rapid-switching
 check "7: after rapid switching with a prompt arriving, the keys went to the shell in front" 'grep -q rapidX "$OUT/t1.txt"'
 check "7: and not to the other shell" '! grep -q rapidX "$OUT/t2.txt"'
 check "7: nothing was sent to the server as a password by that" '[ "$(failed_logins)" = "$F7" ]'
 check "7: alive" alive
 RW=$(xwininfo -root | awk '/Window id/{print $4}')
-key ctrl+shift+t 1.5
-$XI type "sleep 7; exit"; key Return 0.5
-key ctrl+shift+o 1.5
+rm -f "$OUT/rel7" "$OUT/exited7"
+key ctrl+shift+t 1.0
+$XI type "while [ ! -f \"\$O/rel7\" ]; do sleep 0.05; done; touch \"\$O/exited7\"; exit"; key Return 0.3
+key ctrl+shift+o 1.2
 $XI type "edtitle"; sleep 0.3
-key Escape 1.0
+key Escape 0.9
 shot 20-confirm-over-the-editor
-$XI type "stk1"; sleep 0.3
-sleep 7
-$XI type "stk2"; sleep 0.3
-$XI focus "$RW"; sleep 1.0
-$XI type "stk3"; sleep 0.3
-$XI focus "$W"; sleep 1.0
-$XI type "stk4"; sleep 0.3
+$XI type "stk1"; sleep 0.25
+touch "$OUT/rel7"
+wait_file "$OUT/exited7" 10; sleep 0.4
+$XI type "stk2"; sleep 0.25
+$XI focus "$RW"; sleep 0.8
+$XI type "stk3"; sleep 0.25
+$XI focus "$W"; sleep 0.9
+$XI type "stk4"; sleep 0.25
 check "7: alive after a tab ended and the window was deactivated under stacked modals" alive
 check "7: no re-entrancy panic" '! grep -q "already being updated\|panicked" "$OUT/app.log"'
 key Escape 0.8
 key Escape 0.8
 # The discard question starts on Cancel: Tab to its button, then Enter.
-key Tab 0.4; key Return 1.0
+key Tab 0.5; key Return 1.0
 shot 21-everything-closed
 check "7: no key typed under the stacked dialogs reached a shell" '! grep -q "stk1\|stk2\|stk3\|stk4" "$OUT/t1.txt" "$OUT/t2.txt" "$OUT/leak1.txt" "$OUT/bg.txt" 2>/dev/null'
 
 # --- 8: after the keyboard was used in the sidebar, the first click on the terminal gives it the keyboard
 # (the terminal's mouse gate is not left at "sidebar" by keyboard use).
-key ctrl+shift+t 1.5
-$XI type "tee \$O/t8.txt"; key Return 0.8
-key ctrl+shift+l 0.8
-$XI type "abc"; sleep 0.6
-$XI click $((WX+650)) $((WY+300)); sleep 0.8
-$XI type "afterclick"; key Return 0.8
+key ctrl+shift+t 1.3
+$XI type "tee \$O/t8.txt"; key Return 0.5
+key ctrl+shift+l 0.5
+$XI type "abc"; sleep 0.4
+$XI click $((WX+650)) $((WY+300)); sleep 0.5
+$XI type "afterclick"; key Return 0.5
 shot 22-click-terminal-after-typing-in-search
 check "8: after typing in the sidebar search, a click on the terminal and typing reaches the shell" 'grep -q afterclick "$OUT/t8.txt"'
-key ctrl+shift+e 0.6
-key Down 0.4
-$XI click $((WX+650)) $((WY+300)); sleep 0.8
-$XI type "second"; key Return 0.8
+key ctrl+shift+e 0.4
+key Down 0.3
+$XI click $((WX+650)) $((WY+300)); sleep 0.5
+$XI type "second"; key Return 0.5
 check "8: after keyboard navigation in the list, a click on the terminal and typing reaches the shell" 'grep -q second "$OUT/t8.txt"'
 check "8: alive" alive
 
@@ -245,49 +281,62 @@ check "8: alive" alive
 connections() { ss -Htnp state established "( dport = :$PORT_MODERN )" 2>/dev/null | grep -c "pid=$APP,"; }
 known() { grep -q "^\[127.0.0.1\]:$PORT_MODERN ssh-" "$OUT/known_hosts" 2>/dev/null; }
 rm -f "$OUT/known_hosts"
-key ctrl+shift+t 1.5
-$XI type "tee \$O/t9.txt"; key Return 0.6
-key ctrl+shift+g 1.0; $XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.3; key Return 3.0
+key ctrl+shift+t 1.0
+$XI type "tee \$O/t9.txt"; key Return 0.5
+HK_EV=$(log_count "E2E_EVENT ssh_prompt kind=host_key")
+key ctrl+shift+g 0.6; $XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.25; key Return 0.0
+wait_log_gt "E2E_EVENT ssh_prompt kind=host_key" "$HK_EV" 15; sleep 0.25
 shot 23-host-key-prompt
 # Ctrl+Shift+G over a prompt opens the quick-connect bar like it does over the sidebar; what is typed goes into the
 # bar, not into the prompt, and Esc closes only the bar.
-key ctrl+shift+g 1.0
+key ctrl+shift+g 0.6
 shot 24-quick-connect-over-a-prompt
-$XI type "zzz"; sleep 0.4
+$XI type "zzz"; sleep 0.3
 shot 25-typed-into-the-quick-connect-bar-not-the-prompt
-key Escape 0.8
+key Escape 1.25  # closing bar returns focus -> YesNoKeys restarts quiet period (1.0s)
 shot 26-after-closing-the-bar-the-host-key-is-still-being-asked
-sleep 1.5; key y 3.0
+PW_EV=$(log_count "E2E_EVENT ssh_prompt kind=password")
+key y 0.0
+wait_log_gt "E2E_EVENT ssh_prompt kind=password" "$PW_EV" 15; sleep 0.25
 shot 27-password-prompt-after-y
 check "9: closing the bar over the prompt did not refuse the host key (it was trusted by the y that followed)" 'known'
 check "9: nothing typed reached the local shell" '! grep -q "tester@\|zzz" "$OUT/t9.txt" 2>/dev/null'
-key Escape 1.5
+FAIL_EV=$(log_count "E2E_EVENT ssh_state=failed")
+key Escape 0.0
+wait_log_gt "E2E_EVENT ssh_state=failed" "$FAIL_EV" 15; sleep 1.35  # render + LetterGate quiet period (1.0s)
 # A new host is a Yes / No question: a key that is not Y, N, Enter or Esc does not decide it; N refuses.
 rm -f "$OUT/known_hosts"
-key Return 3.0
+HK_EV=$(log_count "E2E_EVENT ssh_prompt kind=host_key")
+key Return 0.0
+wait_log_gt "E2E_EVENT ssh_prompt kind=host_key" "$HK_EV" 15; sleep 0.25
 shot 28-retry-asks-the-host-key-again
-$XI type "q"; sleep 0.5
+$XI type "q"; sleep 0.35
 shot 29-other-key-did-not-refuse
 check "9: another key did not refuse the host key (the server connection is still waiting)" '[ "$(connections)" -ge 1 ]'
-key n 2.0
+FAIL_EV=$(log_count "E2E_EVENT ssh_state=failed")
+key n 0.0
+wait_log_gt "E2E_EVENT ssh_state=failed" "$FAIL_EV" 15; sleep 0.25
 shot 30-no-refuses
 check "9: N refused it (nothing was recorded)" '! known'
 
 # --- 10: a prompt that arrives while the keyboard is in the sidebar search says so, and the Esc that brings the
 # keyboard back to it is not an answer.
 rm -f "$OUT/known_hosts"
-key ctrl+shift+g 1.0
-$XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.3
+HK_EV=$(log_count "E2E_EVENT ssh_prompt kind=host_key")
+key ctrl+shift+g 0.6
+$XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.25
 key Return 0.0
 key ctrl+shift+l 0.1
-sleep 3.0
+wait_log_gt "E2E_EVENT ssh_prompt kind=host_key" "$HK_EV" 15; sleep 0.25
 shot 31-prompt-arrived-while-in-search-dimmed-with-a-hint
-key Escape 0.8
+key Escape 1.25  # returning focus restarts YesNoKeys quiet period (1.0s)
 shot 32-keyboard-back-on-the-prompt
-sleep 1.5; key y 3.0
+PW_EV=$(log_count "E2E_EVENT ssh_prompt kind=password")
+key y 0.0
+wait_log_gt "E2E_EVENT ssh_prompt kind=password" "$PW_EV" 15; sleep 0.25
 shot 33-password-prompt
 check "10: the Esc that brought the keyboard back did not refuse the host key" 'known'
-key Escape 1.0
+key Escape 0.5
 check "alive at the end" alive
 
 echo "focus e2e: $([ $FAIL = 0 ] && echo PASSED || echo FAILED); screenshots in $OUT"

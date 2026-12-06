@@ -47,7 +47,7 @@ FAIL=0
 
 DASH=$'\u2014'
 title() { xprop -id "$W" _NET_WM_NAME 2>/dev/null | sed -e 's/^[^=]*= "//' -e 's/"$//'; }
-wait_title() { for _ in $(seq "${2:-50}"); do [ "$(title)" = "$1" ] && return 0; sleep 0.2; done; return 1; }
+wait_title() { for _ in $(seq $(( ${2:-50} * 4 ))); do [ "$(title)" = "$1" ] && return 0; sleep 0.05; done; return 1; }
 # check_title DESCRIPTION EXPECTED [TRIES]: wait for the window title, say what it was when it never came.
 check_title() { if wait_title "$2" "${3:-50}"; then echo "ok:   $1 ($2)"; else echo "FAIL: $1 (wanted: $2; got: $(title))"; FAIL=1; fi; }
 run() { $XI type "$1"; key Return "${2:-0.5}"; }
@@ -143,12 +143,19 @@ check "the clipboard holds the output of the last command ($(tr '\n' '|' < "$OUT
 shot s11-after-copy
 
 # --- 6. hostile reports. The prompt hook of the snippet sends the real directory again at every
-# prompt, so each report is made by a command that then sleeps: the title keeps it while that runs.
-# The subshell is the foreground program while it sleeps: a report is shown only while the program
+# prompt, so each report is made by a command that waits on a release file: the title keeps it while that runs.
+# The subshell is the foreground program while it waits: a report is shown only while the program
 # that printed it is in the foreground (a report printed by the shell itself would be ignored).
-hold() { run "( $1; sleep $2 )" 0.3; }
+hold_start() {
+  rm -f "$OUT/release" "$OUT/hold.done"
+  run "( $1; while [ ! -f \"$OUT/release\" ]; do sleep 0.05; done ); echo ok > \"$OUT/hold.done\"" 0.2
+}
+hold_release() {
+  touch "$OUT/release"
+  wait_for "$OUT/hold.done" "ok" 10
+}
 EVIL="/tmp/nekoterm-e2e-pwned-$$"
-hold "printf '\\033]7;file://evil/\$(touch %s)\\007' '$EVIL'" 9
+hold_start "printf '\\033]7;file://evil/\$(touch %s)\\007' '$EVIL'"
 check_title "a report for another host with shell syntax shows as text" "NekoTerm $DASH evil:/\$(touch $EVIL)" 25
 check "nothing in the path was run" '[ ! -e "$EVIL" ]'
 shot s12-hostile-title
@@ -158,31 +165,35 @@ wait_for "$OUT/pwd-evil-split" "/" 10
 check "a split from a remote path does not start there ($(cat "$OUT/pwd-evil-split" 2>/dev/null))" '[ "$(cat "$OUT/pwd-evil-split" 2>/dev/null)" = "$WD" ]'
 shot s13-split-from-remote
 run 'exit' 1.0
+hold_release
+wait_title "NekoTerm $DASH ~/work/sub dir" 25
 # The same with a path that EXISTS on this machine (/tmp): a rule that only checked the directory
 # exists would start the split there.
-hold "printf '\\033]7;file://evil/tmp\\007'" 9
+hold_start "printf '\\033]7;file://evil/tmp\\007'"
 check_title "a report for another host naming an existing path shows as text" "NekoTerm $DASH evil:/tmp" 25
 key ctrl+shift+d 1.5
 run 'pwd > "$OUT/pwd-evil-tmp-split"' 0.8
 wait_for "$OUT/pwd-evil-tmp-split" "/" 10
 check "a split from file://evil/tmp starts in the real directory, not /tmp ($(cat "$OUT/pwd-evil-tmp-split" 2>/dev/null))" '[ "$(cat "$OUT/pwd-evil-tmp-split" 2>/dev/null)" = "$WD" ]'
 run 'exit' 1.0
-sleep 5
-sleep 5
+hold_release
+wait_title "NekoTerm $DASH ~/work/sub dir" 25
 T0=$(date +%s)
-hold "printf '\\033]7;file:///tmp/before\\007'; python3 -c \"import sys;sys.stdout.write('\\x1b]7;file:///'+'a'*1048576+'\\x07')\"" 9
+hold_start "printf '\\033]7;file:///tmp/before\\007'; python3 -c \"import sys;sys.stdout.write('\\x1b]7;file:///'+'a'*1048576+'\\x07')\""
 check_title "a 1 MB report is ignored (the title keeps the one before it)" "NekoTerm $DASH /tmp/before" 25
 echo "      ($(( $(date +%s) - T0 )) s for the 1 MB report)"
-sleep 8
+hold_release
+wait_title "NekoTerm $DASH ~/work/sub dir" 25
 run 'echo alive > "$OUT/alive"' 0.5
 check "...and the app did not hang" 'wait_for "$OUT/alive" alive 15'
-hold "printf '\\033]7;file:///tmp/a%%0Ab\\007'" 6
+hold_start "printf '\\033]7;file:///tmp/a%%0Ab\\007'"
 check_title "control characters are removed from a path in the title" "NekoTerm $DASH /tmp/ab" 20
-sleep 5
-hold "for i in \$(seq 1 3000); do printf '\\033]7;file://%s/tmp/d%s\\007' \"\$HOSTNAME\" \"\$i\"; done" 8
+hold_release
+wait_title "NekoTerm $DASH ~/work/sub dir" 25
+hold_start "for i in \$(seq 1 3000); do printf '\\033]7;file://%s/tmp/d%s\\007' \"\$HOSTNAME\" \"\$i\"; done"
 check_title "3000 reports in a loop: the title ends on the last one" "NekoTerm $DASH /tmp/d3000" 25
 shot s14-after-spam
-sleep 8
+hold_release
 check_title "the real directory is back at the next prompt" "NekoTerm $DASH ~/work/sub dir" 25
 shot s15-restored
 
@@ -209,17 +220,19 @@ wait_for "$OUT/pwd-nosnip-split" "/" 10
 check "no snippet: a split starts in the real directory ($(cat "$OUT/pwd-nosnip-split" 2>/dev/null))" '[ "$(cat "$OUT/pwd-nosnip-split" 2>/dev/null)" = /tmp ]'
 run 'exit' 1.0
 # a program in the foreground reports a remote path: shown while it runs, gone when it exits
-hold "printf '\\033]7;file://web.example/srv/app\\007'" 7
+hold_start "printf '\\033]7;file://web.example/srv/app\\007'"
 check_title "a foreground program's remote report is shown while it runs" "NekoTerm $DASH web.example:/srv/app" 20
+hold_release
 check_title "...and the local directory is back when it exits" "NekoTerm $DASH /tmp" 50
 # a report naming a path that EXISTS here, while a program runs: shown, never started in
-hold "printf '\\033]7;file://evil/usr\\007'" 9
+hold_start "printf '\\033]7;file://evil/usr\\007'"
 check_title "a report of an existing path with a host is shown as text" "NekoTerm $DASH evil:/usr" 20
 key ctrl+shift+d 1.5
 run 'pwd > "$OUT/pwd-exists-split"' 0.8
 wait_for "$OUT/pwd-exists-split" "/" 10
 check "a split while a program reports an existing path starts in the real directory ($(cat "$OUT/pwd-exists-split" 2>/dev/null))" '[ "$(cat "$OUT/pwd-exists-split" 2>/dev/null)" = /tmp ]'
 shot s16-no-snippet
+hold_release
 alive || { echo "FAIL: the app ended"; FAIL=1; }
 stop_app
 [ "$FAIL" = 0 ] && echo "e2e-shell-integration: all passed" || echo "e2e-shell-integration: FAILED"
