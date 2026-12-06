@@ -7,13 +7,16 @@
 #                              compile inputs (Cargo.toml, build.rs if present, src/**)
 #                              to 2020-01-01T00:00:00Z only when every target dir has a
 #                              matching stamp, otherwise clears mismatched stamps and
-#                              leaves source mtimes untouched.
+#                              leaves source mtimes untouched. Integration test trees
+#                              (crates/nekoterm-store/tests, crates/nekoterm-core/tests)
+#                              are tracked under separate independent stamps so edits to
+#                              tests/ do not invalidate Cargo.toml/src/ stamps.
 #   stamp   [target_dir ...]   run AFTER Cargo succeeds; writes combined HEAD object
-#                              stamps for clean tracked crate compile inputs.
+#                              stamps for clean tracked crate compile inputs and tests.
 #
-# Tracking only compile inputs (Cargo.toml, build.rs, src/) matches the workflow
-# hashFiles(...) inputs so edits to tests/ or README.md do not invalidate cached
-# library mtimes.
+# Note: crates/nekoterm-setup and crates/nekoterm-seed are intentionally excluded
+# because they include files outside their own directories (e.g. ../../LICENSE,
+# ../nekoterm/windows/*, ../../nekoterm/Cargo.toml).
 #
 # Usage: scripts/ci/restore-third-party-mtime.sh <restore|stamp> [target_dir ...]
 set -euo pipefail
@@ -80,31 +83,37 @@ fi
 export LC_ALL=C
 shopt -s nullglob
 
-entries=()
+has_any=0
 if [ -d third_party ]; then
   for raw_d in third_party/*/; do
     [ -d "$raw_d" ] || continue
-    d=${raw_d%/}
-    entries+=("$d:.ci-tree-stamp-${d#third_party/}")
+    has_any=1
+    break
   done
 fi
-for c in crates/nekoterm-store crates/nekoterm-core; do
-  [ -d "$c" ] || continue
-  entries+=("$c:.ci-tree-stamp-crate-${c#crates/}")
-done
+if [ "$has_any" -eq 0 ]; then
+  for c in crates/nekoterm-store crates/nekoterm-core; do
+    if [ -d "$c" ]; then
+      has_any=1
+      break
+    fi
+  done
+fi
 
-if [ "${#entries[@]}" -eq 0 ]; then
+if [ "$has_any" -eq 0 ]; then
   echo "restore-third-party-mtime: no matching crate directories; skipping"
   exit 0
 fi
 
-for entry in "${entries[@]}"; do
-  d=${entry%%:*}
-  stamp_name=${entry#*:}
+process_entry() {
+  local d=$1 stamp_name=$2 label=$3
+  shift 3
+  local rels=("$@")
+  local cur_parts=() short_sig="" rel obj
+  local status_paths=()
 
-  cur_parts=()
-  short_sig=""
-  for rel in Cargo.toml build.rs src; do
+  for rel in "${rels[@]}"; do
+    status_paths+=("$d/$rel")
     if obj=$(git rev-parse --verify "HEAD:$d/$rel" 2>/dev/null); then
       cur_parts+=("$rel=$obj")
       short_sig="${short_sig:+$short_sig,}$rel=${obj:0:8}"
@@ -112,31 +121,36 @@ for entry in "${entries[@]}"; do
   done
 
   if [ "${#cur_parts[@]}" -eq 0 ]; then
-    continue
+    return 0
   fi
+  local cur_tree
   cur_tree=$(IFS=';'; printf '%s' "${cur_parts[*]}")
 
-  if [ -n "$(git status --porcelain -- "$d/Cargo.toml" "$d/build.rs" "$d/src")" ]; then
+  if [ -n "$(git status --porcelain -- "${status_paths[@]}")" ]; then
+    local t
     for t in "${targets[@]}"; do
       rm -f "$t/$stamp_name"
     done
-    echo "restore-third-party-mtime: dirty $d (stamps cleared)"
-    continue
+    echo "restore-third-party-mtime: dirty $label (stamps cleared)"
+    return 0
   fi
 
-  has_file=0
-  if [ -f "$d/Cargo.toml" ] || [ -f "$d/build.rs" ]; then
-    has_file=1
-  elif [ -d "$d/src" ] && [ -n "$(find "$d/src" -type f -print -quit)" ]; then
-    has_file=1
-  fi
+  local has_file=0
+  for rel in "${rels[@]}"; do
+    if [ -f "$d/$rel" ]; then
+      has_file=1
+      break
+    elif [ -d "$d/$rel" ] && [ -n "$(find "$d/$rel" -type f -print -quit)" ]; then
+      has_file=1
+      break
+    fi
+  done
   if [ "$has_file" -eq 0 ]; then
-    continue
+    return 0
   fi
 
   if [ "$cmd" = "restore" ]; then
-    all_match=1
-    checked=0
+    local all_match=1 checked=0 t stamp
     for t in "${targets[@]}"; do
       checked=$((checked + 1))
       stamp="$t/$stamp_name"
@@ -147,24 +161,41 @@ for entry in "${entries[@]}"; do
     done
 
     if [ "$checked" -gt 0 ] && [ "$all_match" -eq 1 ]; then
-      touch_files=()
-      [ -f "$d/Cargo.toml" ] && touch_files+=("$d/Cargo.toml")
-      [ -f "$d/build.rs" ] && touch_files+=("$d/build.rs")
+      local touch_files=()
+      for rel in "${rels[@]}"; do
+        if [ -f "$d/$rel" ]; then
+          touch_files+=("$d/$rel")
+        elif [ -d "$d/$rel" ]; then
+          find "$d/$rel" -type f -exec touch -d "$FIXED_MTIME" {} +
+        fi
+      done
       if [ "${#touch_files[@]}" -gt 0 ]; then
         touch -d "$FIXED_MTIME" "${touch_files[@]}"
       fi
-      if [ -d "$d/src" ]; then
-        find "$d/src" -type f -exec touch -d "$FIXED_MTIME" {} +
-      fi
-      echo "restore-third-party-mtime: restored $d ($short_sig)"
+      echo "restore-third-party-mtime: restored $label ($short_sig)"
     else
-      echo "restore-third-party-mtime: mismatch $d ($short_sig; left checkout mtime)"
+      echo "restore-third-party-mtime: mismatch $label ($short_sig; left checkout mtime)"
     fi
   else
+    local t
     for t in "${targets[@]}"; do
       mkdir -p "$t"
       printf '%s\n' "$cur_tree" > "$t/$stamp_name"
     done
-    echo "restore-third-party-mtime: stamped $d ($short_sig)"
+    echo "restore-third-party-mtime: stamped $label ($short_sig)"
   fi
+}
+
+if [ -d third_party ]; then
+  for raw_d in third_party/*/; do
+    [ -d "$raw_d" ] || continue
+    d=${raw_d%/}
+    process_entry "$d" ".ci-tree-stamp-${d#third_party/}" "$d" Cargo.toml build.rs src
+  done
+fi
+for c in crates/nekoterm-store crates/nekoterm-core; do
+  [ -d "$c" ] || continue
+  name=${c#crates/}
+  process_entry "$c" ".ci-tree-stamp-crate-$name" "$c" Cargo.toml build.rs src
+  process_entry "$c" ".ci-tree-stamp-crate-tests-$name" "$c/tests" tests
 done

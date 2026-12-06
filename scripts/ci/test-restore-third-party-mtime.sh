@@ -36,6 +36,13 @@ expected_stamp() {
   (IFS=';'; printf '%s' "${parts[*]}")
 }
 
+expected_tests_stamp() {
+  local repo=$1 d=$2 obj
+  if obj=$(git -C "$repo" rev-parse --verify "HEAD:$d/tests" 2>/dev/null); then
+    printf 'tests=%s' "$obj"
+  fi
+}
+
 # 0. Subcommand validation and graceful exits when not in a git work tree or git is missing.
 bad_rc=0
 bash "$SCRIPT" invalid-cmd target >/dev/null 2>&1 || bad_rc=$?
@@ -246,19 +253,24 @@ touch -d '2026-07-01T12:00:00Z' \
 # Cold restore must not backdate or create stamps (even without third_party/).
 (cd "$CREPO" && bash "$SCRIPT" restore target >/dev/null)
 check "9: cold restore leaves nekoterm-core untouched" test "$(mtime_of "$CREPO/crates/nekoterm-core/src/lib.rs")" = "$C1_EPOCH"
+check "9: cold restore leaves nekoterm-core/tests/foo.rs untouched" test "$(mtime_of "$CREPO/crates/nekoterm-core/tests/foo.rs")" = "$C1_EPOCH"
 check "9: cold restore leaves nekoterm-store untouched" test "$(mtime_of "$CREPO/crates/nekoterm-store/src/lib.rs")" = "$C1_EPOCH"
 check "9: cold restore writes no nekoterm-core stamp" test ! -e "$CREPO/target/.ci-tree-stamp-crate-nekoterm-core"
+check "9: cold restore writes no nekoterm-core tests stamp" test ! -e "$CREPO/target/.ci-tree-stamp-crate-tests-nekoterm-core"
 check "9: cold restore writes no nekoterm-store stamp" test ! -e "$CREPO/target/.ci-tree-stamp-crate-nekoterm-store"
 
-# Stamp writes unambiguous crate stamps and ignores crates/nekoterm.
+# Stamp writes unambiguous crate and tests stamps and ignores crates/nekoterm.
 (cd "$CREPO" && bash "$SCRIPT" stamp target >/dev/null)
 core_stamp1=$(expected_stamp "$CREPO" crates/nekoterm-core)
+core_tests_stamp1=$(expected_tests_stamp "$CREPO" crates/nekoterm-core)
 store_stamp1=$(expected_stamp "$CREPO" crates/nekoterm-store)
 check "9: stamp writes nekoterm-core stamp" test "$(cat "$CREPO/target/.ci-tree-stamp-crate-nekoterm-core")" = "$core_stamp1"
+check "9: stamp writes nekoterm-core tests stamp" test "$(cat "$CREPO/target/.ci-tree-stamp-crate-tests-nekoterm-core")" = "$core_tests_stamp1"
 check "9: stamp writes nekoterm-store stamp" test "$(cat "$CREPO/target/.ci-tree-stamp-crate-nekoterm-store")" = "$store_stamp1"
+check "9: stamp writes no nekoterm-store tests stamp when absent" test ! -e "$CREPO/target/.ci-tree-stamp-crate-tests-nekoterm-store"
 check "9: stamp does not stamp crates/nekoterm" test ! -e "$CREPO/target/.ci-tree-stamp-crate-nekoterm"
 
-# Restore backdates nekoterm-core (Cargo.toml + src) and nekoterm-store, leaving tests/, README.md, and crates/nekoterm untouched.
+# Restore backdates nekoterm-core (Cargo.toml + src + unchanged tests/), and nekoterm-store, leaving README.md and crates/nekoterm untouched.
 C2_EPOCH=$(TZ=UTC0 date -d '2026-07-02T00:00:00Z' +%s)
 touch -d '2026-07-02T00:00:00Z' \
   "$CREPO/crates/nekoterm-core/Cargo.toml" \
@@ -271,12 +283,13 @@ touch -d '2026-07-02T00:00:00Z' \
 (cd "$CREPO" && bash "$SCRIPT" restore target >/dev/null)
 check "9: restore backdates nekoterm-core/Cargo.toml" test "$(mtime_of "$CREPO/crates/nekoterm-core/Cargo.toml")" = "$FIXED_EPOCH"
 check "9: restore backdates nekoterm-core/src/lib.rs" test "$(mtime_of "$CREPO/crates/nekoterm-core/src/lib.rs")" = "$FIXED_EPOCH"
-check "9: restore leaves nekoterm-core/tests/foo.rs untouched" test "$(mtime_of "$CREPO/crates/nekoterm-core/tests/foo.rs")" = "$C2_EPOCH"
+check "9: restore backdates unchanged nekoterm-core/tests/foo.rs" test "$(mtime_of "$CREPO/crates/nekoterm-core/tests/foo.rs")" = "$FIXED_EPOCH"
 check "9: restore leaves nekoterm-core/README.md untouched" test "$(mtime_of "$CREPO/crates/nekoterm-core/README.md")" = "$C2_EPOCH"
 check "9: restore backdates nekoterm-store/src/lib.rs" test "$(mtime_of "$CREPO/crates/nekoterm-store/src/lib.rs")" = "$FIXED_EPOCH"
 check "9: restore leaves crates/nekoterm untouched" test "$(mtime_of "$CREPO/crates/nekoterm/src/main.rs")" = "$C2_EPOCH"
 
-# 10. Non-compile-input edits (committed AND uncommitted) to tests/ and README.md do NOT break restoring Cargo.toml & src/.
+# 10. Non-compile-input edits (committed AND uncommitted) to tests/ and README.md do NOT break restoring Cargo.toml & src/,
+#     while modified tests/ retains checkout mtime and clears only the tests stamp.
 printf '#[test] fn t() { assert!(true); }\n' > "$CREPO/crates/nekoterm-core/tests/foo.rs"
 printf '# updated readme\n' > "$CREPO/crates/nekoterm-core/README.md"
 (
@@ -284,6 +297,7 @@ printf '# updated readme\n' > "$CREPO/crates/nekoterm-core/README.md"
   git add crates/nekoterm-core/tests/foo.rs crates/nekoterm-core/README.md
   git commit -qm "update core tests and readme"
 )
+core_tests_stamp2=$(expected_tests_stamp "$CREPO" crates/nekoterm-core)
 # Also leave an uncommitted edit in README.md to verify dirty non-compile files do not clear the stamp.
 printf 'extra uncommitted doc line\n' >> "$CREPO/crates/nekoterm-core/README.md"
 C2B_EPOCH=$(TZ=UTC0 date -d '2026-07-02T12:00:00Z' +%s)
@@ -295,10 +309,18 @@ touch -d '2026-07-02T12:00:00Z' \
 (cd "$CREPO" && bash "$SCRIPT" restore target >/dev/null)
 check "10: tests/README edits still allow restoring nekoterm-core/Cargo.toml" test "$(mtime_of "$CREPO/crates/nekoterm-core/Cargo.toml")" = "$FIXED_EPOCH"
 check "10: tests/README edits still allow restoring nekoterm-core/src/lib.rs" test "$(mtime_of "$CREPO/crates/nekoterm-core/src/lib.rs")" = "$FIXED_EPOCH"
-check "10: tests/foo.rs retains checkout mtime" test "$(mtime_of "$CREPO/crates/nekoterm-core/tests/foo.rs")" = "$C2B_EPOCH"
+check "10: modified tests/foo.rs retains checkout mtime" test "$(mtime_of "$CREPO/crates/nekoterm-core/tests/foo.rs")" = "$C2B_EPOCH"
+check "10: stale nekoterm-core tests stamp cleared" test ! -e "$CREPO/target/.ci-tree-stamp-crate-tests-nekoterm-core"
 check "10: README.md retains checkout mtime" test "$(mtime_of "$CREPO/crates/nekoterm-core/README.md")" = "$C2B_EPOCH"
 check "10: nekoterm-core stamp still intact" test "$(cat "$CREPO/target/.ci-tree-stamp-crate-nekoterm-core")" = "$core_stamp1"
 git -C "$CREPO" checkout -- crates/nekoterm-core/README.md
+
+# Re-stamping after modified tests/ updates only the tests stamp and restores tests/ on next checkout.
+(cd "$CREPO" && bash "$SCRIPT" stamp target >/dev/null)
+check "10: stamp updates nekoterm-core tests stamp" test "$(cat "$CREPO/target/.ci-tree-stamp-crate-tests-nekoterm-core")" = "$core_tests_stamp2"
+touch -d '2026-07-02T18:00:00Z' "$CREPO/crates/nekoterm-core/tests/foo.rs"
+(cd "$CREPO" && bash "$SCRIPT" restore target >/dev/null)
+check "10: restore backdates updated tests/foo.rs once re-stamped" test "$(mtime_of "$CREPO/crates/nekoterm-core/tests/foo.rs")" = "$FIXED_EPOCH"
 
 # 11. Mismatch rebuild safety: commit edit to nekoterm-core/src/lib.rs; restore backdates store, keeps core mtime, clears stale stamp.
 printf 'pub fn core() -> u32 { 2 }\n' > "$CREPO/crates/nekoterm-core/src/lib.rs"
@@ -353,5 +375,46 @@ check "12: dirty nekoterm-store mtime preserved" test "$(mtime_of "$CREPO/crates
 check "12: dirty nekoterm-store stamp cleared by restore" test ! -e "$CREPO/target/.ci-tree-stamp-crate-nekoterm-store"
 (cd "$CREPO" && bash "$SCRIPT" stamp target >/dev/null)
 check "12: dirty nekoterm-store not stamped" test ! -e "$CREPO/target/.ci-tree-stamp-crate-nekoterm-store"
+git -C "$CREPO" checkout -- crates/nekoterm-store/src/lib.rs
+
+# 13. Dirty uncommitted edit in nekoterm-core/tests/ clears ONLY the tests stamp and leaves Cargo.toml/src/ intact.
+printf '// dirty test edit\n' >> "$CREPO/crates/nekoterm-core/tests/foo.rs"
+C5_EPOCH=$(TZ=UTC0 date -d '2026-07-05T00:00:00Z' +%s)
+touch -d '2026-07-05T00:00:00Z' \
+  "$CREPO/crates/nekoterm-core/Cargo.toml" \
+  "$CREPO/crates/nekoterm-core/src/lib.rs" \
+  "$CREPO/crates/nekoterm-core/tests/foo.rs"
+(cd "$CREPO" && bash "$SCRIPT" restore target >/dev/null)
+check "13: dirty tests/foo.rs mtime preserved" test "$(mtime_of "$CREPO/crates/nekoterm-core/tests/foo.rs")" = "$C5_EPOCH"
+check "13: dirty tests stamp cleared by restore" test ! -e "$CREPO/target/.ci-tree-stamp-crate-tests-nekoterm-core"
+check "13: dirty tests/ still restores nekoterm-core/Cargo.toml" test "$(mtime_of "$CREPO/crates/nekoterm-core/Cargo.toml")" = "$FIXED_EPOCH"
+check "13: dirty tests/ still restores nekoterm-core/src/lib.rs" test "$(mtime_of "$CREPO/crates/nekoterm-core/src/lib.rs")" = "$FIXED_EPOCH"
+check "13: dirty tests/ leaves nekoterm-core crate stamp intact" test "$(cat "$CREPO/target/.ci-tree-stamp-crate-nekoterm-core")" = "$core_stamp3"
+(cd "$CREPO" && bash "$SCRIPT" stamp target >/dev/null)
+check "13: dirty tests/ not stamped" test ! -e "$CREPO/target/.ci-tree-stamp-crate-tests-nekoterm-core"
+git -C "$CREPO" checkout -- crates/nekoterm-core/tests/foo.rs
+
+# 14. nekoterm-store/tests/ (including subdirectories) is stamped and restored independently.
+mkdir -p "$CREPO/crates/nekoterm-store/tests/support"
+printf 'pub fn helper() {}\n' > "$CREPO/crates/nekoterm-store/tests/support/mod.rs"
+printf '#[test] fn s() {}\n' > "$CREPO/crates/nekoterm-store/tests/store_test.rs"
+(
+  cd "$CREPO"
+  git add crates/nekoterm-store/tests
+  git commit -qm "add store tests"
+)
+store_tests_stamp1=$(expected_tests_stamp "$CREPO" crates/nekoterm-store)
+(cd "$CREPO" && bash "$SCRIPT" stamp target >/dev/null)
+check "14: stamp writes nekoterm-store tests stamp" test "$(cat "$CREPO/target/.ci-tree-stamp-crate-tests-nekoterm-store")" = "$store_tests_stamp1"
+C6_EPOCH=$(TZ=UTC0 date -d '2026-07-06T00:00:00Z' +%s)
+touch -d '2026-07-06T00:00:00Z' \
+  "$CREPO/crates/nekoterm-store/src/lib.rs" \
+  "$CREPO/crates/nekoterm-store/tests/store_test.rs" \
+  "$CREPO/crates/nekoterm-store/tests/support/mod.rs"
+(cd "$CREPO" && bash "$SCRIPT" restore target >/dev/null)
+check "14: restore backdates nekoterm-store/tests/store_test.rs" test "$(mtime_of "$CREPO/crates/nekoterm-store/tests/store_test.rs")" = "$FIXED_EPOCH"
+check "14: restore backdates nested nekoterm-store/tests/support/mod.rs" test "$(mtime_of "$CREPO/crates/nekoterm-store/tests/support/mod.rs")" = "$FIXED_EPOCH"
+check "14: restore backdates nekoterm-store/src/lib.rs" test "$(mtime_of "$CREPO/crates/nekoterm-store/src/lib.rs")" = "$FIXED_EPOCH"
+test "$C6_EPOCH" != "$FIXED_EPOCH"
 
 exit "$fail"

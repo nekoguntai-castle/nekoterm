@@ -205,8 +205,8 @@ rc=$?
 check_eq "spaces in paths exit 0" "0" "$rc"
 check_contains "spaces in paths preserve cwd, CARGO_MANIFEST_DIR, and pkg" "space cwd=$space_phys manifest=$TMP/pkg with spaces pkg=space-pkg" "$out"
 
-# 7. Priority scheduling: slowest binaries (inband_suite, sftp_suite, keychain_unlock, keychain_split)
-#    run before lower-priority binaries (keychain_hang, core_suite, nekoterm).
+# 7. Priority scheduling: slowest binaries (nekoterm, inband_suite, sftp_suite, keychain_unlock, keychain_split)
+#    run before lower-priority binaries (keychain_hang, core_suite).
 mkdir -p "$TMP/prio"
 : > "$TMP/prio/order.log"
 for name in nekoterm core_suite keychain_hang inband_suite sftp_suite keychain_unlock keychain_split; do
@@ -232,7 +232,36 @@ rc=$?
 check_eq "priority run exits 0" "0" "$rc"
 got_order=$(tr '\n' ',' < "$TMP/prio/order.log" | sed 's/,$//')
 check_eq "slowest binaries scheduled first" \
-  "inband_suite,sftp_suite,keychain_unlock,keychain_split,keychain_hang,core_suite,nekoterm" \
+  "nekoterm,inband_suite,sftp_suite,keychain_unlock,keychain_split,keychain_hang,core_suite" \
   "$got_order"
+
+# 8. nekoterm lib and bin targets appearing late in JSON (Cargo emits dependencies first)
+#    still schedule ahead of shorter crates (keychain_hang, nekoterm_store, nekoterm_core, other).
+mkdir -p "$TMP/prio_late"
+: > "$TMP/prio_late/order.log"
+for name in other nekoterm_core nekoterm_store keychain_hang nekoterm_lib nekoterm_bin; do
+  cat > "$TMP/prio_late/$name.sh" <<EOF
+#!/usr/bin/env bash
+echo "$name" >> "$TMP/prio_late/order.log"
+EOF
+  chmod +x "$TMP/prio_late/$name.sh"
+done
+
+cat > "$TMP/prio_late.json" <<EOF
+{"reason":"compiler-artifact","package_id":"path+file:///repo/other#other@0.1.0","manifest_path":"$(json_escape "$TMP/pkg_a/Cargo.toml")","target":{"name":"other"},"profile":{"test":true},"executable":"$(json_escape "$TMP/prio_late/other.sh")"}
+{"reason":"compiler-artifact","package_id":"path+file:///repo/nekoterm-core#nekoterm-core@0.1.0","manifest_path":"$(json_escape "$TMP/pkg_a/Cargo.toml")","target":{"name":"nekoterm_core"},"profile":{"test":true},"executable":"$(json_escape "$TMP/prio_late/nekoterm_core.sh")"}
+{"reason":"compiler-artifact","package_id":"path+file:///repo/nekoterm-store#nekoterm-store@0.1.0","manifest_path":"$(json_escape "$TMP/pkg_a/Cargo.toml")","target":{"name":"nekoterm_store"},"profile":{"test":true},"executable":"$(json_escape "$TMP/prio_late/nekoterm_store.sh")"}
+{"reason":"compiler-artifact","package_id":"path+file:///repo/nekoterm-store#nekoterm-store@0.1.0","manifest_path":"$(json_escape "$TMP/pkg_a/Cargo.toml")","target":{"name":"keychain_hang"},"profile":{"test":true},"executable":"$(json_escape "$TMP/prio_late/keychain_hang.sh")"}
+{"reason":"compiler-artifact","package_id":"path+file:///repo/nekoterm#nekoterm@0.1.0","manifest_path":"$(json_escape "$TMP/pkg_a/Cargo.toml")","target":{"name":"nekoterm"},"profile":{"test":true},"executable":"$(json_escape "$TMP/prio_late/nekoterm_lib.sh")"}
+{"reason":"compiler-artifact","package_id":"path+file:///repo/nekoterm#nekoterm@0.1.0","manifest_path":"$(json_escape "$TMP/pkg_a/Cargo.toml")","target":{"name":"nekoterm-bin"},"profile":{"test":true},"executable":"$(json_escape "$TMP/prio_late/nekoterm_bin.sh")"}
+EOF
+
+out=$(TEST_JOBS=1 bash "$RUNNER" "$TMP/prio_late.json" 2>&1)
+rc=$?
+check_eq "late nekoterm priority run exits 0" "0" "$rc"
+got_late=$(tr '\n' ',' < "$TMP/prio_late/order.log" | sed 's/,$//')
+check_eq "nekoterm lib and bin scheduled ahead of shorter crates" \
+  "nekoterm_lib,nekoterm_bin,nekoterm_store,keychain_hang,nekoterm_core,other" \
+  "$got_late"
 
 exit "$fail"

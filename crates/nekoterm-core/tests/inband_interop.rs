@@ -677,6 +677,27 @@ async fn zmodem_upload_resume_continues_a_shorter_remote_file() {
     }
 }
 
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Kill processes inside the fixture container whose `/proc/<pid>/cwd` resolves to `dir`
+/// and whose `/proc/<pid>/cmdline` argv[0] (basename) starts with `cmd_prefix`.
+fn kill_in_dir(fx: &Fx, dir: &str, cmd_prefix: &str, sig: &str) {
+    let cmd = format!(
+        "dir={}; pfx={}; sig={}; \
+         for p in /proc/[0-9]*; do \
+           [ \"$(readlink \"$p/cwd\" 2>/dev/null)\" = \"$dir\" ] || continue; \
+           {{ IFS= read -r -d '' argv0 < \"$p/cmdline\"; }} 2>/dev/null || continue; \
+           case \"${{argv0##*/}}\" in \"$pfx\"*) kill -s \"$sig\" \"${{p#/proc/}}\" 2>/dev/null || true ;; esac; \
+         done",
+        sh_quote(dir),
+        sh_quote(cmd_prefix),
+        sh_quote(sig),
+    );
+    fx.exec(&cmd);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn zmodem_cancel_from_both_sides_leaves_a_usable_terminal() {
     let fx = ifx!();
@@ -721,7 +742,7 @@ async fn zmodem_cancel_from_both_sides_leaves_a_usable_terminal() {
                 .any(|e| matches!(e, TransferEvent::Progress { .. })))
                 .await
         );
-        fx.exec("pkill -TERM -f '^[s]z -- c.bin'");
+        kill_in_dir(fx, &t.dir, "sz", "TERM");
         let fin = t.wait_final(30).await;
         assert!(
             matches!(
@@ -750,7 +771,7 @@ async fn zmodem_cancel_from_both_sides_leaves_a_usable_terminal() {
                 .await
         );
         let t0 = Instant::now();
-        fx.exec("pkill -KILL -f '^[s]z -- c.bin'");
+        kill_in_dir(fx, &t.dir, "sz", "KILL");
         let fin = t.wait_final(30).await;
         eprintln!(
             "{via:?}: sz killed, transfer ended after {:?}: {fin:?}",
@@ -800,7 +821,7 @@ async fn zmodem_cancel_from_both_sides_leaves_a_usable_terminal() {
                 .any(|e| matches!(e, TransferEvent::Progress { .. })))
                 .await
         );
-        fx.exec("pkill -TERM -f '^[r]z -y'");
+        kill_in_dir(fx, &t.dir, "rz", "TERM");
         let fin = t.wait_final(30).await;
         assert!(matches!(fin, TransferEvent::Failed(_)), "{fin:?}");
         // While we were streaming, the receiver died: what was already queued toward it (hundreds
