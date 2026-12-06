@@ -10,6 +10,7 @@ use crate::app::{
     self, KeymapGlobal, ProfilesGlobal, Services, SettingsGlobal, TemporaryProfile, ThemesGlobal,
 };
 use crate::files::board;
+use crate::main_bounds::{MainBoundsState, MainWindowBounds};
 use crate::root::{Initial, OpenFailure, Opened, Root, open_temporary, take_prefetched_store};
 use crate::ui::broadcast::{self, Broadcast, Ended, Stopped};
 use crate::ui::palette::Palette;
@@ -203,6 +204,8 @@ struct LiveWindow {
     handle: AnyWindowHandle,
     root: WeakEntity<Root>,
     bounds: Bounds<gpui::Pixels>,
+    last_valid_bounds: Option<MainWindowBounds>,
+    bounds_saved_on_close: bool,
 }
 
 /// App-global runtime state stored as a GPUI `Global`.
@@ -229,6 +232,8 @@ pub struct AppRuntime {
     pub keychain_waiting: bool,
     pub quitting: bool,
     pub startup_custom_titlebar: bool,
+    main_bounds: MainBoundsState,
+    main_bounds_commit_seq: Arc<std::sync::Mutex<u64>>,
     pub sync_auto: crate::sync_auto::AutoSyncGuard,
     sync_dialog_windows: HashMap<WindowId, usize>,
     manual_apply_in_flight: usize,
@@ -270,6 +275,8 @@ impl Default for AppRuntime {
             keychain_waiting: false,
             quitting: false,
             startup_custom_titlebar: true,
+            main_bounds: MainBoundsState::default(),
+            main_bounds_commit_seq: Arc::new(std::sync::Mutex::new(0)),
             sync_auto: crate::sync_auto::AutoSyncGuard::default(),
             sync_dialog_windows: HashMap::new(),
             manual_apply_in_flight: 0,
@@ -308,14 +315,26 @@ pub fn ensure_runtime(cx: &mut App) {
 }
 
 /// Initialize the app runtime from `main`, recording the startup title bar preference and
-/// starting keychain watch and store open.
-pub fn init_with_titlebar(custom_titlebar: bool, cx: &mut App) {
+/// peeked main window bounds, and starting keychain watch and store open.
+pub fn init_with_startup(
+    custom_titlebar: bool,
+    startup_main_bounds: Option<MainWindowBounds>,
+    cx: &mut App,
+) {
     ensure_runtime(cx);
     cx.update_global::<AppRuntime, _>(|rt, _| {
         rt.startup_custom_titlebar = custom_titlebar;
+        rt.main_bounds.seed_startup_peek(startup_main_bounds);
     });
     watch_keychain(cx);
     start_store_open(cx);
+}
+
+#[allow(dead_code)]
+/// Initialize the app runtime from `main`, recording the startup title bar preference and
+/// starting keychain watch and store open.
+pub fn init_with_titlebar(custom_titlebar: bool, cx: &mut App) {
+    init_with_startup(custom_titlebar, None, cx);
 }
 
 #[allow(dead_code)]
@@ -507,6 +526,8 @@ pub fn register_window(window: &Window, root: WeakEntity<Root>, cx: &mut App) {
                 handle,
                 root,
                 bounds,
+                last_valid_bounds: None,
+                bounds_saved_on_close: false,
             },
         );
     });
@@ -567,7 +588,7 @@ pub fn prune_closed_windows(cx: &mut App) {
     }
     let live_ids: std::collections::HashSet<WindowId> =
         cx.windows().into_iter().map(|h| h.window_id()).collect();
-    let gone = cx.update_global::<AppRuntime, _>(|rt, _| {
+    let (gone, sync_resumed, lost_bounds) = cx.update_global::<AppRuntime, _>(|rt, _| {
         let gone: Vec<WindowId> = rt
             .registry
             .ordered_ids()
@@ -575,17 +596,38 @@ pub fn prune_closed_windows(cx: &mut App) {
             .filter(|id| !live_ids.contains(id))
             .collect();
         let mut sync_resumed = false;
+        let mut lost_bounds = None;
+        let prev_active = rt.registry.active();
+        let mut removed_entries = Vec::with_capacity(gone.len());
         for id in &gone {
             rt.registry.unregister(*id);
-            rt.windows.remove(id);
+            if let Some(removed) = rt.windows.remove(id) {
+                removed_entries.push((*id, removed));
+            }
             if record_sync_dialog_window_gone(&mut rt.sync_dialog_windows, &mut rt.sync_auto, *id) {
                 sync_resumed = true;
             }
         }
+        let remaining = rt.windows.len();
+        for (id, removed) in removed_entries {
+            let was_active = prev_active == Some(id);
+            if let Some(b) = crate::main_bounds::prune_fallback_bounds(
+                rt.quitting,
+                removed.bounds_saved_on_close,
+                was_active,
+                remaining,
+                removed.last_valid_bounds,
+                rt.main_bounds.value,
+            ) {
+                lost_bounds = Some(b);
+            }
+        }
         let sync_resumed = sync_resumed && rt.manual_apply_in_flight == 0;
-        (gone, sync_resumed)
+        (gone, sync_resumed, lost_bounds)
     });
-    let (gone, sync_resumed) = gone;
+    if let Some(b) = lost_bounds {
+        save_main_bounds_now_sync(b, cx);
+    }
     for id in &gone {
         crate::ui::tooltip::clear_live_group_for_owner(id.as_u64());
     }
@@ -618,8 +660,8 @@ pub fn open_new_window(initial: Vec<Initial>, cx: &mut App) -> Option<WindowHand
         let s = d.bounds().size;
         (f32::from(s.width), f32::from(s.height))
     });
-    let mut bounds = Bounds::centered(None, first_window_size(screen), cx);
-    if let Some(active) = active_window_handle(cx) {
+    let (window_bounds, display_id) = if let Some(active) = active_window_handle(cx) {
+        let mut bounds = Bounds::centered(None, first_window_size(screen), cx);
         let _ = active.update(cx, |_, window, _| {
             let b = window.bounds();
             bounds = Bounds::new(
@@ -630,12 +672,16 @@ pub fn open_new_window(initial: Vec<Initial>, cx: &mut App) -> Option<WindowHand
                 clamp_window_size(b.size),
             );
         });
-    }
+        (WindowBounds::Windowed(bounds), None)
+    } else {
+        opening_main_window_bounds(screen, cx)
+    };
     let custom_titlebar = effective_custom_titlebar(cx);
     let os = crate::ui::titlebar::TitlebarOs::current();
     let opened = cx.open_window(
         WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_bounds: Some(window_bounds),
+            display_id,
             window_min_size: Some(min_window_size()),
             titlebar: Some(crate::ui::titlebar::titlebar_options(os, custom_titlebar)),
             window_decorations: crate::ui::titlebar::window_decorations(os, custom_titlebar),
@@ -653,6 +699,263 @@ pub fn open_new_window(initial: Vec<Initial>, cx: &mut App) -> Option<WindowHand
             None
         }
     }
+}
+
+fn opening_main_window_bounds(
+    screen: Option<(f32, f32)>,
+    cx: &mut App,
+) -> (WindowBounds, Option<gpui::DisplayId>) {
+    let stored = cx
+        .try_global::<AppRuntime>()
+        .and_then(|rt| rt.main_bounds.value);
+    let displays = cx.displays();
+    let display_rects: Vec<crate::view_window::Rect> = displays
+        .iter()
+        .map(|d| crate::view_window::rect_of(d.bounds()))
+        .collect();
+    if let Some(restored) = crate::main_bounds::resolve_opening_bounds(stored, &display_rects) {
+        let display_id =
+            crate::main_bounds::resolve_opening_display_index(restored.rect, &display_rects)
+                .and_then(|idx| displays.get(idx).map(|d| d.id()));
+        return (restored.to_gpui(), display_id);
+    }
+    (
+        WindowBounds::Windowed(Bounds::centered(None, first_window_size(screen), cx)),
+        None,
+    )
+}
+
+fn can_persist_main_bounds(cx: &App) -> bool {
+    if app::is_temporary(cx) {
+        return false;
+    }
+    !matches!(
+        cx.try_global::<AppRuntime>().map(|rt| &rt.store_phase),
+        Some(StorePhase::Ready {
+            temporary: true,
+            ..
+        })
+    )
+}
+
+fn parse_main_bounds(settings: &AppSettings) -> Option<MainWindowBounds> {
+    settings
+        .extra
+        .get(crate::main_bounds::KEY)
+        .and_then(|v| v.as_str())
+        .and_then(MainWindowBounds::parse)
+}
+
+/// Cache the most recent settled, non-minimized/non-fullscreen bounds on `LiveWindow` so an
+/// external close or minimize-before-close still remembers where the window was.
+pub(crate) fn cache_live_main_bounds(id: WindowId, bounds: MainWindowBounds, cx: &mut App) {
+    if cx.try_global::<AppRuntime>().is_none() {
+        return;
+    }
+    cx.update_global::<AppRuntime, _>(|rt, _| {
+        if let Some(w) = rt.windows.get_mut(&id) {
+            w.last_valid_bounds = Some(bounds);
+        }
+    });
+}
+
+/// Record a settled, debounced terminal window bounds change and schedule the single-writer pump.
+pub(crate) fn save_main_bounds_debounced(bounds: MainWindowBounds, cx: &mut App) {
+    if !can_persist_main_bounds(cx) || cx.try_global::<AppRuntime>().is_none() {
+        return;
+    }
+    let changed = cx.update_global::<AppRuntime, _>(|rt, _| rt.main_bounds.record_change(bounds));
+    if changed {
+        pump_main_bounds(cx);
+    }
+}
+
+/// Immediately persist a closing terminal window's bounds synchronously (when it is the active or
+/// last remaining terminal window) and mark it saved so `prune_closed_windows` never reverts it.
+pub(crate) fn save_window_main_bounds_now(window: &Window, settled: bool, cx: &mut App) {
+    if !can_persist_main_bounds(cx) {
+        return;
+    }
+    let id = window.window_handle().window_id();
+    let live = crate::main_bounds::capture_window(window);
+    let (cached, has_saved, should_persist) =
+        cx.try_global::<AppRuntime>()
+            .map_or((None, false, false), |rt| {
+                let is_active_or_last = rt.windows.len() <= 1 || rt.registry.active() == Some(id);
+                (
+                    rt.windows.get(&id).and_then(|w| w.last_valid_bounds),
+                    rt.main_bounds.value.is_some(),
+                    is_active_or_last,
+                )
+            });
+    let candidate = if settled || !has_saved {
+        live.or(cached)
+    } else {
+        cached
+    };
+    if cx.try_global::<AppRuntime>().is_some() {
+        cx.update_global::<AppRuntime, _>(|rt, _| {
+            if let Some(w) = rt.windows.get_mut(&id) {
+                w.bounds_saved_on_close = true;
+                if let Some(b) = candidate {
+                    w.last_valid_bounds = Some(b);
+                }
+            }
+        });
+    }
+    if should_persist && let Some(bounds) = candidate {
+        save_main_bounds_now_sync(bounds, cx);
+    }
+}
+
+/// Immediately persist the active (or last remaining) terminal window's bounds synchronously on app
+/// quit and mark all open windows as saved so teardown pruning cannot overwrite them.
+pub fn save_all_main_bounds_now(cx: &mut App) {
+    if !can_persist_main_bounds(cx) {
+        return;
+    }
+    let Some((id, handle, cached, has_saved)) = cx.try_global::<AppRuntime>().and_then(|rt| {
+        let id = rt
+            .registry
+            .active()
+            .or_else(|| rt.registry.ordered_ids().last().copied())?;
+        let w = rt.windows.get(&id)?;
+        Some((
+            id,
+            w.handle,
+            w.last_valid_bounds,
+            rt.main_bounds.value.is_some(),
+        ))
+    }) else {
+        return;
+    };
+    if cx.try_global::<AppRuntime>().is_some() {
+        cx.update_global::<AppRuntime, _>(|rt, _| {
+            for w in rt.windows.values_mut() {
+                w.bounds_saved_on_close = true;
+            }
+        });
+    }
+    let live_info = handle
+        .update(cx, |view, window, cx| {
+            let settled = view
+                .downcast::<Root>()
+                .ok()
+                .is_some_and(|r| r.read(cx).bounds_settled());
+            (settled, crate::main_bounds::capture_window(window))
+        })
+        .ok();
+    let candidate = match live_info {
+        Some((settled, live)) if settled || !has_saved => live.or(cached),
+        Some(_) => cached,
+        None => cached.or_else(|| {
+            cx.try_global::<AppRuntime>()
+                .and_then(|rt| rt.windows.get(&id).and_then(|w| w.last_valid_bounds))
+        }),
+    };
+    if let Some(bounds) = candidate {
+        save_main_bounds_now_sync(bounds, cx);
+    }
+}
+
+fn save_main_bounds_now_sync(bounds: MainWindowBounds, cx: &mut App) {
+    if !can_persist_main_bounds(cx) || cx.try_global::<AppRuntime>().is_none() {
+        return;
+    }
+    let Some(svc) = app::services(cx) else {
+        return;
+    };
+    let (already_saved, commit_seq, read_gen) = cx.update_global::<AppRuntime, _>(|rt, _| {
+        let clean_match =
+            rt.main_bounds.value == Some(bounds) && !rt.main_bounds.is_dirty_or_writing();
+        (clean_match, rt.main_bounds_commit_seq.clone(), rt.read_gen)
+    });
+    if already_saved {
+        return;
+    }
+    let seq = cx.update_global::<AppRuntime, _>(|rt, _| rt.main_bounds.begin_sync_write(bounds));
+    let text = bounds.to_text();
+    let res = crate::main_bounds::commit_if_newer(&commit_seq, seq, || {
+        svc.store()
+            .update_settings(|st| {
+                st.extra
+                    .insert(crate::main_bounds::KEY.to_string(), text.clone().into());
+            })
+            .map(|_| ())
+    });
+    if let Err(why) = &res {
+        eprintln!(
+            "nekoterm: could not save {}: {}",
+            crate::main_bounds::KEY,
+            crate::app::describe_store_error(why)
+        );
+    }
+    cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.main_bounds.finish_sync_write(seq, res.is_ok(), read_gen);
+    });
+}
+
+fn pump_main_bounds(cx: &mut App) {
+    if !can_persist_main_bounds(cx) || cx.try_global::<AppRuntime>().is_none() {
+        return;
+    }
+    let Some(svc) = app::services(cx) else {
+        return;
+    };
+    let Some((value, write_seq, commit_seq)) = cx.update_global::<AppRuntime, _>(|rt, _| {
+        let (value, seq) = rt.main_bounds.start_write()?;
+        Some((value, seq, rt.main_bounds_commit_seq.clone()))
+    }) else {
+        return;
+    };
+    let text = value.to_text();
+    let write = cx.background_executor().spawn(async move {
+        crate::main_bounds::commit_if_newer(&commit_seq, write_seq, || {
+            svc.store()
+                .update_settings(|st| {
+                    st.extra
+                        .insert(crate::main_bounds::KEY.to_string(), text.clone().into());
+                })
+                .map(|_| ())
+        })
+        .map(|_| ())
+        .map_err(|e| crate::app::describe_store_error(&e))
+    });
+    cx.spawn(async move |cx| {
+        let res = write.await;
+        let _ = cx.update(|cx| {
+            let read_gen = current_read_gen(cx);
+            let outcome = cx.update_global::<AppRuntime, _>(|rt, _| {
+                rt.main_bounds.write_done(res.is_ok(), write_seq, read_gen)
+            });
+            match outcome {
+                crate::main_bounds::WriteOutcome::Succeeded
+                | crate::main_bounds::WriteOutcome::Superseded => pump_main_bounds(cx),
+                crate::main_bounds::WriteOutcome::RetryableFailure => {
+                    if let Err(why) = res {
+                        eprintln!(
+                            "nekoterm: could not save {}: {why}",
+                            crate::main_bounds::KEY
+                        );
+                    }
+                    cx.spawn(async move |cx| {
+                        cx.background_executor().timer(Duration::from_secs(2)).await;
+                        let _ = cx.update(pump_main_bounds);
+                    })
+                    .detach();
+                }
+                crate::main_bounds::WriteOutcome::BackedOff => {
+                    if let Err(why) = res {
+                        eprintln!(
+                            "nekoterm: could not save {}: {why}",
+                            crate::main_bounds::KEY
+                        );
+                    }
+                }
+            }
+        });
+    })
+    .detach();
 }
 
 /// Deliver a single-instance / deep-link handoff: opens a new window when `req.new_window` is set,
@@ -907,6 +1210,9 @@ fn on_store_opened_with_temp(r: Result<Opened, OpenFailure>, temporary: bool, cx
                 rt.keymap = keymap.clone();
                 rt.palette = palette;
                 rt.pending_restore = Some(o.restore);
+                if !temporary {
+                    rt.main_bounds.on_read(parse_main_bounds(&settings), None);
+                }
                 rt._tasks.push(settings_task);
                 rt._tasks.push(profiles_task);
                 rt._tasks.push(lock_task);
@@ -919,6 +1225,7 @@ fn on_store_opened_with_temp(r: Result<Opened, OpenFailure>, temporary: bool, cx
             }
             schedule_auto_lock(cx);
             sync_auto_reconcile(true, cx);
+            pump_main_bounds(cx);
 
             for (_, handle, _) in live_windows(cx) {
                 let _ = handle.update(cx, |view, window, cx| {
@@ -986,6 +1293,7 @@ fn apply_reloaded(
 ) {
     let settings = Arc::new(settings);
     let themes = Arc::new(themes);
+    let temporary = app::is_temporary(cx);
 
     let (
         accepted,
@@ -1029,6 +1337,10 @@ fn apply_reloaded(
             rt.palette = Palette::from_theme(crate::appearance::find_theme(&themes, &cid));
             rt.settings = settings.clone();
             rt.themes = themes.clone();
+            if !temporary {
+                rt.main_bounds
+                    .on_read(parse_main_bounds(&settings), Some(generation));
+            }
         }
         rt.profiles = profiles_arc.clone();
         (
@@ -1635,6 +1947,7 @@ pub fn quit_now_all(install: bool, cx: &mut App) {
     // Where the view windows are, saved now (a move less than the save delay ago is in no
     // write yet, and a background write could be cut off by the exit).
     crate::view_window::save_all_bounds_now(cx);
+    save_all_main_bounds_now(cx);
     for (_, handle, _) in live_windows(cx) {
         let _ = handle.update(cx, |view, _, cx| {
             if let Ok(root) = view.downcast::<Root>() {
