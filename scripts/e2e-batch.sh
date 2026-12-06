@@ -342,7 +342,7 @@ key ctrl+shift+Tab 0.6
 run "read -s S; echo got-\$S > \"\$O/secret.out\"" 0.5
 palette "broadcast typing to this" 0.5
 $XI seq type "SECRETXYZ" key Return
-wait_for "$OUT/secret.out" "got-SECRETXYZ" 10; sleep 0.2
+wait_for "$OUT/secret.out" "got-SECRETXYZ" 10; sleep 1.0   # let lavapipe paint cleared broadcast borders
 shot_png b24-secret-not-broadcast
 check "the typing pane got its own secret" 'grep -qx "got-SECRETXYZ" "$OUT/secret.out"'
 check "the broadcast ended: the two others left, and no broadcast colour is left ($(bcpx b24-secret-not-broadcast) px)" '[ "$(bcpx b24-secret-not-broadcast)" = 0 ]'
