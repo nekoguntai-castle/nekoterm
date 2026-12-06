@@ -400,7 +400,7 @@ mod tests {
             SavedSecrets::none(),
             Some((&store, store.lock_token())),
         );
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        let _accepted = l.accept().expect("accept");
         let t0 = Instant::now();
         store.vault().lock();
         let r = futures::executor::block_on(run.rx);

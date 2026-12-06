@@ -132,6 +132,7 @@ const MAX_LINE: u64 = 64 * 1024;
 /// How long a later launch keeps trying to reach a first instance that holds the lock but is not
 /// listening yet (it is still starting).
 const HANDOVER_WAIT: Duration = Duration::from_secs(4);
+const HANDOVER_POLL: Duration = Duration::from_millis(30);
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// At most this many targets (`ssh`, `telnet` and `serial` together) are opened for one hand-over request; the rest are refused
@@ -195,6 +196,15 @@ fn open_lock(path: &Path) -> std::io::Result<File> {
 
 /// Take the profile or hand over to the instance that has it.
 pub fn acquire(data_dir: &Path, request: &Request) -> Outcome {
+    acquire_with_timing(data_dir, request, HANDOVER_WAIT, HANDOVER_POLL)
+}
+
+fn acquire_with_timing(
+    data_dir: &Path,
+    request: &Request,
+    handover_wait: Duration,
+    poll_interval: Duration,
+) -> Outcome {
     if let Err(e) = std::fs::create_dir_all(data_dir) {
         return Outcome::Unguarded(format!("cannot create {}: {e}", data_dir.display()));
     }
@@ -205,7 +215,9 @@ pub fn acquire(data_dir: &Path, request: &Request) -> Outcome {
     };
     match file.try_lock() {
         Ok(()) => take(data_dir, file),
-        Err(TryLockError::WouldBlock) => hand_over(data_dir, request, file),
+        Err(TryLockError::WouldBlock) => {
+            hand_over(data_dir, request, file, handover_wait, poll_interval)
+        }
         Err(TryLockError::Error(e)) => {
             Outcome::Unguarded(format!("cannot lock {}: {e}", lock_path.display()))
         }
@@ -413,8 +425,14 @@ fn read_line(r: &mut impl Read) -> Result<String, String> {
 /// A later launch: give the request to the running instance. While that fails the lock is tried
 /// again, so a lock that was only held by a child process in the instant between `fork` and
 /// `exec` (or by an instance that is just going away) is taken over instead of refused.
-fn hand_over(data_dir: &Path, request: &Request, file: File) -> Outcome {
-    let deadline = Instant::now() + HANDOVER_WAIT;
+fn hand_over(
+    data_dir: &Path,
+    request: &Request,
+    file: File,
+    handover_wait: Duration,
+    poll_interval: Duration,
+) -> Outcome {
+    let deadline = Instant::now() + handover_wait;
     let mut last: String;
     loop {
         match backend::connect(data_dir) {
@@ -452,7 +470,7 @@ fn hand_over(data_dir: &Path, request: &Request, file: File) -> Outcome {
         if Instant::now() >= deadline {
             break;
         }
-        std::thread::sleep(Duration::from_millis(30));
+        std::thread::sleep(poll_interval);
     }
     Outcome::Refused(format!(
         "NekoTerm is already running for this profile (data folder {}), and that instance did not take the request ({last}). Switch to its window, or close it and start NekoTerm again. Nothing was opened.",
@@ -640,13 +658,18 @@ mod tests {
         let holder = open_lock(&dir.path().join("nekoterm.lock")).expect("lock file");
         holder.try_lock().expect("lock");
         let release = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
+            std::thread::sleep(Duration::from_millis(40));
             drop(holder);
         });
         let started = Instant::now();
         assert!(
             matches!(
-                acquire(dir.path(), &Request::default()),
+                acquire_with_timing(
+                    dir.path(),
+                    &Request::default(),
+                    Duration::from_millis(1000),
+                    Duration::from_millis(5),
+                ),
                 Outcome::Primary(_)
             ),
             "taken over once the lock is free"
@@ -677,7 +700,12 @@ mod tests {
             .expect("lock file");
         f.try_lock().expect("lock");
         let started = Instant::now();
-        let Outcome::Refused(msg) = acquire(dir.path(), &Request::default()) else {
+        let Outcome::Refused(msg) = acquire_with_timing(
+            dir.path(),
+            &Request::default(),
+            Duration::from_millis(120),
+            Duration::from_millis(5),
+        ) else {
             panic!("refused")
         };
         assert!(
@@ -685,7 +713,7 @@ mod tests {
             "{msg}"
         );
         assert!(
-            started.elapsed() >= HANDOVER_WAIT - Duration::from_millis(200),
+            started.elapsed() >= Duration::from_millis(80),
             "it waited for a starting instance first"
         );
     }
