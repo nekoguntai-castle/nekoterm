@@ -223,6 +223,7 @@ impl SshStart {
         o.target.host = t.host.clone();
         o.target.port = t.port;
         o.target.user = t.user.clone();
+        o.target.ask_user = false;
         o.target.host_key_alias = None;
         o.startup_command = None;
         o.forwards.clear();
@@ -237,6 +238,8 @@ impl SshStart {
         self.x11 = crate::x11::Plan::QUICK;
         self.agent_forwarding = crate::agent_fwd::Plan::QUICK;
         self.destination = None;
+        self.pending_history = None;
+        self.typed_user = false;
         self.degraded_secrets = false;
         self.force_new_connection = true;
         self.reuse_lease = None;
@@ -335,6 +338,15 @@ struct ShareReadyInfo {
     pool_epoch: Option<u64>,
 }
 
+struct FilesReady {
+    conn: std::sync::Weak<SshConnection>,
+    sftp: SftpClient,
+    loss_rx: tokio::sync::watch::Receiver<Option<SshError>>,
+    hold: nekoterm_core::ssh::PaneHold,
+    host_key_fingerprint: Option<String>,
+    host_key_was_known: bool,
+}
+
 enum UiMsg {
     Progress(Progress),
     /// Local status line emitted by pooling/connection setup (e.g. waiting as a Follower).
@@ -374,10 +386,7 @@ enum UiMsg {
     /// Remote host is not Linux / does not support `/proc` metrics; disable poller.
     MetricsUnsupported,
     /// A Files pane's connection and SFTP session are ready (or why not).
-    FilesConnected(
-        Result<(Arc<SshConnection>, SftpClient, nekoterm_core::ssh::PaneHold), SshError>,
-        Vec<String>,
-    ),
+    FilesConnected(Result<Box<FilesReady>, SshError>, Vec<String>),
     /// Active lease observer + channel count watch for this connection attempt.
     ShareReady(Box<ShareReadyInfo>),
     /// The connection under a Files pane was lost.
@@ -2537,7 +2546,7 @@ impl SshView {
             return;
         }
         let login = self.current_target();
-        self.start.bookmark_id = Some(id);
+        self.start.bookmark_id = Some(id.clone());
         let pin_key = self.current_pin_host_key();
         if let Some((_, f)) = &self.files {
             f.update(cx, |f, cx| f.set_pin_host_key(pin_key, cx));
@@ -2550,6 +2559,12 @@ impl SshView {
         // both the current login and the exact destination the password authenticated against.
         if offer_matches_login(&saved, &login) {
             self.start.destination = Some(login.clone());
+            if self.active_share_key.is_some() {
+                let auth_material = SavedSecrets::default().auth_material_for_bookmark(Some(&id));
+                let mut opts = self.start.opts.clone();
+                opts.target.ask_user = false;
+                self.active_share_key = SshShareKey::from_options(&opts, &auth_material);
+            }
             if let Some((secret_dest, secret)) = quick
                 && offer_matches_login(&saved, &secret_dest)
             {
@@ -3196,8 +3211,12 @@ impl SshView {
         let borrowed_forwarding = reuse_lease
             .as_ref()
             .is_some_and(|l| l.conn().carries_forwarding());
-        let force_new = std::mem::take(&mut self.start.force_new_connection);
-        if force_new {
+        let force_new = std::mem::take(&mut self.start.force_new_connection)
+            || matches!(
+                self.conn_mode,
+                ConnMode::Independent(crate::conn_mode::OwnReason::Fresh)
+            );
+        if force_new || self.down_state.edited() {
             self.detach_from_pool();
         } else {
             self.clear_share_state();
@@ -3265,8 +3284,9 @@ impl SshView {
                     let opts_c = opts.clone();
                     let prompter_c = prompter.clone();
                     let tx_wait = tx.clone();
+                    let capture_pred = capture_check.clone();
                     let acq = pool
-                        .acquire_or_connect_with_wait(
+                        .acquire_or_connect_with_wait_if(
                             key.clone(),
                             move || async move { SshConnection::connect(&opts_c, prompter_c).await },
                             || {
@@ -3274,18 +3294,14 @@ impl SshView {
                                     "Waiting for an in-progress SSH connection...".into(),
                                 ));
                             },
+                            move |_| !saved_password_was_refused(&capture_pred),
                         )
                         .await?;
                     // If a saved password was refused and the user authenticated with a different
-                    // interactive password, do NOT leave the transport registered under the stale
-                    // saved-password key.
+                    // interactive password, `should_pool` kept the connection unpooled.
                     let saved_refused = acq.status == AcquireStatus::Connected
                         && saved_password_was_refused(&capture_check);
-                    if saved_refused {
-                        acq.lease.detach();
-                        return Ok((acq.lease, false, None));
-                    }
-                    if !acq.lease.is_pooled() {
+                    if saved_refused || !acq.lease.is_pooled() {
                         return Ok((acq.lease, false, None));
                     }
                     let reused = acq.status == AcquireStatus::Reused;
@@ -3294,12 +3310,14 @@ impl SshView {
                 let conn = Arc::new(SshConnection::connect(&opts, prompter.clone()).await?);
                 // If quick-connect asked for a username interactively (`ask_user`), compute the
                 // resolved key so subsequent splits/Files from this pane can reuse the lease
-                // (and register in the pool only when `can_pool` is enabled).
-                let mut share_key = initial_share_key;
+                // (and register in the pool only when `can_pool` is enabled). Clear `share_key` if
+                // a saved password was refused so nothing lends under the stale credential key.
+                let refused = saved_password_was_refused(&capture_check);
+                let mut share_key = if refused { None } else { initial_share_key };
                 if allow_lending
+                    && !refused
                     && opts.target.ask_user
                     && opts.jumps.iter().all(|j| !j.ask_user)
-                    && !saved_password_was_refused(&capture_check)
                 {
                     let mut resolved = opts.clone();
                     resolved.target.user = conn.user().to_string();
@@ -3327,28 +3345,40 @@ impl SshView {
                     let early_id = lease.conn().id();
                     let opts_retry = opts.clone();
                     let prompter_retry = prompter.clone();
-                    let ((conn, sftp), reused, share_key, observer, count_rx, failures) =
-                        open_with_stale_retry(
-                            lease,
-                            reused,
-                            share_key,
-                            allow_lending,
-                            |l| async move {
-                                let conn = l.conn().clone();
-                                let sftp = l
-                                    .into_open_sftp(SftpOptions::default())
-                                    .await
-                                    .map_err(map_sftp_error)?;
-                                Ok((conn, sftp))
-                            },
-                            || async move {
-                                Ok(Arc::new(
-                                    SshConnection::connect(&opts_retry, prompter_retry).await?,
-                                ))
-                            },
-                        )
-                        .await?;
-                    let hold = keep_hold(early, early_id, conn.id(), || conn.hold_for_pane());
+                    let (
+                        (conn, sftp, loss_rx, conn_id, host_key_fp, host_key_known),
+                        reused,
+                        share_key,
+                        observer,
+                        count_rx,
+                        failures,
+                    ) = open_with_stale_retry(
+                        lease,
+                        reused,
+                        share_key,
+                        allow_lending,
+                        |l| async move {
+                            let conn = l.conn().clone();
+                            let loss_rx = l.subscribe_loss();
+                            let conn_id = conn.id();
+                            let host_key_fp = conn.host_key_fingerprint().map(str::to_string);
+                            let host_key_known = conn.host_key_was_known();
+                            let sftp = l
+                                .into_open_sftp(SftpOptions::default())
+                                .await
+                                .map_err(map_sftp_error)?;
+                            Ok((conn, sftp, loss_rx, conn_id, host_key_fp, host_key_known))
+                        },
+                        || async move {
+                            Ok(Arc::new(
+                                SshConnection::connect(&opts_retry, prompter_retry).await?,
+                            ))
+                        },
+                    )
+                    .await?;
+                    let hold = keep_hold(early, early_id, conn_id, || conn.hold_for_pane());
+                    let weak_conn = Arc::downgrade(&conn);
+                    drop(conn);
                     let _ = tx.unbounded_send(UiMsg::ShareReady(Box::new(ShareReadyInfo {
                         key: share_key,
                         observer,
@@ -3358,11 +3388,21 @@ impl SshView {
                         attempt,
                         pool_epoch,
                     })));
-                    Ok::<_, SshError>(((conn, sftp, hold), failures))
+                    Ok::<_, SshError>((
+                        Box::new(FilesReady {
+                            conn: weak_conn,
+                            sftp,
+                            loss_rx,
+                            hold,
+                            host_key_fingerprint: host_key_fp,
+                            host_key_was_known: host_key_known,
+                        }),
+                        failures,
+                    ))
                 }
                 .await;
                 let _ = tx.unbounded_send(match r {
-                    Ok((pair, f)) => UiMsg::FilesConnected(Ok(pair), f),
+                    Ok((ready, f)) => UiMsg::FilesConnected(Ok(ready), f),
                     Err(e) => UiMsg::FilesConnected(Err(e), Vec::new()),
                 });
                 return;
@@ -3978,19 +4018,44 @@ impl SshView {
                     cx,
                 );
             }
-            UiMsg::FilesConnected(Ok((conn, sftp, hold)), failures) => {
+            UiMsg::FilesConnected(Ok(ready), failures) => {
+                let FilesReady {
+                    conn,
+                    sftp,
+                    loss_rx,
+                    hold,
+                    host_key_fingerprint,
+                    host_key_was_known,
+                } = *ready;
                 if let Some(mut p) = self.prompt.take() {
                     p.finish(false, cx);
                 }
-                let conn_for_view = conn.clone();
                 // A browser that could not start has set `Failed`: that is not turned into `Running`.
-                if !self.attach_files(conn, sftp, cx) {
+                if !self.attach_files(
+                    loss_rx,
+                    sftp,
+                    host_key_fingerprint.as_deref(),
+                    host_key_was_known,
+                    cx,
+                ) {
+                    if let Some(obs) = self.share_observer.take() {
+                        obs.forbid_lending();
+                    }
+                    self.clear_share_state();
+                    self.stop_and_clear_forwards();
+                    release_connection(Some(LiveConn::with_hold(
+                        Arc::new(WeakSshConn(conn)),
+                        hold,
+                    )));
+                    if let Ok(mut c) = self.capture.lock() {
+                        drop(c.take());
+                    }
                     cx.emit(SshEvent::TitleChanged);
                     cx.notify();
                     return;
                 }
                 self.stop_and_clear_forwards();
-                self.ssh_conn = Some(LiveConn::with_hold(conn_for_view, hold));
+                self.ssh_conn = Some(LiveConn::with_hold(Arc::new(WeakSshConn(conn)), hold));
                 self.state = State::Running;
                 self.saw_interactive_prompt = false;
                 self.auto_reconnect.on_connected();
@@ -4121,6 +4186,7 @@ impl SshView {
             || current_epoch != pool_epoch
             || !crate::app::settings(cx).ssh_connection_sharing
             || !self.conn_mode.lends_to_files()
+            || self.down_state.edited()
         {
             if let Some(obs) = observer {
                 obs.forbid_lending();
@@ -4213,8 +4279,10 @@ impl SshView {
     /// False when the browser could not be made (the state is then `Failed`).
     fn attach_files(
         &mut self,
-        conn: Arc<SshConnection>,
+        mut loss_rx: tokio::sync::watch::Receiver<Option<SshError>>,
         sftp: SftpClient,
+        host_key_fingerprint: Option<&str>,
+        host_key_was_known: bool,
         cx: &mut Context<Self>,
     ) -> bool {
         let target = self.current_target();
@@ -4229,8 +4297,8 @@ impl SshView {
         // and the user is told why.
         let route = crate::route_identity::RouteIdentity::of_options(
             &self.start.opts,
-            conn.host_key_fingerprint(),
-            conn.host_key_was_known(),
+            host_key_fingerprint,
+            host_key_was_known,
         );
         if let Some((_, f)) = &self.files {
             let change = match &self.files_route {
@@ -4311,10 +4379,17 @@ impl SshView {
             }
         }
         if let Some(tx) = self.msg_tx.clone() {
-            let c = conn.clone();
             self._watch = runtime::spawn(async move {
-                let e = c.lost().await;
-                let _ = tx.unbounded_send(UiMsg::Lost(e.to_string()));
+                loop {
+                    if let Some(e) = loss_rx.borrow().clone() {
+                        let _ = tx.unbounded_send(UiMsg::Lost(e.to_string()));
+                        return;
+                    }
+                    if loss_rx.changed().await.is_err() {
+                        let _ = tx.unbounded_send(UiMsg::Lost("connection closed".into()));
+                        return;
+                    }
+                }
             })
             .ok()
             .map(AbortOnDrop);
@@ -7423,6 +7498,119 @@ mod view_lifecycle_tests {
             assert_eq!(v.shared_channels, 2);
             assert_eq!(v.active_share_key.as_ref(), Some(&key));
             assert!(!v.is_independent());
+        });
+    }
+
+    #[test]
+    fn retarget_clears_ask_user_pending_history_and_typed_user() {
+        let mut s = test_start(false);
+        s.opts.target.ask_user = true;
+        s.typed_user = true;
+        let prep = crate::quick_form::prepare_in("old.example", false, || {
+            Ok(Arc::new(nekoterm_core::ssh::SshConfig::default()))
+        })
+        .expect("quick form prepare");
+        s.pending_history = prep.history_write("old.example");
+        assert!(s.pending_history.is_some());
+
+        s.retarget(&crate::disconnect::Target {
+            host: "new.example".into(),
+            port: 2222,
+            user: "bob".into(),
+        });
+        assert!(!s.opts.target.ask_user);
+        assert!(s.pending_history.is_none());
+        assert!(!s.typed_user);
+        assert_eq!(s.opts.target.host, "new.example");
+        assert_eq!(s.opts.target.port, 2222);
+        assert_eq!(s.opts.target.user, "bob");
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn sticky_independence_survives_restart_same_and_blocks_share_ready_when_edited(
+        cx: &mut TestAppContext,
+    ) {
+        let mut s = test_start(false);
+        s.opts.target.host = "example.com".into();
+        s.force_new_connection = true;
+        s.bookmark_id = Some("bm-sticky".into());
+        let (_host, view, cx) = open_ssh_view(cx, s);
+
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v._connect = None;
+                v._pump = None;
+                assert!(v.is_independent());
+                assert_eq!(
+                    v.conn_mode,
+                    ConnMode::Independent(crate::conn_mode::OwnReason::Fresh)
+                );
+                assert!(!v.start.force_new_connection);
+
+                // Reconnecting via restart_same without setting force_new_connection again must
+                // preserve sticky `OwnReason::Fresh` independence across attempts.
+                v.mark_reconnect();
+                v.restart_same(SavedSecrets::default(), window, cx);
+                v._connect = None;
+                v._pump = None;
+                assert!(v.is_independent());
+                assert_eq!(
+                    v.conn_mode,
+                    ConnMode::Independent(crate::conn_mode::OwnReason::Fresh)
+                );
+                assert!(!v.start.force_new_connection);
+
+                // Also verify `apply_share_ready` refuses pooling when `down_state.edited()` is
+                // set, even if `conn_mode` was still `Pooled`.
+                v.conn_mode = ConnMode::Pooled;
+                v.down_state.retarget(None);
+                let (_tx, rx) = tokio::sync::watch::channel(2usize);
+                let key = SshShareKey::from_options(
+                    &ConnectOptions::new("example.com", 22, "alice"),
+                    &AuthMaterial::new(),
+                )
+                .unwrap();
+                v.apply_share_ready(
+                    ShareReadyInfo {
+                        key: Some(key),
+                        observer: None,
+                        count_rx: rx,
+                        reused: false,
+                        lock_gen: v.lock_gen,
+                        attempt: v.share_attempt,
+                        pool_epoch: None,
+                    },
+                    cx,
+                );
+                assert!(v.active_share_key.is_none());
+                assert_eq!(v.shared_channels, 0);
+            });
+        });
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn adopt_bookmark_recomputes_active_share_key_with_bookmark_tag(cx: &mut TestAppContext) {
+        let mut s = test_start(false);
+        s.opts.target.host = "host.example".into();
+        s.opts.target.port = 22;
+        s.opts.target.user = "alice".into();
+        let (_host, view, cx) = open_ssh_view(cx, s);
+
+        view.update(cx, |v, cx| {
+            let quick_mat = SavedSecrets::default().auth_material_for_bookmark(None);
+            let quick_key = SshShareKey::from_options(&v.start.opts, &quick_mat).unwrap();
+            v.active_share_key = Some(quick_key.clone());
+
+            let dest = nekoterm_store::Destination::new("host.example", 22, "alice");
+            v.adopt_bookmark("bm-adopted".into(), dest, cx);
+
+            let expected_mat =
+                SavedSecrets::default().auth_material_for_bookmark(Some("bm-adopted"));
+            let expected_key = SshShareKey::from_options(&v.start.opts, &expected_mat).unwrap();
+            assert_eq!(v.active_share_key.as_ref(), Some(&expected_key));
+            assert_ne!(v.active_share_key.as_ref(), Some(&quick_key));
         });
     }
 }
