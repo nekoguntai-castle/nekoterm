@@ -156,5 +156,86 @@ else
   echo "ok:   CROSS_VERIFY_SYSROOT=force bypasses fast-path"
 fi
 
+# Target selection via CROSS_TARGETS and --target, plus rejecting unknown targets.
+TSEL="$TMP/tsel"
+mkdir -p "$TSEL/windows-msvc-sysroot/windows-msvc-sysroot/lib/aarch64-unknown-windows-msvc"
+touch "$TSEL/windows-msvc-sysroot/windows-msvc-sysroot/lib/aarch64-unknown-windows-msvc/kernel32.lib" \
+  "$TSEL/windows-msvc-sysroot/DONE"
+
+env XWIN_CACHE_DIR="$TSEL" CROSS_GATE_ONLY=1 NEKOTERM_ACCEPT_MS_SDK_LICENSE= CROSS_TARGETS="aarch64-pc-windows-msvc" \
+  bash "$SCRIPT" >"$TMP/out" 2>&1; got=$?
+if [ "$got" -ne 0 ]; then
+  echo "FAIL: CROSS_TARGETS single cached target passes (exit $got, wanted 0)"; sed 's/^/    /' "$TMP/out"; fail=1
+else
+  echo "ok:   CROSS_TARGETS single cached target passes"
+fi
+
+env XWIN_CACHE_DIR="$TSEL" CROSS_GATE_ONLY=1 NEKOTERM_ACCEPT_MS_SDK_LICENSE= CROSS_TARGETS="x86_64-pc-windows-msvc" \
+  bash "$SCRIPT" >"$TMP/out" 2>&1; got=$?
+if [ "$got" -ne 2 ]; then
+  echo "FAIL: CROSS_TARGETS missing arch refuses (exit $got, wanted 2)"; sed 's/^/    /' "$TMP/out"; fail=1
+else
+  echo "ok:   CROSS_TARGETS missing arch refuses"
+fi
+
+env XWIN_CACHE_DIR="$TSEL" CROSS_GATE_ONLY=1 NEKOTERM_ACCEPT_MS_SDK_LICENSE= CROSS_TARGETS="aarch64-pc-windows-msvc x86_64-pc-windows-msvc" \
+  bash "$SCRIPT" >"$TMP/out" 2>&1; got=$?
+if [ "$got" -ne 2 ]; then
+  echo "FAIL: CROSS_TARGETS multi-target refuses uncached arch (exit $got, wanted 2)"; sed 's/^/    /' "$TMP/out"; fail=1
+else
+  echo "ok:   CROSS_TARGETS multi-target refuses uncached arch"
+fi
+
+env XWIN_CACHE_DIR="$TSEL" CROSS_GATE_ONLY=1 NEKOTERM_ACCEPT_MS_SDK_LICENSE= \
+  bash "$SCRIPT" --target aarch64-pc-windows-msvc >"$TMP/out" 2>&1; got=$?
+if [ "$got" -ne 0 ]; then
+  echo "FAIL: --target single cached target passes (exit $got, wanted 0)"; sed 's/^/    /' "$TMP/out"; fail=1
+else
+  echo "ok:   --target single cached target passes"
+fi
+
+env XWIN_CACHE_DIR="$TSEL" CROSS_GATE_ONLY=1 NEKOTERM_ACCEPT_MS_SDK_LICENSE= \
+  bash "$SCRIPT" --target=x86_64-pc-windows-msvc >"$TMP/out" 2>&1; got=$?
+if [ "$got" -ne 2 ]; then
+  echo "FAIL: --target= uncached arch refuses (exit $got, wanted 2)"; sed 's/^/    /' "$TMP/out"; fail=1
+else
+  echo "ok:   --target= uncached arch refuses"
+fi
+
+# Positional/--target overrides CROSS_TARGETS, and unknown targets are rejected even with license opt-in.
+env XWIN_CACHE_DIR="$TSEL" CROSS_GATE_ONLY=1 NEKOTERM_ACCEPT_MS_SDK_LICENSE=1 CROSS_TARGETS="bogus-target" \
+  bash "$SCRIPT" --target aarch64-pc-windows-msvc >"$TMP/out" 2>&1; got=$?
+if [ "$got" -ne 0 ]; then
+  echo "FAIL: --target overrides CROSS_TARGETS (exit $got, wanted 0)"; sed 's/^/    /' "$TMP/out"; fail=1
+else
+  echo "ok:   --target overrides CROSS_TARGETS"
+fi
+
+for bad_label_args in \
+  "positional unknown target|bogus-pc-windows-msvc" \
+  "--target unknown target|--target bogus-pc-windows-msvc" \
+  "--target= empty|--target=" \
+  "--target missing value|--target"
+do
+  label=${bad_label_args%%|*}
+  args_str=${bad_label_args#*|}
+  # shellcheck disable=SC2086
+  env XWIN_CACHE_DIR="$TSEL" CROSS_GATE_ONLY=1 NEKOTERM_ACCEPT_MS_SDK_LICENSE=1 \
+    bash "$SCRIPT" $args_str >"$TMP/out" 2>&1; got=$?
+  if [ "$got" -ne 2 ]; then
+    echo "FAIL: $label should exit 2 (got $got)"; sed 's/^/    /' "$TMP/out"; fail=1
+  else
+    echo "ok:   rejects $label"
+  fi
+done
+
+env XWIN_CACHE_DIR="$TSEL" CROSS_GATE_ONLY=1 NEKOTERM_ACCEPT_MS_SDK_LICENSE=1 CROSS_TARGETS="aarch64-pc-windows-msvc bogus-target" \
+  bash "$SCRIPT" >"$TMP/out" 2>&1; got=$?
+if [ "$got" -ne 2 ]; then
+  echo "FAIL: CROSS_TARGETS with unknown target should exit 2 (got $got)"; sed 's/^/    /' "$TMP/out"; fail=1
+else
+  echo "ok:   rejects CROSS_TARGETS with unknown target"
+fi
+
 [ "$fail" -eq 0 ] && echo "test-cross-gate: OK"
 exit "$fail"

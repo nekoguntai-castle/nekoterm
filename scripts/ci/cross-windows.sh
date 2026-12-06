@@ -1,9 +1,10 @@
 #!/bin/bash
 # Cross-check the whole workspace for the Windows targets from a Linux host.
 #
-#   scripts/ci/cross-windows.sh [target ...]
+#   scripts/ci/cross-windows.sh [--target <triple>]... [target ...]
 #
-# Default targets: aarch64-pc-windows-msvc x86_64-pc-windows-msvc.
+# Default targets: CROSS_TARGETS (space-separated) if set and non-empty, else
+# aarch64-pc-windows-msvc x86_64-pc-windows-msvc.
 # For each target it runs, over every workspace member (whatever exists on the
 # branch: nekoterm-core, nekoterm, and nekoterm-store once it is merged):
 #
@@ -38,6 +39,7 @@
 # variable.
 #
 # Environment:
+#   CROSS_TARGETS                       space-separated target list when no target args are passed
 #   XWIN_CACHE_DIR                      cache location (cargo-xwin's own variable; defaults to /opt/xwin-sdk when baked, else ~/.cache/cargo-xwin)
 #   NEKOTERM_ACCEPT_MS_SDK_LICENSE=1    allow the first download, see above
 #   CROSS_SKIP_CLIPPY=1                 only `check`, no clippy
@@ -56,10 +58,45 @@ set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$ROOT" || exit 2
 
-TARGETS=("$@")
+die() { echo "cross-windows: $*" >&2; exit 2; }
+
+TARGETS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --target)
+      [ $# -ge 2 ] || die "--target requires a value"
+      TARGETS+=("$2")
+      shift 2
+      ;;
+    --target=*)
+      TARGETS+=("${1#--target=}")
+      shift
+      ;;
+    -h|--help)
+      echo "usage: $0 [--target <triple>]... [target ...]" >&2
+      exit 0
+      ;;
+    -*)
+      die "unknown option: $1"
+      ;;
+    *)
+      TARGETS+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if [ ${#TARGETS[@]} -eq 0 ] && [ -n "${CROSS_TARGETS:-}" ]; then
+  read -r -a TARGETS <<< "$CROSS_TARGETS"
+fi
 [ ${#TARGETS[@]} -eq 0 ] && TARGETS=(aarch64-pc-windows-msvc x86_64-pc-windows-msvc)
 
-die() { echo "cross-windows: $*" >&2; exit 2; }
+for target in "${TARGETS[@]}"; do
+  case "$target" in
+    aarch64-pc-windows-msvc|x86_64-pc-windows-msvc) ;;
+    *) die "unsupported target '$target' (expected aarch64-pc-windows-msvc or x86_64-pc-windows-msvc)" ;;
+  esac
+done
 
 for tool in cargo cargo-xwin clang lld-link llvm-lib rustup; do
   command -v "$tool" >/dev/null 2>&1 || die "$tool not found on PATH"
