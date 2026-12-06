@@ -109,7 +109,7 @@ wait_log_gt "E2E_EVENT ssh_state=connected" "$CONN_EV" 15; sleep 0.35
 $XI type 'echo RECONNECTED-$((7*6))'; $XI key Return; sleep 0.6
 shot 6-reconnected
 # Quick connect to a second host spec.
-$XI key ctrl+shift+g; sleep 0.4
+$XI key ctrl+shift+g; sleep 0.7
 $XI type "tester@127.0.0.1:$PORT_MODERN"; sleep 0.3
 shot 7-quick-connect
 PW_EV=$(log_count "E2E_EVENT ssh_prompt kind=password")
@@ -122,12 +122,12 @@ END_EV=$(log_count "E2E_EVENT ssh_state=ended")
 $XI type 'echo SECOND-TAB; exit 3'; $XI key Return
 wait_log_gt "E2E_EVENT ssh_state=ended" "$END_EV" 15; sleep 0.25
 shot 8-second-tab-nonzero-exit-stays
-$XI key ctrl+shift+w; sleep 0.5
+$XI key ctrl+shift+w; sleep 0.8
 # Quick connect with no user name anywhere (no user@, none in ssh_config for this host): the tab asks "User name for
 # ..." after the host key (already trusted here) and before the password. The typed name logs in; look at
 # 8b-user-name-question and 8c-password-after-user-name.
 UN0=$(docker exec "$BASTION_CONTAINER" sh -c "grep -c 'Accepted password for tester' /tmp/sshd_2201.conf.log 2>/dev/null || true" | tr -d '\r\n')
-$XI key ctrl+shift+g; sleep 0.4
+$XI key ctrl+shift+g; sleep 0.7
 $XI type "127.0.0.1:$PORT_MODERN"; sleep 0.3
 USR_EV=$(log_count "E2E_EVENT ssh_prompt kind=username")
 $XI key Return
@@ -151,7 +151,7 @@ wait_log_gt "E2E_EVENT ssh_state=closed" "$CLS_EV" 15; sleep 0.25
 sshd_log() { docker exec "$1" sh -c "grep -c 'Accepted keyboard-interactive' /tmp/sshd_2204.conf.log 2>/dev/null || true" | tr -d '\r\n'; }
 KBD0=$(sshd_log "$BASTION_CONTAINER"); MP0=$(sshd_log "$MP_CONTAINER")
 HK_EV=$(log_count "E2E_EVENT ssh_prompt kind=host_key")
-$XI key ctrl+shift+g; sleep 0.4; $XI type "kbd"; $XI key Return
+$XI key ctrl+shift+g; sleep 0.7; $XI type "kbd"; $XI key Return
 wait_log_gt "E2E_EVENT ssh_prompt kind=host_key" "$HK_EV" 15; sleep 1.4   # YesNoKeys quiet period (1.0s)
 KBD_EV=$(log_count "E2E_EVENT ssh_prompt kind=kbd_interactive")
 $XI key y
@@ -163,11 +163,11 @@ wait_log_gt "E2E_EVENT ssh_state=connected" "$CONN_EV" 15; sleep 0.35
 $XI type 'echo KBD-TAB-$((5*5))'; $XI key Return; sleep 0.6
 shot 10-kbd-connected
 check "keyboard-interactive login succeeded on the server" "[ \"\$(sshd_log $BASTION_CONTAINER)\" -gt \"$KBD0\" ]"
-$XI key ctrl+shift+w; sleep 0.4
-$XI key Return; sleep 0.5   # a live session asks before its tab closes; the question starts on Close
+$XI key ctrl+shift+w; sleep 0.8
+$XI key Return; sleep 0.8   # a live session asks before its tab closes; the question starts on Close
 # Two rounds (password, then a verification code).
 HK_EV=$(log_count "E2E_EVENT ssh_prompt kind=host_key")
-$XI key ctrl+shift+g; sleep 0.4; $XI type "kbdmulti"; $XI key Return
+$XI key ctrl+shift+g; sleep 0.7; $XI type "kbdmulti"; $XI key Return
 wait_log_gt "E2E_EVENT ssh_prompt kind=host_key" "$HK_EV" 15; sleep 1.4   # YesNoKeys quiet period (1.0s)
 KBD_EV=$(log_count "E2E_EVENT ssh_prompt kind=kbd_interactive")
 $XI key y
@@ -182,12 +182,12 @@ wait_log_gt "E2E_EVENT ssh_state=connected" "$CONN_EV" 15; sleep 0.35
 $XI type 'echo MULTI-TAB'; $XI key Return; sleep 0.6
 shot 12-kbd-multi-connected
 check "two-round keyboard-interactive login succeeded on the server" "[ \"\$(sshd_log $MP_CONTAINER)\" -gt \"$MP0\" ]"
-$XI key ctrl+shift+w; sleep 0.4
-$XI key Return; sleep 0.5
+$XI key ctrl+shift+w; sleep 0.8
+$XI key Return; sleep 0.8
 # Cancelling a prompt: Esc on NekoTerm's password dialog ends the attempt, sends nothing, and the tab offers a retry.
 PW0=$(docker exec "$BASTION_CONTAINER" sh -c "grep -c 'Accepted password' /tmp/sshd_2201.conf.log 2>/dev/null || true" | tr -d '\r\n')
 PW_EV=$(log_count "E2E_EVENT ssh_prompt kind=password")
-$XI key ctrl+shift+g; sleep 0.4; $XI type "fixture"; $XI key Return
+$XI key ctrl+shift+g; sleep 0.7; $XI type "fixture"; $XI key Return
 wait_log_gt "E2E_EVENT ssh_prompt kind=password" "$PW_EV" 15; sleep 0.25
 shot 13-cancel-prompt
 # While the prompt is up, Ctrl+Shift+G must not open the quick-connect bar and typing goes to the prompt.
@@ -207,7 +207,7 @@ shot 15-retry-after-cancel
 FAIL_EV=$(log_count "E2E_EVENT ssh_state=failed")
 $XI key Escape
 wait_log_gt "E2E_EVENT ssh_state=failed" "$FAIL_EV" 15; sleep 0.25
-$XI key ctrl+shift+w; sleep 0.4
+$XI key ctrl+shift+w; sleep 0.8
 $XI type 'exit'; $XI key Return
 for _ in $(seq 200); do kill -0 $APP 2>/dev/null || break; sleep 0.05; done
 if kill -0 $APP 2>/dev/null; then echo "FAIL: app still running after the last tab exited cleanly"; FAIL=1; kill $APP; fi
