@@ -84,6 +84,7 @@ stop_app
 
 # --- B: saved password, vault locked at the start
 start_app
+check "B: window restored the 1100x700 size from step A across restart" 'xwininfo -id "$W" | grep -q "Width: 1100" && xwininfo -id "$W" | grep -q "Height: 700"'
 pick TelnetSaved 2.5
 shot b07-unlock-dialog-for-the-connect
 check "B: nothing connected while the vault is locked" '[ "$(conns "$TELNET_PORT")" = 0 ]'
