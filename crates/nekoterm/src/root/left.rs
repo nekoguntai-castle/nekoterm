@@ -3151,10 +3151,12 @@ impl Root {
         self.panel.floats = now;
         self.panel.sides = now.strip(self.panel.sides);
         self.panel_saved = now.strip(self.panel_saved);
-        // A file view whose window closed and that is on no side (not docked from it): closed
-        // by the user, the Files icon brings it back (`LastSides::closed`).
+        // A file view whose window the user closed (`view_window::close_by_user`, not a view
+        // docked from its window or one whose window another view took) and that is on no side:
+        // the Files icon brings it back (`LastSides::closed`).
+        let by_user = crate::view_window::closed_by_user(cx);
         for v in View::FILES {
-            if before.holds(v) && !now.holds(v) && !self.panel.sides.holds(v) {
+            if before.holds(v) && !now.holds(v) && by_user.holds(v) && !self.panel.sides.holds(v) {
                 self.view_last = self.view_last.closed(v);
             }
         }

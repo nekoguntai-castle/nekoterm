@@ -1702,8 +1702,8 @@ impl Sides {
 /// them back as they were, whatever hid them (the Files icon, the History shortcut, a tab's x,
 /// another view's icon taking their side, an icon opening collapsed sides afresh).
 /// And the file views the user closed (a tab's x, a view's own window closed: "its icon
-/// brings it back"), on no side and in no window since: the Files icon brings them back as tabs
-/// also after a placement on purpose forgot where they were.
+/// brings it back"), on no side and in no window since: the Files icon brings them back as tabs,
+/// until a file view is placed on purpose (then what is on screen is the truth).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct LastSides {
     sides: [Side; 6],
@@ -1754,7 +1754,8 @@ impl LastSides {
     /// menu's Dock or Own window, the Files icon's menu or drag), changing the sides from
     /// `before` to `after`: what is on screen is the truth from now on (the owner's decision:
     /// the Files icon brings back exactly what was on screen at its hide), so file views hidden
-    /// before it, or by it, are no longer remembered. When it changed no file place, as
+    /// before it, or by it, are no longer remembered, nor the ones the user closed before it. When
+    /// it changed no file place, as
     /// [`LastSides::moved`]. The app records it once (`Root::apply_rail`).
     pub fn placed(self, before: Sides, after: Sides, floats: Floats) -> LastSides {
         let places = |s: Sides| {
@@ -1766,6 +1767,7 @@ impl LastSides {
         }
         LastSides {
             files: FilesBack::default(),
+            closed: 0,
             ..self
         }
         .record(after)
@@ -10984,8 +10986,8 @@ mod side_by_side_kept_tests {
 
     /// What the model expects the Files icon to bring back: the sides at its last hide, the
     /// file views hidden by side effects since (they join, in their places) and the ones closed
-    /// by the user (a tab's x, a window closed: they come back as tabs, also after a placement
-    /// on purpose).
+    /// by the user (a tab's x, a window closed: they come back as tabs, until a placement on
+    /// purpose: what is on screen then is the truth).
     #[derive(Clone, Copy, Debug, Default)]
     struct Expect {
         at_hide: Option<Sides>,
@@ -11092,11 +11094,9 @@ mod side_by_side_kept_tests {
         let closed = (e.closed | closed_now) & !on(next) & !floated(next);
         // Placed on purpose where the file views stand otherwise (a drop that moves no file
         // view changes nothing).
+        // Views closed before it are forgotten too.
         if deliberate(d) && stand(s.sides) != stand(next.sides) {
-            return Ok(Expect {
-                closed,
-                ..Expect::default()
-            });
+            return Ok(Expect::default());
         }
         let hidden_by_effect = |e: Expect, gone: u8| {
             let mut was = was_at(s.sides, gone & !e.side_effects, e.was);
@@ -11421,8 +11421,9 @@ mod side_by_side_kept_tests {
     }
 
     /// Review finding: a file view whose own window was closed (back to the rail, hidden) never
-    /// came back with the Files icon; a view closed by its tab's x was lost the same way after a
-    /// placement on purpose ("its icon brings it back").
+    /// came back with the Files icon. A view closed by its x comes back too, until a placement
+    /// on purpose: then what is on screen is what comes back (round 2: History closed by its x,
+    /// then "Show local files", came back as a tab of This computer).
     #[test]
     fn a_file_view_closed_by_the_user_comes_back_with_the_files_icon() {
         let s = pair_right(Some(PanelMode::BOOKMARKS));
@@ -11433,14 +11434,30 @@ mod side_by_side_kept_tests {
         assert!(back.sides.holds(Files), "{back:?}");
         let (_, again) = hide_then_show(back);
         assert_eq!(again.sides, back.sides);
-        // This computer's x, then Server dragged to the left edge: This computer joins
-        // Server's place as a tab.
+        // This computer's x, with nothing placed since: it comes back.
+        let s = pair_right(Some(PanelMode::BOOKMARKS));
+        let s = root_apply(s, close_tab(s, LocalFiles));
+        let (_, back) = hide_then_show(s);
+        assert!(back.sides.holds(LocalFiles), "{back:?}");
+        // This computer's x, then Server dragged to the left edge: Server alone comes back.
         let s = pair_right(Some(PanelMode::BOOKMARKS));
         let s = root_apply(s, close_tab(s, LocalFiles));
         let s = root_apply(s, place(s, Files, Zone::Edge(Side::Left)));
         let (_, back) = hide_then_show(s);
-        let m = back.sides.left.expect("left");
-        assert_eq!(m.cell_of(LocalFiles), m.cell_of(Files), "{back:?}");
+        assert!(back.sides.left.is_some_and(|m| m.holds(Files)), "{back:?}");
+        assert!(!back.sides.holds(LocalFiles), "{back:?}");
+        // The round 2 repro: History's x, then "Show local files": This computer alone.
+        let tabs = PanelMode::alone(LocalFiles)
+            .with_tab(LocalFiles, Transfers)
+            .activate(LocalFiles)
+            .next_to(LocalFiles, Files, false, Arrange::SideBySide);
+        let s = with_sides(Some(PanelMode::BOOKMARKS), tabs);
+        let s = root_apply(s, close_tab(s, Transfers));
+        let s = root_apply(s, local_instead(s));
+        let shown = s.sides;
+        assert!(shown.holds(LocalFiles) && !shown.holds(Transfers), "{s:?}");
+        let (_, back) = hide_then_show(s);
+        assert_eq!(back.sides, shown, "{back:?}");
     }
 
     #[test]
