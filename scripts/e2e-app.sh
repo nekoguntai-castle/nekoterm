@@ -57,6 +57,15 @@ check() { if eval "$2"; then echo "ok:   $1"; else echo "FAIL: $1"; FAIL=1; fi; 
 key() { $XI key "$1"; sleep "${2:-0.25}"; }
 alive() { kill -0 "$APP" 2>/dev/null; }
 reloads() { grep -c '^PERF sidebar-reload-start' "$OUT/app.log"; }
+log_count() { local n; n=$(grep -acF -- "$1" "$OUT/app.log" 2>/dev/null); echo "${n:-0}"; }
+wait_log_gt() {
+  local pat=$1 prev=${2:-0} secs=${3:-20}
+  for _ in $(seq $(( secs * 20 ))); do
+    [ "$(log_count "$pat")" -gt "$prev" ] && return 0
+    sleep 0.05
+  done
+  return 1
+}
 dbc() { python3 -c 'import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute(sys.argv[2]).fetchone()[0])' "$DATA/nekoterm.db" "$1"; }
 # Number of pixels of crop (x0 y0 x1 y1) of image $1 that differ from image $2.
 region_diff() { python3 -W ignore -c "
@@ -68,12 +77,15 @@ tab() { for _ in $(seq "$1"); do $XI key Tab; sleep 0.12; done; }
 . "$ROOT/scripts/lib-xvfb.sh"
 start_app() {
   ensure_xvfb || exit 1
+  local r0 s0
+  r0=$(log_count "E2E_READY window")
+  s0=$(log_count "E2E_READY sidebar")
   "$BIN" "$@" >>"$OUT/app.log" 2>&1 & APP=$!
-  W=""; for _ in $(seq 150); do W=$(xwininfo -root -tree | grep -E '1000x640' | grep -oE '0x[0-9a-f]+' | head -1); [ -n "$W" ] && break; sleep 0.1; done
+  W=""; for _ in $(seq 300); do W=$(xwininfo -root -tree | grep -E '1000x640' | grep -oE '0x[0-9a-f]+' | head -1); [ -n "$W" ] && break; sleep 0.05; done
   [ -z "$W" ] && { echo "no window"; cat "$OUT/app.log"; exit 1; }
   ( while kill -0 $APP 2>/dev/null; do xprop -id "$W" -set WM_NAME poke 2>/dev/null; sleep 0.1; done ) & POKER=$!
   WX=$(xwininfo -id "$W" | awk '/Absolute upper-left X/{print $4}'); WY=$(xwininfo -id "$W" | awk '/Absolute upper-left Y/{print $4}')
-  sleep 1.2
+  if wait_log_gt "E2E_READY window" "$r0" 10 && wait_log_gt "E2E_READY sidebar" "$s0" 10; then sleep 0.25; else sleep 1.0; fi
   $XI move $((WX+600)) $((WY+300))
 }
 stop_app() { kill $APP 2>/dev/null; wait $APP 2>/dev/null; kill $POKER 2>/dev/null; sleep 0.15; }
@@ -109,17 +121,17 @@ shot 08-editor-scrolled-password
 editor_type_password "$PASSWORD"
 shot 09-editor-password-typed-masked
 # The first save resolves the secret backend (no keychain here, so the vault).
-key ctrl+Return 5.0
+key ctrl+Return 2.0
 shot 10-saved-but-vault-not-created
 # First run with the vault backend: the password needs a master password. The editor says so and offers Unlock.
 # (the editor wraps a long message, so the Unlock button sits at the right edge of the dialog)
-$XI click $((WX+785)) $((WY+553)); sleep 1.2
+$XI click $((WX+785)) $((WY+553)); sleep 0.8
 shot 11-create-master-password
-$XI type "correct horse battery staple"; sleep 0.3; key Tab 0.3; $XI type "correct horse battery staple"; sleep 0.5
+$XI type "correct horse battery staple"; sleep 0.25; key Tab 0.25; $XI type "correct horse battery staple"; sleep 0.4
 shot 12-master-password-strength
-key Return 3.0
+key Return 1.5
 shot 13-vault-created-back-in-editor
-key ctrl+Return 2.5
+key ctrl+Return 1.5
 shot 14-bookmark-saved-with-password
 # The editor was walked by Tab counts (lib-editor.sh): the saved bookmark must hold what was typed where.
 check "the Tab walk put the typed title, host and user into the right fields" "[ \"\$(dbc \"SELECT title || '|' || host || '|' || username FROM bookmarks WHERE title = 'Fixture'\")\" = 'Fixture|127.0.0.1|tester' ]"
@@ -133,12 +145,16 @@ key ctrl+shift+e 0.5
 shot 15-sidebar-focused
 key Down 0.3; key Down 0.3; shot 16-sidebar-selection
 R0=$(reloads)
-key Return 2.5
+HK_EV=$(log_count "E2E_EVENT ssh_prompt kind=host_key")
+key Return 0.0
+wait_log_gt "E2E_EVENT ssh_prompt kind=host_key" "$HK_EV" 15; sleep 1.1   # YesNoKeys quiet period (1.0s)
 shot 17-host-key-prompt
-sleep 1.5; key y 4
-$XI type 'echo E2E-$((6*7)); hostname'; key Return 1.2
+CONN_EV=$(log_count "E2E_EVENT ssh_state=connected")
+key y 0.0
+wait_log_gt "E2E_EVENT ssh_state=connected" "$CONN_EV" 15; sleep 0.35
+$XI type 'echo E2E-$((6*7)); hostname'; key Return 0.6
 shot 18-connected-without-password-prompt
-sleep 1.5
+wait_log_gt "PERF sidebar-reload-start" "$R0" 10
 check "the sidebar's Recent group was reloaded after connecting (reloads $R0 -> $(reloads))" '[ "$(reloads)" -gt "$R0" ]'
 check "host key recorded" "grep -q \"^\\[127.0.0.1\\]:$PORT_MODERN ssh-\" '$OUT/known_hosts'"
 
@@ -173,9 +189,11 @@ shot 25-settings-closed-light-theme
 # --- lock the vault; the next connect asks for the master password only because it is needed
 key ctrl+shift+p 0.8; $XI type "lock the"; sleep 0.4; key Return 1.2
 shot 26-vault-locked-toast
-key ctrl+shift+e 0.5; key Return 2.0
+key ctrl+shift+e 0.4; key Return 1.0
 shot 27-unlock-on-first-need
-$XI type "correct horse battery staple"; sleep 0.3; key Return 5.0
+CONN_EV=$(log_count "E2E_EVENT ssh_state=connected")
+$XI type "correct horse battery staple"; sleep 0.25; key Return 0.0
+wait_log_gt "E2E_EVENT ssh_state=connected" "$CONN_EV" 15; sleep 0.35
 shot 28-connected-after-unlock
 
 # --- import / export
@@ -218,10 +236,10 @@ import_file() {
   y0=$(seg_y "$3-empty")
   $XI type "$1"; sleep 0.5
   y=""
-  for i in $(seq 1 16); do
+  for i in $(seq 1 30); do
     y=$(seg_y "$3-typed")
     [ -n "$y" ] && [ -n "$y0" ] && [ "$y" -gt "$y0" ] && break
-    sleep 0.5
+    sleep 0.15
   done
   SEG_Y=${y:-248}
   echo "info: strategy row at $SEG_Y (empty path: ${y0:-?})"
@@ -316,15 +334,15 @@ key ctrl+shift+p 0.8; $XI type "import"; sleep 0.4; key Return 1.5
 $XI click $((WX+239)) $((WY+221)); sleep 0.8
 $XI click $((WX+380)) $((WY+179)); sleep 0.3; $XI key ctrl+a
 shot_png 45a-import-tab-no-file-yet
-$XI type "$ENC"; sleep 3.0
+$XI type "$ENC"; sleep 1.5
 shot_png 45b-import-tab-file-chosen-passphrase-field-shown
 check "the passphrase field appeared once the file was chosen (before any preview)" '[ "$(region_diff "$OUT/45a-import-tab-no-file-yet.png" "$OUT/45b-import-tab-file-chosen-passphrase-field-shown.png" 150 350 860 430)" -gt 300 ]'
-key Escape 1.0
+key Escape 0.6
 
 # --- close every tab and check the exit status. A live session asks and the question starts on
 # Close, so Enter closes it; an idle local shell closes at once and the Enter goes to the next tab.
-for _ in 1 2 3; do key ctrl+shift+w 1.0; key Return 0.8; done
-sleep 1.5
+for _ in 1 2 3; do key ctrl+shift+w 0.6; key Return 0.5; done
+for _ in $(seq 100); do kill -0 $APP 2>/dev/null || break; sleep 0.05; done
 if kill -0 $APP 2>/dev/null; then echo "FAIL: app still running after closing all tabs"; FAIL=1; stop_app; else wait $APP; check "app exited with status 0" "[ $? -eq 0 ]"; fi
 kill $POKER 2>/dev/null
 
@@ -346,7 +364,8 @@ shot 47-quit-asks-while-a-shell-runs
 check "Ctrl+Shift+Q asked instead of quitting at once" alive
 key Escape 0.8
 check "cancelling the quit kept the app" alive
-key ctrl+shift+q 1.0; key Return 2.5
+key ctrl+shift+q 0.6; key Return 0.0
+for _ in $(seq 100); do kill -0 $APP 2>/dev/null || break; sleep 0.05; done
 if kill -0 $APP 2>/dev/null; then echo "FAIL: Ctrl+Shift+Q then Enter did not quit"; FAIL=1; stop_app; else wait $APP; check "Ctrl+Shift+Q then Enter quit the app with status 0" "[ $? -eq 0 ]"; fi
 kill $POKER 2>/dev/null
 bash "$ROOT/crates/nekoterm-core/tests/fixture/fixture.sh" stop >/dev/null 2>&1
