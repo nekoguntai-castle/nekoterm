@@ -838,16 +838,19 @@ impl SyncDialog {
         let is_new = matches!(self.target, TargetKind::NewFile);
 
         if let Err(msg) = validate_passphrase_inputs(&path_str, is_new, &pass, &confirm) {
+            self.stage = SyncStage::Passphrase;
             self.error = Some((msg, false));
             cx.notify();
             return;
         }
         let Some(svc) = services(cx) else {
+            self.stage = SyncStage::Passphrase;
             self.error = Some(("The data store is not open.".into(), false));
             cx.notify();
             return;
         };
         let Some(state_dir) = state_dir_for(&svc) else {
+            self.stage = SyncStage::Passphrase;
             self.error = Some(("Sync is disabled in temporary sessions.".into(), false));
             cx.notify();
             return;
@@ -898,6 +901,11 @@ impl SyncDialog {
                     Err(e) => {
                         let (msg, locked, remote_changed) = describe_sync_error(&e);
                         this.active_passphrase = Zeroizing::new(String::new());
+                        if remote_changed {
+                            this.inspected_path = None;
+                            this.inspecting_path = None;
+                            this.target = TargetKind::Checking;
+                        }
                         this.stage = SyncStage::Failed {
                             message: msg.clone(),
                             locked,
@@ -1022,7 +1030,11 @@ impl SyncDialog {
                         }
                         Err(e) if current => {
                             let (msg, locked, remote_changed) = describe_sync_error(e);
-                            if !remote_changed {
+                            if remote_changed {
+                                this.inspected_path = None;
+                                this.inspecting_path = None;
+                                this.target = TargetKind::Checking;
+                            } else {
                                 this.clear_passphrases(cx);
                             }
                             this.stage = SyncStage::Failed {
@@ -2653,5 +2665,118 @@ mod gpui_tests {
             scroll.bottom() <= footer.top() + px(12.0),
             "scroll overlapped footer: {scroll:?} vs {footer:?}"
         );
+    }
+
+    #[gpui::test]
+    fn b7_remote_changed_clears_inspected_path_and_enforces_new_file_validation_on_reload(
+        cx: &mut TestAppContext,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let sync_file = tmp.path().join("b7.nekosync");
+        let dir_a = tmp.path().join("state-a");
+        let dir_b = tmp.path().join("state-b");
+
+        let store_a = Store::open_in_dir(&dir_a).unwrap();
+        store_a
+            .create_bookmark(Bookmark::ssh("Alpha", "a.example", "u"))
+            .unwrap();
+        let pa = prepare_sync(
+            &store_a,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_a,
+                passphrase: "pw",
+                include_secrets: false,
+                secret_store: None,
+                kdf: KdfParams::weak_for_tests(),
+            },
+        )
+        .unwrap();
+        apply_sync(&store_a, &pa, "pw", None, None).unwrap();
+
+        let store_b = Store::open_in_dir(&dir_b).unwrap();
+        let plan_b = prepare_sync(
+            &store_b,
+            &SyncOptions {
+                sync_path: &sync_file,
+                state_dir: &dir_b,
+                passphrase: "pw",
+                include_secrets: false,
+                secret_store: None,
+                kdf: KdfParams::weak_for_tests(),
+            },
+        )
+        .unwrap();
+
+        cx.update(|cx| cx.set_global(Services::new(store_b)));
+        let (host, vcx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
+            let dialog = cx.new(|cx| SyncDialog::new(window, cx));
+            Host { dialog }
+        });
+        vcx.run_until_parked();
+
+        let path_str = sync_file.to_string_lossy().to_string();
+        let dialog = host.read_with(vcx, |h, _| h.dialog.clone());
+        dialog.update_in(vcx, |d, window, cx| {
+            d.path_field.update(cx, |f, cx| f.set_text(&path_str, cx));
+            d.pass_field.update(cx, |f, cx| f.set_text("pw", cx));
+            d.inspect_now(window, cx);
+        });
+        vcx.run_until_parked();
+
+        dialog.update_in(vcx, |d, window, cx| {
+            assert!(matches!(d.target, TargetKind::Existing(_)));
+            assert_eq!(d.inspected_path.as_deref(), Some(path_str.as_str()));
+            d.active_passphrase = Zeroizing::new("pw".into());
+            d.enter_preview(plan_b, cx);
+            d.preview_entered_at = Some(
+                std::time::Instant::now()
+                    - crate::confirm::DANGER_GRACE
+                    - std::time::Duration::from_millis(10),
+            );
+            // Delete remote file before start_apply -> apply_sync fails with RemoteChangedDuringReview!
+            std::fs::remove_file(&sync_file).unwrap();
+            d.start_apply(window, cx);
+        });
+        vcx.run_until_parked();
+
+        dialog.read_with(vcx, |d, _| {
+            assert!(
+                matches!(
+                    d.stage,
+                    SyncStage::Failed {
+                        remote_changed: true,
+                        ..
+                    }
+                ),
+                "expected Failed {{ remote_changed: true }}, got {:?}",
+                d.stage
+            );
+            assert!(
+                d.inspected_path.is_none(),
+                "remote_changed must clear inspected_path"
+            );
+            assert!(
+                matches!(d.target, TargetKind::Checking),
+                "remote_changed must reset target to TargetKind::Checking"
+            );
+        });
+
+        // Clicking "Reload & review again" (start_check) must re-inspect the missing path as
+        // NewFile and reject the short 2-char passphrase rather than creating a new file!
+        dialog.update_in(vcx, |d, window, cx| {
+            d.start_check(window, cx);
+        });
+        vcx.run_until_parked();
+
+        dialog.read_with(vcx, |d, _| {
+            assert!(matches!(d.target, TargetKind::NewFile));
+            assert!(matches!(d.stage, SyncStage::Passphrase));
+            assert!(d.error.is_some(), "short passphrase must be rejected");
+            assert!(
+                !sync_file.exists(),
+                "must not recreate deleted sync file with short passphrase"
+            );
+        });
     }
 }
