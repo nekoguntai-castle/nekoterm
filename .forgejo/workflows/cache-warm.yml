@@ -27,6 +27,7 @@ env:
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
   CARGO_NET_RETRY: "5"
+  NEKOTERM_GIT_COMMIT: "000000000000"
   CARGO_PROFILE_RELEASE_LTO: "off"
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
   CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
@@ -115,10 +116,10 @@ jobs:
             /usr/local/cargo/registry/cache
             /usr/local/cargo/git
             target
-          key: ${{ runner.os }}-trixie-build-v7-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**', 'crates/nekoterm-store/Cargo.toml', 'crates/nekoterm-store/src/**') }}
+          key: ${{ runner.os }}-trixie-build-v8-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**', 'crates/nekoterm-store/Cargo.toml', 'crates/nekoterm-store/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-trixie-build-v7-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
-            ${{ runner.os }}-trixie-build-v7-
+            ${{ runner.os }}-trixie-build-v8-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
+            ${{ runner.os }}-trixie-build-v8-
 
       - name: Check Rust toolchain
         run: scripts/ci/setup-rust.sh
@@ -133,9 +134,10 @@ jobs:
           SCCACHE_WEBDAV_PASSWORD: ${{ secrets.SCCACHE_WEBDAV_PASSWORD }}
         run: bash scripts/ci/setup-ci-build-env.sh --linker=fast
 
-      - name: Build GUI and seed binaries
+      - name: Build GUI, update-hooks, and seed targets
         run: |
-          cargo build --profile ci-test -p nekoterm --features test-hooks
+          cargo test --profile ci-test -p nekoterm-core --features update-test-hooks --test update_flow --test update_fixture --no-run
+          cargo build --profile ci-test -p nekoterm --features update-test-hooks
           cargo test --profile ci-test -p nekoterm-seed --lib --no-run
 
       - name: Stamp third_party trees
@@ -143,69 +145,6 @@ jobs:
 
       - name: Prune target cache
         run: bash scripts/ci/prune-target-cache.sh target
-
-      - name: Show sccache stats
-        if: always()
-        run: |
-          if [ "${RUSTC_WRAPPER:-}" = "sccache" ]; then
-            sccache --stop-server </dev/null || true
-          fi
-
-  warm-build-update-hooks:
-    name: warm-build-update-hooks
-    runs-on: ubuntu-latest
-    container:
-      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:13fb3a85f37fdef07805c2281e948c4ad48fe7d82ca58e15a1b8a10422d93727
-    timeout-minutes: 30
-    env:
-      NEKOTERM_HOOKS_TARGET: target-update-hooks
-      NEKOTERM_TEST_PROFILE: ci-test
-    steps:
-      - name: Checkout
-        uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
-
-      - name: Trust checkout directory
-        run: |
-          mkdir -p "$HOME"
-          printf '[safe]\n\tdirectory = %s\n' "$PWD" >> "$HOME/.gitconfig"
-
-      - name: Restore cargo and update-hooks target cache
-        uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            /usr/local/cargo/registry/index
-            /usr/local/cargo/registry/cache
-            /usr/local/cargo/git
-            target-update-hooks
-          key: ${{ runner.os }}-trixie-update-hooks-v8-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**', 'crates/nekoterm-store/Cargo.toml', 'crates/nekoterm-store/src/**') }}
-          restore-keys: |
-            ${{ runner.os }}-trixie-update-hooks-v8-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
-            ${{ runner.os }}-trixie-update-hooks-v8-
-
-      - name: Check Rust toolchain
-        run: scripts/ci/setup-rust.sh
-
-      - name: Restore third_party mtimes
-        run: bash scripts/ci/restore-third-party-mtime.sh restore target-update-hooks
-
-      - name: Configure CI build environment
-        env:
-          SCCACHE_WEBDAV_ENDPOINT: ${{ vars.SCCACHE_WEBDAV_ENDPOINT }}
-          SCCACHE_WEBDAV_USERNAME: ${{ secrets.SCCACHE_WEBDAV_USERNAME }}
-          SCCACHE_WEBDAV_PASSWORD: ${{ secrets.SCCACHE_WEBDAV_PASSWORD }}
-        run: bash scripts/ci/setup-ci-build-env.sh --linker=fast
-
-      - name: Compile update-hooks targets
-        shell: bash
-        run: |
-          CARGO_TARGET_DIR="$PWD/target-update-hooks" cargo test --profile ci-test -p nekoterm-core --features update-test-hooks --test update_flow --test update_fixture --no-run
-          CARGO_TARGET_DIR="$PWD/target-update-hooks" cargo build --profile ci-test -p nekoterm --features update-test-hooks
-
-      - name: Stamp third_party trees
-        run: bash scripts/ci/restore-third-party-mtime.sh stamp target-update-hooks
-
-      - name: Prune update-hooks target cache
-        run: bash scripts/ci/prune-target-cache.sh target-update-hooks
 
       - name: Show sccache stats
         if: always()
