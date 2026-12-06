@@ -5,6 +5,10 @@ license = "PolyForm-Noncommercial-1.0.0"
 edition = "2024"
 description = "NekoTerm: a native, performance-first terminal and SSH client"
 
+[lib]
+name = "nekoterm"
+path = "src/lib.rs"
+
 [[bin]]
 name = "nekoterm"
 path = "src/main.rs"
