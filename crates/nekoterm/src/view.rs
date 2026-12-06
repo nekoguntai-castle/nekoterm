@@ -2614,7 +2614,8 @@ impl TerminalView {
                     crate::inband_ui::InbandPhase::ManualPicker(_) => {
                         self.close_inband_picker(w, cx);
                     }
-                    crate::inband_ui::InbandPhase::Transferring(_) => {
+                    crate::inband_ui::InbandPhase::Starting(_)
+                    | crate::inband_ui::InbandPhase::Transferring(_) => {
                         self.cancel_inband(cx);
                     }
                     _ => {}
