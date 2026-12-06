@@ -133,6 +133,11 @@ start_containers() {
   if [ "$MODERN_ONLY" = 1 ] && running $BASTION && [ -e "$DIR/keys/id_ed25519" ]; then
     return 0
   fi
+  if [ "$MODERN_ONLY" != 1 ] && running $BASTION && [ "$(bastion_mode)" = "full" ] && running $INNER && running $BASTION2 \
+    && [ -e "$DIR/keys/id_ed25519" ] && [ -e "$DIR/keys/id_cert" ] \
+    && [ -e "$DIR/keys/id_cert-cert.pub" ] && [ -e "$DIR/keys/other_host_ed25519.pub" ]; then
+    return 0
+  fi
   gen
   if [ "${NEKOTERM_FIXTURE_REUSE_IMAGE:-0}" != 1 ] || ! $RT image inspect "$IMG" >/dev/null 2>&1; then
     $RT build -q -t $IMG "$HERE" >/dev/null
