@@ -20,13 +20,14 @@ use gpui::{
     Subscription, Task, Window, canvas, div, fill, point, px, size,
 };
 use nekoterm_core::remote_desktop::{
-    RemoteDesktopCommand, RemoteDesktopConfig, RemoteDesktopEvent as CoreEvent,
+    DisconnectReason, RemoteDesktopCommand, RemoteDesktopConfig, RemoteDesktopEvent as CoreEvent,
     RemoteDesktopProtocol, RemoteDesktopSession,
 };
 use nekoterm_store::lease::Leased;
 use nekoterm_store::model::{RdpSession, VncSession};
 use nekoterm_store::{SecretKey, SecretString};
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -429,11 +430,15 @@ pub struct RemoteDesktopView {
     remote_clipboard: Option<String>,
     pending_save: Option<(String, nekoterm_store::Destination, Zeroizing<String>)>,
     buttons_held: u8,
+    last_fb_pos: Option<(u16, u16)>,
+    pressed_keys: HashMap<String, (u32, u16)>,
     scroll_offset: (f32, f32),
     down_state: crate::session_down::Down<EditForm>,
     pending_pw_prompt: Option<Option<String>>,
+    restart_guard: crate::streams::restart::RestartGuard,
     _poll_task: Option<Task<()>>,
     _dialog_focus_in: Option<Subscription>,
+    _focus_out: Option<Subscription>,
 }
 
 impl EventEmitter<RemoteDesktopViewEvent> for RemoteDesktopView {}
@@ -495,21 +500,34 @@ impl RemoteDesktopView {
             remote_clipboard: None,
             pending_save: None,
             buttons_held: 0,
+            last_fb_pos: None,
+            pressed_keys: HashMap::new(),
             scroll_offset: (0.0, 0.0),
             down_state: crate::session_down::Down::new(),
             pending_pw_prompt: None,
+            restart_guard: crate::streams::restart::RestartGuard::default(),
             _poll_task: None,
             _dialog_focus_in: None,
+            _focus_out: None,
         };
         let dialog = view.dialog_focus.clone();
         view._dialog_focus_in = Some(cx.on_focus_in(&dialog, window, |this, _w, _cx| {
             this.banner_shown_again();
+        }));
+        let focus = view.focus.clone();
+        view._focus_out = Some(cx.on_focus_out(&focus, window, |this, _ev, _w, cx| {
+            this.release_held_inputs();
+            cx.notify();
         }));
         view.start_or_prompt_password(window, cx);
         view
     }
 
     fn start_or_prompt_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.plan.is_stale() {
+            self.plan.release_password();
+            self.plan.password = None;
+        }
         if self.plan.protocol == RemoteDesktopProtocol::Rdp
             && !self.plan.username.trim().is_empty()
             && self.plan.password.is_none()
@@ -575,7 +593,9 @@ impl RemoteDesktopView {
     }
 
     pub fn has_prompt(&self) -> bool {
-        self.edit_open() || matches!(self.phase, Phase::NeedPassword { .. })
+        self.edit_open()
+            || matches!(self.phase, Phase::NeedPassword { .. })
+            || self.pending_pw_prompt.is_some()
     }
 
     pub fn handles(&self, cx: &App) -> Vec<FocusHandle> {
@@ -583,7 +603,9 @@ impl RemoteDesktopView {
         if let Phase::NeedPassword { field, .. } = &self.phase {
             out.push(field.read(cx).focus_handle(cx));
         }
-        if let Some(e) = &self.down_state.edit {
+        if self.edit_open()
+            && let Some(e) = &self.down_state.edit
+        {
             out.extend(e.handles(cx));
         }
         out
@@ -601,9 +623,13 @@ impl RemoteDesktopView {
 
     /// Release GPU texture handles cleanly when closing or detaching this pane.
     pub fn teardown(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        self.release_held_inputs();
         self.session = None;
         self._poll_task = None;
         self.fb_dirty = false;
+        self.buttons_held = 0;
+        self.pressed_keys.clear();
+        self.last_fb_pos = None;
         self.remote_clipboard = None;
         self.pending_save = None;
         self.session_password = None;
@@ -645,12 +671,26 @@ impl RemoteDesktopView {
         cx.notify();
     }
 
+    /// The Reconnect action asked for a new session in place of this live one (the user confirmed).
+    /// Only that request, made against this very attempt, may restart a session that is still alive.
+    pub fn mark_reconnect(&mut self) {
+        self.restart_guard.request();
+    }
+
+    fn restart_allowed(&self) -> bool {
+        self.restart_guard.allows(self.down())
+    }
+
     pub fn restart(
         &mut self,
         plan: RemoteDesktopPlan,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.restart_allowed() {
+            plan.release_password();
+            return;
+        }
         let target_changed = rdp_target_changed(&self.plan, self.down_state.edited(), &plan);
         self.plan.release_password();
         self.plan = plan;
@@ -663,6 +703,9 @@ impl RemoteDesktopView {
     }
 
     pub fn restart_same(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.restart_allowed() {
+            return;
+        }
         self.down_state.reset_for(StartKind::RestartSame, None);
         self.start_or_prompt_password(window, cx);
     }
@@ -673,9 +716,16 @@ impl RemoteDesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.restart_guard.new_attempt();
+        self.release_held_inputs();
         self.session = None;
         self._poll_task = None;
+        self.pending_pw_prompt = None;
         self.pending_save = None;
+        self.down_state.reset_for(StartKind::RestartSame, None);
+        self.buttons_held = 0;
+        self.pressed_keys.clear();
+        self.last_fb_pos = None;
         self.fb_dirty = false;
         if let Some(old) = self.current_image.take() {
             let _ = window.drop_image(old);
@@ -738,11 +788,15 @@ impl RemoteDesktopView {
     }
 
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.restart_guard.new_attempt();
+        self.release_held_inputs();
         self.session = None;
         self._poll_task = None;
         self.pending_pw_prompt = None;
         self.down_state.reset_for(StartKind::RestartSame, None);
         self.buttons_held = 0;
+        self.pressed_keys.clear();
+        self.last_fb_pos = None;
         self.fb_dirty = false;
         self.remote_clipboard = None;
         if let Some(old) = self.current_image.take() {
@@ -796,18 +850,7 @@ impl RemoteDesktopView {
 
         self._poll_task = Some(cx.spawn(async move |this, cx| {
             while let Some(ev) = ev_rx.recv().await {
-                let mut need_pw_prompt = false;
-                let keep_going = this.update(cx, |view, cx| {
-                    let (keep, prompt) = view.handle_core_event(ev, cx);
-                    need_pw_prompt = prompt;
-                    keep
-                });
-                if need_pw_prompt {
-                    let _ = this.update(cx, |view, cx| {
-                        view.pending_pw_prompt = Some(None);
-                        cx.notify();
-                    });
-                }
+                let keep_going = this.update(cx, |view, cx| view.handle_core_event(ev, cx).0);
                 if keep_going.is_err() || matches!(keep_going, Ok(false)) {
                     break;
                 }
@@ -878,28 +921,46 @@ impl RemoteDesktopView {
                 }
                 (true, false)
             }
-            CoreEvent::Disconnected(msg) => {
+            CoreEvent::Disconnected(reason) => {
+                let was_connected = self.is_connected();
                 self.session = None;
                 self.pending_save = None;
                 self.fb_dirty = false;
+                self.buttons_held = 0;
+                self.pressed_keys.clear();
+                self.last_fb_pos = None;
                 if let Some(old) = self.current_image.take() {
                     self.retired_images.push(old);
                 }
                 let mut need_pw_prompt = false;
-                if (msg == "password required" || msg.contains("Authentication rejected"))
-                    && self.session_password.is_none()
-                {
-                    need_pw_prompt = true;
-                } else if msg == "Disconnected" {
-                    self.down_state.forgive();
-                    self.phase = Phase::Down(Reason::Cancelled);
-                } else if msg == "Server closed the connection" {
-                    self.phase = Phase::Down(Reason::ServerClosed);
-                } else {
-                    if !self.is_connected() {
-                        self.down_state.attempt_ended(false, Instant::now());
+                match reason {
+                    DisconnectReason::AuthRequired if self.session_password.is_none() => {
+                        need_pw_prompt = true;
+                        self.pending_pw_prompt = Some(None);
+                        // Transition out of Phase::Connecting immediately so background tabs
+                        // never remain stranded in Connecting before render() opens NeedPassword.
+                        self.phase = Phase::Down(Reason::AuthRejected);
                     }
-                    self.phase = Phase::Down(reason_from_message(self.plan.protocol, &msg));
+                    DisconnectReason::AuthRequired | DisconnectReason::AuthFailed(_) => {
+                        self.session_password = None;
+                        if !was_connected {
+                            self.down_state.attempt_ended(false, Instant::now());
+                        }
+                        self.phase = Phase::Down(Reason::AuthRejected);
+                    }
+                    DisconnectReason::ClientRequested => {
+                        self.down_state.forgive();
+                        self.phase = Phase::Down(Reason::Cancelled);
+                    }
+                    DisconnectReason::ServerClosed(_) => {
+                        self.phase = Phase::Down(Reason::ServerClosed);
+                    }
+                    other => {
+                        if !was_connected {
+                            self.down_state.attempt_ended(false, Instant::now());
+                        }
+                        self.phase = Phase::Down(reason_from_disconnect(self.plan.protocol, &other));
+                    }
                 }
                 cx.notify();
                 (false, need_pw_prompt)
@@ -975,7 +1036,7 @@ impl RemoteDesktopView {
     }
 
     fn reconnecting(&self) -> bool {
-        self.down_state.reconnecting(Instant::now())
+        self.down() && self.down_state.reconnecting(Instant::now())
     }
 
     fn banner_id(&self) -> Option<QuestionId> {
@@ -983,6 +1044,9 @@ impl RemoteDesktopView {
     }
 
     pub fn question(&self, _cx: &App) -> Option<Question> {
+        if self.pending_pw_prompt.is_some() {
+            return None;
+        }
         let id = self.banner_id()?;
         let Phase::Down(reason) = &self.phase else {
             return None;
@@ -1041,7 +1105,7 @@ impl RemoteDesktopView {
         }
         self.down_state.answer_banner(self.down());
         if self.down_state.edited() || self.plan.bookmark_id.is_none() {
-            self.start(window, cx);
+            self.start_or_prompt_password(window, cx);
             return;
         }
         self.down_state.ask(Instant::now());
@@ -1103,6 +1167,9 @@ impl RemoteDesktopView {
     }
 
     fn on_edit_event(&mut self, ev: &FieldEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.edit_open() {
+            return;
+        }
         match ev {
             FieldEvent::Submit => self.submit_edit(window, cx),
             FieldEvent::Cancel => self.close_edit(cx),
@@ -1116,7 +1183,7 @@ impl RemoteDesktopView {
     }
 
     fn close_edit(&mut self, cx: &mut Context<Self>) {
-        if self.down_state.edit.take().is_some() {
+        if self.down() && self.down_state.edit.take().is_some() {
             cx.emit(RemoteDesktopViewEvent::WantsFocus);
             cx.notify();
         }
@@ -1294,6 +1361,76 @@ impl RemoteDesktopView {
         )
     }
 
+    fn release_pointer_pos(&self, pos: Option<gpui::Point<Pixels>>) -> (u16, u16) {
+        if let Some(p) = pos
+            && let Some(coords) = self.pointer_coords(p)
+        {
+            return coords;
+        }
+        let (x, y) = self.last_fb_pos.unwrap_or((0, 0));
+        (
+            x.min(self.fb_size.0.saturating_sub(1)),
+            y.min(self.fb_size.1.saturating_sub(1)),
+        )
+    }
+
+    fn release_held_inputs(&mut self) {
+        if !self.plan.view_only && self.is_connected() {
+            if self.buttons_held != 0 {
+                let (x, y) = self.release_pointer_pos(None);
+                if let Some(sess) = &self.session {
+                    sess.try_send(RemoteDesktopCommand::Pointer { x, y, buttons: 0 });
+                }
+            }
+            if !self.pressed_keys.is_empty()
+                && let Some(sess) = &self.session
+            {
+                for (_, (keysym, scancode)) in self.pressed_keys.drain() {
+                    sess.try_send(RemoteDesktopCommand::Key {
+                        keysym,
+                        scancode,
+                        down: false,
+                    });
+                }
+            }
+        }
+        self.buttons_held = 0;
+        self.pressed_keys.clear();
+    }
+
+    fn set_view_only(&mut self, view_only: bool, cx: &mut Context<Self>) {
+        if view_only && !self.plan.view_only {
+            self.release_held_inputs();
+        }
+        self.plan.view_only = view_only;
+        if let Some(s) = &self.session {
+            s.try_send(RemoteDesktopCommand::SetViewOnly(view_only));
+        }
+        cx.notify();
+    }
+
+    fn disconnect_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.release_held_inputs();
+        if let Some(s) = &self.session {
+            s.disconnect();
+        }
+        self.session = None;
+        self._poll_task = None;
+        self.pending_save = None;
+        self.fb_dirty = false;
+        self.buttons_held = 0;
+        self.pressed_keys.clear();
+        self.last_fb_pos = None;
+        self.remote_clipboard = None;
+        if let Some(old) = self.current_image.take() {
+            let _ = window.drop_image(old);
+        }
+        self.drain_retired_images(window);
+        self.down_state.forgive();
+        self.phase = Phase::Down(Reason::Cancelled);
+        cx.notify();
+    }
+
     fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.down() && !self.edit_open() {
             if !crate::ui::focus::terminal_accepts_input(window, cx) {
@@ -1343,6 +1480,16 @@ impl RemoteDesktopView {
         if (keysym != 0 || scancode != 0)
             && let Some(sess) = &self.session
         {
+            if let Some(&(prev_ks, prev_sc)) = self.pressed_keys.get(&ks.key)
+                && (prev_ks, prev_sc) != (keysym, scancode)
+            {
+                sess.try_send(RemoteDesktopCommand::Key {
+                    keysym: prev_ks,
+                    scancode: prev_sc,
+                    down: false,
+                });
+            }
+            self.pressed_keys.insert(ks.key.clone(), (keysym, scancode));
             sess.try_send(RemoteDesktopCommand::Key {
                 keysym,
                 scancode,
@@ -1353,15 +1500,32 @@ impl RemoteDesktopView {
     }
 
     fn on_key_up(&mut self, ev: &KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let ks = &ev.keystroke;
+        let recorded = self.pressed_keys.remove(&ks.key);
         if !self.can_forward_input(window, cx) || ev.keystroke.modifiers.platform {
+            if let Some((keysym, scancode)) = recorded
+                && !self.plan.view_only
+                && self.is_connected()
+                && let Some(sess) = &self.session
+            {
+                sess.try_send(RemoteDesktopCommand::Key {
+                    keysym,
+                    scancode,
+                    down: false,
+                });
+                cx.stop_propagation();
+            }
             return;
         }
-        let ks = &ev.keystroke;
-        let keysym = keystroke_to_vnc_keysym(&ks.key, ks.key_char.as_deref(), ks.modifiers.shift)
-            .unwrap_or(0);
-        let scancode = keystroke_to_rdp_scancode(&ks.key)
-            .map(|(code, ext)| code | if ext { 0x0100 } else { 0 })
-            .unwrap_or(0);
+        let (keysym, scancode) = recorded.unwrap_or_else(|| {
+            let keysym =
+                keystroke_to_vnc_keysym(&ks.key, ks.key_char.as_deref(), ks.modifiers.shift)
+                    .unwrap_or(0);
+            let scancode = keystroke_to_rdp_scancode(&ks.key)
+                .map(|(code, ext)| code | if ext { 0x0100 } else { 0 })
+                .unwrap_or(0);
+            (keysym, scancode)
+        });
         if (keysym != 0 || scancode != 0)
             && let Some(sess) = &self.session
         {
@@ -1385,27 +1549,32 @@ impl RemoteDesktopView {
             return;
         }
         self.buttons_held |= button_bit(ev.button);
-        if let Some((x, y)) = self.pointer_coords(ev.position)
-            && let Some(sess) = &self.session
-        {
-            sess.try_send(RemoteDesktopCommand::Pointer {
-                x,
-                y,
-                buttons: self.buttons_held,
-            });
+        if let Some((x, y)) = self.pointer_coords(ev.position) {
+            self.last_fb_pos = Some((x, y));
+            if let Some(sess) = &self.session {
+                sess.try_send(RemoteDesktopCommand::Pointer {
+                    x,
+                    y,
+                    buttons: self.buttons_held,
+                });
+            }
         }
     }
 
-    fn on_mouse_up(&mut self, ev: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_up(&mut self, ev: &MouseUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
         let bit = button_bit(ev.button);
         let had_held = (self.buttons_held & bit) != 0;
         self.buttons_held &= !bit;
-        if !self.can_forward_input(window, cx) || !had_held {
+        if !had_held || self.plan.view_only || !self.is_connected() {
             return;
         }
-        if let Some((x, y)) = self.pointer_coords(ev.position)
-            && let Some(sess) = &self.session
-        {
+        let (x, y) = if let Some((x, y)) = self.pointer_coords(ev.position) {
+            self.last_fb_pos = Some((x, y));
+            (x, y)
+        } else {
+            self.release_pointer_pos(None)
+        };
+        if let Some(sess) = &self.session {
             sess.try_send(RemoteDesktopCommand::Pointer {
                 x,
                 y,
@@ -1418,14 +1587,15 @@ impl RemoteDesktopView {
         if !self.can_forward_input(window, cx) {
             return;
         }
-        if let Some((x, y)) = self.pointer_coords(ev.position)
-            && let Some(sess) = &self.session
-        {
-            sess.try_send(RemoteDesktopCommand::Pointer {
-                x,
-                y,
-                buttons: self.buttons_held,
-            });
+        if let Some((x, y)) = self.pointer_coords(ev.position) {
+            self.last_fb_pos = Some((x, y));
+            if let Some(sess) = &self.session {
+                sess.try_send(RemoteDesktopCommand::Pointer {
+                    x,
+                    y,
+                    buttons: self.buttons_held,
+                });
+            }
         }
     }
 
@@ -1446,19 +1616,20 @@ impl RemoteDesktopView {
             return;
         }
         let wheel_bit = if dy > 0.0 { 0x08u8 } else { 0x10u8 };
-        if let Some((x, y)) = self.pointer_coords(ev.position)
-            && let Some(sess) = &self.session
-        {
-            sess.try_send(RemoteDesktopCommand::Pointer {
-                x,
-                y,
-                buttons: self.buttons_held | wheel_bit,
-            });
-            sess.try_send(RemoteDesktopCommand::Pointer {
-                x,
-                y,
-                buttons: self.buttons_held,
-            });
+        if let Some((x, y)) = self.pointer_coords(ev.position) {
+            self.last_fb_pos = Some((x, y));
+            if let Some(sess) = &self.session {
+                sess.try_send(RemoteDesktopCommand::Pointer {
+                    x,
+                    y,
+                    buttons: self.buttons_held | wheel_bit,
+                });
+                sess.try_send(RemoteDesktopCommand::Pointer {
+                    x,
+                    y,
+                    buttons: self.buttons_held,
+                });
+            }
         }
     }
 
@@ -1579,14 +1750,7 @@ impl RemoteDesktopView {
                 self.plan.view_only,
                 true,
                 Box::new(|this, _w, cx| {
-                    this.plan.view_only = !this.plan.view_only;
-                    if this.plan.view_only {
-                        this.buttons_held = 0;
-                    }
-                    if let Some(s) = &this.session {
-                        s.try_send(RemoteDesktopCommand::SetViewOnly(this.plan.view_only));
-                    }
-                    cx.notify();
+                    this.set_view_only(!this.plan.view_only, cx);
                 }),
             ))
             .child(chip(
@@ -1610,9 +1774,16 @@ impl RemoteDesktopView {
                 true,
                 Box::new(|this, w, cx| {
                     if this.down_state.edited() || this.plan.bookmark_id.is_none() {
-                        this.start(w, cx);
+                        this.down_state.answer_banner(this.down());
+                        this.start_or_prompt_password(w, cx);
                     } else {
+                        this.mark_reconnect();
+                        if this.down() {
+                            this.down_state.ask(Instant::now());
+                            this.down_state.answer_banner(true);
+                        }
                         cx.emit(RemoteDesktopViewEvent::ReconnectRequested);
+                        cx.notify();
                     }
                 }),
             ))
@@ -1623,18 +1794,7 @@ impl RemoteDesktopView {
                     false,
                     true,
                     Box::new(|this, w, cx| {
-                        if let Some(s) = &this.session {
-                            s.disconnect();
-                        }
-                        this.session = None;
-                        this.pending_save = None;
-                        this.fb_dirty = false;
-                        if let Some(old) = this.current_image.take() {
-                            let _ = w.drop_image(old);
-                        }
-                        this.drain_retired_images(w);
-                        this.phase = Phase::Down(Reason::Cancelled);
-                        cx.notify();
+                        this.disconnect_now(w, cx);
                     }),
                 ))
             })
@@ -1875,6 +2035,32 @@ fn reason_from_message(protocol: RemoteDesktopProtocol, msg: &str) -> Reason {
         Reason::AuthRejected
     } else {
         Reason::Other(msg.to_string())
+    }
+}
+
+fn reason_from_disconnect(protocol: RemoteDesktopProtocol, reason: &DisconnectReason) -> Reason {
+    match reason {
+        DisconnectReason::ClientRequested => Reason::Cancelled,
+        DisconnectReason::ServerClosed(_) => Reason::ServerClosed,
+        DisconnectReason::AuthRequired | DisconnectReason::AuthFailed(_) => Reason::AuthRejected,
+        DisconnectReason::TimedOut => Reason::TimedOut,
+        DisconnectReason::Connect(m)
+        | DisconnectReason::TlsRejected(m)
+        | DisconnectReason::NegotiationFailed(m)
+        | DisconnectReason::Protocol(m)
+        | DisconnectReason::Io(m)
+        | DisconnectReason::Other(m) => {
+            let lower = m.to_ascii_lowercase();
+            if protocol == RemoteDesktopProtocol::Rdp && lower.contains("credssp") {
+                Reason::RdpCredSspUnsupported
+            } else if lower.contains("timed out") {
+                Reason::TimedOut
+            } else if lower.contains("connection refused") {
+                Reason::Refused
+            } else {
+                Reason::Other(reason.to_string())
+            }
+        }
     }
 }
 
@@ -2232,6 +2418,428 @@ mod gpui_tests {
                 };
                 v.on_mouse_down(&ev, window, cx);
                 assert_eq!(v.buttons_held, 0);
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn g2_edit_to_password_prompt_then_cancel_clears_edit_and_down_state(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let plan = test_plan(RemoteDesktopProtocol::Rdp, Some("bm-1"));
+        let (view, win) = cx.update(|cx| {
+            let mut created = None;
+            let win = cx
+                .open_window(Default::default(), |window, cx| {
+                    let entity = cx.new(|cx| {
+                        RemoteDesktopView::new(
+                            plan,
+                            TermSettings::default(),
+                            Arc::new(Theme::default()),
+                            Some(size(px(200.0), px(120.0))),
+                            window,
+                            cx,
+                        )
+                    });
+                    created = Some(entity.clone());
+                    entity
+                })
+                .unwrap();
+            (created.unwrap(), win)
+        });
+
+        cx.update_window(win.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.phase = Phase::Down(Reason::Refused);
+                v.down_state.banner_aside = true;
+                let old_q = v.question(cx).unwrap();
+                assert!(old_q.set_aside);
+
+                // Open edit, then submit edited RDP target -> opens NeedPassword.
+                v.open_edit('e', window, cx);
+                assert!(v.edit_open());
+                v.down_state.edit = Some(EditForm::open(
+                    FormKind::Rdp,
+                    &["host-c.example".into(), "3389".into(), "alice".into()],
+                    'e',
+                    |this: &mut RemoteDesktopView, ev, window, cx| {
+                        this.on_edit_event(ev, window, cx)
+                    },
+                    window,
+                    cx,
+                ));
+                v.submit_edit(window, cx);
+                assert!(matches!(v.phase, Phase::NeedPassword { .. }));
+                assert!(!v.edit_open());
+                assert!(v.down_state.edit.is_none());
+                assert!(!v.down_state.banner_aside);
+                // The answered id of the previous banner survives the start so the window's
+                // dialog knows the user answered it, while the active question is gone.
+                assert_eq!(v.answered(), Some(old_q.id));
+                assert!(v.question(cx).is_none());
+                // Focus handles in NeedPassword must only be [self.focus, password_field], never stale EditForm handles.
+                assert_eq!(v.handles(cx).len(), 2);
+
+                // Cancel NeedPassword -> fresh Phase::Down with no resurrected EditForm or suppressed question.
+                v.on_edit_event(&FieldEvent::Cancel, window, cx); // must be a no-op outside Down
+                v.phase = Phase::Down(Reason::Cancelled);
+                assert!(!v.edit_open());
+                let q = v
+                    .question(cx)
+                    .expect("small-pane question must not be suppressed");
+                assert_ne!(Some(q.id), v.answered());
+                assert!(!q.set_aside);
+                assert_eq!(v.question_handles(cx).len(), 1);
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn g3_auth_required_transitions_immediately_and_auth_failed_clears_session_password(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut plan = test_plan(RemoteDesktopProtocol::Vnc, None);
+        plan.username = String::new();
+        let (view, win) = cx.update(|cx| {
+            let mut created = None;
+            let win = cx
+                .open_window(Default::default(), |window, cx| {
+                    let entity = cx.new(|cx| {
+                        RemoteDesktopView::new(
+                            plan,
+                            TermSettings::default(),
+                            Arc::new(Theme::default()),
+                            None,
+                            window,
+                            cx,
+                        )
+                    });
+                    created = Some(entity.clone());
+                    entity
+                })
+                .unwrap();
+            (created.unwrap(), win)
+        });
+
+        cx.update_window(win.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                // AuthRequired on a background tab must leave Phase::Connecting immediately.
+                v.phase = Phase::Connecting;
+                let (keep, prompt) = v
+                    .handle_core_event(CoreEvent::Disconnected(DisconnectReason::AuthRequired), cx);
+                assert!(!keep);
+                assert!(prompt);
+                assert!(!v.is_live());
+                assert!(v.down());
+                assert!(v.has_prompt());
+                assert!(v.question(cx).is_none());
+
+                // AuthFailed must clear session_password and enter Down(AuthRejected).
+                v.session_password = Some(Zeroizing::new("wrongpw".into()));
+                v.phase = Phase::Connecting;
+                let (keep, prompt) = v.handle_core_event(
+                    CoreEvent::Disconnected(DisconnectReason::AuthFailed(
+                        "wrong VNC password".into(),
+                    )),
+                    cx,
+                );
+                assert!(!keep);
+                assert!(!prompt);
+                assert!(v.session_password.is_none());
+                assert!(matches!(&v.phase, Phase::Down(Reason::AuthRejected)));
+
+                // On RDP with no bookmark and AuthFailed, ask_reconnect routes through
+                // start_or_prompt_password and opens NeedPassword instead of retrying wrong password.
+                v.plan.protocol = RemoteDesktopProtocol::Rdp;
+                v.plan.username = "alice".into();
+                v.down_state.set_retry_at_for_test(None);
+                v.ask_reconnect(window, cx);
+                assert!(matches!(v.phase, Phase::NeedPassword { .. }));
+
+                // Locked-vault reconnect: stale leased password is cleared and prompts cleanly.
+                let store = nekoterm_store::Store::open_in_memory().unwrap();
+                store.vault().init("master-password-123").unwrap();
+                let tok = store.lock_token();
+                let leased = store.lease(tok, Zeroizing::new("vaultpw".into()));
+                store.vault().lock();
+                assert!(leased.was_wiped_by_lock());
+                v.plan.password = Some(leased);
+                v.session_password = None;
+                v.phase = Phase::Down(Reason::ServerClosed);
+                v.ask_reconnect(window, cx);
+                assert!(v.plan.password.is_none());
+                assert!(matches!(v.phase, Phase::NeedPassword { .. }));
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn g4_mouse_up_outside_canvas_and_view_only_release_held_buttons(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut plan = test_plan(RemoteDesktopProtocol::Vnc, None);
+        plan.scale_to_fit = false;
+        let (view, win) = cx.update(|cx| {
+            let mut created = None;
+            let win = cx
+                .open_window(Default::default(), |window, cx| {
+                    let entity = cx.new(|cx| {
+                        RemoteDesktopView::new(
+                            plan,
+                            TermSettings::default(),
+                            Arc::new(Theme::default()),
+                            None,
+                            window,
+                            cx,
+                        )
+                    });
+                    created = Some(entity.clone());
+                    entity
+                })
+                .unwrap();
+            (created.unwrap(), win)
+        });
+
+        cx.update_window(win.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                let (sess, mut cmd_rx) = RemoteDesktopSession::new_loopback_for_test(
+                    RemoteDesktopProtocol::Vnc,
+                    100,
+                    100,
+                )
+                .unwrap();
+                v.session = Some(sess);
+                v.fb_size = (100, 100);
+                v.phase = Phase::Connected;
+                v.canvas_bounds.set(Some(Bounds::new(
+                    point(px(0.0), px(0.0)),
+                    size(px(100.0), px(100.0)),
+                )));
+                window.focus(&v.focus);
+
+                // Mouse down inside framebuffer at (40, 50)
+                v.on_mouse_down(
+                    &MouseDownEvent {
+                        button: MouseButton::Left,
+                        position: point(px(40.0), px(50.0)),
+                        modifiers: Default::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(v.buttons_held, 0x01);
+                assert_eq!(v.last_fb_pos, Some((40, 50)));
+                assert_eq!(
+                    cmd_rx.try_recv().unwrap(),
+                    RemoteDesktopCommand::Pointer {
+                        x: 40,
+                        y: 50,
+                        buttons: 0x01,
+                    }
+                );
+
+                // Mouse up outside canvas at (500, 500) -> sends button-up at last_fb_pos (40, 50)
+                v.on_mouse_up(
+                    &MouseUpEvent {
+                        button: MouseButton::Left,
+                        position: point(px(500.0), px(500.0)),
+                        modifiers: Default::default(),
+                        click_count: 1,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(v.buttons_held, 0);
+                assert_eq!(
+                    cmd_rx.try_recv().unwrap(),
+                    RemoteDesktopCommand::Pointer {
+                        x: 40,
+                        y: 50,
+                        buttons: 0x00,
+                    }
+                );
+
+                // Hold right button then toggle View-only: On -> button-up sent before SetViewOnly(true)
+                v.on_mouse_down(
+                    &MouseDownEvent {
+                        button: MouseButton::Right,
+                        position: point(px(25.0), px(30.0)),
+                        modifiers: Default::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    },
+                    window,
+                    cx,
+                );
+                let _ = cmd_rx.try_recv().unwrap();
+                v.set_view_only(true, cx);
+                assert_eq!(v.buttons_held, 0);
+                assert_eq!(
+                    cmd_rx.try_recv().unwrap(),
+                    RemoteDesktopCommand::Pointer {
+                        x: 25,
+                        y: 30,
+                        buttons: 0x00,
+                    }
+                );
+                assert_eq!(
+                    cmd_rx.try_recv().unwrap(),
+                    RemoteDesktopCommand::SetViewOnly(true)
+                );
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn g5_pressed_keys_release_exact_keysym_and_flush_on_focus_out_disconnect_and_restart_guard(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let plan = test_plan(RemoteDesktopProtocol::Vnc, Some("bm-1"));
+        let (view, win) = cx.update(|cx| {
+            let mut created = None;
+            let win = cx
+                .open_window(Default::default(), |window, cx| {
+                    let entity = cx.new(|cx| {
+                        RemoteDesktopView::new(
+                            plan,
+                            TermSettings::default(),
+                            Arc::new(Theme::default()),
+                            None,
+                            window,
+                            cx,
+                        )
+                    });
+                    created = Some(entity.clone());
+                    entity
+                })
+                .unwrap();
+            (created.unwrap(), win)
+        });
+
+        cx.update_window(win.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                let (sess, mut cmd_rx) = RemoteDesktopSession::new_loopback_for_test(
+                    RemoteDesktopProtocol::Vnc,
+                    100,
+                    100,
+                )
+                .unwrap();
+                v.session = Some(sess);
+                v.phase = Phase::Connected;
+                v.restart_guard.new_attempt();
+                window.focus(&v.focus);
+
+                // Press 'a' while Shift is held (keysym 0x0041 = 'A').
+                v.on_key_down(
+                    &KeyDownEvent {
+                        keystroke: gpui::Keystroke {
+                            modifiers: gpui::Modifiers::shift(),
+                            key: "a".into(),
+                            key_char: Some("A".into()),
+                        },
+                        is_held: false,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    cmd_rx.try_recv().unwrap(),
+                    RemoteDesktopCommand::Key {
+                        keysym: 0x0041,
+                        scancode: 0x1E,
+                        down: true,
+                    }
+                );
+
+                // Release 'a' AFTER Shift was already released -> must still release keysym 0x0041!
+                v.on_key_up(
+                    &KeyUpEvent {
+                        keystroke: gpui::Keystroke {
+                            modifiers: gpui::Modifiers::none(),
+                            key: "a".into(),
+                            key_char: None,
+                        },
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    cmd_rx.try_recv().unwrap(),
+                    RemoteDesktopCommand::Key {
+                        keysym: 0x0041,
+                        scancode: 0x1E,
+                        down: false,
+                    }
+                );
+                assert!(v.pressed_keys.is_empty());
+
+                // Press 'b', then simulate focus-out -> flushes down: false for held key.
+                v.on_key_down(
+                    &KeyDownEvent {
+                        keystroke: gpui::Keystroke {
+                            modifiers: gpui::Modifiers::none(),
+                            key: "b".into(),
+                            key_char: Some("b".into()),
+                        },
+                        is_held: false,
+                    },
+                    window,
+                    cx,
+                );
+                let _ = cmd_rx.try_recv().unwrap();
+                v.release_held_inputs();
+                assert_eq!(
+                    cmd_rx.try_recv().unwrap(),
+                    RemoteDesktopCommand::Key {
+                        keysym: 0x0062,
+                        scancode: 0x30,
+                        down: false,
+                    }
+                );
+
+                // RestartGuard: live session rejects unauthorized restart, allows one after mark_reconnect.
+                let unauth_plan = test_plan(RemoteDesktopProtocol::Vnc, Some("bm-1"));
+                v.restart(unauth_plan, window, cx);
+                assert!(matches!(v.phase, Phase::Connected));
+                v.mark_reconnect();
+                let mut next_plan = test_plan(RemoteDesktopProtocol::Vnc, Some("bm-1"));
+                next_plan.host = "127.0.0.1".into();
+                v.restart(next_plan, window, cx);
+                assert!(matches!(v.phase, Phase::Connecting));
+                // Second late restart without mark_reconnect is dropped.
+                v.phase = Phase::Connected;
+                v.restart(
+                    test_plan(RemoteDesktopProtocol::Vnc, Some("bm-1")),
+                    window,
+                    cx,
+                );
+                assert!(matches!(v.phase, Phase::Connected));
+
+                // disconnect_now clears _poll_task, buttons_held, pressed_keys, remote_clipboard.
+                let (sess2, _cmd_rx2) = RemoteDesktopSession::new_loopback_for_test(
+                    RemoteDesktopProtocol::Vnc,
+                    100,
+                    100,
+                )
+                .unwrap();
+                v.session = Some(sess2);
+                v.phase = Phase::Connected;
+                v.buttons_held = 0x01;
+                v.pressed_keys.insert("c".into(), (0x0063, 0x2E));
+                v.remote_clipboard = Some("clip".into());
+                v._poll_task = Some(cx.spawn(async move |_, _| {}));
+                v.disconnect_now(window, cx);
+                assert!(v._poll_task.is_none());
+                assert_eq!(v.buttons_held, 0);
+                assert!(v.pressed_keys.is_empty());
+                assert!(v.remote_clipboard.is_none());
+                assert!(matches!(v.phase, Phase::Down(Reason::Cancelled)));
             });
         })
         .unwrap();

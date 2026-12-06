@@ -4,8 +4,9 @@
 
 use super::framebuffer::{DirtyRect, Framebuffer, MAX_FB_PIXELS, validate_dimensions};
 use super::{
-    CertVerifyCallback, CertificateInfo, MAX_DESKTOP_NAME_LEN, RemoteDesktopCommand,
-    RemoteDesktopConfig, RemoteDesktopError, RemoteDesktopEvent, sanitize_text, send_frame_updated,
+    CertVerifyCallback, CertificateInfo, DisconnectReason, MAX_DESKTOP_NAME_LEN,
+    RemoteDesktopCommand, RemoteDesktopConfig, RemoteDesktopError, RemoteDesktopEvent,
+    sanitize_text, send_frame_updated,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
@@ -1858,6 +1859,30 @@ fn handle_fastpath_payload(
     Ok(())
 }
 
+fn parse_demand_active_share_id(body: &[u8]) -> Option<u32> {
+    if body.len() < 10 {
+        return None;
+    }
+    let total_len = usize::from(u16::from_le_bytes([body[0], body[1]]));
+    let pdu_type_raw = u16::from_le_bytes([body[2], body[3]]);
+    if total_len == body.len()
+        && (pdu_type_raw & 0xFFF0) == 0x0010
+        && (pdu_type_raw & 0x000F) == (PDUTYPE_DEMANDACTIVEPDU & 0x000F)
+    {
+        Some(u32::from_le_bytes([body[6], body[7], body[8], body[9]]))
+    } else {
+        None
+    }
+}
+
+fn is_license_pdu(body: &[u8]) -> bool {
+    if body.len() < 4 {
+        return false;
+    }
+    let sec_flags = u16::from_le_bytes([body[0], body[1]]);
+    (sec_flags & SEC_LICENSE_PKT) != 0 && body[2] == 0 && body[3] == 0
+}
+
 async fn rdp_handshake<R, W>(
     config: &mut RemoteDesktopConfig,
     use_tls: bool,
@@ -1973,17 +1998,15 @@ where
             if body.len() < 4 {
                 continue;
             }
-            // Check if this is a TS_SECURITY_HEADER (license packet) vs Share Control Header.
-            let sec_flags = u16::from_le_bytes([body[0], body[1]]);
-            if (sec_flags & SEC_LICENSE_PKT) != 0 {
-                continue;
+            // Distinguish TS_SHARECONTROLHEADER from TS_SECURITY_HEADER (license packet).
+            // A DemandActivePDU whose totalLength has bit 7 set (e.g. 128..255 or 384..511) would
+            // match SEC_LICENSE_PKT (0x0080) if flagsHi == 0 and the ShareControl header were not
+            // checked first.
+            if let Some(sid) = parse_demand_active_share_id(body) {
+                break sid;
             }
-            if body.len() >= 10 {
-                let pdu_type = u16::from_le_bytes([body[2], body[3]]) & 0x000F;
-                if pdu_type == (PDUTYPE_DEMANDACTIVEPDU & 0x000F) {
-                    let sid = u32::from_le_bytes([body[6], body[7], body[8], body[9]]);
-                    break sid;
-                }
+            if is_license_pdu(body) {
+                continue;
             }
         }
     };
@@ -2068,6 +2091,8 @@ where
 
     let mut view_only = config.view_only;
     let mut prev_buttons = 0u8;
+    let mut last_x = 0u16;
+    let mut last_y = 0u16;
 
     loop {
         tokio::select! {
@@ -2077,14 +2102,30 @@ where
                 };
                 match cmd {
                     RemoteDesktopCommand::Disconnect => {
-                        let _ = ev_tx.send(RemoteDesktopEvent::Disconnected("Disconnected".into())).await;
+                        let _ = ev_tx
+                            .send(RemoteDesktopEvent::Disconnected(
+                                DisconnectReason::ClientRequested,
+                            ))
+                            .await;
                         return Ok(());
                     }
                     RemoteDesktopCommand::SetViewOnly(v) => {
+                        if v && prev_buttons != 0 {
+                            for pkt in encode_fastpath_mouse(last_x, last_y, 0, &mut prev_buttons) {
+                                writer
+                                    .write_all(&pkt)
+                                    .await
+                                    .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+                            }
+                            writer.flush().await.map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+                            prev_buttons = 0;
+                        }
                         view_only = v;
                     }
                     RemoteDesktopCommand::Pointer { x, y, buttons } => {
                         if !view_only {
+                            last_x = x;
+                            last_y = y;
                             for pkt in encode_fastpath_mouse(x, y, buttons, &mut prev_buttons) {
                                 writer
                                     .write_all(&pkt)
@@ -2146,7 +2187,9 @@ where
                         if pdu_type == (PDUTYPE_DEACTIVATEALLPDU & 0x000F) {
                             let _ = ev_tx
                                 .send(RemoteDesktopEvent::Disconnected(
-                                    "Server deactivated the RDP session".into(),
+                                    DisconnectReason::ServerClosed(
+                                        "Server deactivated the RDP session".into(),
+                                    ),
                                 ))
                                 .await;
                             return Ok(());
@@ -2173,9 +2216,11 @@ where
                                     ]);
                                     if code != 0 {
                                         let _ = ev_tx
-                                            .send(RemoteDesktopEvent::Disconnected(format!(
-                                                "RDP session ended (code 0x{code:08x})"
-                                            )))
+                                            .send(RemoteDesktopEvent::Disconnected(
+                                                DisconnectReason::Other(format!(
+                                                    "RDP session ended (code 0x{code:08x})"
+                                                )),
+                                            ))
                                             .await;
                                         return Ok(());
                                     }
@@ -2191,7 +2236,7 @@ where
 
     let _ = ev_tx
         .send(RemoteDesktopEvent::Disconnected(
-            "Server closed the connection".into(),
+            DisconnectReason::ServerClosed("Server closed the connection".into()),
         ))
         .await;
     Ok(())
@@ -2639,9 +2684,9 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 ev,
-                RemoteDesktopEvent::Disconnected(
+                RemoteDesktopEvent::Disconnected(DisconnectReason::NegotiationFailed(
                     "Server refused TLS encryption; plaintext RDP is not allowed.".into()
-                )
+                ))
             );
             srv.await.unwrap();
         }
@@ -2873,10 +2918,294 @@ mod tests {
         // Proves IPv6 TCP connection succeeded and reached X.224 TLS downgrade check.
         assert_eq!(
             ev,
-            RemoteDesktopEvent::Disconnected(
+            RemoteDesktopEvent::Disconnected(DisconnectReason::NegotiationFailed(
                 "Server refused TLS encryption; plaintext RDP is not allowed.".into()
-            )
+            ))
         );
         let _ = srv.await;
+    }
+
+    fn build_demand_active_pdu(total_len: usize, share_id: u32) -> Vec<u8> {
+        assert!(total_len >= 26);
+        let mut da = Vec::with_capacity(total_len);
+        da.extend_from_slice(&(total_len as u16).to_le_bytes());
+        da.extend_from_slice(&(PDUTYPE_DEMANDACTIVEPDU | 0x0010).to_le_bytes());
+        da.extend_from_slice(&1002u16.to_le_bytes());
+        da.extend_from_slice(&share_id.to_le_bytes());
+        da.extend_from_slice(&4u16.to_le_bytes()); // sourceDescLen
+        let caps_payload_len = total_len - 26;
+        da.extend_from_slice(&((4 + caps_payload_len) as u16).to_le_bytes()); // combinedCapsLen
+        da.extend_from_slice(b"RDP\0");
+        da.extend_from_slice(&0u16.to_le_bytes()); // numCaps
+        da.extend_from_slice(&0u16.to_le_bytes()); // pad
+        da.resize(total_len - 4, 0);
+        da.extend_from_slice(&0u32.to_le_bytes()); // sessionId
+        assert_eq!(da.len(), total_len);
+        da
+    }
+
+    fn wrap_mcs_send_data_ind(payload: &[u8]) -> Vec<u8> {
+        let mut ind = vec![MCS_SEND_DATA_IND, 0x00, 0x00, 0x03, 0xEB, 0x70];
+        push_per_len(&mut ind, payload.len());
+        ind.extend_from_slice(payload);
+        wrap_x224_data(&ind).unwrap()
+    }
+
+    #[test]
+    fn demand_active_and_license_pdu_helpers_distinguish_bit7_lengths() {
+        for len in [128usize, 160, 255, 384, 400, 511] {
+            let da = build_demand_active_pdu(len, 0xDEAD_BEEF);
+            assert_ne!(u16::from_le_bytes([da[0], da[1]]) & SEC_LICENSE_PKT, 0);
+            assert_eq!(parse_demand_active_share_id(&da), Some(0xDEAD_BEEF));
+            assert!(!is_license_pdu(&da));
+        }
+        // A real licensing PDU has flagsHi == 0 (body[2] == 0 && body[3] == 0).
+        let lic = [0x80u8, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06];
+        assert_eq!(parse_demand_active_share_id(&lic), None);
+        assert!(is_license_pdu(&lic));
+    }
+
+    #[tokio::test]
+    async fn g1_rdp_handshake_accepts_demand_active_with_bit7_lengths_after_license_pdu() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for total_len in [160usize, 400usize] {
+                let (srv_stream, cli_stream) = tokio::io::duplex(64 * 1024);
+                let (srv_r, mut srv_w) = tokio::io::split(srv_stream);
+                let (cli_r, cli_w) = tokio::io::split(cli_stream);
+
+                let srv = tokio::spawn(async move {
+                    let mut srv_r = BufReader::new(srv_r);
+                    let _ = read_pdu(&mut srv_r).await.unwrap();
+                    let mut sc_blocks = Vec::new();
+                    push_gcc_block(&mut sc_blocks, SC_NET, &[0xEB, 0x03, 0x00, 0x00]);
+                    let mut gcc = Vec::from(
+                        &b"\x00\x05\x00\x14\x7c\x00\x01\x10\x14\x76\x0a\x01\x01\x00\x01\xc0\x00McDn"[..],
+                    );
+                    push_per_len(&mut gcc, sc_blocks.len());
+                    gcc.extend_from_slice(&sc_blocks);
+                    let mut mcs_body = Vec::new();
+                    mcs_body.extend_from_slice(&[0x0A, 0x01, 0x00]);
+                    mcs_body.extend_from_slice(&ber_integer(0));
+                    mcs_body.extend_from_slice(&ber_domain_params([34, 2, 0, 1, 0, 1, 65535, 2]));
+                    mcs_body.extend_from_slice(&ber_octet_string(&gcc));
+                    let mut mcs_resp = Vec::new();
+                    mcs_resp.extend_from_slice(&MCS_CONNECT_RESPONSE_TAG.to_be_bytes());
+                    ber_push_len(&mut mcs_resp, mcs_body.len());
+                    mcs_resp.extend_from_slice(&mcs_body);
+                    srv_w
+                        .write_all(&wrap_x224_data(&mcs_resp).unwrap())
+                        .await
+                        .unwrap();
+
+                    let _ = read_pdu(&mut srv_r).await.unwrap();
+                    let _ = read_pdu(&mut srv_r).await.unwrap();
+                    srv_w
+                        .write_all(
+                            &wrap_x224_data(&[MCS_ATTACH_USER_CFM, 0x00, 0x00, 0x05]).unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    for chan in [1006u16, 1003u16] {
+                        let _ = read_pdu(&mut srv_r).await.unwrap();
+                        let mut cfm = vec![MCS_CHANNEL_JOIN_CFM, 0x00, 0x00, 0x05];
+                        cfm.extend_from_slice(&chan.to_be_bytes());
+                        cfm.extend_from_slice(&chan.to_be_bytes());
+                        srv_w
+                            .write_all(&wrap_x224_data(&cfm).unwrap())
+                            .await
+                            .unwrap();
+                    }
+                    let _ = read_pdu(&mut srv_r).await.unwrap(); // Client Info
+
+                    // Send a real licensing PDU (SEC_LICENSE_PKT with flagsHi == 0), then a
+                    // DemandActivePDU whose totalLength has bit 7 set (160 or 400).
+                    let lic = [0x80u8, 0x00, 0x00, 0x00, 0xFF, 0x03, 0x10, 0x00];
+                    srv_w
+                        .write_all(&wrap_mcs_send_data_ind(&lic))
+                        .await
+                        .unwrap();
+                    let da = build_demand_active_pdu(total_len, 0x0001_0007);
+                    srv_w.write_all(&wrap_mcs_send_data_ind(&da)).await.unwrap();
+
+                    // Read Confirm Active + Sync + Cooperate + ReqCtrl + FontList (5 PDUs)
+                    for _ in 0..5 {
+                        let _ = read_pdu(&mut srv_r).await.unwrap();
+                    }
+                });
+
+                let fb = Arc::new(Mutex::new(Framebuffer::new(8, 8).unwrap()));
+                let (cmd_tx, cmd_rx) = mpsc::channel(8);
+                let (ev_tx, mut ev_rx) = mpsc::channel(8);
+                let cli_task = tokio::spawn(async move {
+                    run_after_transport(
+                        RemoteDesktopConfig {
+                            width: 8,
+                            height: 8,
+                            ..Default::default()
+                        },
+                        true,
+                        BufReader::new(cli_r),
+                        cli_w,
+                        fb,
+                        cmd_rx,
+                        ev_tx,
+                    )
+                    .await
+                });
+
+                let ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    matches!(ev, RemoteDesktopEvent::Connected { .. }),
+                    "expected Connected for DemandActive len {total_len}, got {ev:?}"
+                );
+                tokio::time::timeout(Duration::from_secs(2), srv)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let _ = cmd_tx.send(RemoteDesktopCommand::Disconnect).await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), cli_task).await;
+            }
+        })
+        .await
+        .expect("g1_rdp_handshake test timed out");
+    }
+
+    #[tokio::test]
+    async fn g4_rdp_set_view_only_releases_held_buttons_and_resets_prev_buttons() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (srv_stream, cli_stream) = tokio::io::duplex(64 * 1024);
+            let (srv_r, mut srv_w) = tokio::io::split(srv_stream);
+            let (cli_r, cli_w) = tokio::io::split(cli_stream);
+
+            let srv = tokio::spawn(async move {
+                let mut srv_r = BufReader::new(srv_r);
+                let _ = read_pdu(&mut srv_r).await.unwrap();
+                let mut sc_blocks = Vec::new();
+                push_gcc_block(&mut sc_blocks, SC_NET, &[0xEB, 0x03, 0x00, 0x00]);
+                let mut gcc = Vec::from(
+                    &b"\x00\x05\x00\x14\x7c\x00\x01\x10\x14\x76\x0a\x01\x01\x00\x01\xc0\x00McDn"[..],
+                );
+                push_per_len(&mut gcc, sc_blocks.len());
+                gcc.extend_from_slice(&sc_blocks);
+                let mut mcs_body = Vec::new();
+                mcs_body.extend_from_slice(&[0x0A, 0x01, 0x00]);
+                mcs_body.extend_from_slice(&ber_integer(0));
+                mcs_body.extend_from_slice(&ber_domain_params([34, 2, 0, 1, 0, 1, 65535, 2]));
+                mcs_body.extend_from_slice(&ber_octet_string(&gcc));
+                let mut mcs_resp = Vec::new();
+                mcs_resp.extend_from_slice(&MCS_CONNECT_RESPONSE_TAG.to_be_bytes());
+                ber_push_len(&mut mcs_resp, mcs_body.len());
+                mcs_resp.extend_from_slice(&mcs_body);
+                srv_w
+                    .write_all(&wrap_x224_data(&mcs_resp).unwrap())
+                    .await
+                    .unwrap();
+
+                let _ = read_pdu(&mut srv_r).await.unwrap();
+                let _ = read_pdu(&mut srv_r).await.unwrap();
+                srv_w
+                    .write_all(&wrap_x224_data(&[MCS_ATTACH_USER_CFM, 0x00, 0x00, 0x05]).unwrap())
+                    .await
+                    .unwrap();
+                for chan in [1006u16, 1003u16] {
+                    let _ = read_pdu(&mut srv_r).await.unwrap();
+                    let mut cfm = vec![MCS_CHANNEL_JOIN_CFM, 0x00, 0x00, 0x05];
+                    cfm.extend_from_slice(&chan.to_be_bytes());
+                    cfm.extend_from_slice(&chan.to_be_bytes());
+                    srv_w
+                        .write_all(&wrap_x224_data(&cfm).unwrap())
+                        .await
+                        .unwrap();
+                }
+                let _ = read_pdu(&mut srv_r).await.unwrap();
+                let da = build_demand_active_pdu(26, 0x0001_0001);
+                srv_w.write_all(&wrap_mcs_send_data_ind(&da)).await.unwrap();
+                for _ in 0..5 {
+                    let _ = read_pdu(&mut srv_r).await.unwrap();
+                }
+
+                // Read 3 Fast-Path mouse packets (9 bytes each):
+                // 1. Left button down at (10, 20)
+                // 2. Left button up emitted when SetViewOnly(true) arrives
+                // 3. Left button down again after SetViewOnly(false) (must have PTRFLAGS_DOWN!)
+                let mut pkts = Vec::new();
+                for _ in 0..3 {
+                    let mut buf = [0u8; 9];
+                    srv_r.read_exact(&mut buf).await.unwrap();
+                    pkts.push(buf);
+                }
+                pkts
+            });
+
+            let fb = Arc::new(Mutex::new(Framebuffer::new(64, 64).unwrap()));
+            let (cmd_tx, cmd_rx) = mpsc::channel(16);
+            let (ev_tx, mut ev_rx) = mpsc::channel(16);
+            let cli_task = tokio::spawn(async move {
+                run_after_transport(
+                    RemoteDesktopConfig {
+                        width: 64,
+                        height: 64,
+                        ..Default::default()
+                    },
+                    true,
+                    BufReader::new(cli_r),
+                    cli_w,
+                    fb,
+                    cmd_rx,
+                    ev_tx,
+                )
+                .await
+            });
+
+            let ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(ev, RemoteDesktopEvent::Connected { .. }));
+
+            cmd_tx
+                .send(RemoteDesktopCommand::Pointer {
+                    x: 10,
+                    y: 20,
+                    buttons: 0x01,
+                })
+                .await
+                .unwrap();
+            cmd_tx
+                .send(RemoteDesktopCommand::SetViewOnly(true))
+                .await
+                .unwrap();
+            cmd_tx
+                .send(RemoteDesktopCommand::SetViewOnly(false))
+                .await
+                .unwrap();
+            cmd_tx
+                .send(RemoteDesktopCommand::Pointer {
+                    x: 10,
+                    y: 20,
+                    buttons: 0x01,
+                })
+                .await
+                .unwrap();
+
+            let pkts = tokio::time::timeout(Duration::from_secs(2), srv)
+                .await
+                .unwrap()
+                .unwrap();
+            let flags0 = u16::from_le_bytes([pkts[0][3], pkts[0][4]]);
+            let flags1 = u16::from_le_bytes([pkts[1][3], pkts[1][4]]);
+            let flags2 = u16::from_le_bytes([pkts[2][3], pkts[2][4]]);
+            assert_eq!(flags0, PTRFLAGS_BUTTON1 | PTRFLAGS_DOWN);
+            assert_eq!(flags1, PTRFLAGS_BUTTON1);
+            assert_eq!(flags2, PTRFLAGS_BUTTON1 | PTRFLAGS_DOWN);
+
+            let _ = cmd_tx.send(RemoteDesktopCommand::Disconnect).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), cli_task).await;
+        })
+        .await
+        .expect("g4_rdp_set_view_only test timed out");
     }
 }
