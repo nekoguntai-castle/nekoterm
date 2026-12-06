@@ -3151,6 +3151,13 @@ impl Root {
         self.panel.floats = now;
         self.panel.sides = now.strip(self.panel.sides);
         self.panel_saved = now.strip(self.panel_saved);
+        // A file view whose window closed and that is on no side (not docked from it): closed
+        // by the user, the Files icon brings it back (`LastSides::closed`).
+        for v in View::FILES {
+            if before.holds(v) && !now.holds(v) && !self.panel.sides.holds(v) {
+                self.view_last = self.view_last.closed(v);
+            }
+        }
         self.sync_widths(true, window, cx);
         // A view that left the sides takes the keyboard home with it: stored now, not at this
         // window's next sync (a window in the background may not have one before the view comes
