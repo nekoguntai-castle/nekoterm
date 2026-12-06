@@ -237,30 +237,30 @@ RW=$(xwininfo -root | awk '/Window id/{print $4}')
 rm -f "$OUT/rel7" "$OUT/exited7"
 key ctrl+shift+t 1.0
 $XI type "while [ ! -f \"\$O/rel7\" ]; do sleep 0.05; done; touch \"\$O/exited7\"; exit"; key Return 0.3
-key ctrl+shift+o 0.8
-$XI type "edtitle"; sleep 0.25
-key Escape 0.6
+key ctrl+shift+o 1.2
+$XI type "edtitle"; sleep 0.3
+key Escape 0.9
 shot 20-confirm-over-the-editor
 $XI type "stk1"; sleep 0.25
 touch "$OUT/rel7"
 wait_file "$OUT/exited7" 10; sleep 0.4
 $XI type "stk2"; sleep 0.25
-$XI focus "$RW"; sleep 0.6
+$XI focus "$RW"; sleep 0.8
 $XI type "stk3"; sleep 0.25
-$XI focus "$W"; sleep 0.6
+$XI focus "$W"; sleep 0.9
 $XI type "stk4"; sleep 0.25
 check "7: alive after a tab ended and the window was deactivated under stacked modals" alive
 check "7: no re-entrancy panic" '! grep -q "already being updated\|panicked" "$OUT/app.log"'
-key Escape 0.5
-key Escape 0.5
+key Escape 0.8
+key Escape 0.8
 # The discard question starts on Cancel: Tab to its button, then Enter.
-key Tab 0.3; key Return 0.6
+key Tab 0.5; key Return 1.0
 shot 21-everything-closed
 check "7: no key typed under the stacked dialogs reached a shell" '! grep -q "stk1\|stk2\|stk3\|stk4" "$OUT/t1.txt" "$OUT/t2.txt" "$OUT/leak1.txt" "$OUT/bg.txt" 2>/dev/null'
 
 # --- 8: after the keyboard was used in the sidebar, the first click on the terminal gives it the keyboard
 # (the terminal's mouse gate is not left at "sidebar" by keyboard use).
-key ctrl+shift+t 1.0
+key ctrl+shift+t 1.3
 $XI type "tee \$O/t8.txt"; key Return 0.5
 key ctrl+shift+l 0.5
 $XI type "abc"; sleep 0.4
@@ -293,7 +293,7 @@ key ctrl+shift+g 0.6
 shot 24-quick-connect-over-a-prompt
 $XI type "zzz"; sleep 0.3
 shot 25-typed-into-the-quick-connect-bar-not-the-prompt
-key Escape 1.1   # closing bar returns focus -> YesNoKeys restarts quiet period (1.0s)
+key Escape 1.25  # closing bar returns focus -> YesNoKeys restarts quiet period (1.0s)
 shot 26-after-closing-the-bar-the-host-key-is-still-being-asked
 PW_EV=$(log_count "E2E_EVENT ssh_prompt kind=password")
 key y 0.0
@@ -329,7 +329,7 @@ key Return 0.0
 key ctrl+shift+l 0.1
 wait_log_gt "E2E_EVENT ssh_prompt kind=host_key" "$HK_EV" 15; sleep 0.25
 shot 31-prompt-arrived-while-in-search-dimmed-with-a-hint
-key Escape 1.1   # returning focus restarts YesNoKeys quiet period (1.0s)
+key Escape 1.25  # returning focus restarts YesNoKeys quiet period (1.0s)
 shot 32-keyboard-back-on-the-prompt
 PW_EV=$(log_count "E2E_EVENT ssh_prompt kind=password")
 key y 0.0
