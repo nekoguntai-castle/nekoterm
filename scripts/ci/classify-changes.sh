@@ -234,7 +234,12 @@ while IFS= read -r f || [ -n "$f" ]; do
       e2e_gui=true
       ;;
 
-    scripts/test-update-hooks.sh | scripts/ci/check-no-test-hooks.sh)
+    scripts/test-update-hooks.sh)
+      rust_test=true
+      e2e_gui=true
+      ;;
+
+    scripts/ci/check-no-test-hooks.sh)
       rust_test=true
       ;;
 

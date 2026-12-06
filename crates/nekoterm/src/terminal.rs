@@ -170,6 +170,9 @@ pub struct Shared {
     notifications: Mutex<crate::notifications::NotificationQueue>,
     /// Deduplicates background tab-switch scrollback compaction tasks.
     pub compacting: AtomicBool,
+    /// Simulated clock advance for resize-quiet tests so they do not sleep for wall time.
+    #[cfg(test)]
+    test_clock_advance_ns: AtomicU64,
 }
 
 struct ActiveLog {
@@ -231,6 +234,8 @@ impl Shared {
             clipboard: Mutex::new(Default::default()),
             notifications: Mutex::new(Default::default()),
             compacting: AtomicBool::new(false),
+            #[cfg(test)]
+            test_clock_advance_ns: AtomicU64::new(0),
         }
     }
 
@@ -1002,7 +1007,7 @@ impl Terminal {
         // The repaint that follows (ConPTY redraws the screen) is not activity.
         self.shared
             .resized_ns
-            .store(crate::tab_activity::mono_ns(), Ordering::SeqCst);
+            .store(activity_now_ns(&self.shared), Ordering::SeqCst);
         self.shared.cols.store(cols, Ordering::Relaxed);
         self.shared.rows.store(rows, Ordering::Relaxed);
         if self.shared.casting.load(Ordering::Acquire)
@@ -1149,12 +1154,19 @@ fn parse_loop(
     }
 }
 
+fn activity_now_ns(#[cfg_attr(not(test), allow(unused_variables))] shared: &Shared) -> u64 {
+    let now = crate::tab_activity::mono_ns();
+    #[cfg(test)]
+    let now = now.saturating_add(shared.test_clock_advance_ns.load(Ordering::Relaxed));
+    now
+}
+
 /// The batch just parsed changed the screen (`content`): that is activity for the tab, unless it
 /// is part of the session's start (`start`, until the first prompt mark) or came within the quiet
 /// time after a resize (the repaint the program or ConPTY sends then).
 fn note_activity(shared: &Shared, start: &mut crate::tab_activity::StartQuiet, content: bool) {
-    use crate::tab_activity::{in_resize_quiet, mono_ns};
-    let now = mono_ns();
+    use crate::tab_activity::in_resize_quiet;
+    let now = activity_now_ns(shared);
     let prompt = shared.prompt_mark.swap(false, Ordering::SeqCst);
     let after_start = start.batch(now, prompt);
     let quiet = in_resize_quiet(
@@ -1669,7 +1681,7 @@ mod tests {
                 match self.wake.try_recv() {
                     Ok(()) => return,
                     Err(_) if Instant::now() > deadline => panic!("no wake-up within 5 s"),
-                    Err(_) => std::thread::sleep(Duration::from_millis(2)),
+                    Err(_) => std::thread::sleep(Duration::from_millis(1)),
                 }
             }
         }
@@ -1840,7 +1852,7 @@ mod tests {
         r.send(" world");
         let deadline = Instant::now() + Duration::from_secs(5);
         while r.term.shared.bytes.load(Ordering::Relaxed) < 11 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::sleep(Duration::from_millis(1));
         }
         assert!(
             r.wake.try_recv().is_err(),
@@ -1865,7 +1877,7 @@ mod tests {
         r.send("after");
         let deadline = Instant::now() + Duration::from_secs(5);
         while r.term.shared.bytes.load(Ordering::Relaxed) < 12 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::sleep(Duration::from_millis(1));
         }
         r.next_wake();
         let screen = crate::snapshot::screen_text(&r.term.term.lock());
@@ -1885,7 +1897,7 @@ mod tests {
     fn wait_parsed(r: &Rig, n: u64) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while r.term.shared.bytes.load(Ordering::Relaxed) < n && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::sleep(Duration::from_millis(1));
         }
         assert!(
             r.term.shared.bytes.load(Ordering::Relaxed) >= n,
@@ -2046,7 +2058,7 @@ mod tests {
             .expect("send");
         let deadline = Instant::now() + Duration::from_secs(5);
         while !r.term.shared.exited.load(Ordering::SeqCst) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(
             *lock(&r.term.shared.end),
@@ -2064,7 +2076,7 @@ mod tests {
         drop(std::mem::replace(&mut r.out, channel().0));
         let deadline = Instant::now() + Duration::from_secs(5);
         while !r.term.shared.exited.load(Ordering::SeqCst) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(*lock(&r.term.shared.end), Some(SessionEnd::ClosedByRemote));
     }
@@ -2076,7 +2088,7 @@ mod tests {
         r.next_wake();
         let deadline = Instant::now() + Duration::from_secs(5);
         while lock(&r.session.written).is_empty() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(&*lock(&r.session.written), b"\x1b[0n");
     }
@@ -2142,7 +2154,7 @@ mod tests {
     fn wait_bytes(term: &Terminal, n: u64) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while term.shared.bytes.load(Ordering::Relaxed) < n && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -2246,7 +2258,7 @@ mod tests {
                 Instant::now() < deadline,
                 "the Read-Host prompt was not recognised"
             );
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(5));
         }
         term.session.close();
     }
@@ -2386,7 +2398,7 @@ mod tests {
             crate::streams::logging::LogStatus::Failed(..)
         ) && Instant::now() < deadline
         {
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(Duration::from_millis(1));
         }
         out.send(SessionEvent::Output(Bytes::from_static(b"hello")))
             .expect("parser alive");
@@ -2399,7 +2411,7 @@ mod tests {
             if told.iter().any(|n| n.contains("Session logging stopped")) {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(Duration::from_millis(1));
         }
         assert!(
             told.iter().any(|n| n.contains("Session logging stopped")),
@@ -2510,17 +2522,17 @@ mod tests {
         // Hold the lock for a while from the "UI" side while the parser has work.
         let guard = r.term.term.lock();
         r.send(&"x".repeat(1000));
-        std::thread::sleep(Duration::from_millis(150));
+        std::thread::sleep(Duration::from_millis(80));
         drop(guard);
         r.next_wake();
         let wait = r.term.shared.lock_wait_ns.load(Ordering::Relaxed);
         let parse = r.term.shared.parse_ns.load(Ordering::Relaxed);
         assert!(
-            wait >= 100_000_000,
-            "the parser waited ~150 ms for the lock, recorded {wait} ns"
+            wait >= 45_000_000,
+            "the parser waited ~80 ms for the lock, recorded {wait} ns"
         );
         assert!(
-            parse < 50_000_000,
+            parse < 40_000_000,
             "parsing 1 KB took {parse} ns: the lock wait leaked into it"
         );
     }
@@ -2625,9 +2637,10 @@ mod tests {
         );
         // A bell is still a bell.
         assert_eq!(r.activity_after("\x07"), (false, true));
-        std::thread::sleep(Duration::from_nanos(
+        r.term.shared.test_clock_advance_ns.fetch_add(
             crate::tab_activity::RESIZE_QUIET_NS + 50_000_000,
-        ));
+            Ordering::Relaxed,
+        );
         assert_eq!(r.activity_after("later output"), (true, false));
         // A resize to the same size changes nothing and starts no quiet time.
         r.term.resize(60, 20);
@@ -2639,9 +2652,10 @@ mod tests {
         let mut r = rig_kind(nekoterm_core::stream::SessionKind::Ssh);
         r.past_start();
         r.term.resize(60, 20);
-        std::thread::sleep(Duration::from_nanos(
+        r.term.shared.test_clock_advance_ns.fetch_add(
             crate::tab_activity::RESIZE_QUIET_NS + 100_000_000,
-        ));
+            Ordering::Relaxed,
+        );
         assert_eq!(
             r.activity_after("redraw after a round trip"),
             (false, false),

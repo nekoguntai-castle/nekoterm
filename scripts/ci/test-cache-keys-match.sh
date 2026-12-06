@@ -112,7 +112,7 @@ extract_cargo_env() {
     }
     /^env:/ { in_env = 1; next }
     /^[^[:space:]#]/ { in_env = 0 }
-    in_env && /^[[:space:]]+(CARGO_PROFILE_[A-Za-z0-9_]+|CARGO_INCREMENTAL):/ {
+    in_env && /^[[:space:]]+(CARGO_PROFILE_[A-Za-z0-9_]+|CARGO_INCREMENTAL|NEKOTERM_GIT_COMMIT):/ {
       sub(/^[[:space:]]+/, "", raw)
       sub(/[[:space:]]+$/, "", raw)
       print raw
@@ -544,20 +544,20 @@ check_pair() {
     echo "ok: actions/cache (path, key, restore-keys) tuples match ($(printf '%s\n' "$ci_tuples" | wc -l | tr -d ' ') entries)"
   fi
 
-  # b. Top-level CARGO_PROFILE_* and CARGO_INCREMENTAL env vars.
+  # b. Top-level CARGO_PROFILE_*, CARGO_INCREMENTAL, and NEKOTERM_GIT_COMMIT env vars.
   local ci_env warm_env
   ci_env=$(extract_cargo_env "$ci_yml")
   warm_env=$(extract_cargo_env "$warm_yml")
 
   if [ -z "$ci_env" ]; then
-    echo "FAIL: extracted 0 CARGO_PROFILE_*/CARGO_INCREMENTAL env vars from $ci_yml"
+    echo "FAIL: extracted 0 CARGO_PROFILE_*/CARGO_INCREMENTAL/NEKOTERM_GIT_COMMIT env vars from $ci_yml"
     fail=1
   elif [ "$ci_env" != "$warm_env" ]; then
     echo "FAIL: CARGO_PROFILE_*/CARGO_INCREMENTAL env vars differ between $ci_yml and $warm_yml"
     diff -u <(printf '%s\n' "$ci_env") <(printf '%s\n' "$warm_env") || true
     fail=1
   else
-    echo "ok: CARGO_PROFILE_* and CARGO_INCREMENTAL match"
+    echo "ok: CARGO_PROFILE_*, CARGO_INCREMENTAL, and NEKOTERM_GIT_COMMIT match"
   fi
 
   # c & d. Container images, job-level RUSTFLAGS, and NEKOTERM_TEST_PROFILE for every warmed job pair.
@@ -565,7 +565,6 @@ check_pair() {
   for pair in \
     "warm-lint:lint" \
     "warm-build:build" \
-    "warm-build-update-hooks:build-update-hooks" \
     "warm-test:test" \
     "warm-docker:docker" \
     "warm-cross-windows:cross-windows"
@@ -650,7 +649,6 @@ check_pair() {
   for pair in \
     "warm-lint:lint" \
     "warm-build:build" \
-    "warm-build-update-hooks:build-update-hooks" \
     "warm-test:test" \
     "warm-docker:docker"
   do
@@ -878,6 +876,13 @@ EOF
   ! cmp -s "$ci_src" "$tmp/ci13.yml" || { echo "FAIL: mutation 13 was a no-op"; return 1; }
   expect_fail "ci.yml on.push.branches regressed to single-star forgejo-mq/*" "$tmp/ci13.yml" "$tmp/warm13.yml" \
     "on.push.branches missing 'forgejo-mq/**'"
+
+  # 14. Mismatched NEKOTERM_GIT_COMMIT.
+  cp "$ci_src" "$tmp/ci14.yml"
+  sed 's/NEKOTERM_GIT_COMMIT: "000000000000"/NEKOTERM_GIT_COMMIT: "111111111111"/' "$warm_src" > "$tmp/warm14.yml"
+  ! cmp -s "$warm_src" "$tmp/warm14.yml" || { echo "FAIL: mutation 14 was a no-op"; return 1; }
+  expect_fail "mismatched NEKOTERM_GIT_COMMIT" "$tmp/ci14.yml" "$tmp/warm14.yml" \
+    "CARGO_PROFILE_*/CARGO_INCREMENTAL env vars differ"
 
   return "$fail"
 }

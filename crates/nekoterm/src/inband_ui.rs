@@ -3160,7 +3160,7 @@ mod tests {
                     return;
                 }
                 assert!(std::time::Instant::now() < deadline, "ask not received");
-                std::thread::sleep(Duration::from_millis(5));
+                std::thread::sleep(Duration::from_millis(1));
             }
         });
 
@@ -3229,7 +3229,7 @@ mod tests {
             .is_empty()
         {
             assert!(std::time::Instant::now() < deadline, "ask was never queued");
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(Duration::from_millis(1));
         }
 
         drop(term);
@@ -3536,7 +3536,7 @@ mod gpui_tests {
                 std::time::Instant::now() < deadline,
                 "condition not met within 5 s"
             );
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -3662,7 +3662,7 @@ mod gpui_tests {
                 std::time::Instant::now() < deadline,
                 "normal typing did not resume after cancel"
             );
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -4036,7 +4036,7 @@ mod gpui_tests {
         let launch = crate::view::LocalLaunch {
             spec: Arc::new(|cols, rows| nekoterm_core::SpawnSpec {
                 exec: "/bin/sh".into(),
-                args: vec!["-c".into(), "sleep 1".into()],
+                args: vec!["-c".into(), "read x".into()],
                 cwd: None,
                 env: vec![("PATH".into(), "/usr/bin:/bin".into())],
                 cols,
