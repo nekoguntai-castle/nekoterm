@@ -2,8 +2,6 @@
 //! helpers, and edit-mode drag-and-drop hooks.
 
 use crate::actions::{self, Action, Keymap};
-use crate::discover;
-use crate::streams::logging::LogStatus;
 use crate::ui::broadcast::Scope as BroadcastScope;
 use crate::ui::display::display_text;
 use crate::ui::icons::{self, Seg};
@@ -24,6 +22,19 @@ use std::rc::Rc;
 /// Height of the global toolbar when visible.
 pub const TOOLBAR_HEIGHT: f32 = 34.0;
 
+/// Tooltip and toolbar text when session logging was explicitly stopped for the active tab.
+pub const LOG_STOPPED_HINT: &str =
+    "Logging was stopped for this tab, so nothing is recorded. Click to start logging it again.";
+
+/// Logging status of the active pane as reflected by the toolbar's `LoggingToggle` widget.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ToolbarLogState {
+    #[default]
+    Off,
+    Logging,
+    Failed(String),
+}
+
 /// Live runtime state reflected by toolbar widgets and bookmark/quick-command buttons.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ToolbarLiveState {
@@ -31,7 +42,7 @@ pub struct ToolbarLiveState {
     pub broadcast_panes: usize,
     pub session_label: Option<String>,
     pub session_connected: bool,
-    pub log_status: LogStatus,
+    pub log_status: ToolbarLogState,
     /// The active pane was kept out of logging that would otherwise run (`LogMeta::excluded`).
     pub log_stopped: bool,
     pub has_active_terminal: bool,
@@ -104,7 +115,7 @@ pub fn resolve_button(
     let tip_base = custom_tip
         .or(custom_label)
         .unwrap_or_else(|| display_text(&act.title(), 80));
-    let tip = discover::action_tip(keymap, &tip_base, &act);
+    let tip = actions::action_tip(keymap, &tip_base, &act);
 
     ResolvedButton {
         action: Some(act),
@@ -669,12 +680,12 @@ fn render_item(
 /// Presentation metadata (`(label, tooltip, clickable)`) for the built-in `LoggingToggle` widget.
 pub fn logging_toggle_presentation(live: &ToolbarLiveState) -> (&'static str, String, bool) {
     match &live.log_status {
-        LogStatus::Logging(_) => (
+        ToolbarLogState::Logging => (
             "REC",
             "Session logging active — click to stop recording".to_string(),
             true,
         ),
-        LogStatus::Failed(_, why) => (
+        ToolbarLogState::Failed(why) => (
             "Log failed",
             format!(
                 "Session logging failed ({}) — click to clear and retry",
@@ -682,17 +693,15 @@ pub fn logging_toggle_presentation(live: &ToolbarLiveState) -> (&'static str, St
             ),
             true,
         ),
-        LogStatus::Off if live.has_active_terminal && live.log_stopped => (
-            "Log off",
-            crate::streams::logging::STOPPED_HINT.to_string(),
-            true,
-        ),
-        LogStatus::Off if live.has_active_terminal => (
+        ToolbarLogState::Off if live.has_active_terminal && live.log_stopped => {
+            ("Log off", LOG_STOPPED_HINT.to_string(), true)
+        }
+        ToolbarLogState::Off if live.has_active_terminal => (
             "Log",
             "Start session logging for the active pane".to_string(),
             true,
         ),
-        LogStatus::Off => (
+        ToolbarLogState::Off => (
             "Log",
             "Logging unavailable (no active terminal pane)".to_string(),
             false,
@@ -812,8 +821,8 @@ fn render_widget(
             chip
         }
         ToolbarWidgetKind::LoggingToggle => {
-            let recording = matches!(live.log_status, LogStatus::Logging(_));
-            let failed = matches!(live.log_status, LogStatus::Failed(_, _));
+            let recording = matches!(live.log_status, ToolbarLogState::Logging);
+            let failed = matches!(live.log_status, ToolbarLogState::Failed(_));
             let active_or_failed = recording || failed;
             let (text, tip, enabled) = logging_toggle_presentation(live);
             let dot = if active_or_failed {
@@ -1058,7 +1067,7 @@ mod tests {
     #[test]
     fn logging_toggle_presentation_distinguishes_off_logging_and_failed() {
         let off = ToolbarLiveState {
-            log_status: LogStatus::Off,
+            log_status: ToolbarLogState::Off,
             has_active_terminal: true,
             ..Default::default()
         };
@@ -1068,7 +1077,7 @@ mod tests {
         assert!(tip.contains("Start session logging"));
 
         let active = ToolbarLiveState {
-            log_status: LogStatus::Logging(std::path::PathBuf::from("/tmp/s.log")),
+            log_status: ToolbarLogState::Logging,
             has_active_terminal: true,
             ..Default::default()
         };
@@ -1078,10 +1087,7 @@ mod tests {
         assert!(tip.contains("stop"));
 
         let failed = ToolbarLiveState {
-            log_status: LogStatus::Failed(
-                std::path::PathBuf::from("/tmp/s.log"),
-                "disk full".into(),
-            ),
+            log_status: ToolbarLogState::Failed("disk full".into()),
             has_active_terminal: true,
             ..Default::default()
         };
@@ -1093,7 +1099,7 @@ mod tests {
 
         // Stopped for this tab while logging would otherwise run: the widget says so, and a click starts it.
         let stopped = ToolbarLiveState {
-            log_status: LogStatus::Off,
+            log_status: ToolbarLogState::Off,
             log_stopped: true,
             has_active_terminal: true,
             ..Default::default()
@@ -1104,7 +1110,7 @@ mod tests {
         assert!(tip.contains("stopped") && tip.contains("start logging"));
         // Recording wins over a stale stopped flag.
         let both = ToolbarLiveState {
-            log_status: LogStatus::Logging(std::path::PathBuf::from("/tmp/s.log")),
+            log_status: ToolbarLogState::Logging,
             log_stopped: true,
             has_active_terminal: true,
             ..Default::default()
@@ -1180,7 +1186,7 @@ mod tests {
             broadcast_panes: 3,
             session_label: Some("SSH".into()),
             session_connected: true,
-            log_status: LogStatus::Logging(std::path::PathBuf::from("/tmp/s.log")),
+            log_status: ToolbarLogState::Logging,
             has_active_terminal: true,
             ..Default::default()
         };

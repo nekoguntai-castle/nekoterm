@@ -84,7 +84,6 @@ pub enum Source<'a> {
 /// * `private`: the tab is a private one (some pane of it is a private quick connect). It shows the
 ///   dotted private bar in the private purple and nothing from a bookmark, folder, profile or label:
 ///   the private look is a safety signal and wins over every other colour or name.
-#[cfg(test)]
 pub fn tab_mark(
     source: Source<'_>,
     label: Option<&EnvLabel>,

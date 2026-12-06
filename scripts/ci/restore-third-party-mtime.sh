@@ -2,7 +2,8 @@
 # Two-phase helper to avoid rebuilding unchanged third_party/<crate> trees and
 # self-contained internal crates (crates/nekoterm-store, crates/nekoterm-core,
 # crates/nekoterm-report, crates/nekoterm-term-core, crates/nekoterm-ipc,
-# which have no external include_str!/include_bytes! outside their own directories)
+# crates/nekoterm-ui, which have no external include_str!/include_bytes! outside
+# their own directories)
 # after actions/checkout resets file mtimes to `now` on CI cache hits:
 #   restore [target_dir ...]   run BEFORE Cargo; backdates matching tracked crate
 #                              compile inputs (Cargo.toml, build.rs if present, src/**)
@@ -93,7 +94,7 @@ if [ -d third_party ]; then
   done
 fi
 if [ "$has_any" -eq 0 ]; then
-  for c in crates/nekoterm-store crates/nekoterm-core crates/nekoterm-report crates/nekoterm-term-core crates/nekoterm-ipc; do
+  for c in crates/nekoterm-store crates/nekoterm-core crates/nekoterm-report crates/nekoterm-term-core crates/nekoterm-ipc crates/nekoterm-ui; do
     if [ -d "$c" ]; then
       has_any=1
       break
@@ -194,7 +195,7 @@ if [ -d third_party ]; then
     process_entry "$d" ".ci-tree-stamp-${d#third_party/}" "$d" Cargo.toml build.rs src
   done
 fi
-for c in crates/nekoterm-store crates/nekoterm-core crates/nekoterm-report crates/nekoterm-term-core crates/nekoterm-ipc; do
+for c in crates/nekoterm-store crates/nekoterm-core crates/nekoterm-report crates/nekoterm-term-core crates/nekoterm-ipc crates/nekoterm-ui; do
   [ -d "$c" ] || continue
   name=${c#crates/}
   process_entry "$c" ".ci-tree-stamp-crate-$name" "$c" Cargo.toml build.rs src

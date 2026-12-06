@@ -10,7 +10,6 @@ mod version_res;
 
 #[macro_use]
 mod diag_log;
-mod actions;
 mod agent_fwd;
 mod agent_fwd_dialog;
 mod ai_panel;
@@ -102,10 +101,6 @@ mod status_bar;
 mod streams;
 mod sync_auto;
 mod sync_ui;
-mod tab_activity;
-mod tab_label;
-mod tab_mark;
-mod tab_tint;
 mod term_drop;
 mod term_menu;
 mod terminal;
@@ -118,7 +113,6 @@ mod transfers_data;
 mod transfers_panel;
 mod transfers_view;
 mod triggers_ui;
-mod ui;
 mod update;
 mod view;
 mod view_window;
@@ -131,6 +125,7 @@ mod x11_dialog;
 pub(crate) use nekoterm_ipc::{deep_link, single_instance};
 pub(crate) use nekoterm_report as report;
 pub(crate) use nekoterm_term_core::{find, history, mouse, osc52, runs, shell_state};
+pub(crate) use nekoterm_ui::{actions, tab_activity, tab_label, tab_mark, tab_tint, ui};
 
 pub(crate) mod close_ask {
     pub(crate) use nekoterm_term_core::close_ask::*;

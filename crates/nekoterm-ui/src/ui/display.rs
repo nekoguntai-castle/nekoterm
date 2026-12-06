@@ -14,7 +14,7 @@ pub const TITLE_MAX: usize = 80;
 /// Cap for one toast message (toasts also wrap).
 pub const TOAST_MAX: usize = 400;
 
-pub(crate) fn is_hidden_format_char(c: char) -> bool {
+pub fn is_hidden_format_char(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}' // soft hyphen

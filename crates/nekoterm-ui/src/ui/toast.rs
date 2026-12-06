@@ -113,7 +113,6 @@ impl ToastQueue {
         self.items.len()
     }
 
-    #[cfg(test)]
     pub fn items(&self) -> &[Toast] {
         &self.items
     }
@@ -214,12 +213,14 @@ impl ToastHost {
         }
     }
 
-    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.queue.len()
     }
 
-    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
     pub fn items(&self) -> &[Toast] {
         self.queue.items()
     }

@@ -15474,8 +15474,8 @@ mod tests {
         // takes): with the terminal owning the keyboard and the bar showing, Esc is neither.
         let k = crate::actions::Keymap::from_overrides(&Default::default());
         assert_eq!(
-            k.lookup(&crate::actions::Chord::from_key(
-                "escape", false, false, false
+            k.lookup(&crate::actions::Chord::from_modifiers(
+                "escape", false, false, false, false
             )),
             None
         );
@@ -17679,33 +17679,33 @@ mod gpui_tests {
         for (label, expected, kind) in [
             (
                 "confirm",
-                crate::ui::modal::backdrop_dismisses(&confirm),
+                crate::dialogs::backdrop_dismisses(&confirm),
                 confirm,
             ),
             (
                 "unlock",
-                crate::ui::modal::backdrop_dismisses(&unlock),
+                crate::dialogs::backdrop_dismisses(&unlock),
                 unlock,
             ),
             (
                 "editor",
-                crate::ui::modal::backdrop_dismisses(&editor),
+                crate::dialogs::backdrop_dismisses(&editor),
                 editor,
             ),
-            ("about", crate::ui::modal::backdrop_dismisses(&about), about),
+            ("about", crate::dialogs::backdrop_dismisses(&about), about),
             (
                 "settings",
-                crate::ui::modal::backdrop_dismisses(&settings),
+                crate::dialogs::backdrop_dismisses(&settings),
                 settings,
             ),
             (
                 "settings-quick-new",
-                crate::ui::modal::backdrop_dismisses(&settings_quick_new),
+                crate::dialogs::backdrop_dismisses(&settings_quick_new),
                 settings_quick_new,
             ),
             (
                 "drop-upload",
-                crate::ui::modal::backdrop_dismisses(&drop_upload),
+                crate::dialogs::backdrop_dismisses(&drop_upload),
                 drop_upload,
             ),
         ] {

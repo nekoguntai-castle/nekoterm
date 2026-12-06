@@ -50,6 +50,10 @@ impl SelectNav {
         self.labels.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.labels.is_empty()
+    }
+
     fn clamp(&mut self) {
         let n = self.labels.len();
         self.index = match (self.index, n) {

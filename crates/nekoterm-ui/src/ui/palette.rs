@@ -40,7 +40,7 @@ pub fn contrast(a: Color, b: Color) -> f32 {
 
 /// Move `fg` toward black or white (whichever helps) until it reaches `min` contrast on `bg`,
 /// assuming `contrast(fg, bg) < min`.
-pub(crate) fn adjust_contrast(fg: Color, bg: Color, min: f32) -> Color {
+pub fn adjust_contrast(fg: Color, bg: Color, min: f32) -> Color {
     let lb = luminance(bg);
     let target = if contrast_lums(luminance(Color::new(255, 255, 255)), lb)
         >= contrast_lums(luminance(Color::new(0, 0, 0)), lb)

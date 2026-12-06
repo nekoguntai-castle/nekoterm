@@ -428,7 +428,10 @@ mod tests {
         let mut b = nekoterm_store::Bookmark::ssh("t", "h", "u");
         b.color = Some("#ff0000".into());
         let mut l = Layers::of(&b);
-        let tint = |l: &Layers| crate::tab_tint::for_layers(&s, None, l);
+        let tint = |l: &Layers| {
+            let r = resolve(&s, None, &l.overrides);
+            crate::tab_tint::for_resolved(l.tint.as_deref(), &r.values)
+        };
         assert_eq!(tint(&l), crate::tab_tint::parse("#ff0000"));
         // The bookmark is recoloured while its tab is open.
         assert!(l.set_tint(Some("#00ff00".into())));

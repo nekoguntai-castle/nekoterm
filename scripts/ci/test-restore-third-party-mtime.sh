@@ -218,17 +218,19 @@ touch -d '2026-06-09T00:00:00Z' "$REPO/third_party/foo/src/lib.rs"
 (cd "$REPO" && bash "$SCRIPT" restore "" >/dev/null)
 check "8: empty target arg leaves foo/src/lib.rs untouched" test "$(mtime_of "$REPO/third_party/foo/src/lib.rs")" = "$T8_EPOCH"
 
-# 9. Internal crates (crates/nekoterm-core, crates/nekoterm-store): stamp, restore, mismatch, dirty, no third_party,
+# 9. Internal crates (crates/nekoterm-core, crates/nekoterm-store, crates/nekoterm-ui): stamp, restore, mismatch, dirty, no third_party,
 #    and non-compile inputs (tests/, README.md) do NOT invalidate compile-input stamps.
 CREPO=$TMP/crates-repo
 mkdir -p "$CREPO/crates/nekoterm-core/src" "$CREPO/crates/nekoterm-core/tests" \
-  "$CREPO/crates/nekoterm-store/src" "$CREPO/crates/nekoterm/src"
+  "$CREPO/crates/nekoterm-store/src" "$CREPO/crates/nekoterm-ui/src" "$CREPO/crates/nekoterm/src"
 printf '[package]\nname = "nekoterm-core"\n' > "$CREPO/crates/nekoterm-core/Cargo.toml"
 printf 'pub fn core() {}\n' > "$CREPO/crates/nekoterm-core/src/lib.rs"
 printf '#[test] fn t() {}\n' > "$CREPO/crates/nekoterm-core/tests/foo.rs"
 printf '# core\n' > "$CREPO/crates/nekoterm-core/README.md"
 printf '[package]\nname = "nekoterm-store"\n' > "$CREPO/crates/nekoterm-store/Cargo.toml"
 printf 'pub fn store() {}\n' > "$CREPO/crates/nekoterm-store/src/lib.rs"
+printf '[package]\nname = "nekoterm-ui"\n' > "$CREPO/crates/nekoterm-ui/Cargo.toml"
+printf 'pub fn ui() {}\n' > "$CREPO/crates/nekoterm-ui/src/lib.rs"
 printf '[package]\nname = "nekoterm"\n' > "$CREPO/crates/nekoterm/Cargo.toml"
 printf 'fn main() {}\n' > "$CREPO/crates/nekoterm/src/main.rs"
 (
@@ -248,6 +250,8 @@ touch -d '2026-07-01T12:00:00Z' \
   "$CREPO/crates/nekoterm-core/README.md" \
   "$CREPO/crates/nekoterm-store/Cargo.toml" \
   "$CREPO/crates/nekoterm-store/src/lib.rs" \
+  "$CREPO/crates/nekoterm-ui/Cargo.toml" \
+  "$CREPO/crates/nekoterm-ui/src/lib.rs" \
   "$CREPO/crates/nekoterm/src/main.rs"
 
 # Cold restore must not backdate or create stamps (even without third_party/).
@@ -255,22 +259,26 @@ touch -d '2026-07-01T12:00:00Z' \
 check "9: cold restore leaves nekoterm-core untouched" test "$(mtime_of "$CREPO/crates/nekoterm-core/src/lib.rs")" = "$C1_EPOCH"
 check "9: cold restore leaves nekoterm-core/tests/foo.rs untouched" test "$(mtime_of "$CREPO/crates/nekoterm-core/tests/foo.rs")" = "$C1_EPOCH"
 check "9: cold restore leaves nekoterm-store untouched" test "$(mtime_of "$CREPO/crates/nekoterm-store/src/lib.rs")" = "$C1_EPOCH"
+check "9: cold restore leaves nekoterm-ui untouched" test "$(mtime_of "$CREPO/crates/nekoterm-ui/src/lib.rs")" = "$C1_EPOCH"
 check "9: cold restore writes no nekoterm-core stamp" test ! -e "$CREPO/target/.ci-tree-stamp-crate-nekoterm-core"
 check "9: cold restore writes no nekoterm-core tests stamp" test ! -e "$CREPO/target/.ci-tree-stamp-crate-tests-nekoterm-core"
 check "9: cold restore writes no nekoterm-store stamp" test ! -e "$CREPO/target/.ci-tree-stamp-crate-nekoterm-store"
+check "9: cold restore writes no nekoterm-ui stamp" test ! -e "$CREPO/target/.ci-tree-stamp-crate-nekoterm-ui"
 
 # Stamp writes unambiguous crate and tests stamps and ignores crates/nekoterm.
 (cd "$CREPO" && bash "$SCRIPT" stamp target >/dev/null)
 core_stamp1=$(expected_stamp "$CREPO" crates/nekoterm-core)
 core_tests_stamp1=$(expected_tests_stamp "$CREPO" crates/nekoterm-core)
 store_stamp1=$(expected_stamp "$CREPO" crates/nekoterm-store)
+ui_stamp1=$(expected_stamp "$CREPO" crates/nekoterm-ui)
 check "9: stamp writes nekoterm-core stamp" test "$(cat "$CREPO/target/.ci-tree-stamp-crate-nekoterm-core")" = "$core_stamp1"
 check "9: stamp writes nekoterm-core tests stamp" test "$(cat "$CREPO/target/.ci-tree-stamp-crate-tests-nekoterm-core")" = "$core_tests_stamp1"
 check "9: stamp writes nekoterm-store stamp" test "$(cat "$CREPO/target/.ci-tree-stamp-crate-nekoterm-store")" = "$store_stamp1"
+check "9: stamp writes nekoterm-ui stamp" test "$(cat "$CREPO/target/.ci-tree-stamp-crate-nekoterm-ui")" = "$ui_stamp1"
 check "9: stamp writes no nekoterm-store tests stamp when absent" test ! -e "$CREPO/target/.ci-tree-stamp-crate-tests-nekoterm-store"
 check "9: stamp does not stamp crates/nekoterm" test ! -e "$CREPO/target/.ci-tree-stamp-crate-nekoterm"
 
-# Restore backdates nekoterm-core (Cargo.toml + src + unchanged tests/), and nekoterm-store, leaving README.md and crates/nekoterm untouched.
+# Restore backdates nekoterm-core (Cargo.toml + src + unchanged tests/), nekoterm-store, and nekoterm-ui, leaving README.md and crates/nekoterm untouched.
 C2_EPOCH=$(TZ=UTC0 date -d '2026-07-02T00:00:00Z' +%s)
 touch -d '2026-07-02T00:00:00Z' \
   "$CREPO/crates/nekoterm-core/Cargo.toml" \
@@ -279,6 +287,8 @@ touch -d '2026-07-02T00:00:00Z' \
   "$CREPO/crates/nekoterm-core/README.md" \
   "$CREPO/crates/nekoterm-store/Cargo.toml" \
   "$CREPO/crates/nekoterm-store/src/lib.rs" \
+  "$CREPO/crates/nekoterm-ui/Cargo.toml" \
+  "$CREPO/crates/nekoterm-ui/src/lib.rs" \
   "$CREPO/crates/nekoterm/src/main.rs"
 (cd "$CREPO" && bash "$SCRIPT" restore target >/dev/null)
 check "9: restore backdates nekoterm-core/Cargo.toml" test "$(mtime_of "$CREPO/crates/nekoterm-core/Cargo.toml")" = "$FIXED_EPOCH"
@@ -286,6 +296,7 @@ check "9: restore backdates nekoterm-core/src/lib.rs" test "$(mtime_of "$CREPO/c
 check "9: restore backdates unchanged nekoterm-core/tests/foo.rs" test "$(mtime_of "$CREPO/crates/nekoterm-core/tests/foo.rs")" = "$FIXED_EPOCH"
 check "9: restore leaves nekoterm-core/README.md untouched" test "$(mtime_of "$CREPO/crates/nekoterm-core/README.md")" = "$C2_EPOCH"
 check "9: restore backdates nekoterm-store/src/lib.rs" test "$(mtime_of "$CREPO/crates/nekoterm-store/src/lib.rs")" = "$FIXED_EPOCH"
+check "9: restore backdates nekoterm-ui/src/lib.rs" test "$(mtime_of "$CREPO/crates/nekoterm-ui/src/lib.rs")" = "$FIXED_EPOCH"
 check "9: restore leaves crates/nekoterm untouched" test "$(mtime_of "$CREPO/crates/nekoterm/src/main.rs")" = "$C2_EPOCH"
 
 # 10. Non-compile-input edits (committed AND uncommitted) to tests/ and README.md do NOT break restoring Cargo.toml & src/,

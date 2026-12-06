@@ -1,0 +1,31 @@
+[package]
+name = "nekoterm-ui"
+version = "0.1.0-rc.10"
+license = "PolyForm-Noncommercial-1.0.0"
+edition = "2024"
+description = "Reusable gpui widgets, layout, actions, and tab UI helpers for NekoTerm"
+
+[features]
+# Enables layout-probe debug selectors for `nekoterm`'s Settings sweep test
+# (`settings_ui/layout_sweep.rs`). Activated only via `[dev-dependencies]` on non-Windows.
+layout-probe = []
+
+[dependencies]
+nekoterm-store = { path = "../nekoterm-store" }
+# gpui's default `windows-manifest` feature embeds its own RT_MANIFEST #1, which collides with
+# crates/nekoterm's own manifest (build.rs / windows/nekoterm.manifest: adds UTF-8 code page and
+# long paths). Native MSVC links fail with CVT1100 "duplicate resource". Keep the rest of gpui's
+# defaults.
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "wayland", "x11"] }
+unicode-segmentation = "1"
+zeroize = "1.9.2"
+
+[dev-dependencies]
+serde_json = "1.0.154"
+
+# The layout tests of ui/{combo,ellipsis,floating,menu,modal,titlebar,toolbar,widgets}.rs draw into
+# a test window (debug_selector, VisualTestContext).
+# Not on Windows: gpui test-support pulls in libgit2, whose C code does not cross-build with
+# cargo-xwin (scripts/ci/cross-windows.sh), so these tests run on Linux and macOS only.
+[target.'cfg(not(windows))'.dev-dependencies]
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "wayland", "x11", "test-support"] }

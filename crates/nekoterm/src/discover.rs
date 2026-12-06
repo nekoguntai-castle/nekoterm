@@ -197,18 +197,7 @@ pub fn sections(km: &Keymap, query: &str) -> Vec<Section> {
     out
 }
 
-/// A tooltip: the label, with the shortcut after it when the action has one.
-pub fn tip(label: &str, keys: Option<&str>) -> String {
-    match keys {
-        Some(k) if !k.is_empty() => format!("{label} ({k})"),
-        _ => label.to_string(),
-    }
-}
-
-/// The tooltip of an action: its label and the first key bound to it in this keymap.
-pub fn action_tip(km: &Keymap, label: &str, a: &Action) -> String {
-    tip(label, km.label(a).as_deref())
-}
+pub use crate::actions::action_tip;
 
 /// What the About dialog needs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -278,6 +267,7 @@ pub fn about_text(i: &AboutInfo) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::actions::tip;
     use std::collections::BTreeMap;
 
     fn default_map() -> Keymap {

@@ -4084,13 +4084,13 @@ dependencies = [
  "nekoterm-report",
  "nekoterm-store",
  "nekoterm-term-core",
+ "nekoterm-ui",
  "raw-window-handle",
  "serde",
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
  "tokio",
- "unicode-segmentation",
  "unicode-width",
  "url",
  "windows-sys 0.61.2",
@@ -4209,6 +4209,17 @@ dependencies = [
  "nekoterm-core",
  "nekoterm-store",
  "serde_json",
+]
+
+[[package]]
+name = "nekoterm-ui"
+version = "0.1.0-rc.10"
+dependencies = [
+ "gpui",
+ "nekoterm-store",
+ "serde_json",
+ "unicode-segmentation",
+ "zeroize",
 ]
 
 [[package]]
