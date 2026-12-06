@@ -113,7 +113,8 @@ impl InputGate {
 
     /// The user typed `data` (keys, a paste) when the unfinished output line was at `snap`.
     /// A line break, Ctrl+C or Ctrl+D answers that prompt only if no newer output line has arrived
-    /// since `snap`. Anything else marks where typing began on that same line.
+    /// since `snap`. Printable text marks where typing began on that same line; pure control
+    /// chords and escape sequences (Ctrl+B, arrows, etc.) do not arm `typed_at`.
     pub fn typed_at(&self, data: &[u8], snap: LineSnap) {
         let mut t = lock(&self.tail);
         if t.line_gen != snap.line_gen {
@@ -123,8 +124,13 @@ impl InputGate {
             .iter()
             .any(|b| matches!(b, b'\r' | b'\n' | 0x03 | 0x04))
         {
+            if t.at_prompt || t.after_b {
+                t.prompt_ended_unmarked = true;
+            }
+            t.at_prompt = false;
+            t.after_b = false;
             t.new_line();
-        } else if t.typed_at.is_none() {
+        } else if t.typed_at.is_none() && has_printable_input(data) {
             t.typed_at = Some(snap.line_len.min(t.line.len()));
         }
     }
@@ -189,6 +195,61 @@ impl InputGate {
     }
 }
 
+/// Returns `true` if `data` contains any printable character outside terminal escape sequences
+/// (CSI, OSC, DCS/SOS/PM/APC, SS3, or single-byte ESC chords). Pure control chords (such as
+/// Ctrl+B) and navigation/function-key escape sequences return `false`.
+fn has_printable_input(data: &[u8]) -> bool {
+    let mut i = 0;
+    while i < data.len() {
+        let b = data[i];
+        if b == 0x1b {
+            i += 1;
+            if i >= data.len() {
+                break;
+            }
+            match data[i] {
+                b'[' => {
+                    i += 1;
+                    while i < data.len() {
+                        let cb = data[i];
+                        i += 1;
+                        if (0x40..=0x7e).contains(&cb) {
+                            break;
+                        }
+                    }
+                }
+                b']' | b'P' | b'X' | b'^' | b'_' => {
+                    i += 1;
+                    while i < data.len() {
+                        if data[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if data[i] == 0x1b && i + 1 < data.len() && data[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                b'O' => {
+                    // SS3 sequence: ESC O <final>
+                    i = (i + 2).min(data.len());
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b >= 0x20 && b != 0x7f {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Where the reader of the output is inside an escape sequence.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Read {
@@ -206,9 +267,15 @@ enum Read {
 /// The unfinished output line and what the reader knows about it.
 #[derive(Debug, Default)]
 struct Tail {
-    /// The printed text of the unfinished line (at most [`TAIL_MAX`] bytes, the end of it).
+    /// The unfinished printed text of the unfinished line (at most [`TAIL_MAX`] bytes, the end of it).
     line: Vec<u8>,
     esc: Read,
+    /// First numeric parameter of the CSI being read, whether digits were seen, whether `;`/`:`
+    /// has appeared, and whether a private/intermediate prefix byte appeared.
+    csi_param: u16,
+    csi_has_param: bool,
+    csi_sep: bool,
+    csi_private: bool,
     /// The start of the OSC being read (enough to tell an OSC 133 mark).
     osc: Vec<u8>,
     /// A command-output mark (OSC 133 C) arrived: the marks tell prompt from output. A shell that
@@ -217,6 +284,13 @@ struct Tail {
     /// Between a prompt's start (A or B) and a command's output (C): the shell's own prompt and
     /// the command line being edited.
     at_prompt: bool,
+    /// `133;B` (command input start) arrived for the current prompt without an intervening
+    /// `133;C`/`133;D`.
+    after_b: bool,
+    /// An open prompt ended via Enter/Ctrl-C/Ctrl-D or an output linefeed after `133;B` without
+    /// `133;C`/`133;D`. If a new `133;A` arrives while still set, the active shell does not emit
+    /// command marks and `command_seen` is reset.
+    prompt_ended_unmarked: bool,
     /// The length of `line` when the user started typing on it: the rest is echo.
     typed_at: Option<usize>,
     /// Incremented every time a new line starts, so a post-send commit never clears a newer line.
@@ -281,6 +355,9 @@ impl Tail {
         if self.esc == Read::Ground && memchr::memchr(0x1b, bytes).is_none() {
             let tail = match memchr::memrchr2(b'\n', b'\r', bytes) {
                 Some(nl) => {
+                    if self.after_b && memchr::memchr(b'\n', &bytes[..=nl]).is_some() {
+                        self.prompt_ended_unmarked = true;
+                    }
                     self.new_line();
                     &bytes[nl + 1..]
                 }
@@ -304,6 +381,9 @@ impl Tail {
                         if hit == 0x1b {
                             self.esc = Read::Escape;
                         } else {
+                            if hit == b'\n' && self.after_b {
+                                self.prompt_ended_unmarked = true;
+                            }
                             self.new_line();
                         }
                     }
@@ -312,7 +392,13 @@ impl Tail {
                     let b = bytes[i];
                     i += 1;
                     self.esc = match b {
-                        b'[' => Read::Csi,
+                        b'[' => {
+                            self.csi_param = 0;
+                            self.csi_has_param = false;
+                            self.csi_sep = false;
+                            self.csi_private = false;
+                            Read::Csi
+                        }
                         b']' => {
                             self.osc.clear();
                             Read::Osc
@@ -326,7 +412,39 @@ impl Tail {
                     let b = bytes[i];
                     i += 1;
                     self.esc = match b {
-                        0x40..=0x7e => Read::Ground,
+                        0x40..=0x7e => {
+                            let clear_line = match b {
+                                b'H' | b'f' | b'G' | b'A' | b'B' | b'E' | b'F' | b'd' => true,
+                                b'J' | b'K' => {
+                                    !self.csi_private
+                                        && self.csi_has_param
+                                        && matches!(self.csi_param, 1..=3)
+                                }
+                                _ => false,
+                            };
+                            if clear_line {
+                                self.new_line();
+                            }
+                            Read::Ground
+                        }
+                        b'0'..=b'9' => {
+                            if !self.csi_private && !self.csi_sep {
+                                self.csi_has_param = true;
+                                self.csi_param = self
+                                    .csi_param
+                                    .saturating_mul(10)
+                                    .saturating_add(u16::from(b - b'0'));
+                            }
+                            Read::Csi
+                        }
+                        b';' | b':' => {
+                            self.csi_sep = true;
+                            Read::Csi
+                        }
+                        0x3c..=0x3f | 0x20..=0x2f => {
+                            self.csi_private = true;
+                            Read::Csi
+                        }
                         0x1b => Read::Escape,
                         _ => Read::Csi,
                     };
@@ -383,16 +501,32 @@ impl Tail {
         };
 
         match kind {
-            b'A' | b'B' => {
+            b'A' => {
+                if self.prompt_ended_unmarked {
+                    self.command_seen = false;
+                }
                 self.at_prompt = true;
+                self.after_b = false;
+                self.prompt_ended_unmarked = false;
+                self.new_line();
+            }
+            b'B' => {
+                self.at_prompt = true;
+                self.after_b = true;
                 self.new_line();
             }
             b'C' => {
                 self.command_seen = true;
                 self.at_prompt = false;
+                self.after_b = false;
+                self.prompt_ended_unmarked = false;
                 self.new_line();
             }
-            b'D' => self.at_prompt = false,
+            b'D' => {
+                self.at_prompt = false;
+                self.after_b = false;
+                self.prompt_ended_unmarked = false;
+            }
             _ => {}
         }
     }
@@ -695,5 +829,129 @@ mod tests {
             g.output(&dcs[split..]);
             assert!(!g.awaiting_secret(), "dcs split at {split}");
         }
+    }
+
+    #[test]
+    fn nested_osc_133_without_c_still_detects_password_prompts() {
+        let g = InputGate::default();
+        let f = facts(K::Pty);
+        // Outer shell emits full OSC 133 A/B/C/D marks.
+        g.output(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        assert_eq!(g.decide(b"ssh inner\r", &f), Decision::Log);
+        g.output(b"\r\n\x1b]133;C\x07");
+
+        // Nested shell emits A and B, never C.
+        g.output(b"\x1b]133;A\x07PS> \x1b]133;B\x07");
+        assert!(!g.awaiting_secret());
+        // Enter ends the prompt even without 133;C, so the next prompt is detected immediately.
+        assert_eq!(g.decide(b"Read-Host -AsSecureString\r", &f), Decision::Log);
+        g.output(b"\r\nPassword: ");
+        assert!(
+            g.awaiting_secret(),
+            "Enter cleared at_prompt so nested prompt without 133;C must be detected"
+        );
+        assert_eq!(g.decide(b"hunter2", &f), Decision::Hidden { first: true });
+        assert_eq!(g.decide(b"\r", &f), Decision::Hidden { first: false });
+
+        // Subsequent prompt in the nested shell arrives without any intervening 133;C/D:
+        // command_seen must reset so even output without typed Enter is checked by prompt text.
+        g.output(b"\r\n\x1b]133;A\x07PS> \x1b]133;B\x07");
+        g.output(b"cmd\r\nPassword: ");
+        assert!(
+            g.awaiting_secret(),
+            "command_seen reset after nested prompt ended without 133;C/D"
+        );
+    }
+
+    #[test]
+    fn csi_cursor_and_erase_sequences_start_a_fresh_line_and_control_chords_do_not_arm_typed_at() {
+        let g = InputGate::default();
+        let f = facts(K::Pty);
+        // User types on a line, then tmux switches panes with CSI cursor-move (H) and draws Password:
+        g.output(b"Name: ");
+        assert_eq!(g.decide(b"alice", &f), Decision::Log);
+        g.output(b"\x1b[2;1HPassword: ");
+        assert!(
+            g.awaiting_secret(),
+            "CSI cursor position must clear prior typed_at before Password: "
+        );
+        assert_eq!(g.decide(b"s3cret\r", &f), Decision::Hidden { first: true });
+
+        // Other line/screen-changing CSI finals also start a fresh line.
+        for seq in [
+            b"\x1b[1;1f".as_slice(),
+            b"\x1b[1J",
+            b"\x1b[2J",
+            b"\x1b[3J",
+            b"\x1b[1K",
+            b"\x1b[2K",
+            b"\x1b[3K",
+            b"\x1b[1G",
+            b"\x1b[1A",
+            b"\x1b[1B",
+            b"\x1b[1E",
+            b"\x1b[1F",
+            b"\x1b[1d",
+        ] {
+            let g2 = InputGate::default();
+            g2.output(b"$ ");
+            g2.typed(b"x");
+            g2.output(seq);
+            g2.output(b"Password: ");
+            assert!(
+                g2.awaiting_secret(),
+                "CSI sequence {:?} must reset typed_at",
+                seq
+            );
+        }
+
+        // Pure control chords (Ctrl-B) and arrow escape sequences must not arm typed_at.
+        let g3 = InputGate::default();
+        g3.output(b"$ ");
+        assert_eq!(g3.decide(b"\x02", &f), Decision::Log);
+        assert_eq!(g3.decide(b"\x1b[A", &f), Decision::Log);
+        assert_eq!(g3.decide(b"\x1bOP", &f), Decision::Log);
+        g3.output(b"Password: ");
+        assert!(
+            g3.awaiting_secret(),
+            "control chords and escape keys must not mask a following Password: prompt"
+        );
+        assert_eq!(g3.decide(b"pw\r", &f), Decision::Hidden { first: true });
+    }
+
+    #[test]
+    fn csi_erase_to_end_does_not_clear_preceding_password_prompt() {
+        for seq in [
+            b"\x1b[2;1HPassword: \x1b[K".as_slice(),
+            b"Password: \x1b[0K",
+            b"Password: \x1b[J",
+            b"Password: \x1b[0J",
+            b"Password: \x1b[?2K",
+        ] {
+            let g = InputGate::default();
+            g.output(seq);
+            assert!(
+                g.awaiting_secret(),
+                "CSI erase-from-cursor {:?} must preserve preceding Password: prompt",
+                seq
+            );
+            // Also verify split chunk feeding produces the same result.
+            let g_split = InputGate::default();
+            for &byte in seq {
+                g_split.output(&[byte]);
+            }
+            assert!(
+                g_split.awaiting_secret(),
+                "byte-split CSI erase {:?} must preserve Password: prompt",
+                seq
+            );
+        }
+
+        // Full-line clear + column 1 before Password: after prior typing must still detect prompt.
+        let g = InputGate::default();
+        g.output(b"$ ");
+        g.typed(b"ls");
+        g.output(b"\x1b[2K\x1b[1GPassword: ");
+        assert!(g.awaiting_secret());
     }
 }

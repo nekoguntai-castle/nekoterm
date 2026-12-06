@@ -517,18 +517,26 @@ pub fn run_export_report(
             });
         }
     }
-    let (doc, skipped) = match passphrase {
+    let (doc, skipped, export_lock) = match passphrase {
         Some(pass) => {
             let secrets = svc.secret_store()?;
-            store.export_with_report(&ExportOptions {
+            let lock_token = store.lock_token();
+            let (doc, skipped) = store.export_with_report(&ExportOptions {
                 secrets: Some((&*secrets, pass)),
                 ..Default::default()
-            })?
+            })?;
+            (doc, skipped, Some(lock_token))
         }
-        None => store.export_with_report(&ExportOptions::default())?,
+        None => {
+            let (doc, skipped) = store.export_with_report(&ExportOptions::default())?;
+            (doc, skipped, None)
+        }
     };
     let n = doc.bookmarks.len();
     let json = Zeroizing::new(serde_json::to_string_pretty(&doc).map_err(StoreError::from)?);
+    if export_lock.is_some_and(|t| !t.is_current()) {
+        return Err(StoreError::VaultLocked.into());
+    }
     write_private(path, json.as_bytes())
         .map_err(|e| OpError::plain(format!("Cannot write {}: {e}", path.display())))?;
     Ok((n, skipped.len()))
