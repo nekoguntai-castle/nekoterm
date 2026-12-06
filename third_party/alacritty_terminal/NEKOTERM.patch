@@ -812,10 +812,34 @@ diff -ruN a/src/term/cell.rs b/src/term/cell.rs
 diff -ruN a/src/term/mod.rs b/src/term/mod.rs
 --- a/src/term/mod.rs	2026-12-01 05:51:45
 +++ b/src/term/mod.rs	2026-12-01 07:07:21
-@@ -651,6 +651,12 @@
+@@ -327,6 +327,10 @@
+ 
+     /// Config directly for the terminal.
+     config: Config,
++
++    /// NekoTerm patch: monotonic counter bumped on every `swap_alt` so fast exit+re-entry of
++    /// the alternate screen within a single batch is observable.
++    alt_screen_epoch: u64,
+ }
+ 
+ /// Configuration options for the [`Term`].
+@@ -441,6 +445,7 @@
+             selection: Default::default(),
+             title: Default::default(),
+             mode: Default::default(),
++            alt_screen_epoch: 0,
+         }
+     }
+ 
+@@ -651,6 +656,17 @@
          &mut self.grid
      }
  
++    /// NekoTerm patch: monotonic counter bumped on every `swap_alt`.
++    pub fn alt_screen_epoch(&self) -> u64 {
++        self.alt_screen_epoch
++    }
++
 +    /// NekoTerm patch: compact trailing default cells in scrollback rows across both primary and
 +    /// alternate grids (so primary scrollback is still compacted while `ALT_SCREEN` is active).
 +    pub fn compact_scrollback(&mut self) -> usize {
@@ -825,6 +849,14 @@ diff -ruN a/src/term/mod.rs b/src/term/mod.rs
      /// Resize terminal to new dimensions.
      pub fn resize<S: Dimensions>(&mut self, size: S) {
          let old_cols = self.columns();
+@@ -730,6 +746,7 @@
+ 
+         mem::swap(&mut self.grid, &mut self.inactive_grid);
+         self.mode ^= TermMode::ALT_SCREEN;
++        self.alt_screen_epoch += 1;
+         self.selection = None;
+         self.mark_fully_damaged();
+     }
 @@ -1004,7 +1010,11 @@
              // Remove leading spacers.
              if point.column <= 1 && point.line != self.topmost_line() {
@@ -897,7 +929,7 @@ diff -ruN a/src/term/mod.rs b/src/term/mod.rs
          if let Ok(bytes) = Base64.decode(base64) {
              if let Ok(text) = String::from_utf8(bytes) {
                  self.event_proxy.send_event(Event::ClipboardStore(clipboard_type, text));
-@@ -3298,5 +3308,109 @@
+@@ -3298,5 +3325,126 @@
          assert_eq!(version_number("0.1.2-dev"), 1_02);
          assert_eq!(version_number("1.2.3-dev"), 1_02_03);
          assert_eq!(version_number("999.99.99"), 9_99_99_99);
@@ -1006,4 +1038,21 @@ diff -ruN a/src/term/mod.rs b/src/term/mod.rs
 +        assert!(text.contains("primary 0"));
 +        assert!(text.contains("primary 25"));
      }
++
++    #[test]
++    fn alt_screen_epoch_increments_on_every_swap_alt() {
++        let size = TermSize::new(80, 4);
++        let mut term = Term::new(Config::default(), &size, VoidListener);
++        let mut parser: ansi::Processor = ansi::Processor::new();
++
++        assert_eq!(term.alt_screen_epoch(), 0);
++        parser.advance(&mut term, b"\x1b[?1049h");
++        assert!(term.mode().contains(TermMode::ALT_SCREEN));
++        assert_eq!(term.alt_screen_epoch(), 1);
++
++        // Exit and immediately re-enter in one sequence: still in ALT_SCREEN, epoch jumped by 2.
++        parser.advance(&mut term, b"\x1b[?1049l\x1b[?1049h");
++        assert!(term.mode().contains(TermMode::ALT_SCREEN));
++        assert_eq!(term.alt_screen_epoch(), 3);
++    }
  }
