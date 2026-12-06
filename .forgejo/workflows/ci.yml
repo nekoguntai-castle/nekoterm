@@ -53,7 +53,7 @@ jobs:
     name: changes
     runs-on: ubuntu-latest
     container:
-      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:4a08a55df87c1d627642c46606da188a4e16c39ff4ee789fbf5ac93ae01c42a2
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:13fb3a85f37fdef07805c2281e948c4ad48fe7d82ca58e15a1b8a10422d93727
     timeout-minutes: 5
     outputs:
       lint: ${{ steps.filter.outputs.lint }}
@@ -156,7 +156,7 @@ jobs:
     # Pre-baked Debian 13 image (scripts/ci/images/nekoterm-ci-linux.Dockerfile): Rust 1.98.1,
     # clippy, rustfmt, lld, zstd, and all Linux build/test/GUI/Docker dependencies.
     container:
-      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:4a08a55df87c1d627642c46606da188a4e16c39ff4ee789fbf5ac93ae01c42a2
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:13fb3a85f37fdef07805c2281e948c4ad48fe7d82ca58e15a1b8a10422d93727
     timeout-minutes: 30
     steps:
       - name: Checkout
@@ -228,7 +228,7 @@ jobs:
     if: needs.changes.outputs.need_gui_artifact == 'true'
     runs-on: ubuntu-latest
     container:
-      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:4a08a55df87c1d627642c46606da188a4e16c39ff4ee789fbf5ac93ae01c42a2
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:13fb3a85f37fdef07805c2281e948c4ad48fe7d82ca58e15a1b8a10422d93727
     timeout-minutes: 30
     steps:
       - name: Checkout
@@ -248,10 +248,10 @@ jobs:
             /usr/local/cargo/registry/cache
             /usr/local/cargo/git
             target
-          key: ${{ runner.os }}-trixie-build-v6-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**', 'crates/nekoterm-store/Cargo.toml', 'crates/nekoterm-store/src/**') }}
+          key: ${{ runner.os }}-trixie-build-v7-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**', 'crates/nekoterm-store/Cargo.toml', 'crates/nekoterm-store/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-trixie-build-v6-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
-            ${{ runner.os }}-trixie-build-v6-
+            ${{ runner.os }}-trixie-build-v7-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
+            ${{ runner.os }}-trixie-build-v7-
 
       - name: Check Rust toolchain
         run: scripts/ci/setup-rust.sh
@@ -327,7 +327,7 @@ jobs:
     if: needs.changes.outputs.rust_test == 'true' || ((github.event_name != 'push' || startsWith(github.ref, 'refs/heads/forgejo-mq/')) && needs.changes.outputs.e2e_gui == 'true')
     runs-on: ubuntu-latest
     container:
-      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:4a08a55df87c1d627642c46606da188a4e16c39ff4ee789fbf5ac93ae01c42a2
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:13fb3a85f37fdef07805c2281e948c4ad48fe7d82ca58e15a1b8a10422d93727
     timeout-minutes: 30
     env:
       NEKOTERM_HOOKS_TARGET: target-update-hooks
@@ -350,10 +350,10 @@ jobs:
             /usr/local/cargo/registry/cache
             /usr/local/cargo/git
             target-update-hooks
-          key: ${{ runner.os }}-trixie-update-hooks-v7-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**', 'crates/nekoterm-store/Cargo.toml', 'crates/nekoterm-store/src/**') }}
+          key: ${{ runner.os }}-trixie-update-hooks-v8-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**', 'crates/nekoterm-store/Cargo.toml', 'crates/nekoterm-store/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-trixie-update-hooks-v7-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
-            ${{ runner.os }}-trixie-update-hooks-v7-
+            ${{ runner.os }}-trixie-update-hooks-v8-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
+            ${{ runner.os }}-trixie-update-hooks-v8-
 
       - name: Check Rust toolchain
         run: scripts/ci/setup-rust.sh
@@ -440,7 +440,7 @@ jobs:
     if: needs.changes.outputs.rust_test == 'true'
     runs-on: ubuntu-latest
     container:
-      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:4a08a55df87c1d627642c46606da188a4e16c39ff4ee789fbf5ac93ae01c42a2
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:13fb3a85f37fdef07805c2281e948c4ad48fe7d82ca58e15a1b8a10422d93727
     timeout-minutes: 45
     env:
       NEKOTERM_TEST_PROFILE: ci-unit
@@ -462,10 +462,10 @@ jobs:
             /usr/local/cargo/registry/cache
             /usr/local/cargo/git
             target
-          key: ${{ runner.os }}-trixie-test-v6-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**', 'crates/nekoterm-store/Cargo.toml', 'crates/nekoterm-store/src/**') }}
+          key: ${{ runner.os }}-trixie-test-v7-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**', 'crates/nekoterm-store/Cargo.toml', 'crates/nekoterm-store/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-trixie-test-v6-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
-            ${{ runner.os }}-trixie-test-v6-
+            ${{ runner.os }}-trixie-test-v7-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
+            ${{ runner.os }}-trixie-test-v7-
 
       - name: Check Rust toolchain
         run: scripts/ci/setup-rust.sh
@@ -664,7 +664,7 @@ jobs:
     if: needs.changes.outputs.selftest == 'true'
     runs-on: ubuntu-latest
     container:
-      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:4a08a55df87c1d627642c46606da188a4e16c39ff4ee789fbf5ac93ae01c42a2
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:13fb3a85f37fdef07805c2281e948c4ad48fe7d82ca58e15a1b8a10422d93727
     timeout-minutes: 15
     steps:
       - name: Checkout
@@ -723,7 +723,7 @@ jobs:
     if: needs.changes.outputs.docker == 'true'
     runs-on: docker-socket
     container:
-      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:4a08a55df87c1d627642c46606da188a4e16c39ff4ee789fbf5ac93ae01c42a2
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:13fb3a85f37fdef07805c2281e948c4ad48fe7d82ca58e15a1b8a10422d93727
     timeout-minutes: 45
     steps:
       - name: Checkout
@@ -747,10 +747,10 @@ jobs:
             /usr/local/cargo/registry/cache
             /usr/local/cargo/git
             target
-          key: ${{ runner.os }}-trixie-ssh-v5-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**') }}
+          key: ${{ runner.os }}-trixie-ssh-v6-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-trixie-ssh-v5-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
-            ${{ runner.os }}-trixie-ssh-v5-
+            ${{ runner.os }}-trixie-ssh-v6-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
+            ${{ runner.os }}-trixie-ssh-v6-
 
       - name: Check Rust toolchain
         if: hashFiles('crates/nekoterm-core/tests/fixture/fixture.sh') != ''
@@ -892,7 +892,7 @@ jobs:
     if: (github.event_name != 'push' || startsWith(github.ref, 'refs/heads/forgejo-mq/')) && (needs.changes.outputs.e2e_ssh1 == 'true' || needs.changes.outputs.e2e_ssh2 == 'true' || needs.changes.outputs.e2e_mixed == 'true')
     runs-on: ${{ matrix.runner }}
     container:
-      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:4a08a55df87c1d627642c46606da188a4e16c39ff4ee789fbf5ac93ae01c42a2
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:13fb3a85f37fdef07805c2281e948c4ad48fe7d82ca58e15a1b8a10422d93727
     timeout-minutes: 40
     strategy:
       fail-fast: false
@@ -991,7 +991,7 @@ jobs:
     if: (github.event_name != 'push' || startsWith(github.ref, 'refs/heads/forgejo-mq/')) && needs.changes.outputs.e2e_gui == 'true'
     runs-on: ubuntu-latest
     container:
-      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:4a08a55df87c1d627642c46606da188a4e16c39ff4ee789fbf5ac93ae01c42a2
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:13fb3a85f37fdef07805c2281e948c4ad48fe7d82ca58e15a1b8a10422d93727
     timeout-minutes: 40
     env:
       E2E_FIXTURES: "0"
