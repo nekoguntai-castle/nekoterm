@@ -46,7 +46,7 @@ const KNOWN_WRAPS_AT_SMALLEST: &[(SettingsSection, &str)] = &[];
 const MIN_MEASURED: &[(SettingsSection, usize, usize)] = &[
     (SettingsSection::Appearance, 3, 1),
     (SettingsSection::Background, 4, 1),
-    (SettingsSection::Terminal, 6, 4),
+    (SettingsSection::Terminal, 7, 5),
     (SettingsSection::Shell, 3, 0),
     (SettingsSection::Window, 4, 3),
     (SettingsSection::Connections, 4, 0),

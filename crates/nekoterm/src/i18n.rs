@@ -55,8 +55,8 @@ impl Locale {
             Locale::Auto => "Automatic",
             Locale::En => "English",
             Locale::Ja => "日本語 (Japanese)",
-            Locale::ZhCn => "简体中文 (Chinese)",
-            Locale::Es => "Español (Spanish)",
+            Locale::ZhCn => "Chinese (English only)",
+            Locale::Es => "Spanish (English only)",
         }
     }
 
@@ -278,7 +278,9 @@ fn en(msg: Msg) -> &'static str {
         Msg::SecUpdates => "Updates and sync",
         Msg::SecAi => "AI assistant",
         Msg::LanguageTitle => "Language",
-        Msg::LanguageHint => "Interface language. Automatic follows your system locale",
+        Msg::LanguageHint => {
+            "Interface language. Automatic follows your system locale (Japanese covers core labels; Chinese and Spanish currently show English)"
+        }
         Msg::ConfirmOnClose => "Ask before closing tabs, panes or windows with running sessions",
         Msg::ShowTabNumbers => "Show tab numbers (Ctrl+Alt+1 to 9 switch to a tab)",
         Msg::ShowTabActivity => "Show activity on background tabs",
@@ -358,7 +360,9 @@ fn ja(msg: Msg) -> &'static str {
         Msg::SecUpdates => "更新と同期",
         Msg::SecAi => "AI アシスタント",
         Msg::LanguageTitle => "言語",
-        Msg::LanguageHint => "表示言語を設定します（自動はシステムロケールに従います）",
+        Msg::LanguageHint => {
+            "表示言語を設定します（自動はシステムロケールに従います）。日本語は主要ラベルに対応し、中国語とスペイン語は現在英語で表示されます"
+        }
         Msg::ConfirmOnClose => {
             "実行中のセッションがあるタブ・ペイン・ウィンドウを閉じる前に確認する"
         }
@@ -467,6 +471,34 @@ mod tests {
             let ja_s = t(Locale::Ja, *msg);
             assert!(!ja_s.is_empty());
         }
+    }
+
+    #[test]
+    fn locale_coverage_and_labels_are_honest() {
+        // Every Msg variant in `ja()` is non-empty and `Ja` translates the set rather than
+        // silently mirroring English everywhere.
+        let mut ja_translated = 0usize;
+        for msg in Msg::ALL {
+            let en_s = en(*msg);
+            let ja_s = ja(*msg);
+            assert!(!en_s.is_empty(), "empty En string for {msg:?}");
+            assert!(!ja_s.is_empty(), "empty Ja string for {msg:?}");
+            if ja_s != en_s {
+                ja_translated += 1;
+            }
+        }
+        assert!(
+            ja_translated >= Msg::ALL.len() - 2,
+            "expected Ja to translate nearly all Msg keys, got {ja_translated}/{}",
+            Msg::ALL.len()
+        );
+
+        // Fallback-only locales must honestly indicate English-only output in their label
+        // and LanguageHint must match that status.
+        assert!(Locale::ZhCn.label().contains("English"));
+        assert!(Locale::Es.label().contains("English"));
+        assert!(t(Locale::En, Msg::LanguageHint).contains("Chinese and Spanish"));
+        assert!(t(Locale::Ja, Msg::LanguageHint).contains("英語"));
     }
 
     #[test]

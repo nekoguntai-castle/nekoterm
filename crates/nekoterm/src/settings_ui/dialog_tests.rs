@@ -976,3 +976,83 @@ fn a_theme_tried_on_appearance_shows_in_its_preview(cx: &mut TestAppContext) {
     let shown = dialog.read_with(cx, |d, cx| d.sample_theme(cx).id);
     assert_eq!(shown, saved);
 }
+
+#[gpui::test]
+fn font_warning_stays_in_sync_with_typing_combo_pick_and_resync(cx: &mut TestAppContext) {
+    with_services(cx);
+    let (dialog, cx) = open(cx, SettingsSection::Appearance);
+    dialog.update(cx, |d, cx| {
+        d.fonts = vec!["Installed Mono".into()];
+        // Syncing to a missing font updates the field AND shows the warning.
+        d.s.font_family = "MissingFont".into();
+        d.sync_widgets(&["font_family"], cx);
+        assert!(
+            d.font_warn(cx)
+                .as_deref()
+                .is_some_and(|w| w.contains("MissingFont"))
+        );
+
+        // Typing a missing font warns; typing an installed font clears the warning.
+        d.font.update(cx, |c, cx| {
+            c.field().update(cx, |f, cx| f.set_text("NoSuchFont", cx));
+        });
+        assert!(
+            d.font_warn(cx)
+                .as_deref()
+                .is_some_and(|w| w.contains("NoSuchFont"))
+        );
+        d.font.update(cx, |c, cx| {
+            c.field()
+                .update(cx, |f, cx| f.set_text("Installed Mono", cx));
+        });
+        assert_eq!(d.font_warn(cx), None);
+
+        // Picking or resetting back to the default sentinel ("monospace") clears the warning.
+        d.font.update(cx, |c, cx| {
+            c.field().update(cx, |f, cx| f.set_text("StillMissing", cx));
+        });
+        assert!(d.font_warn(cx).is_some());
+        d.s.font_family = "monospace".into();
+        d.sync_widgets(&["font_family"], cx);
+        assert_eq!(d.font_warn(cx), None);
+
+        // Clearing the field and committing on blur restores `self.s.font_family` so the empty
+        // warning never sticks and a held resync is not lost.
+        d.s.font_family = "Installed Mono".into();
+        d.font.update(cx, |c, cx| {
+            c.field().update(cx, |f, cx| f.set_text("   ", cx));
+        });
+        assert!(d.font_warn(cx).is_some());
+        d.commit_font_text(cx);
+        assert_eq!(d.font.read(cx).field().read(cx).text(), "Installed Mono");
+        assert_eq!(d.font_warn(cx), None);
+    });
+}
+
+#[gpui::test]
+fn mouse_preset_queues_both_keys_and_composes_with_override_and_revert(cx: &mut TestAppContext) {
+    use crate::settings_ui::MousePreset;
+    use crate::term_menu::{RightClick, chosen};
+
+    with_services(cx);
+    let (dialog, cx) = open(cx, SettingsSection::Terminal);
+    dialog.update(cx, |d, cx| {
+        assert_eq!(MousePreset::of(&d.s), MousePreset::WindowsTerminal);
+
+        // Apply PuTTY preset, then override copy_on_select before flushing -> Custom.
+        d.apply_mouse_preset(MousePreset::PuTTY, cx);
+        assert_eq!(MousePreset::of(&d.s), MousePreset::PuTTY);
+        d.queue("copy_on_select", |s| s.copy_on_select = false, cx);
+        d.flush(cx);
+        assert!(!d.s.copy_on_select);
+        assert_eq!(chosen(&d.s), RightClick::Copy);
+        assert_eq!(MousePreset::of(&d.s), MousePreset::Custom);
+
+        // Applying Windows Terminal returns both settings to default.
+        d.apply_mouse_preset(MousePreset::WindowsTerminal, cx);
+        d.flush(cx);
+        assert!(!d.s.copy_on_select);
+        assert_eq!(chosen(&d.s), RightClick::Menu);
+        assert_eq!(MousePreset::of(&d.s), MousePreset::WindowsTerminal);
+    });
+}

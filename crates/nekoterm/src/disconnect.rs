@@ -57,6 +57,7 @@ pub enum Reason {
     SerialUnplugged,
     SerialNotFound,
     SerialBusy,
+    RdpCredSspUnsupported,
     /// The remote program ended; the text says how (exit status, signal), made by NekoTerm.
     ProgramEnded(String),
     /// The user cancelled the attempt.
@@ -115,6 +116,10 @@ impl Reason {
             Reason::SerialUnplugged => "Serial port unplugged".into(),
             Reason::SerialNotFound => "Serial port not found".into(),
             Reason::SerialBusy => "The serial port is in use or access was denied".into(),
+            Reason::RdpCredSspUnsupported => {
+                "The host requires CredSSP/NLA, which NekoTerm does not support yet (TLS-only / non-NLA hosts such as xrdp are supported)"
+                    .into()
+            }
             // The text can carry a signal name the server chose: sanitised, and said to be its word.
             Reason::ProgramEnded(how) => format!(
                 "The remote program ended ({}, as reported by the server)",
@@ -831,5 +836,15 @@ mod tests {
             "too soon after it was shown again"
         );
         assert!(g.press(later + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn rdp_credssp_unsupported_reason_explains_tls_only_support() {
+        let shown = Reason::RdpCredSspUnsupported.shown();
+        assert_eq!(shown.tone, Tone::Failure);
+        assert_eq!(shown.detail, None);
+        assert!(shown.headline.contains("CredSSP/NLA"));
+        assert!(shown.headline.contains("does not support yet"));
+        assert!(shown.headline.contains("TLS-only"));
     }
 }

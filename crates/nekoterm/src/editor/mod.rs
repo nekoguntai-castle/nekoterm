@@ -3246,13 +3246,18 @@ impl BookmarkEditor {
             c = c.child(form_row(
                 "TLS",
                 Some("Enable only for trusted hosts with self-signed certificates.".into()),
-                self.check(
-                    "rdp-tls-self".into(),
-                    "Accept self-signed certificates",
-                    m.rdp_tls_accept_self_signed,
-                    cx,
-                    |m, v| m.rdp_tls_accept_self_signed = v,
-                ),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(self.check(
+                        "rdp-tls-self".into(),
+                        "Accept self-signed certificates",
+                        m.rdp_tls_accept_self_signed,
+                        cx,
+                        |m, v| m.rdp_tls_accept_self_signed = v,
+                    ))
+                    .child(message(RDP_TLS_ONLY_NOTE, p.text_dim)),
                 &p,
             ));
         }
@@ -3583,6 +3588,9 @@ impl Render for BookmarkEditor {
     }
 }
 
+/// Helper note shown under the RDP TLS option in the bookmark editor (non-focusable).
+const RDP_TLS_ONLY_NOTE: &str = "Uses TLS-only RDP (such as xrdp or hosts with NLA turned off). CredSSP/NLA is planned for a later release.";
+
 /// Tiny conditional-builder helper (gpui's `when` needs the `FluentBuilder` trait import).
 trait WhenSsh: Sized {
     fn when_ssh(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self {
@@ -3595,6 +3603,12 @@ impl WhenSsh for gpui::Div {}
 mod tests {
     use super::*;
     use nekoterm_store::Group;
+
+    #[test]
+    fn rdp_tls_only_note_mentions_tls_only_and_credssp_nla() {
+        assert!(RDP_TLS_ONLY_NOTE.contains("TLS-only"));
+        assert!(RDP_TLS_ONLY_NOTE.contains("CredSSP/NLA"));
+    }
 
     /// The editor opened a bookmark while it named profile P. P is deleted (the store clears the
     /// bookmark), then the editor saves. It used to write P's id back, leaving a dangling id.

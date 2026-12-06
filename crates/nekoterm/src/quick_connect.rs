@@ -582,6 +582,14 @@ impl Render for QuickConnect {
                     ),
             )
             .child(options);
+        if let Some(hint) = proto.protocol_hint() {
+            col = col.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(hsla(p.text_dim))
+                    .child(hint),
+            );
+        }
         for (i, s) in self.shown.iter().enumerate() {
             let sel = self.selected == Some(i);
             let connect_text = s.connect_text().to_string();
