@@ -154,7 +154,7 @@ shot 10-settings-over-prompt
 $XI type "q"; sleep 0.5
 check "app alive after a key typed over a dialog while a prompt arrived" alive
 key Escape 0.3   # clears the "q" typed into the search field
-key Escape 1.1   # closing Settings returns focus -> YesNoKeys restarts quiet period (1.0s)
+key Escape 1.3   # closing Settings returns focus -> YesNoKeys restarts quiet period (1.0s)
 shot 11-prompt-after-settings-closed
 PW_EV=$(log_count "E2E_EVENT ssh_prompt kind=password")
 key y 0.0
