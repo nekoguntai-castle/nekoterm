@@ -15,10 +15,11 @@ This document outlines the `v0.1.0` release baseline and the planned feature mil
 - **Wave 4 — Custom chrome, toolbar & advanced layouts**: custom title bar with tab strip (including Windows 11 Snap Layouts) and system title bar option, customizable global toolbar (drag-and-drop editing, widgets, Send Text), floating/cascaded panes, drag-to-rearrange drop zones, arrange presets, snap zones, and unfocused pane dimming.
 - **Wave 5 — Power-user terminal & ops extras**: inline graphics (Kitty graphics, Sixel, iTerm2), OSC 133 semantic output blocks (click-to-select, sticky prompt, duration badges), asciinema `.cast` recording/export, keyword highlight & trigger rules, built-in SSH keygen & `ssh-copy-id`, opt-in remote resource bar, Docker/Kubernetes container shell discovery, and `en`/`ja` translations.
 - **Wave 6 — Remote desktop & AI/MCP**: native pure-Rust TLS-only RDP and VNC panes with `rdp://` and `vnc://` deep links, opt-in provider-agnostic AI assistant drawer (mandatory confirmation before execution), read-only `nekoterm --mcp` stdio server, opt-in MCP client, and widgets panel.
-- **Workspace & Files refinements**: dockable view rail (left, right, top, bottom edge, or floating window), left/right/bottom docks and own-window views, per-terminal SFTP place memory, SFTP directory compare & 5-preset sync, cross-restart transfer ledger, and main window bounds persistence.
+- **Workspace & Files refinements**: dockable view rail (left, right, top, bottom edge, or floating window), left/right/bottom docks and own-window views, per-terminal SFTP place memory, SFTP directory compare & 5-preset sync, and a cross-restart transfer ledger.
 
 ### Final pre-tag readiness items for `v0.1.0`
 
+- Main window bounds persistence (`feat/main-window-bounds`) and final RDP TLS-only / Settings polish (`fix/v010-rdp-label-and-polish`).
 - Windows on-screen verification pass and updated README screenshots.
 - Real OS keychain verification (beyond fake D-Bus and in-memory store harnesses).
 - macOS hardware sanity check on Apple Silicon / Intel Macs.
