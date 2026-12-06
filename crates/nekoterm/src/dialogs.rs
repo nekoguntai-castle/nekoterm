@@ -32,6 +32,21 @@ pub fn can_open(kind: &DialogKind, services_ready: bool, temporary: bool) -> boo
     !needs_store || services_ready
 }
 
+/// Whether clicking the dimmed backdrop outside a modal of `kind` should dismiss it.
+/// Non-destructive informational/settings dialogs allow backdrop dismissal; dangerous,
+/// confirmation, auth/unlock, prompt, editor, and custom dialogs NEVER allow accidental dismissal.
+pub fn backdrop_dismisses(kind: &DialogKind) -> bool {
+    matches!(
+        kind,
+        DialogKind::Settings(_)
+            | DialogKind::SettingsQuickNew
+            | DialogKind::ShellSetup
+            | DialogKind::ReportProblem
+            | DialogKind::Shortcuts
+            | DialogKind::About
+    )
+}
+
 pub fn open(
     root: &mut Root,
     kind: DialogKind,
@@ -43,7 +58,7 @@ pub fn open(
     if !can_open(&kind, root.services_ready(), root.is_temporary_session(cx)) {
         return;
     }
-    let dismissable = crate::ui::modal::backdrop_dismisses(&kind);
+    let dismissable = backdrop_dismisses(&kind);
     let mut settings_dismiss = None;
     let pushed: Option<u64>;
     match kind {
@@ -273,5 +288,95 @@ mod tests {
         assert!(can_open(&DialogKind::About, false, false));
         assert!(can_open(&DialogKind::Shortcuts, false, false));
         assert!(can_open(&DialogKind::KnownHosts, false, false));
+    }
+
+    #[test]
+    fn backdrop_dismissal_allows_non_destructive_and_blocks_confirm_and_auth_dialogs() {
+        use crate::app::{ConfirmSpec, EditTarget, PromptSpec, SettingsSection};
+        use crate::paste_dialog::PasteSpec;
+        use crate::x11::{Answer, AskRequest};
+        use std::rc::Rc;
+
+        assert!(backdrop_dismisses(&DialogKind::Settings(
+            SettingsSection::Appearance
+        )));
+        assert!(backdrop_dismisses(&DialogKind::SettingsQuickNew));
+        assert!(backdrop_dismisses(&DialogKind::About));
+        assert!(backdrop_dismisses(&DialogKind::Shortcuts));
+        assert!(backdrop_dismisses(&DialogKind::ReportProblem));
+        assert!(backdrop_dismisses(&DialogKind::ShellSetup));
+
+        let confirm = |danger: bool| {
+            DialogKind::Confirm(ConfirmSpec {
+                title: "Confirm".into(),
+                message: "Proceed?".into(),
+                confirm_label: "Yes".into(),
+                danger,
+                starts_on_confirm: false,
+                unattended: false,
+                quiet_period: false,
+                alt: None,
+                details: Vec::new(),
+                then: Rc::new(|_, _| {}),
+            })
+        };
+        assert!(!backdrop_dismisses(&confirm(true)));
+        assert!(!backdrop_dismisses(&confirm(false)));
+
+        assert!(!backdrop_dismisses(&DialogKind::Unlock {
+            reason: "Unlock".into(),
+        }));
+
+        assert!(!backdrop_dismisses(&DialogKind::Paste(PasteSpec {
+            title: "Paste".into(),
+            question: "Paste 5 lines?".into(),
+            preview_text: None,
+            password: false,
+            offer_dont_ask: true,
+            then: Rc::new(|_, _, _| {}),
+        })));
+
+        assert!(!backdrop_dismisses(&DialogKind::DropUpload(
+            crate::drop_upload_dialog::DropUploadSpec {
+                host_label: "web-01".into(),
+                summary: "report.pdf".into(),
+                folder_count: 0,
+                initial_dir: crate::drop_escape::DropTargetDir {
+                    path: "/tmp".into(),
+                    source: crate::drop_escape::DropDirSource::ReportedCwd,
+                },
+                on_upload: Rc::new(|_, _, _| {}),
+                on_paste: Rc::new(|_, _| {}),
+            }
+        )));
+
+        let (tx, _rx) = futures::channel::oneshot::channel::<Answer>();
+        assert!(!backdrop_dismisses(&DialogKind::X11Trust(
+            crate::app::X11TrustSpec {
+                ask: AskRequest {
+                    key: "k".into(),
+                    title: "host".into(),
+                    label: "host".into(),
+                    reply: crate::x11::AskReply::new(tx),
+                },
+                allow: Rc::new(|_, _| {}),
+            }
+        )));
+
+        assert!(!backdrop_dismisses(&DialogKind::Prompt(PromptSpec {
+            title: "Prompt".into(),
+            label: "Name".into(),
+            initial: String::new(),
+            confirm_label: "OK".into(),
+            allow_empty: false,
+            then: Rc::new(|_, _, _| {}),
+        })));
+
+        assert!(!backdrop_dismisses(&DialogKind::Editor(EditTarget::New {
+            group_id: None,
+            prefill: None,
+        })));
+        assert!(!backdrop_dismisses(&DialogKind::ImportExport));
+        assert!(!backdrop_dismisses(&DialogKind::SecretsManager));
     }
 }

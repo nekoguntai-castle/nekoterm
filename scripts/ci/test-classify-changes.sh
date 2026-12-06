@@ -77,7 +77,7 @@ check_case "empty input -> all true" "ALL" ""
 check_case "blank lines only -> all true" "ALL" $'\n   \n\r\n'
 check_case "doc-only" "NONE" $'docs/testing.md\ndocs/features/updates.md\nREADME.md\nCLAUDE.md\n'
 check_case "CHANGES.md" "$UI_SET" $'CHANGES.md\n'
-check_case "crate and third_party README/NEKOTERM" "NONE" $'crates/nekoterm-core/README.md\ncrates/nekoterm-setup/README.md\ncrates/nekoterm-store/README.md\ncrates/nekoterm-report/README.md\ncrates/nekoterm-term-core/README.md\ncrates/nekoterm-ipc/README.md\nthird_party/alacritty_terminal/NEKOTERM.md\nthird_party/russh/NEKOTERM.md\n'
+check_case "crate and third_party README/NEKOTERM" "NONE" $'crates/nekoterm-core/README.md\ncrates/nekoterm-setup/README.md\ncrates/nekoterm-store/README.md\ncrates/nekoterm-report/README.md\ncrates/nekoterm-term-core/README.md\ncrates/nekoterm-ipc/README.md\ncrates/nekoterm-ui/README.md\nthird_party/alacritty_terminal/NEKOTERM.md\nthird_party/russh/NEKOTERM.md\n'
 check_case "LICENSE" "$UI_SET" $'LICENSE\n'
 check_case "THIRD-PARTY-RUST.txt" "$UI_SET" $'packaging/windows/licenses/THIRD-PARTY-RUST.txt\n'
 check_case "Windows-only, .github, dotconfig, desktop" "NONE" $'scripts/windows/release.ps1\nscripts/ci/pins.ps1\nscripts/ci/conpty-nupkg.sha256\nscripts/ci/minisign.sha256\n.github/workflows/release.yml\n.gitignore\n.gitattributes\n.editorconfig\npackaging/windows/install.ps1\npackaging/windows/README.txt\npackaging/windows/licenses/ConPTY-MIT-LICENSE.txt\npackaging/windows/licenses/spdx/MIT.txt\nassets/nekoterm-url-handler.desktop\n'
@@ -96,6 +96,7 @@ check_case "ssh fixture" "need_gui_bin,docker,e2e_ssh1,e2e_ssh2,e2e_mixed" $'cra
 check_case "nekoterm-store (including space in path)" "$UI_SET" $'crates/nekoterm-store/src/store.rs\ncrates/nekoterm-store/tests/fixtures/Gruvbox Dark.itermcolors\n'
 check_case "nekoterm-store test support helper" "lint,rust_test,need_gui_bin,cross_windows,e2e_gui" $'crates/nekoterm-store/tests/support/fake_secret_service.py\n'
 check_case "update_fixture test binary" "lint,rust_test,need_gui_bin,cross_windows,e2e_gui" $'crates/nekoterm-core/tests/update_fixture.rs\n'
+check_case "crates/nekoterm-ui" "$UI_SET" $'crates/nekoterm-ui/src/ui/widgets.rs\n'
 check_case "crates/nekoterm" "$UI_SET" $'crates/nekoterm/src/app.rs\n'
 check_case "nekoterm update UI" "lint,rust_test,need_gui_bin,cross_windows,e2e_gui" $'crates/nekoterm/src/update/dialog.rs\ncrates/nekoterm/src/bin/nekoterm-update-fixture.rs\n'
 check_case "nekoterm streams/telnet/serial UI" "lint,rust_test,need_gui_bin,cross_windows,e2e_gui,e2e_mixed" $'crates/nekoterm/src/streams/view.rs\ncrates/nekoterm/src/telnet_view.rs\ncrates/nekoterm/src/serial_view.rs\n'
@@ -153,6 +154,10 @@ check_case "e2e-paths.sh + Cargo.lock -> all true" "ALL" $'scripts/e2e-paths.sh\
 # Event policy mode tests (CI_APPLY_EVENT_POLICY=1).
 check_policy_case "policy: PR + doc-only" "pull_request" "refs/pull/1/merge" \
   "NONE" $'docs/testing.md\n'
+
+check_policy_case "policy: PR + nekoterm-ui file -> run all e2e" "pull_request" "refs/pull/1/merge" \
+  "lint,rust_test,need_gui_bin,cross_windows,selftest,e2e_gui,e2e_ssh1,e2e_ssh2,e2e_mixed,run_e2e,need_gui_artifact" \
+  $'crates/nekoterm-ui/src/ui/widgets.rs\n'
 
 check_policy_case "policy: PR + UI file -> run all e2e" "pull_request" "refs/pull/1/merge" \
   "lint,rust_test,need_gui_bin,cross_windows,selftest,e2e_gui,e2e_ssh1,e2e_ssh2,e2e_mixed,run_e2e,need_gui_artifact" \

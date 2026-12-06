@@ -301,6 +301,9 @@ pub fn ensure_runtime(cx: &mut App) {
     cx.set_global(ProfilesGlobal(rt.profiles.clone()));
     cx.set_global(KeymapGlobal(rt.keymap.clone()));
     cx.set_global(crate::sync_auto::SyncAutoGlobal::default());
+    crate::ui::focus::FocusHost::register(cx, crate::view_window::is_view_window, |cx| {
+        active_root(cx).map(|(id, _, _)| id)
+    });
     cx.set_global(rt);
 }
 

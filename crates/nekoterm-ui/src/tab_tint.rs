@@ -5,12 +5,10 @@
 //! has for the sidebar), then the profile's `ui.tab_tint`, then the global value, then none. A
 //! value that is not a colour is skipped and the next one decides.
 
-#[cfg(test)]
-use crate::appearance::Layers;
 use crate::ui::palette::{self, Palette};
 use nekoterm_store::Color;
 #[cfg(test)]
-use nekoterm_store::profiles::{Profile, resolve};
+use nekoterm_store::profiles::{Profile, Values, resolve};
 use nekoterm_store::settings::AppSettings;
 
 pub const KEY: &str = "ui.tab_tint";
@@ -34,13 +32,6 @@ pub fn pick(bookmark_color: Option<&str>, setting: Option<&str>) -> Option<Color
     bookmark_color
         .and_then(parse)
         .or_else(|| setting.and_then(parse))
-}
-
-/// The tint of a tab opened with these layers.
-#[cfg(test)]
-pub fn for_layers(s: &AppSettings, profile: Option<&Profile>, l: &Layers) -> Option<Color> {
-    let r = resolve(s, profile, &l.overrides);
-    for_resolved(l.tint.as_deref(), &r.values)
 }
 
 /// The tint when the settings are already resolved (`resolved`: the result of `resolve(..).values`
@@ -121,36 +112,36 @@ mod tests {
     fn layers_resolve_through_the_profile() {
         let s = AppSettings::default();
         let p = profile(json!({"ui.tab_tint": "#cc0000"}));
-        let none = Layers::default();
-        assert_eq!(for_layers(&s, None, &none), None);
+        let tint_for = |profile: Option<&Profile>, overrides: &Values, tint: Option<&str>| {
+            let r = resolve(&s, profile, overrides);
+            for_resolved(tint, &r.values)
+        };
+        let none = Values::default();
+        assert_eq!(tint_for(None, &none, None), None);
         assert_eq!(
-            for_layers(&s, Some(&p), &none),
+            tint_for(Some(&p), &none, None),
             Some(Color::new(0xcc, 0, 0))
         );
-        let own = Layers {
-            tint: Some("#0000ff".into()),
-            ..Layers::default()
-        };
-        assert_eq!(for_layers(&s, Some(&p), &own), Some(Color::new(0, 0, 0xff)));
+        assert_eq!(
+            tint_for(Some(&p), &none, Some("#0000ff")),
+            Some(Color::new(0, 0, 0xff))
+        );
         // A profile value that is not a colour: ignored, no tint.
         let bad = profile(json!({"ui.tab_tint": "red"}));
-        assert_eq!(for_layers(&s, Some(&bad), &none), None);
+        assert_eq!(tint_for(Some(&bad), &none, None), None);
     }
 
     #[test]
     fn an_already_resolved_tab_gives_the_same_tint() {
         let s = AppSettings::default();
         let p = profile(json!({"ui.tab_tint": "#cc0000"}));
-        let own = Layers {
-            tint: Some("#0000ff".into()),
-            ..Layers::default()
-        };
-        for l in [Layers::default(), own] {
-            let r = resolve(&s, Some(&p), &l.overrides).values;
-            assert_eq!(
-                for_resolved(l.tint.as_deref(), &r),
-                for_layers(&s, Some(&p), &l)
-            );
+        let overrides = Values::default();
+        for tint in [None, Some("#0000ff")] {
+            let r = resolve(&s, Some(&p), &overrides).values;
+            let expected = tint
+                .and_then(parse)
+                .or_else(|| p.values.get(KEY).and_then(|v| v.as_str()).and_then(parse));
+            assert_eq!(for_resolved(tint, &r), expected);
         }
     }
 

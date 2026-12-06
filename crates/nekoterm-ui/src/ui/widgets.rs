@@ -11,20 +11,21 @@ use gpui::{
 };
 use std::rc::Rc;
 
-// Layout probes for the Settings sweep test (`settings_ui/layout_sweep.rs`). A selector is only
-// built inside the `debug_selector` closure, which gpui runs in test builds alone, so a release
-// build allocates nothing. Each form row and segmented control gets a number from a per-thread
-// counter; the parts of one row share it. The test resets the counter before every draw.
+// Layout probes for the Settings sweep test (`settings_ui/layout_sweep.rs`). Compiled only when
+// the `layout-probe` feature is active (enabled via `nekoterm`'s non-Windows dev-dependencies),
+// and recording text only after `reset_probe_numbers()` has bumped `PROBE_EPOCH` so production
+// and `--all-targets` builds never accumulate unbounded TLS state.
+#[cfg(feature = "layout-probe")]
 thread_local! {
     static PROBE_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PROBE_SEGMENTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PROBE_EPOCH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// What the test needs to name a row or control in a message: (kind, number, text).
-    #[cfg(test)]
     static PROBE_TEXT: std::cell::RefCell<Vec<(&'static str, usize, String)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The number of the item being built: taken from `counter` by the first part that asks.
+#[cfg(feature = "layout-probe")]
 fn probe_number(
     counter: &'static std::thread::LocalKey<std::cell::Cell<usize>>,
     mine: &std::cell::Cell<Option<usize>>,
@@ -42,13 +43,16 @@ fn probe_number(
 
 /// Which draw the numbers belong to: a name from an earlier draw never matches a later one
 /// (gpui keeps the bounds of names a frame no longer has).
-pub(crate) fn probe_epoch() -> usize {
+#[cfg(feature = "layout-probe")]
+#[doc(hidden)]
+pub fn probe_epoch() -> usize {
     PROBE_EPOCH.with(|c| c.get())
 }
 
 /// Start numbering again from 0 (the test calls it before each draw).
-#[cfg(test)]
-pub(crate) fn reset_probe_numbers() {
+#[cfg(feature = "layout-probe")]
+#[doc(hidden)]
+pub fn reset_probe_numbers() {
     PROBE_ROWS.with(|c| c.set(0));
     PROBE_SEGMENTED.with(|c| c.set(0));
     PROBE_EPOCH.with(|c| c.set(c.get() + 1));
@@ -56,14 +60,18 @@ pub(crate) fn reset_probe_numbers() {
 }
 
 /// Remember the text (label or id) of probe `n` of `kind`.
-#[cfg(test)]
+#[cfg(feature = "layout-probe")]
 fn note_probe_text(kind: &'static str, n: usize, text: String) {
+    if probe_epoch() == 0 {
+        return;
+    }
     PROBE_TEXT.with(|t| t.borrow_mut().push((kind, n, text)));
 }
 
 /// The label of form row `n` or the id of segmented control `n` of the last draw.
-#[cfg(test)]
-pub(crate) fn probe_text(kind: &'static str, n: usize) -> Option<String> {
+#[cfg(feature = "layout-probe")]
+#[doc(hidden)]
+pub fn probe_text(kind: &'static str, n: usize) -> Option<String> {
     PROBE_TEXT.with(|t| {
         t.borrow()
             .iter()
@@ -74,8 +82,9 @@ pub(crate) fn probe_text(kind: &'static str, n: usize) -> Option<String> {
 }
 
 /// How many form rows and segmented controls were built since the last reset.
-#[cfg(test)]
-pub(crate) fn probe_counts() -> (usize, usize) {
+#[cfg(feature = "layout-probe")]
+#[doc(hidden)]
+pub fn probe_counts() -> (usize, usize) {
     (
         PROBE_ROWS.with(|c| c.get()),
         PROBE_SEGMENTED.with(|c| c.get()),
@@ -491,21 +500,19 @@ pub fn segmented(id: impl Into<ElementId>, p: &Palette, segments: Vec<Seg>) -> S
     for (i, s) in segments.into_iter().enumerate() {
         boxed = boxed.child(s.build(grouped.then(|| (i, picks.clone()))));
     }
-    let mine = std::cell::Cell::new(None);
     let id: ElementId = id.into();
+    #[cfg(feature = "layout-probe")]
     let probe_id = id.clone();
-    div()
-        .id(id)
-        .flex()
-        .flex_row()
-        .debug_selector(|| {
-            let n = probe_number(&PROBE_SEGMENTED, &mine);
-            let _ = &probe_id;
-            #[cfg(test)]
-            note_probe_text("segmented", n, probe_id.to_string());
-            format!("segmented-wrap-{}-{n}", probe_epoch())
-        })
-        .child(boxed)
+    #[cfg(feature = "layout-probe")]
+    let mine = std::cell::Cell::new(None);
+    let wrap = div().id(id).flex().flex_row();
+    #[cfg(feature = "layout-probe")]
+    let wrap = wrap.debug_selector(|| {
+        let n = probe_number(&PROBE_SEGMENTED, &mine);
+        note_probe_text("segmented", n, probe_id.to_string());
+        format!("segmented-wrap-{}-{n}", probe_epoch())
+    });
+    wrap.child(boxed)
 }
 
 /// [`segmented`] for a flex row: it keeps the width of its segments and never shrinks or wraps
@@ -662,7 +669,9 @@ fn build_form_row(
     p: &Palette,
     stacked: bool,
 ) -> Div {
+    #[cfg(feature = "layout-probe")]
     let mine = std::cell::Cell::new(None);
+    #[cfg(feature = "layout-probe")]
     let probe = |part: &str| {
         format!(
             "form-{part}-{}-{}",
@@ -676,37 +685,32 @@ fn build_form_row(
     } else {
         left.w(px(LABEL_COLUMN))
     };
-    let mut left = left.debug_selector(|| probe("left")).child(
-        div()
-            .text_size(px(13.0))
-            .text_color(hsla(p.text))
-            .debug_selector(|| {
-                let name = probe("label");
-                #[cfg(test)]
-                note_probe_text("row", probe_number(&PROBE_ROWS, &mine), label.to_string());
-                name
-            })
-            .child(label),
-    );
-    if let Some(h) = hint {
-        left = left.child(
-            div()
-                .text_size(px(11.0))
-                .text_color(hsla(p.text_dim))
-                .debug_selector(|| probe("hint"))
-                .child(h),
-        );
+    #[cfg(feature = "layout-probe")]
+    {
+        left = left.debug_selector(|| probe("left"));
     }
-    let row = div()
-        .flex()
-        .gap(px(12.0))
-        .py(px(4.0))
-        .debug_selector(|| probe("row"))
-        .child(left);
-    let control = div()
-        .min_w(px(0.0))
-        .debug_selector(|| probe("control"))
-        .child(control);
+    let label_el = div().text_size(px(13.0)).text_color(hsla(p.text));
+    #[cfg(feature = "layout-probe")]
+    let label_el = label_el.debug_selector(|| {
+        let name = probe("label");
+        note_probe_text("row", probe_number(&PROBE_ROWS, &mine), label.to_string());
+        name
+    });
+    left = left.child(label_el.child(label));
+    if let Some(h) = hint {
+        let hint_el = div().text_size(px(11.0)).text_color(hsla(p.text_dim));
+        #[cfg(feature = "layout-probe")]
+        let hint_el = hint_el.debug_selector(|| probe("hint"));
+        left = left.child(hint_el.child(h));
+    }
+    let row = div().flex().gap(px(12.0)).py(px(4.0));
+    #[cfg(feature = "layout-probe")]
+    let row = row.debug_selector(|| probe("row"));
+    let row = row.child(left);
+    let control_wrap = div().min_w(px(0.0));
+    #[cfg(feature = "layout-probe")]
+    let control_wrap = control_wrap.debug_selector(|| probe("control"));
+    let control = control_wrap.child(control);
     let row = if stacked {
         row.flex_col()
             .gap(px(2.0))

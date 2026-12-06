@@ -282,6 +282,7 @@ while IFS= read -r f || [ -n "$f" ]; do
     # UI, store, terminal-core crate, terminal emulator, and embedded licence/changelog texts.
     crates/nekoterm-store/* \
     | crates/nekoterm-term-core/* \
+    | crates/nekoterm-ui/* \
     | crates/nekoterm/* \
     | third_party/alacritty_terminal/* \
     | CHANGES.md \

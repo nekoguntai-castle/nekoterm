@@ -11,7 +11,8 @@ use crate::streams::plan::StreamKind;
 use crate::toolbar_editor::{ToolbarEditor, ToolbarEditorEvent};
 use crate::ui::menu::{ContextMenu, MenuEvent, MenuItem};
 use crate::ui::toolbar::{
-    TOOLBAR_HEIGHT, ToolbarHooks, ToolbarLiveState, build_dropdown_menu, render_toolbar,
+    TOOLBAR_HEIGHT, ToolbarHooks, ToolbarLiveState, ToolbarLogState, build_dropdown_menu,
+    render_toolbar,
 };
 use nekoterm_store::quick_commands::{content_fingerprint, has_line_break};
 use nekoterm_store::toolbar::{
@@ -142,8 +143,12 @@ impl Root {
             .ws
             .active_pane()
             .and_then(|(_, p)| p.view.terminal(cx))
-            .map(|t| t.read(cx).log_status())
-            .unwrap_or(LogStatus::Off);
+            .map(|t| match t.read(cx).log_status() {
+                LogStatus::Off => ToolbarLogState::Off,
+                LogStatus::Logging(_) => ToolbarLogState::Logging,
+                LogStatus::Failed(_, why) => ToolbarLogState::Failed(why),
+            })
+            .unwrap_or(ToolbarLogState::Off);
         let log_stopped = self.ws.active_pane().is_some_and(|(_, p)| {
             p.view.terminal(cx).is_some() && p.log.excluded(&self.settings.session_log)
         });

@@ -29,6 +29,7 @@ nekoterm-ipc = { path = "../nekoterm-ipc" }
 nekoterm-report = { path = "../nekoterm-report" }
 nekoterm-store = { path = "../nekoterm-store" }
 nekoterm-term-core = { path = "../nekoterm-term-core" }
+nekoterm-ui = { path = "../nekoterm-ui" }
 alacritty_terminal = "=0.26.0"
 url = "2"
 # gpui's default `windows-manifest` feature embeds its own RT_MANIFEST #1, which collides with ours
@@ -43,7 +44,6 @@ serde_json = "1.0.154"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1.54.1", features = ["sync", "time"] }
 unicode-width = "0.2"
-unicode-segmentation = "1"
 # Keyed hashes (binding_trust.rs, files/edit.rs).
 hmac = "0.13"
 sha2 = "0.11"
@@ -62,6 +62,7 @@ tokio = { version = "1.54.1", features = ["rt", "macros", "process", "io-util"] 
 # cargo-xwin (scripts/ci/cross-windows.sh), so these tests run on Linux and macOS only.
 [target.'cfg(not(windows))'.dev-dependencies]
 gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "wayland", "x11", "test-support"] }
+nekoterm-ui = { path = "../nekoterm-ui", features = ["layout-probe"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"

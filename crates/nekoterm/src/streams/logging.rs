@@ -311,8 +311,7 @@ pub const CAST_BADGE: &str = "\u{25cf} CAST";
 pub const STOPPED_BADGE: &str = "\u{25cb} LOG OFF";
 
 /// Tooltip and toolbar text for that state.
-pub const STOPPED_HINT: &str =
-    "Logging was stopped for this tab, so nothing is recorded. Click to start logging it again.";
+pub use crate::ui::toolbar::LOG_STOPPED_HINT as STOPPED_HINT;
 
 /// What a tab's log is doing, read from the live log handle (the one source of truth for the
 /// indicators): there is no copy of this to go stale.

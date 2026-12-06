@@ -484,6 +484,29 @@ pub fn gate_host<K: Copy>(
     }
 }
 
+/// Host callbacks connecting [`WindowGates`] and `gate_owner` to the application's
+/// view-window and active-root registry without depending on the `nekoterm` binary crate.
+#[derive(Clone, Copy)]
+pub struct FocusHost {
+    pub is_view_window: fn(gpui::WindowId, &App) -> bool,
+    pub active_root: fn(&App) -> Option<gpui::WindowId>,
+}
+
+impl gpui::Global for FocusHost {}
+
+impl FocusHost {
+    pub fn register(
+        cx: &mut App,
+        is_view_window: fn(gpui::WindowId, &App) -> bool,
+        active_root: fn(&App) -> Option<gpui::WindowId>,
+    ) {
+        cx.set_global(Self {
+            is_view_window,
+            active_root,
+        });
+    }
+}
+
 /// The gates of every window of the app.
 #[derive(Default)]
 pub struct WindowGates(Gates<gpui::WindowId, FocusHandle>);
@@ -514,10 +537,11 @@ impl WindowGates {
     pub fn question_must_wait(host: Option<gpui::WindowId>, cx: &App) -> bool {
         // A view in its own window draws itself there and records that window as its host (it has
         // no gate): what holds it back is the terminal window it is drawn for.
+        let focus_host = cx.try_global::<FocusHost>().copied();
         let host = gate_host(
             host,
-            |h| crate::view_window::is_view_window(*h, cx),
-            || crate::window_hub::active_root(cx).map(|(id, _, _)| id),
+            |h| focus_host.is_some_and(|fh| (fh.is_view_window)(*h, cx)),
+            || focus_host.and_then(|fh| (fh.active_root)(cx)),
         );
         cx.try_global::<WindowGates>()
             .is_some_and(|g| g.0.question_must_wait(host.as_ref()))
@@ -555,12 +579,15 @@ impl KeyboardGate {
 /// never synced, so it has no gate: it follows the terminal window it is drawn for.
 fn gate_owner(window: &Window, cx: &App) -> Option<Layer> {
     let own = WindowGates::read(window, cx, |g| g.and_then(|g| g.owner));
-    if own.is_some() || !crate::view_window::is_view_window(window.window_handle().window_id(), cx)
+    let focus_host = cx.try_global::<FocusHost>().copied();
+    if own.is_some()
+        || !focus_host.is_some_and(|fh| (fh.is_view_window)(window.window_handle().window_id(), cx))
     {
         return own;
     }
-    let root = crate::window_hub::active_root(cx)
-        .and_then(|(id, _, _)| WindowGates::read_id(id, cx, |g| g.and_then(|g| g.owner)));
+    let root = focus_host
+        .and_then(|fh| (fh.active_root)(cx))
+        .and_then(|id| WindowGates::read_id(id, cx, |g| g.and_then(|g| g.owner)));
     view_window_owner(root)
 }
 

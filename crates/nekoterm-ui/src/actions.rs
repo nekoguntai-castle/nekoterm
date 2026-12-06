@@ -3010,6 +3010,19 @@ impl Keymap {
     }
 }
 
+/// A tooltip: the label, with the shortcut after it when the action has one.
+pub fn tip(label: &str, keys: Option<&str>) -> String {
+    match keys {
+        Some(k) if !k.is_empty() => format!("{label} ({k})"),
+        _ => label.to_string(),
+    }
+}
+
+/// The tooltip of an action: its label and the first key bound to it in this keymap.
+pub fn action_tip(km: &Keymap, label: &str, a: &Action) -> String {
+    tip(label, km.label(a).as_deref())
+}
+
 fn is_function_key(k: &str) -> bool {
     k.len() >= 2 && k.starts_with('f') && k[1..].chars().all(|c| c.is_ascii_digit())
 }
