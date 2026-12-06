@@ -1262,6 +1262,11 @@ pub struct Root {
     pending_ledger_resumes: PendingLedgerResumes,
     /// True once this window has started closing (non-last window close or app-wide quit).
     closing_window: bool,
+    /// True after initial window creation/maximize/reparenting settles so `observe_window_bounds`
+    /// does not persist transient creation geometry.
+    bounds_settled: bool,
+    bounds_settle_task: Option<Task<()>>,
+    bounds_save_task: Option<Task<()>>,
     _subs: Vec<Subscription>,
     _tasks: Vec<Task<()>>,
     _sidebar_sub: Option<Subscription>,
@@ -1817,6 +1822,9 @@ impl Root {
             shell_hint_task: None,
             sync_check_gen: 0,
             closing_window: false,
+            bounds_settled: false,
+            bounds_settle_task: None,
+            bounds_save_task: None,
             _subs: Vec::new(),
             _tasks: Vec::new(),
             _sidebar_sub: None,
@@ -1906,6 +1914,7 @@ impl Root {
         root._subs
             .push(cx.observe_window_bounds(window, |this, window, cx| {
                 crate::window_hub::update_window_bounds(window, cx);
+                this.schedule_main_bounds_save(window, cx);
                 this.apply_sidebar_shown(window, cx);
                 this.resize_all(window, cx)
             }));
@@ -1978,7 +1987,57 @@ impl Root {
                 }
             }));
         root.shell_hint_task = Some(Self::start_shell_hint(cx));
+        root.bounds_settle_task = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(300))
+                .await;
+            let _ = this.update_in(cx, |root, window, cx| {
+                root.bounds_settled = true;
+                if !root.closing_window
+                    && !root.temporary
+                    && !app::is_temporary(cx)
+                    && !crate::window_hub::is_quitting(cx)
+                    && let Some(captured) = crate::main_bounds::capture_window(window)
+                {
+                    crate::window_hub::cache_live_main_bounds(root.window_id, captured, cx);
+                }
+            });
+        }));
         root
+    }
+
+    pub(crate) fn bounds_settled(&self) -> bool {
+        self.bounds_settled
+    }
+
+    fn schedule_main_bounds_save(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.bounds_settled
+            || self.closing_window
+            || self.temporary
+            || app::is_temporary(cx)
+            || crate::window_hub::is_quitting(cx)
+        {
+            return;
+        }
+        let Some(captured) = crate::main_bounds::capture_window(window) else {
+            return;
+        };
+        crate::window_hub::cache_live_main_bounds(self.window_id, captured, cx);
+        self.bounds_save_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(600))
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                if root.closing_window
+                    || root.temporary
+                    || app::is_temporary(cx)
+                    || crate::window_hub::is_quitting(cx)
+                {
+                    return;
+                }
+                crate::window_hub::save_main_bounds_debounced(captured, cx);
+            });
+        }));
     }
 
     /// The checks of the one-time shell integration hint (`shell_hint`): the first one a while
@@ -5966,9 +6025,11 @@ impl Root {
             return;
         }
         self.closing_window = true;
+        self.bounds_save_task = None;
         self.active_menu = None;
         self.tab_drag_hover = None;
         self.active_tab_drag = None;
+        crate::window_hub::save_window_main_bounds_now(window, self.bounds_settled, cx);
         let waits = self.begin_window_shutdown(cx);
         crate::window_hub::add_cleanups(waits, cx);
         // Before the OS window goes: on Windows it would take the view windows it owns with it.
