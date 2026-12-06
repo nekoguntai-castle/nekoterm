@@ -110,28 +110,57 @@ impl VerifiedFile {
     }
 }
 
-/// Remove a file, retrying briefly on Windows when an antivirus scanner temporarily holds a
-/// sharing lock (`ERROR_SHARING_VIOLATION` / os error 32).
-fn remove_file_retry(path: &Path) {
+fn is_transient_delete_err(e: &std::io::Error) -> bool {
     #[cfg(windows)]
     {
-        for attempt in 0..6u8 {
-            match std::fs::remove_file(path) {
-                Ok(()) => return,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-                Err(e) if e.raw_os_error() == Some(32) && attempt < 5 => {
-                    std::thread::sleep(std::time::Duration::from_millis(
-                        25 * u64::from(attempt + 1),
-                    ));
-                }
-                Err(_) => return,
-            }
-        }
+        matches!(e.raw_os_error(), Some(5) | Some(32))
+            || e.kind() == std::io::ErrorKind::PermissionDenied
     }
     #[cfg(not(windows))]
     {
-        let _ = std::fs::remove_file(path);
+        let _ = e;
+        false
     }
+}
+
+fn retry_remove_with(
+    mut op: impl FnMut() -> std::io::Result<()>,
+    is_transient: impl Fn(&std::io::Error) -> bool,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> std::io::Result<()> {
+    for attempt in 0..8u8 {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if is_transient(&e) && attempt < 7 => {
+                sleep(std::time::Duration::from_millis(
+                    25 * u64::from(attempt + 1),
+                ));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Remove a file, retrying briefly on Windows when an antivirus scanner or exiting installer
+/// temporarily holds a sharing/access lock (`ERROR_SHARING_VIOLATION` / `ERROR_ACCESS_DENIED`).
+fn remove_file_retry(path: &Path) {
+    let _ = retry_remove_with(
+        || std::fs::remove_file(path),
+        is_transient_delete_err,
+        std::thread::sleep,
+    );
+}
+
+/// Remove a file or a link (to a file or to a directory) without following it, retrying briefly on
+/// transient Windows locks.
+fn remove_entry_retry(p: &Path) -> std::io::Result<()> {
+    retry_remove_with(
+        || remove_entry_itself(p),
+        is_transient_delete_err,
+        std::thread::sleep,
+    )
 }
 
 /// The `updates` directory as a real directory this app made. If something else is under that
@@ -159,10 +188,16 @@ fn remove_entry_itself(p: &Path) -> std::io::Result<()> {
 /// entry itself is removed and nothing it points to is touched. Links inside are removed, never
 /// followed.
 pub fn clean_updates_dir(dir: &Path) {
+    clean_updates_dir_except(dir, &[]);
+}
+
+/// Like [`clean_updates_dir`], but skips any top-level entry listed in `keep` (e.g., an active
+/// `.part` download).
+fn clean_updates_dir_except(dir: &Path, keep: &[&Path]) {
     match std::fs::symlink_metadata(dir) {
         Ok(m) if m.file_type().is_dir() => {}
         Ok(_) => {
-            let _ = remove_entry_itself(dir);
+            let _ = remove_entry_retry(dir);
             return;
         }
         Err(_) => return,
@@ -172,11 +207,22 @@ pub fn clean_updates_dir(dir: &Path) {
     };
     for e in rd.flatten() {
         let p = e.path();
+        let entry_name = e.file_name();
+        if keep
+            .iter()
+            .any(|k| *k == p.as_path() || k.file_name().is_some_and(|n| n == entry_name))
+        {
+            continue;
+        }
         let is_real_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
         if is_real_dir {
-            let _ = std::fs::remove_dir_all(&p);
+            let _ = retry_remove_with(
+                || std::fs::remove_dir_all(&p),
+                is_transient_delete_err,
+                std::thread::sleep,
+            );
         } else {
-            let _ = remove_entry_itself(&p);
+            let _ = remove_entry_retry(&p);
         }
     }
 }
@@ -320,6 +366,11 @@ fn run(
     // 3. The final name, then the verification through a handle that stays open.
     platform::seal_file(&part)?;
     cleanup.paths.push(final_path.clone());
+    if std::fs::symlink_metadata(&final_path).is_ok() {
+        // Re-clean stale unheld files (e.g., an installer that was still exiting at boot)
+        // without touching the active `.part` file.
+        clean_updates_dir_except(dir, &[&part]);
+    }
     if std::fs::symlink_metadata(&final_path).is_ok() {
         // Cannot happen in a clean `updates` directory; never replace anything.
         cleanup.paths.retain(|p| *p != final_path);
@@ -516,5 +567,151 @@ mod tests {
         std::fs::write(d.join("x"), b"1").unwrap();
         prepare_updates_dir(&d).unwrap();
         assert!(d.join("x").is_file());
+    }
+
+    #[test]
+    fn retry_remove_retries_transient_errors_and_stops_bounded() {
+        let mut attempts = 0u8;
+        let mut sleeps = Vec::new();
+        let res = retry_remove_with(
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+                } else {
+                    Ok(())
+                }
+            },
+            |e| e.kind() == std::io::ErrorKind::PermissionDenied,
+            |d| sleeps.push(d),
+        );
+        assert!(res.is_ok());
+        assert_eq!(attempts, 3);
+        assert_eq!(sleeps.len(), 2);
+
+        // Permanently locked fails after bounded retries without spinning indefinitely.
+        let mut attempts = 0u8;
+        let mut sleeps = Vec::new();
+        let res = retry_remove_with(
+            || {
+                attempts += 1;
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            },
+            |e| e.kind() == std::io::ErrorKind::PermissionDenied,
+            |d| sleeps.push(d),
+        );
+        assert!(res.is_err());
+        assert_eq!(attempts, 8);
+        assert_eq!(sleeps.len(), 7);
+    }
+
+    #[test]
+    fn clean_updates_dir_except_removes_stale_files_and_keeps_active_part() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path().join("updates");
+        std::fs::create_dir_all(&d).unwrap();
+        let part = d.join("NekoTerm-Setup-0.2.0.exe.1-0.part");
+        let stale_final = d.join("NekoTerm-Setup-0.2.0.exe");
+        let stale_part = d.join("NekoTerm-Setup-0.2.0.exe.99-0.part");
+        std::fs::write(&part, b"active-part").unwrap();
+        std::fs::write(&stale_final, b"stale-installer").unwrap();
+        std::fs::write(&stale_part, b"stale-part").unwrap();
+
+        clean_updates_dir_except(&d, &[&part]);
+        assert!(part.is_file(), "active .part must be preserved");
+        assert!(
+            !stale_final.exists(),
+            "stale final installer must be removed"
+        );
+        assert!(!stale_part.exists(), "stale .part must be removed");
+    }
+
+    #[test]
+    fn download_and_verify_cleans_stale_final_file_without_deleting_active_part() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("updates");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let pk_b64 = kp.pk.to_base64();
+        let name = "NekoTerm-Setup-0.2.0-x64.exe";
+        let version = Version::new(0, 2, 0);
+        let payload = b"fake-installer-payload-for-j1-test".to_vec();
+        let sig_comment = format!("file:{name} version:{version}");
+        let sig_box = minisign::sign(
+            None,
+            &kp.sk,
+            std::io::Cursor::new(&payload),
+            Some(sig_comment.as_str()),
+            None,
+        )
+        .unwrap();
+        let sig_bytes = sig_box.to_string().into_bytes();
+
+        // Pre-populate stale files simulating a failed previous Windows upgrade.
+        let stale_final = dir.join(name);
+        let stale_part = dir.join(format!("{name}.999-0.part"));
+        std::fs::write(&stale_final, b"leftover-installer").unwrap();
+        std::fs::write(&stale_part, b"leftover-part").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sig_for_srv = sig_bytes.clone();
+        let payload_for_srv = payload.clone();
+        let srv = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut req_buf = [0u8; 2048];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let body = if req.contains(".minisig") {
+                    &sig_for_srv
+                } else {
+                    &payload_for_srv
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(body).unwrap();
+                let _ = stream.flush();
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let cfg = Config::for_test(&base, Some(&pk_b64)).unwrap();
+        let offer = Offer {
+            version,
+            title: "0.2.0".into(),
+            notes: String::new(),
+            installer: Some(Installer {
+                name: name.into(),
+                url: format!("{base}/{name}"),
+                signature_url: format!("{base}/{name}.minisig"),
+                size: payload.len() as u64,
+                signature_size: sig_bytes.len() as u64,
+            }),
+        };
+
+        let verified = download_and_verify(
+            &cfg,
+            "0.1.0",
+            &offer,
+            &dir,
+            &Progress::new(),
+            &AtomicBool::new(false),
+        )
+        .expect("stale unheld files must not wedge download_and_verify");
+        srv.join().unwrap();
+
+        assert_eq!(verified.path(), stale_final);
+        assert_eq!(std::fs::read(verified.path()).unwrap(), payload);
+        assert!(!stale_part.exists());
     }
 }
