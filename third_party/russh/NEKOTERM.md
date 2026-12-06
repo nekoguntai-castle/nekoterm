@@ -1,7 +1,7 @@
-# russh 0.65.4 with consumption-driven window adjust
+# russh 0.66.1 with consumption-driven window adjust
 
-This is the unmodified `russh` 0.65.4 release from crates.io plus one small patch
-(`NEKOTERM.patch`, a unified diff against the release, 4 files, about 60 added lines). The
+This is the unmodified `russh` 0.66.1 release from crates.io plus one small patch
+(`NEKOTERM.patch`, a unified diff against the release, 4 files, about 65 added lines). The
 workspace `Cargo.toml` selects it with `[patch.crates-io]`.
 
 ## Why
@@ -14,7 +14,7 @@ single task that serves the whole connection. A consumer that stops reading ther
 * after 100 queued messages blocks that one task, which freezes every other channel, new channel
   opens, keystroke writes and keepalives of the connection.
 
-Upstream (Eugeny/russh, latest release 0.65.4 as of this patch) has no option for this: the
+Upstream (warp-tech/russh, latest release 0.66.1 as of this patch) has no option for this: the
 window size is a connection-wide constant and the refill is unconditional. No open issue or
 release note covers it (0.65.0 only fixed window *accounting*, #790).
 

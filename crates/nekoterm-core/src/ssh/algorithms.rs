@@ -17,6 +17,10 @@ pub struct AlgorithmNames {
 fn kex_list(legacy: bool) -> Vec<kex::Name> {
     let mut v = vec![
         kex::MLKEM768X25519_SHA256,
+        kex::SNTRUP761X25519_SHA512,
+        kex::SNTRUP761X25519_SHA512_OPENSSH,
+        kex::MLKEM768NISTP256_SHA256,
+        kex::MLKEM1024NISTP384_SHA384,
         kex::CURVE25519,
         kex::CURVE25519_PRE_RFC_8731,
         kex::ECDH_SHA2_NISTP256,
@@ -58,6 +62,8 @@ fn key_list(legacy: bool) -> Vec<Algorithm> {
         Algorithm::Rsa {
             hash: Some(HashAlg::Sha256),
         },
+        Algorithm::MlDsa44Ed25519,
+        Algorithm::MlDsa87P384,
     ];
     if legacy {
         v.extend([Algorithm::Rsa { hash: None }, Algorithm::Dsa]);
@@ -193,6 +199,36 @@ mod tests {
         let p = preferred(false, &[Algorithm::Rsa { hash: None }]);
         assert!(matches!(p.key[0], Algorithm::Rsa { .. }));
         assert!(matches!(p.key[1], Algorithm::Rsa { .. }));
+    }
+
+    #[test]
+    fn modern_offers_post_quantum_kex_and_keys() {
+        let n = names(false);
+        let pq_kex = [
+            "mlkem768x25519-sha256",
+            "sntrup761x25519-sha512",
+            "sntrup761x25519-sha512@openssh.com",
+            "mlkem768nistp256-sha256",
+            "mlkem1024nistp384-sha384",
+        ];
+        let curve_pos = n
+            .kex
+            .iter()
+            .position(|k| k == "curve25519-sha256")
+            .expect("curve25519-sha256 present");
+        for k in pq_kex {
+            let pos = n
+                .kex
+                .iter()
+                .position(|x| x == k)
+                .unwrap_or_else(|| panic!("missing PQ kex {k}"));
+            assert!(
+                pos < curve_pos,
+                "{k} should be preferred over classical curve25519"
+            );
+        }
+        assert!(n.host_key.iter().any(|k| k == "ssh-mldsa44-ed25519"));
+        assert!(n.host_key.iter().any(|k| k == "ssh-mldsa87-p384"));
     }
 
     #[test]

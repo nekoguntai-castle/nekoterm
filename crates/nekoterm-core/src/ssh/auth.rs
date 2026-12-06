@@ -625,34 +625,45 @@ async fn try_keys(
         let hashes = rsa_hashes(handle, key.algorithm(), ctx.legacy).await;
         let cert = load_cert_for(ep, &path, &key);
         let key = Arc::new(key);
-        if let Some(cert) = cert {
-            st.key_attempts += 1;
-            tried_any = true;
-            let r = net(
-                ctx,
-                "authentication",
-                handle.authenticate_openssh_cert(user.clone(), key.clone(), cert),
-            )
-            .await?
-            .map_err(SshError::from)?;
-            let (step, partial) = st.apply(r);
-            if matches!(step, Step::Success) {
-                return Ok(Outcome::Success);
-            }
-            partial_any |= partial;
-            if partial {
-                break;
-            }
-            if st.key_attempts >= MAX_KEY_ATTEMPTS || !st.offers(MethodKind::PublicKey) {
-                break;
-            }
-        }
         if hashes.is_empty() {
             st.tried.push(format!(
                 "publickey ({}: the server accepts only SHA-1 RSA signatures; legacy mode is off)",
                 path.display()
             ));
             continue;
+        }
+        if let Some(cert) = cert {
+            st.key_attempts += 1;
+            tried_any = true;
+            let mut stop = false;
+            for &hash in &hashes {
+                let r = net(
+                    ctx,
+                    "authentication",
+                    handle.authenticate_openssh_cert(
+                        user.clone(),
+                        PrivateKeyWithHashAlg::new(key.clone(), hash),
+                        cert.clone(),
+                    ),
+                )
+                .await?
+                .map_err(SshError::from)?;
+                let (step, partial) = st.apply(r);
+                if matches!(step, Step::Success) {
+                    return Ok(Outcome::Success);
+                }
+                partial_any |= partial;
+                if partial {
+                    stop = true;
+                    break;
+                }
+                if !st.offers(MethodKind::PublicKey) {
+                    break;
+                }
+            }
+            if stop || st.key_attempts >= MAX_KEY_ATTEMPTS || !st.offers(MethodKind::PublicKey) {
+                break;
+            }
         }
         st.key_attempts += 1;
         tried_any = true;

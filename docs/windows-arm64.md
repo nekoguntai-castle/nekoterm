@@ -398,9 +398,7 @@ reports 1x1 on the sideloaded console.
 
 ## russh crypto backend
 
-`nekoterm-core` selects russh with `default-features = false, features = ["flate2", "rsa", "ring", "dsa", "des"]`
-for all platforms (aws-lc does not build for Windows ARM64). `third_party/russh` is a patched copy of 0.65.4
-wired by `[patch.crates-io]`; the patch applies unchanged because only the feature set changed.
+`nekoterm-core` selects `russh` with `default-features = false` and explicit algorithm features using the `ring` crypto backend (never `aws-lc-rs`, which does not cross-build cleanly for Windows ARM64). `third_party/russh` is a patched copy of 0.66.1 wired by `[patch.crates-io]`.
 
 ## Windows-only files (owned by the Windows engineer)
 
