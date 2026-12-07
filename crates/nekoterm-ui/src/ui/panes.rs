@@ -706,6 +706,73 @@ impl<S> Workspace<S> {
         self.tabs.len() - 1
     }
 
+    /// Atomically replace an existing tab's tiled layout tree (e.g. from tmux `%layout-change`),
+    /// inserting `added_panes` and removing any old panes no longer present in `layout`.
+    /// Preserves tab id, name, active/origin pane if still present, and upholds all workspace
+    /// invariants. Returns the removed pane states, or `None` if `tab_id` is missing or `layout`
+    /// references panes belonging to another tab or missing from both the tab and `added_panes`.
+    pub fn sync_tab_layout(
+        &mut self,
+        tab_id: u64,
+        mut layout: Layout,
+        added_panes: Vec<(PaneId, S)>,
+    ) -> Option<Vec<(PaneId, S)>> {
+        let tab_idx = self.tab_index_by_id(tab_id)?;
+        layout.normalize();
+        let new_leaves = layout.leaves();
+        if new_leaves.is_empty() {
+            return None;
+        }
+        let added_ids: std::collections::HashSet<PaneId> =
+            added_panes.iter().map(|(id, _)| *id).collect();
+        // Every leaf in `layout` must be either already in this tab or newly provided in `added_panes`.
+        for &leaf in &new_leaves {
+            let in_tab = self.tabs[tab_idx].contains(leaf);
+            let is_added = added_ids.contains(&leaf);
+            if !in_tab && !is_added {
+                return None;
+            }
+            if is_added && self.panes.contains_key(&leaf) {
+                return None;
+            }
+        }
+        let new_set: std::collections::HashSet<PaneId> = new_leaves.iter().copied().collect();
+        // Every provided added pane must actually appear in `layout` so no orphan state is inserted.
+        if added_panes.iter().any(|(id, _)| !new_set.contains(id)) {
+            return None;
+        }
+        let old_panes = self.tabs[tab_idx].all_panes();
+        let mut removed = Vec::new();
+        for old in old_panes {
+            if !new_set.contains(&old)
+                && let Some(st) = self.panes.remove(&old)
+            {
+                removed.push((old, st));
+            }
+        }
+        for (id, st) in added_panes {
+            self.panes.insert(id, st);
+        }
+        let first = layout.first_leaf();
+        let tab = &mut self.tabs[tab_idx];
+        tab.floating.clear();
+        tab.layout = Some(layout);
+        if !new_set.contains(&tab.origin) {
+            tab.origin = first;
+        }
+        if !new_set.contains(&tab.active) {
+            tab.active = first;
+        }
+        if tab
+            .zoomed
+            .is_some_and(|z| !new_set.contains(&z) || new_leaves.len() < 2)
+        {
+            tab.zoomed = None;
+        }
+        self.debug_check();
+        Some(removed)
+    }
+
     /// Replace `old` in its tab's layout tree or floating layer with `new` and `state` in place
     /// (preserving all split axes, ratios, floating rect, tab name and tab id). Returns the removed
     /// state and tab index.
@@ -3460,6 +3527,51 @@ mod tests {
         ws.refresh_titles();
         assert_eq!(ws.tabs[0].title, "beta");
         assert_eq!(ws.tabs[1].title, "alpha");
+        ws.check().expect("consistent");
+    }
+
+    #[test]
+    fn sync_tab_layout_replaces_tree_atomically_and_maintains_invariants() {
+        let p = ids(4);
+        let mut ws: Workspace<Fake> = Workspace::default();
+        ws.push_tab(1, "win".into(), p[0], fake("p0"));
+
+        // Grow from 1 pane to 3 panes (p0 kept, p1 and p2 added).
+        let layout_3 = Layout::Split {
+            axis: Axis::Horizontal,
+            children: vec![
+                (Layout::Leaf(p[0]), 0.5),
+                (
+                    Layout::Split {
+                        axis: Axis::Vertical,
+                        children: vec![(Layout::Leaf(p[1]), 0.5), (Layout::Leaf(p[2]), 0.5)],
+                    },
+                    0.5,
+                ),
+            ],
+        };
+        let removed = ws
+            .sync_tab_layout(1, layout_3, vec![(p[1], fake("p1")), (p[2], fake("p2"))])
+            .expect("sync 1->3");
+        assert!(removed.is_empty());
+        assert_eq!(ws.tabs[0].tiled_leaves(), vec![p[0], p[1], p[2]]);
+        ws.check().expect("consistent");
+
+        // Replace p0 and p2 with p3 (p1 survives, p0 and p2 removed).
+        ws.activate_pane(p[0]);
+        let layout_2 = Layout::Split {
+            axis: Axis::Vertical,
+            children: vec![(Layout::Leaf(p[1]), 0.4), (Layout::Leaf(p[3]), 0.6)],
+        };
+        let removed = ws
+            .sync_tab_layout(1, layout_2, vec![(p[3], fake("p3"))])
+            .expect("sync 3->2");
+        let removed_ids: Vec<PaneId> = removed.into_iter().map(|(id, _)| id).collect();
+        assert_eq!(removed_ids, vec![p[0], p[2]]);
+        assert_eq!(ws.tabs[0].tiled_leaves(), vec![p[1], p[3]]);
+        assert_eq!(ws.tabs[0].active, p[1]);
+        assert!(ws.pane(p[0]).is_none());
+        assert!(ws.pane(p[2]).is_none());
         ws.check().expect("consistent");
     }
 }

@@ -962,6 +962,7 @@ mod visual_tests {
             kind_icon: None,
             attention: false,
             zoomed: false,
+            tmux: false,
             activity: Default::default(),
             tint: None,
             mark: crate::tab_mark::Mark::NONE,

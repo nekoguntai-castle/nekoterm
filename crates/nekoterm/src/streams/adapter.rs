@@ -440,10 +440,10 @@ impl TmuxStreamGate {
             TransferEvent::Finished { .. }
             | TransferEvent::Failed(_)
             | TransferEvent::Cancelled { .. }
-            | TransferEvent::OfferExpired => {
-                if self.inband_active == Some(id) {
-                    self.inband_active = None;
-                }
+            | TransferEvent::OfferExpired
+                if self.inband_active == Some(id) =>
+            {
+                self.inband_active = None;
             }
             _ => {}
         }
