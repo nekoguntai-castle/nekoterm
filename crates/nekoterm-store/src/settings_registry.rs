@@ -173,7 +173,16 @@ impl SettingInfo {
             Kind::Bool => value.is_boolean(),
             Kind::Int { min, max } => value.as_i64().is_some_and(|i| (min..=max).contains(&i)),
             Kind::Float { min, max } => value.as_f64().is_some_and(|f| (min..=max).contains(&f)),
-            Kind::Text => value.is_string(),
+            Kind::Text => value.as_str().is_some_and(|s| {
+                if matches!(
+                    self.key,
+                    "ui.discovery_aws_profile" | "ui.discovery_aws_region"
+                ) {
+                    check_aws_identifier_or_empty(s)
+                } else {
+                    true
+                }
+            }),
             Kind::Choice(choices) => value
                 .as_str()
                 .is_some_and(|s| choices.iter().any(|c| c.value == s)),
@@ -846,6 +855,16 @@ const PROD_SHIELD_BROADCAST_GUARDS: &[Choice] = &[
     },
 ];
 
+/// Validate `ui.discovery_aws_profile` / `ui.discovery_aws_region`: empty (default) or
+/// `^[A-Za-z0-9._-]{1,64}$` with no leading `-`.
+fn check_aws_identifier_or_empty(s: &str) -> bool {
+    s.is_empty()
+        || (s.len() <= 64
+            && !s.starts_with('-')
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
+}
+
 /// Validate `ui.prod_shield_custom_rules`: at most 64 non-empty strings, each at most 200
 /// characters with no control characters.
 fn check_prod_shield_custom_rules(value: &Value) -> bool {
@@ -1269,6 +1288,60 @@ static REGISTRY: &[SettingInfo] = &[
     )
     .portable()
     .keywords(&["ssh", "mux", "multiplex", "share", "pool", "reuse", "sftp", "2fa"]),
+    row(
+        "ui.discovery_tailscale",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(true)),
+        Some(Page::Connections),
+        "Discover Tailscale peers",
+        "Query the local Tailscale CLI when opening the Discover hosts dialog. Machine-local",
+    )
+    .keywords(&["discover", "discovery", "hosts", "tailscale", "vpn", "mesh", "tailnet"]),
+    row(
+        "ui.discovery_local_vms",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(true)),
+        Some(Page::Connections),
+        "Discover local VMs (WSL, Multipass, Lima)",
+        "Query installed local virtual machine tools when opening the Discover hosts dialog. Machine-local",
+    )
+    .keywords(&["discover", "discovery", "hosts", "vm", "wsl", "multipass", "lima", "virtual"]),
+    row(
+        "ui.discovery_aws_ec2",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(false)),
+        Some(Page::Connections),
+        "Discover AWS EC2 instances (opt-in)",
+        "Run aws ec2 describe-instances when opening the Discover hosts dialog. Off by default; machine-local and never imported",
+    )
+    .keywords(&["discover", "discovery", "hosts", "aws", "ec2", "cloud", "amazon"]),
+    row(
+        "ui.discovery_aws_ssm",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(false)),
+        Some(Page::Connections),
+        "Discover AWS SSM managed instances (opt-in)",
+        "Run aws ssm describe-instance-information when opening the Discover hosts dialog. Off by default; machine-local and never imported",
+    )
+    .keywords(&["discover", "discovery", "hosts", "aws", "ssm", "session manager", "cloud"]),
+    row(
+        "ui.discovery_aws_profile",
+        Kind::Text,
+        DefaultValue::Absent(&DefaultValue::Text("")),
+        Some(Page::Connections),
+        "AWS CLI profile",
+        "Optional --profile passed to AWS CLI host discovery commands (leave empty for default). Machine-local",
+    )
+    .keywords(&["discover", "discovery", "aws", "profile", "ec2", "ssm", "cloud"]),
+    row(
+        "ui.discovery_aws_region",
+        Kind::Text,
+        DefaultValue::Absent(&DefaultValue::Text("")),
+        Some(Page::Connections),
+        "AWS CLI region",
+        "Optional --region passed to AWS CLI host discovery commands (leave empty for default). Machine-local",
+    )
+    .keywords(&["discover", "discovery", "aws", "region", "ec2", "ssm", "cloud"]),
     // Appearance, Background, Terminal, Shell (once the one Terminal page)
     row(
         "font_family",
@@ -2917,5 +2990,44 @@ mod search_reset_tests {
         assert!(!crate::settings::is_exchanged("ui.prod_shield_sftp_lock"));
         // Custom rules only tighten matching and remain exchangeable (validated by registry).
         assert!(crate::settings::is_exchanged("ui.prod_shield_custom_rules"));
+    }
+
+    #[test]
+    fn host_discovery_settings_are_registered_validated_and_machine_local() {
+        let keys_and_defaults: [(&str, Value); 6] = [
+            ("ui.discovery_tailscale", json!(true)),
+            ("ui.discovery_local_vms", json!(true)),
+            ("ui.discovery_aws_ec2", json!(false)),
+            ("ui.discovery_aws_ssm", json!(false)),
+            ("ui.discovery_aws_profile", json!("")),
+            ("ui.discovery_aws_region", json!("")),
+        ];
+        for (key, expected_default) in &keys_and_defaults {
+            let info = find(key).unwrap_or_else(|| panic!("{key} must be registered"));
+            assert_eq!(info.page, Some(Page::Connections), "{key} page");
+            assert!(!info.portable, "{key} must not be portable");
+            assert!(
+                !crate::settings::is_exchanged(key),
+                "{key} must never be exchanged on import/export"
+            );
+            assert_eq!(info.default.effective_json(), *expected_default, "{key}");
+            assert!(info.check_value(&Value::Null), "{key} accepts null");
+            assert!(
+                info.check_value(expected_default),
+                "{key} accepts effective default"
+            );
+        }
+
+        for key in ["ui.discovery_aws_profile", "ui.discovery_aws_region"] {
+            let info = find(key).unwrap();
+            assert!(info.check_value(&json!("")));
+            assert!(info.check_value(&json!("prod-ops_1.0")));
+            assert!(info.check_value(&json!("us-west-2")));
+            assert!(!info.check_value(&json!("-leading-dash")));
+            assert!(!info.check_value(&json!("has space")));
+            assert!(!info.check_value(&json!("bad;cmd")));
+            assert!(!info.check_value(&json!("a".repeat(65))));
+            assert!(!info.check_value(&json!(42)));
+        }
     }
 }

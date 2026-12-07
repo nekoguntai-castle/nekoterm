@@ -51,6 +51,8 @@ remote-desktop = [
 ai = ["dep:ureq", "dep:rustls", "dep:serde", "dep:serde_json", "dep:zeroize"]
 # Model Context Protocol (MCP) JSON-RPC 2.0 server and stdio client (src/mcp.rs).
 mcp = ["dep:serde", "dep:serde_json"]
+# Dynamic host discovery (src/host_discovery/): Tailscale, opt-in AWS EC2/SSM, local VMs (WSL/Multipass/Lima).
+discovery = ["dep:serde", "dep:serde_json"]
 
 [dependencies]
 socket2 = { version = "0.6", optional = true, features = ["all"] }
