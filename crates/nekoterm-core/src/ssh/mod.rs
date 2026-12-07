@@ -22,6 +22,7 @@ mod error;
 mod flow;
 mod forward;
 mod handler;
+pub mod key_info;
 pub mod keygen;
 pub mod known_hosts;
 pub mod metrics;
@@ -49,6 +50,10 @@ pub use error::SshError;
 pub use flow::ChannelIo;
 pub use forward::{
     ForwardId, ForwardInfo, ForwardState, MAX_FORWARD_CONNECTIONS, MAX_SERVER_OPENED_CHANNELS,
+};
+pub use key_info::{
+    KeyFileInfo, KeyInspectError, MAX_KEY_INSPECT_BYTES, extract_public_key_from_path,
+    inspect_key_file, is_security_key_algorithm,
 };
 pub use names::{valid_host, valid_user};
 pub use options::{
