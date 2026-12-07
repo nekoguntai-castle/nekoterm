@@ -238,6 +238,10 @@ pub fn open(
             let d = cx.new(|cx| crate::containers_ui::ContainersDialog::new(window, cx));
             pushed = Some(root.push_modal(d, ModalRole::General, prev, window, cx));
         }
+        DialogKind::HostDiscovery => {
+            let d = cx.new(|cx| crate::host_discovery_ui::HostDiscoveryDialog::new(window, cx));
+            pushed = Some(root.push_modal(d, ModalRole::General, prev, window, cx));
+        }
         DialogKind::McpServers => {
             let d = cx.new(|cx| crate::mcp_modal::McpServersDialog::new(window, cx));
             pushed = Some(root.push_modal(d, ModalRole::General, prev, window, cx));
@@ -292,6 +296,7 @@ mod tests {
         assert!(can_open(&DialogKind::Triggers, true, false));
         assert!(can_open(&DialogKind::Keygen, false, false));
         assert!(can_open(&DialogKind::Containers, false, false));
+        assert!(can_open(&DialogKind::HostDiscovery, false, false));
         assert!(can_open(&DialogKind::About, false, false));
         assert!(can_open(&DialogKind::Shortcuts, false, false));
         assert!(can_open(&DialogKind::KnownHosts, false, false));

@@ -877,6 +877,10 @@ pub struct SettingsDialog {
     ai_endpoint_err: Option<String>,
     ai_model: Entity<TextField>,
     ai_key_input: Entity<TextField>,
+    discovery_aws_profile: Entity<TextField>,
+    discovery_aws_profile_err: Option<String>,
+    discovery_aws_region: Entity<TextField>,
+    discovery_aws_region_err: Option<String>,
     themes_msg: Option<(bool, String)>,
     pick: theme_pick::ThemePick,
     /// A theme whose row should get the keyboard once listed (after a duplicate).
@@ -1195,6 +1199,22 @@ impl SettingsDialog {
                 .masked()
                 .placeholder("Enter API key to save in Vault / Keychain")
         });
+        let aws_profile_val = crate::host_discovery_ui::aws_profile(&s);
+        let discovery_aws_profile_err =
+            crate::host_discovery_ui::aws_option_problem(&aws_profile_val, "AWS profile");
+        let discovery_aws_profile = cx.new(|cx| {
+            TextField::new("settings-discovery-aws-profile", cx)
+                .placeholder("default")
+                .with_text(&aws_profile_val)
+        });
+        let aws_region_val = crate::host_discovery_ui::aws_region(&s);
+        let discovery_aws_region_err =
+            crate::host_discovery_ui::aws_option_problem(&aws_region_val, "AWS region");
+        let discovery_aws_region = cx.new(|cx| {
+            TextField::new("settings-discovery-aws-region", cx)
+                .placeholder("e.g. us-west-2")
+                .with_text(&aws_region_val)
+        });
 
         // The font family: a combo (installed fonts to pick from, free text accepted).
         subs.push(
@@ -1433,6 +1453,58 @@ impl SettingsDialog {
                 FieldEvent::Cancel => this.close(cx),
             }),
         );
+        subs.push(cx.subscribe(
+            &discovery_aws_profile,
+            |this, f, ev: &FieldEvent, cx| match ev {
+                FieldEvent::Changed => {
+                    let t = f.read(cx).text().trim().to_string();
+                    this.discovery_aws_profile_err =
+                        crate::host_discovery_ui::aws_option_problem(&t, "AWS profile");
+                    if this.discovery_aws_profile_err.is_none() {
+                        this.queue(
+                            crate::host_discovery_ui::KEY_AWS_PROFILE,
+                            move |s| {
+                                crate::host_discovery_ui::set_aws_text_key(
+                                    s,
+                                    crate::host_discovery_ui::KEY_AWS_PROFILE,
+                                    &t,
+                                );
+                            },
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                }
+                FieldEvent::Submit => this.flush(cx),
+                FieldEvent::Cancel => this.close(cx),
+            },
+        ));
+        subs.push(cx.subscribe(
+            &discovery_aws_region,
+            |this, f, ev: &FieldEvent, cx| match ev {
+                FieldEvent::Changed => {
+                    let t = f.read(cx).text().trim().to_string();
+                    this.discovery_aws_region_err =
+                        crate::host_discovery_ui::aws_option_problem(&t, "AWS region");
+                    if this.discovery_aws_region_err.is_none() {
+                        this.queue(
+                            crate::host_discovery_ui::KEY_AWS_REGION,
+                            move |s| {
+                                crate::host_discovery_ui::set_aws_text_key(
+                                    s,
+                                    crate::host_discovery_ui::KEY_AWS_REGION,
+                                    &t,
+                                );
+                            },
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                }
+                FieldEvent::Submit => this.flush(cx),
+                FieldEvent::Cancel => this.close(cx),
+            },
+        ));
         subs.push(
             cx.subscribe(&ai_model, |this, f, ev: &FieldEvent, cx| match ev {
                 FieldEvent::Changed => {
@@ -1600,6 +1672,14 @@ impl SettingsDialog {
                     ai_model.read(cx).focus_handle(cx),
                 ),
                 (
+                    crate::host_discovery_ui::KEY_AWS_PROFILE,
+                    discovery_aws_profile.read(cx).focus_handle(cx),
+                ),
+                (
+                    crate::host_discovery_ui::KEY_AWS_REGION,
+                    discovery_aws_region.read(cx).focus_handle(cx),
+                ),
+                (
                     "session_log.directory",
                     log_ui.directory.read(cx).focus_handle(cx),
                 ),
@@ -1676,6 +1756,10 @@ impl SettingsDialog {
             ai_endpoint_err,
             ai_model,
             ai_key_input,
+            discovery_aws_profile,
+            discovery_aws_profile_err,
+            discovery_aws_region,
+            discovery_aws_region_err,
             themes_msg: None,
             pick,
             focus_theme: Default::default(),
@@ -3208,6 +3292,8 @@ impl SettingsDialog {
             &self.ai_endpoint,
             &self.ai_model,
             &self.ai_key_input,
+            &self.discovery_aws_profile,
+            &self.discovery_aws_region,
             &self.bg.path,
             &self.search,
             &self.kb_filter,
@@ -3821,6 +3907,7 @@ impl SettingsDialog {
                         cx.listener(|this, _e, _w, cx| this.clear_history(true, cx)),
                     )),
             )
+                .child(self.render_host_discovery_section(p, cx))
                 .child(self.render_env_labels(p, cx)),
             SettingsSection::Updates => page
             .child(section_title(t(locale, Msg::UpdatesSection), p))
@@ -4023,6 +4110,172 @@ impl SettingsDialog {
                 None => {}
             },
         );
+    }
+
+    fn render_host_discovery_section(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let ts_on = crate::host_discovery_ui::tailscale_enabled(&self.s);
+        let vm_on = crate::host_discovery_ui::local_vms_enabled(&self.s);
+        let ec2_on = crate::host_discovery_ui::aws_ec2_enabled(&self.s);
+        let ssm_on = crate::host_discovery_ui::aws_ssm_enabled(&self.s);
+
+        let mut profile_col = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(self.discovery_aws_profile.clone());
+        if let Some(err) = &self.discovery_aws_profile_err {
+            profile_col = profile_col.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(hsla(p.danger))
+                    .child(err.clone()),
+            );
+        }
+
+        let mut region_col = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(self.discovery_aws_region.clone());
+        if let Some(err) = &self.discovery_aws_region_err {
+            region_col = region_col.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(hsla(p.danger))
+                    .child(err.clone()),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .child(section_title("Host discovery", p))
+            .child(self.check_row(
+                crate::host_discovery_ui::KEY_TAILSCALE,
+                checkbox(
+                    "discovery-tailscale",
+                    "Discover Tailscale peers",
+                    ts_on,
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        this.queue(
+                            crate::host_discovery_ui::KEY_TAILSCALE,
+                            move |s| {
+                                crate::host_discovery_ui::set_bool_key(
+                                    s,
+                                    crate::host_discovery_ui::KEY_TAILSCALE,
+                                    true,
+                                    !ts_on,
+                                );
+                            },
+                            cx,
+                        )
+                    }),
+                ),
+                p,
+                cx,
+            ))
+            .child(self.check_row(
+                crate::host_discovery_ui::KEY_LOCAL_VMS,
+                checkbox(
+                    "discovery-local-vms",
+                    "Discover local VMs (WSL, Multipass, Lima)",
+                    vm_on,
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        this.queue(
+                            crate::host_discovery_ui::KEY_LOCAL_VMS,
+                            move |s| {
+                                crate::host_discovery_ui::set_bool_key(
+                                    s,
+                                    crate::host_discovery_ui::KEY_LOCAL_VMS,
+                                    true,
+                                    !vm_on,
+                                );
+                            },
+                            cx,
+                        )
+                    }),
+                ),
+                p,
+                cx,
+            ))
+            .child(self.check_row(
+                crate::host_discovery_ui::KEY_AWS_EC2,
+                checkbox(
+                    "discovery-aws-ec2",
+                    "Discover AWS EC2 instances (opt-in)",
+                    ec2_on,
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        this.queue(
+                            crate::host_discovery_ui::KEY_AWS_EC2,
+                            move |s| {
+                                crate::host_discovery_ui::set_bool_key(
+                                    s,
+                                    crate::host_discovery_ui::KEY_AWS_EC2,
+                                    false,
+                                    !ec2_on,
+                                );
+                            },
+                            cx,
+                        )
+                    }),
+                ),
+                p,
+                cx,
+            ))
+            .child(self.check_row(
+                crate::host_discovery_ui::KEY_AWS_SSM,
+                checkbox(
+                    "discovery-aws-ssm",
+                    "Discover AWS SSM managed instances (opt-in)",
+                    ssm_on,
+                    true,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        this.queue(
+                            crate::host_discovery_ui::KEY_AWS_SSM,
+                            move |s| {
+                                crate::host_discovery_ui::set_bool_key(
+                                    s,
+                                    crate::host_discovery_ui::KEY_AWS_SSM,
+                                    false,
+                                    !ssm_on,
+                                );
+                            },
+                            cx,
+                        )
+                    }),
+                ),
+                p,
+                cx,
+            ))
+            .child(self.setting_row(
+                crate::host_discovery_ui::KEY_AWS_PROFILE,
+                form_row(
+                    "AWS CLI profile",
+                    Some("optional --profile for AWS discovery (machine-local)".into()),
+                    profile_col,
+                    p,
+                ),
+                p,
+                cx,
+            ))
+            .child(self.setting_row(
+                crate::host_discovery_ui::KEY_AWS_REGION,
+                form_row(
+                    "AWS CLI region",
+                    Some("optional --region for AWS discovery (machine-local)".into()),
+                    region_col,
+                    p,
+                ),
+                p,
+                cx,
+            ))
     }
 
     fn render_ai_mcp(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {

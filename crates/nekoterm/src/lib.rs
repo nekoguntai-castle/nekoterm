@@ -43,6 +43,7 @@ mod files_toggle;
 mod fleet_diff_panel;
 mod forwards_dialog;
 mod forwards_ui;
+mod host_discovery_ui;
 mod host_question;
 mod i18n;
 mod import_export;
