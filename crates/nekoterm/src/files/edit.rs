@@ -777,6 +777,27 @@ pub async fn download_for_edit(
     session_dir: &Path,
     cancel: Arc<AtomicBool>,
 ) -> Result<DownloadedEdit, EditStartError> {
+    download_for_edit_with_opener(
+        client,
+        remote_path,
+        local_path,
+        edit_tmp_root,
+        session_dir,
+        cancel,
+        nekoterm_core::platform::open_in_editor,
+    )
+    .await
+}
+
+async fn download_for_edit_with_opener(
+    client: &SftpClient,
+    remote_path: &RemotePath,
+    local_path: &Path,
+    edit_tmp_root: &Path,
+    session_dir: &Path,
+    cancel: Arc<AtomicBool>,
+    open_in_editor: impl FnOnce(&Path) -> std::io::Result<()> + Send + 'static,
+) -> Result<DownloadedEdit, EditStartError> {
     let buf = read_remote_bounded(client, remote_path, Some(&cancel)).await?;
     if cancel.load(Ordering::SeqCst) {
         return Err(EditStartError::Cancelled);
@@ -837,9 +858,7 @@ pub async fn download_for_edit(
                 }
                 return Err(EditStartError::Cancelled);
             }
-            Ok(nekoterm_core::platform::open_in_editor(&lp_open)
-                .err()
-                .map(|e| e.to_string()))
+            Ok(open_in_editor(&lp_open).err().map(|e| e.to_string()))
         })
         .await
         .map_err(|e| EditStartError::Io(e.to_string()))??;
@@ -1542,13 +1561,14 @@ mod tests {
             .unwrap();
         cancel.store(true, Ordering::SeqCst);
 
-        let err = match download_for_edit(
+        let err = match download_for_edit_with_opener(
             &client,
             &RemotePath::from(remote_file.to_str().unwrap()),
             &local_file,
             mgr.edit_tmp_root(),
             mgr.session_dir(),
             cancel,
+            |_| panic!("open_in_editor must not be called when cancelled"),
         )
         .await
         {
@@ -1586,16 +1606,26 @@ mod tests {
 
         let local_edit_dir = d.path().join("edit");
         let local_file = local_edit_dir.join("note.txt");
-        let dl = download_for_edit(
+        let opened = Arc::new(std::sync::Mutex::new(None));
+        let opened_rec = opened.clone();
+        let dl = download_for_edit_with_opener(
             &client,
             &rp,
             &local_file,
             &local_edit_dir,
             &local_edit_dir,
             Arc::new(AtomicBool::new(false)),
+            move |p| {
+                *opened_rec.lock().unwrap() = Some(p.to_path_buf());
+                Ok(())
+            },
         )
         .await
         .unwrap();
+        assert_eq!(
+            opened.lock().unwrap().as_deref(),
+            Some(local_file.as_path())
+        );
 
         let snap1 = local_edit_dir.join("snap1");
         write_owner_only_atomic(&snap1, b"v2-local").unwrap();
