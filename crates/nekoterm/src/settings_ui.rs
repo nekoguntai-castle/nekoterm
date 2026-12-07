@@ -36,7 +36,7 @@ use crate::ui::widgets::{
     segmented,
 };
 use gpui::{
-    App, AppContext, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    App, AppContext, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PathPromptOptions, Render,
     ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Task, Window, div, px,
 };
@@ -3287,7 +3287,7 @@ impl SettingsDialog {
         div().flex().flex_col().child(row).child(form_row(
             "Skipped version",
             Some(skipped_hint.into()),
-            button(
+            compact_button(
                 "update-reset-skipped",
                 "Reset",
                 ButtonKind::Secondary,
@@ -3873,7 +3873,7 @@ impl SettingsDialog {
             .child(form_row(
                 t(locale, Msg::AboutApp),
                 Some("the version, the build, the update channel and the time of the last update check".into()),
-                button(
+                compact_button(
                     "about-open",
                     "Show About",
                     ButtonKind::Secondary,
@@ -3886,7 +3886,7 @@ impl SettingsDialog {
             .child(form_row(
                 t(locale, Msg::ReportProblem),
                 Some("shows a report you can copy: your version, system and recent log lines, with names, addresses and secrets removed. Nothing is sent".into()),
-                button(
+                compact_button(
                     "report-problem-open",
                     "Show report",
                     ButtonKind::Secondary,
@@ -4189,12 +4189,12 @@ impl SettingsDialog {
                 key_controls,
                 p,
             ))
-            .child(self.setting_row(
+            .child(self.setting_row_stacked(
                 crate::mcp_modal::MCP_SERVERS_KEY,
-                form_row(
+                form_row_stacked(
                     "MCP servers",
                     Some(mcp_hint.into()),
-                    button(
+                    compact_button(
                         "manage-mcp-open",
                         "Manage MCP servers...",
                         ButtonKind::Secondary,
@@ -5048,13 +5048,13 @@ impl SettingsDialog {
                     p,
                     cx,
                 ))
-                .child(form_row(
+                .child(form_row_stacked(
                     "Directory and prompt marks",
                     Some(
                         "off until you add a few lines to your shell; NekoTerm never changes it"
                             .into(),
                     ),
-                    button(
+                    compact_button(
                         "shell-setup-open",
                         "Show shell integration setup",
                         ButtonKind::Secondary,
@@ -6100,7 +6100,7 @@ impl SettingsDialog {
                 ));
                 let temporary = crate::app::is_temporary(cx);
                 if !checked && !temporary {
-                    col = col.child(div().child(button(
+                    col = col.child(compact_button(
                         "check-keychain",
                         "Check the system keychain",
                         ButtonKind::Secondary,
@@ -6111,18 +6111,18 @@ impl SettingsDialog {
                                 this.load_secrets_where(true, cx);
                             }
                         }),
-                    )));
+                    ));
                 }
                 if let Some((target, n)) = offer.filter(|_| !temporary) {
                     let busy = self.move_op.is_running() || self.keychain_checking;
-                    col = col.child(div().child(button(
+                    col = col.child(compact_button(
                         "move-secrets",
                         secrets_where::move_label(target, n),
                         ButtonKind::Secondary,
                         !busy,
                         p,
                         cx.listener(move |this, _e, _w, cx| this.move_saved_passwords(target, cx)),
-                    )));
+                    ));
                 }
             }
         }
@@ -6267,12 +6267,24 @@ impl SettingsDialog {
             .child(self.setting_row_stacked("secret_backend", form_row_stacked("Storage", Some("Automatic prefers the system keychain and falls back to the vault".into()), segmented("secret-backend", p, segs), p), p, cx))
             .child(self.render_secrets_where(p, cx))
             .children(secrets_where::auto_lock_applies(self.s.secret_backend, self.s.secret_backend_resolved, self.secrets_where.as_ref().and_then(|w| w.vault_exists)).then(|| self.setting_row("auto_lock_minutes", form_row("Auto-lock the vault after", Some("minutes idle; 0 = never".into()), self.auto_lock.clone(), p), p, cx)))
-            .child(div().py(px(8.0)).child(button("open-secrets", "Open saved passwords...", ButtonKind::Secondary, true, p, cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::Open(DialogKind::SecretsManager))))))
+            .child(
+                compact_button(
+                    "open-secrets",
+                    "Open saved passwords...",
+                    ButtonKind::Secondary,
+                    true,
+                    p,
+                    cx.listener(|_this, _e, _w, cx| {
+                        cx.emit(AppRequest::Open(DialogKind::SecretsManager))
+                    }),
+                )
+                .py(px(8.0)),
+            )
             .child(section_title(t(locale, Msg::SshKeysSection), p))
             .child(form_row(
                 "SSH keypair",
                 Some("Generate Ed25519 or ECDSA P-256 keys and install on a live SSH host".into()),
-                button(
+                compact_button(
                     "open-keygen",
                     t(locale, Msg::GenerateSshKeyBtn),
                     ButtonKind::Secondary,
@@ -6286,7 +6298,19 @@ impl SettingsDialog {
             ))
             .child(section_title("Known SSH hosts", p))
             .child(message("Review or remove host keys trusted in your SSH known_hosts file. Removing a host key makes SSH prompt again on the next connection.", p.text_dim))
-            .child(div().py(px(8.0)).child(button("open-known-hosts", "Manage known hosts...", ButtonKind::Secondary, true, p, cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::Open(DialogKind::KnownHosts))))))
+            .child(
+                compact_button(
+                    "open-known-hosts",
+                    "Manage known hosts...",
+                    ButtonKind::Secondary,
+                    true,
+                    p,
+                    cx.listener(|_this, _e, _w, cx| {
+                        cx.emit(AppRequest::Open(DialogKind::KnownHosts))
+                    }),
+                )
+                .py(px(8.0)),
+            )
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -6324,7 +6348,21 @@ impl SettingsDialog {
     }
 }
 
-use gpui::Div;
+/// Keeps a single action button sized to its label instead of stretching across the column or page.
+fn compact_button(
+    id: &'static str,
+    label: impl Into<gpui::SharedString>,
+    kind: ButtonKind,
+    enabled: bool,
+    p: &Palette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    let btn = button(id, label, kind, enabled, p, on_click);
+    #[cfg(all(test, not(windows)))]
+    let btn = btn
+        .debug_selector(move || format!("settings-btn-{}-{id}", crate::ui::widgets::probe_epoch()));
+    div().flex().flex_row().items_center().child(btn)
+}
 
 /// Reset all stored keybindings and clear any recorded external-binding trust entries.
 pub fn clear_all_keybindings(s: &mut AppSettings) {

@@ -459,3 +459,142 @@ fn every_settings_page_is_laid_out_at_the_normal_wide_and_smallest_size(cx: &mut
         problems.join("\n")
     );
 }
+
+fn show_secrets_move_buttons(d: &mut SettingsDialog) {
+    d.s.secret_backend = SecretBackendChoice::Keychain;
+    d.secrets_where = Some(SecretsWhere {
+        locations: Ok(nekoterm_store::secrets::SecretLocations {
+            only_keychain: 0,
+            only_vault: 2,
+            both: 0,
+        }),
+        vault_exists: Some(true),
+        keychain_checked: false,
+    });
+}
+
+fn measure_buttons(
+    cx: &mut TestAppContext,
+    section: SettingsSection,
+    win: (f32, f32),
+    prep: Option<fn(&mut SettingsDialog)>,
+    probes: &[&'static str],
+) -> (Bounds<Pixels>, BTreeMap<&'static str, Bounds<Pixels>>) {
+    let (host, cx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
+        let dialog = cx.new(|cx| SettingsDialog::new(section, window, cx));
+        Host { dialog }
+    });
+    cx.simulate_resize(size(px(win.0), px(win.1)));
+    let dialog = host.read_with(cx, |h, _| h.dialog.clone());
+    if let Some(prep) = prep {
+        cx.run_until_parked();
+        dialog.update(cx, |d, _| prep(d));
+    }
+    let mut found: BTreeMap<&'static str, Bounds<Pixels>> = BTreeMap::new();
+    let mut pane_bounds = None;
+    let mut offset = 0.0f32;
+    for _ in 0..200 {
+        dialog.update(cx, |d, _| d.scroll.set_offset(point(px(0.0), px(-offset))));
+        cx.run_until_parked();
+        reset_probe_numbers();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let epoch = probe_epoch();
+        let pane = bounds(cx, "settings-pane".into()).unwrap_or_else(|| {
+            panic!(
+                "{section:?} at {}x{}: the settings pane was not drawn",
+                win.0, win.1
+            )
+        });
+        pane_bounds = Some(pane);
+        for &probe in probes {
+            if let Some(b) = bounds(cx, format!("settings-btn-{epoch}-{probe}")) {
+                found.insert(probe, b);
+            }
+        }
+        if found.len() == probes.len() {
+            break;
+        }
+        let step = (f32::from(pane.size.height) * 0.75).max(240.0);
+        let max = dialog.read_with(cx, |d, _| f32::from(d.scroll.max_offset().height));
+        if offset >= max {
+            break;
+        }
+        offset = (offset + step).min(max);
+    }
+    let pane = pane_bounds.expect("at least one draw");
+    (pane, found)
+}
+
+#[gpui::test]
+fn action_buttons_stay_compact(cx: &mut TestAppContext) {
+    type ButtonCase = (
+        SettingsSection,
+        Option<fn(&mut SettingsDialog)>,
+        &'static [&'static str],
+    );
+    const CASES: &[ButtonCase] = &[
+        (
+            SettingsSection::Updates,
+            None,
+            &["about-open", "report-problem-open"],
+        ),
+        (SettingsSection::Shell, None, &["shell-setup-open"]),
+        (SettingsSection::Ai, None, &["manage-mcp-open"]),
+        (
+            SettingsSection::Secrets,
+            None,
+            &["open-secrets", "open-keygen", "open-known-hosts"],
+        ),
+        (
+            SettingsSection::Secrets,
+            Some(show_secrets_move_buttons),
+            &["check-keychain", "move-secrets"],
+        ),
+    ];
+    for &(section, prep, probes) in CASES {
+        let (_, normal_bounds) = measure_buttons(cx, section, NORMAL, prep, probes);
+        let (wide_pane, wide_bounds) = measure_buttons(cx, section, WIDE, prep, probes);
+        let (smallest_pane, smallest_bounds) = measure_buttons(cx, section, SMALLEST, prep, probes);
+        let max_width = wide_pane.size.width - px(crate::ui::widgets::LABEL_COLUMN) - px(40.0);
+        for &probe in probes {
+            let normal = normal_bounds.get(probe).unwrap_or_else(|| {
+                panic!("{section:?} at NORMAL: button {probe:?} was not laid out")
+            });
+            let wide = wide_bounds.get(probe).unwrap_or_else(|| {
+                panic!("{section:?} at WIDE: button {probe:?} was not laid out")
+            });
+            let smallest = smallest_bounds.get(probe).unwrap_or_else(|| {
+                panic!("{section:?} at SMALLEST: button {probe:?} was not laid out")
+            });
+            assert!(
+                normal.size.width > px(0.0) && normal.size.height > px(0.0),
+                "{section:?} at NORMAL: button {probe:?} has zero size: {normal:?}"
+            );
+            assert!(
+                wide.size.width > px(0.0) && wide.size.height > px(0.0),
+                "{section:?} at WIDE: button {probe:?} has zero size: {wide:?}"
+            );
+            assert!(
+                (wide.size.width - normal.size.width).abs() <= px(SLACK),
+                "{section:?}: button {probe:?} grew from {:?} to {:?} when widening dialog",
+                normal.size.width,
+                wide.size.width
+            );
+            assert!(
+                wide.size.width < max_width,
+                "{section:?}: button {probe:?} stretched to {:?} (limit {max_width:?})",
+                wide.size.width
+            );
+            assert!(
+                smallest.size.width > px(0.0) && smallest.size.height > px(0.0),
+                "{section:?} at SMALLEST: button {probe:?} has zero size: {smallest:?}"
+            );
+            assert!(
+                smallest.left() >= smallest_pane.left() - px(SLACK)
+                    && smallest.right() <= smallest_pane.right() + px(SLACK),
+                "{section:?} at SMALLEST: button {probe:?} {smallest:?} overflows pane {smallest_pane:?}"
+            );
+        }
+    }
+}
