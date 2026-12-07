@@ -1553,7 +1553,7 @@ impl Root {
                 layouts,
                 trust_key: Arc::new(binding_trust::TrustKey::ephemeral()),
                 sftp_resume_key,
-                profile_existed: false,
+                profile_existed: true,
                 restore: (None, crate::update::restore::Taken::NoFile),
             }),
             cx,
@@ -2632,15 +2632,16 @@ impl Root {
         if temp || !matches!(self.phase, Phase::Ready) {
             return false;
         }
-        let show = crate::welcome::should_show(
-            self.settings.last_run_version.as_deref(),
-            self.profile_existed,
-            crate::welcome::welcome_shown(&self.settings),
-            temp,
-            asked,
+        let show = crate::welcome::should_show(crate::welcome::StartState {
+            last_run_version: self.settings.last_run_version.as_deref(),
+            profile_existed: self.profile_existed,
+            welcome_shown: crate::welcome::welcome_shown(&self.settings),
+            temporary: temp,
+            asked_on_cli: asked,
             reopened_update,
-            crate::update::hooks::no_welcome(),
-        );
+            non_interactive: crate::window_hub::is_non_interactive(cx),
+            suppressed_by_hook: crate::update::hooks::no_welcome(),
+        });
         if show {
             std::sync::Arc::make_mut(&mut self.settings).extra.insert(
                 crate::welcome::SETTING_KEY.to_string(),
@@ -3677,13 +3678,22 @@ impl Root {
     /// (`left_panel::bottom_height`, its grip left out of the room). Taken from the terminal area
     /// and both sides, never from the tab bar, toolbars or status bar (a toolbar attached left or
     /// right runs the body's whole height beside the dock: `left_panel::bottom_span`).
-    pub(crate) fn bottom_drawn_height(&self, window: &Window) -> f32 {
-        if !(self.sidebar_visible && self.panel.sides.bottom.is_some()) {
+    /// Height the bottom dock would take if `sidebar_visible` were true (0 when no bottom dock is
+    /// configured or the window is too short to draw it).
+    pub(crate) fn bottom_fit_height(&self, window: &Window) -> f32 {
+        if self.panel.sides.bottom.is_none() {
             return 0.0;
         }
         let ins = self.rail_insets();
         let room = self.body_rect(window).h - ins.top - ins.bottom - crate::ui::split::GRIP_WIDTH;
         crate::left_panel::bottom_height(self.bottom_height, room)
+    }
+
+    pub(crate) fn bottom_drawn_height(&self, window: &Window) -> f32 {
+        if !self.sidebar_visible {
+            return 0.0;
+        }
+        self.bottom_fit_height(window)
     }
 
     /// Where the bottom dock runs across the window (window x, from and to): between a toolbar

@@ -56,7 +56,7 @@ $exeArch = Get-PeMachineName $bytes $Exe
 # 1. Static: a hooks build names its test environment variables, a normal build does not.
 $text = [System.Text.Encoding]::Latin1.GetString($bytes)
 $found = @(@('BASE', 'KEY', 'TARGET', 'DELAY_MS', 'INSTALLER_LOG', 'INSTALLER_FAIL') | Where-Object { $text.Contains("NEKOTERM_UPDATE_TEST_$_") })
-$other = @('NEKOTERM_FILES_RATE_LIMIT', 'NEKOTERM_OFFER_SECONDS', 'NEKOTERM_AUTOLOCK_SECONDS', 'NEKOTERM_NO_SHELL_HINT') | Where-Object { $text.Contains($_) }
+$other = @('NEKOTERM_FILES_RATE_LIMIT', 'NEKOTERM_OFFER_SECONDS', 'NEKOTERM_AUTOLOCK_SECONDS', 'NEKOTERM_NO_SHELL_HINT', 'NEKOTERM_NO_WELCOME') | Where-Object { $text.Contains($_) }
 $found = @($found) + @($other)
 $hook = $found.Count -gt 0 -or $text.Contains('NEKOTERM_UPDATE_TEST_')
 if (-not $SkipStaticScan -and $hook) {

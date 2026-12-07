@@ -16,6 +16,8 @@ export PATH="$HOME/.cargo/bin:$PATH"
 export NEKOTERM_DATA_DIR="$OUT/data"
 if [ "$MODE" = blink ]; then
   NEKOTERM_SEED_JSON='{"cursor_blink":true}' cargo test -q --release -p nekoterm-seed seed_settings_json -- --ignored >"$OUT/seed.log" 2>&1 || { cat "$OUT/seed.log"; exit 1; }
+else
+  NEKOTERM_SEED_JSON='{"cursor_blink":false}' cargo test -q --release -p nekoterm-seed seed_settings_json -- --ignored >"$OUT/seed.log" 2>&1 || { cat "$OUT/seed.log"; exit 1; }
 fi
 export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}
 export SHELL=/bin/bash
@@ -27,7 +29,7 @@ for _ in $(seq 50); do [ -e "/tmp/.X11-unix/X$N" ] && break; sleep 0.1; done
 # The socket file can exist before Xvfb accepts connections; the app panics ("Failed to initialize X11
 # client") if it starts too early. Wait until the server answers (scripts/lib-xvfb.sh).
 . "$ROOT/scripts/lib-xvfb.sh"; ensure_xvfb || exit 1
-NEKOTERM_PERF=1 "$BIN" >"$OUT/app.log" 2>&1 & APP=$!
+NEKOTERM_PERF=1 NEKOTERM_NO_WELCOME=1 "$BIN" >"$OUT/app.log" 2>&1 & APP=$!
 W=""; for _ in $(seq 150); do W=$(xwininfo -root -tree | grep -E '1000x640' | grep -oE '0x[0-9a-f]+' | head -1); [ -n "$W" ] && break; sleep 0.1; done
 [ -z "$W" ] && { echo "no window"; cat "$OUT/app.log"; exit 1; }
 # No window manager: X events are what wake gpui's frame loop, so poke now and then (slowly: each

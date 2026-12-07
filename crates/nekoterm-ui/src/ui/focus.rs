@@ -1610,7 +1610,14 @@ mod tests {
             ..FocusState::default()
         };
         s.set_home(Home::Sidebar);
-        assert!(s.pointer_blocks_panes());
+        assert!(
+            !s.blocks_content(),
+            "quick_connect_open alone is not a modal"
+        );
+        assert!(
+            s.pointer_blocks_panes(),
+            "dock navigation and pane clicks must both yield while Quick Connect is open"
+        );
         assert_eq!(
             home_after_pointer(Home::Sidebar, Region::Panes, s.pointer_blocks_panes()),
             Home::Sidebar

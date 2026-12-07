@@ -19,9 +19,9 @@ use nekoterm_store::TransferStatus;
 use crate::root::Root;
 use crate::transfers_data::TransfersData;
 use crate::transfers_view::{
-    HistoryView, TransferFilter, UnifiedTransferRow, action_key, detail_line, history_counts,
-    history_list, is_orphan, more_text, panel_detail_line, progress_fraction, small_btn,
-    status_color,
+    HistoryView, RowAction, TransferFilter, UnifiedTransferRow, action_key, detail_line,
+    history_counts, history_list, is_orphan, more_text, panel_detail_line, progress_fraction,
+    small_btn, status_color,
 };
 use crate::ui::palette::{self, Palette, hsla, text_on};
 use crate::ui::tooltip::chrome_tooltip;
@@ -49,6 +49,22 @@ pub fn clamp_selection(current: Option<usize>, len: usize) -> Option<usize> {
     } else {
         current.map(|i| i.min(len - 1))
     }
+}
+
+/// Non-destructive action invoked by pressing Enter on a selected History row: prefers a primary
+/// continuation action (`Resume`/`Retry`/`ResumeSaved`/`RetrySaved`), then `ShowInFolder`, and
+/// never invokes destructive actions (`Remove`, `Cancel`) or `Pause`.
+pub fn enter_action(offered: &[RowAction]) -> Option<RowAction> {
+    offered
+        .iter()
+        .copied()
+        .find(|a| a.is_primary())
+        .or_else(|| {
+            offered
+                .iter()
+                .copied()
+                .find(|a| matches!(a, RowAction::ShowInFolder))
+        })
 }
 
 pub struct TransfersPanel {
@@ -147,12 +163,7 @@ impl TransfersPanel {
                 let (rows, _, _) = self.drawn_rows(cx);
                 if let Some((_, row)) = self.selected.and_then(|pos| rows.get(pos)).cloned() {
                     let offered = self.data.read(cx).actions_of(&row);
-                    if let Some(action) = offered
-                        .iter()
-                        .copied()
-                        .find(|a| a.is_primary())
-                        .or_else(|| offered.first().copied())
-                    {
+                    if let Some(action) = enter_action(&offered) {
                         self.data
                             .update(cx, |d, cx| d.perform(action, &row, window, cx));
                     }
@@ -396,7 +407,8 @@ impl TransfersPanel {
             .border_b_1()
             .border_color(hsla(p.border))
             .tooltip(chrome_tooltip(tip, *p))
-            .on_click(cx.listener(move |this, _e, _w, cx| {
+            .on_click(cx.listener(move |this, _e, window, cx| {
+                window.focus(&this.focus);
                 this.selected = Some(pos);
                 cx.notify();
             }))
@@ -459,6 +471,12 @@ impl Render for TransfersPanel {
         let mut root = div()
             .id("transfers-panel")
             .track_focus(&self.focus)
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _e, window, _| {
+                    window.focus(&this.focus);
+                }),
+            )
             .on_key_down(cx.listener(Self::on_key_down))
             .size_full()
             .flex()
@@ -489,6 +507,38 @@ mod selection_tests {
         assert_eq!(clamp_selection(Some(5), 3), Some(2));
         assert_eq!(clamp_selection(Some(0), 0), None);
         assert_eq!(clamp_selection(None, 3), None);
+    }
+
+    #[test]
+    fn enter_action_never_triggers_destructive_remove_or_cancel() {
+        assert_eq!(enter_action(&[]), None);
+        assert_eq!(enter_action(&[RowAction::Remove]), None);
+        assert_eq!(enter_action(&[RowAction::Cancel, RowAction::Remove]), None);
+        assert_eq!(enter_action(&[RowAction::Pause, RowAction::Cancel]), None);
+        assert_eq!(
+            enter_action(&[RowAction::ShowInFolder, RowAction::Remove]),
+            Some(RowAction::ShowInFolder)
+        );
+        assert_eq!(
+            enter_action(&[
+                RowAction::ShowInFolder,
+                RowAction::RetrySaved,
+                RowAction::Remove
+            ]),
+            Some(RowAction::RetrySaved)
+        );
+        assert_eq!(
+            enter_action(&[RowAction::ResumeSaved, RowAction::Remove]),
+            Some(RowAction::ResumeSaved)
+        );
+        assert_eq!(
+            enter_action(&[RowAction::Resume, RowAction::Cancel]),
+            Some(RowAction::Resume)
+        );
+        assert_eq!(
+            enter_action(&[RowAction::Retry, RowAction::Remove]),
+            Some(RowAction::Retry)
+        );
     }
 }
 

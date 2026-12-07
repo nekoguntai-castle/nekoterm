@@ -394,7 +394,12 @@ pub fn run() -> std::process::ExitCode {
         }
     });
     gpui_app.run(move |cx| {
-        window_hub::init_with_startup(custom_titlebar, startup_main_bounds, cx);
+        window_hub::init_with_startup(
+            custom_titlebar,
+            startup_main_bounds,
+            selftest_dir.is_some(),
+            cx,
+        );
         let Some(root) = window_hub::open_new_window(initial, cx) else {
             failed_in.store(true, std::sync::atomic::Ordering::SeqCst);
             cx.quit();

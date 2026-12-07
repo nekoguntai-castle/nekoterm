@@ -4628,6 +4628,19 @@ pub fn dock_views_on_side(inp: &DockNavInput, side: Side) -> Vec<View> {
                 continue;
             }
             saw_sidebar = true;
+            // Both Bookmarks and Recent render inside `Sidebar`; normalize to `View::Bookmarks`
+            // whenever Bookmarks is also drawn on this side so this matches
+            // `Root::current_dock_target` even when `Recent` appears first in `PanelMode::pair`.
+            let canonical = if mode.shows(View::Bookmarks)
+                && !inp.floats.holds(View::Bookmarks)
+                && plan.is_none_or(|p| drawn_in(&p, mode, View::Bookmarks))
+            {
+                View::Bookmarks
+            } else {
+                v
+            };
+            out.push(canonical);
+            continue;
         }
         out.push(v);
     }
@@ -4682,9 +4695,28 @@ pub fn next_dock_target(
     }
 }
 
-/// Switch to the next or previous tab inside the docked place whose drawn view is `active_view`.
-/// Returns `None` when `active_view` is not drawn or its place holds fewer than two tabs.
-pub fn cycle_place_tab(sides: Sides, active_view: View, forward: bool) -> Option<(Sides, View)> {
+/// Whether `View::Transfers` is currently folded to a bar on its docked side according to `plan`
+/// (derived directly from `sides` + `plan` so tab switches never see a stale render flag).
+pub fn transfers_is_folded(sides: Sides, plan: Option<DockPlan>) -> bool {
+    let Some(side) = sides.side_of(View::Transfers) else {
+        return false;
+    };
+    let Some(mode) = sides.get(side) else {
+        return false;
+    };
+    plan.is_some_and(|p| !drawn_in(&p, mode, View::Transfers))
+}
+
+/// Step through the tabs in `active_view`'s docked place in `forward` order, returning the first
+/// other tab accepted by `can_focus` (skipping unfocusable tabs such as an unattached remote
+/// `View::Files` placeholder). Returns `None` when `active_view` is not in a multi-tab place or
+/// no other tab in that place is focusable.
+pub fn cycle_focusable_place_tab(
+    sides: Sides,
+    active_view: View,
+    forward: bool,
+    mut can_focus: impl FnMut(View) -> bool,
+) -> Option<(Sides, View)> {
     let side = sides.side_of(active_view)?;
     let mode = sides.get(side)?;
     let tabs = mode.tabs(active_view);
@@ -4692,13 +4724,25 @@ pub fn cycle_place_tab(sides: Sides, active_view: View, forward: bool) -> Option
         return None;
     }
     let idx = tabs.iter().position(|&v| v == active_view)?;
-    let next_idx = if forward {
-        (idx + 1) % tabs.len()
-    } else {
-        (idx + tabs.len() - 1) % tabs.len()
-    };
-    let next_view = tabs[next_idx];
-    Some((sides.activate(next_view), next_view))
+    for step in 1..tabs.len() {
+        let next_idx = if forward {
+            (idx + step) % tabs.len()
+        } else {
+            (idx + tabs.len() - step) % tabs.len()
+        };
+        let candidate = tabs[next_idx];
+        if can_focus(candidate) {
+            return Some((sides.activate(candidate), candidate));
+        }
+    }
+    None
+}
+
+/// Switch to the next or previous tab inside the docked place whose drawn view is `active_view`.
+/// Returns `None` when `active_view` is not drawn or its place holds fewer than two tabs.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn cycle_place_tab(sides: Sides, active_view: View, forward: bool) -> Option<(Sides, View)> {
+    cycle_focusable_place_tab(sides, active_view, forward, |_| true)
 }
 
 #[cfg(test)]
@@ -10500,6 +10544,156 @@ mod tests {
         let (sb, vb) = cycle_place_tab(sides, View::LocalFiles, false).expect("back to Transfers");
         assert_eq!(vb, View::Transfers);
         assert!(sb.shows(View::Transfers));
+    }
+
+    #[test]
+    fn dock_views_on_side_normalizes_recent_before_bookmarks_pair_to_bookmarks() {
+        // Regression test: when `Recent` precedes `Bookmarks` in `PanelMode::pair`, both render in
+        // `Sidebar` and `Root::current_dock_target` reports `View::Bookmarks`; `dock_views_on_side`
+        // must emit `View::Bookmarks` so `next_dock_target` advances instead of restarting.
+        let inp = DockNavInput {
+            sides: Sides {
+                left: Some(PanelMode::pair(View::Recent, View::Bookmarks)),
+                bottom: None,
+                right: Some(PanelMode::alone(View::QuickCommands)),
+            },
+            floats: Floats::NONE,
+            sidebar_visible: true,
+            bottom_drawn: true,
+            left_plan: None,
+            bottom_plan: None,
+            right_plan: None,
+            local_focusable: false,
+            remote_focusable: false,
+            transfers_focusable: false,
+            ai_panel_visible: false,
+            widgets_panel_visible: false,
+        };
+        let order = dock_focus_order(&inp);
+        assert_eq!(
+            order,
+            vec![
+                DockTarget::Terminal,
+                DockTarget::View(Side::Left, View::Bookmarks),
+                DockTarget::View(Side::Right, View::QuickCommands),
+            ]
+        );
+        assert_eq!(
+            next_dock_target(
+                &order,
+                Some(DockTarget::View(Side::Left, View::Bookmarks)),
+                true
+            ),
+            Some(DockTarget::View(Side::Right, View::QuickCommands))
+        );
+    }
+
+    #[test]
+    fn transfers_is_folded_reflects_current_sides_without_stale_cache() {
+        let folded_plan = plan(&DockInput {
+            width: 260.0,
+            height: 200.0,
+            state: PanelState {
+                mode: PanelMode::pair(View::Transfers, View::LocalFiles),
+                ..PanelState::default()
+            },
+            bookmarks_content: 240.0,
+            prefer_bookmarks: false,
+            active: Which::Local,
+            remote_extra: 0.0,
+            local_extra: 0.0,
+        });
+        assert_eq!(folded_plan.bookmarks, Part::Bar);
+        // Transfers paired with LocalFiles and folded to a bar: folded = true.
+        let paired = Sides {
+            left: Some(PanelMode::pair(View::Transfers, View::LocalFiles)),
+            right: None,
+            bottom: None,
+        };
+        assert!(transfers_is_folded(paired, Some(folded_plan)));
+        // After switching tabs so Transfers is alone (no Files in mode): folded is immediately
+        // false even if the previous DockPlan still had `bookmarks == Part::Bar`.
+        let solo = Sides {
+            left: Some(PanelMode::alone(View::Transfers)),
+            right: None,
+            bottom: None,
+        };
+        assert!(!transfers_is_folded(solo, Some(folded_plan)));
+        // When Transfers is no longer drawn on any side: folded = false.
+        let hidden = Sides {
+            left: Some(PanelMode::alone(View::Bookmarks)),
+            right: None,
+            bottom: None,
+        };
+        assert!(!transfers_is_folded(hidden, Some(folded_plan)));
+    }
+
+    #[test]
+    fn cycle_focusable_place_tab_skips_unfocusable_remote_files_tab() {
+        let tabbed_files = PanelMode::alone(View::LocalFiles)
+            .with_tab(View::LocalFiles, View::Files)
+            .with_tab(View::LocalFiles, View::Transfers)
+            .activate(View::LocalFiles);
+        let sides = Sides {
+            left: None,
+            right: Some(tabbed_files),
+            bottom: None,
+        };
+        let can_focus = |v: View| v != View::Files;
+        // Forward from LocalFiles skips unfocusable Files and lands on Transfers.
+        let (s1, v1) =
+            cycle_focusable_place_tab(sides, View::LocalFiles, true, can_focus).expect("skip");
+        assert_eq!(v1, View::Transfers);
+        assert!(s1.shows(View::Transfers));
+        // Backward from Transfers skips unfocusable Files and returns to LocalFiles.
+        let (s2, v2) =
+            cycle_focusable_place_tab(s1, View::Transfers, false, can_focus).expect("back");
+        assert_eq!(v2, View::LocalFiles);
+        assert!(s2.shows(View::LocalFiles));
+        // When no other tab in the place is focusable, returns None (stay put instead of ejecting).
+        let two_tabs = Sides {
+            left: None,
+            right: Some(
+                PanelMode::alone(View::LocalFiles)
+                    .with_tab(View::LocalFiles, View::Files)
+                    .activate(View::LocalFiles),
+            ),
+            bottom: None,
+        };
+        assert_eq!(
+            cycle_focusable_place_tab(two_tabs, View::LocalFiles, true, can_focus),
+            None
+        );
+    }
+
+    #[test]
+    fn bottom_dock_focus_tracks_live_bottom_height_not_stale_render_flag() {
+        let sides = Sides {
+            left: None,
+            bottom: Some(PanelMode::alone(View::QuickCommands)),
+            right: None,
+        };
+        let short_room = BOTTOM_KEEP_ABOVE;
+        let tall_room = BOTTOM_KEEP_ABOVE + BOTTOM_DEFAULT_H;
+        let mk = |room: f32| DockNavInput {
+            sides,
+            floats: Floats::NONE,
+            sidebar_visible: true,
+            bottom_drawn: bottom_height(BOTTOM_DEFAULT_H, room) > 0.0,
+            left_plan: None,
+            bottom_plan: None,
+            right_plan: None,
+            local_focusable: false,
+            remote_focusable: false,
+            transfers_focusable: false,
+            ai_panel_visible: false,
+            widgets_panel_visible: false,
+        };
+        assert!(dock_views_on_side(&mk(short_room), Side::Bottom).is_empty());
+        assert_eq!(
+            dock_views_on_side(&mk(tall_room), Side::Bottom),
+            vec![View::QuickCommands]
+        );
     }
 }
 

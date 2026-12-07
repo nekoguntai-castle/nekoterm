@@ -232,6 +232,9 @@ pub struct AppRuntime {
     pub keychain_waiting: bool,
     pub quitting: bool,
     pub startup_custom_titlebar: bool,
+    /// True during non-interactive runs (`--selftest`, automated test runtimes) where first-run
+    /// onboarding tabs such as Welcome must never open in front of the default terminal.
+    pub non_interactive: bool,
     main_bounds: MainBoundsState,
     main_bounds_commit_seq: Arc<std::sync::Mutex<u64>>,
     pub sync_auto: crate::sync_auto::AutoSyncGuard,
@@ -275,6 +278,7 @@ impl Default for AppRuntime {
             keychain_waiting: false,
             quitting: false,
             startup_custom_titlebar: true,
+            non_interactive: false,
             main_bounds: MainBoundsState::default(),
             main_bounds_commit_seq: Arc::new(std::sync::Mutex::new(0)),
             sync_auto: crate::sync_auto::AutoSyncGuard::default(),
@@ -314,27 +318,36 @@ pub fn ensure_runtime(cx: &mut App) {
     cx.set_global(rt);
 }
 
-/// Initialize the app runtime from `main`, recording the startup title bar preference and
-/// peeked main window bounds, and starting keychain watch and store open.
+/// Initialize the app runtime from `main`, recording the startup title bar preference,
+/// peeked main window bounds, and non-interactive (`--selftest`) mode, and starting keychain watch
+/// and store open.
 pub fn init_with_startup(
     custom_titlebar: bool,
     startup_main_bounds: Option<MainWindowBounds>,
+    non_interactive: bool,
     cx: &mut App,
 ) {
     ensure_runtime(cx);
     cx.update_global::<AppRuntime, _>(|rt, _| {
         rt.startup_custom_titlebar = custom_titlebar;
+        rt.non_interactive = non_interactive;
         rt.main_bounds.seed_startup_peek(startup_main_bounds);
     });
     watch_keychain(cx);
     start_store_open(cx);
 }
 
+/// Whether the process is running non-interactively (`--selftest` or automated test runtime).
+pub fn is_non_interactive(cx: &App) -> bool {
+    cx.try_global::<AppRuntime>()
+        .is_some_and(|rt| rt.non_interactive)
+}
+
 #[allow(dead_code)]
 /// Initialize the app runtime from `main`, recording the startup title bar preference and
 /// starting keychain watch and store open.
 pub fn init_with_titlebar(custom_titlebar: bool, cx: &mut App) {
-    init_with_startup(custom_titlebar, None, cx);
+    init_with_startup(custom_titlebar, None, false, cx);
 }
 
 #[allow(dead_code)]
@@ -371,6 +384,9 @@ pub fn init_for_test(store: Store, cx: &mut App) {
         restore: (None, crate::update::restore::Taken::NoFile),
     };
     ensure_runtime(cx);
+    cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.non_interactive = true;
+    });
     on_store_opened(Ok(opened), cx);
 }
 
