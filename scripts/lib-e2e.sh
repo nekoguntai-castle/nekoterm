@@ -34,7 +34,7 @@ start_app() {
   ensure_xvfb || exit 1
   local r0; r0=$(log_count "E2E_READY window")
   "$BIN" ${APP_ARGS:-} >>"$OUT/app.log" 2>&1 & APP=$!
-  W=""; for _ in $(seq 300); do W=$(xwininfo -root -tree | grep -E '1000x640' | grep -oE '0x[0-9a-f]+' | head -1); [ -n "$W" ] && break; sleep 0.05; done
+  W=""; for _ in $(seq 300); do W=$(xwininfo -root -tree | grep -E '1000x640|1100x700' | grep -oE '0x[0-9a-f]+' | head -1); [ -n "$W" ] && break; sleep 0.05; done
   [ -z "$W" ] && { echo "no window"; cat "$OUT/app.log"; exit 1; }
   ( while kill -0 $APP 2>/dev/null; do xprop -id "$W" -set WM_NAME poke 2>/dev/null; sleep 0.1; done ) & POKER=$!
   WX=$(xwininfo -id "$W" | awk '/Absolute upper-left X/{print $4}'); WY=$(xwininfo -id "$W" | awk '/Absolute upper-left Y/{print $4}')

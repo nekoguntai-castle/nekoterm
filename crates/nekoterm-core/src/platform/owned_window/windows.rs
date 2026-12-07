@@ -4,7 +4,7 @@ use std::io;
 
 use windows_sys::Win32::Foundation::{GetLastError, HWND, SetLastError};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GW_OWNER, GWLP_HWNDPARENT, GetWindow, IsWindow, SetWindowLongPtrW,
+    GW_OWNER, GWLP_HWNDPARENT, GetWindow, IsIconic, IsWindow, SetWindowLongPtrW,
 };
 
 fn hwnd(h: isize) -> HWND {
@@ -39,6 +39,12 @@ pub(super) fn owner_of(window: isize) -> Option<isize> {
     // SAFETY: GetWindow accepts any handle and returns null for a bad one or no owner.
     let h = unsafe { GetWindow(hwnd(window), GW_OWNER) };
     (!h.is_null()).then_some(h as isize)
+}
+
+pub(super) fn is_minimized(window: isize) -> bool {
+    let h = hwnd(window);
+    // SAFETY: IsWindow / IsIconic accept any handle and only inspect window state.
+    unsafe { IsWindow(h) != 0 && IsIconic(h) != 0 }
 }
 
 #[cfg(test)]

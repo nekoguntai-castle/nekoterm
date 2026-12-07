@@ -9,3 +9,7 @@ pub(super) fn set_owner(_window: isize, _owner: isize) -> io::Result<()> {
 pub(super) fn owner_of(_window: isize) -> Option<isize> {
     None
 }
+
+pub(super) fn is_minimized(_window: isize) -> bool {
+    false
+}
