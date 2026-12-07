@@ -5866,6 +5866,14 @@ impl Root {
     /// sees. Called by the hub after every change of the owner, by every path that adds or moves
     /// a pane into this window; nothing writes it at draw time.
     pub(crate) fn derive_broadcast_flags(&mut self, cx: &mut Context<Self>) {
+        self.derive_broadcast_flags_excluding(None, cx);
+    }
+
+    pub(crate) fn derive_broadcast_flags_excluding(
+        &mut self,
+        busy_window: Option<gpui::WindowId>,
+        cx: &mut Context<Self>,
+    ) {
         let bc = self.effective_broadcast(cx);
         let views: Vec<_> = self
             .ws
@@ -5877,7 +5885,7 @@ impl Root {
                 v.update(cx, |v, _| v.set_broadcast_active(active));
             }
         }
-        self.sync_prod_firewalls(cx);
+        self.sync_prod_firewalls_excluding(busy_window, cx);
     }
 
     fn select(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -10835,6 +10843,7 @@ impl Root {
         } else {
             None
         };
+        self.publish_local_prod_panes(cx);
         let ended = crate::window_hub::reconcile_broadcast(
             Some((self.window_id, &local_all, &local_eligible, shown)),
             cx,
@@ -10844,6 +10853,7 @@ impl Root {
 
     fn broadcast_active_closed(&mut self, id: PaneId, cx: &mut Context<Self>) {
         if crate::window_hub::global_broadcast(cx).is_on() {
+            self.publish_local_prod_panes(cx);
             let ended = crate::window_hub::broadcast_active_closed(Some(self.window_id), id, cx);
             self.broadcast_ended(ended, cx);
         }
@@ -10903,6 +10913,7 @@ impl Root {
             .collect();
         let plan = broadcast::plan_delivery(source_hidden, &receivers);
         if !plan.leave.is_empty() {
+            self.publish_local_prod_panes(cx);
             let ended = crate::window_hub::broadcast_leave(Some(self.window_id), &plan.leave, cx);
             self.toast(
                 ToastLevel::Info,
@@ -11382,6 +11393,7 @@ impl Root {
         let (tab, shown) = self.shown_tab_panes();
         let all = self.all_panes();
         let local_eligible = self.eligible_panes(cx);
+        self.publish_local_prod_panes(cx);
         let (res, ended) = crate::window_hub::toggle_broadcast_with_exclusions(
             self.window_id,
             scope,
@@ -11438,21 +11450,57 @@ impl Root {
             .any(|p| envs.get(p).is_some_and(|e| e.is_production))
     }
 
+    fn publish_local_prod_panes(&self, cx: &mut Context<Self>) {
+        let prod: std::collections::HashSet<PaneId> = self
+            .ws
+            .panes()
+            .filter_map(|(id, ps)| {
+                self.pane_state_env_label(id, ps, cx)
+                    .is_production
+                    .then_some(id)
+            })
+            .collect();
+        crate::window_hub::set_window_prod_panes(self.window_id, prod, cx);
+    }
+
     /// Derive `prod_firewall` on every terminal pane in this window: enabled when the setting is
     /// on AND either the pane itself is Production OR it participates in an active broadcast that
     /// has at least one Production member (across all windows for `Scope::All`).
     fn sync_prod_firewalls(&mut self, cx: &mut Context<Self>) {
+        self.sync_prod_firewalls_excluding(None, cx);
+    }
+
+    fn sync_prod_firewalls_excluding(
+        &mut self,
+        busy_window: Option<gpui::WindowId>,
+        cx: &mut Context<Self>,
+    ) {
         let fw_on = crate::prod_shield::firewall_enabled(&self.settings);
         let custom = Arc::new(crate::prod_shield::custom_rules(&self.settings));
+        let local = self.local_pane_envs(cx);
+        let prod_ids: std::collections::HashSet<PaneId> = local
+            .iter()
+            .filter_map(|(&id, env)| env.is_production.then_some(id))
+            .collect();
+        crate::window_hub::set_window_prod_panes(self.window_id, prod_ids, cx);
         let bc = self.effective_broadcast(cx);
-        let broadcast_has_prod = fw_on && bc.is_on() && self.any_pane_is_prod(bc.members(), cx);
+        let broadcast_has_prod = fw_on
+            && bc.is_on()
+            && crate::window_hub::any_pane_is_prod_excluding(
+                Some((self.window_id, &local)),
+                busy_window,
+                bc.members(),
+                cx,
+            );
         let updates: Vec<(PaneId, bool)> = self
             .ws
             .panes()
             .map(|(id, ps)| {
-                let arm = fw_on
-                    && (self.pane_state_env_label(id, ps, cx).is_production
-                        || (broadcast_has_prod && bc.contains(id)));
+                let is_prod = local
+                    .get(&id)
+                    .map(|e| e.is_production)
+                    .unwrap_or_else(|| self.pane_state_env_label(id, ps, cx).is_production);
+                let arm = fw_on && (is_prod || (broadcast_has_prod && bc.contains(id)));
                 (id, arm)
             })
             .collect();
@@ -11523,7 +11571,7 @@ impl Root {
         if matches!(
             crate::prod_shield::classify_broadcast_mix(&pairs),
             crate::prod_shield::BroadcastMix::Mixed { .. }
-        ) && crate::window_hub::stop_broadcast(None, cx)
+        ) && crate::window_hub::stop_broadcast(Some(self.window_id), cx)
         {
             self.derive_broadcast_flags(cx);
             self.toast(
