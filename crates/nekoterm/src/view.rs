@@ -419,6 +419,18 @@ pub fn pick_font(available: &[String]) -> Font {
     f
 }
 
+/// Snapshot taken right before writing a submit key to the PTY so fast local shells cannot
+/// race ahead of `Root::typed_in` opening a Fleet Diff round.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreSubmitSnapshot {
+    pub session_token: u64,
+    pub command_started_seq: u64,
+    pub integration_seen: bool,
+    pub command_seen: bool,
+    pub hidden: bool,
+    pub command_hint: Option<String>,
+}
+
 /// Something the user typed into a terminal, in a form every other terminal can encode for itself
 /// (broadcast typing: each receiving pane applies its own cursor-key, keypad and bracketed-paste
 /// modes, never the sender's).
@@ -432,6 +444,8 @@ pub enum Typed {
         /// The sending terminal's input gate said, before it sent this, that what is typed is
         /// hidden (a no-echo password).
         hidden: bool,
+        /// Pre-submit Fleet Diff baseline snapshot captured right before writing a submit key.
+        pre_submit: Option<PreSubmitSnapshot>,
     },
     /// Text the user committed (IME, dead keys).
     Text { text: String, hidden: bool },
@@ -522,6 +536,11 @@ pub enum ViewEvent {
         submit: SubmitKey,
         hidden: bool,
         session_token: u64,
+    },
+    /// An OSC 133 shell-integration command mark captured while Fleet Diff capture was armed.
+    FleetMark {
+        session_token: u64,
+        event: crate::ui::fleet_diff::FleetMarkEvent,
     },
 }
 
@@ -907,6 +926,9 @@ pub struct TerminalView {
     bound_window: Option<gpui::WindowId>,
     /// Restore keyboard focus to the terminal on the next render after closing Find without `&mut Window`.
     find_restore_focus: bool,
+    /// Bounded recent Fleet Diff marks drained on `on_wake` (cap 8) for race-free replay when
+    /// fast local shells complete before `Root` finishes opening the round.
+    recent_fleet_marks: std::collections::VecDeque<(u64, crate::ui::fleet_diff::FleetMarkEvent)>,
     _subs: Vec<gpui::Subscription>,
 }
 
@@ -1010,6 +1032,7 @@ impl TerminalView {
             trigger_alerts: TriggerRateLimiter::default(),
             bound_window: None,
             find_restore_focus: false,
+            recent_fleet_marks: std::collections::VecDeque::new(),
             _subs: Vec::new(),
         }
     }
@@ -1422,6 +1445,57 @@ impl TerminalView {
     /// Set by `Root::derive_broadcast_flags` only.
     pub fn set_broadcast_active(&mut self, active: bool) {
         self.broadcast_active = active;
+    }
+
+    /// Arm or disarm zero-polling Fleet Diff OSC 133 capture on the live terminal.
+    pub fn set_fleet_capture_armed(&mut self, armed: bool) {
+        if let Some(s) = self.lifecycle.running() {
+            s.terminal.shared.set_fleet_capture_armed(armed);
+        }
+        if !armed {
+            self.recent_fleet_marks.clear();
+        }
+    }
+
+    /// Snapshot sequence counters and optional command hint right before submitting a broadcast
+    /// command. Never reads the grid when input is hidden or alternate screen is active.
+    pub fn pre_submit_snapshot(&self, include_command_hint: bool) -> Option<PreSubmitSnapshot> {
+        let s = self.lifecycle.running()?;
+        let (command_started_seq, integration_seen, command_seen) =
+            s.terminal.shared.fleet_snapshot_meta();
+        let hidden = self.input_hidden();
+        let command_hint =
+            if include_command_hint && !hidden && !self.mode().contains(TermMode::ALT_SCREEN) {
+                self.current_input_line()
+                    .map(|l| crate::ui::fleet_diff::sanitize_command_label(&l))
+                    .filter(|l| !l.is_empty())
+            } else {
+                None
+            };
+        Some(PreSubmitSnapshot {
+            session_token: s.token,
+            command_started_seq,
+            integration_seen,
+            command_seen,
+            hidden,
+            command_hint,
+        })
+    }
+
+    /// Drain any unread Fleet Diff marks from `Shared` into `recent_fleet_marks` and return all
+    /// recently buffered `(session_token, event)` items for idempotent replay on round open.
+    pub fn take_replay_fleet_marks(&mut self) -> Vec<(u64, crate::ui::fleet_diff::FleetMarkEvent)> {
+        if let Some(s) = self.lifecycle.running() {
+            let token = s.token;
+            let fresh = s.terminal.shared.take_fleet_marks();
+            for ev in fresh {
+                while self.recent_fleet_marks.len() >= 8 {
+                    self.recent_fleet_marks.pop_front();
+                }
+                self.recent_fleet_marks.push_back((token, ev));
+            }
+        }
+        self.recent_fleet_marks.iter().cloned().collect()
     }
 
     /// Whether Observe mode (read-only pane lock) is active.
@@ -2166,6 +2240,7 @@ impl TerminalView {
                         }
                     }
                 });
+                self.recent_fleet_marks.clear();
                 self.lifecycle = ViewLifecycle::Running(Box::new(LiveSession {
                     terminal,
                     token: next_session_token(),
@@ -2313,6 +2388,8 @@ impl TerminalView {
             fresh_clipboard,
             fresh_notifs,
             inband_items,
+            fresh_fleet_marks,
+            fleet_token,
             exited,
             stream_dirty,
         ) = {
@@ -2320,6 +2397,7 @@ impl TerminalView {
                 return;
             };
             let t = &s.terminal;
+            let fleet_token = s.token;
             // Clear before looking so a change racing with this wake-up re-arms it.
             t.shared.notify.clear();
             // Load `exited` BEFORE reading `title_dirty`, `activity`, `bell`, `shell_dirty`, and
@@ -2364,6 +2442,7 @@ impl TerminalView {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .drain(..)
                 .collect();
+            let fresh_fleet_marks = t.shared.take_fleet_marks();
             (
                 title_changed,
                 output,
@@ -2375,6 +2454,8 @@ impl TerminalView {
                 fresh_clipboard,
                 fresh_notifs,
                 inband_items,
+                fresh_fleet_marks,
+                fleet_token,
                 exited,
                 stream_dirty,
             )
@@ -2454,6 +2535,19 @@ impl TerminalView {
                 crate::terminal::SharedInband::Msg(msg) => self.handle_inband_msg(msg, cx),
                 crate::terminal::SharedInband::Ask(req) => self.handle_inband_ask(req, cx),
             }
+        }
+        // Drain Fleet Diff marks BEFORE `if exited` so a final command output arriving right
+        // before process exit is never dropped.
+        for event in fresh_fleet_marks {
+            while self.recent_fleet_marks.len() >= 8 {
+                self.recent_fleet_marks.pop_front();
+            }
+            self.recent_fleet_marks
+                .push_back((fleet_token, event.clone()));
+            cx.emit(ViewEvent::FleetMark {
+                session_token: fleet_token,
+                event,
+            });
         }
         if exited {
             // Transition Running -> Ended once: drops live timers, wake task, IME preedit, and
@@ -2925,12 +3019,22 @@ impl TerminalView {
         if self.broadcast_active {
             // Asked before the key is sent: the key itself can change the answer (Enter ends a prompt).
             let hidden = self.input_echo_off();
+            let pre_submit = crate::prod_shield::is_submit_key(
+                &ks.key,
+                m.ctrl,
+                m.alt,
+                m.shift,
+                ks.modifiers.platform,
+            )
+            .then(|| self.pre_submit_snapshot(true))
+            .flatten();
             if self.send_key(&ks.key, ks.key_char.as_deref(), m, cx) {
                 cx.emit(ViewEvent::Typed(Typed::Key {
                     key: ks.key.clone(),
                     key_char: ks.key_char.clone(),
                     mods: m,
                     hidden,
+                    pre_submit,
                 }));
                 cx.stop_propagation();
             }

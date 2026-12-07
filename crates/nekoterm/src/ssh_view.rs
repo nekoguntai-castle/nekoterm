@@ -730,6 +730,11 @@ pub enum SshEvent {
         hidden: bool,
         session_token: u64,
     },
+    /// OSC 133 command mark captured while Fleet Diff capture was armed.
+    FleetMark {
+        session_token: u64,
+        event: crate::ui::fleet_diff::FleetMarkEvent,
+    },
 }
 
 /// Where a line of the connection log came from. Server text is never drawn like our own.
@@ -3945,6 +3950,13 @@ impl SshView {
                 submit: submit.clone(),
                 hidden: *hidden,
                 session_token: *session_token,
+            }),
+            ViewEvent::FleetMark {
+                session_token,
+                event,
+            } => cx.emit(SshEvent::FleetMark {
+                session_token: *session_token,
+                event: event.clone(),
             }),
         }));
         self.term = Some(view);

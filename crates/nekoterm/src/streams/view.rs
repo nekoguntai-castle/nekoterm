@@ -113,6 +113,11 @@ pub enum StreamEvent {
         hidden: bool,
         session_token: u64,
     },
+    /// OSC 133 command mark captured while Fleet Diff capture was armed.
+    FleetMark {
+        session_token: u64,
+        event: crate::ui::fleet_diff::FleetMarkEvent,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -714,6 +719,13 @@ impl StreamView {
                     submit: submit.clone(),
                     hidden: *hidden,
                     session_token: *session_token,
+                }),
+                ViewEvent::FleetMark {
+                    session_token,
+                    event,
+                } => cx.emit(StreamEvent::FleetMark {
+                    session_token: *session_token,
+                    event: event.clone(),
                 }),
             }),
         );

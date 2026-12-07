@@ -26,7 +26,7 @@ use alacritty_terminal::vte::ansi::Processor;
 use nekoterm_core::platform::Foreground;
 use nekoterm_core::shell_integration::WorkingDir;
 use nekoterm_core::shell_integration::marks::{
-    LineId, MarkKind, MarkTracker, Pos, Record, format_duration,
+    LineId, MarkKind, MarkTracker, MarkTransition, Pos, Record, format_duration,
 };
 use nekoterm_core::shell_integration::{OscScanner, ShellEvent};
 use std::collections::HashMap;
@@ -296,16 +296,27 @@ impl ShellState {
 
     /// A mark arrived and the emulator has handled everything before it: record it at the cursor.
     pub fn mark<T>(&mut self, term: &Term<T>, kind: MarkKind, exit: Option<i32>) {
+        let _ = self.mark_with_transition(term, kind, exit);
+    }
+
+    /// A mark arrived and the emulator has handled everything before it: record it at the cursor
+    /// and return the [`MarkTransition`] produced.
+    pub fn mark_with_transition<T>(
+        &mut self,
+        term: &Term<T>,
+        kind: MarkKind,
+        exit: Option<i32>,
+    ) -> MarkTransition {
         self.mark_seen = true;
         if kind == MarkKind::OutputStart {
             self.command_seen = true;
         }
         if !self.sync(term) {
-            return;
+            return MarkTransition::None;
         }
         let cursor = term.grid().cursor.point;
         let Some(line) = id_of_line(term, i64::from(cursor.line.0)) else {
-            return;
+            return MarkTransition::None;
         };
         let col = u32::try_from(cursor.column.0).unwrap_or(u32::MAX);
         let pos = Pos::new(line, col);
@@ -320,13 +331,46 @@ impl ShellState {
                 self.marks.set_last_command(&cmd);
             }
         }
-        self.marks.event(kind, exit, pos);
+        self.marks
+            .event_at_with_transition(kind, exit, pos, std::time::Instant::now())
     }
 
     /// Has the program sent a shell-integration prompt mark (OSC 133) in this session? (For the
     /// one-time setup hint, `shell_hint`.)
     pub fn integration_seen(&self) -> bool {
         self.mark_seen
+    }
+
+    /// Has the program sent at least one OSC 133;C (`OutputStart`) mark in this session?
+    pub fn command_seen(&self) -> bool {
+        self.command_seen
+    }
+
+    /// Strictly monotonic sequence number of the last started command (`0` if none yet).
+    pub fn last_started_seq(&self) -> u64 {
+        self.marks.last_started_seq()
+    }
+
+    /// Extract the sanitized command string recorded for `command_seq`, if still present.
+    pub fn command_for_seq(&self, command_seq: u64) -> Option<String> {
+        self.marks
+            .record_for_seq(command_seq)
+            .and_then(|r| r.command.clone())
+    }
+
+    /// Extract bounded output text for the finished command identified by `command_seq`.
+    pub fn output_text_for_seq<T>(
+        &mut self,
+        term: &Term<T>,
+        command_seq: u64,
+        max_bytes: usize,
+        max_lines: usize,
+    ) -> Option<(String, bool)> {
+        if !self.sync(term) {
+            return None;
+        }
+        let (start, end) = self.marks.record_for_seq(command_seq)?.output_span()?;
+        output_text_bounded(term, start, end, max_bytes, max_lines)
     }
 
     /// What the prompt marks say about the shell right now, for the close question (`close_ask`):
@@ -847,8 +891,14 @@ pub fn block_selection<T>(
 
 /// The text between two positions: from `start` to `end`, not including the end's line when it
 /// is at its first column. Wrapped rows are joined, trailing blanks and trailing blank lines are
-/// dropped, and the result is cut at [`MAX_COPY_BYTES`] (the flag says so).
-fn output_text<T>(term: &Term<T>, start: Pos, end: Pos) -> Option<(String, bool)> {
+/// dropped, and the result is cut at `max_bytes` or `max_lines` (the flag says so).
+pub fn output_text_bounded<T>(
+    term: &Term<T>,
+    start: Pos,
+    end: Pos,
+    max_bytes: usize,
+    max_lines: usize,
+) -> Option<(String, bool)> {
     let first = line_of_id(term, start.line);
     let end_line = line_of_id(term, end.line);
     let top = -(history(term) as i64);
@@ -858,9 +908,13 @@ fn output_text<T>(term: &Term<T>, start: Pos, end: Pos) -> Option<(String, bool)
     if first < top || last > bottom || first > bottom {
         return None;
     }
+    if max_lines == 0 {
+        return Some((String::new(), first <= last));
+    }
     let cols = term.columns();
     let mut out = String::new();
     let mut truncated = false;
+    let mut lines_emitted = 0usize;
     let mut row = first;
     while row <= last {
         let r = Line(i32::try_from(row).ok()?);
@@ -894,9 +948,10 @@ fn output_text<T>(term: &Term<T>, start: Pos, end: Pos) -> Option<(String, bool)
         out.push_str(&text);
         if !continues {
             out.push('\n');
+            lines_emitted += 1;
         }
-        if out.len() > MAX_COPY_BYTES {
-            let mut cut = MAX_COPY_BYTES;
+        if out.len() > max_bytes {
+            let mut cut = max_bytes;
             while !out.is_char_boundary(cut) {
                 cut -= 1;
             }
@@ -904,11 +959,22 @@ fn output_text<T>(term: &Term<T>, start: Pos, end: Pos) -> Option<(String, bool)
             truncated = true;
             break;
         }
+        if !continues && lines_emitted >= max_lines {
+            if row < last {
+                truncated = true;
+            }
+            break;
+        }
         row += 1;
     }
     let trimmed = out.trim_end_matches('\n').len();
     out.truncate(trimmed);
     Some((out, truncated))
+}
+
+/// The text between two positions cut at [`MAX_COPY_BYTES`].
+fn output_text<T>(term: &Term<T>, start: Pos, end: Pos) -> Option<(String, bool)> {
+    output_text_bounded(term, start, end, MAX_COPY_BYTES, usize::MAX)
 }
 
 #[cfg(test)]
@@ -1758,5 +1824,28 @@ mod tests {
 
         // Live queries with epoch 1 still see the live mark.
         assert_eq!(r.st.gutter_blocks_for(live_meta).len(), 1);
+    }
+
+    #[test]
+    fn output_text_bounded_enforces_lines_and_bytes_and_tracks_seq() {
+        let mut r = Rig::new(40, 20, 100);
+        assert!(!r.st.command_seen());
+        assert_eq!(r.st.last_started_seq(), 0);
+        r.command("seq1", 6, 0);
+        assert!(r.st.command_seen());
+        assert_eq!(r.st.last_started_seq(), 1);
+        assert_eq!(r.st.command_for_seq(1).as_deref(), Some("seq1"));
+
+        let (text, trunc) =
+            r.st.output_text_for_seq(&r.term, 1, 4096, 3)
+                .expect("bounded lines");
+        assert!(trunc);
+        assert_eq!(text, "seq1-out-0\nseq1-out-1\nseq1-out-2");
+
+        let (text_b, trunc_b) =
+            r.st.output_text_for_seq(&r.term, 1, 15, 100)
+                .expect("bounded bytes");
+        assert!(trunc_b);
+        assert!(text_b.len() <= 15);
     }
 }

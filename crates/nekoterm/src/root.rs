@@ -2872,7 +2872,10 @@ impl Root {
                     // A clean exit (status 0) or a close we asked for closes the pane (and its tab
                     // when it was the last); anything else keeps it with a status line.
                     ViewEvent::Ended(end) if end.is_clean() => this.close_pane(id, window, cx),
-                    ViewEvent::Ended(_) => this.broadcast_reconcile(true, cx),
+                    ViewEvent::Ended(_) => {
+                        crate::window_hub::fleet_pane_ended(Some(this.window_id), id, false, cx);
+                        this.broadcast_reconcile(true, cx);
+                    }
                     ViewEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
                     ViewEvent::TriggerAlert(n) => this.trigger_alert(n.clone(), cx),
                     ViewEvent::Notification { title, body } => {
@@ -2914,6 +2917,10 @@ impl Root {
                         window,
                         cx,
                     ),
+                    ViewEvent::FleetMark {
+                        session_token,
+                        event,
+                    } => this.on_fleet_mark(id, *session_token, event.clone(), cx),
                 })
             }
             Pane::Ssh(view) => {
@@ -3067,6 +3074,10 @@ impl Root {
                         window,
                         cx,
                     ),
+                    SshEvent::FleetMark {
+                        session_token,
+                        event,
+                    } => this.on_fleet_mark(id, *session_token, event.clone(), cx),
                 })
             }
             Pane::Stream(view) => {
@@ -3160,6 +3171,10 @@ impl Root {
                         window,
                         cx,
                     ),
+                    StreamEvent::FleetMark {
+                        session_token,
+                        event,
+                    } => this.on_fleet_mark(id, *session_token, event.clone(), cx),
                 })
             }
             Pane::RemoteDesktop(view) => {
@@ -5952,14 +5967,194 @@ impl Root {
         let views: Vec<_> = self
             .ws
             .panes()
-            .filter_map(|(id, p)| p.view.terminal(cx).map(|tv| (tv, bc.contains(id))))
+            .filter_map(|(id, p)| {
+                let in_bc = bc.contains(id);
+                let arm = in_bc || crate::window_hub::fleet_pane_needs_capture(id, cx);
+                p.view.terminal(cx).map(|tv| (tv, in_bc, arm))
+            })
             .collect();
-        for (v, active) in views {
+        for (v, active, arm) in views {
             if v.read(cx).broadcast_flag() != active {
                 v.update(cx, |v, _| v.set_broadcast_active(active));
             }
+            v.update(cx, |v, _| v.set_fleet_capture_armed(arm));
         }
         self.sync_prod_firewalls_excluding(busy_window, cx);
+    }
+
+    pub(crate) fn focus_pane_public(
+        &mut self,
+        id: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.focus_pane(id, window, cx)
+    }
+
+    /// Build a [`crate::ui::fleet_diff::PaneInit`] and any buffered replay marks for a local pane.
+    pub(crate) fn fleet_pane_init_public(
+        &self,
+        pane_id: PaneId,
+        multiline: bool,
+        cx: &mut gpui::App,
+    ) -> Option<(
+        crate::ui::fleet_diff::PaneInit,
+        Vec<(u64, crate::ui::fleet_diff::FleetMarkEvent)>,
+    )> {
+        self.fleet_pane_init_with_override(pane_id, None, multiline, cx)
+    }
+
+    fn fleet_pane_init_with_override(
+        &self,
+        pane_id: PaneId,
+        pre_override: Option<&crate::view::PreSubmitSnapshot>,
+        multiline: bool,
+        cx: &mut gpui::App,
+    ) -> Option<(
+        crate::ui::fleet_diff::PaneInit,
+        Vec<(u64, crate::ui::fleet_diff::FleetMarkEvent)>,
+    )> {
+        let ps = self.ws.pane(pane_id)?;
+        let tv = ps.view.terminal(cx)?;
+        let snap = match pre_override {
+            Some(s) => s.clone(),
+            None => tv.read(cx).pre_submit_snapshot(false)?,
+        };
+        let label = ps.stable_label(cx);
+        let host_token = if ps.private {
+            None
+        } else {
+            extract_host_token(&label)
+        };
+        let env_badge = if ps.private {
+            Some("PRIVATE".to_string())
+        } else {
+            self.pane_env_public(pane_id, cx)
+                .and_then(|e| e.is_production.then(|| "PROD".to_string()))
+        };
+        let next_seq = snap.command_started_seq.saturating_add(1);
+        let mode = if multiline {
+            crate::ui::fleet_diff::CaptureMode::MultiLine { min_seq: next_seq }
+        } else {
+            crate::ui::fleet_diff::CaptureMode::ExactSeq {
+                target_seq: next_seq,
+            }
+        };
+        let replay = tv.update(cx, |v, _| v.take_replay_fleet_marks());
+        let init = crate::ui::fleet_diff::PaneInit {
+            pane_id,
+            label,
+            host_token,
+            env_badge,
+            is_private: ps.private,
+            session_token: snap.session_token,
+            mode,
+            has_integration: snap.integration_seen,
+            hidden_at_submit: snap.hidden,
+        };
+        Some((init, replay))
+    }
+
+    fn on_fleet_mark(
+        &mut self,
+        pane_id: PaneId,
+        session_token: u64,
+        event: crate::ui::fleet_diff::FleetMarkEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let (changed, still_needs_capture) = crate::window_hub::fleet_apply_mark(
+            Some(self.window_id),
+            pane_id,
+            session_token,
+            event,
+            cx,
+        );
+        if !still_needs_capture
+            && !self.effective_broadcast(cx).contains(pane_id)
+            && let Some(tv) = self.ws.pane(pane_id).and_then(|p| p.view.terminal(cx))
+        {
+            tv.update(cx, |v, _| v.set_fleet_capture_armed(false));
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Snapshot `PaneInit`s for `all_panes` across all windows BEFORE writing to receiver PTYs,
+    /// using `src_pre_submit` for `src` (which already wrote its submit key when called from
+    /// `typed_in`).
+    pub(super) fn snapshot_fleet_panes(
+        &self,
+        src: Option<(PaneId, Option<&crate::view::PreSubmitSnapshot>)>,
+        all_panes: &[PaneId],
+        multiline: bool,
+        force_hidden: bool,
+        cx: &mut gpui::App,
+    ) -> Vec<(
+        crate::ui::fleet_diff::PaneInit,
+        Vec<(u64, crate::ui::fleet_diff::FleetMarkEvent)>,
+    )> {
+        let mut local_inits = std::collections::HashMap::new();
+        for &pid in all_panes {
+            let pre_ovr = src.and_then(|(s_id, ovr)| (s_id == pid).then_some(ovr).flatten());
+            if let Some((mut init, replay)) =
+                self.fleet_pane_init_with_override(pid, pre_ovr, multiline, cx)
+            {
+                if force_hidden {
+                    init.hidden_at_submit = true;
+                }
+                local_inits.insert(pid, (init, replay));
+            }
+        }
+        let mut collected = crate::window_hub::fleet_collect_pane_inits_with_local(
+            self.window_id,
+            local_inits,
+            all_panes,
+            multiline,
+            cx,
+        );
+        if force_hidden {
+            for (init, _) in &mut collected {
+                init.hidden_at_submit = true;
+            }
+        }
+        collected
+    }
+
+    /// Open a Fleet Diff round from pre-snapshotted pane inits and refresh any freshly arrived
+    /// buffered marks from local panes (for fast local shells).
+    pub(super) fn commit_fleet_round(
+        &mut self,
+        source_pane: PaneId,
+        scope: broadcast::Scope,
+        command_hint: &str,
+        mut panes_with_replay: Vec<(
+            crate::ui::fleet_diff::PaneInit,
+            Vec<(u64, crate::ui::fleet_diff::FleetMarkEvent)>,
+        )>,
+        cx: &mut Context<Self>,
+    ) {
+        if panes_with_replay.len() < 2 {
+            return;
+        }
+        // Pull any marks that arrived on local panes right after writing to their PTYs.
+        for (init, replay) in &mut panes_with_replay {
+            if let Some(tv) = self.ws.pane(init.pane_id).and_then(|p| p.view.terminal(cx)) {
+                let extra = tv.update(cx, |v, _| v.take_replay_fleet_marks());
+                replay.extend(extra);
+            }
+        }
+        let started_ms = crate::stats::now_ns() / 1_000_000;
+        crate::window_hub::fleet_open_round_with_local(
+            self.window_id,
+            source_pane,
+            scope,
+            command_hint,
+            started_ms,
+            panes_with_replay,
+            cx,
+        );
+        cx.notify();
     }
 
     fn select(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -7089,16 +7284,19 @@ impl Root {
         if removed.is_empty() {
             return;
         }
-        let ids: Vec<PaneId> = removed.iter().map(|(id, _)| *id).collect();
+        let ids: Vec<(PaneId, bool)> = removed.iter().map(|(id, st)| (*id, st.private)).collect();
         for (_, st) in &removed {
             self.track_cleanup(&st.view, window, cx);
         }
         drop(removed);
+        for &(id, was_private) in &ids {
+            crate::window_hub::fleet_pane_ended(Some(self.window_id), id, was_private, cx);
+        }
         if let Some(a) = typing_in {
             self.broadcast_active_closed(a, cx);
         }
         self.broadcast_reconcile(false, cx);
-        for id in ids {
+        for (id, _) in ids {
             self.pending.drop_pane(id);
         }
         self.prune_marks();
@@ -7170,11 +7368,13 @@ impl Root {
         let Some((state, fate)) = self.ws.close_pane(id) else {
             return;
         };
+        let was_private = state.private;
         // The tree, the map, the active pane and the zoom were updated together by the
         // workspace; dropping the state ends the session and releases the view. A file browser's
         // transfers are cancelled first (its clean-up is remembered for a quit that follows).
         self.track_cleanup(&state.view, window, cx);
         drop(state);
+        crate::window_hub::fleet_pane_ended(Some(self.window_id), id, was_private, cx);
         if was_active {
             self.broadcast_active_closed(id, cx);
         }
@@ -11005,9 +11205,10 @@ impl Root {
     /// The pane `src` sent what the user typed; under broadcast the other receivers get it too,
     /// each encoding it with its own terminal modes.
     fn typed_in(&mut self, src: PaneId, typed: &crate::view::Typed, cx: &mut Context<Self>) {
-        if !self.effective_broadcast(cx).is_on() {
+        let bc = self.effective_broadcast(cx);
+        let Some(scope) = bc.scope() else {
             return;
-        }
+        };
         self.broadcast_reconcile(true, cx);
         // Only what the active pane's own keyboard sent is broadcast.
         if self.ws.active_pane_id() != Some(src) {
@@ -11017,8 +11218,40 @@ impl Root {
         if targets.len() < 2 {
             return;
         }
+        let receivers = self.broadcast_receivers(src, typed.hidden(), &targets, cx);
+        let fleet_submit = match typed {
+            crate::view::Typed::Key {
+                key,
+                mods,
+                pre_submit,
+                ..
+            } if crate::prod_shield::is_submit_key(key, mods.ctrl, mods.alt, mods.shift, false)
+                && !receivers.is_empty() =>
+            {
+                let mut round_panes = Vec::with_capacity(1 + receivers.len());
+                round_panes.push(src);
+                round_panes.extend_from_slice(&receivers);
+                let hint = if typed.hidden() {
+                    String::new()
+                } else {
+                    pre_submit
+                        .as_ref()
+                        .and_then(|s| s.command_hint.clone())
+                        .unwrap_or_default()
+                };
+                let snap = self.snapshot_fleet_panes(
+                    Some((src, pre_submit.as_ref())),
+                    &round_panes,
+                    false,
+                    typed.hidden(),
+                    cx,
+                );
+                Some((hint, snap))
+            }
+            _ => None,
+        };
         let mut remote = Vec::new();
-        for id in self.broadcast_receivers(src, typed.hidden(), &targets, cx) {
+        for id in receivers {
             if let Some(t) = self.ws.pane(id).and_then(|p| p.view.terminal(cx)) {
                 t.update(cx, |v, cx| v.receive_typed(typed, cx));
             } else {
@@ -11027,6 +11260,9 @@ impl Root {
         }
         if !remote.is_empty() {
             crate::window_hub::deliver_typed_to_panes(Some(self.window_id), &remote, typed, cx);
+        }
+        if let Some((hint, snap)) = fleet_submit {
+            self.commit_fleet_round(src, scope, &hint, snap, cx);
         }
     }
 
@@ -11725,6 +11961,7 @@ impl Root {
                 }
             }
         }
+        let pre_submit = tv.read(cx).pre_submit_snapshot(true);
         let sent = tv.update(cx, |v, cx| v.send_checked_broadcast_submit(&submit, cx));
         if sent && self.effective_broadcast(cx).is_on() {
             let typed = crate::view::Typed::Key {
@@ -11732,6 +11969,7 @@ impl Root {
                 key_char: submit.key_char,
                 mods: submit.mods,
                 hidden,
+                pre_submit,
             };
             self.typed_in(src, &typed, cx);
         }
@@ -11838,6 +12076,7 @@ impl Root {
                         );
                         return;
                     }
+                    let pre_submit = tv.read(cx).pre_submit_snapshot(true);
                     let sent = tv.update(cx, |v, cx| v.send_approved_submit(&submit, cx));
                     if sent && now_broadcasting {
                         let typed = crate::view::Typed::Key {
@@ -11845,6 +12084,7 @@ impl Root {
                             key_char: submit.key_char.clone(),
                             mods: submit.mods,
                             hidden: false,
+                            pre_submit,
                         };
                         r.typed_in(pane, &typed, cx);
                     }
@@ -15448,6 +15688,28 @@ impl Root {
         }
         self.tab_reveal = 0;
     }
+}
+
+/// Extract a host-like token from a pane's stable label (e.g. `deploy@web-01.prod:22` ->
+/// `web-01.prod`), ignoring generic local shell labels.
+fn extract_host_token(label: &str) -> Option<String> {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let after_at = trimmed.rsplit_once('@').map_or(trimmed, |(_, h)| h);
+    let host = if let Some(rest) = after_at.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(after_at)
+    } else if after_at.matches(':').count() == 1 {
+        after_at.split(':').next().unwrap_or(after_at)
+    } else {
+        after_at
+    };
+    let host = host.trim();
+    if host.len() < 3 || host.contains(char::is_whitespace) {
+        return None;
+    }
+    Some(host.to_string())
 }
 
 /// Shared tiled pane header height decision used by both `Root::pane_header` (sizing in

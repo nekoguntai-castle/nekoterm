@@ -47,6 +47,24 @@ pub enum MarkKind {
     CommandEnd,
 }
 
+/// What state transition a mark produced in [`MarkTracker::event_at_with_transition`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkTransition {
+    None,
+    PromptStarted,
+    CommandStarted {
+        command_seq: u64,
+    },
+    CommandFinished {
+        command_seq: u64,
+        exit: Option<i32>,
+        duration: Option<Duration>,
+    },
+    OrphanCommandEnd {
+        exit: Option<i32>,
+    },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Pos {
     pub line: LineId,
@@ -79,6 +97,8 @@ pub struct Record {
     pub duration: Option<Duration>,
     /// Sanitized single-line command text captured at C, for sticky display.
     pub command: Option<String>,
+    /// Strictly monotonic sequence assigned when C (`OutputStart`) is accepted.
+    pub command_seq: Option<u64>,
 }
 
 impl Record {
@@ -196,6 +216,12 @@ pub fn sanitize_command(raw: &str) -> String {
 #[derive(Debug, Default)]
 pub struct MarkTracker {
     records: VecDeque<Record>,
+    /// Strictly monotonic counter assigned on each accepted OSC 133;C. Never reset by `clear()`
+    /// or `remap()`.
+    next_command_seq: u64,
+    /// Monotonic sequence number of the last accepted OSC 133;D that closed a command. Never
+    /// reset by `clear()` or `remap()`.
+    last_finished_seq: u64,
 }
 
 impl MarkTracker {
@@ -211,6 +237,24 @@ impl MarkTracker {
         self.records.is_empty()
     }
 
+    /// Monotonic sequence of the most recently started command (`0` if no C mark was accepted yet).
+    pub fn last_started_seq(&self) -> u64 {
+        self.next_command_seq
+    }
+
+    /// Monotonic sequence of the most recently finished command (`0` if no D mark closed a command yet).
+    pub fn last_finished_seq(&self) -> u64 {
+        self.last_finished_seq
+    }
+
+    /// Look up a record by its monotonic `command_seq` (scans from newest).
+    pub fn record_for_seq(&self, seq: u64) -> Option<&Record> {
+        self.records
+            .iter()
+            .rev()
+            .find(|r| r.command_seq == Some(seq))
+    }
+
     pub fn clear(&mut self) {
         self.records.clear();
     }
@@ -222,6 +266,17 @@ impl MarkTracker {
 
     /// Like [`MarkTracker::event`] with an explicit timestamp (used by tests and callers).
     pub fn event_at(&mut self, kind: MarkKind, exit: Option<i32>, pos: Pos, now: Instant) {
+        let _ = self.event_at_with_transition(kind, exit, pos, now);
+    }
+
+    /// Apply a mark at `now` and report the exact transition that occurred.
+    pub fn event_at_with_transition(
+        &mut self,
+        kind: MarkKind,
+        exit: Option<i32>,
+        pos: Pos,
+        now: Instant,
+    ) -> MarkTransition {
         match kind {
             MarkKind::PromptStart => {
                 while self
@@ -245,10 +300,12 @@ impl MarkTracker {
                     finished_at: None,
                     duration: None,
                     command: None,
+                    command_seq: None,
                 });
                 while self.records.len() > MAX_RECORDS {
                     self.records.pop_front();
                 }
+                MarkTransition::PromptStarted
             }
             MarkKind::CommandStart => {
                 if let Some(r) = self.records.back_mut()
@@ -258,26 +315,48 @@ impl MarkTracker {
                 {
                     r.input = Some(pos);
                 }
+                MarkTransition::None
             }
             MarkKind::OutputStart => {
                 if let Some(r) = self.records.back_mut()
                     && r.output.is_none()
                     && pos >= r.input.unwrap_or(r.prompt)
                 {
+                    self.next_command_seq = self.next_command_seq.saturating_add(1);
+                    let seq = self.next_command_seq;
                     r.output = Some(pos);
                     r.started_at = Some(now);
+                    r.command_seq = Some(seq);
+                    return MarkTransition::CommandStarted { command_seq: seq };
                 }
+                MarkTransition::None
             }
             MarkKind::CommandEnd => {
-                if let Some(r) = self.records.back_mut()
-                    && let Some(out) = r.output
-                    && r.end.is_none()
-                    && pos >= out
-                {
-                    r.end = Some(pos);
-                    r.exit = exit;
-                    r.finished_at = Some(now);
-                    r.duration = r.started_at.map(|s| now.saturating_duration_since(s));
+                if let Some(r) = self.records.back_mut() {
+                    if let Some(out) = r.output
+                        && r.end.is_none()
+                        && pos >= out
+                    {
+                        r.end = Some(pos);
+                        r.exit = exit;
+                        r.finished_at = Some(now);
+                        r.duration = r.started_at.map(|s| now.saturating_duration_since(s));
+                        if let Some(seq) = r.command_seq {
+                            self.last_finished_seq = seq;
+                            return MarkTransition::CommandFinished {
+                                command_seq: seq,
+                                exit,
+                                duration: r.duration,
+                            };
+                        }
+                        return MarkTransition::OrphanCommandEnd { exit };
+                    }
+                    if r.output.is_none() {
+                        return MarkTransition::OrphanCommandEnd { exit };
+                    }
+                    MarkTransition::None
+                } else {
+                    MarkTransition::OrphanCommandEnd { exit }
                 }
             }
         }
@@ -368,6 +447,11 @@ impl MarkTracker {
                 finished_at: if end.is_some() { r.finished_at } else { None },
                 duration: if end.is_some() { r.duration } else { None },
                 command: r.command,
+                command_seq: if output.is_some() {
+                    r.command_seq
+                } else {
+                    None
+                },
             });
         }
         // Positions that no longer keep their order (a mapping that merged lines) are not
@@ -670,5 +754,72 @@ mod tests {
         assert_eq!(r.output_last_row(), None);
         assert_eq!(r.row_span(), None);
         assert_eq!(t.block_containing_row(11), None);
+    }
+
+    #[test]
+    fn command_seq_is_strictly_monotonic_across_clear_and_remap() {
+        let mut t = MarkTracker::new();
+        let t0 = Instant::now();
+        assert_eq!(t.last_started_seq(), 0);
+        assert_eq!(t.last_finished_seq(), 0);
+
+        assert_eq!(
+            t.event_at_with_transition(PromptStart, None, p(1), t0),
+            MarkTransition::PromptStarted
+        );
+        assert_eq!(
+            t.event_at_with_transition(OutputStart, None, p(2), t0),
+            MarkTransition::CommandStarted { command_seq: 1 }
+        );
+        assert_eq!(t.last_started_seq(), 1);
+        assert_eq!(
+            t.event_at_with_transition(CommandEnd, Some(0), p(4), t0 + Duration::from_millis(50)),
+            MarkTransition::CommandFinished {
+                command_seq: 1,
+                exit: Some(0),
+                duration: Some(Duration::from_millis(50)),
+            }
+        );
+        assert_eq!(t.last_finished_seq(), 1);
+        assert_eq!(t.records()[0].command_seq, Some(1));
+        assert_eq!(t.record_for_seq(1).map(|r| r.prompt), Some(p(1)));
+
+        // Duplicate CommandEnd yields None (not OrphanCommandEnd).
+        assert_eq!(
+            t.event_at_with_transition(CommandEnd, Some(0), p(5), t0),
+            MarkTransition::None
+        );
+
+        // Clear resets records, NEVER next_command_seq or last_finished_seq.
+        t.clear();
+        assert!(t.is_empty());
+        assert_eq!(t.last_started_seq(), 1);
+        assert_eq!(t.last_finished_seq(), 1);
+
+        // Next command gets seq 2.
+        t.event_at_with_transition(PromptStart, None, p(10), t0);
+        assert_eq!(
+            t.event_at_with_transition(OutputStart, None, p(11), t0),
+            MarkTransition::CommandStarted { command_seq: 2 }
+        );
+        // Remap keeps command_seq on surviving records and never resets counters.
+        t.remap(|q| Some(Pos::new(q.line + 5, q.col)));
+        assert_eq!(t.records()[0].command_seq, Some(2));
+        assert_eq!(
+            t.event_at_with_transition(CommandEnd, Some(7), p(18), t0),
+            MarkTransition::CommandFinished {
+                command_seq: 2,
+                exit: Some(7),
+                duration: Some(Duration::ZERO),
+            }
+        );
+        assert_eq!(t.last_finished_seq(), 2);
+
+        // Orphan D without C emits OrphanCommandEnd.
+        t.event_at_with_transition(PromptStart, None, p(20), t0);
+        assert_eq!(
+            t.event_at_with_transition(CommandEnd, Some(3), p(21), t0),
+            MarkTransition::OrphanCommandEnd { exit: Some(3) }
+        );
     }
 }

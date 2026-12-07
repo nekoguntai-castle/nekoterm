@@ -226,6 +226,8 @@ pub struct AppRuntime {
     pub update: Option<Entity<crate::update::UpdateController>>,
     /// The one broadcast of the app and the window that started it (`ui/broadcast.rs`).
     pub broadcast: broadcast::Owner<WindowId>,
+    /// App-wide Live Broadcast Fleet Diff store (`ui/fleet_diff.rs`).
+    pub fleet_diff: crate::ui::fleet_diff::FleetDiffStore,
     window_prod_panes: HashMap<WindowId, std::collections::HashSet<PaneId>>,
     last_activity: Instant,
     idle_locked: bool,
@@ -273,6 +275,7 @@ impl Default for AppRuntime {
             initial_restore_taken: false,
             update: None,
             broadcast: broadcast::Owner::default(),
+            fleet_diff: crate::ui::fleet_diff::FleetDiffStore::new(),
             window_prod_panes: HashMap::new(),
             last_activity: Instant::now(),
             idle_locked: false,
@@ -655,6 +658,32 @@ pub fn prune_closed_windows(cx: &mut App) {
             broadcast_window_closed(*id, cx);
         }
         reconcile_broadcast(None, cx);
+        // Any pane that belonged to a closed window is no longer live: scrub Private pane outputs
+        // across all rounds and mark active pending/running panes disconnected.
+        let live_panes: std::collections::HashSet<PaneId> =
+            all_panes_across_windows_with_local(None, cx)
+                .into_iter()
+                .collect();
+        let fleet_changed = cx.update_global::<AppRuntime, _>(|rt, _| {
+            let mut missing: Vec<PaneId> = Vec::new();
+            for round in rt.fleet_diff.rounds() {
+                for entry in &round.panes {
+                    if !live_panes.contains(&entry.pane_id) && !missing.contains(&entry.pane_id) {
+                        missing.push(entry.pane_id);
+                    }
+                }
+            }
+            let mut any = false;
+            for pid in missing {
+                if rt.fleet_diff.handle_pane_ended(pid, false) {
+                    any = true;
+                }
+            }
+            any
+        });
+        if fleet_changed {
+            notify_all_windows_excluding(None, cx);
+        }
         if let Some(handle) = target_terminal_window(cx) {
             let _ = handle.update(cx, |view, window, cx| {
                 if let Ok(root) = view.downcast::<Root>() {
@@ -2534,8 +2563,15 @@ pub fn broadcast_leave(caller: Option<WindowId>, ids: &[PaneId], cx: &mut App) -
     if !broadcast_is_on(cx) || ids.is_empty() {
         return None;
     }
-    let stopped = cx.update_global::<AppRuntime, _>(|rt, _| rt.broadcast.leave(ids));
+    let (stopped, fleet_changed) = cx.update_global::<AppRuntime, _>(|rt, _| {
+        let fleet_changed = rt.fleet_diff.mark_panes_left(ids);
+        let stopped = rt.broadcast.leave(ids);
+        (stopped, fleet_changed)
+    });
     sync_all_broadcast_views(caller, cx);
+    if fleet_changed {
+        notify_all_windows_excluding(caller, cx);
+    }
     announce_stop(stopped, caller, cx)
 }
 
@@ -2753,6 +2789,248 @@ pub fn inspect_other_window_prod_receivers(
         }
     }
     None
+}
+
+// ---------------------------------------------------------------- Fleet Diff cross-window hub
+
+fn notify_all_windows_excluding(excluding: Option<WindowId>, cx: &mut App) {
+    for (id, handle, _) in live_windows(cx) {
+        if excluding == Some(id) {
+            continue;
+        }
+        let _ = handle.update(cx, |view, _, cx| {
+            if let Ok(root) = view.downcast::<Root>() {
+                root.update(cx, |_r, cx| cx.notify());
+            }
+        });
+    }
+}
+
+/// Read the app-global [`crate::ui::fleet_diff::FleetDiffStore`] without cloning it.
+#[allow(dead_code)]
+pub fn with_fleet_diff<R>(
+    cx: &App,
+    f: impl FnOnce(&crate::ui::fleet_diff::FleetDiffStore) -> R,
+) -> Option<R> {
+    cx.try_global::<AppRuntime>().map(|rt| f(&rt.fleet_diff))
+}
+
+/// Whether `pane_id` still needs `fleet_capture_armed` for an in-flight Fleet Diff round.
+pub fn fleet_pane_needs_capture(pane_id: PaneId, cx: &App) -> bool {
+    cx.try_global::<AppRuntime>()
+        .is_some_and(|rt| rt.fleet_diff.pane_needs_capture(pane_id))
+}
+
+/// Collect `PaneInit` + buffered replay marks for `panes` across all open windows without
+/// re-entrantly touching `local_window`'s `Root`.
+pub fn fleet_collect_pane_inits_with_local(
+    local_window: WindowId,
+    mut local_inits: HashMap<
+        PaneId,
+        (
+            crate::ui::fleet_diff::PaneInit,
+            Vec<(u64, crate::ui::fleet_diff::FleetMarkEvent)>,
+        ),
+    >,
+    panes: &[PaneId],
+    multiline: bool,
+    cx: &mut App,
+) -> Vec<(
+    crate::ui::fleet_diff::PaneInit,
+    Vec<(u64, crate::ui::fleet_diff::FleetMarkEvent)>,
+)> {
+    let mut remote_needed: Vec<PaneId> = panes
+        .iter()
+        .copied()
+        .filter(|p| !local_inits.contains_key(p))
+        .collect();
+    if !remote_needed.is_empty() {
+        for (id, handle, _) in live_windows(cx) {
+            if id == local_window || remote_needed.is_empty() {
+                continue;
+            }
+            let mut found = Vec::new();
+            let _ = handle.update(cx, |view, _, cx| {
+                if let Ok(root) = view.downcast::<Root>() {
+                    root.update(cx, |r, cx| {
+                        for &pid in &remote_needed {
+                            if let Some(entry) = r.fleet_pane_init_public(pid, multiline, cx) {
+                                found.push((pid, entry));
+                            }
+                        }
+                    });
+                }
+            });
+            for (pid, entry) in found {
+                local_inits.insert(pid, entry);
+            }
+            remote_needed.retain(|p| !local_inits.contains_key(p));
+        }
+    }
+    let mut out = Vec::with_capacity(panes.len());
+    for &pid in panes {
+        if let Some(entry) = local_inits.remove(&pid) {
+            out.push(entry);
+        }
+    }
+    out
+}
+
+/// Open a new Fleet Diff round in `AppRuntime` and idempotently replay any buffered marks that
+/// arrived before the round was created (e.g. fast local shells).
+#[allow(clippy::too_many_arguments)]
+pub fn fleet_open_round_with_local(
+    caller: WindowId,
+    source_pane: PaneId,
+    scope: broadcast::Scope,
+    command_hint: &str,
+    started_ms: u64,
+    panes_with_replay: Vec<(
+        crate::ui::fleet_diff::PaneInit,
+        Vec<(u64, crate::ui::fleet_diff::FleetMarkEvent)>,
+    )>,
+    cx: &mut App,
+) -> u64 {
+    ensure_runtime(cx);
+    let mut inits = Vec::with_capacity(panes_with_replay.len());
+    let mut replays = Vec::new();
+    for (init, marks) in panes_with_replay {
+        let pid = init.pane_id;
+        inits.push(init);
+        if !marks.is_empty() {
+            replays.push((pid, marks));
+        }
+    }
+    let round_id = cx.update_global::<AppRuntime, _>(|rt, _| {
+        let id = rt
+            .fleet_diff
+            .open_round(source_pane, scope, command_hint, started_ms, inits);
+        for (pid, marks) in replays {
+            for (tok, ev) in marks {
+                rt.fleet_diff.apply_mark(pid, tok, ev);
+            }
+        }
+        id
+    });
+    notify_all_windows_excluding(Some(caller), cx);
+    round_id
+}
+
+/// Apply one OSC 133 `FleetMarkEvent` to `AppRuntime::fleet_diff`.
+/// Returns `(changed, still_needs_capture)`.
+pub fn fleet_apply_mark(
+    caller: Option<WindowId>,
+    pane_id: PaneId,
+    session_token: u64,
+    event: crate::ui::fleet_diff::FleetMarkEvent,
+    cx: &mut App,
+) -> (bool, bool) {
+    if cx.try_global::<AppRuntime>().is_none() {
+        return (false, false);
+    }
+    let (changed, needs_capture) = cx.update_global::<AppRuntime, _>(|rt, _| {
+        let changed = rt.fleet_diff.apply_mark(pane_id, session_token, event);
+        let needs = rt.fleet_diff.pane_needs_capture(pane_id);
+        (changed, needs)
+    });
+    if changed {
+        notify_all_windows_excluding(caller, cx);
+    }
+    (changed, needs_capture)
+}
+
+/// Handle a pane closing or disconnecting: scrub Private pane output across all rounds and mark
+/// active pending/running entries as disconnected.
+pub fn fleet_pane_ended(
+    caller: Option<WindowId>,
+    pane_id: PaneId,
+    scrub_private: bool,
+    cx: &mut App,
+) {
+    if cx.try_global::<AppRuntime>().is_none() {
+        return;
+    }
+    let changed = cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.fleet_diff.handle_pane_ended(pane_id, scrub_private)
+    });
+    if changed {
+        notify_all_windows_excluding(caller, cx);
+    }
+}
+
+/// Update Fleet Diff normalization options app-wide and notify all windows.
+#[allow(dead_code)]
+pub fn fleet_set_norm_options(
+    caller: Option<WindowId>,
+    opts: crate::ui::fleet_diff::NormOptions,
+    cx: &mut App,
+) {
+    ensure_runtime(cx);
+    let changed = cx.update_global::<AppRuntime, _>(|rt, _| rt.fleet_diff.set_norm_options(opts));
+    if changed {
+        notify_all_windows_excluding(caller, cx);
+    }
+}
+
+/// Override (or clear) the baseline pane for `round_id` and notify all windows.
+#[allow(dead_code)]
+pub fn fleet_set_baseline_override(
+    caller: Option<WindowId>,
+    round_id: u64,
+    pane_id: Option<PaneId>,
+    cx: &mut App,
+) {
+    ensure_runtime(cx);
+    let changed = cx.update_global::<AppRuntime, _>(|rt, _| {
+        rt.fleet_diff.set_baseline_override(round_id, pane_id)
+    });
+    if changed {
+        notify_all_windows_excluding(caller, cx);
+    }
+}
+
+/// Clear all recorded Fleet Diff rounds and notify all windows.
+#[allow(dead_code)]
+pub fn fleet_clear(caller: Option<WindowId>, cx: &mut App) {
+    if cx.try_global::<AppRuntime>().is_none() {
+        return;
+    }
+    cx.update_global::<AppRuntime, _>(|rt, _| rt.fleet_diff.clear());
+    notify_all_windows_excluding(caller, cx);
+}
+
+/// Freeze the currently active Fleet Diff round so subsequent non-broadcast commands do not attach.
+#[allow(dead_code)]
+pub fn fleet_freeze_active(caller: Option<WindowId>, cx: &mut App) {
+    if cx.try_global::<AppRuntime>().is_none() {
+        return;
+    }
+    cx.update_global::<AppRuntime, _>(|rt, _| rt.fleet_diff.freeze_active());
+    notify_all_windows_excluding(caller, cx);
+}
+
+/// Focus `pane_id` in another open OS window (the caller handles its own local window directly to
+/// avoid re-entrancy). Returns `true` if another window owned and focused `pane_id`.
+#[allow(dead_code)]
+pub fn focus_pane_across_windows(local_window: WindowId, pane_id: PaneId, cx: &mut App) -> bool {
+    for (id, handle, _) in live_windows(cx) {
+        if id == local_window {
+            continue;
+        }
+        let mut focused = false;
+        let _ = handle.update(cx, |view, window, cx| {
+            if let Ok(root) = view.downcast::<Root>() {
+                focused = root.update(cx, |r, cx| r.focus_pane_public(pane_id, window, cx));
+                if focused {
+                    window.activate_window();
+                }
+            }
+        });
+        if focused {
+            return true;
+        }
+    }
+    false
 }
 
 /// Total unfinished SFTP + in-band transfers across all open windows.
@@ -5359,5 +5637,183 @@ mod gpui_tests {
             .and_then(|w| w.root.upgrade())
             .expect("root")
             .read(app)
+    }
+}
+
+#[cfg(test)]
+mod fleet_diff_plumbing_tests {
+    use super::*;
+    use crate::ui::fleet_diff::{CaptureMode, FleetMarkEvent, PaneInit, PaneOutcome};
+
+    #[test]
+    fn fast_command_buffered_replay_session_token_rejection_hidden_redaction_and_private_scrub() {
+        let mut rt = AppRuntime::default();
+        let p0 = PaneId::alloc();
+        let p1 = PaneId::alloc();
+        let p2 = PaneId::alloc();
+        let p3 = PaneId::alloc();
+
+        // Simulate fast local shell p0 finishing BEFORE open_round runs: buffered marks replayed!
+        let replay_p0 = vec![
+            (
+                100u64,
+                FleetMarkEvent::CommandStarted {
+                    command_seq: 4,
+                    command: Some("uname -a".into()),
+                    hidden: false,
+                    timestamp_ms: 1000,
+                },
+            ),
+            (
+                100u64,
+                FleetMarkEvent::CommandFinished {
+                    command_seq: 4,
+                    exit_code: Some(0),
+                    duration_ms: Some(1),
+                    output: Some("Linux box\n".into()),
+                    truncated: false,
+                    hidden: false,
+                },
+            ),
+        ];
+
+        let inits = vec![
+            PaneInit {
+                pane_id: p0,
+                label: "local".into(),
+                host_token: None,
+                env_badge: None,
+                is_private: false,
+                session_token: 100,
+                mode: CaptureMode::ExactSeq { target_seq: 4 },
+                has_integration: true,
+                hidden_at_submit: false,
+            },
+            PaneInit {
+                pane_id: p1,
+                label: "web-01".into(),
+                host_token: Some("web-01".into()),
+                env_badge: Some("PROD".into()),
+                is_private: false,
+                session_token: 200,
+                mode: CaptureMode::ExactSeq { target_seq: 1 },
+                has_integration: true,
+                hidden_at_submit: false,
+            },
+            PaneInit {
+                pane_id: p2,
+                label: "sudo-pane".into(),
+                host_token: None,
+                env_badge: None,
+                is_private: false,
+                session_token: 300,
+                mode: CaptureMode::ExactSeq { target_seq: 1 },
+                has_integration: true,
+                hidden_at_submit: true, // Layer 1 pre-submit hidden redaction
+            },
+            PaneInit {
+                pane_id: p3,
+                label: "private-host".into(),
+                host_token: Some("secret.local".into()),
+                env_badge: Some("PRIVATE".into()),
+                is_private: true,
+                session_token: 400,
+                mode: CaptureMode::ExactSeq { target_seq: 1 },
+                has_integration: true,
+                hidden_at_submit: false,
+            },
+        ];
+
+        rt.fleet_diff
+            .open_round(p0, broadcast::Scope::Tab, "", 1000, inits);
+        for (tok, ev) in replay_p0 {
+            rt.fleet_diff.apply_mark(p0, tok, ev);
+        }
+
+        // Fast-command replay populated p0 immediately AND backfilled command_label.
+        assert_eq!(
+            rt.fleet_diff.latest_round().unwrap().command_label,
+            "uname -a"
+        );
+        assert!(matches!(
+            rt.fleet_diff
+                .latest_round()
+                .unwrap()
+                .pane(p0)
+                .unwrap()
+                .outcome,
+            PaneOutcome::Completed {
+                command_seq: 4,
+                exit_code: Some(0),
+                ..
+            }
+        ));
+        // ExactSeq pane p0 no longer needs capture once completed.
+        assert!(!rt.fleet_diff.pane_needs_capture(p0));
+
+        // Mismatched session_token for p1 is rejected.
+        assert!(!rt.fleet_diff.apply_mark(
+            p1,
+            201,
+            FleetMarkEvent::CommandFinished {
+                command_seq: 1,
+                exit_code: Some(0),
+                duration_ms: Some(5),
+                output: Some("wrong session".into()),
+                truncated: false,
+                hidden: false,
+            }
+        ));
+        assert_eq!(
+            rt.fleet_diff
+                .latest_round()
+                .unwrap()
+                .pane(p1)
+                .unwrap()
+                .outcome,
+            PaneOutcome::Pending
+        );
+
+        // Layer 3 sticky RedactedHidden on p2 rejects subsequent unhidden CommandFinished.
+        assert!(!rt.fleet_diff.apply_mark(
+            p2,
+            300,
+            FleetMarkEvent::CommandFinished {
+                command_seq: 1,
+                exit_code: Some(0),
+                duration_ms: Some(1),
+                output: Some("leaked?".into()),
+                truncated: false,
+                hidden: false,
+            }
+        ));
+        assert_eq!(
+            rt.fleet_diff
+                .latest_round()
+                .unwrap()
+                .pane(p2)
+                .unwrap()
+                .outcome,
+            PaneOutcome::RedactedHidden
+        );
+
+        // Private pane p3 completes, then closes -> scrubbed across all rounds (even after freeze).
+        assert!(rt.fleet_diff.apply_mark(
+            p3,
+            400,
+            FleetMarkEvent::CommandFinished {
+                command_seq: 1,
+                exit_code: Some(0),
+                duration_ms: Some(2),
+                output: Some("sensitive private output".into()),
+                truncated: false,
+                hidden: false,
+            }
+        ));
+        rt.fleet_diff.freeze_active();
+        assert!(rt.fleet_diff.handle_pane_ended(p3, true));
+        let p3_entry = rt.fleet_diff.latest_round().unwrap().pane(p3).unwrap();
+        assert_eq!(p3_entry.outcome, PaneOutcome::PrivateCleared);
+        assert_eq!(p3_entry.host_token, None);
     }
 }
