@@ -715,6 +715,12 @@ pub enum SshEvent {
         submit: crate::view::SubmitKey,
         session_token: u64,
     },
+    /// Broadcast submit key held so `Root` can inspect Production broadcast receivers first.
+    BroadcastSubmit {
+        submit: crate::view::SubmitKey,
+        hidden: bool,
+        session_token: u64,
+    },
 }
 
 /// Where a line of the connection log came from. Server text is never drawn like our own.
@@ -3889,6 +3895,15 @@ impl SshView {
                 line: line.clone(),
                 hit: hit.clone(),
                 submit: submit.clone(),
+                session_token: *session_token,
+            }),
+            ViewEvent::BroadcastSubmit {
+                submit,
+                hidden,
+                session_token,
+            } => cx.emit(SshEvent::BroadcastSubmit {
+                submit: submit.clone(),
+                hidden: *hidden,
                 session_token: *session_token,
             }),
         }));

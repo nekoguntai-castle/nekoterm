@@ -2613,6 +2613,34 @@ pub fn pane_env_for_panes_with_local(
     out
 }
 
+/// Inspect the current prompt line of every Production broadcast receiver in other windows
+/// (each receiver enforces its own `!observe && !input_hidden() && !ALT_SCREEN` safety invariant).
+pub fn inspect_other_window_prod_receivers(
+    excluding: WindowId,
+    prod_receivers: &[PaneId],
+    custom_rules: &[String],
+    cx: &App,
+) -> Option<(PaneId, String, crate::prod_shield::FirewallHit)> {
+    if prod_receivers.is_empty() {
+        return None;
+    }
+    for (id, _, root) in live_windows(cx) {
+        if id == excluding {
+            continue;
+        }
+        let Some(r) = root.upgrade() else {
+            continue;
+        };
+        if let Some(hit) = r
+            .read(cx)
+            .inspect_local_prod_receivers(prod_receivers, custom_rules, cx)
+        {
+            return Some(hit);
+        }
+    }
+    None
+}
+
 /// Total unfinished SFTP + in-band transfers across all open windows.
 /// When `local` is `Some((win, count))`, uses `count` directly for `win` without re-reading its `Root`.
 pub fn active_transfers_across_windows_with_local(

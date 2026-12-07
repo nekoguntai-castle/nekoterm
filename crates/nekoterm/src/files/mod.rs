@@ -2934,7 +2934,7 @@ impl FilesView {
             require_phrase,
             then: Rc::new(move |_w, cx| {
                 let (items, folder) = (items.clone(), folder.clone());
-                let _ = this.update(cx, |v, cx| v.start_delete(folder, items, cx));
+                let _ = this.update(cx, |v, cx| v.start_delete(folder, items, prod_locked, cx));
             }),
         };
         cx.emit(FilesEvent::App(AppRequest::Open(DialogKind::Confirm(spec))));
@@ -2945,8 +2945,17 @@ impl FilesView {
         &mut self,
         folder: OpFolder,
         items: Vec<(Vec<u8>, FileType)>,
+        confirmed_for_prod: bool,
         cx: &mut Context<Self>,
     ) {
+        if dialogs::prod_lock_mid_dialog_aborted(confirmed_for_prod, self.prod_lock.is_some()) {
+            self.toast(
+                ToastLevel::Warning,
+                "Production lock became active; retry the action.".into(),
+                cx,
+            );
+            return;
+        }
         let Some(client) = self.slot.get() else {
             self.toast(ToastLevel::Warning, "Not connected.".into(), cx);
             return;
@@ -3838,14 +3847,14 @@ impl FilesView {
                 require_phrase: None,
                 then: Rc::new(move |_w, cx| {
                     let (rp, raw, dn) = (remote_path.clone(), raw.clone(), display_name.clone());
-                    let _ = this.update(cx, |v, cx| v.begin_edit_download(rp, raw, dn, cx));
+                    let _ = this.update(cx, |v, cx| v.begin_edit_download(rp, raw, dn, true, cx));
                 }),
             };
             cx.emit(FilesEvent::App(AppRequest::Open(DialogKind::Confirm(spec))));
             return;
         }
         let raw = e.raw.to_vec();
-        self.begin_edit_download(remote_path, raw, display_name, cx);
+        self.begin_edit_download(remote_path, raw, display_name, false, cx);
     }
 
     fn begin_edit_download(
@@ -3853,8 +3862,17 @@ impl FilesView {
         remote_path: RemotePath,
         raw: Vec<u8>,
         display_name: String,
+        confirmed_for_prod: bool,
         cx: &mut Context<Self>,
     ) {
+        if dialogs::prod_lock_mid_dialog_aborted(confirmed_for_prod, self.prod_lock.is_some()) {
+            self.toast(
+                ToastLevel::Warning,
+                "Production lock became active; retry the action.".into(),
+                cx,
+            );
+            return;
+        }
         if self.private {
             self.toast(
                 ToastLevel::Warning,
@@ -5434,20 +5452,45 @@ impl FilesView {
         let Some(request_id) = self.conflicts.shown() else {
             return;
         };
-        let decision = ConflictDecision {
-            action: choice.action,
-            apply_to_all: choice.for_batch,
-        };
+        let dialog_prod_locked = self
+            .conflict_dialog
+            .as_ref()
+            .is_some_and(|(d, _)| d.read(cx).is_prod_locked());
         if let Some(p) = self
             .conflicts
             .clone_shown()
             .filter(|p| p.request_id == request_id)
         {
-            p.request.answer(decision);
             let is_upload = self
                 .board
                 .row(p.transfer)
                 .is_some_and(|r| r.direction == Direction::Upload);
+            if is_upload
+                && choice.action == nekoterm_core::ssh::sftp::ConflictAction::Overwrite
+                && dialogs::prod_lock_mid_dialog_aborted(
+                    dialog_prod_locked,
+                    self.prod_lock.is_some(),
+                )
+            {
+                p.request.answer(ConflictDecision {
+                    action: nekoterm_core::ssh::sftp::ConflictAction::Skip,
+                    apply_to_all: false,
+                });
+                self.toast(
+                    ToastLevel::Warning,
+                    "Production lock became active; retry the action.".into(),
+                    cx,
+                );
+                self.conflicts.closed(request_id);
+                self.close_conflict_dialog(cx);
+                self.show_next_conflict(cx);
+                return;
+            }
+            let decision = ConflictDecision {
+                action: choice.action,
+                apply_to_all: choice.for_batch,
+            };
+            p.request.answer(decision);
             let allow_batch_remember = choice.for_batch
                 && choice.action != nekoterm_core::ssh::sftp::ConflictAction::Cancel
                 && !(self.prod_lock.is_some()

@@ -1194,42 +1194,41 @@ impl Root {
                 };
                 self.toast(ToastLevel::Info, msg.into(), cx);
             }
-            Decision::Send if fw_hit.is_none() => {
-                self.deliver_send_text(&text, enter, &go, skipped, cx)
-            }
-            Decision::Send => {
-                let hit = fw_hit.expect("checked above");
-                let fp = content_fingerprint(&text, enter);
-                let this = cx.entity();
-                let mut details = vec![binding_trust::DetailLine {
-                    label: "Prod Shield rule".into(),
-                    text: crate::ui::display::display_text(&hit.detail, 200),
-                    danger: true,
-                }];
-                details.extend(quick_review::detail_rows(&text, enter));
-                let spec = app::ConfirmSpec {
-                    title: "PROD SHIELD: Send destructive command to Production?".into(),
-                    message: format!(
-                        "This toolbar action targets a Production pane and matched a destructive command rule ({}). Review the text below before sending.",
-                        crate::ui::display::display_text(&hit.detail, 160)
-                    ),
-                    confirm_label: "Send anyway".into(),
-                    danger: true,
-                    starts_on_confirm: false,
-                    unattended,
-                    quiet_period: false,
-                    alt: None,
-                    details,
-                    require_phrase: None,
-                    then: Rc::new(move |_window, cx| {
-                        let (text, fp, go) = (text.clone(), fp.clone(), go.clone());
-                        this.update(cx, |r, cx| {
-                            r.finish_send_text(text, enter, fp, src, session, go, skipped, cx);
-                        });
-                    }),
-                };
-                self.open_dialog(DialogKind::Confirm(spec), window, cx);
-            }
+            Decision::Send => match fw_hit {
+                None => self.deliver_send_text(&text, enter, &go, skipped, cx),
+                Some(hit) => {
+                    let fp = content_fingerprint(&text, enter);
+                    let this = cx.entity();
+                    let mut details = vec![binding_trust::DetailLine {
+                        label: "Prod Shield rule".into(),
+                        text: crate::ui::display::display_text(&hit.detail, 200),
+                        danger: true,
+                    }];
+                    details.extend(quick_review::detail_rows(&text, enter));
+                    let spec = app::ConfirmSpec {
+                        title: "PROD SHIELD: Send destructive command to Production?".into(),
+                        message: format!(
+                            "This toolbar action targets a Production pane and matched a destructive command rule ({}). Review the text below before sending.",
+                            crate::ui::display::display_text(&hit.detail, 160)
+                        ),
+                        confirm_label: "Send anyway".into(),
+                        danger: true,
+                        starts_on_confirm: false,
+                        unattended,
+                        quiet_period: false,
+                        alt: None,
+                        details,
+                        require_phrase: None,
+                        then: Rc::new(move |_window, cx| {
+                            let (text, fp, go) = (text.clone(), fp.clone(), go.clone());
+                            this.update(cx, |r, cx| {
+                                r.finish_send_text(text, enter, fp, src, session, go, skipped, cx);
+                            });
+                        }),
+                    };
+                    self.open_dialog(DialogKind::Confirm(spec), window, cx);
+                }
+            },
             Decision::Ask(question) => {
                 let fp = content_fingerprint(&text, enter);
                 let this = cx.entity();

@@ -406,6 +406,30 @@ fn looks_like_angle_prompt(before: &str) -> bool {
     !b.contains(char::is_whitespace)
 }
 
+/// Whether the live Production pane set grew beyond what was shown in a confirmation dialog.
+/// Shrinking or staying identical is allowed; any newly introduced Production pane fails closed.
+pub fn prod_set_expanded(shown_prod: &[PaneId], live_prod: &[PaneId]) -> bool {
+    live_prod.iter().any(|p| !shown_prod.contains(p))
+}
+
+/// Whether the active broadcast expanded while a pre-Enter firewall confirmation dialog was open.
+/// Returns `true` if broadcast started after the dialog opened, or if any receiver is now in the
+/// active broadcast that was not in `expected_targets` when the user was asked.
+pub fn broadcast_targets_expanded(
+    was_broadcasting: bool,
+    expected_targets: &[PaneId],
+    now_broadcasting: bool,
+    current_targets: &[PaneId],
+) -> bool {
+    if !was_broadcasting {
+        return now_broadcasting;
+    }
+    now_broadcasting
+        && current_targets
+            .iter()
+            .any(|p| !expected_targets.contains(p))
+}
+
 /// Inspect a single command line (possibly with prompt prefix, pipes, `&&`, `||`, `;`).
 pub fn inspect_command(raw: &str, custom_rules: &[String]) -> Option<FirewallHit> {
     inspect_command_depth(raw, custom_rules, 0)
@@ -426,9 +450,9 @@ pub fn inspect_multiline(text: &str, custom_rules: &[String]) -> Option<Firewall
             return Some(hit);
         }
     }
-    // Also inspect collapsed multi-line SQL (e.g. `DELETE FROM users\n;` without WHERE).
+    // Also inspect collapsed multi-line SQL (e.g. `DELETE FROM users\n;` or `DELETE FROM users\r;`).
     let collapsed = text
-        .lines()
+        .split(['\n', '\r'])
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
@@ -1515,5 +1539,39 @@ mod tests {
         let sql_paste = "DELETE FROM\n  audit_logs;\n";
         let shit = inspect_multiline(sql_paste, &[]).expect("multiline sql hit");
         assert_eq!(shit.rule, "sql_delete_all");
+
+        // Bare CR-separated multi-line SQL must also be caught.
+        let cr_sql = "DELETE FROM\raudit_logs;\r";
+        let cr_hit = inspect_multiline(cr_sql, &[]).expect("bare CR multiline sql hit");
+        assert_eq!(cr_hit.rule, "sql_delete_all");
+    }
+
+    #[test]
+    fn toctou_broadcast_and_prod_set_expansion_checks() {
+        let (p1, p2, p3) = (PaneId::alloc(), PaneId::alloc(), PaneId::alloc());
+        // Same set or subset is allowed; any new PROD pane fails closed.
+        assert!(!prod_set_expanded(&[p1, p2], &[p1, p2]));
+        assert!(!prod_set_expanded(&[p1, p2], &[p1]));
+        assert!(prod_set_expanded(&[p1], &[p1, p3]));
+        assert!(prod_set_expanded(&[], &[p1]));
+
+        // Broadcast starting while dialog was open fails closed.
+        assert!(broadcast_targets_expanded(false, &[], true, &[p1, p2]));
+        assert!(!broadcast_targets_expanded(false, &[], false, &[]));
+        // Broadcast stopping or shrinking while dialog was open is safe.
+        assert!(!broadcast_targets_expanded(true, &[p1, p2], false, &[]));
+        assert!(!broadcast_targets_expanded(
+            true,
+            &[p1, p2, p3],
+            true,
+            &[p1, p2]
+        ));
+        // Broadcast gaining a new pane while dialog was open fails closed.
+        assert!(broadcast_targets_expanded(
+            true,
+            &[p1, p2],
+            true,
+            &[p1, p2, p3]
+        ));
     }
 }
