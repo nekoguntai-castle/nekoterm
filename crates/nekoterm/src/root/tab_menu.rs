@@ -469,6 +469,7 @@ impl Root {
         self.apply_sizes(window, cx);
         self.apply_to_panes(window, cx);
         self.refresh_titles(window, cx);
+        self.schedule_session_save(cx);
     }
 
     fn pane_drag_allowed(
@@ -504,6 +505,10 @@ impl Root {
         self.pane_drag_hover = None;
         self.float_drag = None;
         self.snap_preview = None;
+        if self.focus_state(window, cx).blocks_content() || !self.modals.is_empty() {
+            cx.notify();
+            return;
+        }
         if self.ws.move_pane_to_tab(pane, tab_id) {
             self.finish_pane_move(window, cx);
         }
@@ -519,6 +524,10 @@ impl Root {
         self.pane_drag_hover = None;
         self.float_drag = None;
         self.snap_preview = None;
+        if self.focus_state(window, cx).blocks_content() || !self.modals.is_empty() {
+            cx.notify();
+            return;
+        }
         let title = self
             .ws
             .pane(pane)
@@ -536,6 +545,10 @@ impl Root {
             cx.notify();
             return;
         };
+        if self.focus_state(window, cx).blocks_content() || !self.modals.is_empty() {
+            cx.notify();
+            return;
+        }
         if src != pane {
             cx.notify();
             return;
@@ -638,11 +651,11 @@ impl Root {
         dir: Dir,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let area = self.tile_box(window);
         let heads = self.dock_headers(cx);
         let header = |p: PaneId| heads.get(&p).copied().unwrap_or(0.0);
-        match self.ws.dock_tab(id, pane, dir, area, &header) {
+        let docked = match self.ws.dock_tab(id, pane, dir, area, &header) {
             Docked::Done { .. } => {
                 self.intent = Some(Intent::ActivePane);
                 self.sync_pane_visibility(cx);
@@ -653,15 +666,20 @@ impl Root {
                 self.apply_to_panes(window, cx);
                 self.refresh_titles(window, cx);
                 self.schedule_session_save(cx);
+                true
             }
-            Docked::NoRoom => self.toast(
-                ToastLevel::Info,
-                "There is not enough room to dock this tab here.".into(),
-                cx,
-            ),
-            Docked::SameTab | Docked::Gone => {}
-        }
+            Docked::NoRoom => {
+                self.toast(
+                    ToastLevel::Info,
+                    "There is not enough room to dock this tab here.".into(),
+                    cx,
+                );
+                false
+            }
+            Docked::SameTab | Docked::Gone => false,
+        };
         cx.notify();
+        docked
     }
 
     /// Move the tab at `from` to index `to`. The shown tab stays the same tab and the keyboard

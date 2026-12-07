@@ -839,14 +839,6 @@ fn run<O: Os>(out: &mut Out<WinSink<O>>) -> State {
         }
         let taken = core.mb.wait(timeout);
         let now = Instant::now();
-        if let Some(e) = taken.error {
-            if exited.is_none() {
-                core.begin_close();
-                return close_sequence(out, &core, Some(&e));
-            }
-            // A read failure after the exit: the output has ended as far as we can tell.
-            eof = true;
-        }
         let got = !taken.data.is_empty();
         let sent = if got {
             last_data = now;
@@ -868,13 +860,6 @@ fn run<O: Os>(out: &mut Out<WinSink<O>>) -> State {
         } else {
             out.on_timer(now)
         };
-        if sent.is_err() {
-            if exited.is_some() {
-                return finish_exited(&core); // the receiver is gone
-            }
-            core.begin_close(); // receiver gone, or already closing
-            continue;
-        }
         eof |= taken.eof;
         if let Some(code) = taken.exit
             && exited.is_none()
@@ -888,6 +873,24 @@ fn run<O: Os>(out: &mut Out<WinSink<O>>) -> State {
             // Closing the console flushes its last frame and then ends the output pipe; do it off
             // this thread and keep consuming. Output is not discarded on this path.
             core.close_console_async();
+        }
+        if let Some(e) = taken.error {
+            if exited.is_none() {
+                if core.is_closing() {
+                    return close_sequence(out, &core, None);
+                }
+                core.begin_close();
+                return close_sequence(out, &core, Some(&e));
+            }
+            // A read failure after (or co-arriving with) the exit: the output has ended as far as we can tell.
+            eof = true;
+        }
+        if sent.is_err() {
+            if exited.is_some() {
+                return finish_exited(&core); // the receiver is gone
+            }
+            core.begin_close(); // receiver gone, or already closing
+            continue;
         }
         if taken.eof && exited.is_none() {
             // The output pipe ended but the process lives on (conhost gone?): flush and keep
@@ -954,3 +957,71 @@ pub(crate) fn console_dims(cols: u16, rows: u16) -> (i16, i16) {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    struct TestOs;
+    impl Os for TestOs {
+        type Pcon = ();
+        fn resize(&self, _pcon: &(), _cols: u16, _rows: u16) -> Result<(), String> {
+            Ok(())
+        }
+        fn terminate_job(&self) {}
+        fn wait_exit(&self) -> Result<u32, String> {
+            Ok(0)
+        }
+        fn poll_exit(&self) -> Option<Option<u32>> {
+            Some(Some(0))
+        }
+    }
+
+    fn make_core() -> Arc<Core<TestOs>> {
+        Arc::new(Core {
+            pid: 1,
+            os: TestOs,
+            life: Mutex::new(Life::new(())),
+            mb: Mailbox::new(),
+            writer: Arc::new(WriterWake {
+                flag: Mutex::new(false),
+                cv: Condvar::new(),
+            }),
+            timing: Timing {
+                exit_quiet: Duration::from_millis(50),
+                exit_max: Duration::from_millis(200),
+                close_grace: Duration::from_millis(50),
+                kill_wait: Duration::from_millis(50),
+                poll: Duration::from_millis(5),
+            },
+        })
+    }
+
+    #[test]
+    fn co_arriving_exit_data_and_pipe_error_delivers_data_and_exited_state() {
+        let core = make_core();
+        core.mb.push_data(Bytes::from_static(b"first"), &|| false);
+        // Incomplete UTF-8 ensures `out.pending` still holds bytes that must flush on exit.
+        core.mb
+            .push_data(Bytes::from_static(b"tail\xe2\x82"), &|| false);
+        core.mb.set_exit(0);
+        core.mb.set_error("pipe broken".into());
+
+        let (out_tx, mut out_rx) = mpsc::channel(super::super::OUT_CHANNEL);
+        let mut out = Out::new(WinSink::new(EventSink::Pty(out_tx), core.clone()));
+        let end = run(&mut out);
+        out.sink.send_final(end.clone());
+
+        assert_eq!(end, State::Exited(0));
+        let mut data = Vec::new();
+        let mut exit_state = None;
+        while let Ok(ev) = out_rx.try_recv() {
+            match ev {
+                Event::Data(b) => data.extend_from_slice(&b),
+                Event::Exit(s) => exit_state = Some(s),
+            }
+        }
+        assert_eq!(data, b"firsttail\xe2\x82");
+        assert_eq!(exit_state, Some(State::Exited(0)));
+    }
+}

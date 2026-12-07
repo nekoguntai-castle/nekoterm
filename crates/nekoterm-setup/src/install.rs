@@ -294,7 +294,7 @@ fn wait_phase(o: &Options) -> R<Option<Instant>> {
                     "Timed out after {:.1} s waiting for process {pid} to exit. Close NekoTerm and run Setup again.",
                     ms as f64 / 1000.0
                 ),
-            })
+            });
         }
     }
     Ok(Some(Instant::now() + Duration::from_secs(EXIT_GRACE_SECS)))
@@ -420,7 +420,7 @@ fn check_no_links(dir: &Path, rel: &str) -> Result<(), String> {
                 return Err(format!(
                     "{} is a junction or symbolic link. Nothing was changed; remove the link or choose another folder.",
                     p.display()
-                ))
+                ));
             }
             Err(e) => return Err(format!("cannot examine {}: {e}", p.display())),
         }
@@ -483,16 +483,19 @@ fn sweep_leftovers(dir: &Path) {
 /// Writes every file as `<name>.nt-new`, then renames each into place (an existing file goes to
 /// `<name>.nt-old` first). Any failure puts everything back. The manifest is the last entry.
 fn commit_files(dir: &Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
+    commit_files_with(dir, files, rename_retry)
+}
+
+fn commit_files_with(
+    dir: &Path,
+    files: &[(String, Vec<u8>)],
+    mut rename_fn: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), String> {
     for (rel, _) in files {
         check_no_links(dir, rel)?;
     }
     let created_dir = !dir.exists();
     fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let with_ext = |p: &Path, ext: &str| {
-        let mut s = p.as_os_str().to_owned();
-        s.push(ext);
-        PathBuf::from(s)
-    };
     let finals: Vec<PathBuf> = files.iter().map(|(rel, _)| dir.join(rel)).collect();
     let cleanup_new = || {
         for f in &finals {
@@ -530,11 +533,16 @@ fn commit_files(dir: &Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
         let had_old = fin.exists();
         let step = (|| -> std::io::Result<()> {
             if had_old {
-                rename_retry(fin, &old)?;
+                rename_fn(fin, &old)?;
             }
-            if let Err(e) = fs::rename(with_ext(fin, ".nt-new"), fin) {
+            if let Err(e) = rename_fn(&with_ext(fin, ".nt-new"), fin) {
                 if had_old {
-                    let _ = fs::rename(&old, fin);
+                    if let Err(re) = rename_fn(&old, fin) {
+                        log(&format!(
+                            "warning: rollback could not restore {}: {re}",
+                            fin.display()
+                        ));
+                    }
                 }
                 return Err(e);
             }
@@ -552,7 +560,7 @@ fn commit_files(dir: &Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
                     }
                     if *had {
                         let backup = with_ext(f, ".nt-old");
-                        if let Err(re) = rename_retry(&backup, f) {
+                        if let Err(re) = rename_fn(&backup, f) {
                             log(&format!(
                                 "warning: rollback could not restore {}: {re}",
                                 f.display()
@@ -587,7 +595,11 @@ fn install(o: &Options, deadline: Option<Instant>) -> R<()> {
     // Nothing is written anywhere before the payload hash and the zip are verified.
     let pl = match payload::open(&bytes) {
         Ok(Some(p)) => p,
-        Ok(None) => return fail("This file carries no NekoTerm payload (it is the uninstaller stub). Use the NekoTerm-Setup-<version>-<arch>.exe download."),
+        Ok(None) => {
+            return fail(
+                "This file carries no NekoTerm payload (it is the uninstaller stub). Use the NekoTerm-Setup-<version>-<arch>.exe download.",
+            );
+        }
         Err(e) => return fail(e),
     };
     let entries = payload::read_zip(pl.zip).map_err(s2f)?;
@@ -615,7 +627,9 @@ fn install(o: &Options, deadline: Option<Instant>) -> R<()> {
     let fits = (arch == "arm64" && native == "arm64")
         || (arch == "x64" && (native == "x64" || native == "arm64"));
     if !fits {
-        return fail(format!("This is the {arch} installer but this PC has a {native} processor. Download the matching installer."));
+        return fail(format!(
+            "This is the {arch} installer but this PC has a {native} processor. Download the matching installer."
+        ));
     }
 
     let dir = resolve_dir(o)?;
@@ -634,7 +648,7 @@ fn install(o: &Options, deadline: Option<Instant>) -> R<()> {
             return fail(format!(
                 "{} is a file or a link; choose another folder.",
                 dir.display()
-            ))
+            ));
         }
         Ok(_) => match read_manifest(&dir).map_err(s2f)? {
             Some(m) => Some(m),
@@ -676,7 +690,13 @@ fn install(o: &Options, deadline: Option<Instant>) -> R<()> {
             Some(_) => format!("Reinstall NekoTerm {version}"),
             None => format!("Install NekoTerm {version}"),
         };
-        if !sys::ask(&format!("{what} for this user?\n\nFolder: {}\n\nNo administrator rights are needed. Your NekoTerm data is not touched.", dir.display()), downgrade) {
+        if !sys::ask(
+            &format!(
+                "{what} for this user?\n\nFolder: {}\n\nNo administrator rights are needed. Your NekoTerm data is not touched.",
+                dir.display()
+            ),
+            downgrade,
+        ) {
             log("cancelled by the user");
             return Ok(());
         }
@@ -922,7 +942,14 @@ fn purge_plan() -> Result<Option<(PathBuf, Vec<String>)>, String> {
             ));
         }
     }
-    match fs::symlink_metadata(&dd) {
+    let Some(victims) = purge_plan_in(&dd)? else {
+        return Ok(None);
+    };
+    Ok(Some((dd, victims)))
+}
+
+fn purge_plan_in(dd: &Path) -> Result<Option<Vec<String>>, String> {
+    match fs::symlink_metadata(dd) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             log(&format!("purge: {} does not exist", dd.display()));
             return Ok(None);
@@ -932,37 +959,31 @@ fn purge_plan() -> Result<Option<(PathBuf, Vec<String>)>, String> {
             return Err(format!(
                 "refusing to purge {} (a link or a file)",
                 dd.display()
-            ))
+            ));
         }
         Ok(_) => {}
     }
-    if !dd.join("nekoterm.db").is_file() {
-        log(&format!(
-            "purge: {} holds no nekoterm.db; nothing to remove",
-            dd.display()
-        ));
-        return Ok(None);
-    }
-    let mut victims: Vec<String> = [
-        "nekoterm.db",
-        "nekoterm.db-wal",
-        "nekoterm.db-shm",
-        "nekoterm.db-journal",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect();
-    if let Ok(rd) = fs::read_dir(&dd) {
+    // Delete companion WAL/SHM/journal and export files before `nekoterm.db` so an interrupted
+    // purge still finds remaining files on retry.
+    let mut victims: Vec<String> = ["nekoterm.db-wal", "nekoterm.db-shm", "nekoterm.db-journal"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    if let Ok(rd) = fs::read_dir(dd) {
+        let mut exports = Vec::new();
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().to_string();
             let digits = n
                 .strip_prefix("nekoterm-export-")
                 .and_then(|r| r.strip_suffix(".json"));
             if digits.is_some_and(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit())) {
-                victims.push(n);
+                exports.push(n);
             }
         }
+        exports.sort();
+        victims.extend(exports);
     }
+    victims.push("nekoterm.db".into());
     // A victim that is a link would send the delete elsewhere.
     for v in &victims {
         if is_link(&dd.join(v)).map_err(|e| format!("cannot examine {v}: {e}"))? {
@@ -972,7 +993,17 @@ fn purge_plan() -> Result<Option<(PathBuf, Vec<String>)>, String> {
             ));
         }
     }
-    Ok(Some((dd, victims)))
+    let any_present = victims
+        .iter()
+        .any(|v| fs::symlink_metadata(dd.join(v)).is_ok());
+    if !any_present {
+        log(&format!(
+            "purge: {} holds no NekoTerm database or data files; nothing to remove",
+            dd.display()
+        ));
+        return Ok(None);
+    }
+    Ok(Some(victims))
 }
 
 fn purge_run(dd: &Path, victims: &[String]) -> Result<(), String> {
@@ -1024,15 +1055,34 @@ fn make_temp_copy(exe: &Path) -> Result<PathBuf, String> {
     Err(last)
 }
 
+fn is_plain_file(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+}
+
+fn has_manifest(dir: &Path) -> bool {
+    let manifest = dir.join(MANIFEST);
+    is_plain_file(&manifest) || is_plain_file(&with_ext(&manifest, ".nt-old"))
+}
+
+fn resolve_uninstall_dir(o: &Options, exe: &Path) -> R<PathBuf> {
+    match &o.dir {
+        Some(_) => resolve_dir(o),
+        None => match exe.parent() {
+            Some(p) if has_manifest(p) => Ok(p.to_path_buf()),
+            _ => default_dir(),
+        },
+    }
+}
+
+fn remove_manifests(dir: &Path) {
+    let manifest = dir.join(MANIFEST);
+    let _ = remove_file_retry(&manifest);
+    let _ = remove_file_retry(&with_ext(&manifest, ".nt-old"));
+}
+
 fn uninstall(o: &Options) -> R<()> {
     let exe = std::env::current_exe().map_err(|e| s2f(format!("cannot find this program: {e}")))?;
-    let dir = match &o.dir {
-        Some(_) => resolve_dir(o)?,
-        None => match exe.parent() {
-            Some(p) if p.join(MANIFEST).is_file() => p.to_path_buf(),
-            _ => default_dir()?,
-        },
-    };
+    let dir = resolve_uninstall_dir(o, &exe)?;
     match fs::symlink_metadata(&dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return fail(format!(
@@ -1051,7 +1101,12 @@ fn uninstall(o: &Options) -> R<()> {
     }
     let m = match read_manifest(&dir).map_err(s2f)? {
         Some(m) => m,
-        None => return fail(format!("{} is not a NekoTerm installation made by NekoTerm Setup (no {MANIFEST}). Nothing was removed.", dir.display())),
+        None => {
+            return fail(format!(
+                "{} is not a NekoTerm installation made by NekoTerm Setup (no {MANIFEST}). Nothing was removed.",
+                dir.display()
+            ));
+        }
     };
     let inside = sys::canon(&exe).starts_with(&format!("{}\\", sys::canon(&dir)));
     if !o.silent && !o.relocated {
@@ -1161,7 +1216,12 @@ fn uninstall(o: &Options) -> R<()> {
         }
         return fail(format!(
             "NekoTerm was NOT uninstalled; nothing was removed. Close whatever uses these files and run the uninstall again:\n{}",
-            problems.iter().take(4).cloned().collect::<Vec<_>>().join("\n")
+            problems
+                .iter()
+                .take(4)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n")
         ));
     }
 
@@ -1223,7 +1283,7 @@ fn uninstall(o: &Options) -> R<()> {
         sys::delete_hkcu_empty_key(os_reg::CAPABILITIES_ROOT);
         sys::notify_assoc_changed();
     }
-    let _ = fs::remove_file(dir.join(MANIFEST));
+    remove_manifests(&dir);
     // Empty folders, every level below the install folder, deepest first.
     let mut subs = std::collections::BTreeSet::new();
     for r in &m.files {
@@ -1328,20 +1388,31 @@ fn remove_file_retry_for(p: &Path, total: Duration) -> std::io::Result<()> {
     }
 }
 
-fn rename_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+fn rename_retry_with(
+    from: &Path,
+    to: &Path,
+    delay: Duration,
+    mut rename_op: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let mut last = None;
     for i in 0..24 {
-        match fs::rename(from, to) {
+        match rename_op(from, to) {
             Ok(()) => return Ok(()),
             Err(e) => {
                 last = Some(e);
-                if i < 23 {
-                    std::thread::sleep(std::time::Duration::from_millis(250));
+                if i < 23 && !delay.is_zero() {
+                    std::thread::sleep(delay);
                 }
             }
         }
     }
     Err(last.unwrap_or_else(|| std::io::Error::other("rename failed")))
+}
+
+fn rename_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    rename_retry_with(from, to, Duration::from_millis(250), |f, t| {
+        fs::rename(f, t)
+    })
 }
 
 #[cfg(test)]
@@ -1409,6 +1480,181 @@ mod running_tests {
         assert!(remove_file_retry_for(&p, Duration::from_millis(600)).is_err());
         assert!(start.elapsed() < Duration::from_secs(5));
         drop(held);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn purge_plan_puts_db_last_and_finds_companions_when_db_missing() {
+        let dir = std::env::temp_dir().join(format!("nt-setup-purge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Empty data dir -> None.
+        assert!(purge_plan_in(&dir).unwrap().is_none());
+
+        // Full set: nekoterm.db must come LAST after companions and exports.
+        for name in [
+            "nekoterm.db",
+            "nekoterm.db-wal",
+            "nekoterm.db-shm",
+            "nekoterm.db-journal",
+            "nekoterm-export-12345.json",
+        ] {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+        let victims = purge_plan_in(&dir).unwrap().expect("purge plan");
+        assert_eq!(victims.last().map(String::as_str), Some("nekoterm.db"));
+        assert!(victims.contains(&"nekoterm.db-wal".to_string()));
+        assert!(victims.contains(&"nekoterm.db-shm".to_string()));
+        assert!(victims.contains(&"nekoterm.db-journal".to_string()));
+        assert!(victims.contains(&"nekoterm-export-12345.json".to_string()));
+
+        // Partial retry after nekoterm.db was already deleted: companions still trigger purge.
+        fs::remove_file(dir.join("nekoterm.db")).unwrap();
+        let retry_victims = purge_plan_in(&dir).unwrap().expect("retry purge plan");
+        assert_eq!(
+            retry_victims.last().map(String::as_str),
+            Some("nekoterm.db")
+        );
+        assert!(retry_victims.contains(&"nekoterm.db-wal".to_string()));
+
+        // Export alone (without db or wal) also triggers purge.
+        fs::remove_file(dir.join("nekoterm.db-wal")).unwrap();
+        fs::remove_file(dir.join("nekoterm.db-shm")).unwrap();
+        fs::remove_file(dir.join("nekoterm.db-journal")).unwrap();
+        assert!(purge_plan_in(&dir).unwrap().is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uninstall_locates_nt_old_manifest_and_removes_both_manifests() {
+        let dir = std::env::temp_dir().join(format!("nt-setup-unin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join(UNINSTALLER);
+        fs::write(&exe, b"exe").unwrap();
+        let old_manifest = with_ext(&dir.join(MANIFEST), ".nt-old");
+        fs::write(&old_manifest, format!("{MANIFEST_HEADER}\nversion=0.1.0\n")).unwrap();
+
+        let opts = Options::default();
+        let resolved = resolve_uninstall_dir(&opts, &exe).unwrap_or_else(|_| panic!("resolve"));
+        assert_eq!(resolved, dir);
+
+        fs::write(dir.join(MANIFEST), b"new").unwrap();
+        remove_manifests(&dir);
+        assert!(!dir.join(MANIFEST).exists());
+        assert!(!old_manifest.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_files_uses_retry_for_new_and_rollback_old_and_restores_on_failure() {
+        let dir = std::env::temp_dir().join(format!("nt-setup-commit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.txt"), b"old-a").unwrap();
+        fs::write(dir.join("b.txt"), b"old-b").unwrap();
+
+        // (a) rename_retry_with recovers from transient PermissionDenied errors and stops after 24 attempts.
+        let mut transient_attempts = 0usize;
+        rename_retry_with(
+            &dir.join("a.txt"),
+            &dir.join("a-renamed.txt"),
+            Duration::ZERO,
+            |from, to| {
+                transient_attempts += 1;
+                if transient_attempts < 3 {
+                    return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+                }
+                fs::rename(from, to)
+            },
+        )
+        .expect("transient PermissionDenied recovers on retry");
+        assert_eq!(transient_attempts, 3);
+        rename_retry(&dir.join("a-renamed.txt"), &dir.join("a.txt"))
+            .expect("rename_retry succeeds directly");
+
+        let mut exhausted_attempts = 0usize;
+        let exhausted = rename_retry_with(
+            &dir.join("a.txt"),
+            &dir.join("a-never.txt"),
+            Duration::ZERO,
+            |_from, _to| {
+                exhausted_attempts += 1;
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(exhausted.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(exhausted_attempts, 24);
+
+        // (b) commit_files_with invokes rename_fn for `.nt-new` -> final (succeeding),
+        // and on failure of `.nt-new` -> final invokes rename_fn to roll back `.nt-old` -> final.
+        let mut new_renames = Vec::new();
+        let files = vec![
+            ("a.txt".to_string(), b"new-a".to_vec()),
+            ("b.txt".to_string(), b"new-b".to_vec()),
+        ];
+        commit_files_with(&dir, &files, |from, to| {
+            let from_name = from
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+            let to_name = to
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+            if from_name.ends_with(".nt-new") {
+                new_renames.push((from_name, to_name));
+            }
+            fs::rename(from, to)
+        })
+        .expect("commit succeeds");
+        assert_eq!(
+            new_renames,
+            vec![
+                ("a.txt.nt-new".to_string(), "a.txt".to_string()),
+                ("b.txt.nt-new".to_string(), "b.txt".to_string()),
+            ]
+        );
+        assert_eq!(fs::read(dir.join("a.txt")).unwrap(), b"new-a");
+        assert_eq!(fs::read(dir.join("b.txt")).unwrap(), b"new-b");
+
+        // Failure moving `b.txt.nt-new` -> `b.txt` triggers rollback via rename_fn for both `b.txt.nt-old` and `a.txt.nt-old`.
+        let mut rollback_renames = Vec::new();
+        let files2 = vec![
+            ("a.txt".to_string(), b"v3-a".to_vec()),
+            ("b.txt".to_string(), b"v3-b".to_vec()),
+        ];
+        let err = commit_files_with(&dir, &files2, |from, to| {
+            let from_name = from.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let to_name = to.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if from_name == "b.txt.nt-new" {
+                return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+            }
+            if from_name.ends_with(".nt-old") {
+                rollback_renames.push((from_name.to_string(), to_name.to_string()));
+            }
+            fs::rename(from, to)
+        })
+        .unwrap_err();
+        assert!(err.contains("cannot replace"), "{err}");
+        assert_eq!(
+            rollback_renames,
+            vec![
+                ("b.txt.nt-old".to_string(), "b.txt".to_string()),
+                ("a.txt.nt-old".to_string(), "a.txt".to_string()),
+            ]
+        );
+        assert_eq!(fs::read(dir.join("a.txt")).unwrap(), b"new-a");
+        assert_eq!(fs::read(dir.join("b.txt")).unwrap(), b"new-b");
+        assert!(!dir.join("a.txt.nt-new").exists());
+        assert!(!dir.join("b.txt.nt-new").exists());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

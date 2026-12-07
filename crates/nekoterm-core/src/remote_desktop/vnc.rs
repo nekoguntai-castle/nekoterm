@@ -5,8 +5,9 @@ use super::framebuffer::{
     validate_dimensions,
 };
 use super::{
-    MAX_CLIPBOARD_BYTES, MAX_DESKTOP_NAME_LEN, RemoteDesktopCommand, RemoteDesktopConfig,
-    RemoteDesktopError, RemoteDesktopEvent, sanitize_clipboard, sanitize_text, send_frame_updated,
+    DisconnectReason, MAX_CLIPBOARD_BYTES, MAX_DESKTOP_NAME_LEN, RemoteDesktopCommand,
+    RemoteDesktopConfig, RemoteDesktopError, RemoteDesktopEvent, sanitize_clipboard, sanitize_text,
+    send_frame_updated,
 };
 use des::Des;
 use des::cipher::{BlockCipherEncrypt, KeyInit, array::Array};
@@ -481,7 +482,9 @@ async fn handle_vnc_command<W: AsyncWrite + Unpin>(
     match cmd {
         RemoteDesktopCommand::Disconnect => {
             let _ = ev_tx
-                .send(RemoteDesktopEvent::Disconnected("Disconnected".into()))
+                .send(RemoteDesktopEvent::Disconnected(
+                    DisconnectReason::ClientRequested,
+                ))
                 .await;
             return Ok(false);
         }
@@ -620,7 +623,7 @@ where
                                 Err(mpsc::error::TryRecvError::Disconnected) => {
                                     let _ = ev_tx
                                         .send(RemoteDesktopEvent::Disconnected(
-                                            "Disconnected".into(),
+                                            DisconnectReason::ClientRequested,
                                         ))
                                         .await;
                                     return Ok(());
@@ -806,7 +809,7 @@ where
 
     let _ = ev_tx
         .send(RemoteDesktopEvent::Disconnected(
-            "Server closed the connection".into(),
+            DisconnectReason::ServerClosed("Server closed the connection".into()),
         ))
         .await;
     Ok(())
@@ -1141,10 +1144,34 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(
-            matches!(ev, RemoteDesktopEvent::Disconnected(ref m) if m.contains("Authentication failed")),
+            matches!(
+                ev,
+                RemoteDesktopEvent::Disconnected(DisconnectReason::AuthFailed(ref m))
+                    if m.contains("Authentication failed")
+            ),
             "{ev:?}"
         );
-        let _ = srv.await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
+
+        // Missing password emits structured AuthRequired
+        let (port, _rx, srv) = spawn_mock_vnc(MockAuth::VncAuth("letmein")).await;
+        let cfg = RemoteDesktopConfig {
+            protocol: RemoteDesktopProtocol::Vnc,
+            host: "127.0.0.1".into(),
+            port,
+            password: None,
+            ..Default::default()
+        };
+        let (_session, mut ev_rx) = RemoteDesktopSession::connect(cfg).unwrap();
+        let ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ev,
+            RemoteDesktopEvent::Disconnected(DisconnectReason::AuthRequired)
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
     }
 
     #[tokio::test]
@@ -1162,10 +1189,14 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(
-            matches!(ev, RemoteDesktopEvent::Disconnected(ref m) if m.contains("invalid remote desktop dimensions")),
+            matches!(
+                ev,
+                RemoteDesktopEvent::Disconnected(DisconnectReason::Other(ref m))
+                    if m.contains("invalid remote desktop dimensions")
+            ),
             "{ev:?}"
         );
-        let _ = srv.await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
     }
 
     #[tokio::test]

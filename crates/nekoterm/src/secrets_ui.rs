@@ -401,6 +401,71 @@ enum UnlockPhase {
     Broken(String),
 }
 
+fn is_retryable_keychain_error(e: &StoreError) -> bool {
+    matches!(
+        e,
+        StoreError::KeychainNotAnswering
+            | StoreError::KeychainNotRunning
+            | StoreError::KeychainStillWaiting
+            | StoreError::KeychainCancelled
+    )
+}
+
+fn phase_after_probe_error(e: &StoreError) -> (UnlockPhase, bool) {
+    (
+        UnlockPhase::Broken(describe_store_error(e)),
+        matches!(e, StoreError::Tampered),
+    )
+}
+
+fn phase_after_submit_error(creating: bool, e: &StoreError) -> (UnlockPhase, Option<String>, bool) {
+    let can_reset = matches!(e, StoreError::Tampered);
+    match e {
+        StoreError::WrongPassword => (
+            UnlockPhase::Unlock,
+            Some("Wrong master password.".to_string()),
+            can_reset,
+        ),
+        StoreError::VaultAlreadyInitialised => (
+            UnlockPhase::Unlock,
+            Some(describe_store_error(e)),
+            can_reset,
+        ),
+        StoreError::VaultNotInitialised => (
+            UnlockPhase::Create,
+            Some(describe_store_error(e)),
+            can_reset,
+        ),
+        StoreError::Invalid(_) if creating => (
+            UnlockPhase::Create,
+            Some(describe_store_error(e)),
+            can_reset,
+        ),
+        other => (
+            UnlockPhase::Broken(describe_store_error(other)),
+            None,
+            can_reset,
+        ),
+    }
+}
+
+fn delete_row_keys(svc: &Services, keys: &[SecretKey]) -> Result<(), StoreError> {
+    let delete_all = || -> Result<(), StoreError> {
+        let s = svc.secret_store()?;
+        for k in keys {
+            svc.store().delete_secret(&*s, k)?;
+        }
+        Ok(())
+    };
+    match delete_all() {
+        Err(StoreError::BackendChanged) => {
+            svc.forget_secret_store();
+            delete_all()
+        }
+        r => r,
+    }
+}
+
 pub struct UnlockDialog {
     reason: String,
     /// What is waiting (when the queue opened this dialog); takes the place of `reason`.
@@ -490,9 +555,10 @@ impl UnlockDialog {
                         this.pw.update(cx, |f, _| f.focus(window));
                     }
                     Err(e) => {
-                        this.can_reset = matches!(e, StoreError::Tampered);
-                        this.error = Some(describe_store_error(&e));
-                        this.phase = UnlockPhase::Unlock;
+                        let (phase, can_reset) = phase_after_probe_error(&e);
+                        this.can_reset = can_reset;
+                        this.error = None;
+                        this.phase = phase;
                     }
                 }
                 cx.notify();
@@ -555,18 +621,14 @@ impl UnlockDialog {
                         cx.emit(AppRequest::CloseDialog);
                     }
                     Err(e) => {
-                        this.can_reset = matches!(e, StoreError::Tampered);
-                        let already = matches!(e, StoreError::VaultAlreadyInitialised);
-                        this.error = Some(match &e {
-                            StoreError::WrongPassword => "Wrong master password.".to_string(),
-                            other => describe_store_error(other),
-                        });
-                        this.phase = if creating && !already {
-                            UnlockPhase::Create
-                        } else {
-                            UnlockPhase::Unlock
-                        };
-                        this.pw.update(cx, |f, _| f.focus(window));
+                        let (phase, error, can_reset) = phase_after_submit_error(creating, &e);
+                        this.can_reset = can_reset;
+                        this.error = error;
+                        let focus_pw = matches!(phase, UnlockPhase::Create | UnlockPhase::Unlock);
+                        this.phase = phase;
+                        if focus_pw {
+                            this.pw.update(cx, |f, _| f.focus(window));
+                        }
                     }
                 }
                 cx.notify();
@@ -959,7 +1021,7 @@ impl SecretsManagerDialog {
                         this.refresh(cx)
                     }
                     Err((msg, e)) => {
-                        this.keychain_silent = matches!(e, StoreError::KeychainNotAnswering);
+                        this.keychain_silent = is_retryable_keychain_error(&e);
                         this.scan = Scan::Failed(msg);
                         cx.notify();
                     }
@@ -1066,7 +1128,7 @@ impl SecretsManagerDialog {
                         }
                     }
                     Err((e, msg)) => {
-                        this.keychain_silent = matches!(e, StoreError::KeychainNotAnswering);
+                        this.keychain_silent = is_retryable_keychain_error(&e);
                         this.scan = Scan::Failed(msg);
                     }
                 }
@@ -1393,13 +1455,7 @@ impl SecretsManagerDialog {
         }
         bg(
             cx,
-            move || -> Result<(), StoreError> {
-                let s = svc.secret_store()?;
-                for k in &row.keys {
-                    s.delete(k)?;
-                }
-                Ok(())
-            },
+            move || delete_row_keys(&svc, &row.keys),
             move |this, r, cx| {
                 match r {
                     Ok(()) => {
@@ -2100,6 +2156,79 @@ mod tests {
         assert_eq!(
             rows[0].unusable_note().as_deref(),
             Some("not used: other address, or not verified or changed since saved")
+        );
+    }
+
+    #[test]
+    fn retryable_keychain_errors_show_try_again() {
+        for err in [
+            StoreError::KeychainNotAnswering,
+            StoreError::KeychainNotRunning,
+            StoreError::KeychainStillWaiting,
+            StoreError::KeychainCancelled,
+        ] {
+            assert!(
+                is_retryable_keychain_error(&err),
+                "{err:?} should offer Try again"
+            );
+        }
+        assert!(!is_retryable_keychain_error(&StoreError::VaultLocked));
+        assert!(!is_retryable_keychain_error(
+            &StoreError::KeychainUnavailable("none".into())
+        ));
+    }
+
+    #[test]
+    fn unlock_dialog_probe_and_submit_error_transitions() {
+        let (phase, can_reset) = phase_after_probe_error(&StoreError::KeychainNotAnswering);
+        assert!(matches!(phase, UnlockPhase::Broken(_)));
+        assert!(!can_reset);
+
+        let (phase, can_reset) = phase_after_probe_error(&StoreError::Tampered);
+        assert!(matches!(phase, UnlockPhase::Broken(_)));
+        assert!(can_reset);
+
+        let (phase, err, can_reset) =
+            phase_after_submit_error(false, &StoreError::VaultNotInitialised);
+        assert_eq!(phase, UnlockPhase::Create);
+        assert!(err.is_some());
+        assert!(!can_reset);
+
+        let (phase, err, can_reset) = phase_after_submit_error(false, &StoreError::WrongPassword);
+        assert_eq!(phase, UnlockPhase::Unlock);
+        assert_eq!(err.as_deref(), Some("Wrong master password."));
+        assert!(!can_reset);
+
+        let (phase, err, can_reset) = phase_after_submit_error(false, &StoreError::Tampered);
+        assert!(matches!(phase, UnlockPhase::Broken(_)));
+        assert!(err.is_none());
+        assert!(can_reset);
+    }
+
+    #[test]
+    fn delete_row_keys_clears_secret_and_binding() {
+        use nekoterm_store::SecretStore;
+
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let vault = store
+            .vault()
+            .with_params(nekoterm_store::crypto::KdfParams::weak_for_tests());
+        vault.init("master").unwrap();
+        let b = store
+            .create_bookmark(nekoterm_store::Bookmark::ssh("srv", "h.example", "alice"))
+            .unwrap();
+        let key = SecretKey::password(&b.id);
+        store
+            .save_secret(&vault, &key, &SecretString::new("pw"), None)
+            .unwrap();
+        assert!(store.secret_binding(&key).unwrap().is_some());
+
+        let svc = Services::new(store.clone());
+        delete_row_keys(&svc, std::slice::from_ref(&key)).unwrap();
+        assert!(vault.get(&key).unwrap().is_none());
+        assert!(
+            store.secret_binding(&key).unwrap().is_none(),
+            "delete_row_keys must clear secret_bindings via Store::delete_secret"
         );
     }
 }

@@ -340,6 +340,21 @@ pub fn selection_after_reload(cur: Option<&str>, list: &[Profile]) -> Option<Str
         .or_else(|| list.first().map(|p| p.id.clone()))
 }
 
+/// Resolve the active selection when `ProfilesGlobal` updates: promote `pending_select` as soon
+/// as the list contains it, otherwise keep waiting for it while ensuring `selected` stays valid.
+pub fn resolve_selection_on_list_change(
+    selected: Option<&str>,
+    pending_select: &mut Option<String>,
+    list: &[Profile],
+) -> Option<String> {
+    if let Some(pending) = pending_select.as_deref()
+        && list.iter().any(|p| p.id == pending)
+    {
+        return pending_select.take();
+    }
+    selection_after_reload(selected, list)
+}
+
 /// The registry entries of the page, in page order.
 pub fn profile_infos() -> Vec<&'static SettingInfo> {
     PROFILE_KEYS
@@ -407,6 +422,8 @@ pub fn may_refill(force: bool, focused: bool, parses: bool, waiting: bool) -> bo
 
 pub struct ProfilesUi {
     pub selected: Option<String>,
+    /// Newly created/duplicated profile ID waiting for `ProfilesGlobal` to include it.
+    pub pending_select: Option<String>,
     pub editing: Option<NameEdit>,
     pub edit_err: Option<String>,
     pub msg: Option<(bool, String)>,
@@ -582,6 +599,7 @@ impl ProfilesUi {
 
         ProfilesUi {
             selected: None,
+            pending_select: None,
             editing: None,
             edit_err: None,
             msg: None,
@@ -637,10 +655,15 @@ impl SettingsDialog {
     /// Keep the selection valid and the value widgets in step with the list.
     pub(super) fn pf_list_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
         let list = self.pf_list(cx);
-        let next = selection_after_reload(self.pf.selected.as_deref(), &list);
+        let next = resolve_selection_on_list_change(
+            self.pf.selected.as_deref(),
+            &mut self.pf.pending_select,
+            &list,
+        );
         if next != self.pf.selected {
             self.pf.image_checks.next();
             self.pf.selected = next;
+            self.pf.synced_for = None;
         }
         self.pf_sync_widgets(false, Some(window), cx);
         cx.notify();
@@ -736,6 +759,7 @@ impl SettingsDialog {
         if self.pf.editing.take().is_some() {
             self.pf.edit_checks.next();
         }
+        self.pf.pending_select = None;
         self.pf.selected = id;
         self.pf.edit_err = None;
         self.pf.msg = None;
@@ -967,8 +991,13 @@ impl SettingsDialog {
                         if same_edit {
                             this.pf.editing = None;
                             this.pf.edit_err = None;
+                            let id = p.id.clone();
+                            this.pf_select(Some(id.clone()), cx);
+                            if !this.pf_list(cx).iter().any(|x| x.id == id) {
+                                this.pf.pending_select = Some(id);
+                            }
                             this.pf.msg = Some((true, "Saved.".into()));
-                            this.pf_select(Some(p.id), cx);
+                            cx.notify();
                         } else {
                             cx.notify();
                         }
@@ -1167,8 +1196,13 @@ impl SettingsDialog {
 
     pub(super) fn render_profiles(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let list = self.pf_list(cx);
-        // The selection follows the list (the first render, or after a change elsewhere).
-        let sel = selection_after_reload(self.pf.selected.as_deref(), &list);
+        // The selection follows the list (the first render, or after a change elsewhere), while
+        // preserving `pending_select` across async `ProfilesGlobal` updates.
+        let sel = resolve_selection_on_list_change(
+            self.pf.selected.as_deref(),
+            &mut self.pf.pending_select,
+            &list,
+        );
         if sel != self.pf.selected {
             self.pf.image_checks.next();
             self.pf.selected = sel;
@@ -1970,5 +2004,95 @@ mod tests {
         );
         assert_eq!(selection_after_reload(None, &l).as_deref(), Some("p"));
         assert_eq!(selection_after_reload(Some("p"), &[]), None);
+    }
+
+    #[test]
+    fn pending_select_waits_for_profiles_global_and_promotes_once_present() {
+        let mut p1 = profile(json!({}));
+        p1.id = "p1".into();
+        let mut p2 = profile(json!({}));
+        p2.id = "p2".into();
+
+        let mut pending = Some("p2".to_string());
+        // An earlier ProfilesGlobal update does not yet include p2: pending_select stays alive.
+        let sel =
+            resolve_selection_on_list_change(Some("p2"), &mut pending, std::slice::from_ref(&p1));
+        assert_eq!(sel.as_deref(), Some("p1"));
+        assert_eq!(pending.as_deref(), Some("p2"));
+
+        // Once ProfilesGlobal includes p2, pending_select promotes and clears.
+        let sel = resolve_selection_on_list_change(sel.as_deref(), &mut pending, &[p1, p2]);
+        assert_eq!(sel.as_deref(), Some("p2"));
+        assert_eq!(pending, None);
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn pf_save_name_preserves_saved_message_and_promotes_new_profile_across_global_race(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::super::{SettingsDialog, SettingsSection};
+        use gpui::{VisualTestContext, size};
+
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let p1 = store.create_profile("Existing", Values::new()).unwrap();
+        let svc = crate::app::Services::new(store);
+        cx.update(|app| {
+            app.set_global(svc.clone());
+            app.set_global(ProfilesGlobal(std::sync::Arc::new(vec![p1.clone()])));
+        });
+
+        let (dialog, cx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
+            SettingsDialog::new(SettingsSection::Profiles, window, cx)
+        });
+        cx.simulate_resize(size(px(1000.0), px(640.0)));
+        cx.run_until_parked();
+
+        // Start creating a new profile and save it (before ProfilesGlobal includes it).
+        cx.update(|window, app| {
+            dialog.update(app, |d, cx| {
+                d.pf_begin_edit(NameEdit::New, window, cx);
+                d.pf.name.update(cx, |f, cx| f.set_text("Fresh", cx));
+                d.pf_save_name(cx);
+            });
+        });
+        cx.run_until_parked();
+
+        let created = svc
+            .store()
+            .list_profiles()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.name == "Fresh")
+            .expect("created profile");
+
+        dialog.read_with(cx, |d, _| {
+            assert_eq!(d.pf.msg, Some((true, "Saved.".into())));
+            assert_eq!(d.pf.pending_select.as_deref(), Some(created.id.as_str()));
+        });
+
+        // Stale ProfilesGlobal without `created` arrives first.
+        cx.update(|_, app| {
+            app.set_global(ProfilesGlobal(std::sync::Arc::new(vec![p1.clone()])));
+        });
+        cx.run_until_parked();
+        dialog.read_with(cx, |d, _| {
+            assert_eq!(d.pf.pending_select.as_deref(), Some(created.id.as_str()));
+            assert_eq!(d.pf.msg, Some((true, "Saved.".into())));
+        });
+
+        // Fresh ProfilesGlobal including `created` arrives next: selection promotes and sticks!
+        cx.update(|_, app| {
+            app.set_global(ProfilesGlobal(std::sync::Arc::new(vec![
+                p1,
+                created.clone(),
+            ])));
+        });
+        cx.run_until_parked();
+        dialog.read_with(cx, |d, _| {
+            assert_eq!(d.pf.selected.as_deref(), Some(created.id.as_str()));
+            assert_eq!(d.pf.pending_select, None);
+            assert_eq!(d.pf.msg, Some((true, "Saved.".into())));
+        });
     }
 }

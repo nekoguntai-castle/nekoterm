@@ -716,6 +716,44 @@ fn probe_secret_status(svc: &crate::app::Services, b: &Bookmark) -> SecretStatus
     status
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LoadState {
+    Loading,
+    Ready,
+    Failed(String),
+}
+
+fn strip_removed_saved_secrets(
+    mut saved: SavedSecrets,
+    plan: &crate::connect::ConnectPlan,
+    target: usize,
+    (rm_pw, rm_pp, rm_proxy): (bool, bool, bool),
+    store: &nekoterm_store::Store,
+    token: nekoterm_store::lease::LockToken,
+) -> SavedSecrets {
+    if !rm_pw && !rm_pp && !rm_proxy {
+        return saved;
+    }
+    let mut filtered = crate::connect::prompter::SecretSet::default();
+    for hop in &plan.hops {
+        if !(rm_pw && hop.index == target)
+            && let Some(pw) = saved.password(hop.index)
+        {
+            filtered.passwords.insert(hop.index, pw);
+        }
+        if !(rm_pp && hop.index == target)
+            && let Some(pp) = saved.passphrase(hop.index)
+        {
+            filtered.passphrases.insert(hop.index, pp);
+        }
+    }
+    if !rm_proxy {
+        filtered.proxy_password = saved.proxy_password();
+    }
+    saved.release();
+    SavedSecrets::from_lease(store.lease(token, filtered))
+}
+
 pub struct BookmarkEditor {
     focus: FocusHandle,
     target: EditTarget,
@@ -741,8 +779,7 @@ pub struct BookmarkEditor {
     touched: TouchedFields,
     /// Save or Test was pressed: every field is judged from now on.
     attempted: bool,
-    loading: bool,
-    load_error: Option<String>,
+    load_state: LoadState,
     status: SecretStatus,
     /// Invalidates stale secret-status probes across vault unlock / load transitions.
     status_checks: crate::bg_image::Latest,
@@ -903,8 +940,7 @@ impl BookmarkEditor {
             errors: Vec::new(),
             touched,
             attempted: false,
-            loading: true,
-            load_error: None,
+            load_state: LoadState::Loading,
             status: SecretStatus {
                 password: Saved::Unknown,
                 passphrase: Saved::Unknown,
@@ -984,10 +1020,10 @@ impl BookmarkEditor {
                 Ok::<_, String>((b, groups, ssh, status))
             },
             move |this, r, window, cx| {
-                this.loading = false;
                 match r {
-                    Err(e) => this.load_error = Some(e),
+                    Err(e) => this.load_state = LoadState::Failed(e),
                     Ok((b, groups, ssh, status)) => {
+                        this.load_state = LoadState::Ready;
                         if let Some(b) = b {
                             this.m = FormModel::from_bookmark(&b);
                             this.initial = this.m.clone();
@@ -1143,6 +1179,15 @@ impl BookmarkEditor {
                     return;
                 }
                 this.status = status;
+                if this.status.password == Saved::No {
+                    this.remove_password = false;
+                }
+                if this.status.passphrase == Saved::No {
+                    this.remove_passphrase = false;
+                }
+                if this.status.proxy == Saved::No {
+                    this.remove_proxy_password = false;
+                }
                 cx.notify();
             },
         );
@@ -1540,19 +1585,22 @@ impl BookmarkEditor {
         cx.notify();
     }
 
+    fn is_ready(&self) -> bool {
+        matches!(self.load_state, LoadState::Ready)
+    }
+
     fn try_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.try_save_with(window, cx, false);
     }
 
     fn try_save_with(&mut self, window: &mut Window, cx: &mut Context<Self>, connect: bool) {
+        if !self.is_ready() || self.saving || matches!(self.m.kind, Kind::Other(_)) {
+            return;
+        }
         self.attempted = true;
         self.revalidate(cx);
         self.folds.extend(form::folds_with_errors(&self.errors));
-        if has_blocking(&self.errors)
-            || self.saving
-            || self.loading
-            || matches!(self.m.kind, Kind::Other(_))
-        {
+        if has_blocking(&self.errors) {
             cx.notify();
             return;
         }
@@ -1644,52 +1692,59 @@ impl BookmarkEditor {
                         cx.emit(AppRequest::CloseDialog);
                     }
                     Err(e) => {
-                        if let Some((stored, merged)) = e.rebase {
-                            this.rebase_after_refusal(sent, stored, merged, e.message, window, cx);
-                            return;
-                        }
-                        if !e.conflicts.is_empty() {
-                            this.ask_stale(e.conflicts, connect, cx);
-                            cx.notify();
-                            return;
-                        }
-                        if let Some(saved) = e.saved {
-                            // The bookmark exists now: a retry updates it instead of creating a second one,
-                            // and `initial` reflects what is actually persisted. The form shows it too
-                            // (a folder, a title or a host taken from the stored bookmark by the merge, or
-                            // the stored value chosen for a conflict): left as it was, a retry would read
-                            // the difference as new edits and put the user's old values back.
-                            this.sync(cx);
-                            // Fields edited while the save ran are kept (rebased over what is
-                            // stored), not replaced.
-                            let now = this.build_bookmark();
-                            let reload = reload_keeping_edits(&this.m, &sent, &now, &saved);
-                            this.initial = FormModel::from_bookmark(&saved);
-                            this.target = EditTarget::Existing(saved.id.clone());
-                            this.base = Some(saved);
-                            if let Some(m) = reload {
-                                this.m = m;
-                                this.rebuild(window, cx);
-                            }
-                            cx.emit(AppRequest::BookmarksChanged);
-                        }
-                        this.save_retry = if e.unlock {
-                            SaveRetry::AfterUnlock { connect }
-                        } else {
-                            SaveRetry::None
-                        };
-                        this.save_error = Some(e.message);
-                        if !e.unlock
-                            && this.base.is_some()
-                            && this.status.password == Saved::Unknown
-                        {
-                            this.refresh_secret_status(window, cx);
-                        }
+                        this.apply_save_error(e, sent, connect, window, cx);
                     }
                 }
                 cx.notify();
             },
         );
+    }
+
+    fn apply_save_error(
+        &mut self,
+        e: SaveErr,
+        sent: Bookmark,
+        connect: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((stored, merged)) = e.rebase {
+            self.rebase_after_refusal(sent, stored, merged, e.message, window, cx);
+            return;
+        }
+        if !e.conflicts.is_empty() {
+            self.ask_stale(e.conflicts, connect, cx);
+            return;
+        }
+        if let Some(saved) = e.saved {
+            // The bookmark exists now: a retry updates it instead of creating a second one,
+            // and `initial` reflects what is actually persisted. The form shows it too
+            // (a folder, a title or a host taken from the stored bookmark by the merge, or
+            // the stored value chosen for a conflict): left as it was, a retry would read
+            // the difference as new edits and put the user's old values back.
+            self.sync(cx);
+            // Fields edited while the save ran are kept (rebased over what is
+            // stored), not replaced.
+            let now = self.build_bookmark();
+            let reload = reload_keeping_edits(&self.m, &sent, &now, &saved);
+            self.initial = FormModel::from_bookmark(&saved);
+            self.target = EditTarget::Existing(saved.id.clone());
+            self.base = Some(saved);
+            if let Some(m) = reload {
+                self.m = m;
+                self.rebuild(window, cx);
+            }
+            cx.emit(AppRequest::BookmarksChanged);
+        }
+        self.save_retry = if e.unlock {
+            SaveRetry::AfterUnlock { connect }
+        } else {
+            SaveRetry::None
+        };
+        self.save_error = Some(e.message);
+        if !e.unlock && self.base.is_some() {
+            self.refresh_secret_status(window, cx);
+        }
     }
 
     /// A typed or removed saved password was refused because the destination moved. Take the
@@ -1777,7 +1832,7 @@ impl BookmarkEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.saving || self.loading {
+        if !self.is_ready() || self.saving || matches!(self.m.kind, Kind::Other(_)) {
             return;
         }
         self.save(connect, pick, window, cx);
@@ -1790,18 +1845,26 @@ impl BookmarkEditor {
     }
 
     fn run_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.attempted = true;
-        self.revalidate(cx);
-        self.folds.extend(form::folds_with_errors(&self.errors));
-        if has_blocking(&self.errors)
+        if !self.is_ready()
             || !matches!(self.m.kind, Kind::Ssh)
             || matches!(self.test, TestState::Running)
         {
+            return;
+        }
+        self.attempted = true;
+        self.revalidate(cx);
+        self.folds.extend(form::folds_with_errors(&self.errors));
+        if has_blocking(&self.errors) {
             cx.notify();
             return;
         }
         let b = self.build_bookmark();
         let typed = self.typed_secrets(cx);
+        let (rm_pw, rm_pp, rm_proxy) = (
+            self.remove_password,
+            self.remove_passphrase,
+            self.remove_proxy_password,
+        );
         let svc = app::services(cx);
         let settings = app::settings(cx);
         self.test = TestState::Running;
@@ -1863,6 +1926,18 @@ impl BookmarkEditor {
                     }
                 }
                 let target = plan.hops.len().saturating_sub(1);
+                if (rm_pw || rm_pp || rm_proxy)
+                    && let Some((store, token)) = lock.as_ref()
+                {
+                    saved = strip_removed_saved_secrets(
+                        saved,
+                        &plan,
+                        target,
+                        (rm_pw, rm_pp, rm_proxy),
+                        store,
+                        token.clone(),
+                    );
+                }
                 if let Some(p) = &typed.password {
                     saved
                         .typed_mut()
@@ -3459,33 +3534,38 @@ impl Render for BookmarkEditor {
         let other = matches!(self.m.kind, Kind::Other(_));
         self.row_focus.begin(&self.scroll, cx);
         let mut content = div().flex().flex_col().pr(px(10.0));
-        if self.loading {
-            content = content.child(div().text_color(hsla(p.text_dim)).child("Loading..."));
-        } else if let Some(e) = &self.load_error {
-            content = content.child(message(e.clone(), p.danger));
-        } else if other {
-            content = content.child(self.read_only());
-        } else {
-            content = content.child(self.identity(cx));
-            if self.m.kind == Kind::Ssh {
-                // Host, port and user come straight after the title and type; the details and
-                // the folding sections follow.
-                content = content.child(self.ssh_connection());
-                content = content.child(self.details(cx));
-                content = content.child(self.ssh_section(window, cx));
-            } else {
-                content = content.child(match self.m.kind {
-                    Kind::Telnet => self.telnet_section(cx),
-                    Kind::Serial => self.serial_section(window, cx),
-                    Kind::Rdp => self.remote_desktop_section(true, cx),
-                    Kind::Vnc => self.remote_desktop_section(false, cx),
-                    _ => self.local_section(cx),
-                });
-                content = content.child(self.details(cx));
+        match &self.load_state {
+            LoadState::Loading => {
+                content = content.child(div().text_color(hsla(p.text_dim)).child("Loading..."));
             }
-            if !matches!(self.m.kind, Kind::Rdp | Kind::Vnc) {
-                content = content.child(self.logging_section(cx));
-                content = content.child(self.overrides());
+            LoadState::Failed(e) => {
+                content = content.child(message(e.clone(), p.danger));
+            }
+            LoadState::Ready if other => {
+                content = content.child(self.read_only());
+            }
+            LoadState::Ready => {
+                content = content.child(self.identity(cx));
+                if self.m.kind == Kind::Ssh {
+                    // Host, port and user come straight after the title and type; the details and
+                    // the folding sections follow.
+                    content = content.child(self.ssh_connection());
+                    content = content.child(self.details(cx));
+                    content = content.child(self.ssh_section(window, cx));
+                } else {
+                    content = content.child(match self.m.kind {
+                        Kind::Telnet => self.telnet_section(cx),
+                        Kind::Serial => self.serial_section(window, cx),
+                        Kind::Rdp => self.remote_desktop_section(true, cx),
+                        Kind::Vnc => self.remote_desktop_section(false, cx),
+                        _ => self.local_section(cx),
+                    });
+                    content = content.child(self.details(cx));
+                }
+                if !matches!(self.m.kind, Kind::Rdp | Kind::Vnc) {
+                    content = content.child(self.logging_section(cx));
+                    content = content.child(self.overrides());
+                }
             }
         }
         let blocking = has_blocking(&self.errors);
@@ -3538,6 +3618,7 @@ impl Render for BookmarkEditor {
             )
             .child(status)
             .into_any_element();
+        let ready = self.is_ready();
         let footer = div()
             .flex()
             .gap(px(8.0))
@@ -3550,7 +3631,7 @@ impl Render for BookmarkEditor {
                         "Test connection"
                     },
                     ButtonKind::Secondary,
-                    !matches!(self.test, TestState::Running) && !self.loading,
+                    !matches!(self.test, TestState::Running) && ready,
                     &p,
                     cx.listener(|this, _e, w, cx| this.run_test(w, cx)),
                 ))
@@ -3568,7 +3649,7 @@ impl Render for BookmarkEditor {
                     "editor-save",
                     if self.saving { "Saving..." } else { "Save" },
                     ButtonKind::Primary,
-                    !self.saving && !self.loading,
+                    !self.saving && ready,
                     &p,
                     cx.listener(|this, _e, w, cx| this.try_save(w, cx)),
                 ))
@@ -3576,7 +3657,7 @@ impl Render for BookmarkEditor {
                     "editor-save-connect",
                     "Save & Connect",
                     ButtonKind::Secondary,
-                    !self.saving && !self.loading,
+                    !self.saving && ready,
                     &p,
                     cx.listener(|this, _e, w, cx| this.try_save_with(w, cx, true)),
                 ))
@@ -4467,6 +4548,242 @@ mod gpui_tests {
         cx.run_until_parked();
         editor.read_with(cx, |ed, _| {
             assert_eq!(ed.save_retry, SaveRetry::None);
+        });
+    }
+
+    #[test]
+    fn strip_removed_saved_secrets_drops_target_slots_and_preserves_jump_secrets() {
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let jump = Bookmark::ssh("jump", "jump.example.com", "jumpu");
+        let jump = store.create_bookmark(jump).unwrap();
+        let mut target_bm = Bookmark::ssh("web", "web.example.com", "deploy");
+        if let nekoterm_store::Session::Ssh(ref mut ssh) = target_bm.session {
+            ssh.jump_chain = vec![nekoterm_store::model::JumpHost::Bookmark {
+                bookmark_id: jump.id.clone(),
+            }];
+            ssh.proxy = Some(nekoterm_store::model::Proxy::Socks5 {
+                host: "127.0.0.1".into(),
+                port: 1080,
+                username: Some("px".into()),
+            });
+        }
+        let target_bm = store.create_bookmark(target_bm).unwrap();
+
+        let lookup = |id: &str| (id == jump.id).then(|| jump.clone());
+        let plan = plan_from_bookmark(&target_bm, &lookup, &PlanDefaults::default()).unwrap();
+        let target_hop = plan.hops.len() - 1;
+        assert_eq!(target_hop, 1);
+
+        let token = store.lock_token();
+        let mut set = crate::connect::prompter::SecretSet::default();
+        set.passwords
+            .insert(0, nekoterm_core::ssh::Secret::new("jump-pw"));
+        set.passwords
+            .insert(1, nekoterm_core::ssh::Secret::new("target-pw"));
+        set.passphrases
+            .insert(0, nekoterm_core::ssh::Secret::new("jump-pp"));
+        set.passphrases
+            .insert(1, nekoterm_core::ssh::Secret::new("target-pp"));
+        set.proxy_password = Some(nekoterm_core::ssh::Secret::new("proxy-pw"));
+
+        let saved = SavedSecrets::from_lease(store.lease(token.clone(), set));
+        let stripped = strip_removed_saved_secrets(
+            saved,
+            &plan,
+            target_hop,
+            (true, true, true),
+            &store,
+            token,
+        );
+        assert_eq!(
+            stripped.password(0).as_ref().map(|s| s.expose()),
+            Some("jump-pw")
+        );
+        assert_eq!(
+            stripped.passphrase(0).as_ref().map(|s| s.expose()),
+            Some("jump-pp")
+        );
+        assert!(stripped.password(1).is_none());
+        assert!(stripped.passphrase(1).is_none());
+        assert!(stripped.proxy_password().is_none());
+    }
+
+    #[gpui::test]
+    fn load_state_failed_and_loading_block_save_save_connect_test_and_ctrl_enter(
+        cx: &mut TestAppContext,
+    ) {
+        let store = nekoterm_store::Store::open_in_memory().expect("store");
+        let svc = crate::app::Services::new(store);
+        cx.update(|app| app.set_global(svc));
+        // Missing bookmark ID puts BookmarkEditor into LoadState::Failed after load().
+        let target = EditTarget::Existing("missing-bookmark-id".into());
+        let (host, cx): (_, &mut VisualTestContext) =
+            cx.add_window_view(|window, cx| ModalHost::new(target, window, cx));
+        cx.run_until_parked();
+        let editor = host.read_with(cx, |h, _| h.editor.clone());
+
+        cx.update(|window, app| {
+            editor.update(app, |ed, cx| {
+                assert!(matches!(ed.load_state, LoadState::Failed(_)));
+                ed.try_save(window, cx);
+                assert!(!ed.saving);
+                ed.try_save_with(window, cx, true);
+                assert!(!ed.saving);
+                ed.try_save_picked(false, Pick::Mine, window, cx);
+                assert!(!ed.saving);
+                ed.run_test(window, cx);
+                assert!(matches!(ed.test, TestState::Idle));
+
+                // Loading state also blocks all actions.
+                ed.load_state = LoadState::Loading;
+                ed.try_save(window, cx);
+                ed.try_save_with(window, cx, true);
+                ed.try_save_picked(false, Pick::Mine, window, cx);
+                ed.run_test(window, cx);
+                assert!(!ed.saving);
+                assert!(matches!(ed.test, TestState::Idle));
+                window.focus(&ed.focus);
+            });
+        });
+        cx.simulate_keystrokes("ctrl-enter");
+        cx.run_until_parked();
+        editor.read_with(cx, |ed, _| {
+            assert!(!ed.saving);
+        });
+        host.read_with(cx, |h, _| {
+            assert!(h.events.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn save_error_refreshes_secret_status_even_when_password_was_saved_yes(
+        cx: &mut TestAppContext,
+    ) {
+        let store = nekoterm_store::Store::open_in_memory().expect("store");
+        store
+            .update_settings(|s| {
+                s.secret_backend = nekoterm_store::settings::SecretBackendChoice::Vault
+            })
+            .unwrap();
+        let v = store
+            .vault()
+            .with_params(nekoterm_store::crypto::KdfParams::weak_for_tests());
+        v.init("correct horse battery").expect("init");
+        let bm = store
+            .create_bookmark(Bookmark::ssh("web", "web.example.com", "deploy"))
+            .unwrap();
+        let svc = crate::app::Services::new(store);
+        {
+            let ss = svc.secret_store().unwrap();
+            let pw_key = SecretKey::password(&bm.id);
+            let pp_key = SecretKey::passphrase(&bm.id);
+            svc.store()
+                .save_secret(
+                    &*ss,
+                    &pw_key,
+                    &nekoterm_store::SecretString::new("pw"),
+                    None,
+                )
+                .unwrap();
+            svc.store()
+                .save_secret(
+                    &*ss,
+                    &pp_key,
+                    &nekoterm_store::SecretString::new("pp"),
+                    None,
+                )
+                .unwrap();
+        }
+        cx.update(|app| app.set_global(svc.clone()));
+
+        let (host, cx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
+            ModalHost::new(EditTarget::Existing(bm.id.clone()), window, cx)
+        });
+        cx.run_until_parked();
+        let editor = host.read_with(cx, |h, _| h.editor.clone());
+
+        editor.read_with(cx, |ed, _| {
+            assert_eq!(ed.status.password, Saved::Yes);
+            assert_eq!(ed.status.passphrase, Saved::Yes);
+        });
+
+        // Delete the password externally (simulating partial deletion before a non-unlock error),
+        // then trigger a non-unlock secret error on save().
+        {
+            let ss = svc.secret_store().unwrap();
+            svc.store()
+                .delete_secret(&*ss, &SecretKey::password(&bm.id))
+                .unwrap();
+        }
+        #[derive(Debug)]
+        struct FailSetStore;
+        impl nekoterm_store::secrets::SecretStore for FailSetStore {
+            fn kind(&self) -> nekoterm_store::secrets::BackendKind {
+                nekoterm_store::secrets::BackendKind::Vault
+            }
+            fn state(&self) -> nekoterm_store::Result<nekoterm_store::secrets::BackendState> {
+                Ok(nekoterm_store::secrets::BackendState::Ready)
+            }
+            fn get(
+                &self,
+                _key: &SecretKey,
+            ) -> nekoterm_store::Result<Option<nekoterm_store::SecretString>> {
+                Ok(None)
+            }
+            fn set(
+                &self,
+                _key: &SecretKey,
+                _v: &nekoterm_store::SecretString,
+            ) -> nekoterm_store::Result<()> {
+                Err(nekoterm_store::Error::Invalid("disk full".into()))
+            }
+            fn delete(&self, _key: &SecretKey) -> nekoterm_store::Result<bool> {
+                Err(nekoterm_store::Error::Invalid("disk full".into()))
+            }
+        }
+        let saved_bm = editor.read_with(cx, |ed, _| ed.build_bookmark());
+        let res = save_blocking(
+            Some(svc.clone()),
+            saved_bm.clone(),
+            true,
+            None,
+            None,
+            TypedSecrets {
+                password: None,
+                passphrase: Some(Zeroizing::new("new-pp".into())),
+                proxy_password: None,
+                hops: Vec::new(),
+            },
+            (false, false, false),
+            &|_| Ok(std::sync::Arc::new(FailSetStore)),
+        );
+        assert!(res.is_err());
+
+        cx.update(|window, app| {
+            editor.update(app, |ed, cx| {
+                ed.apply_save_error(
+                    SaveErr {
+                        message: "disk full".into(),
+                        unlock: false,
+                        saved: Some(saved_bm.clone()),
+                        conflicts: Vec::new(),
+                        rebase: None,
+                    },
+                    saved_bm,
+                    false,
+                    window,
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        editor.read_with(cx, |ed, _| {
+            assert_eq!(
+                ed.status.password,
+                Saved::No,
+                "status.password must be refreshed from Saved::Yes to Saved::No after non-unlock save error"
+            );
+            assert_eq!(ed.status.passphrase, Saved::Yes);
         });
     }
 }

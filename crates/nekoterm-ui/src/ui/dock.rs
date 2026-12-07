@@ -225,6 +225,22 @@ pub enum Docked {
     NoRoom,
 }
 
+/// Resolve the effective tiled layout of `tab` when docking or capturing a layout/session:
+/// flattens any floating panes into `tab.layout`, or arranges a floating-only tab as a grid.
+pub fn effective_source_layout(tab: &super::panes::Tab) -> Option<Layout> {
+    if let Some(l) = &tab.layout {
+        let mut l = l.clone();
+        for fp in tab.floating_ordered() {
+            let last = l.last_leaf();
+            l.split_leaf(last, Axis::Horizontal, fp.pane_id);
+        }
+        Some(l)
+    } else {
+        let all = tab.all_panes();
+        crate::ui::arrange::build_tiled_layout(&all, crate::ui::arrange::ArrangeMode::Grid)
+    }
+}
+
 impl<S> Workspace<S> {
     /// Move every pane of the tab `from_id` into the tab that holds `target`, as a split on the
     /// `dir` side of `target`, in `area` (the tiles' area). See the module docs for the rules.
@@ -295,21 +311,8 @@ impl<S> Workspace<S> {
         let Some(mut layout) = self.tabs[to].layout.clone() else {
             return Err(Docked::Gone);
         };
-        let sub = if let Some(l) = &self.tabs[from].layout {
-            let mut l = l.clone();
-            for fp in self.tabs[from].floating_ordered() {
-                let last = l.last_leaf();
-                l.split_leaf(last, Axis::Horizontal, fp.pane_id);
-            }
-            l
-        } else {
-            let all = self.tabs[from].all_panes();
-            let Some(l) =
-                crate::ui::arrange::build_tiled_layout(&all, crate::ui::arrange::ArrangeMode::Grid)
-            else {
-                return Err(Docked::Gone);
-            };
-            l
+        let Some(sub) = effective_source_layout(&self.tabs[from]) else {
+            return Err(Docked::Gone);
         };
         if !layout.insert_beside(target, dir, sub) {
             return Err(Docked::Gone);
@@ -868,5 +871,35 @@ mod tests {
             Some((p[1], PaneDropZone::Side(Dir::Right)))
         );
         assert_eq!(pane_target_at(&panes, 403.0, 150.0), None);
+    }
+
+    #[test]
+    fn effective_source_layout_includes_floating_only_and_mixed_tabs() {
+        let mut ws = Workspace::<u8>::default();
+        let p_tiled = PaneId::alloc();
+        let p_float = PaneId::alloc();
+        let t1 = ws.push_tab(1, "mixed".into(), p_tiled, 1);
+        ws.split_pane(p_tiled, Axis::Horizontal, p_float, 2)
+            .unwrap();
+        assert!(ws.toggle_float_pane_in(p_float, AREA).is_some());
+
+        let mixed_layout = effective_source_layout(&ws.tabs[t1]).expect("mixed layout");
+        let leaves = mixed_layout.leaves();
+        assert_eq!(leaves, vec![p_tiled, p_float]);
+
+        // Floating-only tab: single floating pane yields a 1-leaf layout; two yield a 2-leaf grid.
+        let pf1 = PaneId::alloc();
+        let pf2 = PaneId::alloc();
+        let t2 = ws.push_tab(2, "float-only".into(), pf1, 3);
+        ws.split_pane(pf1, Axis::Horizontal, pf2, 4).unwrap();
+        assert!(ws.toggle_float_pane_in(pf1, AREA).is_some());
+        assert!(ws.toggle_float_pane_in(pf2, AREA).is_some());
+        assert!(ws.tabs[t2].layout.is_none());
+
+        let float_only_layout = effective_source_layout(&ws.tabs[t2]).expect("float-only layout");
+        let float_leaves = float_only_layout.leaves();
+        assert_eq!(float_leaves.len(), 2);
+        assert!(float_leaves.contains(&pf1));
+        assert!(float_leaves.contains(&pf2));
     }
 }

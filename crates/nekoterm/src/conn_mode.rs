@@ -4,8 +4,9 @@
 //! cross-tab pool, lending to a split or a Files pane, whether Files opened from the tab must dial
 //! their own). Before this, the same question was answered in four places from six flags
 //! (`independent`, `edited`, `force_new_connection`, `private`, `temporary_profile`,
-//! `degraded_secrets`, plus the forwarding decisions). "Fresh" is still per attempt: the request
-//! is taken when the attempt starts, so the next plain reconnect pools again.
+//! `degraded_secrets`, plus the forwarding decisions). Once a pane enters [`OwnReason::Fresh`]
+//! ("New tab (fresh)" or "Reconnect fresh"), that independence stays sticky across subsequent
+//! plain reconnects so the pane does not silently coalesce back into the pool.
 //!
 //! The safety rule behind [`OwnReason::Forwarding`]: a tab that forwards the agent or X11 never
 //! shares its connection with a tab that did not ask for it. The pool key also separates them

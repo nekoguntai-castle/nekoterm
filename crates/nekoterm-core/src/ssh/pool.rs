@@ -42,7 +42,7 @@ use std::future::Future;
 use std::net::IpAddr;
 use std::ops::Deref;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
@@ -597,7 +597,7 @@ struct EntryRecord {
 }
 
 struct UnpooledCounter {
-    leases: AtomicUsize,
+    leases: Mutex<usize>,
     leases_tx: watch::Sender<usize>,
     lending_disabled: AtomicBool,
 }
@@ -993,15 +993,38 @@ impl SshConnectionPool {
         &self,
         key: SshShareKey,
         connect: F,
-        mut on_wait: W,
+        on_wait: W,
     ) -> Result<AcquiredSsh, SshError>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<SshConnection, SshError>>,
         W: FnMut(),
     {
+        self.acquire_or_connect_with_wait_if(key, connect, on_wait, |_| true)
+            .await
+    }
+
+    /// Like [`acquire_or_connect_with_wait`](Self::acquire_or_connect_with_wait), evaluating
+    /// `should_pool(&conn)` after the Leader connects and **before** inserting the connection into
+    /// the pool or waking Followers with `Ready`. When `should_pool` returns `false` (e.g. a saved
+    /// password was refused and an interactive password was used), the connection is returned as
+    /// unpooled and waiting Followers receive `Detached` so they never reuse the stale-key entry.
+    pub async fn acquire_or_connect_with_wait_if<F, Fut, W, P>(
+        &self,
+        key: SshShareKey,
+        connect: F,
+        mut on_wait: W,
+        should_pool: P,
+    ) -> Result<AcquiredSsh, SshError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<SshConnection, SshError>>,
+        W: FnMut(),
+        P: FnOnce(&SshConnection) -> bool,
+    {
         let start_epoch = self.epoch();
         let mut connect = Some(connect);
+        let mut should_pool = Some(should_pool);
         let mut waited = false;
         let run_unpooled = loop {
             enum Step {
@@ -1114,6 +1137,24 @@ impl SshConnectionPool {
                     match res {
                         Ok(conn) => {
                             let conn = Arc::new(conn);
+                            let pool_it = should_pool.take().is_none_or(|f| f(&conn));
+                            if !pool_it {
+                                guard.finished = true;
+                                let removed = {
+                                    let mut st = lock(&self.core.state);
+                                    if st.in_flight.get(&key).is_some_and(|f| f.id == id) {
+                                        st.in_flight.remove(&key)
+                                    } else {
+                                        None
+                                    }
+                                };
+                                drop(removed);
+                                let _ = tx.send(Some(FlightOutcome::Detached));
+                                return Ok(AcquiredSsh {
+                                    lease: SharedSshLease::unpooled(conn),
+                                    status: AcquireStatus::Connected,
+                                });
+                            }
                             // Check if our in-flight entry is still live and epoch has not changed
                             // (e.g., `detach_all()` did not clear the pool while awaiting).
                             let still_pooled = {
@@ -1374,8 +1415,11 @@ impl Clone for SharedSshLease {
                 }
             }
             LeaseInner::Unpooled { conn, counter } => {
-                let n = counter.leases.fetch_add(1, Ordering::AcqRel) + 1;
-                let _ = counter.leases_tx.send(n);
+                {
+                    let mut leases = lock(&counter.leases);
+                    *leases += 1;
+                    let _ = counter.leases_tx.send(*leases);
+                }
                 SharedSshLease {
                     inner: LeaseInner::Unpooled {
                         conn: conn.clone(),
@@ -1414,8 +1458,13 @@ impl Drop for SharedSshLease {
                 }
             }
             LeaseInner::Unpooled { conn, counter } => {
-                let prev = counter.leases.fetch_sub(1, Ordering::AcqRel);
-                let _ = counter.leases_tx.send(prev.saturating_sub(1));
+                let prev = {
+                    let mut leases = lock(&counter.leases);
+                    let prev = *leases;
+                    *leases = prev.saturating_sub(1);
+                    let _ = counter.leases_tx.send(*leases);
+                    prev
+                };
                 if prev == 1 && conn.carries_forwarding() && !conn.is_closed() {
                     // The last holder of a connection that carries a forwarding grant is gone
                     // (the tab's shell ended). The tab can no longer reach the connection to stop
@@ -1469,7 +1518,7 @@ impl SharedSshLease {
             inner: LeaseInner::Unpooled {
                 conn,
                 counter: Arc::new(UnpooledCounter {
-                    leases: AtomicUsize::new(1),
+                    leases: Mutex::new(1),
                     leases_tx,
                     lending_disabled: AtomicBool::new(false),
                 }),
@@ -1501,7 +1550,7 @@ impl SharedSshLease {
     pub fn lease_count(&self) -> usize {
         match &self.inner {
             LeaseInner::Pooled { core, entry } => lock(&core.state).leases_of(entry.id),
-            LeaseInner::Unpooled { counter, .. } => counter.leases.load(Ordering::Acquire),
+            LeaseInner::Unpooled { counter, .. } => *lock(&counter.leases),
         }
     }
 
@@ -1515,6 +1564,11 @@ impl SharedSshLease {
             LeaseInner::Pooled { entry, .. } => entry.leases_tx.subscribe(),
             LeaseInner::Unpooled { counter, .. } => counter.leases_tx.subscribe(),
         }
+    }
+
+    /// Subscribe to transport loss notifications without holding an `Arc<SshConnection>`.
+    pub fn subscribe_loss(&self) -> watch::Receiver<Option<SshError>> {
+        self.conn().subscribe_loss()
     }
 
     /// Non-owning weak observer for UI status/badges or borrowing an active lease for SFTP.
@@ -1622,9 +1676,18 @@ impl SharedSshObserver {
                 };
                 lock(&core.state).leases_of(entry.id)
             }
-            ObserverInner::Unpooled { counter, .. } => counter
-                .upgrade()
-                .map_or(0, |c| c.leases.load(Ordering::Acquire)),
+            ObserverInner::Unpooled { counter, .. } => {
+                counter.upgrade().map_or(0, |c| *lock(&c.leases))
+            }
+        }
+    }
+
+    /// Subscribe to transport loss notifications without holding an `Arc<SshConnection>`, or
+    /// `None` if the observed connection has already been dropped.
+    pub fn subscribe_loss(&self) -> Option<watch::Receiver<Option<SshError>>> {
+        match &self.inner {
+            ObserverInner::Pooled { entry, .. } => entry.upgrade().map(|e| e.conn.subscribe_loss()),
+            ObserverInner::Unpooled { conn, .. } => conn.upgrade().map(|c| c.subscribe_loss()),
         }
     }
 
@@ -1659,27 +1722,16 @@ impl SharedSshObserver {
                 if conn.is_closed() || counter.lending_disabled.load(Ordering::Acquire) {
                     return None;
                 }
-                // CAS ensures we do not revive a counter that already hit 0.
-                let mut cur = counter.leases.load(Ordering::Acquire);
-                loop {
-                    if cur == 0 || counter.lending_disabled.load(Ordering::Acquire) {
-                        return None;
-                    }
-                    match counter.leases.compare_exchange_weak(
-                        cur,
-                        cur + 1,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    ) {
-                        Ok(_) => {
-                            let _ = counter.leases_tx.send(cur + 1);
-                            return Some(SharedSshLease {
-                                inner: LeaseInner::Unpooled { conn, counter },
-                            });
-                        }
-                        Err(actual) => cur = actual,
-                    }
+                let mut leases = lock(&counter.leases);
+                if *leases == 0 || counter.lending_disabled.load(Ordering::Acquire) {
+                    return None;
                 }
+                *leases += 1;
+                let _ = counter.leases_tx.send(*leases);
+                drop(leases);
+                Some(SharedSshLease {
+                    inner: LeaseInner::Unpooled { conn, counter },
+                })
             }
         }
     }
@@ -1708,6 +1760,7 @@ impl SharedSshObserver {
             }
             ObserverInner::Unpooled { counter, .. } => {
                 if let Some(counter) = counter.upgrade() {
+                    let _g = lock(&counter.leases);
                     counter.lending_disabled.store(true, Ordering::Release);
                 }
             }
@@ -3490,5 +3543,124 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
         assert_eq!(pool.total_leases(), 1);
         drop(extra);
         assert_eq!(pool.total_leases(), 0);
+    }
+
+    #[tokio::test]
+    async fn should_pool_false_never_inserts_into_pool_and_wakes_followers_detached() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (gate_tx, gate_rx) = watch::channel(false);
+            let srv = spawn_mini_server(false, Some(gate_rx)).await;
+            let dir = tempfile::tempdir().unwrap();
+            let opts = server_opts(&srv, dir.path());
+            let auth = AuthMaterial::new().with_hop_password(0, b"good");
+            let key = SshShareKey::from_options(&opts, &auth).unwrap();
+            let prompter = Arc::new(AcceptHostAndPassword {
+                expected_fp: srv.host_fp.clone(),
+                password: "good",
+                prompts: Arc::new(AtomicU32::new(0)),
+            });
+
+            let pool = Arc::new(SshConnectionPool::new());
+            let pool1 = pool.clone();
+            let k1 = key.clone();
+            let o1 = opts.clone();
+            let p1 = prompter.clone();
+            let h1 = tokio::spawn(async move {
+                pool1
+                    .acquire_or_connect_with_wait_if(
+                        k1,
+                        move || async move { SshConnection::connect(&o1, p1).await },
+                        || {},
+                        |_| false,
+                    )
+                    .await
+            });
+
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert_eq!(pool.in_flight_len(), 1);
+
+            let pool2 = pool.clone();
+            let k2 = key.clone();
+            let o2 = opts.clone();
+            let p2 = prompter.clone();
+            let waited = Arc::new(AtomicU32::new(0));
+            let w2 = waited.clone();
+            let h2 = tokio::spawn(async move {
+                pool2
+                    .acquire_or_connect_with_wait_if(
+                        k2,
+                        move || async move { SshConnection::connect(&o2, p2).await },
+                        move || {
+                            w2.fetch_add(1, Ordering::SeqCst);
+                        },
+                        |_| true,
+                    )
+                    .await
+            });
+
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = gate_tx.send(true);
+
+            let r1 = h1.await.unwrap().expect("leader connects");
+            let r2 = h2.await.unwrap().expect("follower reconnects unpooled");
+            assert_eq!(r1.status, AcquireStatus::Connected);
+            assert!(!r1.lease.is_pooled());
+            assert_eq!(r2.status, AcquireStatus::Connected);
+            assert!(!r2.lease.is_pooled());
+            assert!(!Arc::ptr_eq(r1.lease.conn(), r2.lease.conn()));
+            assert_eq!(waited.load(Ordering::SeqCst), 1);
+            assert_eq!(pool.len(), 0);
+            assert!(pool.get(&key).is_none());
+            assert_eq!(srv.connects.load(Ordering::SeqCst), 2);
+        })
+        .await
+        .expect("timed out");
+    }
+
+    #[tokio::test]
+    async fn unpooled_counter_watch_stays_consistent_under_concurrent_clone_and_drop() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let srv = spawn_mini_server(false, None).await;
+            let dir = tempfile::tempdir().unwrap();
+            let opts = server_opts(&srv, dir.path());
+            let prompter = Arc::new(AcceptHostAndPassword {
+                expected_fp: srv.host_fp.clone(),
+                password: "good",
+                prompts: Arc::new(AtomicU32::new(0)),
+            });
+            let conn = Arc::new(SshConnection::connect(&opts, prompter).await.unwrap());
+            let root = SharedSshLease::unpooled(conn);
+            let obs = root.observer();
+            let rx = root.subscribe_count();
+
+            let barrier = Arc::new(tokio::sync::Barrier::new(9));
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let obs = obs.clone();
+                let b = barrier.clone();
+                handles.push(tokio::spawn(async move {
+                    b.wait().await;
+                    for _ in 0..100 {
+                        if let Some(l) = obs.try_lease() {
+                            let c = l.clone();
+                            tokio::task::yield_now().await;
+                            drop(c);
+                            drop(l);
+                        }
+                    }
+                }));
+            }
+            barrier.wait().await;
+            for h in handles {
+                h.await.unwrap();
+            }
+            assert_eq!(root.lease_count(), 1);
+            assert_eq!(*rx.borrow(), 1);
+            drop(root);
+            assert_eq!(obs.lease_count(), 0);
+            assert_eq!(*rx.borrow(), 0);
+        })
+        .await
+        .expect("timed out");
     }
 }

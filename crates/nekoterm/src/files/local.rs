@@ -727,7 +727,7 @@ impl LocalView {
             }
             A::CopyPath => {
                 if self.sel.visible_count(&self.listing) > 0 {
-                    self.menu_chosen(super::menu::Choice::CopyPath.id(), cx);
+                    self.menu_chosen(super::menu::Choice::CopyPath.id(), None, cx);
                 } else if let Some(d) = self.cwd().dir() {
                     let (text, exact) =
                         super::model::copyable_path(d.display().to_string().as_bytes());
@@ -1068,7 +1068,7 @@ impl LocalView {
                 true
             }
             "enter" if !m.control && !m.alt => {
-                if let Some(c) = cur {
+                if let Some(c) = self.sel.target_row(&self.listing, None) {
                     self.open_row(c, cx);
                 }
                 true
@@ -1148,7 +1148,10 @@ impl LocalView {
         };
         if !self.sel.is_selected(name) {
             self.sel.click(row, Mods::None, &self.listing);
+        } else {
+            self.sel.set_cursor(name);
         }
+        let target = name.to_vec();
         let kind = self.listing.at(row).map_or(FileType::Unknown, |e| e.kind);
         let writable = self.cwd().dir().is_some();
         let items = super::menu::local_items(kind, self.sel.visible_count(&self.listing), writable);
@@ -1158,7 +1161,8 @@ impl LocalView {
             at,
             choose: Rc::new(move |id, cx| {
                 let id = id.to_string();
-                let _ = me.update(cx, |v, cx| v.menu_chosen(&id, cx));
+                let target = target.clone();
+                let _ = me.update(cx, |v, cx| v.menu_chosen(&id, Some(target), cx));
             }),
         }));
         cx.notify();
@@ -1373,9 +1377,9 @@ impl LocalView {
         ))));
     }
 
-    fn menu_chosen(&mut self, id: &str, cx: &mut Context<Self>) {
+    fn menu_chosen(&mut self, id: &str, target: Option<Vec<u8>>, cx: &mut Context<Self>) {
         use super::menu::Choice;
-        let cursor = self.sel.cursor_row(&self.listing);
+        let cursor = self.sel.target_row(&self.listing, target.as_deref());
         match Choice::parse(id) {
             Some(Choice::Open) => {
                 if let Some(r) = cursor {
@@ -2401,6 +2405,64 @@ mod focus_tests {
             propagated.get(),
             5,
             "unhandled Cmd keys must propagate without stop_propagation"
+        );
+    }
+
+    #[gpui::test]
+    fn row_menu_moves_cursor_and_targets_right_clicked_entry(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join("alpha.txt"), b"a").expect("write");
+        std::fs::write(dir.path().join("beta.txt"), b"b").expect("write");
+        let path = dir.path().to_path_buf();
+
+        let (view, cx) = cx.add_window_view(|_, cx| LocalView::new(cx));
+        type OpenedLog = Rc<std::cell::RefCell<Vec<(String, Vec<String>)>>>;
+        let opened_titles: OpenedLog = Rc::new(Default::default());
+        let opened_sub = opened_titles.clone();
+        let menus: Rc<std::cell::RefCell<Vec<crate::files::menu::MenuRequest>>> =
+            Rc::new(Default::default());
+        let menus_sub = menus.clone();
+
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, ev, _| match ev {
+                LocalEvent::Menu(req) => menus_sub.borrow_mut().push(req.clone()),
+                LocalEvent::App(AppRequest::Open(DialogKind::Confirm(spec))) => {
+                    let texts = spec.details.iter().map(|d| d.text.clone()).collect();
+                    opened_sub.borrow_mut().push((spec.title.clone(), texts));
+                }
+                _ => {}
+            })
+            .detach();
+            view.update(cx, |v, cx| v.go(Loc::Dir(path.clone()), cx));
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                // Select alpha, then Ctrl-click beta so {alpha, beta} selected and cursor=beta.
+                let r_alpha = v.listing.row_of(b"alpha.txt").unwrap();
+                let r_beta = v.listing.row_of(b"beta.txt").unwrap();
+                v.sel.click(r_alpha, Mods::None, &v.listing);
+                v.sel.click(r_beta, Mods::Ctrl, &v.listing);
+                assert_eq!(v.sel.cursor_name(), Some(b"beta.txt".as_slice()));
+
+                // Right-click alpha: cursor moves to alpha and Properties inspects alpha (not beta).
+                v.row_menu(b"alpha.txt", gpui::point(px(10.0), px(10.0)), cx);
+                assert_eq!(v.sel.cursor_name(), Some(b"alpha.txt".as_slice()));
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let req = menus.borrow_mut().pop().expect("menu request");
+            (req.choose)(crate::files::menu::Choice::Properties.id(), cx);
+        });
+        cx.run_until_parked();
+        let opened = opened_titles.borrow();
+        assert_eq!(opened.len(), 1);
+        assert!(
+            opened[0].1.iter().any(|t| t.contains("alpha.txt")),
+            "expected alpha.txt in properties: {:?}",
+            opened[0]
         );
     }
 }

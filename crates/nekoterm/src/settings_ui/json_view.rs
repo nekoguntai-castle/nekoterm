@@ -146,6 +146,11 @@ impl Drop for BgCancel {
     }
 }
 
+struct PendingJsonOpen {
+    path: PathBuf,
+    backup: Option<String>,
+}
+
 #[derive(Default)]
 pub struct JsonView {
     path: Option<PathBuf>,
@@ -153,6 +158,10 @@ pub struct JsonView {
     handled: Option<Stamp>,
     /// The file text as last written or last imported; empty before the first write.
     baseline: String,
+    /// Baselines computed by `json_import` waiting for their `write_all` (`seq`) to succeed.
+    pending_baselines: Vec<(u64, String)>,
+    /// Deferred `open_json` file rewrite/open waiting for in-flight store write(s) to succeed.
+    pending_open: Option<PendingJsonOpen>,
     /// Consecutive reads that gave nothing usable.
     retries: u32,
     /// The button's work (read, import, write, open) is running: the poll stays out of the way,
@@ -181,6 +190,31 @@ impl JsonView {
 
     fn accept_read(&self, epoch: u64) -> bool {
         !self.busy && epoch == self.epoch
+    }
+
+    pub(super) fn commit_pending_baseline(&mut self, seq: u64) {
+        if let Some(pos) = self.pending_baselines.iter().position(|(s, _)| *s == seq) {
+            let (_, base) = self.pending_baselines.remove(pos);
+            self.baseline = base;
+        }
+    }
+
+    pub(super) fn drop_pending_baseline(&mut self, seq: u64) {
+        self.pending_baselines.retain(|(s, _)| *s != seq);
+    }
+
+    pub(super) fn abort_pending_on_reconcile(
+        &mut self,
+        persisted: &nekoterm_store::settings::AppSettings,
+    ) {
+        self.pending_baselines.clear();
+        if self.pending_open.take().is_some() {
+            self.busy = false;
+            self.bump_sync_watch();
+        }
+        if !self.baseline.is_empty() {
+            self.baseline = nekoterm_store::settings_json::export(persisted);
+        }
     }
 }
 
@@ -331,6 +365,26 @@ impl SettingsDialog {
             }
             _ => {}
         }
+        if self.writes.is_busy() {
+            self.json.pending_open = Some(PendingJsonOpen { path, backup });
+            return;
+        }
+        self.finish_json_open(PendingJsonOpen { path, backup }, cx);
+    }
+
+    pub(super) fn json_on_writes_settled(&mut self, persisted: bool, cx: &mut Context<Self>) {
+        if let Some(open) = self.json.pending_open.take() {
+            if persisted {
+                self.finish_json_open(open, cx);
+            } else {
+                self.json.busy = false;
+                self.json.bump_sync_watch();
+            }
+        }
+    }
+
+    fn finish_json_open(&mut self, open: PendingJsonOpen, cx: &mut Context<Self>) {
+        let PendingJsonOpen { path, backup } = open;
         let text = nekoterm_store::settings_json::export(&self.s);
         let written = text.clone();
         let target = path.clone();
@@ -523,7 +577,7 @@ impl SettingsDialog {
             imp.reject_applied(&cur, "theme_id", "no theme has this id");
         }
         let rejected_keys: Vec<&str> = imp.report.rejected.iter().map(|r| r.key.as_str()).collect();
-        self.json.baseline = next_baseline(
+        let next_base = next_baseline(
             &self.json.baseline,
             text,
             imp.report.failed.is_some(),
@@ -562,9 +616,12 @@ impl SettingsDialog {
                 self.key_edit = super::KeyEdit::Idle;
                 self.key_msg = None;
             }
-            self.write_all(vec![w], cx);
+            let seq = self.write_all(vec![w], cx);
+            self.json.pending_baselines.push((seq, next_base));
             let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
             self.sync_widgets(&refs, cx);
+        } else {
+            self.json.baseline = next_base;
         }
         cx.emit(AppRequest::Toast(level, summary));
         cx.notify();
@@ -772,5 +829,37 @@ mod tests {
             "stale generation rejected after busy clears"
         );
         assert!(j.accept_read(j.epoch), "current generation accepted");
+    }
+
+    #[test]
+    fn json_baseline_commits_only_on_write_success_and_resets_on_reconcile() {
+        let mut j = JsonView::default();
+        let persisted = nekoterm_store::settings::AppSettings::default();
+        let base0 = nekoterm_store::settings_json::export(&persisted);
+        j.baseline = base0.clone();
+
+        let mut edited = persisted.clone();
+        edited.font_size = 20.0;
+        let base_edited = nekoterm_store::settings_json::export(&edited);
+
+        // Simulate failed write_all(seq=1): pending baseline is dropped and baseline stays at persisted.
+        j.pending_baselines.push((1, base_edited.clone()));
+        assert_eq!(
+            j.baseline, base0,
+            "baseline must not advance before write_all succeeds"
+        );
+        j.drop_pending_baseline(1);
+        j.abort_pending_on_reconcile(&persisted);
+        assert_eq!(j.baseline, base0);
+
+        // Retrying with the same edit still sees a diff against baseline.
+        let imp =
+            nekoterm_store::settings_json::import_since(&persisted, &base_edited, &j.baseline);
+        assert_eq!(imp.report.applied, vec!["font_size".to_string()]);
+
+        // On write_all(seq=2) success, baseline advances to the committed text.
+        j.pending_baselines.push((2, base_edited.clone()));
+        j.commit_pending_baseline(2);
+        assert_eq!(j.baseline, base_edited);
     }
 }
