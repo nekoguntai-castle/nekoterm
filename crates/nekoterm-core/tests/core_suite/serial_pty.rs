@@ -420,8 +420,11 @@ fn unplug_and_replug_reconnects_and_drops_input_while_away() {
     // the old pty number would be reopened by the session as soon as ANY process (another test, a
     // shell) is given that number, and the session would attach to a stranger's terminal: input and
     // output of an unrelated pty, interleaved with ours. That was the 1-in-30 failure under load.
-    p1.unplug();
+    // Remove the symlink BEFORE hanging up the master FD so a concurrent process (for example
+    // another nextest worker) reusing the freed `/dev/pts/N` number can never be opened by the
+    // reconnect loop.
     std::fs::remove_file(&link).unwrap();
+    p1.unplug();
     let t0 = Instant::now();
     while s.link() != Link::Down && t0.elapsed() < T {
         std::thread::sleep(Duration::from_millis(10));
@@ -479,14 +482,20 @@ fn unplug_and_replug_reconnects_and_drops_input_while_away() {
 #[test]
 fn reconnect_gives_up_after_the_limit() {
     let _g = one_at_a_time();
+    let dir = tempfile::tempdir().unwrap();
+    let link = dir.path().join("ttyGIVEUP0");
     let mut p = Pty::new();
+    std::os::unix::fs::symlink(&p.path, &link).unwrap();
     let mut o = SerialOptions::new(9600);
     o.reconnect = Some(Reconnect {
         interval: Duration::from_millis(50),
         give_up_after: Some(Duration::from_millis(400)),
         same_device_only: true,
     });
-    let (_s, mut c) = open(&p, o);
+    let (_s, mut c) = open_result(link.to_str().unwrap(), o).unwrap();
+    // Unlink before hanging up the master FD so another process (such as a parallel nextest test)
+    // cannot recycle `/dev/pts/N` under the reconnect loop's feet.
+    std::fs::remove_file(&link).unwrap();
     p.unplug();
     match c.wait_end(T) {
         Some(SessionEnd::Failed(_) | SessionEnd::Faulted { .. }) => {}
