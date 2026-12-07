@@ -13,8 +13,8 @@ use gpui::{
 };
 
 use crate::ui::fleet_diff::{
-    DiffLine, FleetDiffStore, FleetRound, NormOptions, PaneClusterKind, PaneEntry, PaneOutcome,
-    RoundAnalysis, analyze_round, compute_unified_diff, format_unified_diff,
+    DiffLine, DiffResult, FleetDiffStore, FleetRound, NormOptions, PaneClusterKind, PaneEntry,
+    PaneOutcome, RoundAnalysis, analyze_round, compute_unified_diff, format_unified_diff,
 };
 use crate::ui::palette::{self, Palette, hsla, hsla_a, text_on};
 use crate::ui::panes::PaneId;
@@ -51,7 +51,29 @@ pub enum FleetDiffPanelEvent {
     Close,
     FocusPane(PaneId),
     OpenShellSetup,
+    StateChanged,
     Toast(ToastLevel, String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PanelCacheKey {
+    revision: u64,
+    selected_round_id: Option<u64>,
+    selected_pane_id: Option<PaneId>,
+    pinned_to_older: bool,
+    view_mode: ViewMode,
+}
+
+struct PanelRenderCache {
+    key: PanelCacheKey,
+    norm_options: NormOptions,
+    round_count: usize,
+    round_pos: Option<usize>,
+    round: Option<FleetRound>,
+    analysis: Option<RoundAnalysis>,
+    ordered_indices: Vec<usize>,
+    selected_pane_id: Option<PaneId>,
+    selected_diff: Option<DiffResult>,
 }
 
 pub struct FleetDiffPanel {
@@ -64,6 +86,7 @@ pub struct FleetDiffPanel {
     view_mode: ViewMode,
     host_scroll: ScrollHandle,
     diff_scroll: ScrollHandle,
+    render_cache: Option<PanelRenderCache>,
 }
 
 impl EventEmitter<FleetDiffPanelEvent> for FleetDiffPanel {}
@@ -115,12 +138,31 @@ pub fn resolve_selection(
     } else {
         store.latest_round()
     }?;
-    let analysis = analyze_round(round, &store.norm_options);
-    let ordered = sorted_pane_indices(round, &analysis);
+    let owned_analysis;
+    let analysis = if store.latest_round().is_some_and(|r| r.id == round.id) {
+        if let Some(cached) = store.latest_analysis_ref() {
+            cached
+        } else {
+            owned_analysis = analyze_round(round, &store.norm_options);
+            &owned_analysis
+        }
+    } else {
+        owned_analysis = analyze_round(round, &store.norm_options);
+        &owned_analysis
+    };
+    let ordered = sorted_pane_indices(round, analysis);
     let pane_id = selected_pane_id
         .filter(|pid| round.pane(*pid).is_some())
         .or_else(|| ordered.first().map(|&idx| round.panes[idx].pane_id))?;
     Some((round.id, pane_id))
+}
+
+fn baseline_role_label(round: &FleetRound) -> &'static str {
+    if round.baseline_override.is_some() {
+        "Baseline"
+    } else {
+        "Majority"
+    }
 }
 
 fn format_duration_pill(ms: u64) -> String {
@@ -145,6 +187,7 @@ impl FleetDiffPanel {
             view_mode: ViewMode::Diff,
             host_scroll: ScrollHandle::new(),
             diff_scroll: ScrollHandle::new(),
+            render_cache: None,
         }
     }
 
@@ -280,8 +323,9 @@ impl FleetDiffPanel {
                     "Output matches baseline; copied normalized output.",
                 ));
             }
+            let role = baseline_role_label(round);
             let txt = format_unified_diff(
-                &format!("Majority ({})", base_entry.label),
+                &format!("{role} ({})", base_entry.label),
                 &entry.label,
                 &diff,
             );
@@ -305,6 +349,7 @@ impl FleetDiffPanel {
             crate::window_hub::with_fleet_diff(cx, |s| s.norm_options).unwrap_or_default();
         which(&mut opts);
         crate::window_hub::fleet_set_norm_options(Some(self.window_id), opts, cx);
+        cx.emit(FleetDiffPanelEvent::StateChanged);
         cx.notify();
     }
 
@@ -319,7 +364,7 @@ impl FleetDiffPanel {
             }
             return;
         }
-        if mods.control || mods.alt || mods.platform {
+        if mods.control || mods.alt || mods.platform || mods.shift {
             return;
         }
         match ks.key.as_str() {
@@ -551,6 +596,7 @@ impl FleetDiffPanel {
         round: &FleetRound,
         entry: &PaneEntry,
         analysis: &RoundAnalysis,
+        cached_diff: Option<&DiffResult>,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -566,9 +612,10 @@ impl FleetDiffPanel {
             None => "exit ?".to_string(),
         };
 
+        let role = baseline_role_label(round);
         let header_title = match base_entry {
             Some(base) if base.pane_id != pid => format!(
-                "{} ({}) vs Majority ({}, {})",
+                "{} ({}) vs {role} ({}, {})",
                 entry.label,
                 exit_str(entry.outcome.exit_code()),
                 base.label,
@@ -620,6 +667,7 @@ impl FleetDiffPanel {
                         next,
                         cx,
                     );
+                    cx.emit(FleetDiffPanelEvent::StateChanged);
                     cx.notify();
                 }),
             ));
@@ -755,17 +803,7 @@ impl FleetDiffPanel {
                     && base_id.is_some_and(|b| b != pid)
                     && analysis.normalized_by_pane.contains_key(&pid);
 
-                if show_diff {
-                    let base_lines = base_id
-                        .and_then(|b| analysis.normalized_by_pane.get(&b))
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[]);
-                    let targ_lines = analysis
-                        .normalized_by_pane
-                        .get(&pid)
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[]);
-                    let diff = compute_unified_diff(base_lines, targ_lines);
+                if show_diff && let Some(diff) = cached_diff {
                     if *exit_code != analysis.baseline_exit_code && diff.identical {
                         body = body.child(
                             div()
@@ -800,7 +838,7 @@ impl FleetDiffPanel {
                                 .child("Output matches baseline."),
                         );
                     } else {
-                        for hunk in diff.hunks {
+                        for hunk in &diff.hunks {
                             body =
                                 body.child(div().px(px(4.0)).text_color(hsla(p.accent_fg)).child(
                                     format!(
@@ -811,7 +849,7 @@ impl FleetDiffPanel {
                                         hunk.new_count
                                     ),
                                 ));
-                            for line in hunk.lines {
+                            for line in &hunk.lines {
                                 let (prefix, bg, fg, text) = match line {
                                     DiffLine::Context { text, .. } => {
                                         (" ", gpui::transparent_black(), hsla(p.text_dim), text)
@@ -876,26 +914,127 @@ impl FleetDiffPanel {
                     .child(body),
             )
     }
+    fn rebuild_render_cache(&mut self, store: &FleetDiffStore) {
+        let resolved = self.sync_selection(store);
+        let key = PanelCacheKey {
+            revision: store.revision(),
+            selected_round_id: self.selected_round_id,
+            selected_pane_id: self.selected_pane_id,
+            pinned_to_older: self.pinned_to_older,
+            view_mode: self.view_mode,
+        };
+        let norm_options = store.norm_options;
+        let round_count = store.len();
+        let (round_pos, round, analysis, ordered_indices, selected_pane_id, selected_diff) =
+            match resolved {
+                Some((rid, pid)) => {
+                    let pos = store.round_index(rid);
+                    if let Some(round_ref) = store.round_by_id(rid) {
+                        let analysis = if store.latest_round().is_some_and(|r| r.id == rid) {
+                            store
+                                .latest_analysis_ref()
+                                .cloned()
+                                .unwrap_or_else(|| analyze_round(round_ref, &norm_options))
+                        } else {
+                            analyze_round(round_ref, &norm_options)
+                        };
+                        let ordered = sorted_pane_indices(round_ref, &analysis);
+                        let diff = if self.view_mode == ViewMode::Diff
+                            && analysis.baseline_pane.is_some_and(|b| b != pid)
+                            && let Some(base_id) = analysis.baseline_pane
+                            && let Some(base_lines) = analysis.normalized_by_pane.get(&base_id)
+                            && let Some(targ_lines) = analysis.normalized_by_pane.get(&pid)
+                        {
+                            Some(compute_unified_diff(base_lines, targ_lines))
+                        } else {
+                            None
+                        };
+                        (
+                            pos,
+                            Some(round_ref.clone()),
+                            Some(analysis),
+                            ordered,
+                            Some(pid),
+                            diff,
+                        )
+                    } else {
+                        (pos, None, None, Vec::new(), None, None)
+                    }
+                }
+                None => (None, None, None, Vec::new(), None, None),
+            };
+        self.render_cache = Some(PanelRenderCache {
+            key,
+            norm_options,
+            round_count,
+            round_pos,
+            round,
+            analysis,
+            ordered_indices,
+            selected_pane_id,
+            selected_diff,
+        });
+    }
+
+    fn ensure_render_cache(&mut self, cx: &App) {
+        let rev = crate::window_hub::with_fleet_diff(cx, |s| s.revision()).unwrap_or(0);
+        let want = PanelCacheKey {
+            revision: rev,
+            selected_round_id: self.selected_round_id,
+            selected_pane_id: self.selected_pane_id,
+            pinned_to_older: self.pinned_to_older,
+            view_mode: self.view_mode,
+        };
+        if !self.render_cache.as_ref().is_some_and(|c| c.key == want) {
+            let mut rebuilt = false;
+            let _ = crate::window_hub::with_fleet_diff(cx, |store| {
+                self.rebuild_render_cache(store);
+                rebuilt = true;
+            });
+            if !rebuilt {
+                let empty = FleetDiffStore::new();
+                self.rebuild_render_cache(&empty);
+            }
+        }
+    }
 }
 
 impl Render for FleetDiffPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
-        let store_opt = crate::window_hub::with_fleet_diff(cx, Clone::clone);
-        let store = store_opt.unwrap_or_default();
-        let resolved = self.sync_selection(&store);
-        let opts = store.norm_options;
-        let round_count = store.len();
-
-        let (round_pos, round_opt, analysis_opt) = match resolved {
-            Some((rid, _)) => {
-                let pos = store.round_index(rid).unwrap_or(0);
-                let round = store.round_by_id(rid);
-                let analysis = round.map(|r| analyze_round(r, &opts));
-                (Some(pos), round, analysis)
+        self.ensure_render_cache(cx);
+        let empty_cache;
+        let cache = match self.render_cache.as_ref() {
+            Some(c) => c,
+            None => {
+                empty_cache = PanelRenderCache {
+                    key: PanelCacheKey {
+                        revision: 0,
+                        selected_round_id: None,
+                        selected_pane_id: None,
+                        pinned_to_older: false,
+                        view_mode: self.view_mode,
+                    },
+                    norm_options: NormOptions::default(),
+                    round_count: 0,
+                    round_pos: None,
+                    round: None,
+                    analysis: None,
+                    ordered_indices: Vec::new(),
+                    selected_pane_id: None,
+                    selected_diff: None,
+                };
+                &empty_cache
             }
-            None => (None, None, None),
         };
+        let opts = cache.norm_options;
+        let round_count = cache.round_count;
+        let round_pos = cache.round_pos;
+        let round_opt = cache.round.as_ref();
+        let analysis_opt = cache.analysis.as_ref();
+        let selected_pane_id = cache.selected_pane_id;
+        let ordered_indices = &cache.ordered_indices;
+        let selected_diff = cache.selected_diff.as_ref();
 
         let can_prev = round_pos.is_some_and(|i| i > 0);
         let can_next = round_pos.is_some_and(|i| i + 1 < round_count);
@@ -1032,6 +1171,8 @@ impl Render for FleetDiffPanel {
                     this.selected_round_id = None;
                     this.selected_pane_id = None;
                     this.pinned_to_older = false;
+                    this.render_cache = None;
+                    cx.emit(FleetDiffPanelEvent::StateChanged);
                     cx.notify();
                 }),
             ))
@@ -1044,11 +1185,10 @@ impl Render for FleetDiffPanel {
                 cx.listener(|_this, _e, _w, cx| cx.emit(FleetDiffPanelEvent::Close)),
             ));
 
-        let content = match (round_opt, analysis_opt, resolved) {
-            (Some(round), Some(analysis), Some((_, selected_pid))) => {
-                let ordered = sorted_pane_indices(round, &analysis);
+        let content = match (round_opt, analysis_opt, selected_pane_id) {
+            (Some(round), Some(analysis), Some(selected_pid)) => {
                 let mut host_col = div().flex().flex_col().w_full();
-                for idx in ordered {
+                for &idx in ordered_indices {
                     let entry = &round.panes[idx];
                     let kind = analysis
                         .classification
@@ -1081,7 +1221,7 @@ impl Render for FleetDiffPanel {
                     );
 
                 let right_pane = round.pane(selected_pid).map(|entry| {
-                    self.render_right_pane(round, entry, &analysis, &p, cx)
+                    self.render_right_pane(round, entry, analysis, selected_diff, &p, cx)
                         .into_any_element()
                 });
 
@@ -1157,6 +1297,7 @@ mod tests {
                     is_private: false,
                     session_token: 1,
                     mode: CaptureMode::ExactSeq { target_seq: 1 },
+                    target_orphan_seq: 1,
                     has_integration: true,
                     hidden_at_submit: false,
                 },
@@ -1168,6 +1309,7 @@ mod tests {
                     is_private: false,
                     session_token: 2,
                     mode: CaptureMode::ExactSeq { target_seq: 1 },
+                    target_orphan_seq: 1,
                     has_integration: true,
                     hidden_at_submit: false,
                 },
@@ -1191,6 +1333,7 @@ mod tests {
                     mode: CaptureMode::ExactSeq {
                         target_seq: i as u64 + 2,
                     },
+                    target_orphan_seq: 1,
                     has_integration: true,
                     hidden_at_submit: false,
                 }],
@@ -1221,6 +1364,7 @@ mod tests {
             is_private: false,
             session_token: tok,
             mode: CaptureMode::ExactSeq { target_seq: 1 },
+            target_orphan_seq: 1,
             has_integration: has_int,
             hidden_at_submit: false,
         };
@@ -1259,5 +1403,38 @@ mod tests {
             .map(|&i| round.panes[i].label.as_str())
             .collect();
         assert_eq!(labels, vec!["outlier", "maj1", "maj2", "running", "noint"]);
+    }
+
+    #[test]
+    fn baseline_role_label_reflects_manual_override() {
+        let p0 = PaneId::alloc();
+        let mut store = FleetDiffStore::new();
+        let rid = store.open_round(
+            p0,
+            Scope::Tab,
+            "id",
+            1,
+            vec![PaneInit {
+                pane_id: p0,
+                label: "web-01".into(),
+                host_token: Some("web-01".into()),
+                env_badge: None,
+                is_private: false,
+                session_token: 1,
+                mode: CaptureMode::ExactSeq { target_seq: 1 },
+                target_orphan_seq: 1,
+                has_integration: true,
+                hidden_at_submit: false,
+            }],
+        );
+        assert_eq!(
+            baseline_role_label(store.latest_round().unwrap()),
+            "Majority"
+        );
+        store.set_baseline_override(rid, Some(p0));
+        assert_eq!(
+            baseline_role_label(store.latest_round().unwrap()),
+            "Baseline"
+        );
     }
 }

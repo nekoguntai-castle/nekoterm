@@ -654,6 +654,8 @@ pub enum SshEvent {
     },
     /// Clean exit: close the pane (and its tab when it was the last).
     Close,
+    /// Non-clean disconnect/end (pane stays open with disconnect banner; Fleet Diff marks ended).
+    Disconnected,
     /// Login succeeded (for last-used, use count and history).
     Established,
     /// A user name was typed in the tab for a quick connect: the history entry that waited for it.
@@ -4196,6 +4198,7 @@ impl SshView {
                     eprintln!("E2E_EVENT ssh_state=ended");
                     self.maybe_schedule_auto_reconnect(&reason, cx);
                     cx.emit(SshEvent::WantsFocus);
+                    cx.emit(SshEvent::Disconnected);
                     cx.emit(SshEvent::TitleChanged);
                     cx.notify();
                 }
@@ -4347,6 +4350,7 @@ impl SshView {
             self.state = State::Ended(end);
             #[cfg(feature = "test-hooks")]
             eprintln!("E2E_EVENT ssh_state=ended");
+            cx.emit(SshEvent::Disconnected);
             if retryable {
                 self.maybe_schedule_auto_reconnect(&reason, cx);
             } else {

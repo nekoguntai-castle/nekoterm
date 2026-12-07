@@ -1206,7 +1206,7 @@ impl Root {
                 self.toast(ToastLevel::Info, msg.into(), cx);
             }
             Decision::Send => match fw_hit {
-                None => self.deliver_send_text(&text, enter, &go, skipped, cx),
+                None => self.deliver_send_text(&text, enter, &go, skipped, window, cx),
                 Some(hit) => {
                     let fp = content_fingerprint(&text, enter);
                     let this = cx.entity();
@@ -1230,10 +1230,12 @@ impl Root {
                         alt: None,
                         details,
                         require_phrase: None,
-                        then: Rc::new(move |_window, cx| {
+                        then: Rc::new(move |window, cx| {
                             let (text, fp, go) = (text.clone(), fp.clone(), go.clone());
                             this.update(cx, |r, cx| {
-                                r.finish_send_text(text, enter, fp, src, session, go, skipped, cx);
+                                r.finish_send_text(
+                                    text, enter, fp, src, session, go, skipped, window, cx,
+                                );
                             });
                         }),
                     };
@@ -1291,10 +1293,12 @@ impl Root {
                     alt: None,
                     details,
                     require_phrase: None,
-                    then: Rc::new(move |_window, cx| {
+                    then: Rc::new(move |window, cx| {
                         let (text, fp, go) = (text.clone(), fp.clone(), go.clone());
                         this.update(cx, |r, cx| {
-                            r.finish_send_text(text, enter, fp, src, session, go, skipped, cx);
+                            r.finish_send_text(
+                                text, enter, fp, src, session, go, skipped, window, cx,
+                            );
                         });
                     }),
                 };
@@ -1303,6 +1307,7 @@ impl Root {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_send_text(
         &mut self,
         text: String,
@@ -1312,6 +1317,7 @@ impl Root {
         session: u64,
         planned: Vec<PaneId>,
         skipped: usize,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if planned.len() > 1 {
@@ -1373,7 +1379,7 @@ impl Root {
                 );
             }
             Outcome::Send { panes, skipped } => {
-                self.deliver_send_text(&text, enter, &panes, skipped, cx);
+                self.deliver_send_text(&text, enter, &panes, skipped, window, cx);
             }
         }
     }
@@ -1384,6 +1390,7 @@ impl Root {
         enter: bool,
         go: &[PaneId],
         skipped: usize,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let fleet_submit = if go.len() >= 2
@@ -1413,7 +1420,12 @@ impl Root {
             crate::window_hub::run_quick_in_panes(Some(self.window_id), &remote, text, enter, cx);
         }
         if let Some((src, scope, snap)) = fleet_submit {
-            self.commit_fleet_round(src, scope, text, snap, cx);
+            let hint = if self.ws.pane(src).is_some_and(|p| p.private) {
+                ""
+            } else {
+                text
+            };
+            self.commit_fleet_round(src, scope, hint, snap, window, cx);
         }
         if go.len() > 1 || skipped > 0 {
             let mut m = format!(
