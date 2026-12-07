@@ -118,6 +118,18 @@ pub fn no_shell_hint() -> bool {
     }
 }
 
+/// `NEKOTERM_NO_WELCOME`: suppress the first-run Welcome tab (used by unseeded E2E scripts).
+pub fn no_welcome() -> bool {
+    #[cfg(feature = "test-hooks")]
+    {
+        std::env::var_os("NEKOTERM_NO_WELCOME").is_some_and(|v| v != "0" && !v.is_empty())
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    {
+        false
+    }
+}
+
 /// `NEKOTERM_AUTOLOCK_SECONDS`: override the vault auto-lock idle duration in seconds (when
 /// `auto_lock_minutes > 0`), so end-to-end tests do not wait full minutes.
 pub fn autolock_seconds() -> Option<u64> {
@@ -149,6 +161,7 @@ mod tests {
         assert!(offer_seconds().is_none());
         assert!(autolock_seconds().is_none());
         assert!(!no_shell_hint());
+        assert!(!no_welcome());
     }
 }
 

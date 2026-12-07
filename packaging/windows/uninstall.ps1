@@ -165,7 +165,7 @@ try {
     $listed = @()
     $hasOsIntegration = $false
     $ownedSchemes = @()
-    $validSchemes = @('ssh', 'telnet', 'rdp', 'vnc')
+    $validSchemes = @('ssh', 'sftp', 'telnet', 'rdp', 'vnc')
     foreach ($l in (Get-Content -LiteralPath $mf)) {
         if ($l -eq 'os_integration=1') {
             $hasOsIntegration = $true

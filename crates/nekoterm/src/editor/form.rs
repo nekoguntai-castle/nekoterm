@@ -1164,7 +1164,7 @@ pub fn validate_form_with(m: &FormModel, alias_known: bool) -> Vec<FieldError> {
                 &m.term,
                 &m.username,
                 &m.env,
-                m.st.login,
+                &m.st,
             ) {
                 out.push(err(id, msg));
             }

@@ -2054,6 +2054,14 @@ static REGISTRY: &[SettingInfo] = &[
         "The version of NekoTerm that ran last; decides whether the What's new tab opens by itself",
     ),
     row(
+        "ui.welcome_shown",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(false)),
+        None,
+        "Welcome tab shown",
+        "Whether the first-run welcome tab has been shown on this computer",
+    ),
+    row(
         "default_profile_id",
         Kind::Text,
         DefaultValue::Unset,

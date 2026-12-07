@@ -1,5 +1,6 @@
-//! Links and command-line destinations: `ssh://[user@]host[:port]`, `telnet://[host]...`,
-//! `rdp://[user@]host[:port]`, `vnc://host[:port]` and the `user@host[:port]` of `--connect`.
+//! Links and command-line destinations: `ssh://[user@]host[:port]`, `sftp://[user@]host[:port]`,
+//! `telnet://[host]...`, `rdp://[user@]host[:port]`, `vnc://host[:port]` and the
+//! `user@host[:port]` of `--connect`.
 //!
 //! A link is **external input**: it comes from a web page, a chat message or another program.
 //! These parsers are pure, strict and refuse instead of ignoring. Everything that is not plainly
@@ -28,6 +29,7 @@ const MAX_USER_LEN: usize = 64;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scheme {
     Ssh,
+    Sftp,
     Telnet,
     Rdp,
     Vnc,
@@ -36,7 +38,7 @@ pub enum Scheme {
 impl Scheme {
     pub fn default_port(self) -> u16 {
         match self {
-            Scheme::Ssh => 22,
+            Scheme::Ssh | Scheme::Sftp => 22,
             Scheme::Telnet => 23,
             Scheme::Rdp => 3389,
             Scheme::Vnc => 5900,
@@ -73,7 +75,7 @@ impl fmt::Display for LinkError {
                 "the address has spaces, control characters or characters outside plain ASCII"
             }
             LinkError::UnknownScheme => {
-                "only ssh://, telnet://, rdp:// and vnc:// addresses are accepted"
+                "only ssh://, sftp://, telnet://, rdp:// and vnc:// addresses are accepted"
             }
             LinkError::PasswordInLink => {
                 "passwords in links are not accepted (NekoTerm asks for the password itself)"
@@ -150,6 +152,18 @@ impl Target {
                     Some(p) => format!("{user}{}:{p}", self.host_for_display()),
                     None => format!("{user}{}", self.host_for_display()),
                 }
+            }
+            Scheme::Sftp => {
+                let user = self
+                    .user
+                    .as_ref()
+                    .map(|u| format!("{u}@"))
+                    .unwrap_or_default();
+                format!(
+                    "sftp://{user}{}:{}",
+                    self.host_for_display(),
+                    self.port_or_default()
+                )
             }
             Scheme::Telnet => format!(
                 "telnet://{}:{}",
@@ -344,12 +358,13 @@ fn precheck(text: &str) -> Result<(), LinkError> {
     Ok(())
 }
 
-/// Parse `ssh://[user@]host[:port][/]`, `telnet://host[:port][/]`,
-/// `rdp://[user@]host[:port][/]`, or `vnc://host[:port][/]`.
+/// Parse `ssh://[user@]host[:port][/]`, `sftp://[user@]host[:port][/]`,
+/// `telnet://host[:port][/]`, `rdp://[user@]host[:port][/]`, or `vnc://host[:port][/]`.
 pub fn parse_url(text: &str) -> Result<Target, LinkError> {
     precheck(text)?;
     let (scheme, rest) = match text.split_once("://") {
         Some((s, rest)) if s.eq_ignore_ascii_case("ssh") => (Scheme::Ssh, rest),
+        Some((s, rest)) if s.eq_ignore_ascii_case("sftp") => (Scheme::Sftp, rest),
         Some((s, rest)) if s.eq_ignore_ascii_case("telnet") => (Scheme::Telnet, rest),
         Some((s, rest)) if s.eq_ignore_ascii_case("rdp") => (Scheme::Rdp, rest),
         Some((s, rest)) if s.eq_ignore_ascii_case("vnc") => (Scheme::Vnc, rest),
@@ -517,7 +532,7 @@ pub fn matching_bookmark(
     let mut hits: Vec<&nekoterm_store::Bookmark> = bookmarks
         .iter()
         .filter(|b| match (&b.session, t.scheme) {
-            (Session::Ssh(s), Scheme::Ssh) => {
+            (Session::Ssh(s), Scheme::Ssh | Scheme::Sftp) => {
                 s.host.trim().eq_ignore_ascii_case(&t.host)
                     && s.port == t.port_or_default()
                     && s.username.trim() == t.user.as_deref().unwrap_or("")
@@ -658,7 +673,7 @@ mod tests {
             ("ssh:///", BadHost),
             ("ssh://@host", BadUser),
             ("http://host", UnknownScheme),
-            ("sftp://host", UnknownScheme),
+            ("ftp://host", UnknownScheme),
             ("ssh:host", UnknownScheme),
             ("host", UnknownScheme),
             // Passwords never.
@@ -756,6 +771,13 @@ mod tests {
         ];
         let m = |u: &str| matching_bookmark(&list, &ok(u)).map(|(_, t)| t);
         assert_eq!(m("ssh://alice@host.example").as_deref(), Some("Prod"));
+        assert_eq!(m("sftp://alice@host.example").as_deref(), Some("Prod"));
+        assert_eq!(m("sftp://alice@host.example:22").as_deref(), Some("Prod"));
+        assert_eq!(
+            m("sftp://alice@host.example:2222").as_deref(),
+            Some("Other port")
+        );
+        assert_eq!(m("sftp://host.example"), None);
         assert_eq!(m("ssh://alice@host.example:22").as_deref(), Some("Prod"));
         assert_eq!(
             m("ssh://alice@host.example:2222").as_deref(),
@@ -978,7 +1000,7 @@ mod tests {
             let body: String = (0..len)
                 .map(|_| alphabet[(next() % alphabet.len() as u64) as usize])
                 .collect();
-            for prefix in ["ssh://", "telnet://", "rdp://", "vnc://", ""] {
+            for prefix in ["ssh://", "sftp://", "telnet://", "rdp://", "vnc://", ""] {
                 let s = format!("{prefix}{body}");
                 for t in [parse_url(&s), parse_connect(&s)].into_iter().flatten() {
                     accepted += 1;
@@ -990,6 +1012,7 @@ mod tests {
                         assert!(!text.starts_with('-'), "{s:?} -> {text:?}");
                         assert!(
                             !text.contains([';', '\\', '?', '#', '/'])
+                                || text.starts_with("sftp://")
                                 || text.starts_with("telnet://")
                                 || text.starts_with("rdp://")
                                 || text.starts_with("vnc://"),
@@ -1047,6 +1070,52 @@ mod tests {
         assert_eq!(
             refused("rdp://b\u{fc}cher.example"),
             LinkError::NotPlainAscii
+        );
+    }
+
+    #[test]
+    fn sftp_links_are_parsed_strictly() {
+        let s = ok("sftp://alice@files.example:2222/");
+        assert_eq!(s.scheme, Scheme::Sftp);
+        assert_eq!(s.user.as_deref(), Some("alice"));
+        assert_eq!(s.host, "files.example");
+        assert_eq!(s.port_or_default(), 2222);
+        assert_eq!(s.display(), "alice@files.example:2222");
+        assert_eq!(s.quick_text(), "sftp://alice@files.example:2222");
+
+        let s_def = ok("SFTP://files.example");
+        assert_eq!(s_def.scheme, Scheme::Sftp);
+        assert_eq!(s_def.user, None);
+        assert_eq!(s_def.port_or_default(), 22);
+        assert_eq!(s_def.quick_text(), "sftp://files.example:22");
+
+        let v6 = ok("sftp://bob@[::1]:2200");
+        assert_eq!(v6.scheme, Scheme::Sftp);
+        assert_eq!(v6.host, "::1");
+        assert_eq!(v6.display(), "bob@[::1]:2200");
+
+        // Hostile forms are strictly refused.
+        assert_eq!(
+            refused("sftp://alice:pw@files.example"),
+            LinkError::PasswordInLink
+        );
+        assert_eq!(
+            refused("sftp://files.example/etc/passwd"),
+            LinkError::PathQueryOrFragment
+        );
+        assert_eq!(
+            refused("sftp://files.example?cmd=ls"),
+            LinkError::PathQueryOrFragment
+        );
+        assert_eq!(
+            refused("sftp://files.example#frag"),
+            LinkError::PathQueryOrFragment
+        );
+        assert_eq!(refused("sftp://-host"), LinkError::HostIsAnOption);
+        assert_eq!(refused("sftp://-u@host"), LinkError::HostIsAnOption);
+        assert_eq!(
+            refused("sftp://b%C3%BCcher.example"),
+            LinkError::NonAsciiHost
         );
     }
 }

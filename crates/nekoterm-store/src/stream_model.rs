@@ -94,6 +94,12 @@ pub struct TelnetSession {
     pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login: Option<TelnetLogin>,
+    /// TCP connect timeout in seconds (1..=600; `None` = 15 s default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_timeout_secs: Option<u32>,
+    /// TCP keepalive idle time in seconds (0..=86_400; `None` = 60 s default, `Some(0)` = disabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keepalive_secs: Option<u32>,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -109,6 +115,8 @@ impl Default for TelnetSession {
             lf_to_crlf: false,
             env: BTreeMap::new(),
             login: None,
+            connect_timeout_secs: None,
+            keepalive_secs: None,
             extra: Extra::new(),
         }
     }
@@ -154,6 +162,16 @@ impl TelnetSession {
         if let Some(l) = &self.login {
             if has_control_chars(&l.username) {
                 return Some("the login user name must not contain control characters (it is one line of plain text)".into());
+            }
+        }
+        if let Some(secs) = self.connect_timeout_secs {
+            if !(1..=600).contains(&secs) {
+                return Some("the connect timeout must be 1 to 600 seconds".into());
+            }
+        }
+        if let Some(secs) = self.keepalive_secs {
+            if secs > 86_400 {
+                return Some("the keepalive interval must be 0 to 86400 seconds".into());
             }
         }
         None
@@ -401,11 +419,20 @@ mod tests {
                 require_remote_echo: false,
                 extra: Extra::new(),
             }),
+            connect_timeout_secs: Some(30),
+            keepalive_secs: Some(0),
             ..Default::default()
         };
         let back: TelnetSession =
             serde_json::from_value(serde_json::to_value(&full).unwrap()).unwrap();
         assert_eq!(full, back);
+        // None values are omitted from JSON; Some(0) is preserved.
+        let minimal = serde_json::to_value(&s).unwrap();
+        assert!(minimal.get("connect_timeout_secs").is_none());
+        assert!(minimal.get("keepalive_secs").is_none());
+        let full_val = serde_json::to_value(&full).unwrap();
+        assert_eq!(full_val.get("connect_timeout_secs"), Some(&json!(30)));
+        assert_eq!(full_val.get("keepalive_secs"), Some(&json!(0)));
     }
 
     #[test]
@@ -444,6 +471,20 @@ mod tests {
             require_remote_echo: true,
             extra: Extra::new(),
         });
+        assert!(s.problem().is_none());
+        s.connect_timeout_secs = Some(0);
+        assert!(s.problem().is_some());
+        s.connect_timeout_secs = Some(601);
+        assert!(s.problem().is_some());
+        s.connect_timeout_secs = Some(1);
+        assert!(s.problem().is_none());
+        s.connect_timeout_secs = Some(600);
+        assert!(s.problem().is_none());
+        s.keepalive_secs = Some(86_401);
+        assert!(s.problem().is_some());
+        s.keepalive_secs = Some(0);
+        assert!(s.problem().is_none());
+        s.keepalive_secs = Some(86_400);
         assert!(s.problem().is_none());
     }
 

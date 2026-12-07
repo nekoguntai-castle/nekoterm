@@ -65,9 +65,10 @@ usage: nekoterm [--new-window] [URL]
        nekoterm --mcp
        nekoterm --selftest <output-dir>
 
-  URL                  ssh://[user@]host[:port], telnet://host[:port], rdp://[user@]host[:port],
-                       or vnc://host[:port]. A link comes from outside NekoTerm, so the window asks
-                       before it connects (default: Cancel).
+  URL                  ssh://[user@]host[:port], sftp://[user@]host[:port],
+                       telnet://host[:port], rdp://[user@]host[:port], or vnc://host[:port].
+                       A link comes from outside NekoTerm, so the window asks before it connects
+                       (default: Cancel).
   --new-window         open a new NekoTerm window instead of reusing an existing one
   --bookmark <name>    open a saved bookmark (its exact title, or its id)
   --connect <target>   connect over SSH to user@host[:port]
@@ -269,6 +270,14 @@ mod tests {
             Ok(run(Some(Open::Url("ssh://u@h:22".into())), false))
         );
         assert_eq!(
+            p(&["sftp://u@h:2222"]),
+            Ok(run(Some(Open::Url("sftp://u@h:2222".into())), false))
+        );
+        assert_eq!(
+            p(&["--new-window", "sftp://files.example"]),
+            Ok(run(Some(Open::Url("sftp://files.example".into())), true))
+        );
+        assert_eq!(
             p(&["telnet://h"]),
             Ok(run(Some(Open::Url("telnet://h".into())), false))
         );
@@ -352,6 +361,9 @@ mod tests {
         for bad in [
             "http://h",
             "ssh://u:pw@h",
+            "sftp://u:pw@h",
+            "sftp://h/path",
+            "sftp://-host",
             "ssh://h/;rm -rf",
             "ssh://h/x",
             "ssh://-oProxyCommand=x",
@@ -435,6 +447,7 @@ mod tests {
                 && HELP.contains("--dir")
                 && HELP.contains("--version")
                 && HELP.contains("--new-window")
+                && HELP.contains("sftp://")
         );
         assert!(version_text().starts_with("nekoterm "));
         assert!(

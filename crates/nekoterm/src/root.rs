@@ -23,7 +23,7 @@ use crate::connect::SavedSecrets;
 use crate::connect::flow::{self, Prepared};
 use crate::files::board;
 use crate::files_toggle;
-use crate::notice_view::{NoticeEvent, NoticeKind, NoticeView};
+use crate::notice_view::{NoticeEvent, NoticeKind, NoticeView, WelcomeAction};
 use crate::palette_view::CommandPalette;
 use crate::quick_connect::{QuickConnect, QuickEvent};
 use crate::quick_form;
@@ -1252,6 +1252,7 @@ pub struct Root {
     /// The Transfers view of the left panel while the panel shows it (made on first show,
     /// dropped when it is not shown any more so its store subscription goes).
     transfers_panel: Option<Entity<crate::transfers_panel::TransfersPanel>>,
+    _transfers_panel_sub: Option<Subscription>,
     /// History's chip and rows drawn, kept while the panel above is dropped and made again.
     history_view: std::rc::Rc<std::cell::Cell<crate::transfers_view::HistoryView>>,
     /// The transfer strips under the docked lists and what they hold (`root/strip.rs`).
@@ -1814,6 +1815,7 @@ impl Root {
             update: update.clone(),
             update_dialog: None,
             transfers_panel: None,
+            _transfers_panel_sub: None,
             history_view: Default::default(),
             strips: strip::Strips::new(cx),
             transfers_folded: false,
@@ -2434,6 +2436,9 @@ impl Root {
         } else {
             None
         };
+        let show_welcome = is_first_startup_window
+            && whats_new.is_none()
+            && self.welcome_for_start(asked, reopened_update, cx);
         // Always taken, so a prefetched shell the settings do not allow is killed right away.
         let prefetched = take_prefetched_shell();
         if Self::should_open_default_after_initial(
@@ -2454,9 +2459,11 @@ impl Root {
                 cx,
             );
         }
-        // Last, so it is the tab in front: the notes of the version now running.
+        // Last, so it is the tab in front: the notes of the version now running, or first-run welcome.
         if let Some(w) = whats_new {
             self.open_notice_tab(NoticeKind::WhatsNew(w), window, cx);
+        } else if show_welcome {
+            self.open_notice_tab(NoticeKind::Welcome, window, cx);
         }
         self.startup_restored = true;
     }
@@ -2611,6 +2618,48 @@ impl Root {
             );
         }
         w
+    }
+
+    /// Decide whether to open the first-run Welcome tab on this start, and record
+    /// `ui.welcome_shown = true` when it fires so even dev builds show it at most once.
+    fn welcome_for_start(
+        &mut self,
+        asked: bool,
+        reopened_update: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let temp = self.temporary || app::is_temporary(cx);
+        if temp || !matches!(self.phase, Phase::Ready) {
+            return false;
+        }
+        let show = crate::welcome::should_show(
+            self.settings.last_run_version.as_deref(),
+            self.profile_existed,
+            crate::welcome::welcome_shown(&self.settings),
+            temp,
+            asked,
+            reopened_update,
+            crate::update::hooks::no_welcome(),
+        );
+        if show {
+            std::sync::Arc::make_mut(&mut self.settings).extra.insert(
+                crate::welcome::SETTING_KEY.to_string(),
+                serde_json::Value::Bool(true),
+            );
+            app::with_store(
+                cx,
+                |s| {
+                    let _ = s.store().update_settings(|st| {
+                        st.extra.insert(
+                            crate::welcome::SETTING_KEY.to_string(),
+                            serde_json::Value::Bool(true),
+                        );
+                    });
+                },
+                |_, _, _| {},
+            );
+        }
+        show
     }
 
     /// Build a `PaneState` for a `NoticeView` (used by `open_notice_tab`, layout placeholders, and
@@ -2940,6 +2989,21 @@ impl Root {
                 move |this, _v, ev: &NoticeEvent, window, cx| match ev {
                     NoticeEvent::Reconnect => this.reconnect_restored(id, window, cx),
                     NoticeEvent::Close => this.close_pane(id, window, cx),
+                    NoticeEvent::WelcomeAction(action) => match action {
+                        WelcomeAction::QuickConnect => this.open_quick_connect(None, window, cx),
+                        WelcomeAction::ImportBookmarks => {
+                            this.open_dialog(DialogKind::ImportExport, window, cx)
+                        }
+                        WelcomeAction::SettingsAppearance => this.open_dialog(
+                            DialogKind::Settings(SettingsSection::Appearance),
+                            window,
+                            cx,
+                        ),
+                        WelcomeAction::ShellIntegration => {
+                            this.open_dialog(DialogKind::ShellSetup, window, cx)
+                        }
+                        WelcomeAction::NewLocalTerminal => this.new_local_tab(window, cx),
+                    },
                 },
             ),
         }
@@ -6778,13 +6842,16 @@ impl Root {
             .any(|h| h.contains_focused(window, cx))
     }
 
-    /// Is any docked view that can hold the keyboard drawn (bookmark list, Quick Commands drawer,
-    /// a Files browser), on the left side or the right one? Each query looks at the side the view
-    /// is docked on, so a view docked on the right counts as shown.
+    /// Is any docked view that can hold the keyboard drawn (bookmark/Recent list, Quick Commands
+    /// drawer, History/Transfers panel, or a Files browser), on any dock side?
     fn left_target_shown(&self) -> bool {
         let (local, remote) = self.dock_shown_sides();
         self.sidebar_visible
-            && (self.bookmarks_shown() || self.quick_drawer_shown() || local || remote)
+            && (self.sidebar_view_shown()
+                || self.quick_drawer_shown()
+                || self.transfers_shown()
+                || local
+                || remote)
     }
 
     /// The stored keyboard home, as far as its panel is drawn (a hidden panel cannot hold it).
@@ -6887,10 +6954,14 @@ impl Root {
             Home::Sidebar => {
                 if self.quick_drawer_shown() {
                     Some(self.quick_drawer.read(cx).focus_handle(cx))
-                } else if self.bookmarks_shown() {
+                } else if self.sidebar_view_shown() {
                     Some(self.sidebar.read(cx).focus_handle(cx))
+                } else if self.transfers_shown() {
+                    self.transfers_panel
+                        .as_ref()
+                        .map(|p| p.read(cx).focus_handle(cx))
                 } else {
-                    None
+                    self.first_dock_browser_handle(cx)
                 }
             }
             Home::AiPanel => self
@@ -6910,10 +6981,7 @@ impl Root {
             .is_some_and(|(_, p)| p.view.handles(cx).contains(h))
         {
             Some(Home::Panes)
-        } else if (self.bookmarks_shown() && h == &self.sidebar.read(cx).focus_handle(cx))
-            || (self.quick_drawer_shown() && self.quick_drawer.read(cx).owns_handle(h, window, cx))
-            || self.dock_owns_handle(h, cx)
-        {
+        } else if self.sidebar_layer_owns_handle(h, window, cx) {
             Some(Home::Sidebar)
         } else if self.ai_panel_visible && self.ai_panel.read(cx).focus_handles(cx).contains(h) {
             Some(Home::AiPanel)
@@ -6973,11 +7041,7 @@ impl Root {
                 .quick
                 .as_ref()
                 .map(|(q, _)| q.read(cx).focus_handle(cx)),
-            Layer::Sidebar => Some(if self.quick_drawer_shown() {
-                self.quick_drawer.read(cx).focus_handle(cx)
-            } else {
-                self.sidebar.read(cx).focus_handle(cx)
-            }),
+            Layer::Sidebar => self.home_handle(Home::Sidebar, cx),
             Layer::AiPanel => Some(self.ai_panel.read(cx).focus_handle(cx)),
             Layer::WidgetsPanel => Some(self.widgets_panel.read(cx).focus_handle(cx)),
             Layer::PaneQuestion => self
@@ -7239,21 +7303,9 @@ impl Root {
                         | Layer::Sidebar
                         | Layer::AiPanel
                         | Layer::WidgetsPanel
-                ) && self.quick_drawer_shown() =>
+                ) =>
             {
-                Some(self.quick_drawer.read(cx).focus_handle(cx))
-            }
-            Intent::Sidebar
-                if matches!(
-                    owner,
-                    Layer::Terminal
-                        | Layer::SshPrompt
-                        | Layer::Sidebar
-                        | Layer::AiPanel
-                        | Layer::WidgetsPanel
-                ) && self.bookmarks_shown() =>
-            {
-                Some(self.sidebar.read(cx).focus_handle(cx))
+                self.home_handle(Home::Sidebar, cx)
             }
             Intent::AiPanel
                 if self.ai_panel_visible
@@ -7282,8 +7334,14 @@ impl Root {
                 Some(self.widgets_panel.read(cx).primary_focus_handle(cx))
             }
             Intent::Dock(h)
-                if matches!(owner, Layer::Terminal | Layer::SshPrompt | Layer::Sidebar)
-                    && self.dock_owns_handle(&h, cx) =>
+                if matches!(
+                    owner,
+                    Layer::Terminal
+                        | Layer::SshPrompt
+                        | Layer::Sidebar
+                        | Layer::AiPanel
+                        | Layer::WidgetsPanel
+                ) && self.sidebar_layer_owns_handle(&h, window, cx) =>
             {
                 Some(h)
             }
@@ -8674,6 +8732,10 @@ impl Root {
                 self.open_inband_picker(nekoterm_core::inband::Direction::Download, cx)
             }
             Action::ToggleTransfers => self.toggle_transfers_view(window, cx),
+            Action::FocusPanel { target } => self.focus_panel_action(target, window, cx),
+            Action::CyclePanelTab { direction } => {
+                self.cycle_panel_tab_action(direction, window, cx)
+            }
             Action::QuickConnect => self.open_quick_connect(None, window, cx),
             Action::ToggleSidebar => self.set_sidebar_visible(!self.sidebar_visible, window, cx),
             Action::ToggleQuickCommands => self.toggle_quick_commands(window, cx),

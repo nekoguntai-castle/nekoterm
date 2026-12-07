@@ -228,6 +228,16 @@ impl BookmarkEditor {
             div().w(px(110.0)).child(self.field("port")),
             &p,
         ));
+        c = c.child(self.row(
+            "Connect timeout (s)",
+            "t_connect_timeout",
+            Some("1 to 600 seconds; empty uses the 15 s default."),
+        ));
+        c = c.child(self.row(
+            "TCP keepalive (s)",
+            "t_keepalive",
+            Some("0 turns keepalive off; empty uses the 60 s default."),
+        ));
         c = c.child(section_title("Terminal", &p));
         c = c.child(self.row(
             "Terminal type",

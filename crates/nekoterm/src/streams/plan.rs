@@ -224,6 +224,14 @@ pub fn telnet_options(plan: &StreamPlan, cols: u16, rows: u16) -> Option<TelnetO
         TelnetEnter::Raw => TxCr::Raw,
     };
     o.rx_lf_to_crlf = t.lf_to_crlf;
+    if let Some(secs) = t.connect_timeout_secs {
+        o.connect_timeout = std::time::Duration::from_secs(u64::from(secs.max(1)));
+    }
+    match t.keepalive_secs {
+        Some(0) => o.keepalive = None,
+        Some(secs) => o.keepalive = Some(std::time::Duration::from_secs(u64::from(secs))),
+        None => {}
+    }
     o.env = t
         .env
         .iter()
@@ -451,7 +459,43 @@ mod tests {
             vec![("USER".to_string(), "x".to_string())],
             "an invalid variable is dropped"
         );
+        assert_eq!(o.connect_timeout, std::time::Duration::from_secs(15));
+        assert_eq!(o.keepalive, Some(std::time::Duration::from_secs(60)));
         assert!(o.login.is_none());
+    }
+
+    #[test]
+    fn telnet_timeout_and_keepalive_map_distinctly_from_defaults() {
+        let custom = TelnetSession {
+            host: "h".into(),
+            connect_timeout_secs: Some(30),
+            keepalive_secs: Some(120),
+            ..Default::default()
+        };
+        let o = telnet_options(
+            &StreamPlan::from_telnet("t".into(), None, custom, None),
+            80,
+            24,
+        )
+        .expect("options");
+        assert_eq!(o.connect_timeout, std::time::Duration::from_secs(30));
+        assert_eq!(o.keepalive, Some(std::time::Duration::from_secs(120)));
+
+        // Some(0) explicitly disables TCP keepalive instead of collapsing to the 60 s default.
+        let disabled = TelnetSession {
+            host: "h".into(),
+            connect_timeout_secs: None,
+            keepalive_secs: Some(0),
+            ..Default::default()
+        };
+        let o = telnet_options(
+            &StreamPlan::from_telnet("t".into(), None, disabled, None),
+            80,
+            24,
+        )
+        .expect("options");
+        assert_eq!(o.connect_timeout, std::time::Duration::from_secs(15));
+        assert_eq!(o.keepalive, None);
     }
 
     #[test]
