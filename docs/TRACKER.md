@@ -343,7 +343,7 @@ Web and mobile are a separate future project.
 
 State these as unverified in any PR that touches them, until someone has run them:
 - macOS: `.dmg` release bundles compile and verify in `.github/workflows/release.yml`, but running and testing on physical Apple hardware has not been verified yet.
-- A real OS keychain backend (tests use a fake external store).
+- Live Linux Secret Service and macOS Keychain backends (Windows Credential Manager round-trip verified via `NEKOTERM_REAL_KEYCHAIN_TESTS=1` on the Windows ARM64 test machine; CI tests use a fake external store).
 - Input methods (IME), drag and drop from other applications, the native file picker.
 - SSH and SFTP against servers other than OpenSSH; telnet against servers other than busybox telnetd.
 - Rendering on real GPUs other than the Windows ARM64 test machine.
