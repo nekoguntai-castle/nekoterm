@@ -3089,7 +3089,7 @@ impl FilesView {
         self.focus_list_soon(cx);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     fn show_properties(&mut self, cx: &mut Context<Self>) {
         self.show_properties_target(None, cx);
     }
@@ -3152,7 +3152,7 @@ impl FilesView {
         ))));
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     fn show_chmod(&mut self, cx: &mut Context<Self>) {
         self.show_chmod_target(None, cx);
     }
@@ -3629,7 +3629,7 @@ impl FilesView {
 
     // ------------------------------------------------------------ local editor
 
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     fn start_edit_selected(&mut self, cx: &mut Context<Self>) {
         self.start_edit_target(None, cx);
     }
