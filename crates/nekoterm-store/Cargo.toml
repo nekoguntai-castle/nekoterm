@@ -1,6 +1,6 @@
 [package]
 name = "nekoterm-store"
-version = "0.1.0-rc.10"
+version = "0.1.0"
 edition = "2021"
 description = "UI-agnostic persistent data store for NekoTerm: bookmarks, secrets, themes, settings, history"
 license = "PolyForm-Noncommercial-1.0.0"

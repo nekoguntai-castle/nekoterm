@@ -7,10 +7,17 @@ no webview and no Electron: the UI is [gpui](https://crates.io/crates/gpui) (GPU
 [alacritty_terminal](https://crates.io/crates/alacritty_terminal), and the PTY, SSH, SFTP, stream, and remote-desktop
 engines live in UI-agnostic Rust crates (`nekoterm-core`, `nekoterm-store`).
 
-**Status:** `v0.1.0` release preparation — all six release waves are built, with pre-release packages published on
-GitHub while final Windows on-screen verification, real OS keychain checks, and macOS hardware checks wrap up. See
-[docs/TRACKER.md](docs/TRACKER.md) for live engineering state and [docs/ROADMAP.md](docs/ROADMAP.md) for post-`v0.1.0`
-milestones.
+**Status:** `v0.1.0` — first official release, covering all six roadmap waves with signed GitHub Releases packages for
+Windows (`arm64`, `x64`), Linux (`x64`, `arm64`), and macOS (`arm64`, `x64` preview). See
+[docs/TRACKER.md](docs/TRACKER.md) for live engineering state and [docs/ROADMAP.md](docs/ROADMAP.md) for planned
+`v0.1.1`, `v0.2.0`, and `v0.3.0+` milestones.
+
+<p align="center">
+  <img src="docs/img/screenshot-workspace.png" alt="NekoTerm workspace with split panes and docked Files view" width="900">
+</p>
+<p align="center">
+  <img src="docs/img/screenshot-settings.png" alt="NekoTerm Settings with live theme preview" width="900">
+</p>
 
 | Platform | State |
 | --- | --- |
@@ -64,9 +71,9 @@ milestones.
   against [`packaging/minisign.pub`](packaging/minisign.pub) (key id `EA8BA53E8E3CAB99`).
 - **RDP is TLS-only**: `CredSSP` / NLA (Network Level Authentication) is planned for `v0.2.0`, so Windows hosts that
   require NLA cannot be connected to yet.
-- **Platform & hardware coverage**: macOS builds have not been verified on Apple hardware; real OS keychain backends and
-  CJK IME composition have seen limited real-world testing beyond unit and fake-service harnesses; serial tabs have not
-  run against physical serial hardware.
+- **Platform & hardware coverage**: Windows ARM64 (including live Windows Credential Manager round-trip and on-screen
+  GUI checks) and Linux x86_64 are verified; macOS `.dmg` builds have not been verified on Apple hardware; live Linux
+  Secret Service, macOS Keychain, CJK IME composition, and physical serial hardware need wider real-world testing.
 
 ## Install
 
@@ -176,7 +183,8 @@ One branch and one pull request per feature; `main` is protected and CI must be 
 ## License
 
 NekoTerm is source-available under the [PolyForm Noncommercial License 1.0.0](LICENSE): free to use,
-change and share for personal and other non-commercial purposes. Commercial use requires the owner's
-permission. This is not an open-source licence.
+change, and share for personal and other non-commercial purposes. Commercial use (including for-profit
+workplaces) requires a commercial license (planned at a nominal fee — contact the owner for details).
+This is not an OSI-approved open-source license.
 
 `third_party/` keeps its upstream licenses, and [docs/licences.md](docs/licences.md) lists dependency licenses.
