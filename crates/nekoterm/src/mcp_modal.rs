@@ -6,7 +6,7 @@
 //! * Confirming & enabling an external stdio MCP server ALWAYS goes through `DialogKind::Confirm`
 //!   (`danger: true`, `DANGER_GRACE`, Cancel default) displaying the exact command and arguments.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use gpui::{
@@ -55,6 +55,9 @@ pub struct McpServersDialog {
     command: Entity<TextField>,
     args: Entity<TextField>,
     error: Option<String>,
+    saving: bool,
+    testing: HashSet<String>,
+    test_gen: HashMap<String, u64>,
     test_status: HashMap<String, (bool, String)>,
     focus: FocusHandle,
     scroll: ScrollHandle,
@@ -103,6 +106,9 @@ impl McpServersDialog {
             command,
             args,
             error: None,
+            saving: false,
+            testing: HashSet::new(),
+            test_gen: HashMap::new(),
             test_status: HashMap::new(),
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
@@ -110,8 +116,15 @@ impl McpServersDialog {
         }
     }
 
-    fn save(&mut self, cx: &mut Context<Self>) {
-        let json = serde_json::to_string(&self.servers).unwrap_or_else(|_| "[]".into());
+    fn persist_servers(&mut self, next: Vec<McpServerConfig>, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
+        let prev = std::mem::replace(&mut self.servers, next.clone());
+        let json = serde_json::to_string(&next).unwrap_or_else(|_| "[]".into());
+        self.saving = true;
+        self.error = None;
+        cx.notify();
         with_store(
             cx,
             move |svc| {
@@ -123,18 +136,37 @@ impl McpServersDialog {
                             s.extra.insert(MCP_SERVERS_KEY.into(), json.into());
                         }
                     })
+                    .map(|_| ())
                     .map_err(|e| crate::app::describe_store_error(&e))
             },
-            |this, res, cx| {
-                if let Some(Err(why)) = res {
-                    this.error = Some(why);
-                    cx.notify();
-                }
-            },
+            move |this, res, cx| this.finish_persist(prev, res, cx),
         );
     }
 
+    fn finish_persist(
+        &mut self,
+        prev: Vec<McpServerConfig>,
+        res: Option<Result<(), String>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.saving = false;
+        match res {
+            Some(Ok(())) => {}
+            Some(Err(why)) => {
+                self.servers = prev;
+                self.error = Some(why);
+            }
+            None => {
+                self.servers = prev;
+            }
+        }
+        cx.notify();
+    }
+
     fn add_server(&mut self, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
         if self.servers.len() >= MAX_MCP_SERVERS {
             self.error = Some(format!(
                 "At most {MAX_MCP_SERVERS} MCP servers may be configured."
@@ -166,25 +198,37 @@ impl McpServersDialog {
             cx.notify();
             return;
         }
-        self.servers.push(cfg);
+        let mut next = self.servers.clone();
+        next.push(cfg);
         self.name.update(cx, |f, cx| f.clear(cx));
         self.command.update(cx, |f, cx| f.clear(cx));
         self.args.update(cx, |f, cx| f.clear(cx));
-        self.error = None;
-        self.save(cx);
-        cx.notify();
+        self.persist_servers(next, cx);
+    }
+
+    fn invalidate_test(&mut self, id: &str) {
+        self.testing.remove(id);
+        self.test_status.remove(id);
+        let generation = self.test_gen.entry(id.to_string()).or_insert(0);
+        *generation = generation.wrapping_add(1);
     }
 
     fn confirm_and_enable(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
         let Some(cfg) = self.servers.iter().find(|s| s.id == id).cloned() else {
             return;
         };
         if cfg.confirmed {
-            if let Some(s) = self.servers.iter_mut().find(|s| s.id == id) {
+            let mut next = self.servers.clone();
+            if let Some(s) = next.iter_mut().find(|s| s.id == id) {
                 s.enabled = !s.enabled;
+                if !s.enabled {
+                    self.invalidate_test(&id);
+                }
+                self.persist_servers(next, cx);
             }
-            self.save(cx);
-            cx.notify();
             return;
         }
         let this = cx.entity();
@@ -216,12 +260,15 @@ impl McpServersDialog {
             ],
             then: Rc::new(move |_w, cx| {
                 this.update(cx, |d, cx| {
-                    if let Some(s) = d.servers.iter_mut().find(|s| s.id == id) {
+                    if d.saving {
+                        return;
+                    }
+                    let mut next = d.servers.clone();
+                    if let Some(s) = next.iter_mut().find(|s| s.id == id) {
                         s.confirmed = true;
                         s.enabled = true;
+                        d.persist_servers(next, cx);
                     }
-                    d.save(cx);
-                    cx.notify();
                 });
             }),
         };
@@ -229,13 +276,22 @@ impl McpServersDialog {
     }
 
     fn remove_server(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.servers.retain(|s| s.id != id);
-        self.test_status.remove(id);
-        self.save(cx);
-        cx.notify();
+        if self.saving {
+            return;
+        }
+        let mut next = self.servers.clone();
+        let before = next.len();
+        next.retain(|s| s.id != id);
+        if next.len() != before {
+            self.invalidate_test(id);
+            self.persist_servers(next, cx);
+        }
     }
 
     fn test_server(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
         let Some(cfg) = self.servers.iter().find(|s| s.id == id).cloned() else {
             return;
         };
@@ -247,6 +303,15 @@ impl McpServersDialog {
             cx.notify();
             return;
         }
+        if self.testing.contains(&id) {
+            return;
+        }
+        let generation = {
+            let entry = self.test_gen.entry(id.clone()).or_insert(0);
+            *entry = entry.wrapping_add(1);
+            *entry
+        };
+        self.testing.insert(id.clone());
         self.test_status
             .insert(id.clone(), (true, "Listing tools (5s timeout)...".into()));
         cx.notify();
@@ -261,22 +326,41 @@ impl McpServersDialog {
                 Ok(tools.into_iter().map(|t| t.name).collect())
             },
             move |this, res, cx| {
-                match res {
-                    Ok(names) => {
-                        let summary = if names.is_empty() {
-                            "Connected (0 tools advertised)".into()
-                        } else {
-                            format!("{} tool(s): {}", names.len(), names.join(", "))
-                        };
-                        this.test_status.insert(id_done, (true, summary));
-                    }
-                    Err(err) => {
-                        this.test_status.insert(id_done, (false, err));
-                    }
-                }
-                cx.notify();
+                this.finish_test(&id_done, generation, res, cx);
             },
         );
+    }
+
+    fn finish_test(
+        &mut self,
+        id: &str,
+        generation: u64,
+        res: Result<Vec<String>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.test_gen.get(id).copied() != Some(generation) {
+            return;
+        }
+        self.testing.remove(id);
+        if !self.servers.iter().any(|s| s.id == id && s.may_spawn()) {
+            self.test_status.remove(id);
+            cx.notify();
+            return;
+        }
+        match res {
+            Ok(names) => {
+                let summary = if names.is_empty() {
+                    "Connected (0 tools advertised)".into()
+                } else {
+                    format!("{} tool(s): {}", names.len(), names.join(", "))
+                };
+                self.test_status.insert(id.to_string(), (true, summary));
+            }
+            Err(err) => {
+                self.test_status.insert(id.to_string(), (false, err));
+            }
+        }
+        cx.notify();
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -377,22 +461,27 @@ impl Render for McpServersDialog {
                                 } else {
                                     ButtonKind::Primary
                                 },
-                                true,
+                                !self.saving,
                                 &p,
                                 cx.listener(move |this, _e, _w, cx| {
                                     this.confirm_and_enable(id_toggle.clone(), cx)
                                 }),
                             ))
                             .child({
-                                let can_spawn = s.may_spawn();
+                                let can_test =
+                                    !self.saving && s.may_spawn() && !self.testing.contains(&s.id);
                                 button(
                                     gpui::ElementId::Name(format!("mcp-test-{i}").into()),
-                                    "Test tools",
+                                    if self.testing.contains(&s.id) {
+                                        "Testing..."
+                                    } else {
+                                        "Test tools"
+                                    },
                                     ButtonKind::Secondary,
-                                    can_spawn,
+                                    can_test,
                                     &p,
                                     cx.listener(move |this, _e, _w, cx| {
-                                        if can_spawn {
+                                        if can_test {
                                             this.test_server(id_test.clone(), cx);
                                         }
                                     }),
@@ -402,7 +491,7 @@ impl Render for McpServersDialog {
                                 gpui::ElementId::Name(format!("mcp-del-{i}").into()),
                                 "Remove",
                                 ButtonKind::Danger,
-                                true,
+                                !self.saving,
                                 &p,
                                 cx.listener(move |this, _e, _w, cx| {
                                     this.remove_server(&id_del, cx)
@@ -451,7 +540,7 @@ impl Render for McpServersDialog {
                         "mcp-add",
                         "Add server",
                         ButtonKind::Secondary,
-                        true,
+                        !self.saving,
                         &p,
                         cx.listener(|this, _e, _w, cx| this.add_server(cx)),
                     ))),
@@ -618,5 +707,105 @@ mod layout_tests {
             body.bottom() <= footer.top() + px(12.5),
             "body overlapped footer: body={body:?}, footer={footer:?}"
         );
+    }
+
+    #[gpui::test]
+    fn persist_servers_guards_concurrent_mutations_and_rolls_back_on_error_or_none(
+        cx: &mut TestAppContext,
+    ) {
+        let (dialog, cx): (_, &mut VisualTestContext) = cx.add_window_view(McpServersDialog::new);
+        let initial = vec![McpServerConfig {
+            id: "s1".into(),
+            name: "Local".into(),
+            command: "nekoterm".into(),
+            args: vec!["--mcp".into()],
+            enabled: true,
+            confirmed: true,
+        }];
+        dialog.update(cx, |d, cx| {
+            d.servers = initial.clone();
+            d.saving = true;
+            d.name.update(cx, |f, cx| f.set_text("Extra", cx));
+            d.command.update(cx, |f, cx| f.set_text("echo", cx));
+
+            // Concurrent mutations and tool tests while saving == true must be ignored.
+            d.add_server(cx);
+            d.confirm_and_enable("s1".into(), cx);
+            d.remove_server("s1", cx);
+            d.test_server("s1".into(), cx);
+            assert_eq!(d.servers, initial);
+            assert!(!d.testing.contains("s1"));
+            assert!(!d.test_status.contains_key("s1"));
+
+            // Simulate Err persist: rolls back and sets error.
+            let optimistic = vec![];
+            d.servers = optimistic;
+            d.finish_persist(initial.clone(), Some(Err("vault locked".into())), cx);
+            assert!(!d.saving);
+            assert_eq!(d.servers, initial);
+            assert_eq!(d.error.as_deref(), Some("vault locked"));
+
+            // Simulate None (no store service): rolls back silently.
+            d.saving = true;
+            d.error = None;
+            d.servers = vec![];
+            d.finish_persist(initial.clone(), None, cx);
+            assert!(!d.saving);
+            assert_eq!(d.servers, initial);
+            assert!(d.error.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn test_server_ignores_stale_generations_and_removed_or_disabled_servers(
+        cx: &mut TestAppContext,
+    ) {
+        let (dialog, cx): (_, &mut VisualTestContext) = cx.add_window_view(McpServersDialog::new);
+        let srv = McpServerConfig {
+            id: "s1".into(),
+            name: "Local".into(),
+            command: "nekoterm".into(),
+            args: vec!["--mcp".into()],
+            enabled: true,
+            confirmed: true,
+        };
+        dialog.update(cx, |d, cx| {
+            d.servers = vec![srv.clone()];
+            d.testing.insert("s1".into());
+            d.test_gen.insert("s1".into(), 2);
+
+            // While testing, a second test_server call is ignored without bumping generation.
+            d.test_server("s1".into(), cx);
+            assert_eq!(d.test_gen.get("s1").copied(), Some(2));
+
+            // Stale generation completion is ignored.
+            d.finish_test("s1", 1, Ok(vec!["stale_tool".into()]), cx);
+            assert!(d.testing.contains("s1"));
+            assert!(!d.test_status.contains_key("s1"));
+
+            // Matching generation updates test_status and clears testing.
+            d.finish_test("s1", 2, Ok(vec!["real_tool".into()]), cx);
+            assert!(!d.testing.contains("s1"));
+            assert_eq!(
+                d.test_status.get("s1"),
+                Some(&(true, "1 tool(s): real_tool".to_string()))
+            );
+
+            // Disabled server ignores late completion and clears status.
+            d.servers[0].enabled = false;
+            d.testing.insert("s1".into());
+            d.test_gen.insert("s1".into(), 3);
+            d.finish_test("s1", 3, Ok(vec!["ghost".into()]), cx);
+            assert!(!d.testing.contains("s1"));
+            assert!(!d.test_status.contains_key("s1"));
+
+            // Removed server ignores late completion and does not resurrect status.
+            d.servers.clear();
+            d.testing.insert("s1".into());
+            d.test_gen.insert("s1".into(), 4);
+            d.finish_test("s1", 4, Err("late err".into()), cx);
+            assert!(!d.testing.contains("s1"));
+            assert!(!d.test_status.contains_key("s1"));
+        });
     }
 }

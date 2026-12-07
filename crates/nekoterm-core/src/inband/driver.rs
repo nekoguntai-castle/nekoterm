@@ -733,7 +733,7 @@ impl Task {
                         self.st = St::Idle;
                         self.reset_detector();
                         self.release_held(all).await;
-                        self.on_idle_data(b).await;
+                        Box::pin(self.on_session(SessionEvent::Data(b))).await;
                         return;
                     }
                     // Protocol leftovers are dropped up to the last byte only a protocol writes.
@@ -819,14 +819,11 @@ impl Task {
     /// Show what the drain held, in order; text may start an offer (unless the link is down).
     async fn release_held(&mut self, held: Vec<Held>) {
         for h in held {
-            match h {
-                Held::Text(t) => self.on_idle_data(Bytes::from(t)).await,
-                Held::Event(e) => {
-                    let held = self.det.flush();
-                    self.emit_data(Bytes::from(held)).await;
-                    self.emit(InbandEvent::Session(e)).await;
-                }
-            }
+            let ev = match h {
+                Held::Text(t) => SessionEvent::Data(Bytes::from(t)),
+                Held::Event(e) => e,
+            };
+            Box::pin(self.on_session(ev)).await;
         }
     }
 
@@ -988,7 +985,18 @@ impl Task {
                 self.emit_tev(id, TransferEvent::Cancelled { by_user: true })
                     .await;
             }
-            self.st = draining(now);
+            let non_data: Vec<Held> = buffered
+                .into_iter()
+                .filter(|ev| !matches!(ev, SessionEvent::Data(_)))
+                .map(Held::Event)
+                .collect();
+            self.st = St::Draining {
+                since: now,
+                last: now,
+                held: non_data,
+                scan: DrainScan::default(),
+            };
+            self.release_leading_events().await;
             return;
         }
         if how == OfferEnd::LinkLost {
@@ -1177,5 +1185,253 @@ impl Task {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stream::{BoxFuture, SessionKind, SessionState};
+    use std::any::Any;
+    use std::io;
+    use std::time::Duration;
+
+    struct DummySession;
+
+    impl ByteSession for DummySession {
+        fn kind(&self) -> SessionKind {
+            SessionKind::Pty
+        }
+        fn state(&self) -> SessionState {
+            SessionState::Running
+        }
+        fn try_write(&self, _data: Bytes) -> bool {
+            true
+        }
+        fn write<'a>(&'a self, _data: Bytes) -> BoxFuture<'a, bool> {
+            Box::pin(async { true })
+        }
+        fn write_blocking(&self, _data: Bytes) -> bool {
+            true
+        }
+        fn resize(&self, _cols: u16, _rows: u16) -> io::Result<()> {
+            Ok(())
+        }
+        fn close(&self) {}
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    fn make_task() -> (Task, mpsc::Receiver<InbandEvent>) {
+        let (tx, rx) = mpsc::channel(32);
+        let task = Task::new(
+            Arc::new(DummySession),
+            tx,
+            InbandOptions::default(),
+            Arc::new(AtomicU64::new(1)),
+        );
+        (task, rx)
+    }
+
+    #[tokio::test]
+    async fn release_held_routes_items_through_on_session() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            // Case 1: LinkDown event before trigger text sets `link_down` so trigger does not start an offer.
+            let (mut task, mut rx) = make_task();
+            task.release_held(vec![
+                Held::Event(SessionEvent::StateChanged(StateChange::LinkDown)),
+                Held::Text(b"rz\r**\x18B00000000000000\r\n".to_vec()),
+            ])
+            .await;
+            assert!(task.link_down);
+            assert!(matches!(task.st, St::Idle));
+            let mut evs = Vec::new();
+            while let Ok(ev) = rx.try_recv() {
+                evs.push(ev);
+            }
+            assert!(
+                !evs.iter().any(|e| matches!(
+                    e,
+                    InbandEvent::Transfer {
+                        event: TransferEvent::Offered(_),
+                        ..
+                    }
+                )),
+                "trigger after LinkDown must not start an offer: {evs:?}"
+            );
+
+            // Case 2: Trigger text followed by more text and an event keeps trailing items in St::Offered::buffered.
+            let (mut task, mut rx) = make_task();
+            task.release_held(vec![
+                Held::Text(b"**\x18B00000000000000\r\n".to_vec()),
+                Held::Text(b"after-trigger".to_vec()),
+                Held::Event(SessionEvent::Echo(Bytes::from_static(b"x"))),
+            ])
+            .await;
+            match &task.st {
+                St::Offered { buffered, .. } => {
+                    assert_eq!(
+                        buffered.len(),
+                        2,
+                        "trailing text and event must be buffered"
+                    );
+                    assert!(matches!(buffered[0], SessionEvent::Data(_)));
+                    assert!(matches!(&buffered[1], SessionEvent::Echo(b) if b.as_ref() == b"x"));
+                }
+                _ => panic!("expected St::Offered after trigger"),
+            }
+            let mut evs = Vec::new();
+            while let Ok(ev) = rx.try_recv() {
+                evs.push(ev);
+            }
+            assert!(
+                matches!(
+                    evs.last(),
+                    Some(InbandEvent::Transfer {
+                        event: TransferEvent::Offered(_),
+                        ..
+                    })
+                ),
+                "expected Offered event, got {evs:?}"
+            );
+        })
+        .await
+        .expect("release_held_routes_items_through_on_session timed out");
+    }
+
+    #[tokio::test]
+    async fn end_offer_abort_preserves_non_data_buffered_events() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut task, mut rx) = make_task();
+            task.on_session(SessionEvent::Data(Bytes::from_static(
+                b"**\x18B00000000000000\r\n",
+            )))
+            .await;
+            assert!(matches!(task.st, St::Offered { .. }));
+            // Consume the Offered event (and any leading pass-through bytes).
+            while let Ok(ev) = rx.try_recv() {
+                if matches!(
+                    ev,
+                    InbandEvent::Transfer {
+                        event: TransferEvent::Offered(_),
+                        ..
+                    }
+                ) {
+                    break;
+                }
+            }
+
+            // Buffer mixed Data and non-Data session events while Offered.
+            task.on_session(SessionEvent::Data(Bytes::from_static(b"protocol-junk")))
+                .await;
+            task.on_session(SessionEvent::Echo(Bytes::from_static(b"x")))
+                .await;
+            task.on_session(SessionEvent::StateChanged(StateChange::LinkUp))
+                .await;
+
+            task.end_offer(OfferEnd::Abort { announce: true }).await;
+
+            let mut evs = Vec::new();
+            while let Ok(ev) = rx.try_recv() {
+                evs.push(ev);
+            }
+            assert!(matches!(
+                evs.first(),
+                Some(InbandEvent::Transfer {
+                    event: TransferEvent::Cancelled { by_user: true },
+                    ..
+                })
+            ));
+            assert!(evs.contains(&InbandEvent::Session(SessionEvent::Echo(
+                Bytes::from_static(b"x")
+            ))));
+            assert!(
+                evs.contains(&InbandEvent::Session(SessionEvent::StateChanged(
+                    StateChange::LinkUp
+                )))
+            );
+            assert!(
+                !evs.iter()
+                    .any(|e| matches!(e, InbandEvent::Session(SessionEvent::Data(_)))),
+                "aborted protocol data must stay discarded: {evs:?}"
+            );
+        })
+        .await
+        .expect("end_offer_abort_preserves_non_data_buffered_events timed out");
+    }
+
+    #[tokio::test]
+    async fn drain_overflow_routes_triggering_chunk_through_on_session() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            // Case 1: release_held transitions St::Draining -> St::Offered; `b` must be buffered in
+            // St::Offered::buffered rather than bypassing through on_idle_data.
+            let (mut task, mut rx) = make_task();
+            task.st = St::Draining {
+                since: tnow(),
+                last: tnow(),
+                held: vec![
+                    Held::Text(b"**\x18B00000000000000\r\n".to_vec()),
+                    Held::Text(vec![b'a'; DRAIN_PENDING_MAX + 1]),
+                ],
+                scan: DrainScan::default(),
+            };
+            task.on_session(SessionEvent::Data(Bytes::from_static(b"after-overflow")))
+                .await;
+
+            match &task.st {
+                St::Offered { buffered, .. } => {
+                    assert!(
+                        buffered.iter().any(|ev| matches!(
+                            ev,
+                            SessionEvent::Data(d) if d.as_ref() == b"after-overflow"
+                        )),
+                        "trailing chunk after drain overflow must be buffered in St::Offered: {buffered:?}"
+                    );
+                }
+                _ => panic!("expected St::Offered after trigger in held"),
+            }
+            let mut evs = Vec::new();
+            while let Ok(ev) = rx.try_recv() {
+                evs.push(ev);
+            }
+            assert!(
+                !evs.iter().any(|e| matches!(
+                    e,
+                    InbandEvent::Session(SessionEvent::Data(d)) if d.as_ref() == b"after-overflow"
+                )),
+                "chunk must not be emitted directly when St::Offered is active: {evs:?}"
+            );
+
+            // Case 2: release_held transitions St::Draining -> St::Closed; `b` must be dropped, not
+            // emitted after SessionEvent::End.
+            let (mut task2, mut rx2) = make_task();
+            task2.st = St::Draining {
+                since: tnow(),
+                last: tnow(),
+                held: vec![
+                    Held::Text(vec![b'b'; DRAIN_PENDING_MAX + 1]),
+                    Held::Event(SessionEvent::End(crate::stream::SessionEnd::ClosedLocally)),
+                ],
+                scan: DrainScan::default(),
+            };
+            task2
+                .on_session(SessionEvent::Data(Bytes::from_static(b"after-end")))
+                .await;
+            assert!(matches!(task2.st, St::Closed));
+            let mut evs2 = Vec::new();
+            while let Ok(ev) = rx2.try_recv() {
+                evs2.push(ev);
+            }
+            assert!(
+                !evs2.iter().any(|e| matches!(
+                    e,
+                    InbandEvent::Session(SessionEvent::Data(d)) if d.as_ref() == b"after-end"
+                )),
+                "data after SessionEvent::End must not be emitted: {evs2:?}"
+            );
+        })
+        .await
+        .expect("drain_overflow_routes_triggering_chunk_through_on_session timed out");
     }
 }

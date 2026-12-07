@@ -262,6 +262,20 @@ impl<F: Held> Machine<F> {
     pub fn record(&self) -> &Record {
         &self.record
     }
+    /// The skipped version to pass to an automatic check: `None` when a verified installer for
+    /// that version is currently held, so a release-candidate check never filters it out and
+    /// discards the file.
+    pub fn effective_skipped_for_check(&self) -> Option<Version> {
+        let skipped = self.record.skipped?;
+        if self
+            .verified
+            .as_ref()
+            .is_some_and(|f| f.version() == skipped)
+        {
+            return None;
+        }
+        Some(skipped)
+    }
     /// The version the update mark announces, or `None`. See [`super::mark::mark_version`].
     ///
     /// While a channel switch waits for a download or an install to end (`channel_dirty`) the offer
@@ -580,7 +594,11 @@ impl<F: Held> Machine<F> {
                 DownloadEnd::Cancelled
             }
             Ok(f) => {
+                let ver = f.version();
                 self.verified = Some(f);
+                if self.record.skipped == Some(ver) {
+                    self.clear_skipped();
+                }
                 DownloadEnd::Verified
             }
             Err(UpdateError::Cancelled) => DownloadEnd::Cancelled,
@@ -1726,6 +1744,110 @@ mod tests {
             ),
             Duration::from_secs(1200)
         );
+    }
+
+    fn rc(a: u32, b: u32, c: u32, n: u32) -> Version {
+        Version {
+            rc: Some(n),
+            ..Version::new(a, b, c)
+        }
+    }
+
+    #[test]
+    fn rc_verified_download_of_skipped_version_clears_skipped_and_survives_next_auto_check() {
+        let mut m: Machine<Fake> = Machine::new(Some(rc(0, 1, 0, 1)));
+        assert_eq!(m.channel(), Channel::ReleaseCandidates);
+
+        let Start::Started(id) = m.start_check(false, 0) else {
+            panic!()
+        };
+        m.finish_check(id, Ok(CheckOutcome::Available(offer(rc(0, 1, 0, 2)))))
+            .expect("report");
+        assert_eq!(m.skip_offered(), Some(rc(0, 1, 0, 2)));
+        assert_eq!(m.record().skipped(), Some(rc(0, 1, 0, 2)));
+
+        // User runs a manual check, sees the skipped RC, and downloads & verifies it.
+        let Start::Started(id) = m.start_check(true, 1) else {
+            panic!()
+        };
+        let rep = m
+            .finish_check(id, Ok(CheckOutcome::Available(offer(rc(0, 1, 0, 2)))))
+            .expect("report");
+        assert!(rep.announce && rep.open_details);
+        assert_eq!(
+            m.install_click(true, 2),
+            InstallStep::Download { lost: None }
+        );
+        let (f, (_, discarded)) = fake(rc(0, 1, 0, 2));
+        assert_eq!(m.download_finished(Ok(f)), DownloadEnd::Verified);
+        assert_eq!(m.record().skipped(), None);
+        assert_eq!(m.effective_skipped_for_check(), None);
+
+        // Next automatic check on RC channel does not filter out rc.2, so the verified installer survives.
+        let Start::Started(id) = m.start_check(false, 3) else {
+            panic!()
+        };
+        assert_eq!(m.effective_skipped_for_check(), None);
+        let rep = m
+            .finish_check(id, Ok(CheckOutcome::Available(offer(rc(0, 1, 0, 2)))))
+            .expect("report");
+        assert!(!rep.dropped_file);
+        assert!(m.ready());
+        assert!(!*discarded.borrow());
+    }
+
+    #[test]
+    fn effective_skipped_for_check_never_filters_currently_verified_version() {
+        let mut m: Machine<Fake> = Machine::new(Some(rc(0, 1, 0, 1)));
+        let Start::Started(id) = m.start_check(true, 0) else {
+            panic!()
+        };
+        m.finish_check(id, Ok(CheckOutcome::Available(offer(rc(0, 1, 0, 2)))))
+            .expect("report");
+        m.install_click(true, 1);
+        let (f, _) = fake(rc(0, 1, 0, 2));
+        assert_eq!(m.download_finished(Ok(f)), DownloadEnd::Verified);
+
+        // Even if record.skipped is set to the same version, check filter must return None.
+        m.record.skipped = Some(rc(0, 1, 0, 2));
+        assert_eq!(m.effective_skipped_for_check(), None);
+
+        // A different skipped version is still filtered.
+        m.record.skipped = Some(rc(0, 1, 0, 3));
+        assert_eq!(m.effective_skipped_for_check(), Some(rc(0, 1, 0, 3)));
+    }
+
+    #[test]
+    fn rc_manual_check_joining_auto_check_with_skipped_version_rechecks_and_clears_on_verify() {
+        let mut m: Machine<Fake> = Machine::new(Some(rc(0, 1, 0, 1)));
+        m.load_record(None, Some(rc(0, 1, 0, 2)));
+        assert_eq!(m.effective_skipped_for_check(), Some(rc(0, 1, 0, 2)));
+
+        // Auto-check starts with skipped filter, then a manual check joins it.
+        let Start::Started(id) = m.start_check(false, 10) else {
+            panic!()
+        };
+        assert_eq!(m.start_check(true, 11), Start::Joined);
+        let skipped_res = Ok(CheckOutcome::NoUpdate(NoUpdate::Skipped));
+        assert!(should_recheck_without_skip(m.phase(), true, &skipped_res));
+        assert!(m.finish_check(id, skipped_res).is_some());
+
+        // Manual recheck finds rc.2; user installs and verifies it, clearing skipped.
+        let Start::Started(id2) = m.start_check(true, 12) else {
+            panic!()
+        };
+        let rep = m
+            .finish_check(id2, Ok(CheckOutcome::Available(offer(rc(0, 1, 0, 2)))))
+            .expect("report");
+        assert!(rep.announce && rep.open_details);
+        assert_eq!(
+            m.install_click(true, 13),
+            InstallStep::Download { lost: None }
+        );
+        let (f, _) = fake(rc(0, 1, 0, 2));
+        assert_eq!(m.download_finished(Ok(f)), DownloadEnd::Verified);
+        assert_eq!(m.record().skipped(), None);
+        assert_eq!(m.effective_skipped_for_check(), None);
     }
 }
 

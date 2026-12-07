@@ -138,7 +138,14 @@ pub fn open(
         }
         DialogKind::Unlock { reason } => {
             let d = cx.new(|cx| UnlockDialog::new(reason, window, cx));
-            pushed = Some(root.push_modal(d, ModalRole::General, prev, window, cx));
+            let id = root.push_modal(d.clone(), ModalRole::General, prev, window, cx);
+            pushed = Some(id);
+            root.on_unlock_for(
+                id,
+                std::rc::Rc::new(move |_w, cx| {
+                    d.update(cx, |_, cx| cx.emit(crate::app::AppRequest::CloseDialog));
+                }),
+            );
         }
         DialogKind::Confirm(spec) => {
             let d = cx.new(|cx| ConfirmDialog::new(spec, window, cx));

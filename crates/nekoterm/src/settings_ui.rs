@@ -402,6 +402,8 @@ pub enum ImportKind {
     Itermcolors,
     Text,
     Json,
+    Yaml,
+    Reg,
 }
 
 /// Decide how to read a theme file: by extension first, then by content.
@@ -414,6 +416,8 @@ pub fn theme_import_kind(path: &Path, head: &[u8]) -> ImportKind {
     match ext.as_str() {
         "itermcolors" => return ImportKind::Itermcolors,
         "json" => return ImportKind::Json,
+        "yaml" | "yml" => return ImportKind::Yaml,
+        "reg" => return ImportKind::Reg,
         "nekotheme" | "txt" => return ImportKind::Text,
         _ => {}
     }
@@ -428,42 +432,99 @@ pub fn theme_import_kind(path: &Path, head: &[u8]) -> ImportKind {
         || trimmed.starts_with(b"bplist")
     {
         ImportKind::Itermcolors
-    } else if trimmed.starts_with(b"{") {
+    } else if trimmed.starts_with(b"{") || trimmed.starts_with(b"//") || trimmed.starts_with(b"/*")
+    {
         ImportKind::Json
     } else {
         ImportKind::Text
     }
 }
 
-pub fn parse_theme_bytes(path: &Path, data: &[u8]) -> Result<Theme, String> {
+/// Parse one or more themes from a file: NekoTerm JSON/text, iTerm2 `.itermcolors`,
+/// Windows Terminal `settings.json` / scheme JSON, Tabby `config.yaml` / scheme YAML,
+/// Electerm theme / export JSON, or PuTTY `.reg`.
+pub fn parse_themes_bytes(path: &Path, data: &[u8]) -> Result<Vec<Theme>, String> {
     let name = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("Imported theme");
-    match theme_import_kind(path, data) {
-        ImportKind::Itermcolors => {
-            nekoterm_store::itermcolors::parse_itermcolors(data, name).map_err(|e| e.to_string())
-        }
-        ImportKind::Json => {
-            let mut t: Theme =
-                serde_json::from_slice(data).map_err(|e| format!("not a NekoTerm theme: {e}"))?;
+    let clear_ids = |mut list: Vec<Theme>| -> Vec<Theme> {
+        for t in &mut list {
             t.id = String::new(); // a fresh id is assigned on creation
-            Ok(t)
+        }
+        list
+    };
+    match theme_import_kind(path, data) {
+        ImportKind::Itermcolors => nekoterm_store::itermcolors::parse_itermcolors(data, name)
+            .map(|t| vec![t])
+            .map_err(|e| e.to_string()),
+        ImportKind::Json => match serde_json::from_slice::<Theme>(data) {
+            Ok(mut t) => {
+                t.id = String::new();
+                Ok(vec![t])
+            }
+            Err(native_err) => {
+                match nekoterm_store::importers::parse_competitor_themes_bytes(path, data) {
+                    Ok(themes) => Ok(clear_ids(themes)),
+                    Err(comp_err) => {
+                        let text = nekoterm_store::importers::common::decode_text(data);
+                        if text.contains("\"schemes\"")
+                            || text.contains("\"terminalThemes\"")
+                            || text.contains("\"themeConfig\"")
+                            || text.contains("\"profiles\"")
+                        {
+                            Err(comp_err.to_string())
+                        } else {
+                            Err(format!(
+                                "not a NekoTerm, Windows Terminal, or Electerm theme: {native_err}"
+                            ))
+                        }
+                    }
+                }
+            }
+        },
+        ImportKind::Yaml | ImportKind::Reg => {
+            nekoterm_store::importers::parse_competitor_themes_bytes(path, data)
+                .map(clear_ids)
+                .map_err(|e| e.to_string())
         }
         ImportKind::Text => {
-            let s = std::str::from_utf8(data).map_err(|_| "the file is not text".to_string())?;
-            let mut t = Theme::from_text(s).map_err(|e| e.to_string())?;
-            if t.name == "Imported theme" {
-                t.name = name.to_string();
+            if let Ok(s) = std::str::from_utf8(data)
+                && let Ok(mut t) = Theme::from_text(s)
+            {
+                if t.name == "Imported theme" {
+                    t.name = name.to_string();
+                }
+                return Ok(vec![t]);
             }
-            Ok(t)
+            match nekoterm_store::importers::parse_competitor_themes_bytes(path, data) {
+                Ok(themes) => return Ok(clear_ids(themes)),
+                Err(comp_err) => {
+                    let decoded = nekoterm_store::importers::common::decode_text(data);
+                    if nekoterm_store::importers::putty::looks_like_putty_reg(&decoded) {
+                        return Err(comp_err.to_string());
+                    }
+                }
+            }
+            let s = std::str::from_utf8(data).map_err(|_| "the file is not text".to_string())?;
+            Theme::from_text(s)
+                .map(|t| vec![t])
+                .map_err(|e| e.to_string())
         }
     }
 }
 
-const MAX_THEME_FILE_BYTES: u64 = 2 * 1024 * 1024;
+#[cfg(test)]
+pub fn parse_theme_bytes(path: &Path, data: &[u8]) -> Result<Theme, String> {
+    parse_themes_bytes(path, data)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "no theme found in file".to_string())
+}
 
-pub fn import_theme_file(path: &Path) -> Result<Theme, String> {
+const MAX_THEME_FILE_BYTES: u64 = nekoterm_store::importers::MAX_FILE_BYTES;
+
+pub fn import_themes_file(path: &Path) -> Result<Vec<Theme>, String> {
     use std::io::Read;
     let file =
         std::fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
@@ -494,7 +555,15 @@ pub fn import_theme_file(path: &Path) -> Result<Theme, String> {
             MAX_THEME_FILE_BYTES
         ));
     }
-    parse_theme_bytes(path, &data)
+    parse_themes_bytes(path, &data)
+}
+
+#[cfg(test)]
+pub fn import_theme_file(path: &Path) -> Result<Theme, String> {
+    import_themes_file(path)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "no theme found in file".to_string())
 }
 
 /// What the theme list draws for one theme.
@@ -845,6 +914,12 @@ pub struct SettingsDialog {
     held_changed: std::collections::HashSet<&'static str>,
     /// A settings change arrived while a write was running and was not looked at.
     resync_deferred: bool,
+    /// A write settled while `resync_deferred` was true: defer `json_on_writes_settled` until
+    /// `resync_from_store` completes so any queued JSON open exports the resynced `self.s`.
+    json_settle_after_resync: bool,
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    test_json_settle: Option<std::rc::Rc<std::cell::RefCell<Vec<(bool, AppSettings)>>>>,
     log_ui: logging::LogUi,
     json: json_view::JsonView,
     quick: quick_commands::QuickUi,
@@ -1063,7 +1138,8 @@ impl SettingsDialog {
                 .with_text(&join_shell_args(&s.default_shell_args))
         });
         let import_path = cx.new(|cx| {
-            TextField::new("settings-import-path", cx).placeholder("Path to a theme file")
+            TextField::new("settings-import-path", cx)
+                .placeholder("Path to theme (.itermcolors, .json, .yaml, .nekotheme)")
         });
         let export_path =
             cx.new(|cx| TextField::new("settings-export-path", cx).placeholder("file to write"));
@@ -1418,9 +1494,10 @@ impl SettingsDialog {
             }),
         );
         // An import (or another window / modal like MCP Servers) changed the settings: resync live rows.
-        subs.push(cx.observe_global::<crate::app::SettingsGlobal>(
-            |this: &mut SettingsDialog, cx| {
-                this.env_resync(cx);
+        subs.push(cx.observe_global_in::<crate::app::SettingsGlobal>(
+            window,
+            |this: &mut SettingsDialog, window, cx| {
+                this.env_resync(Some(window), cx);
                 this.sync_resync(cx);
             },
         ));
@@ -1579,6 +1656,9 @@ impl SettingsDialog {
             resync_gen: 0,
             secrets_gen: 0,
             resync_deferred: false,
+            json_settle_after_resync: false,
+            #[cfg(test)]
+            test_json_settle: None,
             focused_key: None,
             held_changed: Default::default(),
             log_ui,
@@ -1851,8 +1931,18 @@ impl SettingsDialog {
                     // A newer read (or a write that began and ended) took over.
                     return;
                 }
-                if let Some(Some(fresh)) = r {
-                    this.apply_resync(&fresh, cx);
+                match r {
+                    Some(Some(fresh)) => {
+                        this.apply_resync(&fresh, cx);
+                        if std::mem::take(&mut this.json_settle_after_resync) {
+                            this.settle_json_open(true, cx);
+                        }
+                    }
+                    _ => {
+                        if std::mem::take(&mut this.json_settle_after_resync) {
+                            this.settle_json_open(false, cx);
+                        }
+                    }
                 }
             },
         );
@@ -2145,7 +2235,7 @@ impl SettingsDialog {
     }
 
     /// One store call that applies `writes` in order.
-    fn write_all(&mut self, writes: Vec<Write>, cx: &mut Context<Self>) {
+    pub(super) fn write_all(&mut self, writes: Vec<Write>, cx: &mut Context<Self>) -> u64 {
         let seq = self.writes.begin();
         self.resync_gen += 1;
         with_store(
@@ -2159,8 +2249,12 @@ impl SettingsDialog {
             },
             move |this, r, cx| {
                 let (failed, snap) = match r {
-                    Some(Ok(saved)) => (false, saved),
+                    Some(Ok(saved)) => {
+                        this.json.commit_pending_baseline(seq);
+                        (false, saved)
+                    }
                     Some(Err(err)) => {
+                        this.json.drop_pending_baseline(seq);
                         let (e, current) = *err;
                         cx.emit(AppRequest::Toast(
                             ToastLevel::Error,
@@ -2171,11 +2265,15 @@ impl SettingsDialog {
                         ));
                         (true, current)
                     }
-                    None => (false, None),
+                    None => {
+                        this.json.drop_pending_baseline(seq);
+                        (false, None)
+                    }
                 };
                 this.finish_tracked_write(seq, failed, snap, cx);
             },
         );
+        seq
     }
 
     fn finish_tracked_write(
@@ -2203,29 +2301,45 @@ impl SettingsDialog {
                 // What other windows or a sync pull changed while this write ran.
                 if std::mem::take(&mut self.resync_deferred) {
                     // Something else changed while this ran: the newest stored settings are the
-                    // answer, not this write's own snapshot.
+                    // answer, not this write's own snapshot. Wait for the resync read to apply
+                    // before settling any queued JSON open so it never exports stale `self.s`.
+                    self.json_settle_after_resync = true;
                     self.resync_from_store(cx);
                 } else {
+                    self.json_settle_after_resync = false;
                     self.apply_resync(&saved, cx);
+                    self.settle_json_open(true, cx);
                 }
             }
             WriteFinish::Settle(None) => {
+                self.json_settle_after_resync = false;
                 if std::mem::take(&mut self.resync_deferred) {
                     self.resync_from_store(cx);
                 }
+                self.settle_json_open(false, cx);
             }
             WriteFinish::Reconcile(current) => {
                 let persisted = current.unwrap_or_else(|| (*crate::app::settings(cx)).clone());
                 // Everything is taken from what is stored: nothing is left to look at again.
                 self.resync_deferred = false;
+                self.json_settle_after_resync = false;
                 self.reconcile_from_persisted(persisted, cx);
             }
         }
     }
 
+    fn settle_json_open(&mut self, persisted: bool, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        if let Some(hook) = &self.test_json_settle {
+            hook.borrow_mut().push((persisted, self.s.clone()));
+        }
+        self.json_on_writes_settled(persisted, cx);
+    }
+
     fn reconcile_from_persisted(&mut self, persisted: AppSettings, cx: &mut Context<Self>) {
         self.theme_apply_checks.next();
         self.s = persisted;
+        self.json.abort_pending_on_reconcile(&self.s);
         self.keymap = Keymap::from_overrides(&self.s.keybindings);
         self.kb_base = self.s.keybindings.clone();
         self.key_edit = KeyEdit::Idle;
@@ -2375,6 +2489,7 @@ impl SettingsDialog {
         self.flush(cx);
         self.s.theme_id = id.clone();
         let seq = self.writes.begin();
+        self.resync_gen += 1;
         let theme_tok = self.theme_apply_checks.next();
         let id2 = id.clone();
         with_store(
@@ -2474,21 +2589,34 @@ impl SettingsDialog {
         with_store(
             cx,
             move |svc| {
-                let t = import_theme_file(&path)?;
+                let themes = import_themes_file(&path)?;
                 svc.store()
-                    .create_theme(t)
+                    .create_themes(themes)
                     .map_err(|e| crate::app::describe_store_error(&e))
             },
             |this, r, cx| match r {
-                Some(Ok(t)) => {
-                    this.themes_msg = Some((true, format!("Imported \"{}\".", t.name)));
-                    this.preview_theme(t.id.clone(), cx);
+                Some(Ok(themes)) if !themes.is_empty() => {
+                    let first = &themes[0];
+                    let shown = crate::ui::display::display_text(&first.name, 80);
+                    let (msg, toast) = if themes.len() == 1 {
+                        (
+                            format!("Imported \"{shown}\"."),
+                            format!("Theme \"{shown}\" imported"),
+                        )
+                    } else {
+                        (
+                            format!("Imported {} themes (showing \"{shown}\").", themes.len()),
+                            format!("Imported {} themes", themes.len()),
+                        )
+                    };
+                    this.themes_msg = Some((true, msg));
+                    this.preview_theme(first.id.clone(), cx);
                     cx.emit(AppRequest::ThemesChanged);
-                    this.toast(
-                        ToastLevel::Success,
-                        format!("Theme \"{}\" imported", t.name),
-                        cx,
-                    );
+                    this.toast(ToastLevel::Success, toast, cx);
+                    cx.notify();
+                }
+                Some(Ok(_)) => {
+                    this.themes_msg = Some((false, "No themes were found in that file.".into()));
                     cx.notify();
                 }
                 Some(Err(e)) => {
@@ -2744,6 +2872,7 @@ impl SettingsDialog {
                     if !d.theme_op.begin() {
                         return;
                     }
+                    let deleted_id = id.clone();
                     with_store(
                         cx,
                         move |svc| {
@@ -2752,12 +2881,9 @@ impl SettingsDialog {
                                 .map(|_| String::new())
                                 .map_err(|e| crate::app::describe_store_error(&e))
                         },
-                        |this, r, cx| {
+                        move |this, r, cx| {
                             if matches!(r, Some(Ok(_))) {
-                                this.preview_theme(
-                                    nekoterm_store::theme::DEFAULT_DARK_ID.to_string(),
-                                    cx,
-                                );
+                                this.on_theme_deleted(&deleted_id, cx);
                             }
                             this.theme_op_done(r, "Theme deleted.", false, cx)
                         },
@@ -2765,6 +2891,23 @@ impl SettingsDialog {
                 });
             }),
         })));
+    }
+
+    fn on_theme_deleted(&mut self, deleted_id: &str, cx: &mut Context<Self>) {
+        if self.s.theme_id == deleted_id {
+            let deleted_for_store = deleted_id.to_string();
+            self.queue(
+                "theme_id",
+                move |s| {
+                    if s.theme_id == deleted_for_store {
+                        s.theme_id = nekoterm_store::theme::DEFAULT_DARK_ID.to_string();
+                    }
+                },
+                cx,
+            );
+            self.flush(cx);
+        }
+        self.preview_theme(nekoterm_store::theme::DEFAULT_DARK_ID.to_string(), cx);
     }
 
     fn theme_op_done(
@@ -2953,22 +3096,47 @@ impl SettingsDialog {
 
     fn replace_conflict(&mut self, cx: &mut Context<Self>) {
         if let KeyEdit::Conflict(c) = std::mem::take(&mut self.key_edit) {
-            if let Err(e) = self.keymap.unbind(&c.other) {
+            let mut staged = self.keymap.clone();
+            if let Err(e) = staged.unbind(&c.other) {
                 // The other action must keep its shortcut (settings, palette): keep the old binding.
                 self.key_msg = Some(e.to_string());
                 cx.notify();
                 return;
             }
             let action_title = self.action_title(&c.action);
-            let other_title = self.action_title(&c.other);
-            match self.keymap.rebind_confirmed(&c.action, &c.chord) {
-                Ok(_) => {
-                    self.key_msg = Some(format!(
-                        "\"{action_title}\" now uses it; \"{other_title}\" is unbound."
-                    ));
-                    self.persist_keymap(Some((&c.action, &c.chord)), cx);
+            let mut unbound_actions = std::collections::HashSet::from([c.other.clone()]);
+            let mut unbound_titles = vec![self.action_title(&c.other)];
+            loop {
+                match staged.rebind_confirmed(&c.action, &c.chord) {
+                    Ok(_) => {
+                        self.keymap = staged;
+                        let unbound_msg = unbound_titles
+                            .into_iter()
+                            .map(|t| format!("\"{t}\""))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        self.key_msg = Some(format!(
+                            "\"{action_title}\" now uses it; {unbound_msg} is unbound."
+                        ));
+                        self.persist_keymap(Some((&c.action, &c.chord)), cx);
+                        break;
+                    }
+                    Err(BindError::Conflict(next_other)) => {
+                        if !unbound_actions.insert(next_other.clone()) {
+                            self.key_msg = Some(BindError::Conflict(next_other).to_string());
+                            break;
+                        }
+                        if let Err(e) = staged.unbind(&next_other) {
+                            self.key_msg = Some(e.to_string());
+                            break;
+                        }
+                        unbound_titles.push(self.action_title(&next_other));
+                    }
+                    Err(e) => {
+                        self.key_msg = Some(e.to_string());
+                        break;
+                    }
                 }
-                Err(e) => self.key_msg = Some(e.to_string()),
             }
         }
         cx.notify();
@@ -3091,9 +3259,41 @@ impl SettingsDialog {
         ))
     }
 
+    fn set_toolbar_position(
+        &mut self,
+        position: nekoterm_store::toolbar::ToolbarPosition,
+        cx: &mut Context<Self>,
+    ) {
+        self.queue(
+            "toolbar.position",
+            move |s| {
+                let mut c = nekoterm_store::toolbar::load_from_settings(s);
+                c.position = position;
+                nekoterm_store::toolbar::save_to_settings(s, &c);
+            },
+            cx,
+        );
+    }
+
+    fn set_toolbar_label_mode(
+        &mut self,
+        label_mode: nekoterm_store::toolbar::ToolbarLabelMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.queue(
+            "toolbar.label_mode",
+            move |s| {
+                let mut c = nekoterm_store::toolbar::load_from_settings(s);
+                c.label_mode = label_mode;
+                nekoterm_store::toolbar::save_to_settings(s, &c);
+            },
+            cx,
+        );
+    }
+
     fn toolbar_row(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         use nekoterm_store::toolbar::{
-            SETTING_KEY, ToolbarLabelMode, ToolbarPosition, load_from_settings, save_to_settings,
+            SETTING_KEY, ToolbarLabelMode, ToolbarPosition, load_from_settings,
         };
         let cfg = load_from_settings(&self.s);
         let pos_segs = vec![
@@ -3103,15 +3303,7 @@ impl SettingsDialog {
                 cfg.position == ToolbarPosition::Hidden,
                 p,
                 cx.listener(|this, _e, _w, cx| {
-                    this.queue(
-                        SETTING_KEY,
-                        |s| {
-                            let mut c = load_from_settings(s);
-                            c.position = ToolbarPosition::Hidden;
-                            save_to_settings(s, &c);
-                        },
-                        cx,
-                    );
+                    this.set_toolbar_position(ToolbarPosition::Hidden, cx);
                 }),
             ),
             segment(
@@ -3120,15 +3312,7 @@ impl SettingsDialog {
                 cfg.position == ToolbarPosition::Top,
                 p,
                 cx.listener(|this, _e, _w, cx| {
-                    this.queue(
-                        SETTING_KEY,
-                        |s| {
-                            let mut c = load_from_settings(s);
-                            c.position = ToolbarPosition::Top;
-                            save_to_settings(s, &c);
-                        },
-                        cx,
-                    );
+                    this.set_toolbar_position(ToolbarPosition::Top, cx);
                 }),
             ),
         ];
@@ -3139,15 +3323,7 @@ impl SettingsDialog {
                 cfg.label_mode == ToolbarLabelMode::Icons,
                 p,
                 cx.listener(|this, _e, _w, cx| {
-                    this.queue(
-                        SETTING_KEY,
-                        |s| {
-                            let mut c = load_from_settings(s);
-                            c.label_mode = ToolbarLabelMode::Icons;
-                            save_to_settings(s, &c);
-                        },
-                        cx,
-                    );
+                    this.set_toolbar_label_mode(ToolbarLabelMode::Icons, cx);
                 }),
             ),
             segment(
@@ -3156,15 +3332,7 @@ impl SettingsDialog {
                 cfg.label_mode == ToolbarLabelMode::IconsAndLabels,
                 p,
                 cx.listener(|this, _e, _w, cx| {
-                    this.queue(
-                        SETTING_KEY,
-                        |s| {
-                            let mut c = load_from_settings(s);
-                            c.label_mode = ToolbarLabelMode::IconsAndLabels;
-                            save_to_settings(s, &c);
-                        },
-                        cx,
-                    );
+                    this.set_toolbar_label_mode(ToolbarLabelMode::IconsAndLabels, cx);
                 }),
             ),
             segment(
@@ -3173,15 +3341,7 @@ impl SettingsDialog {
                 cfg.label_mode == ToolbarLabelMode::Labels,
                 p,
                 cx.listener(|this, _e, _w, cx| {
-                    this.queue(
-                        SETTING_KEY,
-                        |s| {
-                            let mut c = load_from_settings(s);
-                            c.label_mode = ToolbarLabelMode::Labels;
-                            save_to_settings(s, &c);
-                        },
-                        cx,
-                    );
+                    this.set_toolbar_label_mode(ToolbarLabelMode::Labels, cx);
                 }),
             ),
         ];
@@ -5211,7 +5371,13 @@ impl SettingsDialog {
                 );
             list = list.child(crate::ui::widgets::focus_ring_edge(row, p));
         }
-        let shown = themes.iter().find(|t| t.id == self.pick.chosen()).cloned();
+        let shown = (!themes.is_empty())
+            .then(|| crate::appearance::find_theme(&themes, self.pick.chosen()).clone());
+        if let Some(ref t) = shown
+            && t.id != self.pick.chosen()
+        {
+            self.pick.follow(&t.id);
+        }
         self.te_sync(shown.as_ref(), cx);
         let cur = shown.map(|t| self.te_shown(t));
         let mut right = div().flex().flex_col().flex_1().min_w(px(0.0)).gap(px(8.0));
@@ -5315,32 +5481,6 @@ impl SettingsDialog {
                 right = right.child(editor);
             }
             right = right
-                .child(section_title("Import", p))
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(6.0))
-                        .child(div().flex_1().child(self.import_path.clone()))
-                        .child(button(
-                            "theme-browse",
-                            "Browse...",
-                            ButtonKind::Secondary,
-                            true,
-                            p,
-                            cx.listener(|this, _e, _w, cx| this.browse_import(cx)),
-                        ))
-                        .child(button(
-                            "theme-import",
-                            "Import",
-                            ButtonKind::Secondary,
-                            true,
-                            p,
-                            cx.listener(|this, _e, _w, cx| {
-                                let p = this.import_path.read(cx).text().trim().to_string();
-                                this.import_from(p.into(), cx);
-                            }),
-                        )),
-                )
                 .child(section_title("Export the selected theme", p))
                 .child(
                     div()
@@ -5370,6 +5510,31 @@ impl SettingsDialog {
                         )),
                 );
         }
+        right = right.child(section_title("Import", p)).child(
+            div()
+                .flex()
+                .gap(px(6.0))
+                .child(div().flex_1().child(self.import_path.clone()))
+                .child(button(
+                    "theme-browse",
+                    "Browse...",
+                    ButtonKind::Secondary,
+                    true,
+                    p,
+                    cx.listener(|this, _e, _w, cx| this.browse_import(cx)),
+                ))
+                .child(button(
+                    "theme-import",
+                    "Import",
+                    ButtonKind::Secondary,
+                    true,
+                    p,
+                    cx.listener(|this, _e, _w, cx| {
+                        let p = this.import_path.read(cx).text().trim().to_string();
+                        this.import_from(p.into(), cx);
+                    }),
+                )),
+        );
         if let Some((ok, m)) = &self.themes_msg {
             right = right.child(message(m.clone(), if *ok { p.ok } else { p.danger }));
         }
@@ -6468,6 +6633,100 @@ mod tests {
     }
 
     #[test]
+    fn competitor_themes_import_from_wt_tabby_and_electerm() {
+        assert_eq!(
+            theme_import_kind(Path::new("config.yaml"), b""),
+            ImportKind::Yaml
+        );
+        assert_eq!(
+            theme_import_kind(Path::new("config.yml"), b""),
+            ImportKind::Yaml
+        );
+
+        let wt = r##"{
+            // JSONC comment
+            "schemes": [
+                {
+                    "name": "WT One",
+                    "foreground": "#eeeeee", "background": "#101010",
+                    "black": "#000000", "red": "#cc0000", "green": "#00cc00", "yellow": "#cccc00",
+                    "blue": "#0000cc", "purple": "#9900cc", "cyan": "#00cccc", "white": "#cccccc",
+                    "brightBlack": "#555555", "brightRed": "#ff5555", "brightGreen": "#55ff55",
+                    "brightYellow": "#ffff55", "brightBlue": "#5555ff", "brightPurple": "#dd55ff",
+                    "brightCyan": "#55ffff", "brightWhite": "#ffffff",
+                },
+                {
+                    "name": "WT Two",
+                    "foreground": "#111111", "background": "#f8f8f8",
+                    "black": "#000000", "red": "#aa0000", "green": "#00aa00", "yellow": "#aa6600",
+                    "blue": "#0000aa", "purple": "#8800aa", "cyan": "#0088aa", "white": "#aaaaaa",
+                    "brightBlack": "#444444", "brightRed": "#ee4444", "brightGreen": "#44ee44",
+                    "brightYellow": "#eeee44", "brightBlue": "#4444ee", "brightPurple": "#cc44ee",
+                    "brightCyan": "#44eeee", "brightWhite": "#ffffff",
+                },
+            ]
+        }"##;
+        let wt_list = parse_themes_bytes(Path::new("settings.json"), wt.as_bytes()).expect("wt");
+        assert_eq!(wt_list.len(), 2);
+        assert!(wt_list.iter().all(|t| t.id.is_empty()));
+        assert_eq!(wt_list[0].ansi[5], Color::hex(0x9900cc));
+        assert_eq!(wt_list[0].ansi[13], Color::hex(0xdd55ff));
+
+        let tabby = "terminal:\n  colorScheme:\n    name: Tabby Solo\n    foreground: '#f8f8f2'\n    background: '#282a36'\n    colors: ['#000000','#ff5555','#50fa7b','#f1fa8c','#bd93f9','#ff79c6','#8be9fd','#f8f8f2','#6272a4','#ff6e6e','#69ff94','#ffffa5','#d6acff','#ff92df','#a4ffff','#ffffff']\n";
+        let tabby_list =
+            parse_themes_bytes(Path::new("config.yaml"), tabby.as_bytes()).expect("tabby");
+        assert_eq!(tabby_list.len(), 1);
+        assert_eq!(tabby_list[0].name, "Tabby Solo");
+        assert!(tabby_list[0].id.is_empty());
+
+        let electerm = r##"{"name":"El Single","themeConfig":{"foreground":"#eee","background":"#222","black":"#000","red":"#a00","green":"#0a0","yellow":"#aa0","blue":"#00a","magenta":"#a0a","cyan":"#0aa","white":"#aaa","brightBlack":"#555","brightRed":"#f55","brightGreen":"#5f5","brightYellow":"#ff5","brightBlue":"#55f","brightMagenta":"#f5f","brightCyan":"#5ff","brightWhite":"#fff"}}"##;
+        let el_list =
+            parse_themes_bytes(Path::new("theme.json"), electerm.as_bytes()).expect("electerm");
+        assert_eq!(el_list.len(), 1);
+        assert_eq!(el_list[0].name, "El Single");
+        assert!(el_list[0].id.is_empty());
+
+        // Hostless UTF-16LE PuTTY Default Settings theme .reg imports cleanly, and a .reg without
+        // custom colours reports the PuTTY error instead of "the file is not text".
+        assert_eq!(
+            theme_import_kind(Path::new("dracula.reg"), b""),
+            ImportKind::Reg
+        );
+        let reg = "Windows Registry Editor Version 5.00\r\n\r\n\
+            [HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\Default%20Settings]\r\n\
+            \"Colour0\"=\"248,248,242\"\r\n\"Colour1\"=\"255,255,255\"\r\n\
+            \"Colour2\"=\"40,42,54\"\r\n\"Colour3\"=\"68,71,90\"\r\n\
+            \"Colour4\"=\"40,42,54\"\r\n\"Colour5\"=\"248,248,242\"\r\n\
+            \"Colour6\"=\"33,34,44\"\r\n\"Colour7\"=\"98,114,164\"\r\n\
+            \"Colour8\"=\"255,85,85\"\r\n\"Colour9\"=\"255,110,110\"\r\n\
+            \"Colour10\"=\"80,250,123\"\r\n\"Colour11\"=\"105,255,148\"\r\n\
+            \"Colour12\"=\"241,250,140\"\r\n\"Colour13\"=\"255,255,165\"\r\n\
+            \"Colour14\"=\"189,147,249\"\r\n\"Colour15\"=\"214,172,255\"\r\n\
+            \"Colour16\"=\"255,121,198\"\r\n\"Colour17\"=\"255,146,223\"\r\n\
+            \"Colour18\"=\"139,233,253\"\r\n\"Colour19\"=\"164,255,255\"\r\n\
+            \"Colour20\"=\"248,248,242\"\r\n\"Colour21\"=\"255,255,255\"\r\n";
+        let mut reg_utf16 = vec![0xFF, 0xFE];
+        for u in reg.encode_utf16() {
+            reg_utf16.extend_from_slice(&u.to_le_bytes());
+        }
+        let reg_list = parse_themes_bytes(Path::new("dracula.reg"), &reg_utf16).expect("putty reg");
+        assert_eq!(reg_list.len(), 1);
+        assert!(reg_list[0].id.is_empty());
+
+        let empty_reg = "Windows Registry Editor Version 5.00\r\n\r\n\
+            [HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\Plain]\r\n\"HostName\"=\"h\"\r\n";
+        let mut empty_utf16 = vec![0xFF, 0xFE];
+        for u in empty_reg.encode_utf16() {
+            empty_utf16.extend_from_slice(&u.to_le_bytes());
+        }
+        let reg_err = parse_themes_bytes(Path::new("plain.reg"), &empty_utf16).unwrap_err();
+        assert!(
+            reg_err.contains("no custom PuTTY colour schemes"),
+            "{reg_err}"
+        );
+    }
+
+    #[test]
     fn itermcolors_fixture_imports() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../nekoterm-store/tests/fixtures");
@@ -6781,5 +7040,287 @@ mod merge_tests {
             .insert("open_bookmark:id=ext".into(), "ctrl-alt-k".into());
         super::clear_all_keybindings(&mut s);
         assert!(s.keybindings.is_empty());
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn toolbar_position_and_label_mode_queued_together_both_persist(cx: &mut gpui::TestAppContext) {
+        use super::{SettingsDialog, SettingsSection};
+        use gpui::{VisualTestContext, px, size};
+        use nekoterm_store::toolbar::{ToolbarLabelMode, ToolbarPosition, load_from_settings};
+
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let svc = crate::app::Services::new(store);
+        cx.update(|app| app.set_global(svc.clone()));
+
+        let (dialog, cx): (_, &mut VisualTestContext) = cx
+            .add_window_view(|window, cx| SettingsDialog::new(SettingsSection::Window, window, cx));
+        cx.simulate_resize(size(px(1000.0), px(640.0)));
+        cx.run_until_parked();
+
+        dialog.update(cx, |d, cx| {
+            d.set_toolbar_position(ToolbarPosition::Top, cx);
+            d.set_toolbar_label_mode(ToolbarLabelMode::Labels, cx);
+            assert!(d.pending.contains_key("toolbar.position"));
+            assert!(d.pending.contains_key("toolbar.label_mode"));
+            d.flush(cx);
+        });
+        cx.run_until_parked();
+
+        let saved = svc.store().settings().unwrap();
+        let cfg = load_from_settings(&saved);
+        assert_eq!(cfg.position, ToolbarPosition::Top);
+        assert_eq!(cfg.label_mode, ToolbarLabelMode::Labels);
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn replace_conflict_is_atomic_on_essential_second_conflict_and_multiway_non_essential(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::{KeyEdit, PendingConflict, SettingsDialog, SettingsSection};
+        use crate::actions::{Action, Keymap};
+        use gpui::{VisualTestContext, px, size};
+
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let svc = crate::app::Services::new(store);
+        cx.update(|app| app.set_global(svc));
+
+        let (dialog, cx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
+            SettingsDialog::new(SettingsSection::Keybindings, window, cx)
+        });
+        cx.simulate_resize(size(px(1000.0), px(640.0)));
+        cx.run_until_parked();
+
+        // Case 1: two-way conflict where the second conflicting action is essential (Settings) -> must NOT unbind first action!
+        dialog.update(cx, |d, cx| {
+            let essential_chord = Keymap::from_overrides(&BTreeMap::new())
+                .chords(&Action::Settings)
+                .first()
+                .expect("Settings default chord")
+                .to_string_canonical();
+            let mut overrides = BTreeMap::new();
+            overrides.insert(Action::ToggleSidebar.text(), essential_chord.clone());
+            d.keymap = Keymap::from_overrides(&overrides);
+            let before = d.keymap.overrides();
+            d.key_edit = KeyEdit::Conflict(PendingConflict {
+                action: Action::CloseTab,
+                chord: essential_chord,
+                other: Action::ToggleSidebar,
+            });
+            d.replace_conflict(cx);
+            assert_eq!(
+                d.keymap.overrides(),
+                before,
+                "failing on second essential conflict must leave self.keymap completely untouched"
+            );
+            assert!(d.key_msg.is_some());
+        });
+
+        // Case 2: two-way conflict where both conflicting actions are non-essential -> both unbound atomically!
+        dialog.update(cx, |d, cx| {
+            let mut overrides = BTreeMap::new();
+            overrides.insert(Action::ToggleSidebar.text(), "alt-7".into());
+            overrides.insert(Action::FocusSidebar.text(), "alt-7".into());
+            d.keymap = Keymap::from_overrides(&overrides);
+            d.key_edit = KeyEdit::Conflict(PendingConflict {
+                action: Action::FocusSearch,
+                chord: "alt-7".into(),
+                other: Action::ToggleSidebar,
+            });
+            d.replace_conflict(cx);
+            assert!(d.keymap.chords(&Action::ToggleSidebar).is_empty());
+            assert!(d.keymap.chords(&Action::FocusSidebar).is_empty());
+            assert_eq!(d.keymap.chords(&Action::FocusSearch).len(), 1);
+        });
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn deleting_active_theme_resets_saved_theme_id_and_render_themes_never_blanks(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::{SettingsDialog, SettingsSection};
+        use gpui::{VisualTestContext, px, size};
+        use nekoterm_store::theme::{DEFAULT_DARK_ID, builtin_themes};
+
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let custom = store
+            .duplicate_theme(DEFAULT_DARK_ID, "Custom Active")
+            .unwrap();
+        store
+            .update_settings(|s| s.theme_id = custom.id.clone())
+            .unwrap();
+        let all_themes = store.list_themes().unwrap();
+        let saved = store.settings().unwrap();
+        let svc = crate::app::Services::new(store);
+        cx.update(|app| {
+            app.set_global(svc.clone());
+            app.set_global(crate::app::SettingsGlobal(std::sync::Arc::new(saved)));
+            app.set_global(crate::app::ThemesGlobal(std::sync::Arc::new(all_themes)));
+        });
+
+        let (dialog, cx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
+            SettingsDialog::new(SettingsSection::Appearance, window, cx)
+        });
+        cx.simulate_resize(size(px(1000.0), px(640.0)));
+        cx.run_until_parked();
+
+        // Simulate deleting the active custom theme from ThemesGlobal before pick updates:
+        // render_themes must fall back via find_theme and follow the fallback id.
+        cx.update(|_, app| {
+            app.set_global(crate::app::ThemesGlobal(std::sync::Arc::new(
+                builtin_themes(),
+            )));
+        });
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        dialog.read_with(cx, |d, _| {
+            assert_eq!(d.pick.chosen(), DEFAULT_DARK_ID);
+        });
+
+        // Also verify delete_selected's callback resets active s.theme_id in store to DEFAULT_DARK_ID.
+        let custom2 = svc
+            .store()
+            .duplicate_theme(DEFAULT_DARK_ID, "Custom Active 2")
+            .unwrap();
+        svc.store()
+            .update_settings(|s| s.theme_id = custom2.id.clone())
+            .unwrap();
+        dialog.update(cx, |d, cx| {
+            d.s.theme_id = custom2.id.clone();
+            d.on_theme_deleted(&custom2.id, cx);
+            assert_eq!(d.s.theme_id, DEFAULT_DARK_ID);
+            assert_eq!(d.pick.chosen(), DEFAULT_DARK_ID);
+        });
+        cx.run_until_parked();
+        assert_eq!(svc.store().settings().unwrap().theme_id, DEFAULT_DARK_ID);
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn deferred_resync_completes_before_json_on_writes_settled_exports_settings(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::{SettingsDialog, SettingsSection};
+        use gpui::{VisualTestContext, px, size};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let svc = crate::app::Services::new(store);
+        cx.update(|app| app.set_global(svc.clone()));
+
+        let (dialog, cx): (_, &mut VisualTestContext) = cx
+            .add_window_view(|window, cx| SettingsDialog::new(SettingsSection::Window, window, cx));
+        cx.simulate_resize(size(px(1000.0), px(640.0)));
+        cx.run_until_parked();
+
+        let settled: Rc<RefCell<Vec<(bool, nekoterm_store::settings::AppSettings)>>> =
+            Rc::new(RefCell::new(Vec::new()));
+        let settled_hook = settled.clone();
+
+        // Case 1: Write settles while resync_deferred is true. Store already holds newer
+        // scrollback_lines = 4242 written elsewhere. json_on_writes_settled must NOT run
+        // synchronously with stale pre-resync self.s; it must run after apply_resync with 4242.
+        let stale_saved = svc.store().settings().unwrap();
+        assert_ne!(stale_saved.scrollback_lines, 4242);
+        svc.store()
+            .update_settings(|s| s.scrollback_lines = 4242)
+            .unwrap();
+
+        dialog.update(cx, |d, cx| {
+            d.test_json_settle = Some(settled_hook);
+            let seq = d.writes.begin();
+            d.sync_resync(cx);
+            assert!(d.resync_deferred);
+            d.finish_tracked_write(seq, false, Some(stale_saved.clone()), cx);
+        });
+        assert!(
+            settled.borrow().is_empty(),
+            "json_on_writes_settled must wait for deferred resync_from_store before exporting"
+        );
+        cx.run_until_parked();
+        {
+            let calls = settled.borrow();
+            assert_eq!(
+                calls.len(),
+                1,
+                "expected exactly one settled call: {calls:?}"
+            );
+            assert!(calls[0].0, "resynced settle must pass persisted=true");
+            assert_eq!(
+                calls[0].1.scrollback_lines, 4242,
+                "exported settings must reflect resynced store state, not stale pre-resync self.s"
+            );
+            let exported = nekoterm_store::settings_json::export(&calls[0].1);
+            assert!(
+                exported.contains("\"scrollback_lines\": 4242"),
+                "{exported}"
+            );
+        }
+        settled.borrow_mut().clear();
+
+        // Case 2: Superseded resync (a second sync_resync bumps resync_gen while the first
+        // deferred resync is in flight) must still settle once with the newest store state.
+        svc.store()
+            .update_settings(|s| s.scrollback_lines = 7777)
+            .unwrap();
+        dialog.update(cx, |d, cx| {
+            let seq = d.writes.begin();
+            d.sync_resync(cx);
+            d.finish_tracked_write(seq, false, Some(stale_saved.clone()), cx);
+            // Supersede the in-flight resync_from_store with a newer one.
+            d.sync_resync(cx);
+        });
+        cx.run_until_parked();
+        {
+            let calls = settled.borrow();
+            assert_eq!(calls.len(), 1, "superseded resync must settle exactly once");
+            assert!(calls[0].0);
+            assert_eq!(calls[0].1.scrollback_lines, 7777);
+        }
+        settled.borrow_mut().clear();
+
+        // Case 3: Normal settle with resync_deferred == false settles immediately.
+        let mut immediate_saved = svc.store().settings().unwrap();
+        immediate_saved.scrollback_lines = 8888;
+        dialog.update(cx, |d, cx| {
+            let seq = d.writes.begin();
+            assert!(!d.resync_deferred);
+            d.finish_tracked_write(seq, false, Some(immediate_saved), cx);
+        });
+        {
+            let calls = settled.borrow();
+            assert_eq!(calls.len(), 1);
+            assert!(calls[0].0);
+            assert_eq!(calls[0].1.scrollback_lines, 8888);
+        }
+        settled.borrow_mut().clear();
+
+        // Case 4: Resync failure (Services unavailable) settles with persisted=false so
+        // pending_open is never stranded.
+        cx.update(|_, app| {
+            app.remove_global::<crate::app::Services>();
+        });
+        dialog.update(cx, |d, cx| {
+            let seq = d.writes.begin();
+            d.sync_resync(cx);
+            d.finish_tracked_write(seq, false, Some(stale_saved), cx);
+        });
+        cx.run_until_parked();
+        {
+            let calls = settled.borrow();
+            assert_eq!(
+                calls.len(),
+                1,
+                "failed resync must still settle pending_open"
+            );
+            assert!(
+                !calls[0].0,
+                "failed resync must settle with persisted=false"
+            );
+        }
     }
 }

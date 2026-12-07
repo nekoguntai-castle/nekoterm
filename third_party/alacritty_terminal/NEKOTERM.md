@@ -42,6 +42,8 @@ public `Processor::stop_sync` and `sync_bytes_count` (see `feed` in
 
 Each marked "NekoTerm patch":
 
+- `alt_screen_epoch()`: monotonic counter incremented on every `swap_alt()` so fast
+  exit+re-entry of the alternate screen within a single batch is observable by graphics sync.
 - `push_keyboard_mode()`: pops `self.keyboard_mode_stack.remove(0)` instead of upstream's
   `self.title_stack.remove(0)` when the stack reaches `KEYBOARD_MODE_STACK_MAX_DEPTH`, preventing a
   remote panic when >4096 keyboard mode pushes occur with an empty title stack.

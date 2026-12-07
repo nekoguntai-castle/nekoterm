@@ -223,16 +223,23 @@ pub fn prepare(
             .map(|h| h.owner.as_str())
             .chain(std::iter::once(bookmark.id.as_str()))
             .collect();
-        let keys = store.vault().list_keys().unwrap_or_default();
-        if !has_stored_secret(&keys, &owners) {
-            return Prepared::Ssh {
-                bookmark: Box::new(bookmark),
-                plan: Box::new(plan),
-                saved: SavedSecrets::default(),
-                notes,
-                degraded_secrets: false,
-                trust,
-            };
+        match store.vault().list_keys() {
+            Ok(keys) => {
+                if !has_stored_secret(&keys, &owners) {
+                    return Prepared::Ssh {
+                        bookmark: Box::new(bookmark),
+                        plan: Box::new(plan),
+                        saved: SavedSecrets::default(),
+                        notes,
+                        degraded_secrets: false,
+                        trust,
+                    };
+                }
+            }
+            Err(e) => {
+                state_err = true;
+                notes.push(crate::app::describe_store_error(&e));
+            }
         }
         match secrets.state() {
             Ok(BackendState::Ready) => {}
@@ -247,7 +254,7 @@ pub fn prepare(
                     plan: Box::new(plan),
                     saved: SavedSecrets::default(),
                     notes,
-                    degraded_secrets: false,
+                    degraded_secrets: state_err,
                     trust,
                 };
             }
@@ -348,12 +355,18 @@ fn prepare_remote_desktop(
         }
     };
     if secrets.kind() == BackendKind::Vault {
-        let keys = store.vault().list_keys().unwrap_or_default();
-        if !keys
-            .iter()
-            .any(|k| k.owner == id && k.slot == nekoterm_store::secrets::slots::PASSWORD)
-        {
-            return Prepared::RemoteDesktop(Box::new(plan));
+        match store.vault().list_keys() {
+            Ok(keys) => {
+                if !keys
+                    .iter()
+                    .any(|k| k.owner == id && k.slot == nekoterm_store::secrets::slots::PASSWORD)
+                {
+                    return Prepared::RemoteDesktop(Box::new(plan));
+                }
+            }
+            Err(e) => {
+                plan.notices.push(crate::app::describe_store_error(&e));
+            }
         }
         match secrets.state() {
             Ok(BackendState::Ready) => {}
@@ -949,5 +962,75 @@ mod tests {
             prepare(&svc, "no-such-bookmark", &PlanDefaults::default(), None),
             Prepared::BookmarkNotFound(_)
         ));
+    }
+
+    #[test]
+    fn list_keys_error_records_note_and_marks_degraded_secrets_instead_of_skipping() {
+        let (svc, store) = services_with_vault();
+        let v = weak_vault(&store);
+        v.init("correct horse battery").expect("init");
+        let ssh_b = store
+            .create_bookmark(Bookmark::ssh("web", "web.example.com", "deploy"))
+            .expect("create ssh");
+        let rdp_b = store
+            .create_bookmark(Bookmark::rdp("win", "win.example.com", "alice"))
+            .expect("create rdp");
+
+        store
+            .with_raw_for_tests(|c| c.execute("DROP TABLE vault_secrets", []).map(|_| ()))
+            .expect("drop vault_secrets");
+
+        // When vault is Ready and list_keys fails, SSH must mark degraded_secrets and surface note,
+        // and RDP must record the store error in notices.
+        match prepare(&svc, &ssh_b.id, &PlanDefaults::default(), None) {
+            Prepared::Ssh {
+                degraded_secrets,
+                notes,
+                ..
+            } => {
+                assert!(
+                    degraded_secrets,
+                    "list_keys error must mark degraded_secrets"
+                );
+                assert!(!notes.is_empty(), "list_keys error must record store note");
+            }
+            other => panic!("expected Prepared::Ssh, got {}", other_kind(&other)),
+        }
+        match prepare(&svc, &rdp_b.id, &PlanDefaults::default(), None) {
+            Prepared::RemoteDesktop(plan) => {
+                assert!(
+                    !plan.notices.is_empty(),
+                    "RDP list_keys error must record notice"
+                );
+            }
+            other => panic!(
+                "expected Prepared::RemoteDesktop, got {}",
+                other_kind(&other)
+            ),
+        }
+
+        // When vault is Locked and list_keys fails, we must still prompt to unlock rather than
+        // assuming no secrets exist.
+        v.lock();
+        assert!(matches!(
+            prepare(&svc, &ssh_b.id, &PlanDefaults::default(), None),
+            Prepared::NeedsUnlock { .. }
+        ));
+        assert!(matches!(
+            prepare(&svc, &rdp_b.id, &PlanDefaults::default(), None),
+            Prepared::NeedsUnlock { .. }
+        ));
+    }
+
+    fn other_kind(p: &Prepared) -> &'static str {
+        match p {
+            Prepared::Local { .. } => "Local",
+            Prepared::Stream { .. } => "Stream",
+            Prepared::RemoteDesktop(_) => "RemoteDesktop",
+            Prepared::Ssh { .. } => "Ssh",
+            Prepared::NeedsUnlock { .. } => "NeedsUnlock",
+            Prepared::BookmarkNotFound(_) => "BookmarkNotFound",
+            Prepared::Failed(_) => "Failed",
+        }
     }
 }

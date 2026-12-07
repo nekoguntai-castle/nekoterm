@@ -89,6 +89,7 @@ struct Entry {
     spec: ForwardSpec,
     bound_port: u16,
     state: ForwardState,
+    stopping: bool,
     stats: Arc<Stats>,
     /// Local/dynamic: one accept task per listening address.
     tasks: Vec<JoinHandle<()>>,
@@ -294,6 +295,7 @@ impl ForwardRegistry {
                     remotes.push((r.address.clone(), r.port));
                 }
                 e.state = ForwardState::Stopped;
+                e.stopping = false;
                 if let Some(w) = why {
                     e.stats.fail(w.to_string());
                 }
@@ -370,6 +372,7 @@ impl ForwardRegistry {
             spec,
             bound_port: 0,
             state: ForwardState::Failed,
+            stopping: false,
             stats,
             tasks: Vec::new(),
             remote: None,
@@ -408,6 +411,7 @@ impl ForwardRegistry {
                 .find_map(|e| {
                     let r = e.remote.as_ref()?;
                     (e.state == ForwardState::Active
+                        && !e.stopping
                         && r.port != 0
                         && u32::from(r.port) == port
                         && same_listen_address(&r.address, address))
@@ -574,6 +578,7 @@ impl ForwardRegistry {
                                 spec,
                                 bound_port: port,
                                 state: ForwardState::Active,
+                                stopping: false,
                                 stats,
                                 tasks: Vec::new(),
                                 remote: Some(RemoteBind {
@@ -631,6 +636,7 @@ impl ForwardRegistry {
             spec,
             bound_port: bound,
             state: ForwardState::Active,
+            stopping: false,
             stats,
             tasks,
             remote: None,
@@ -644,22 +650,81 @@ impl ForwardRegistry {
         handle: &Handle<ClientHandler>,
         id: ForwardId,
     ) -> Result<(), SshError> {
-        let entry = lock(&self.inner)
-            .entries
-            .remove(&id)
-            .ok_or_else(|| SshError::Forward(format!("no forward with id {id}")))?;
-        for t in entry.tasks {
-            t.abort();
-        }
-        if let Some(r) = entry.remote
-            && entry.state == ForwardState::Active
-        {
+        self.remove_with(id, |address, port| async move {
             handle
-                .cancel_tcpip_forward(r.address, u32::from(r.port))
+                .cancel_tcpip_forward(address, u32::from(port))
                 .await
-                .map_err(SshError::from)?;
+                .map_err(SshError::from)
+        })
+        .await
+    }
+
+    async fn remove_with<F, Fut>(&self, id: ForwardId, cancel_remote: F) -> Result<(), SshError>
+    where
+        F: FnOnce(String, u16) -> Fut,
+        Fut: std::future::Future<Output = Result<(), SshError>>,
+    {
+        enum Action {
+            Removed(Vec<JoinHandle<()>>),
+            CancelRemote {
+                address: String,
+                port: u16,
+                stats: Arc<Stats>,
+            },
         }
-        Ok(())
+        let action = {
+            let mut g = lock(&self.inner);
+            let entry = g
+                .entries
+                .get_mut(&id)
+                .ok_or_else(|| SshError::Forward(format!("no forward with id {id}")))?;
+            if entry.state == ForwardState::Active
+                && let Some(r) = &entry.remote
+            {
+                // Keep the `-R` entry in `entries` while cancelling on the server so failed or
+                // timed-out RPCs keep the UI entry, port-conflict guard, and shutdown cleanup
+                // intact while rejecting new incoming channels immediately.
+                entry.stopping = true;
+                Action::CancelRemote {
+                    address: r.address.clone(),
+                    port: r.port,
+                    stats: entry.stats.clone(),
+                }
+            } else {
+                let removed = g
+                    .entries
+                    .remove(&id)
+                    .ok_or_else(|| SshError::Forward(format!("no forward with id {id}")))?;
+                Action::Removed(removed.tasks)
+            }
+        };
+        match action {
+            Action::Removed(tasks) => {
+                for t in tasks {
+                    t.abort();
+                }
+                Ok(())
+            }
+            Action::CancelRemote {
+                address,
+                port,
+                stats,
+            } => match cancel_remote(address, port).await {
+                Ok(()) => {
+                    let removed = lock(&self.inner).entries.remove(&id);
+                    if let Some(entry) = removed {
+                        for t in entry.tasks {
+                            t.abort();
+                        }
+                    }
+                    Ok(())
+                }
+                Err(err) => {
+                    stats.fail(err.to_string());
+                    Err(err)
+                }
+            },
+        }
     }
 }
 
@@ -916,6 +981,7 @@ mod tests {
                 },
                 bound_port: 9000,
                 state: ForwardState::Active,
+                stopping: false,
                 stats: Arc::new(Stats::default()),
                 tasks: Vec::new(),
                 remote: Some(RemoteBind {
@@ -940,6 +1006,7 @@ mod tests {
                 },
                 bound_port: 1080,
                 state: ForwardState::Active,
+                stopping: false,
                 stats: Arc::new(Stats::default()),
                 tasks: Vec::new(),
                 remote: None,
@@ -947,5 +1014,104 @@ mod tests {
             .is_none(),
             "insert_active must reject new entries after shutdown"
         );
+    }
+
+    fn insert_test_remote(reg: &ForwardRegistry, port: u16) -> ForwardId {
+        reg.insert_active(Entry {
+            spec: ForwardSpec::Remote {
+                bind_host: None,
+                bind_port: port,
+                dest_host: "127.0.0.1".into(),
+                dest_port: 80,
+            },
+            bound_port: port,
+            state: ForwardState::Active,
+            stopping: false,
+            stats: Arc::new(Stats::default()),
+            tasks: Vec::new(),
+            remote: Some(RemoteBind {
+                address: "localhost".into(),
+                port,
+                dest_host: "127.0.0.1".into(),
+                dest_port: 80,
+            }),
+        })
+        .expect("insert remote")
+    }
+
+    #[tokio::test]
+    async fn remove_remote_keeps_entry_rejects_channels_and_preserves_shutdown_on_cancel_error() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let reg = ForwardRegistry::new();
+            let id = insert_test_remote(&reg, 9001);
+
+            let err = reg
+                .remove_with(id, |_, _| async {
+                    Err(SshError::Forward("cancel timed out".into()))
+                })
+                .await
+                .expect_err("failed cancel must return error");
+            assert!(err.to_string().contains("cancel timed out"));
+
+            // Entry stays visible, active/stopping, with last_error recorded.
+            let listed = reg.list();
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].id, id);
+            assert_eq!(listed[0].state, ForwardState::Active);
+            assert!(
+                listed[0]
+                    .last_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("cancel timed out"))
+            );
+
+            // New incoming remote channels must be rejected once stopping is set.
+            {
+                let g = lock(&reg.inner);
+                let e = g.entries.get(&id).expect("entry retained");
+                assert!(e.stopping);
+            }
+
+            // shutdown_with_remotes still cancels the uncancelled remote bind.
+            let remotes = reg.shutdown_with_remotes();
+            assert_eq!(remotes, vec![("localhost".to_string(), 9001)]);
+            assert_eq!(reg.list()[0].state, ForwardState::Stopped);
+        })
+        .await
+        .expect("timed out");
+    }
+
+    #[tokio::test]
+    async fn remove_remote_stays_present_while_inflight_and_erases_only_after_ok() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let reg = Arc::new(ForwardRegistry::new());
+            let id = insert_test_remote(&reg, 9002);
+
+            let (go_tx, go_rx) = tokio::sync::oneshot::channel::<Result<(), SshError>>();
+            let reg2 = reg.clone();
+            let task = tokio::spawn(async move {
+                reg2.remove_with(id, move |_, _| async move { go_rx.await.unwrap() })
+                    .await
+            });
+
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert_eq!(reg.list().len(), 1, "entry must remain while cancel awaits");
+            assert!(
+                lock(&reg.inner)
+                    .entries
+                    .get(&id)
+                    .is_some_and(|e| e.stopping),
+                "entry must be marked stopping while cancel awaits"
+            );
+
+            let _ = go_tx.send(Ok(()));
+            task.await.unwrap().expect("cancel ok");
+            assert!(
+                reg.list().is_empty(),
+                "entry removed only after cancel succeeds"
+            );
+        })
+        .await
+        .expect("timed out");
     }
 }
