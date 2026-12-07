@@ -170,6 +170,17 @@ pub struct Shared {
     notifications: Mutex<crate::notifications::NotificationQueue>,
     /// Deduplicates background tab-switch scrollback compaction tasks.
     pub compacting: AtomicBool,
+    /// When true, `shell_event` immediately captures bounded OSC 133 command marks/outputs into
+    /// `fleet_marks` and wakes the UI (zero polling when off).
+    pub fleet_capture_armed: AtomicBool,
+    /// Strictly monotonic mirror of `ShellState::last_started_seq()`.
+    pub command_started_seq: AtomicU64,
+    /// Atomic mirror of `ShellState::integration_seen()`.
+    pub integration_seen: AtomicBool,
+    /// Atomic mirror of `ShellState::command_seen()`.
+    pub command_seen: AtomicBool,
+    /// Bounded queue (cap 8) of captured Fleet Diff mark events waiting for `TerminalView::on_wake`.
+    fleet_marks: Mutex<std::collections::VecDeque<crate::ui::fleet_diff::FleetMarkEvent>>,
     /// Simulated clock advance for resize-quiet tests so they do not sleep for wall time.
     #[cfg(test)]
     test_clock_advance_ns: AtomicU64,
@@ -234,9 +245,45 @@ impl Shared {
             clipboard: Mutex::new(Default::default()),
             notifications: Mutex::new(Default::default()),
             compacting: AtomicBool::new(false),
+            fleet_capture_armed: AtomicBool::new(false),
+            command_started_seq: AtomicU64::new(0),
+            integration_seen: AtomicBool::new(false),
+            command_seen: AtomicBool::new(false),
+            fleet_marks: Mutex::new(std::collections::VecDeque::new()),
             #[cfg(test)]
             test_clock_advance_ns: AtomicU64::new(0),
         }
+    }
+
+    /// Arm or disarm zero-polling Fleet Diff capture. Disarming immediately drops any queued marks.
+    pub fn set_fleet_capture_armed(&self, armed: bool) {
+        self.fleet_capture_armed.store(armed, Ordering::SeqCst);
+        if !armed {
+            lock(&self.fleet_marks).clear();
+        }
+    }
+
+    /// Drain any Fleet Diff mark events captured on the parser thread.
+    pub fn take_fleet_marks(&self) -> Vec<crate::ui::fleet_diff::FleetMarkEvent> {
+        lock(&self.fleet_marks).drain(..).collect()
+    }
+
+    /// Lock-free snapshot of `(command_started_seq, integration_seen, command_seen)`.
+    pub fn fleet_snapshot_meta(&self) -> (u64, bool, bool) {
+        (
+            self.command_started_seq.load(Ordering::Acquire),
+            self.integration_seen.load(Ordering::Acquire),
+            self.command_seen.load(Ordering::Acquire),
+        )
+    }
+
+    fn push_fleet_mark(&self, ev: crate::ui::fleet_diff::FleetMarkEvent) {
+        const MAX_FLEET_MARKS: usize = 8;
+        let mut q = lock(&self.fleet_marks);
+        while q.len() >= MAX_FLEET_MARKS {
+            q.pop_front();
+        }
+        q.push_back(ev);
     }
 
     pub fn push_clipboard(&self, text: String) {
@@ -559,11 +606,85 @@ impl Shared {
                 }
             }
             ShellEvent::Mark { kind, exit } => {
-                use nekoterm_core::shell_integration::marks::MarkKind;
+                use nekoterm_core::shell_integration::marks::{MarkKind, MarkTransition};
                 if matches!(kind, MarkKind::PromptStart | MarkKind::CommandStart) {
                     self.prompt_mark.store(true, Ordering::SeqCst);
                 }
-                lock(&self.shell).mark(term, kind, exit)
+                self.integration_seen.store(true, Ordering::Release);
+                if kind == MarkKind::OutputStart {
+                    self.command_seen.store(true, Ordering::Release);
+                }
+                let armed = self.fleet_capture_armed.load(Ordering::Acquire);
+                let mut st = lock(&self.shell);
+                let transition = st.mark_with_transition(term, kind, exit);
+                self.command_started_seq
+                    .store(st.last_started_seq(), Ordering::Release);
+                if armed {
+                    let hidden = self.gate.is_hidden(&self.facts(session));
+                    let fleet_ev = match transition {
+                        MarkTransition::CommandStarted { command_seq } => {
+                            let command = if hidden {
+                                None
+                            } else {
+                                st.command_for_seq(command_seq)
+                            };
+                            Some(crate::ui::fleet_diff::FleetMarkEvent::CommandStarted {
+                                command_seq,
+                                command,
+                                hidden,
+                                timestamp_ms: crate::stats::now_ns() / 1_000_000,
+                            })
+                        }
+                        MarkTransition::CommandFinished {
+                            command_seq,
+                            exit,
+                            duration,
+                        } => {
+                            let duration_ms = duration.map(|d| d.as_millis() as u64);
+                            if hidden {
+                                // Defense in depth: NEVER read grid cells when input is hidden.
+                                Some(crate::ui::fleet_diff::FleetMarkEvent::CommandFinished {
+                                    command_seq,
+                                    exit_code: exit,
+                                    duration_ms,
+                                    output: None,
+                                    truncated: false,
+                                    hidden: true,
+                                })
+                            } else {
+                                let (output, truncated) = match st.output_text_for_seq(
+                                    term,
+                                    command_seq,
+                                    crate::ui::fleet_diff::MAX_OUTPUT_BYTES,
+                                    crate::ui::fleet_diff::MAX_OUTPUT_LINES,
+                                ) {
+                                    Some((text, trunc)) => (Some(text), trunc),
+                                    None => (None, false),
+                                };
+                                Some(crate::ui::fleet_diff::FleetMarkEvent::CommandFinished {
+                                    command_seq,
+                                    exit_code: exit,
+                                    duration_ms,
+                                    output,
+                                    truncated,
+                                    hidden: false,
+                                })
+                            }
+                        }
+                        MarkTransition::OrphanCommandEnd { exit } => {
+                            Some(crate::ui::fleet_diff::FleetMarkEvent::OrphanCommandEnd {
+                                exit_code: exit,
+                                hidden,
+                            })
+                        }
+                        MarkTransition::None | MarkTransition::PromptStarted => None,
+                    };
+                    drop(st);
+                    if let Some(ev) = fleet_ev {
+                        self.push_fleet_mark(ev);
+                        self.notify.mark();
+                    }
+                }
             }
             ShellEvent::Notification { title, body } => {
                 self.push_notification(title, body);
@@ -3387,5 +3508,116 @@ mod tests {
             lock(&r.term.shared.graphics).placements().is_empty(),
             "resizing in alt-screen must clear both alt-screen and primary placements so stale pre-reflow anchors never survive"
         );
+    }
+
+    #[test]
+    fn fleet_capture_tracks_atomics_and_captures_only_when_armed() {
+        use crate::ui::fleet_diff::FleetMarkEvent;
+        let mut r = rig();
+        // Disarmed by default: atomics update, queue stays empty.
+        r.send("\x1b]133;A\x07$ \x1b]133;B\x07echo one\r\n\x1b]133;C\x07one\r\n\x1b]133;D;0\x07");
+        settle(&mut r);
+        assert_eq!(r.term.shared.fleet_snapshot_meta(), (1, true, true));
+        assert!(r.term.shared.take_fleet_marks().is_empty());
+
+        // Arm capture: next command emits CommandStarted + CommandFinished with bounded output.
+        r.term.shared.set_fleet_capture_armed(true);
+        r.send(
+            "\x1b]133;A\x07$ \x1b]133;B\x07echo two\r\n\x1b]133;C\x07two-line\r\n\x1b]133;D;42\x07",
+        );
+        settle(&mut r);
+        assert_eq!(r.term.shared.fleet_snapshot_meta(), (2, true, true));
+        let marks = r.term.shared.take_fleet_marks();
+        assert_eq!(marks.len(), 2);
+        assert!(matches!(
+            &marks[0],
+            FleetMarkEvent::CommandStarted {
+                command_seq: 2,
+                hidden: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &marks[1],
+            FleetMarkEvent::CommandFinished {
+                command_seq: 2,
+                exit_code: Some(42),
+                output: Some(out),
+                hidden: false,
+                ..
+            } if out == "two-line"
+        ));
+
+        // Queue is bounded at 8 and cleared on disarm.
+        for i in 0..6 {
+            r.send(&format!(
+                "\x1b]133;A\x07$ \x1b]133;B\x07cmd{i}\r\n\x1b]133;C\x07out{i}\r\n\x1b]133;D;0\x07"
+            ));
+        }
+        settle(&mut r);
+        assert!(lock(&r.term.shared.fleet_marks).len() <= 8);
+        r.term.shared.set_fleet_capture_armed(false);
+        assert!(r.term.shared.take_fleet_marks().is_empty());
+    }
+
+    #[test]
+    fn fleet_capture_never_reads_grid_when_input_is_hidden() {
+        use crate::ui::fleet_diff::FleetMarkEvent;
+
+        struct HiddenPtySession;
+        impl Session for HiddenPtySession {
+            fn write(&self, _data: &[u8]) {}
+            fn resize(&self, _cols: u16, _rows: u16) {}
+            fn close(&self) {}
+            fn kind(&self) -> Option<nekoterm_core::stream::SessionKind> {
+                Some(nekoterm_core::stream::SessionKind::Pty)
+            }
+            fn input_hidden(&self) -> Option<bool> {
+                Some(true)
+            }
+        }
+
+        let (out, rx) = channel();
+        let connected = Connected {
+            session: Arc::new(HiddenPtySession),
+            events: Box::new(FakeEvents(rx)),
+        };
+        let (term, mut wake) =
+            Terminal::start(connected, 40, 10, Arc::new(Theme::default())).expect("start");
+        term.shared.set_fleet_capture_armed(true);
+        out.send(SessionEvent::Output(Bytes::from_static(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07supersecret\r\n\x1b]133;C\x07secret-output\r\n\x1b]133;D;0\x07",
+        )))
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while lock(&term.shared.fleet_marks).len() < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = wake.try_recv();
+        let marks = term.shared.take_fleet_marks();
+        assert_eq!(marks.len(), 2);
+        for ev in &marks {
+            match ev {
+                FleetMarkEvent::CommandStarted {
+                    command, hidden, ..
+                } => {
+                    assert!(*hidden, "CommandStarted must mark hidden");
+                    assert!(
+                        command.is_none(),
+                        "hidden CommandStarted must never read command"
+                    );
+                }
+                FleetMarkEvent::CommandFinished { output, hidden, .. } => {
+                    assert!(*hidden, "CommandFinished must mark hidden");
+                    assert!(
+                        output.is_none(),
+                        "hidden CommandFinished must never read grid cells"
+                    );
+                }
+                FleetMarkEvent::OrphanCommandEnd { hidden, .. } => {
+                    assert!(*hidden);
+                }
+            }
+        }
     }
 }
