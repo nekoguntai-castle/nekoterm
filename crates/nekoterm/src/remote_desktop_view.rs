@@ -524,7 +524,7 @@ impl RemoteDesktopView {
     }
 
     fn start_or_prompt_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.plan.is_stale() {
+        if self.plan.password.as_ref().is_some_and(|p| !p.is_live()) {
             self.plan.release_password();
             self.plan.password = None;
         }
@@ -634,6 +634,7 @@ impl RemoteDesktopView {
         self.pending_save = None;
         self.session_password = None;
         self.plan.release_password();
+        self.plan.password = None;
         if let Some(img) = self.current_image.take() {
             self.retired_images.push(img);
         }
@@ -654,6 +655,7 @@ impl RemoteDesktopView {
         self.session_password = None;
         self.pending_save = None;
         self.plan.release_password();
+        self.plan.password = None;
         if let Phase::NeedPassword {
             field,
             save_checked,
@@ -804,7 +806,7 @@ impl RemoteDesktopView {
         }
         self.drain_retired_images(window);
 
-        if self.plan.is_stale() {
+        if self.plan.password.as_ref().is_some_and(|p| !p.is_live()) {
             self.plan.release_password();
             self.plan.password = None;
         }
@@ -959,7 +961,8 @@ impl RemoteDesktopView {
                         if !was_connected {
                             self.down_state.attempt_ended(false, Instant::now());
                         }
-                        self.phase = Phase::Down(reason_from_disconnect(self.plan.protocol, &other));
+                        self.phase =
+                            Phase::Down(reason_from_disconnect(self.plan.protocol, &other));
                     }
                 }
                 cx.notify();
@@ -2840,6 +2843,80 @@ mod gpui_tests {
                 assert!(v.pressed_keys.is_empty());
                 assert!(v.remote_clipboard.is_none());
                 assert!(matches!(v.phase, Phase::Down(Reason::Cancelled)));
+            });
+        })
+        .unwrap();
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn clear_secrets_and_released_lease_prompt_for_password(cx: &mut gpui::TestAppContext) {
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        store.vault().init("master-password-123").unwrap();
+        let leased1 = store.lease(store.lock_token(), Zeroizing::new("secret-pw-1".into()));
+        assert!(leased1.is_live());
+
+        let mut plan = test_plan(RemoteDesktopProtocol::Rdp, Some("bm-rdp"));
+        plan.username = "alice".into();
+        plan.password = Some(leased1.clone());
+
+        let (view, win) = cx.update(|cx| {
+            let mut created = None;
+            let win = cx
+                .open_window(Default::default(), |window, cx| {
+                    let entity = cx.new(|cx| {
+                        RemoteDesktopView::new(
+                            plan,
+                            TermSettings::default(),
+                            Arc::new(Theme::default()),
+                            None,
+                            window,
+                            cx,
+                        )
+                    });
+                    created = Some(entity.clone());
+                    entity
+                })
+                .unwrap();
+            (created.unwrap(), win)
+        });
+
+        cx.update_window(win.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                // Calling clear_secrets() on a live Held lease must release it AND clear
+                // plan.password so start_or_prompt_password opens NeedPassword instead of
+                // attempting an unauthenticated connect.
+                v.phase = Phase::Down(Reason::ServerClosed);
+                v.session = None;
+                v.session_password = None;
+                v.clear_secrets(cx);
+                assert!(!leased1.is_live());
+                assert!(
+                    v.plan.password.is_none(),
+                    "clear_secrets must clear plan.password"
+                );
+                v.start_or_prompt_password(window, cx);
+                assert!(
+                    matches!(v.phase, Phase::NeedPassword { .. }),
+                    "start_or_prompt_password must prompt after clear_secrets"
+                );
+
+                // Even if a lease was released directly without clearing plan.password,
+                // start_or_prompt_password must detect !is_live(), clear it, and prompt.
+                let leased2 = store.lease(store.lock_token(), Zeroizing::new("secret-pw-2".into()));
+                leased2.release();
+                assert!(!leased2.is_live());
+                assert!(!leased2.was_wiped_by_lock());
+                v.plan.password = Some(leased2);
+                v.session = None;
+                v.session_password = None;
+                v.phase = Phase::Down(Reason::ServerClosed);
+                v.start_or_prompt_password(window, cx);
+                assert!(v.plan.password.is_none());
+                assert!(
+                    matches!(v.phase, Phase::NeedPassword { .. }),
+                    "start_or_prompt_password must prompt when leased password is no longer live"
+                );
             });
         })
         .unwrap();
