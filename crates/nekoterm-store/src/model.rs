@@ -396,6 +396,44 @@ pub struct LocalSession {
     pub extra: Extra,
 }
 
+/// RDP security protocol negotiation mode stored on an [`RdpSession`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RdpSecurityMode {
+    /// Negotiate CredSSP/NLA or TLS automatically (never plaintext RDP).
+    #[default]
+    Auto,
+    /// Require CredSSP/NLA (`PROTOCOL_HYBRID`).
+    NlaOnly,
+    /// Offer TLS-only (`PROTOCOL_SSL`) for non-NLA hosts.
+    TlsOnly,
+}
+
+impl RdpSecurityMode {
+    fn is_default(&self) -> bool {
+        *self == Self::Auto
+    }
+}
+
+/// RDP clipboard redirection (`CLIPRDR`) mode stored on an [`RdpSession`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RdpClipboardMode {
+    /// Do not open the `cliprdr` virtual channel.
+    #[default]
+    Off,
+    /// Open `cliprdr`, buffer incoming remote text, and transfer only on explicit user action.
+    Manual,
+    /// Open `cliprdr` and sync clipboard text automatically on focus/paste.
+    Bidirectional,
+}
+
+impl RdpClipboardMode {
+    fn is_default(&self) -> bool {
+        *self == Self::Off
+    }
+}
+
 /// Remote Desktop Protocol (RDP) bookmark details. Passwords live in the secret store.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RdpSession {
@@ -416,6 +454,12 @@ pub struct RdpSession {
     pub height: u16,
     #[serde(default, skip_serializing_if = "is_false")]
     pub tls_accept_self_signed: bool,
+    #[serde(default, skip_serializing_if = "RdpSecurityMode::is_default")]
+    pub security_mode: RdpSecurityMode,
+    #[serde(default, skip_serializing_if = "RdpClipboardMode::is_default")]
+    pub clipboard_mode: RdpClipboardMode,
+    #[serde(default = "t", skip_serializing_if = "is_true")]
+    pub dynamic_resize: bool,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -432,6 +476,9 @@ impl Default for RdpSession {
             width: default_rdp_width(),
             height: default_rdp_height(),
             tls_accept_self_signed: false,
+            security_mode: RdpSecurityMode::Auto,
+            clipboard_mode: RdpClipboardMode::Off,
+            dynamic_resize: true,
             extra: Extra::new(),
         }
     }
@@ -1414,5 +1461,40 @@ mod tests {
         );
         assert_eq!(l.risks(), vec![Risk::LocalShell, Risk::StartupInput]);
         assert_eq!(Risk::ProxyCommand.label(), "proxy command");
+    }
+
+    #[test]
+    fn rdp_session_new_fields_serde_roundtrip_and_backwards_compat() {
+        // Legacy JSON without security_mode, clipboard_mode, or dynamic_resize deserializes cleanly.
+        let legacy: RdpSession = serde_json::from_value(json!({
+            "host": "win.example",
+            "port": 3389,
+            "username": "alice"
+        }))
+        .unwrap();
+        assert_eq!(legacy.security_mode, RdpSecurityMode::Auto);
+        assert_eq!(legacy.clipboard_mode, RdpClipboardMode::Off);
+        assert!(legacy.dynamic_resize);
+
+        // Default values are omitted on serialization for clean bookmarks.
+        let serialized_default = serde_json::to_value(&legacy).unwrap();
+        assert!(serialized_default.get("security_mode").is_none());
+        assert!(serialized_default.get("clipboard_mode").is_none());
+        assert!(serialized_default.get("dynamic_resize").is_none());
+
+        // Non-default values round-trip cleanly as snake_case.
+        let custom = RdpSession {
+            host: "win.example".into(),
+            security_mode: RdpSecurityMode::NlaOnly,
+            clipboard_mode: RdpClipboardMode::Bidirectional,
+            dynamic_resize: false,
+            ..Default::default()
+        };
+        let v = serde_json::to_value(&custom).unwrap();
+        assert_eq!(v["security_mode"], "nla_only");
+        assert_eq!(v["clipboard_mode"], "bidirectional");
+        assert_eq!(v["dynamic_resize"], false);
+        let decoded: RdpSession = serde_json::from_value(v).unwrap();
+        assert_eq!(decoded, custom);
     }
 }

@@ -62,10 +62,11 @@ Previewed, non-destructive importers with conflict and trust summaries for:
 
 Focused on full-compatibility Windows remote desktop, multi-host operations, hardware-backed SSH, and trusted distribution channels.
 
-### RDP CredSSP/NLA, Clipboard & Dynamic Resize
+### RDP CredSSP/NLA, Clipboard & Dynamic Resize (Implemented in `v0.2.0` Track 1)
 
-- Full **CredSSP / NLA (Network Level Authentication)** support so NekoTerm connects directly to standard Windows 10/11 and Windows Server hosts with NLA enabled.
-- Bidirectional clipboard redirection and dynamic desktop resize.
+- Pure-Rust **CredSSP / NLA (Network Level Authentication)** (`v6` with `v2`–`v4` fallback, NTLMv2 with MIC and EPA channel bindings, zero new crates) plus per-bookmark Security Mode (`Auto`, `NLA only`, `TLS only`; plaintext RDP always refused).
+- Text-only **CLIPRDR** clipboard redirection (`Off` / `Manual` / `Bidirectional`, Private tabs clamped to `Manual`, View-only blocks outbound clipboard, SHA-256 ping-pong loop prevention, no background OS-clipboard polling).
+- Dynamic desktop resize via **`drdynvc` / `DisplayControl`** DVC and full **Deactivation-Reactivation** sequence with debounced pane-resize tracking and an `Auto-resize` control-strip toggle.
 
 ### Live Broadcast "Fleet Diff"
 
