@@ -737,6 +737,8 @@ pub enum SshEvent {
         session_token: u64,
         event: crate::ui::fleet_diff::FleetMarkEvent,
     },
+    /// A `tmux -CC` control-mode adapter event from the embedded SSH terminal.
+    Tmux(crate::tmux_ui::TmuxAdapterMsg),
 }
 
 /// Where a line of the connection log came from. Server text is never drawn like our own.
@@ -3266,6 +3268,7 @@ impl SshView {
         let post_login = self.start.post_login.clone();
         let files_mode = self.files_mode;
         let detect_inband = self.settings.inband_transfers;
+        let tmux_mode = self.settings.tmux_cc_mode;
         let (tx, mut rx) = mpsc::unbounded::<UiMsg>();
         self.msg_tx = Some(tx.clone());
         let sharing_enabled = crate::app::settings(cx).ssh_connection_sharing;
@@ -3614,8 +3617,13 @@ impl SshView {
                             let shell_opts = shell_opts.clone();
                             async move {
                                 let conn = l.conn().clone();
-                                let c =
-                                    ssh_session::open_leased(l, &shell_opts, detect_inband).await?;
+                                let c = ssh_session::open_leased(
+                                    l,
+                                    &shell_opts,
+                                    detect_inband,
+                                    tmux_mode,
+                                )
+                                .await?;
                                 Ok((conn, c))
                             }
                         },
@@ -3960,6 +3968,7 @@ impl SshView {
                 session_token: *session_token,
                 event: event.clone(),
             }),
+            ViewEvent::Tmux(msg) => cx.emit(SshEvent::Tmux(msg.clone())),
         }));
         self.term = Some(view);
         self.state = State::Running;

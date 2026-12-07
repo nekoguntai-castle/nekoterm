@@ -109,6 +109,7 @@ mod term_menu;
 mod terminal;
 mod theme;
 mod theme_edit;
+mod tmux_ui;
 mod toolbar_editor;
 mod transfer_strip;
 mod transfer_strip_view;

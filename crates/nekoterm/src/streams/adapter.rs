@@ -12,9 +12,13 @@ use super::echo::LocalEcho;
 use crate::session::{
     Connected, EventSource, InbandMsg, Session, SessionEnd, SessionEvent, signal_name,
 };
+use crate::tmux_ui::{
+    MAX_ASK_BUFFER_BYTES, TmuxAdapterControl, TmuxAdapterMsg, TmuxCcMode, TmuxGateCmd,
+};
 use bytes::Bytes;
-use nekoterm_core::inband::{InbandControl, InbandEvent, InbandOptions};
+use nekoterm_core::inband::{InbandControl, InbandEvent, InbandOptions, TransferEvent, TransferId};
 use nekoterm_core::stream::{self, ByteSession, SessionState, Signal, StateChange, TryWriteError};
+use nekoterm_core::tmux_cc::{DCS_START, Parser as TmuxFrameParser};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
@@ -49,6 +53,7 @@ struct Adapter {
     byte: Arc<dyn ByteSession>,
     path: Path,
     inband: Option<InbandControl>,
+    tmux: Option<TmuxAdapterControl>,
 }
 
 /// Reduced stack size (256 KiB) for the lazy `session-input` forwarding worker thread.
@@ -252,6 +257,10 @@ impl Session for Adapter {
     fn inband(&self) -> Option<InbandControl> {
         self.inband.clone()
     }
+
+    fn tmux(&self) -> Option<TmuxAdapterControl> {
+        self.tmux.clone()
+    }
 }
 
 impl Drop for Adapter {
@@ -273,6 +282,415 @@ enum EventsRx {
     },
 }
 
+/// Maximum control-mode bytes absorbed while draining trailing `%exit` lines after detach.
+const MAX_DETACH_DRAIN_BYTES: usize = 8 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TmuxGatePhase {
+    /// Normal terminal output; scanning for `\x1bP1000p` when mode != Off and no in-band transfer owns the stream.
+    Passthrough { dcs_matched: usize },
+    /// `\x1bP1000p` arrived under `Ask`; holding bounded wire bytes until `Attach` or `KeepRaw`.
+    PendingConfirm,
+    /// Attached in tmux control mode; forwarding raw wire bytes to `TmuxController`.
+    Attached,
+    /// Detach requested by user; swallowing remaining control lines until `%exit`/ST (bounded).
+    DrainingDetach { drained: usize },
+}
+
+/// Coordinates `tmux -CC` DCS detection and strict mutual exclusion with in-band file transfers.
+struct TmuxStreamGate {
+    control: TmuxAdapterControl,
+    cmd_rx: UnboundedReceiver<TmuxGateCmd>,
+    cmd_open: bool,
+    phase: TmuxGatePhase,
+    frame_parser: TmuxFrameParser,
+    pending_wire: Vec<u8>,
+    inband_active: Option<TransferId>,
+    inband_paused_by_tmux: bool,
+}
+
+impl TmuxStreamGate {
+    fn new(control: TmuxAdapterControl, cmd_rx: UnboundedReceiver<TmuxGateCmd>) -> Self {
+        Self {
+            control,
+            cmd_rx,
+            cmd_open: true,
+            phase: TmuxGatePhase::Passthrough { dcs_matched: 0 },
+            frame_parser: TmuxFrameParser::new(),
+            pending_wire: Vec::new(),
+            inband_active: None,
+            inband_paused_by_tmux: false,
+        }
+    }
+
+    fn is_tmux_owning(&self) -> bool {
+        !matches!(self.phase, TmuxGatePhase::Passthrough { .. })
+    }
+
+    fn pause_inband_for_tmux(&mut self, inband: Option<&InbandControl>) {
+        self.control.set_active(true);
+        if !self.inband_paused_by_tmux {
+            self.inband_paused_by_tmux = true;
+            if let Some(ctl) = inband {
+                ctl.pause_detection();
+            }
+        }
+    }
+
+    fn release_inband_from_tmux(&mut self, inband: Option<&InbandControl>) {
+        self.control.set_active(false);
+        if self.inband_paused_by_tmux {
+            self.inband_paused_by_tmux = false;
+            if self.control.inband_user_enabled()
+                && let Some(ctl) = inband
+            {
+                ctl.resume_detection();
+            }
+        }
+    }
+
+    fn flush_partial_dcs(&mut self, out: &mut VecDeque<SessionEvent>) {
+        if let TmuxGatePhase::Passthrough { dcs_matched } = &mut self.phase
+            && *dcs_matched > 0
+        {
+            let prefix = Bytes::copy_from_slice(&DCS_START[..*dcs_matched]);
+            *dcs_matched = 0;
+            out.push_back(SessionEvent::Output(prefix));
+        }
+    }
+
+    fn apply_cmd(
+        &mut self,
+        cmd: TmuxGateCmd,
+        out: &mut VecDeque<SessionEvent>,
+        inband: Option<&InbandControl>,
+    ) {
+        match cmd {
+            TmuxGateCmd::Attach => {
+                if self.phase == TmuxGatePhase::PendingConfirm {
+                    self.phase = TmuxGatePhase::Attached;
+                    let wire = std::mem::take(&mut self.pending_wire);
+                    if !wire.is_empty() {
+                        out.push_back(SessionEvent::Tmux(TmuxAdapterMsg::WireBytes(Bytes::from(
+                            wire,
+                        ))));
+                    }
+                }
+            }
+            TmuxGateCmd::KeepRaw => {
+                if self.phase == TmuxGatePhase::PendingConfirm {
+                    let raw = std::mem::take(&mut self.pending_wire);
+                    self.frame_parser.reset();
+                    self.phase = TmuxGatePhase::Passthrough { dcs_matched: 0 };
+                    self.release_inband_from_tmux(inband);
+                    if !raw.is_empty() {
+                        out.push_back(SessionEvent::Output(Bytes::from(raw)));
+                    }
+                }
+            }
+            TmuxGateCmd::DetachComplete => match self.phase {
+                TmuxGatePhase::Attached => {
+                    if self.frame_parser.is_control_mode() {
+                        self.phase = TmuxGatePhase::DrainingDetach { drained: 0 };
+                    } else {
+                        self.frame_parser.reset();
+                        self.phase = TmuxGatePhase::Passthrough { dcs_matched: 0 };
+                        self.release_inband_from_tmux(inband);
+                    }
+                }
+                TmuxGatePhase::PendingConfirm => {
+                    self.pending_wire.clear();
+                    self.frame_parser.reset();
+                    self.phase = TmuxGatePhase::Passthrough { dcs_matched: 0 };
+                    self.release_inband_from_tmux(inband);
+                }
+                TmuxGatePhase::Passthrough { .. } | TmuxGatePhase::DrainingDetach { .. } => {}
+            },
+        }
+    }
+
+    /// Observe an in-band transfer event for mutual exclusion. Returns `false` if the event was
+    /// suppressed because `tmux -CC` currently owns the stream.
+    fn on_inband_transfer(
+        &mut self,
+        id: TransferId,
+        event: &TransferEvent,
+        out: &mut VecDeque<SessionEvent>,
+        inband: Option<&InbandControl>,
+    ) -> bool {
+        if self.is_tmux_owning() {
+            // Mutual exclusion: decline any racing in-band offer without aborting the remote
+            // so control-mode bytes are released cleanly back to tmux.
+            if matches!(event, TransferEvent::Offered(_))
+                && let Some(ctl) = inband
+            {
+                ctl.decline(id, false);
+            }
+            return false;
+        }
+        match event {
+            TransferEvent::Offered(_)
+            | TransferEvent::FileStarted { .. }
+            | TransferEvent::Progress { .. }
+            | TransferEvent::FileDone { .. }
+            | TransferEvent::CarriesDirectories => {
+                self.flush_partial_dcs(out);
+                self.inband_active = Some(id);
+            }
+            TransferEvent::Finished { .. }
+            | TransferEvent::Failed(_)
+            | TransferEvent::Cancelled { .. }
+            | TransferEvent::OfferExpired => {
+                if self.inband_active == Some(id) {
+                    self.inband_active = None;
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn on_state_change(&mut self, sc: &StateChange, out: &mut VecDeque<SessionEvent>) {
+        if matches!(sc, StateChange::Connecting | StateChange::LinkDown) {
+            self.inband_active = None;
+            self.flush_partial_dcs(out);
+        }
+    }
+
+    fn on_session_end(&mut self, out: &mut VecDeque<SessionEvent>, inband: Option<&InbandControl>) {
+        self.inband_active = None;
+        self.flush_partial_dcs(out);
+        match self.phase {
+            TmuxGatePhase::PendingConfirm => {
+                self.pending_wire.clear();
+                self.frame_parser.reset();
+                self.phase = TmuxGatePhase::Passthrough { dcs_matched: 0 };
+                self.release_inband_from_tmux(inband);
+                out.push_back(SessionEvent::Tmux(TmuxAdapterMsg::OfferDismissed));
+            }
+            TmuxGatePhase::Attached | TmuxGatePhase::DrainingDetach { .. } => {
+                self.frame_parser.reset();
+                self.phase = TmuxGatePhase::Passthrough { dcs_matched: 0 };
+                self.release_inband_from_tmux(inband);
+            }
+            TmuxGatePhase::Passthrough { .. } => {}
+        }
+    }
+
+    /// Process a chunk of raw output bytes through the `tmux -CC` gate.
+    fn on_output(
+        &mut self,
+        data: Bytes,
+        out: &mut VecDeque<SessionEvent>,
+        inband: Option<&InbandControl>,
+    ) {
+        if data.is_empty() {
+            return;
+        }
+        match self.phase {
+            TmuxGatePhase::Passthrough { .. } => {
+                let mode = self.control.mode();
+                if mode == TmuxCcMode::Off || self.inband_active.is_some() {
+                    self.flush_partial_dcs(out);
+                    out.push_back(SessionEvent::Output(data));
+                    return;
+                }
+                self.scan_passthrough(data, mode, out, inband);
+            }
+            TmuxGatePhase::PendingConfirm => {
+                self.feed_pending_confirm(&data, out, inband);
+            }
+            TmuxGatePhase::Attached => {
+                self.feed_attached(data, out, inband);
+            }
+            TmuxGatePhase::DrainingDetach { drained } => {
+                let parsed = self.frame_parser.feed(&data);
+                let next_drained = drained.saturating_add(data.len());
+                if !self.frame_parser.is_control_mode() || next_drained >= MAX_DETACH_DRAIN_BYTES {
+                    self.frame_parser.reset();
+                    self.phase = TmuxGatePhase::Passthrough { dcs_matched: 0 };
+                    self.release_inband_from_tmux(inband);
+                    if !parsed.passthrough.is_empty() {
+                        out.push_back(SessionEvent::Output(Bytes::from(parsed.passthrough)));
+                    }
+                } else {
+                    self.phase = TmuxGatePhase::DrainingDetach {
+                        drained: next_drained,
+                    };
+                }
+            }
+        }
+    }
+
+    fn scan_passthrough(
+        &mut self,
+        data: Bytes,
+        mode: TmuxCcMode,
+        out: &mut VecDeque<SessionEvent>,
+        inband: Option<&InbandControl>,
+    ) {
+        let TmuxGatePhase::Passthrough { dcs_matched } = &mut self.phase else {
+            return;
+        };
+        // Zero-copy fast path: no partial DCS prefix and no ESC byte in chunk.
+        if *dcs_matched == 0 && memchr::memchr(DCS_START[0], &data).is_none() {
+            out.push_back(SessionEvent::Output(data));
+            return;
+        }
+        let mut passthrough = Vec::new();
+        let mut rest_offset: Option<usize> = None;
+        let mut i = 0usize;
+        while i < data.len() {
+            if *dcs_matched == 0 {
+                match memchr::memchr(DCS_START[0], &data[i..]) {
+                    None => {
+                        passthrough.extend_from_slice(&data[i..]);
+                        break;
+                    }
+                    Some(off) => {
+                        passthrough.extend_from_slice(&data[i..i + off]);
+                        i += off + 1;
+                        *dcs_matched = 1;
+                    }
+                }
+            } else {
+                let b = data[i];
+                i += 1;
+                if b == DCS_START[*dcs_matched] {
+                    *dcs_matched += 1;
+                    if *dcs_matched == DCS_START.len() {
+                        *dcs_matched = 0;
+                        rest_offset = Some(i);
+                        break;
+                    }
+                } else {
+                    passthrough.extend_from_slice(&DCS_START[..*dcs_matched]);
+                    if b == DCS_START[0] {
+                        *dcs_matched = 1;
+                    } else {
+                        passthrough.push(b);
+                        *dcs_matched = 0;
+                    }
+                }
+            }
+        }
+
+        if !passthrough.is_empty() {
+            out.push_back(SessionEvent::Output(Bytes::from(passthrough)));
+        }
+
+        let Some(after_dcs) = rest_offset else {
+            return;
+        };
+
+        // `\x1bP1000p` matched! Immediately enforce mutual exclusion by pausing in-band detection.
+        self.pause_inband_for_tmux(inband);
+        self.frame_parser.reset();
+        let _ = self.frame_parser.feed(DCS_START);
+        let rest = &data[after_dcs..];
+
+        match mode {
+            TmuxCcMode::Ask => {
+                self.pending_wire.clear();
+                self.pending_wire.extend_from_slice(DCS_START);
+                self.phase = TmuxGatePhase::PendingConfirm;
+                out.push_back(SessionEvent::Tmux(TmuxAdapterMsg::Offer));
+                if !rest.is_empty() {
+                    self.feed_pending_confirm(rest, out, inband);
+                }
+            }
+            TmuxCcMode::Auto => {
+                self.phase = TmuxGatePhase::Attached;
+                let mut initial = Vec::with_capacity(DCS_START.len() + rest.len());
+                initial.extend_from_slice(DCS_START);
+                if rest.is_empty() {
+                    out.push_back(SessionEvent::Tmux(TmuxAdapterMsg::WireBytes(Bytes::from(
+                        initial,
+                    ))));
+                } else {
+                    let parsed = self.frame_parser.feed(rest);
+                    if self.frame_parser.is_control_mode() {
+                        initial.extend_from_slice(rest);
+                        out.push_back(SessionEvent::Tmux(TmuxAdapterMsg::WireBytes(Bytes::from(
+                            initial,
+                        ))));
+                    } else {
+                        let ctl_len = rest.len().saturating_sub(parsed.passthrough.len());
+                        initial.extend_from_slice(&rest[..ctl_len]);
+                        out.push_back(SessionEvent::Tmux(TmuxAdapterMsg::WireBytes(Bytes::from(
+                            initial,
+                        ))));
+                        out.push_back(SessionEvent::Tmux(TmuxAdapterMsg::ControlEnded));
+                        self.frame_parser.reset();
+                        self.phase = TmuxGatePhase::Passthrough { dcs_matched: 0 };
+                        self.release_inband_from_tmux(inband);
+                        if !parsed.passthrough.is_empty() {
+                            self.on_output(Bytes::from(parsed.passthrough), out, inband);
+                        }
+                    }
+                }
+            }
+            TmuxCcMode::Off => {
+                self.frame_parser.reset();
+                self.phase = TmuxGatePhase::Passthrough { dcs_matched: 0 };
+                self.release_inband_from_tmux(inband);
+            }
+        }
+    }
+
+    fn feed_pending_confirm(
+        &mut self,
+        chunk: &[u8],
+        out: &mut VecDeque<SessionEvent>,
+        inband: Option<&InbandControl>,
+    ) {
+        let parsed = self.frame_parser.feed(chunk);
+        if self.frame_parser.is_control_mode() {
+            let room = MAX_ASK_BUFFER_BYTES.saturating_sub(self.pending_wire.len());
+            if room > 0 {
+                let take = chunk.len().min(room);
+                self.pending_wire.extend_from_slice(&chunk[..take]);
+            }
+        } else {
+            // Tmux exited or aborted before the user answered the Ask banner.
+            self.pending_wire.clear();
+            self.frame_parser.reset();
+            self.phase = TmuxGatePhase::Passthrough { dcs_matched: 0 };
+            self.release_inband_from_tmux(inband);
+            out.push_back(SessionEvent::Tmux(TmuxAdapterMsg::OfferDismissed));
+            if !parsed.passthrough.is_empty() {
+                self.on_output(Bytes::from(parsed.passthrough), out, inband);
+            }
+        }
+    }
+
+    fn feed_attached(
+        &mut self,
+        chunk: Bytes,
+        out: &mut VecDeque<SessionEvent>,
+        inband: Option<&InbandControl>,
+    ) {
+        let parsed = self.frame_parser.feed(&chunk);
+        if self.frame_parser.is_control_mode() {
+            out.push_back(SessionEvent::Tmux(TmuxAdapterMsg::WireBytes(chunk)));
+        } else {
+            let ctl_len = chunk.len().saturating_sub(parsed.passthrough.len());
+            if ctl_len > 0 {
+                out.push_back(SessionEvent::Tmux(TmuxAdapterMsg::WireBytes(
+                    chunk.slice(..ctl_len),
+                )));
+            }
+            out.push_back(SessionEvent::Tmux(TmuxAdapterMsg::ControlEnded));
+            self.frame_parser.reset();
+            self.phase = TmuxGatePhase::Passthrough { dcs_matched: 0 };
+            self.release_inband_from_tmux(inband);
+            if !parsed.passthrough.is_empty() {
+                self.on_output(Bytes::from(parsed.passthrough), out, inband);
+            }
+        }
+    }
+}
+
 /// The session's events, plus what the app itself adds to the stream (local echo, notices about
 /// refused input), in the order they happen.
 struct Events {
@@ -283,6 +701,8 @@ struct Events {
     pending: VecDeque<SessionEvent>,
     echo: Option<Arc<Mutex<LocalEcho>>>,
     told: Arc<Told>,
+    inband: Option<InbandControl>,
+    tmux: Option<TmuxStreamGate>,
     waker: Option<(ThreadId, Waker)>,
 }
 
@@ -299,39 +719,68 @@ impl Wake for Unpark {
 }
 
 impl Events {
-    /// A core event, mapped; the echo state and the "already told" flags follow it.
-    fn take(&mut self, e: stream::SessionEvent) -> SessionEvent {
-        match &e {
+    /// A core event, mapped and routed through the optional `tmux -CC` gate; the echo state and
+    /// the "already told" flags follow it.
+    fn push_core(&mut self, e: stream::SessionEvent) {
+        match e {
             stream::SessionEvent::Data(b) => {
                 if let Some(echo) = &self.echo {
-                    lock(echo).on_output(b);
+                    lock(echo).on_output(&b);
+                }
+                if let Some(tmux) = &mut self.tmux {
+                    tmux.on_output(b, &mut self.pending, self.inband.as_ref());
+                } else {
+                    self.pending.push_back(SessionEvent::Output(b));
                 }
             }
             stream::SessionEvent::StateChanged(sc) => {
                 if matches!(sc, StateChange::Connecting | StateChange::Connected) {
                     self.told.connecting.store(false, Ordering::SeqCst);
                 }
-                if let Some(echo) = &self.echo
-                    && let Some(n) = lock(echo).on_state(sc)
-                {
+                if let Some(tmux) = &mut self.tmux {
+                    tmux.on_state_change(&sc, &mut self.pending);
+                }
+                let echo_notice = self.echo.as_ref().and_then(|echo| lock(echo).on_state(&sc));
+                self.pending.push_back(map_event(
+                    self.flavour,
+                    stream::SessionEvent::StateChanged(sc),
+                ));
+                if let Some(n) = echo_notice {
                     self.pending.push_back(SessionEvent::Notice(n));
                 }
             }
-            _ => {}
+            stream::SessionEvent::End(end) => {
+                if let Some(tmux) = &mut self.tmux {
+                    tmux.on_session_end(&mut self.pending, self.inband.as_ref());
+                }
+                self.pending
+                    .push_back(map_event(self.flavour, stream::SessionEvent::End(end)));
+            }
+            other => {
+                self.pending.push_back(map_event(self.flavour, other));
+            }
         }
-        map_event(self.flavour, e)
     }
 
-    fn take_inband(&mut self, ev: InbandEvent) -> SessionEvent {
+    fn push_inband(&mut self, ev: InbandEvent) {
         match ev {
-            InbandEvent::Session(e) => self.take(e),
+            InbandEvent::Session(e) => self.push_core(e),
             InbandEvent::Transfer { id, event } => {
-                SessionEvent::Inband(InbandMsg::Transfer { id, event })
+                let forward = if let Some(tmux) = &mut self.tmux {
+                    tmux.on_inband_transfer(id, &event, &mut self.pending, self.inband.as_ref())
+                } else {
+                    true
+                };
+                if forward {
+                    self.pending
+                        .push_back(SessionEvent::Inband(InbandMsg::Transfer { id, event }));
+                }
             }
             InbandEvent::ControlIgnored(ignored) => {
-                SessionEvent::Inband(InbandMsg::ControlIgnored(ignored))
+                self.pending
+                    .push_back(SessionEvent::Inband(InbandMsg::ControlIgnored(ignored)));
             }
-            _ => SessionEvent::Notice(String::new()),
+            _ => self.pending.push_back(SessionEvent::Notice(String::new())),
         }
     }
 }
@@ -344,26 +793,53 @@ impl EventSource for Events {
         let tid = std::thread::current().id();
         let waker = if matches!(&self.waker, Some((id, _)) if *id == tid) {
             match &self.waker {
-                Some((_, w)) => w,
+                Some((_, w)) => w.clone(),
                 None => return None,
             }
         } else {
-            &self
-                .waker
+            self.waker
                 .insert((tid, Waker::from(Arc::new(Unpark(std::thread::current())))))
                 .1
+                .clone()
         };
-        let mut cx = Context::from_waker(waker);
+        let mut cx = Context::from_waker(&waker);
         loop {
+            if let Some(tmux) = &mut self.tmux
+                && tmux.cmd_open
+            {
+                match tmux.cmd_rx.poll_recv(&mut cx) {
+                    Poll::Ready(Some(cmd)) => {
+                        tmux.apply_cmd(cmd, &mut self.pending, self.inband.as_ref());
+                        if let Some(e) = self.pending.pop_front() {
+                            return Some(e);
+                        }
+                        continue;
+                    }
+                    Poll::Ready(None) => tmux.cmd_open = false,
+                    Poll::Pending => {}
+                }
+            }
             match &mut self.rx {
                 #[cfg(test)]
                 EventsRx::Raw(rx) => match rx.poll_recv(&mut cx) {
-                    Poll::Ready(Some(e)) => return Some(self.take(e)),
+                    Poll::Ready(Some(e)) => {
+                        self.push_core(e);
+                        if let Some(ev) = self.pending.pop_front() {
+                            return Some(ev);
+                        }
+                        continue;
+                    }
                     Poll::Ready(None) => return None,
                     Poll::Pending => {}
                 },
                 EventsRx::Inband { rx, .. } => match rx.poll_recv(&mut cx) {
-                    Poll::Ready(Some(e)) => return Some(self.take_inband(e)),
+                    Poll::Ready(Some(e)) => {
+                        self.push_inband(e);
+                        if let Some(ev) = self.pending.pop_front() {
+                            return Some(ev);
+                        }
+                        continue;
+                    }
                     Poll::Ready(None) => return None,
                     Poll::Pending => {}
                 },
@@ -383,17 +859,41 @@ impl EventSource for Events {
         if let Some(e) = self.pending.pop_front() {
             return Some(e);
         }
-        match &mut self.rx {
-            #[cfg(test)]
-            EventsRx::Raw(rx) => {
-                if let Ok(e) = rx.try_recv() {
-                    return Some(self.take(e));
+        loop {
+            if let Some(tmux) = &mut self.tmux
+                && tmux.cmd_open
+                && let Ok(cmd) = tmux.cmd_rx.try_recv()
+            {
+                tmux.apply_cmd(cmd, &mut self.pending, self.inband.as_ref());
+                if let Some(ev) = self.pending.pop_front() {
+                    return Some(ev);
                 }
+                continue;
             }
-            EventsRx::Inband { rx, .. } => {
-                if let Ok(e) = rx.try_recv() {
-                    return Some(self.take_inband(e));
+            let got_rx = match &mut self.rx {
+                #[cfg(test)]
+                EventsRx::Raw(rx) => {
+                    if let Ok(e) = rx.try_recv() {
+                        self.push_core(e);
+                        true
+                    } else {
+                        false
+                    }
                 }
+                EventsRx::Inband { rx, .. } => {
+                    if let Ok(e) = rx.try_recv() {
+                        self.push_inband(e);
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+            if let Some(ev) = self.pending.pop_front() {
+                return Some(ev);
+            }
+            if !got_rx {
+                break;
             }
         }
         self.local_rx.try_recv().ok()
@@ -463,6 +963,22 @@ pub fn connected_with_detect(
     flavour: Flavour,
     detect_on: bool,
 ) -> Result<Connected, String> {
+    let tmux_mode = match flavour {
+        Flavour::Local | Flavour::Ssh => TmuxCcMode::Ask,
+        Flavour::Telnet | Flavour::Serial => TmuxCcMode::Off,
+    };
+    connected_with_options(byte, rx, flavour, detect_on, tmux_mode)
+}
+
+/// Wrap a unified session with both in-band file transfer detection and optional `tmux -CC`
+/// control-mode gating (strictly mutually exclusive).
+pub fn connected_with_options(
+    byte: Box<dyn ByteSession>,
+    rx: Receiver<stream::SessionEvent>,
+    flavour: Flavour,
+    detect_on: bool,
+    tmux_mode: TmuxCcMode,
+) -> Result<Connected, String> {
     let byte: Arc<dyn ByteSession> = Arc::from(byte);
     let rt = nekoterm_core::ssh::runtime::handle()
         .map_err(|e| format!("could not start in-band transfer runtime: {e}"))?;
@@ -475,11 +991,18 @@ pub fn connected_with_detect(
         ..InbandOptions::default()
     };
     let ib = nekoterm_core::inband::attach_on(&rt, byte.clone(), rx, opts);
+    let effective_tmux_mode = match flavour {
+        Flavour::Local | Flavour::Ssh => tmux_mode,
+        Flavour::Telnet | Flavour::Serial => TmuxCcMode::Off,
+    };
+    let (tmux_ctl, tmux_cmd_rx) = TmuxAdapterControl::new(effective_tmux_mode, detect_on);
+    let tmux_gate = TmuxStreamGate::new(tmux_ctl.clone(), tmux_cmd_rx);
     Ok(Connected {
         session: Arc::new(Adapter {
             byte,
             path,
-            inband: Some(ib.control),
+            inband: Some(ib.control.clone()),
+            tmux: Some(tmux_ctl),
         }),
         events: Box::new(Events {
             rx: EventsRx::Inband {
@@ -492,6 +1015,8 @@ pub fn connected_with_detect(
             pending: VecDeque::new(),
             echo,
             told,
+            inband: Some(ib.control),
+            tmux: Some(tmux_gate),
             waker: None,
         }),
     })
@@ -514,6 +1039,7 @@ fn connected_raw(
             byte,
             path,
             inband: None,
+            tmux: None,
         }),
         events: Box::new(Events {
             rx: EventsRx::Raw(rx),
@@ -523,6 +1049,8 @@ fn connected_raw(
             pending: VecDeque::new(),
             echo,
             told,
+            inband: None,
+            tmux: None,
             waker: None,
         }),
     })
@@ -890,6 +1418,8 @@ mod input_path_tests {
             pending: VecDeque::new(),
             echo: None,
             told: Arc::new(Told::default()),
+            inband: None,
+            tmux: None,
             waker: None,
         };
 
@@ -1271,5 +1801,279 @@ mod inband_tests {
         assert!(saw_cancelled);
         assert!(!restored.is_empty(), "held bytes released after decline");
         drop(tx);
+    }
+
+    fn make_mock_connected(
+        tmux_mode: TmuxCcMode,
+        detect_inband: bool,
+    ) -> (
+        Arc<MockByte>,
+        tokio::sync::mpsc::Sender<stream::SessionEvent>,
+        Connected,
+    ) {
+        let byte = Arc::new(MockByte {
+            written: Mutex::new(Vec::new()),
+            state: Mutex::new(SessionState::Running),
+        });
+        struct Wrap(Arc<MockByte>);
+        impl ByteSession for Wrap {
+            fn kind(&self) -> SessionKind {
+                self.0.kind()
+            }
+            fn state(&self) -> SessionState {
+                self.0.state()
+            }
+            fn try_write(&self, data: Bytes) -> bool {
+                self.0.try_write(data)
+            }
+            fn write<'a>(&'a self, data: Bytes) -> BoxFuture<'a, bool> {
+                self.0.write(data)
+            }
+            fn write_blocking(&self, data: Bytes) -> bool {
+                self.0.write_blocking(data)
+            }
+            fn resize(&self, c: u16, r: u16) -> std::io::Result<()> {
+                self.0.resize(c, r)
+            }
+            fn close(&self) {
+                self.0.close()
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+        let (tx, rx) = tokio::sync::mpsc::channel(32);
+        let c = connected_with_options(
+            Box::new(Wrap(byte.clone())),
+            rx,
+            Flavour::Ssh,
+            detect_inband,
+            tmux_mode,
+        )
+        .expect("connected");
+        (byte, tx, c)
+    }
+
+    #[test]
+    fn tmux_off_passes_dcs_straight_through_untouched() {
+        let (_byte, tx, mut c) = make_mock_connected(TmuxCcMode::Off, true);
+        let payload = b"before\x1bP1000p%begin 1 1 0\n%end 1 1 0\n";
+        tx.try_send(stream::SessionEvent::Data(Bytes::from_static(payload)))
+            .expect("send");
+        assert_eq!(
+            c.events.recv(),
+            Some(SessionEvent::Output(Bytes::from_static(payload)))
+        );
+        assert!(!c.session.tmux().expect("tmux ctl").is_active());
+    }
+
+    #[test]
+    fn tmux_ask_buffers_and_attaches_or_keeps_raw_without_remote_writes() {
+        // 1. Ask -> Attach flushes buffered bytes starting with `\x1bP1000p`.
+        let (byte, tx, mut c) = make_mock_connected(TmuxCcMode::Ask, true);
+        let ctl = c.session.tmux().expect("tmux ctl");
+        tx.try_send(stream::SessionEvent::Data(Bytes::from_static(
+            b"pre\x1bP1000p%begin 1 1 0\n%end 1 1 0\n",
+        )))
+        .expect("send");
+        assert_eq!(
+            c.events.recv(),
+            Some(SessionEvent::Output(Bytes::from_static(b"pre")))
+        );
+        assert_eq!(
+            c.events.recv(),
+            Some(SessionEvent::Tmux(TmuxAdapterMsg::Offer))
+        );
+        assert!(ctl.is_active());
+        assert!(lock(&byte.written).is_empty());
+
+        assert!(ctl.attach());
+        assert_eq!(
+            c.events.recv(),
+            Some(SessionEvent::Tmux(TmuxAdapterMsg::WireBytes(
+                Bytes::from_static(b"\x1bP1000p%begin 1 1 0\n%end 1 1 0\n")
+            )))
+        );
+
+        // 2. Ask -> KeepRaw releases buffered bytes back to raw output and sends ZERO bytes remote.
+        let (byte2, tx2, mut c2) = make_mock_connected(TmuxCcMode::Ask, true);
+        let ctl2 = c2.session.tmux().expect("tmux ctl");
+        tx2.try_send(stream::SessionEvent::Data(Bytes::from_static(
+            b"\x1bP1000p%output %0 spoofed\n",
+        )))
+        .expect("send");
+        assert_eq!(
+            c2.events.recv(),
+            Some(SessionEvent::Tmux(TmuxAdapterMsg::Offer))
+        );
+        assert!(ctl2.keep_raw());
+        assert_eq!(
+            c2.events.recv(),
+            Some(SessionEvent::Output(Bytes::from_static(
+                b"\x1bP1000p%output %0 spoofed\n"
+            )))
+        );
+        assert!(!ctl2.is_active());
+        assert!(
+            lock(&byte2.written).is_empty(),
+            "KeepRaw must never inject commands into a possibly spoofed stream"
+        );
+    }
+
+    #[test]
+    fn tmux_auto_attaches_across_split_chunks_and_exits_to_passthrough() {
+        let (_byte, tx, mut c) = make_mock_connected(TmuxCcMode::Auto, true);
+        // Feed `\x1bP1000p` split across multiple tiny chunks.
+        for piece in [
+            &b"hi"[..],
+            &b"\x1bP"[..],
+            &b"100"[..],
+            &b"0p%exit\n\x1b\\prompt$ "[..],
+        ] {
+            tx.try_send(stream::SessionEvent::Data(Bytes::copy_from_slice(piece)))
+                .expect("send");
+        }
+        let mut got = Vec::new();
+        for _ in 0..4 {
+            if let Some(ev) = c.events.recv() {
+                got.push(ev);
+            }
+        }
+        assert_eq!(
+            got,
+            vec![
+                SessionEvent::Output(Bytes::from_static(b"hi")),
+                SessionEvent::Tmux(TmuxAdapterMsg::WireBytes(Bytes::from_static(
+                    b"\x1bP1000p%exit\n\x1b\\"
+                ))),
+                SessionEvent::Tmux(TmuxAdapterMsg::ControlEnded),
+                SessionEvent::Output(Bytes::from_static(b"prompt$ ")),
+            ]
+        );
+        assert!(!c.session.tmux().expect("ctl").is_active());
+    }
+
+    #[test]
+    fn mutual_exclusion_blocks_tmux_during_inband_and_pauses_inband_during_tmux() {
+        // Part A: Pure gate check — in-band offer/transfer owns the stream, so `\x1bP1000p` must NOT activate tmux.
+        let (ctl, rx) = TmuxAdapterControl::new(TmuxCcMode::Auto, true);
+        let mut gate = TmuxStreamGate::new(ctl.clone(), rx);
+        let mut out = VecDeque::new();
+        let offer = TransferEvent::Offered(nekoterm_core::inband::Offer {
+            direction: Direction::Download,
+            protocol: Protocol::Zmodem,
+            files: Vec::new(),
+            source: nekoterm_core::inband::OfferSource::Detected,
+        });
+        assert!(gate.on_inband_transfer(1, &offer, &mut out, None));
+        gate.on_output(
+            Bytes::from_static(b"\x1bP1000p%output %0 hi\n"),
+            &mut out,
+            None,
+        );
+        assert!(
+            !ctl.is_active(),
+            "tmux must never activate while an in-band transfer owns the stream"
+        );
+        assert_eq!(
+            out.pop_front(),
+            Some(SessionEvent::Output(Bytes::from_static(
+                b"\x1bP1000p%output %0 hi\n"
+            )))
+        );
+
+        // Once in-band ends, tmux detection works again.
+        let done = TransferEvent::Finished {
+            files_ok: 1,
+            files_skipped: 0,
+            files_failed: 0,
+            bytes: 0,
+            confirmed: true,
+        };
+        assert!(gate.on_inband_transfer(1, &done, &mut out, None));
+        gate.on_output(Bytes::from_static(b"\x1bP1000p"), &mut out, None);
+        assert!(ctl.is_active());
+        assert_eq!(
+            out.pop_front(),
+            Some(SessionEvent::Tmux(TmuxAdapterMsg::WireBytes(
+                Bytes::from_static(b"\x1bP1000p")
+            )))
+        );
+
+        // Part B: While tmux owns the stream, any racing in-band TransferEvent is suppressed.
+        assert!(
+            !gate.on_inband_transfer(2, &offer, &mut out, None),
+            "in-band offers must be suppressed while tmux control mode is active"
+        );
+        assert!(out.is_empty());
+
+        // Part C: Integration with live inband driver — tmux active pauses inband detection so
+        // trzsz/ZMODEM signatures inside tmux never raise an in-band Offer, and once tmux exits
+        // inband detection resumes cleanly!
+        let (_byte, tx, mut c) = make_mock_connected(TmuxCcMode::Auto, true);
+        let tmux_ctl = c.session.tmux().expect("tmux ctl");
+        tx.try_send(stream::SessionEvent::Data(Bytes::from_static(
+            b"\x1bP1000p%begin 1 1 0\n%end 1 1 0\n",
+        )))
+        .expect("enter tmux");
+        assert!(matches!(
+            c.events.recv(),
+            Some(SessionEvent::Tmux(TmuxAdapterMsg::WireBytes(_)))
+        ));
+        assert!(tmux_ctl.is_active());
+
+        // Give the async inband task a brief moment to process `pause_detection()`.
+        std::thread::sleep(Duration::from_millis(30));
+
+        // Send a ZMODEM signature inside tmux control mode -> forwarded as WireBytes, NEVER an in-band Offer.
+        tx.try_send(stream::SessionEvent::Data(Bytes::from_static(
+            b"%output %0 rz\\015**\\030B00000000000000\\015\\012\n",
+        )))
+        .expect("send sig in tmux");
+        assert!(matches!(
+            c.events.recv(),
+            Some(SessionEvent::Tmux(TmuxAdapterMsg::WireBytes(_)))
+        ));
+
+        // Exit tmux -> inband detection resumes and recognizes a subsequent ZMODEM signature.
+        tx.try_send(stream::SessionEvent::Data(Bytes::from_static(
+            b"%exit\n\x1b\\",
+        )))
+        .expect("exit tmux");
+        let mut saw_ended = false;
+        for _ in 0..4 {
+            match c.events.recv() {
+                Some(SessionEvent::Tmux(TmuxAdapterMsg::ControlEnded)) => {
+                    saw_ended = true;
+                    break;
+                }
+                Some(SessionEvent::Tmux(TmuxAdapterMsg::WireBytes(_))) => {}
+                other => panic!("unexpected event on exit: {other:?}"),
+            }
+        }
+        assert!(saw_ended);
+        assert!(!tmux_ctl.is_active());
+        std::thread::sleep(Duration::from_millis(30));
+
+        tx.try_send(stream::SessionEvent::Data(Bytes::from_static(
+            b"rz\r**\x18B00000000000000\r\n",
+        )))
+        .expect("send zmodem after tmux exit");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_offer = false;
+        while Instant::now() < deadline {
+            match c.events.recv() {
+                Some(SessionEvent::Inband(InbandMsg::Transfer {
+                    event: TransferEvent::Offered(_),
+                    ..
+                })) => {
+                    saw_offer = true;
+                    break;
+                }
+                Some(SessionEvent::Output(_)) => {}
+                other => panic!("unexpected event after tmux exit: {other:?}"),
+            }
+        }
+        assert!(saw_offer, "in-band detection must resume after tmux exits");
     }
 }

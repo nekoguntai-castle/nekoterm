@@ -846,6 +846,21 @@ const PROD_SHIELD_BROADCAST_GUARDS: &[Choice] = &[
     },
 ];
 
+const TMUX_CC_MODES: &[Choice] = &[
+    Choice {
+        value: "off",
+        label: "Off",
+    },
+    Choice {
+        value: "ask",
+        label: "Ask",
+    },
+    Choice {
+        value: "auto",
+        label: "Auto",
+    },
+];
+
 /// Validate `ui.prod_shield_custom_rules`: at most 64 non-empty strings, each at most 200
 /// characters with no control characters.
 fn check_prod_shield_custom_rules(value: &Value) -> bool {
@@ -1535,6 +1550,24 @@ static REGISTRY: &[SettingInfo] = &[
         "Detect ZMODEM and trzsz transfer offers in terminal output and prompt before receiving or sending files. Absent means on",
     )
     .keywords(&["zmodem", "xmodem", "ymodem", "trzsz", "rz", "sz", "transfer", "file"]),
+    row(
+        "ui.tmux_cc_mode",
+        Kind::Choice(TMUX_CC_MODES),
+        DefaultValue::Absent(&DefaultValue::Text("ask")),
+        Some(Page::Terminal),
+        "tmux control mode (tmux -CC)",
+        "How to handle tmux -CC control mode sequences in terminal output. Ask prompts before opening native tabs; Off passes bytes straight through; Auto attaches immediately. Absent means ask",
+    )
+    .keywords(&[
+        "tmux",
+        "cc",
+        "control mode",
+        "multiplexer",
+        "tabs",
+        "splits",
+        "gateway",
+        "dcs",
+    ]),
     row(
         "ui.shell_new_in_cwd",
         Kind::Bool,
@@ -2917,5 +2950,39 @@ mod search_reset_tests {
         assert!(!crate::settings::is_exchanged("ui.prod_shield_sftp_lock"));
         // Custom rules only tighten matching and remain exchangeable (validated by registry).
         assert!(crate::settings::is_exchanged("ui.prod_shield_custom_rules"));
+    }
+
+    #[test]
+    fn tmux_cc_mode_setting_is_registered_and_validated() {
+        let s = find("ui.tmux_cc_mode").expect("ui.tmux_cc_mode registered");
+        assert_eq!(s.default.effective_json(), json!("ask"));
+        assert_eq!(s.default.to_json(), Value::Null);
+        assert_eq!(s.page, Some(Page::Terminal));
+        assert!(s.is_resettable());
+        // Machine-local so an untrusted import cannot silently flip Ask -> Auto.
+        assert!(!s.portable);
+        assert!(!crate::settings::is_exchanged("ui.tmux_cc_mode"));
+
+        let Kind::Choice(choices) = &s.kind else {
+            panic!("ui.tmux_cc_mode must be a Choice");
+        };
+        let values: Vec<&str> = choices.iter().map(|c| c.value).collect();
+        assert_eq!(values, ["off", "ask", "auto"]);
+
+        assert!(s.check_value(&Value::Null));
+        assert!(s.check_value(&json!("off")));
+        assert!(s.check_value(&json!("ask")));
+        assert!(s.check_value(&json!("auto")));
+        assert!(!s.check_value(&json!("always")));
+        assert!(!s.check_value(&json!(true)));
+        assert!(!s.check_value(&json!(1)));
+
+        let mut app = AppSettings::default();
+        assert!(!s.is_changed(&app));
+        app.extra.insert("ui.tmux_cc_mode".into(), json!("auto"));
+        assert!(s.is_changed(&app));
+        assert!(s.reset(&mut app));
+        assert!(!s.is_changed(&app));
+        assert!(!app.extra.contains_key("ui.tmux_cc_mode"));
     }
 }

@@ -105,6 +105,8 @@ pub struct Shared {
     pub notices: Mutex<Vec<String>>,
     /// In-band transfer events and collision questions waiting for the UI thread, in causal order.
     pub inband_queue: Mutex<std::collections::VecDeque<SharedInband>>,
+    /// `tmux -CC` adapter events waiting for the UI thread, in causal order.
+    pub tmux_queue: Mutex<std::collections::VecDeque<crate::tmux_ui::TmuxAdapterMsg>>,
     /// True once `Terminal` has dropped so late `on_ask` callbacks answer `Skip`.
     inband_closed: AtomicBool,
     /// The active session log and which trouble notices have already been shown for it. Kept
@@ -215,6 +217,7 @@ impl Shared {
             stream_dirty: AtomicBool::new(false),
             notices: Mutex::new(Vec::new()),
             inband_queue: Mutex::new(std::collections::VecDeque::new()),
+            tmux_queue: Mutex::new(std::collections::VecDeque::new()),
             inband_closed: AtomicBool::new(false),
             log: Mutex::new(None),
             logging: AtomicBool::new(false),
@@ -1508,6 +1511,11 @@ fn take_event(
         }
         SessionEvent::Inband(msg) => {
             lock(&shared.inband_queue).push_back(SharedInband::Msg(msg));
+            shared.notify.mark();
+            0
+        }
+        SessionEvent::Tmux(msg) => {
+            lock(&shared.tmux_queue).push_back(msg);
             shared.notify.mark();
             0
         }

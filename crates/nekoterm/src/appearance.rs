@@ -167,6 +167,7 @@ pub fn term_settings(
         notifications: crate::notifications::chosen(s),
         bell: crate::view::bell_chosen(s),
         inband_transfers: crate::inband_ui::enabled(s),
+        tmux_cc_mode: crate::tmux_ui::mode(s),
         log: None,
         bg_alpha: 1.0, // the root sets these from the window actually in force (`root/look.rs`)
         bg_image: None,

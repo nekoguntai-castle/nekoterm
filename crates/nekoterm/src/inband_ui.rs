@@ -1599,6 +1599,15 @@ impl TerminalView {
 
     /// Sync the driver's automatic signature detection with `ui.inband_transfers`.
     pub(super) fn sync_inband_detection(&mut self, on: bool) {
+        if let Some(tmux) = self.tmux_control() {
+            tmux.set_inband_user_enabled(on);
+            if tmux.is_active() {
+                if let Some(ctl) = self.inband_control() {
+                    ctl.pause_detection();
+                }
+                return;
+            }
+        }
         let Some(ctl) = self.inband_control() else {
             return;
         };
