@@ -581,6 +581,30 @@ impl Store {
         Ok(theme)
     }
 
+    /// Insert one or more user themes atomically in a single transaction, emitting one
+    /// [`crate::store::StoreEvent::Themes`] notification on success.
+    pub fn create_themes(&self, mut themes: Vec<Theme>) -> Result<Vec<Theme>> {
+        if themes.is_empty() {
+            return Ok(themes);
+        }
+        for theme in &mut themes {
+            if theme.id.is_empty() {
+                theme.id = new_id();
+            }
+            if theme.is_builtin() {
+                return Err(Error::ReadOnly(theme.id.clone()));
+            }
+        }
+        self.with_tx(|tx| {
+            for theme in &themes {
+                insert_theme(tx, theme, false)?;
+            }
+            Ok(())
+        })?;
+        self.notify_event(&crate::store::StoreEvent::Themes);
+        Ok(themes)
+    }
+
     pub fn update_theme(&self, theme: &Theme) -> Result<()> {
         if theme.is_builtin() {
             return Err(Error::ReadOnly(theme.id.clone()));

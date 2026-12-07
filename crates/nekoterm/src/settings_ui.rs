@@ -402,6 +402,8 @@ pub enum ImportKind {
     Itermcolors,
     Text,
     Json,
+    Yaml,
+    Reg,
 }
 
 /// Decide how to read a theme file: by extension first, then by content.
@@ -414,6 +416,8 @@ pub fn theme_import_kind(path: &Path, head: &[u8]) -> ImportKind {
     match ext.as_str() {
         "itermcolors" => return ImportKind::Itermcolors,
         "json" => return ImportKind::Json,
+        "yaml" | "yml" => return ImportKind::Yaml,
+        "reg" => return ImportKind::Reg,
         "nekotheme" | "txt" => return ImportKind::Text,
         _ => {}
     }
@@ -428,42 +432,99 @@ pub fn theme_import_kind(path: &Path, head: &[u8]) -> ImportKind {
         || trimmed.starts_with(b"bplist")
     {
         ImportKind::Itermcolors
-    } else if trimmed.starts_with(b"{") {
+    } else if trimmed.starts_with(b"{") || trimmed.starts_with(b"//") || trimmed.starts_with(b"/*")
+    {
         ImportKind::Json
     } else {
         ImportKind::Text
     }
 }
 
-pub fn parse_theme_bytes(path: &Path, data: &[u8]) -> Result<Theme, String> {
+/// Parse one or more themes from a file: NekoTerm JSON/text, iTerm2 `.itermcolors`,
+/// Windows Terminal `settings.json` / scheme JSON, Tabby `config.yaml` / scheme YAML,
+/// Electerm theme / export JSON, or PuTTY `.reg`.
+pub fn parse_themes_bytes(path: &Path, data: &[u8]) -> Result<Vec<Theme>, String> {
     let name = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("Imported theme");
-    match theme_import_kind(path, data) {
-        ImportKind::Itermcolors => {
-            nekoterm_store::itermcolors::parse_itermcolors(data, name).map_err(|e| e.to_string())
-        }
-        ImportKind::Json => {
-            let mut t: Theme =
-                serde_json::from_slice(data).map_err(|e| format!("not a NekoTerm theme: {e}"))?;
+    let clear_ids = |mut list: Vec<Theme>| -> Vec<Theme> {
+        for t in &mut list {
             t.id = String::new(); // a fresh id is assigned on creation
-            Ok(t)
+        }
+        list
+    };
+    match theme_import_kind(path, data) {
+        ImportKind::Itermcolors => nekoterm_store::itermcolors::parse_itermcolors(data, name)
+            .map(|t| vec![t])
+            .map_err(|e| e.to_string()),
+        ImportKind::Json => match serde_json::from_slice::<Theme>(data) {
+            Ok(mut t) => {
+                t.id = String::new();
+                Ok(vec![t])
+            }
+            Err(native_err) => {
+                match nekoterm_store::importers::parse_competitor_themes_bytes(path, data) {
+                    Ok(themes) => Ok(clear_ids(themes)),
+                    Err(comp_err) => {
+                        let text = nekoterm_store::importers::common::decode_text(data);
+                        if text.contains("\"schemes\"")
+                            || text.contains("\"terminalThemes\"")
+                            || text.contains("\"themeConfig\"")
+                            || text.contains("\"profiles\"")
+                        {
+                            Err(comp_err.to_string())
+                        } else {
+                            Err(format!(
+                                "not a NekoTerm, Windows Terminal, or Electerm theme: {native_err}"
+                            ))
+                        }
+                    }
+                }
+            }
+        },
+        ImportKind::Yaml | ImportKind::Reg => {
+            nekoterm_store::importers::parse_competitor_themes_bytes(path, data)
+                .map(clear_ids)
+                .map_err(|e| e.to_string())
         }
         ImportKind::Text => {
-            let s = std::str::from_utf8(data).map_err(|_| "the file is not text".to_string())?;
-            let mut t = Theme::from_text(s).map_err(|e| e.to_string())?;
-            if t.name == "Imported theme" {
-                t.name = name.to_string();
+            if let Ok(s) = std::str::from_utf8(data)
+                && let Ok(mut t) = Theme::from_text(s)
+            {
+                if t.name == "Imported theme" {
+                    t.name = name.to_string();
+                }
+                return Ok(vec![t]);
             }
-            Ok(t)
+            match nekoterm_store::importers::parse_competitor_themes_bytes(path, data) {
+                Ok(themes) => return Ok(clear_ids(themes)),
+                Err(comp_err) => {
+                    let decoded = nekoterm_store::importers::common::decode_text(data);
+                    if nekoterm_store::importers::putty::looks_like_putty_reg(&decoded) {
+                        return Err(comp_err.to_string());
+                    }
+                }
+            }
+            let s = std::str::from_utf8(data).map_err(|_| "the file is not text".to_string())?;
+            Theme::from_text(s)
+                .map(|t| vec![t])
+                .map_err(|e| e.to_string())
         }
     }
 }
 
-const MAX_THEME_FILE_BYTES: u64 = 2 * 1024 * 1024;
+#[cfg(test)]
+pub fn parse_theme_bytes(path: &Path, data: &[u8]) -> Result<Theme, String> {
+    parse_themes_bytes(path, data)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "no theme found in file".to_string())
+}
 
-pub fn import_theme_file(path: &Path) -> Result<Theme, String> {
+const MAX_THEME_FILE_BYTES: u64 = nekoterm_store::importers::MAX_FILE_BYTES;
+
+pub fn import_themes_file(path: &Path) -> Result<Vec<Theme>, String> {
     use std::io::Read;
     let file =
         std::fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
@@ -494,7 +555,15 @@ pub fn import_theme_file(path: &Path) -> Result<Theme, String> {
             MAX_THEME_FILE_BYTES
         ));
     }
-    parse_theme_bytes(path, &data)
+    parse_themes_bytes(path, &data)
+}
+
+#[cfg(test)]
+pub fn import_theme_file(path: &Path) -> Result<Theme, String> {
+    import_themes_file(path)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "no theme found in file".to_string())
 }
 
 /// What the theme list draws for one theme.
@@ -1078,7 +1147,8 @@ impl SettingsDialog {
                 ))
         });
         let import_path = cx.new(|cx| {
-            TextField::new("settings-import-path", cx).placeholder("Path to a theme file")
+            TextField::new("settings-import-path", cx)
+                .placeholder("Path to theme (.itermcolors, .json, .yaml, .nekotheme)")
         });
         let export_path =
             cx.new(|cx| TextField::new("settings-export-path", cx).placeholder("file to write"));
@@ -2556,21 +2626,34 @@ impl SettingsDialog {
         with_store(
             cx,
             move |svc| {
-                let t = import_theme_file(&path)?;
+                let themes = import_themes_file(&path)?;
                 svc.store()
-                    .create_theme(t)
+                    .create_themes(themes)
                     .map_err(|e| crate::app::describe_store_error(&e))
             },
             |this, r, cx| match r {
-                Some(Ok(t)) => {
-                    this.themes_msg = Some((true, format!("Imported \"{}\".", t.name)));
-                    this.preview_theme(t.id.clone(), cx);
+                Some(Ok(themes)) if !themes.is_empty() => {
+                    let first = &themes[0];
+                    let shown = crate::ui::display::display_text(&first.name, 80);
+                    let (msg, toast) = if themes.len() == 1 {
+                        (
+                            format!("Imported \"{shown}\"."),
+                            format!("Theme \"{shown}\" imported"),
+                        )
+                    } else {
+                        (
+                            format!("Imported {} themes (showing \"{shown}\").", themes.len()),
+                            format!("Imported {} themes", themes.len()),
+                        )
+                    };
+                    this.themes_msg = Some((true, msg));
+                    this.preview_theme(first.id.clone(), cx);
                     cx.emit(AppRequest::ThemesChanged);
-                    this.toast(
-                        ToastLevel::Success,
-                        format!("Theme \"{}\" imported", t.name),
-                        cx,
-                    );
+                    this.toast(ToastLevel::Success, toast, cx);
+                    cx.notify();
+                }
+                Some(Ok(_)) => {
+                    this.themes_msg = Some((false, "No themes were found in that file.".into()));
                     cx.notify();
                 }
                 Some(Err(e)) => {
@@ -6695,6 +6778,100 @@ mod tests {
         let back = parse_theme_bytes(Path::new("t.json"), &json).expect("parse");
         assert!(back.id.is_empty(), "the store assigns a fresh id");
         assert_eq!(back.foreground, t.foreground);
+    }
+
+    #[test]
+    fn competitor_themes_import_from_wt_tabby_and_electerm() {
+        assert_eq!(
+            theme_import_kind(Path::new("config.yaml"), b""),
+            ImportKind::Yaml
+        );
+        assert_eq!(
+            theme_import_kind(Path::new("config.yml"), b""),
+            ImportKind::Yaml
+        );
+
+        let wt = r##"{
+            // JSONC comment
+            "schemes": [
+                {
+                    "name": "WT One",
+                    "foreground": "#eeeeee", "background": "#101010",
+                    "black": "#000000", "red": "#cc0000", "green": "#00cc00", "yellow": "#cccc00",
+                    "blue": "#0000cc", "purple": "#9900cc", "cyan": "#00cccc", "white": "#cccccc",
+                    "brightBlack": "#555555", "brightRed": "#ff5555", "brightGreen": "#55ff55",
+                    "brightYellow": "#ffff55", "brightBlue": "#5555ff", "brightPurple": "#dd55ff",
+                    "brightCyan": "#55ffff", "brightWhite": "#ffffff",
+                },
+                {
+                    "name": "WT Two",
+                    "foreground": "#111111", "background": "#f8f8f8",
+                    "black": "#000000", "red": "#aa0000", "green": "#00aa00", "yellow": "#aa6600",
+                    "blue": "#0000aa", "purple": "#8800aa", "cyan": "#0088aa", "white": "#aaaaaa",
+                    "brightBlack": "#444444", "brightRed": "#ee4444", "brightGreen": "#44ee44",
+                    "brightYellow": "#eeee44", "brightBlue": "#4444ee", "brightPurple": "#cc44ee",
+                    "brightCyan": "#44eeee", "brightWhite": "#ffffff",
+                },
+            ]
+        }"##;
+        let wt_list = parse_themes_bytes(Path::new("settings.json"), wt.as_bytes()).expect("wt");
+        assert_eq!(wt_list.len(), 2);
+        assert!(wt_list.iter().all(|t| t.id.is_empty()));
+        assert_eq!(wt_list[0].ansi[5], Color::hex(0x9900cc));
+        assert_eq!(wt_list[0].ansi[13], Color::hex(0xdd55ff));
+
+        let tabby = "terminal:\n  colorScheme:\n    name: Tabby Solo\n    foreground: '#f8f8f2'\n    background: '#282a36'\n    colors: ['#000000','#ff5555','#50fa7b','#f1fa8c','#bd93f9','#ff79c6','#8be9fd','#f8f8f2','#6272a4','#ff6e6e','#69ff94','#ffffa5','#d6acff','#ff92df','#a4ffff','#ffffff']\n";
+        let tabby_list =
+            parse_themes_bytes(Path::new("config.yaml"), tabby.as_bytes()).expect("tabby");
+        assert_eq!(tabby_list.len(), 1);
+        assert_eq!(tabby_list[0].name, "Tabby Solo");
+        assert!(tabby_list[0].id.is_empty());
+
+        let electerm = r##"{"name":"El Single","themeConfig":{"foreground":"#eee","background":"#222","black":"#000","red":"#a00","green":"#0a0","yellow":"#aa0","blue":"#00a","magenta":"#a0a","cyan":"#0aa","white":"#aaa","brightBlack":"#555","brightRed":"#f55","brightGreen":"#5f5","brightYellow":"#ff5","brightBlue":"#55f","brightMagenta":"#f5f","brightCyan":"#5ff","brightWhite":"#fff"}}"##;
+        let el_list =
+            parse_themes_bytes(Path::new("theme.json"), electerm.as_bytes()).expect("electerm");
+        assert_eq!(el_list.len(), 1);
+        assert_eq!(el_list[0].name, "El Single");
+        assert!(el_list[0].id.is_empty());
+
+        // Hostless UTF-16LE PuTTY Default Settings theme .reg imports cleanly, and a .reg without
+        // custom colours reports the PuTTY error instead of "the file is not text".
+        assert_eq!(
+            theme_import_kind(Path::new("dracula.reg"), b""),
+            ImportKind::Reg
+        );
+        let reg = "Windows Registry Editor Version 5.00\r\n\r\n\
+            [HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\Default%20Settings]\r\n\
+            \"Colour0\"=\"248,248,242\"\r\n\"Colour1\"=\"255,255,255\"\r\n\
+            \"Colour2\"=\"40,42,54\"\r\n\"Colour3\"=\"68,71,90\"\r\n\
+            \"Colour4\"=\"40,42,54\"\r\n\"Colour5\"=\"248,248,242\"\r\n\
+            \"Colour6\"=\"33,34,44\"\r\n\"Colour7\"=\"98,114,164\"\r\n\
+            \"Colour8\"=\"255,85,85\"\r\n\"Colour9\"=\"255,110,110\"\r\n\
+            \"Colour10\"=\"80,250,123\"\r\n\"Colour11\"=\"105,255,148\"\r\n\
+            \"Colour12\"=\"241,250,140\"\r\n\"Colour13\"=\"255,255,165\"\r\n\
+            \"Colour14\"=\"189,147,249\"\r\n\"Colour15\"=\"214,172,255\"\r\n\
+            \"Colour16\"=\"255,121,198\"\r\n\"Colour17\"=\"255,146,223\"\r\n\
+            \"Colour18\"=\"139,233,253\"\r\n\"Colour19\"=\"164,255,255\"\r\n\
+            \"Colour20\"=\"248,248,242\"\r\n\"Colour21\"=\"255,255,255\"\r\n";
+        let mut reg_utf16 = vec![0xFF, 0xFE];
+        for u in reg.encode_utf16() {
+            reg_utf16.extend_from_slice(&u.to_le_bytes());
+        }
+        let reg_list = parse_themes_bytes(Path::new("dracula.reg"), &reg_utf16).expect("putty reg");
+        assert_eq!(reg_list.len(), 1);
+        assert!(reg_list[0].id.is_empty());
+
+        let empty_reg = "Windows Registry Editor Version 5.00\r\n\r\n\
+            [HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\Plain]\r\n\"HostName\"=\"h\"\r\n";
+        let mut empty_utf16 = vec![0xFF, 0xFE];
+        for u in empty_reg.encode_utf16() {
+            empty_utf16.extend_from_slice(&u.to_le_bytes());
+        }
+        let reg_err = parse_themes_bytes(Path::new("plain.reg"), &empty_utf16).unwrap_err();
+        assert!(
+            reg_err.contains("no custom PuTTY colour schemes"),
+            "{reg_err}"
+        );
     }
 
     #[test]
