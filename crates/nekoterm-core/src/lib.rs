@@ -29,6 +29,7 @@ pub mod stream;
 #[cfg(feature = "telnet")]
 pub mod telnet;
 pub mod terminal;
+pub mod tmux_cc;
 #[cfg(feature = "update")]
 pub mod update;
 pub mod utf8;
