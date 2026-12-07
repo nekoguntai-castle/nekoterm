@@ -416,17 +416,18 @@ fn parse_electerm_bookmark(
                 ..Default::default()
             };
 
-            if let Some(kp) = b
-                .get("privateKeyPath")
-                .and_then(Value::as_str)
-                .and_then(|s| common::sanitize_optional_line(s, MAX_FIELD_LEN))
-            {
-                if kp.to_ascii_lowercase().ends_with(".ppk") {
-                    warnings.push(format!(
-                        "Electerm bookmark {title:?}: key file is in .ppk format; convert it to OpenSSH format to use it in NekoTerm"
-                    ));
+            if let Some(raw_kp) = b.get("privateKeyPath").and_then(Value::as_str) {
+                let (kp_opt, kp_dropped) = common::sanitize_key_path(raw_kp);
+                if kp_dropped {
+                    *dropped_secrets += 1;
+                } else if let Some(kp) = kp_opt {
+                    if kp.to_ascii_lowercase().ends_with(".ppk") {
+                        warnings.push(format!(
+                            "Electerm bookmark {title:?}: key file is in .ppk format; convert it to OpenSSH format to use it in NekoTerm"
+                        ));
+                    }
+                    ssh.key_path = Some(kp);
                 }
-                ssh.key_path = Some(kp);
             }
 
             if b.get("x11").and_then(Value::as_bool) == Some(true) {
@@ -483,18 +484,25 @@ fn parse_electerm_bookmark(
                     let hop_id = common::deterministic_id(
                         "electerm",
                         "hop",
-                        &format!("{}/{i}/{hh}:{hp}", src_id.unwrap_or(&title)),
+                        &format!("{}\0hop\0{i}", src_id.unwrap_or(&title)),
                     );
+                    let hop_key_path = match hop.get("privateKeyPath").and_then(Value::as_str) {
+                        Some(raw) => {
+                            let (kp, dropped) = common::sanitize_key_path(raw);
+                            if dropped {
+                                *dropped_secrets += 1;
+                            }
+                            kp
+                        }
+                        None => None,
+                    };
                     ssh.jump_chain.push(JumpHost::Inline(InlineHost {
                         id: hop_id,
                         host: hh,
                         port: hp,
                         username: hu,
                         auth_order: crate::model::default_auth_order(),
-                        key_path: hop
-                            .get("privateKeyPath")
-                            .and_then(Value::as_str)
-                            .and_then(|s| common::sanitize_optional_line(s, MAX_FIELD_LEN)),
+                        key_path: hop_key_path,
                         use_agent: true,
                         extra: Extra::new(),
                     }));
@@ -717,7 +725,13 @@ fn parse_electerm_bookmark(
             (title, Session::Local(local))
         }
         other => {
-            *unsupported_types.entry(other.to_string()).or_insert(0) += 1;
+            let clean = common::sanitize_line(other, 64);
+            let label = if clean.is_empty() {
+                "unknown".to_string()
+            } else {
+                clean
+            };
+            *unsupported_types.entry(label).or_insert(0) += 1;
             return;
         }
     };
@@ -745,24 +759,27 @@ fn parse_electerm_proxy(v: &Value, dropped_secrets: &mut usize) -> Option<Proxy>
         if trimmed.is_empty() {
             return None;
         }
-        let (stripped, dropped) = common::strip_userinfo_secret(trimmed);
-        if dropped {
-            *dropped_secrets += 1;
-        }
-        let lower = stripped.to_ascii_lowercase();
+        let lower = trimmed.to_ascii_lowercase();
         let (is_socks, rest) = if let Some(r) = lower.strip_prefix("socks5://") {
-            (true, &stripped[stripped.len() - r.len()..])
+            (true, &trimmed[trimmed.len() - r.len()..])
         } else if let Some(r) = lower.strip_prefix("http://") {
-            (false, &stripped[stripped.len() - r.len()..])
+            (false, &trimmed[trimmed.len() - r.len()..])
         } else {
             let r = lower.strip_prefix("https://")?;
-            (false, &stripped[stripped.len() - r.len()..])
+            (false, &trimmed[trimmed.len() - r.len()..])
         };
         let (username, host_port) = match rest.rfind('@') {
-            Some(at) => (
-                common::sanitize_optional_line(&rest[..at], 256),
-                &rest[at + 1..],
-            ),
+            Some(at) => {
+                let userinfo = &rest[..at];
+                let user = match userinfo.split_once(':') {
+                    Some((u, _pw)) => {
+                        *dropped_secrets += 1;
+                        common::sanitize_optional_line(u, 256)
+                    }
+                    None => common::sanitize_optional_line(userinfo, 256),
+                };
+                (user, &rest[at + 1..])
+            }
             None => (None, rest),
         };
         let host_port = host_port.trim_end_matches('/');
@@ -784,11 +801,15 @@ fn parse_electerm_proxy(v: &Value, dropped_secrets: &mut usize) -> Option<Proxy>
         });
     }
     let obj = v.as_object()?;
-    let host = obj
+    let raw_host = obj
         .get("proxyIp")
         .or_else(|| obj.get("host"))
-        .and_then(Value::as_str)
-        .and_then(|s| common::sanitize_optional_line(s, MAX_FIELD_LEN))?;
+        .and_then(Value::as_str)?;
+    let (host_opt, extracted_user, host_dropped) = common::sanitize_proxy_host(raw_host);
+    if host_dropped {
+        *dropped_secrets += 1;
+    }
+    let host = host_opt?;
     let kind = obj
         .get("proxyType")
         .or_else(|| obj.get("type"))
@@ -800,7 +821,8 @@ fn parse_electerm_proxy(v: &Value, dropped_secrets: &mut usize) -> Option<Proxy>
         .get("proxyUsername")
         .or_else(|| obj.get("username"))
         .and_then(Value::as_str)
-        .and_then(|s| common::sanitize_optional_line(s, 256));
+        .and_then(|s| common::sanitize_optional_line(s, 256))
+        .or(extracted_user);
     match kind.as_str() {
         "socks5" | "5" => {
             let port = json_u16(obj.get("proxyPort").or_else(|| obj.get("port")))
@@ -854,13 +876,6 @@ fn parse_electerm_tunnel(
             let bp = local_port?;
             let dh = remote_host?;
             let dp = remote_port?;
-            if let Some(bh) = &local_host {
-                if common::is_non_loopback_bind(bh) {
-                    warnings.push(format!(
-                        "Electerm bookmark {title:?}: port forward listens on non-loopback address {bh}"
-                    ));
-                }
-            }
             PortForward::Local {
                 name,
                 bind_host: local_host,
@@ -873,13 +888,6 @@ fn parse_electerm_tunnel(
             let bp = remote_port?;
             let dh = local_host.unwrap_or_else(|| "127.0.0.1".into());
             let dp = local_port?;
-            if let Some(bh) = &remote_host {
-                if common::is_non_loopback_bind(bh) {
-                    warnings.push(format!(
-                        "Electerm bookmark {title:?}: remote forward listens on non-loopback address {bh}"
-                    ));
-                }
-            }
             PortForward::Remote {
                 name,
                 bind_host: remote_host,
@@ -890,13 +898,6 @@ fn parse_electerm_tunnel(
         }
         "dynamicForward" => {
             let bp = local_port?;
-            if let Some(bh) = &local_host {
-                if common::is_non_loopback_bind(bh) {
-                    warnings.push(format!(
-                        "Electerm bookmark {title:?}: dynamic forward listens on non-loopback address {bh}"
-                    ));
-                }
-            }
             PortForward::Dynamic {
                 name,
                 bind_host: local_host,
@@ -905,7 +906,17 @@ fn parse_electerm_tunnel(
         }
         _ => return None,
     };
-    fwd.problem().is_none().then_some(fwd)
+    if fwd.problem().is_some() {
+        return None;
+    }
+    if let Some(bh) = fwd.bind_host() {
+        if common::is_non_loopback_bind(bh) {
+            warnings.push(format!(
+                "Electerm bookmark {title:?}: port forward listens on non-loopback address {bh}"
+            ));
+        }
+    }
+    Some(fwd)
 }
 
 fn extract_electerm_themes(root: &Value, id_mint: &mut IdMint) -> Vec<Theme> {

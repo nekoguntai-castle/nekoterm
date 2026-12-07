@@ -78,6 +78,25 @@ pub struct ParsedImport {
 
 /// Detect whether `bytes` (from `path`) is a native NekoTerm export or a supported competitor export.
 pub fn detect_import_bytes(path: &Path, bytes: &[u8]) -> DetectedImport {
+    // Files larger than MAX_FILE_BYTES (16 MiB) are only checked as strict native NekoTerm JSON
+    // to avoid running third-party decoders/parsers over huge payloads.
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+        if let Ok(s) = std::str::from_utf8(body) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(s.trim_start()) {
+                if v.get("format").and_then(|f| f.as_str()) == Some(crate::exchange::FORMAT) {
+                    return DetectedImport::NekoTerm {
+                        has_secrets: v.get("secrets").is_some_and(|sec| !sec.is_null()),
+                    };
+                }
+            }
+        }
+        return DetectedImport::Unknown(
+            "file exceeds the 16 MiB limit for third-party imports and is not a NekoTerm export"
+                .into(),
+        );
+    }
+
     let ext = path
         .extension()
         .and_then(|e| e.to_str())

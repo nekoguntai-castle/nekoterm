@@ -19,10 +19,12 @@ use crate::theme::{Color, Theme};
 pub(crate) struct PuttySessionRecord {
     /// Raw subkey name (percent-encoded in PuTTY).
     pub raw_name: String,
-    /// Lower-cased value name -> string value.
+    /// Lower-cased value name -> string value (never stores `proxypassword`).
     pub strings: HashMap<String, String>,
     /// Lower-cased value name -> DWORD value.
     pub dwords: HashMap<String, u32>,
+    /// Whether a non-empty `ProxyPassword` value was seen (value itself is never retained).
+    pub has_proxy_password: bool,
 }
 
 impl PuttySessionRecord {
@@ -68,15 +70,36 @@ pub fn parse_reg(text: &str) -> Result<ParsedImport> {
     map_records(CompetitorFormat::PuttyReg, records)
 }
 
-/// Extract custom non-default themes from a PuTTY `.reg` file.
+/// Extract custom non-default themes from a PuTTY `.reg` file, including standalone colour-scheme
+/// `.reg` files whose session is `"Default Settings"` or has no `HostName`/`Protocol`.
 pub fn parse_reg_themes(text: &str) -> Result<Vec<Theme>> {
-    let parsed = parse_reg(text)?;
-    if parsed.doc.themes.is_empty() {
+    let (_is_v5, records) =
+        parse_reg_records(text).map_err(|e| Error::ThemeParse(e.to_string()))?;
+    let mut seen: HashMap<[Color; 20], ()> = HashMap::new();
+    let mut themes = Vec::new();
+    for rec in records {
+        if themes.len() >= MAX_THEMES {
+            break;
+        }
+        let decoded = percent_decode_name(&rec.raw_name);
+        let title = common::sanitize_line(&decoded, 256);
+        let title = if title.is_empty() {
+            "PuTTY Theme".to_string()
+        } else {
+            title
+        };
+        if let Some((palette_key, theme)) = extract_putty_theme(&title, &rec) {
+            if seen.insert(palette_key, ()).is_none() {
+                themes.push(theme);
+            }
+        }
+    }
+    if themes.is_empty() {
         return Err(Error::ThemeParse(
             "no custom PuTTY colour schemes found in this registry file".into(),
         ));
     }
-    Ok(parsed.doc.themes)
+    Ok(themes)
 }
 
 /// True if `text` looks like a Windows `.reg` export containing PuTTY sessions.
@@ -116,7 +139,7 @@ fn parse_reg_records(text: &str) -> Result<(bool, Vec<PuttySessionRecord>)> {
         if !trimmed_end.starts_with('[')
             && !trimmed_end.starts_with(';')
             && trimmed_end.ends_with('\\')
-            && trimmed_end.contains("=hex")
+            && trimmed_end.to_ascii_lowercase().contains("=hex")
         {
             current.push_str(&trimmed_end[..trimmed_end.len() - 1]);
             continuing = true;
@@ -164,6 +187,7 @@ fn parse_reg_records(text: &str) -> Result<(bool, Vec<PuttySessionRecord>)> {
                         raw_name: session_name.to_string(),
                         strings: HashMap::new(),
                         dwords: HashMap::new(),
+                        has_proxy_password: false,
                     });
                     active_idx = Some(records.len() - 1);
                 } else {
@@ -184,7 +208,13 @@ fn parse_reg_records(text: &str) -> Result<(bool, Vec<PuttySessionRecord>)> {
         let val = val_raw.trim();
         if val.starts_with('"') && val.ends_with('"') && val.len() >= 2 {
             let s = unescape_reg_string(&val[1..val.len() - 1]);
-            records[idx].strings.insert(key_lower, s);
+            if key_lower == "proxypassword" {
+                if !s.trim().is_empty() {
+                    records[idx].has_proxy_password = true;
+                }
+            } else {
+                records[idx].strings.insert(key_lower, s);
+            }
         } else if let Some(hex) = val
             .strip_prefix("dword:")
             .or_else(|| val.strip_prefix("DWORD:"))
@@ -199,7 +229,13 @@ fn parse_reg_records(text: &str) -> Result<(bool, Vec<PuttySessionRecord>)> {
             .or_else(|| val.strip_prefix("HEX(1):"))
         {
             if let Some(s) = decode_reg_hex_string(hex_body, is_v5) {
-                records[idx].strings.insert(key_lower, s);
+                if key_lower == "proxypassword" {
+                    if !s.trim().is_empty() {
+                        records[idx].has_proxy_password = true;
+                    }
+                } else {
+                    records[idx].strings.insert(key_lower, s);
+                }
             }
         }
     }
@@ -355,10 +391,7 @@ pub(crate) fn map_records(
         };
 
         // Always account for ProxyPassword even if proxy or protocol is skipped.
-        if rec
-            .str_val("proxypassword")
-            .is_some_and(|p| !p.trim().is_empty())
-        {
+        if rec.has_proxy_password {
             dropped_secrets += 1;
         }
 
@@ -396,16 +429,18 @@ pub(crate) fn map_records(
                     ..Default::default()
                 };
 
-                if let Some(key) = rec
-                    .str_val("publickeyfile")
-                    .and_then(|s| common::sanitize_optional_line(s, MAX_FIELD_LEN))
-                {
-                    if key.to_ascii_lowercase().ends_with(".ppk") {
-                        warnings.push(format!(
-                            "PuTTY session {title:?}: key file is in .ppk format; convert it to OpenSSH format with PuTTYgen to use it in NekoTerm"
-                        ));
+                if let Some(raw_key) = rec.str_val("publickeyfile") {
+                    let (key_opt, key_dropped) = common::sanitize_key_path(raw_key);
+                    if key_dropped {
+                        dropped_secrets += 1;
+                    } else if let Some(key) = key_opt {
+                        if key.to_ascii_lowercase().ends_with(".ppk") {
+                            warnings.push(format!(
+                                "PuTTY session {title:?}: key file is in .ppk format; convert it to OpenSSH format with PuTTYgen to use it in NekoTerm"
+                            ));
+                        }
+                        ssh.key_path = Some(key);
                     }
-                    ssh.key_path = Some(key);
                 }
 
                 let ping_mins = rec.dword_val("pinginterval").unwrap_or(0);
@@ -451,7 +486,9 @@ pub(crate) fn map_records(
                     }
                 }
 
-                if let Some(proxy) = map_putty_proxy(&title, &rec, &mut warnings) {
+                if let Some(proxy) =
+                    map_putty_proxy(&title, &rec, &mut warnings, &mut dropped_secrets)
+                {
                     ssh.proxy = Some(proxy);
                 }
 
@@ -572,7 +609,13 @@ pub(crate) fn map_records(
                 })
             }
             other => {
-                *unsupported_protos.entry(other.to_string()).or_insert(0) += 1;
+                let clean = common::sanitize_line(other, 64);
+                let label = if clean.is_empty() {
+                    "unknown".to_string()
+                } else {
+                    clean
+                };
+                *unsupported_protos.entry(label).or_insert(0) += 1;
                 continue;
             }
         };
@@ -640,13 +683,17 @@ fn map_putty_proxy(
     title: &str,
     rec: &PuttySessionRecord,
     warnings: &mut Vec<String>,
+    dropped_secrets: &mut usize,
 ) -> Option<Proxy> {
     match rec.dword_val("proxymethod").unwrap_or(0) {
         0 => None,
         2 => {
-            let host = rec
-                .str_val("proxyhost")
-                .and_then(|s| common::sanitize_optional_line(s, MAX_FIELD_LEN))?;
+            let (host_opt, extracted_user, host_dropped) =
+                common::sanitize_proxy_host(rec.str_val("proxyhost").unwrap_or(""));
+            if host_dropped {
+                *dropped_secrets += 1;
+            }
+            let host = host_opt?;
             let port = rec
                 .dword_val("proxyport")
                 .and_then(|p| u16::try_from(p).ok())
@@ -654,7 +701,8 @@ fn map_putty_proxy(
                 .unwrap_or(1080);
             let username = rec
                 .str_val("proxyusername")
-                .and_then(|s| common::sanitize_optional_line(s, 256));
+                .and_then(|s| common::sanitize_optional_line(s, 256))
+                .or(extracted_user);
             Some(Proxy::Socks5 {
                 host,
                 port,
@@ -662,9 +710,12 @@ fn map_putty_proxy(
             })
         }
         3 => {
-            let host = rec
-                .str_val("proxyhost")
-                .and_then(|s| common::sanitize_optional_line(s, MAX_FIELD_LEN))?;
+            let (host_opt, extracted_user, host_dropped) =
+                common::sanitize_proxy_host(rec.str_val("proxyhost").unwrap_or(""));
+            if host_dropped {
+                *dropped_secrets += 1;
+            }
+            let host = host_opt?;
             let port = rec
                 .dword_val("proxyport")
                 .and_then(|p| u16::try_from(p).ok())
@@ -672,7 +723,8 @@ fn map_putty_proxy(
                 .unwrap_or(8080);
             let username = rec
                 .str_val("proxyusername")
-                .and_then(|s| common::sanitize_optional_line(s, 256));
+                .and_then(|s| common::sanitize_optional_line(s, 256))
+                .or(extracted_user);
             Some(Proxy::Http {
                 host,
                 port,
@@ -734,13 +786,6 @@ fn parse_putty_forwards(
                     ));
                     continue;
                 };
-                if let Some(bh) = &bind_host {
-                    if common::is_non_loopback_bind(bh) {
-                        warnings.push(format!(
-                            "PuTTY session {title:?}: port forward listens on non-loopback address {bh}"
-                        ));
-                    }
-                }
                 let fwd = if matches!(dir, 'L' | 'l') {
                     PortForward::Local {
                         name: String::new(),
@@ -759,6 +804,13 @@ fn parse_putty_forwards(
                     }
                 };
                 if fwd.problem().is_none() {
+                    if let Some(bh) = fwd.bind_host() {
+                        if common::is_non_loopback_bind(bh) {
+                            warnings.push(format!(
+                                "PuTTY session {title:?}: port forward listens on non-loopback address {bh}"
+                            ));
+                        }
+                    }
                     out.push(fwd);
                 }
             }
@@ -770,19 +822,19 @@ fn parse_putty_forwards(
                     ));
                     continue;
                 };
-                if let Some(bh) = &bind_host {
-                    if common::is_non_loopback_bind(bh) {
-                        warnings.push(format!(
-                            "PuTTY session {title:?}: dynamic forward listens on non-loopback address {bh}"
-                        ));
-                    }
-                }
                 let fwd = PortForward::Dynamic {
                     name: String::new(),
                     bind_host,
                     bind_port,
                 };
                 if fwd.problem().is_none() {
+                    if let Some(bh) = fwd.bind_host() {
+                        if common::is_non_loopback_bind(bh) {
+                            warnings.push(format!(
+                                "PuTTY session {title:?}: dynamic forward listens on non-loopback address {bh}"
+                            ));
+                        }
+                    }
                     out.push(fwd);
                 }
             }

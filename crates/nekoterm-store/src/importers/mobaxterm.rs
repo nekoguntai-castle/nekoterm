@@ -20,7 +20,10 @@ pub fn looks_like_mobaxterm(text: &str) -> bool {
     for raw in clean.lines().take(200) {
         let l = raw.trim();
         if l.eq_ignore_ascii_case("[Bookmarks]")
-            || (l.starts_with("[Bookmarks_") && l.ends_with(']'))
+            || (l
+                .get(..11)
+                .is_some_and(|p| p.eq_ignore_ascii_case("[Bookmarks_"))
+                && l.ends_with(']'))
         {
             has_bookmarks_section = true;
         } else if l.starts_with("SubRep=") || l.starts_with("ImgNum=") || l.contains("=#") {
@@ -339,7 +342,7 @@ fn parse_session_entry(
                     let hop_id = common::deterministic_id(
                         "mobaxterm",
                         "hop",
-                        &format!("{group_path}/{title}/hop/{i}/{gh}:{gp}"),
+                        &format!("{group_path}\0{title}\0{proto_code}\0hop\0{i}"),
                     );
                     ssh.jump_chain.push(JumpHost::Inline(InlineHost {
                         id: hop_id,
@@ -355,10 +358,18 @@ fn parse_session_entry(
             }
 
             // Field 14: Private key path (MobaXterm standard position; some versions place it at 15).
-            let key_candidate = common::sanitize_optional_line(get_field(14), MAX_FIELD_LEN)
+            let (key14, drop14) = common::sanitize_key_path(get_field(14));
+            if drop14 {
+                *dropped_secrets += 1;
+            }
+            let key_candidate = key14
                 .filter(|k| !matches!(k.as_str(), "-1" | "0" | "1"))
                 .or_else(|| {
-                    common::sanitize_optional_line(get_field(15), MAX_FIELD_LEN).filter(|k| {
+                    let (key15, drop15) = common::sanitize_key_path(get_field(15));
+                    if drop15 {
+                        *dropped_secrets += 1;
+                    }
+                    key15.filter(|k| {
                         (k.contains('/') || k.contains('\\'))
                             && !k.starts_with("L:")
                             && !k.starts_with("R:")
@@ -500,24 +511,31 @@ fn parse_session_entry(
         }
         other => {
             let label = match other {
-                "2" => "Rsh",
-                "3" => "Xdmcp",
-                "6" => "FTP",
-                "7" => "SFTP",
-                "9" => "Shell",
-                "10" => "Browser",
-                "11" => "Mosh",
-                "12" => "S3",
-                "13" => "WSL",
-                "14" => "CMD",
-                _ => other,
+                "2" => "Rsh".to_string(),
+                "3" => "Xdmcp".to_string(),
+                "6" => "FTP".to_string(),
+                "7" => "SFTP".to_string(),
+                "9" => "Shell".to_string(),
+                "10" => "Browser".to_string(),
+                "11" => "Mosh".to_string(),
+                "12" => "S3".to_string(),
+                "13" => "WSL".to_string(),
+                "14" => "CMD".to_string(),
+                _ => {
+                    let clean = common::sanitize_line(other, 64);
+                    if clean.is_empty() {
+                        "unknown".to_string()
+                    } else {
+                        clean
+                    }
+                }
             };
-            *unsupported_protos.entry(label.to_string()).or_insert(0) += 1;
+            *unsupported_protos.entry(label).or_insert(0) += 1;
             return;
         }
     };
 
-    let natural_key = format!("{group_path}\0{title}\0{proto_code}\0{}", session.host());
+    let natural_key = format!("{group_path}\0{title}\0{proto_code}");
     let mut bm = Bookmark::new(&title, session);
     bm.id = id_mint.mint("bookmark", &natural_key);
     bm.group_id = group_id.clone();
@@ -560,13 +578,6 @@ fn parse_moba_forwards(
                 };
                 if let Some((bind_host, bind_port, dh, dest_port)) = parsed {
                     let dest_host = common::sanitize_line(dh, 256);
-                    if let Some(bh) = &bind_host {
-                        if common::is_non_loopback_bind(bh) {
-                            warnings.push(format!(
-                                "MobaXterm session {title:?}: port forward listens on non-loopback address {bh}"
-                            ));
-                        }
-                    }
                     let fwd = if is_local {
                         PortForward::Local {
                             name: String::new(),
@@ -585,6 +596,13 @@ fn parse_moba_forwards(
                         }
                     };
                     if fwd.problem().is_none() {
+                        if let Some(bh) = fwd.bind_host() {
+                            if common::is_non_loopback_bind(bh) {
+                                warnings.push(format!(
+                                    "MobaXterm session {title:?}: port forward listens on non-loopback address {bh}"
+                                ));
+                            }
+                        }
                         out.push(fwd);
                     }
                 }
@@ -597,19 +615,19 @@ fn parse_moba_forwards(
                     _ => None,
                 };
                 if let Some((bind_host, bind_port)) = parsed {
-                    if let Some(bh) = &bind_host {
-                        if common::is_non_loopback_bind(bh) {
-                            warnings.push(format!(
-                                "MobaXterm session {title:?}: dynamic forward listens on non-loopback address {bh}"
-                            ));
-                        }
-                    }
                     let fwd = PortForward::Dynamic {
                         name: String::new(),
                         bind_host,
                         bind_port,
                     };
                     if fwd.problem().is_none() {
+                        if let Some(bh) = fwd.bind_host() {
+                            if common::is_non_loopback_bind(bh) {
+                                warnings.push(format!(
+                                    "MobaXterm session {title:?}: dynamic forward listens on non-loopback address {bh}"
+                                ));
+                            }
+                        }
                         out.push(fwd);
                     }
                 }

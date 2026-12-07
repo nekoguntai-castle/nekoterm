@@ -823,3 +823,326 @@ fn intra_file_duplicate_natural_keys_are_both_imported() {
     assert_eq!(r.bookmarks.created, 2);
     assert_eq!(r.bookmarks.skipped, 0);
 }
+
+#[test]
+fn password_smuggling_with_slash_spaces_and_proxy_hosts_is_stripped() {
+    // Passwords with `/` or spaces must be stripped and counted; benign spaces must not trigger dropped.
+    let (h, u, d) = common::sanitize_host_and_user("alice:p/w@host.example");
+    assert_eq!(
+        (h.as_str(), u.as_deref(), d),
+        ("host.example", Some("alice"), true)
+    );
+
+    let (h, u, d) = common::sanitize_host_and_user("alice:my secret@host.example");
+    assert_eq!(
+        (h.as_str(), u.as_deref(), d),
+        ("host.example", Some("alice"), true)
+    );
+
+    let (h, u, d) = common::sanitize_host_and_user("ssh://alice:p/w@host.example");
+    assert_eq!(
+        (h.as_str(), u.as_deref(), d),
+        ("host.example", Some("alice"), true)
+    );
+
+    let (h, u, d) = common::sanitize_host_and_user("  host.example  ");
+    assert_eq!((h.as_str(), u.as_deref(), d), ("host.example", None, false));
+
+    // Electerm string proxy URL and object proxyIp with slash/space passwords.
+    let el = serde_json::json!({
+        "bookmarks": [
+            {
+                "id": "p1",
+                "title": "StrProxy",
+                "host": "target.example",
+                "proxy": "socks5://puser:s/lash pw@127.0.0.1:1080"
+            },
+            {
+                "id": "p2",
+                "title": "ObjProxy",
+                "host": "target2.example",
+                "proxy": { "proxyIp": "ouser:obj/secret@127.0.0.1", "proxyPort": 8080, "proxyType": "http" }
+            }
+        ],
+        "bookmarkGroups": []
+    })
+    .to_string();
+    let el_parsed = parse_competitor_bytes(CompetitorFormat::Electerm, el.as_bytes()).unwrap();
+    assert_eq!(el_parsed.dropped_secrets, 2);
+    assert_no_secret_leak(&format!("{el_parsed:?}"), &["s/lash pw", "obj/secret"]);
+    let Session::Ssh(s1) = &el_parsed.doc.bookmarks[0].session else {
+        panic!("expected ssh");
+    };
+    assert_eq!(
+        s1.proxy,
+        Some(Proxy::Socks5 {
+            host: "127.0.0.1".into(),
+            port: 1080,
+            username: Some("puser".into()),
+        })
+    );
+    let Session::Ssh(s2) = &el_parsed.doc.bookmarks[1].session else {
+        panic!("expected ssh");
+    };
+    assert_eq!(
+        s2.proxy,
+        Some(Proxy::Http {
+            host: "127.0.0.1".into(),
+            port: 8080,
+            username: Some("ouser".into()),
+        })
+    );
+
+    // PuTTY ProxyHost and Tabby socksProxyHost/httpProxyHost strip user:pass@.
+    let reg = "Windows Registry Editor Version 5.00\r\n\r\n\
+        [HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\Prox]\r\n\
+        \"HostName\"=\"srv.example\"\r\n\
+        \"ProxyMethod\"=dword:00000002\r\n\
+        \"ProxyHost\"=\"pu:putty/pw@proxy.lan\"\r\n\
+        \"ProxyPort\"=dword:00000438\r\n";
+    let p_putty = parse_competitor_bytes(CompetitorFormat::PuttyReg, reg.as_bytes()).unwrap();
+    assert_eq!(p_putty.dropped_secrets, 1);
+    assert_no_secret_leak(&format!("{p_putty:?}"), &["putty/pw"]);
+    let Session::Ssh(ps) = &p_putty.doc.bookmarks[0].session else {
+        panic!("expected ssh");
+    };
+    assert_eq!(
+        ps.proxy,
+        Some(Proxy::Socks5 {
+            host: "proxy.lan".into(),
+            port: 1080,
+            username: Some("pu".into()),
+        })
+    );
+
+    let tabby = "profiles:\n  - id: t1\n    type: ssh\n    name: T\n    options:\n      host: srv.example\n      socksProxyHost: 'tu:tabby/pw@proxy.lan'\n      socksProxyPort: 1080\n";
+    let p_tabby = parse_competitor_bytes(CompetitorFormat::Tabby, tabby.as_bytes()).unwrap();
+    assert_eq!(p_tabby.dropped_secrets, 1);
+    assert_no_secret_leak(&format!("{p_tabby:?}"), &["tabby/pw"]);
+    let Session::Ssh(ts) = &p_tabby.doc.bookmarks[0].session else {
+        panic!("expected ssh");
+    };
+    assert_eq!(
+        ts.proxy,
+        Some(Proxy::Socks5 {
+            host: "proxy.lan".into(),
+            port: 1080,
+            username: Some("tu".into()),
+        })
+    );
+}
+
+#[test]
+fn standalone_putty_default_settings_theme_reg_imports() {
+    // Hostless Default Settings colour-scheme .reg (standard PuTTY theme distribution format).
+    let reg = "Windows Registry Editor Version 5.00\r\n\r\n\
+        [HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\Default%20Settings]\r\n\
+        \"Colour0\"=\"248,248,242\"\r\n\
+        \"Colour1\"=\"255,255,255\"\r\n\
+        \"Colour2\"=\"40,42,54\"\r\n\
+        \"Colour3\"=\"68,71,90\"\r\n\
+        \"Colour4\"=\"40,42,54\"\r\n\
+        \"Colour5\"=\"248,248,242\"\r\n\
+        \"Colour6\"=\"33,34,44\"\r\n\
+        \"Colour7\"=\"98,114,164\"\r\n\
+        \"Colour8\"=\"255,85,85\"\r\n\
+        \"Colour9\"=\"255,110,110\"\r\n\
+        \"Colour10\"=\"80,250,123\"\r\n\
+        \"Colour11\"=\"105,255,148\"\r\n\
+        \"Colour12\"=\"241,250,140\"\r\n\
+        \"Colour13\"=\"255,255,165\"\r\n\
+        \"Colour14\"=\"189,147,249\"\r\n\
+        \"Colour15\"=\"214,172,255\"\r\n\
+        \"Colour16\"=\"255,121,198\"\r\n\
+        \"Colour17\"=\"255,146,223\"\r\n\
+        \"Colour18\"=\"139,233,253\"\r\n\
+        \"Colour19\"=\"164,255,255\"\r\n\
+        \"Colour20\"=\"248,248,242\"\r\n\
+        \"Colour21\"=\"255,255,255\"\r\n";
+    let mut utf16 = vec![0xFF, 0xFE];
+    for u in reg.encode_utf16() {
+        utf16.extend_from_slice(&u.to_le_bytes());
+    }
+    let themes = parse_competitor_themes_bytes(Path::new("dracula.reg"), &utf16).unwrap();
+    assert_eq!(themes.len(), 1);
+    assert_eq!(themes[0].background, Color::new(40, 42, 54));
+}
+
+#[test]
+fn yaml_leading_bom_and_large_multiline_flow_sequence_is_linear() {
+    let mut doc = String::from("\u{feff}items: [\n");
+    for i in 0..2_000 {
+        doc.push_str(&format!("  {i},\n"));
+    }
+    doc.push_str("]\n");
+    let v = yaml::parse_yaml(&doc).expect("bom + multiline flow");
+    assert_eq!(v.get("items").unwrap().as_seq().unwrap().len(), 2_000);
+}
+
+#[test]
+fn unsupported_protocol_and_type_warnings_are_sanitized() {
+    let hostile = "bad\u{202E}\x1b[31mproto";
+    let reg = format!(
+        "Windows Registry Editor Version 5.00\r\n\r\n\
+        [HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\S]\r\n\
+        \"Protocol\"=\"{hostile}\"\r\n\
+        \"HostName\"=\"h.example\"\r\n"
+    );
+    let p = parse_competitor_bytes(CompetitorFormat::PuttyReg, reg.as_bytes()).unwrap();
+    let w = p.warnings.join("\n");
+    assert!(!w.contains('\u{202E}') && !w.contains('\x1b'), "{w:?}");
+
+    let el = serde_json::json!({
+        "bookmarks": [{"id": "1", "title": "x", "type": hostile, "host": "h"}],
+        "bookmarkGroups": []
+    })
+    .to_string();
+    let pe = parse_competitor_bytes(CompetitorFormat::Electerm, el.as_bytes()).unwrap();
+    let we = pe.warnings.join("\n");
+    assert!(!we.contains('\u{202E}') && !we.contains('\x1b'), "{we:?}");
+}
+
+#[test]
+fn inline_pem_in_key_path_fields_is_rejected_across_formats() {
+    let pem =
+        "-----BEGIN OPENSSH PRIVATE KEY-----\\nSECRET_PEM_BODY\\n-----END OPENSSH PRIVATE KEY-----";
+    let reg = format!(
+        "Windows Registry Editor Version 5.00\r\n\r\n\
+        [HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\PemKey]\r\n\
+        \"HostName\"=\"h.example\"\r\n\
+        \"PublicKeyFile\"=\"{pem}\"\r\n"
+    );
+    let pp = parse_competitor_bytes(CompetitorFormat::PuttyReg, reg.as_bytes()).unwrap();
+    assert_eq!(pp.dropped_secrets, 1);
+    assert_no_secret_leak(&format!("{pp:?}"), &["SECRET_PEM_BODY"]);
+    let Session::Ssh(s) = &pp.doc.bookmarks[0].session else {
+        panic!("expected ssh");
+    };
+    assert!(s.key_path.is_none());
+
+    let tabby = "profiles:\n  - id: k1\n    type: ssh\n    name: K\n    options:\n      host: h.example\n      privateKeys:\n        - \"-----BEGIN RSA PRIVATE KEY-----\\nTABBY_PEM_BODY\"\n";
+    let pt = parse_competitor_bytes(CompetitorFormat::Tabby, tabby.as_bytes()).unwrap();
+    assert_eq!(pt.dropped_secrets, 1);
+    assert_no_secret_leak(&format!("{pt:?}"), &["TABBY_PEM_BODY"]);
+    let Session::Ssh(ts) = &pt.doc.bookmarks[0].session else {
+        panic!("expected ssh");
+    };
+    assert!(ts.key_path.is_none());
+}
+
+#[test]
+fn tabby_jump_host_skips_control_only_host_target() {
+    let yaml_text = "profiles:\n  - id: bad-jump\n    type: ssh\n    name: BadJump\n    options:\n      host: \"\\u0001\\u200b\"\n  - id: app\n    type: ssh\n    name: App\n    options:\n      host: app.example\n      jumpHost: bad-jump\n";
+    let p = parse_competitor_bytes(CompetitorFormat::Tabby, yaml_text.as_bytes()).unwrap();
+    assert_eq!(p.doc.bookmarks.len(), 1);
+    let Session::Ssh(s) = &p.doc.bookmarks[0].session else {
+        panic!("expected ssh");
+    };
+    assert!(
+        s.jump_chain.is_empty(),
+        "must not emit dangling JumpHost::Bookmark"
+    );
+}
+
+#[test]
+fn mobaxterm_and_electerm_overwrite_detects_host_and_hop_changes() {
+    // MobaXterm: case-insensitive [BOOKMARKS_1], changing host & gateway host triggers HostChange.
+    let mxt1 =
+        "[BOOKMARKS_1]\r\nSubRep=Ops\r\nSrv=#109#0%old.example%22%u%%0%0%%gw1.example%22%ju#\r\n";
+    let mxt2 =
+        "[BOOKMARKS_1]\r\nSubRep=Ops\r\nSrv=#109#0%new.example%22%u%%0%0%%gw2.example%22%ju#\r\n";
+    assert_eq!(
+        detect_import_bytes(Path::new("a.mxtsessions"), mxt1.as_bytes()),
+        DetectedImport::Competitor(CompetitorFormat::MobaXterm)
+    );
+    let p1 = parse_competitor_bytes(CompetitorFormat::MobaXterm, mxt1.as_bytes()).unwrap();
+    let p2 = parse_competitor_bytes(CompetitorFormat::MobaXterm, mxt2.as_bytes()).unwrap();
+    assert_eq!(p1.doc.bookmarks[0].id, p2.doc.bookmarks[0].id);
+
+    let store = Store::open_in_memory().unwrap();
+    store.import_parsed(&p1, &ImportOptions::default()).unwrap();
+    let ow = store
+        .import_parsed(
+            &p2,
+            &ImportOptions {
+                strategy: MergeStrategy::Overwrite,
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        ow.host_changes.len() >= 2,
+        "both main host and inline jump hop changes must be detected: {:?}",
+        ow.host_changes
+    );
+
+    // Electerm: inline hop host change keeps hop_id and triggers HostChange.
+    let el1 = serde_json::json!({
+        "bookmarks": [{
+            "id": "e1", "title": "Box", "host": "app.example",
+            "connectionHopping": [{"host": "hop-old.example", "port": 22, "username": "u"}]
+        }],
+        "bookmarkGroups": []
+    })
+    .to_string();
+    let el2 = serde_json::json!({
+        "bookmarks": [{
+            "id": "e1", "title": "Box", "host": "app.example",
+            "connectionHopping": [{"host": "hop-new.example", "port": 22, "username": "u"}]
+        }],
+        "bookmarkGroups": []
+    })
+    .to_string();
+    let ep1 = parse_competitor_bytes(CompetitorFormat::Electerm, el1.as_bytes()).unwrap();
+    let ep2 = parse_competitor_bytes(CompetitorFormat::Electerm, el2.as_bytes()).unwrap();
+    store
+        .import_parsed(&ep1, &ImportOptions::default())
+        .unwrap();
+    let eow = store
+        .import_parsed(
+            &ep2,
+            &ImportOptions {
+                strategy: MergeStrategy::Overwrite,
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(eow.host_changes.len(), 1);
+    assert!(eow.host_changes[0].old.contains("hop-old.example"));
+    assert!(eow.host_changes[0].new.contains("hop-new.example"));
+}
+
+#[test]
+fn oversized_non_nekoterm_bytes_skip_competitor_detection() {
+    let mut big = Vec::with_capacity(common::MAX_FILE_BYTES as usize + 64);
+    big.extend_from_slice(b"{\"bookmarks\":[],\"bookmarkGroups\":[],\"pad\":\"");
+    big.resize(common::MAX_FILE_BYTES as usize + 32, b'x');
+    big.extend_from_slice(b"\"}");
+    let detected = detect_import_bytes(Path::new("huge.json"), &big);
+    assert!(
+        matches!(detected, DetectedImport::Unknown(ref s) if s.contains("16 MiB")),
+        "expected 16 MiB unknown, got {detected:?}"
+    );
+}
+
+#[test]
+fn create_themes_is_atomic_on_error() {
+    let store = Store::open_in_memory().unwrap();
+    let mut t1 = nekoterm_store::theme::builtin_themes().remove(0);
+    t1.id = String::new();
+    t1.name = "Batch One".into();
+    let builtin = nekoterm_store::theme::builtin_themes().remove(0);
+    assert!(store.create_themes(vec![t1.clone(), builtin]).is_err());
+    assert!(
+        store.list_user_themes().unwrap().is_empty(),
+        "failed batch must roll back cleanly"
+    );
+
+    let mut t2 = t1.clone();
+    t2.name = "Batch Two".into();
+    let created = store.create_themes(vec![t1, t2]).unwrap();
+    assert_eq!(created.len(), 2);
+    assert_eq!(store.list_user_themes().unwrap().len(), 2);
+}

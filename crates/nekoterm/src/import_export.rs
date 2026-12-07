@@ -721,11 +721,33 @@ enum ExportState {
     Failed(OpError),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ImportSource {
     File,
     #[cfg_attr(not(windows), allow(dead_code))]
     PuttyRegistry,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PathEditAction {
+    Ignore,
+    Changed,
+    Submit { reset_source: bool },
+}
+
+/// Pure decision for `import_path` edits/submits so busy states never mutate source/detected
+/// and submitting a file path after PuTTY Registry resets the source and invalidates the preview.
+fn path_edit_action(state: &ImportState, source: ImportSource, is_submit: bool) -> PathEditAction {
+    if state.busy() {
+        return PathEditAction::Ignore;
+    }
+    if is_submit {
+        PathEditAction::Submit {
+            reset_source: source != ImportSource::File,
+        }
+    } else {
+        PathEditAction::Changed
+    }
 }
 
 pub struct ImportExportDialog {
@@ -958,6 +980,11 @@ impl ImportExportDialog {
             window,
             |this, _f, ev: &FieldEvent, window, cx| match ev {
                 FieldEvent::Changed => {
+                    if path_edit_action(&this.state, this.import_source, false)
+                        == PathEditAction::Ignore
+                    {
+                        return;
+                    }
                     this.import_source = ImportSource::File;
                     this.detected = None;
                     this.options_changed(cx);
@@ -966,7 +993,17 @@ impl ImportExportDialog {
                     this.schedule_inspect(window, cx);
                 }
                 FieldEvent::Submit => {
-                    this.import_source = ImportSource::File;
+                    match path_edit_action(&this.state, this.import_source, true) {
+                        PathEditAction::Ignore => return,
+                        PathEditAction::Submit { reset_source } => {
+                            if reset_source {
+                                this.import_source = ImportSource::File;
+                                this.detected = None;
+                                this.options_changed(cx);
+                            }
+                        }
+                        PathEditAction::Changed => {}
+                    }
                     this.inspect(window, cx, false);
                 }
                 FieldEvent::Cancel => cx.emit(AppRequest::CloseDialog),
@@ -976,7 +1013,12 @@ impl ImportExportDialog {
             &import_pass,
             window,
             |this, _f, ev: &FieldEvent, window, cx| match ev {
-                FieldEvent::Changed => this.options_changed(cx),
+                FieldEvent::Changed => {
+                    if this.state.busy() {
+                        return;
+                    }
+                    this.options_changed(cx);
+                }
                 FieldEvent::Submit => this.start_preview(window, cx),
                 FieldEvent::Cancel => cx.emit(AppRequest::CloseDialog),
             },
@@ -1545,6 +1587,7 @@ impl ImportExportDialog {
             )
         };
         let mut col = div().flex().flex_col().w_full().gap(px(8.0));
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut source_row = div()
             .flex()
             .flex_wrap()
@@ -2129,6 +2172,38 @@ mod tests {
         assert_eq!(
             transition(ImportState::Importing, ImportEvent::Discard),
             ImportState::Importing
+        );
+    }
+
+    #[test]
+    fn path_edit_action_blocks_busy_states_and_resets_putty_registry_on_submit() {
+        for busy in [ImportState::Previewing, ImportState::Importing] {
+            for src in [ImportSource::File, ImportSource::PuttyRegistry] {
+                assert_eq!(path_edit_action(&busy, src, false), PathEditAction::Ignore);
+                assert_eq!(path_edit_action(&busy, src, true), PathEditAction::Ignore);
+            }
+        }
+        assert_eq!(
+            path_edit_action(&ImportState::Idle, ImportSource::PuttyRegistry, true),
+            PathEditAction::Submit { reset_source: true }
+        );
+        assert_eq!(
+            path_edit_action(
+                &ImportState::Previewed(report()),
+                ImportSource::PuttyRegistry,
+                true
+            ),
+            PathEditAction::Submit { reset_source: true }
+        );
+        assert_eq!(
+            path_edit_action(&ImportState::Idle, ImportSource::File, true),
+            PathEditAction::Submit {
+                reset_source: false
+            }
+        );
+        assert_eq!(
+            path_edit_action(&ImportState::Idle, ImportSource::PuttyRegistry, false),
+            PathEditAction::Changed
         );
     }
 

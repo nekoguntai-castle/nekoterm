@@ -403,6 +403,7 @@ pub enum ImportKind {
     Text,
     Json,
     Yaml,
+    Reg,
 }
 
 /// Decide how to read a theme file: by extension first, then by content.
@@ -416,6 +417,7 @@ pub fn theme_import_kind(path: &Path, head: &[u8]) -> ImportKind {
         "itermcolors" => return ImportKind::Itermcolors,
         "json" => return ImportKind::Json,
         "yaml" | "yml" => return ImportKind::Yaml,
+        "reg" => return ImportKind::Reg,
         "nekotheme" | "txt" => return ImportKind::Text,
         _ => {}
     }
@@ -461,15 +463,31 @@ pub fn parse_themes_bytes(path: &Path, data: &[u8]) -> Result<Vec<Theme>, String
                 t.id = String::new();
                 Ok(vec![t])
             }
-            Err(native_err) => nekoterm_store::importers::parse_competitor_themes_bytes(path, data)
-                .map(clear_ids)
-                .map_err(|_| {
-                    format!("not a NekoTerm, Windows Terminal, or Electerm theme: {native_err}")
-                }),
+            Err(native_err) => {
+                match nekoterm_store::importers::parse_competitor_themes_bytes(path, data) {
+                    Ok(themes) => Ok(clear_ids(themes)),
+                    Err(comp_err) => {
+                        let text = nekoterm_store::importers::common::decode_text(data);
+                        if text.contains("\"schemes\"")
+                            || text.contains("\"terminalThemes\"")
+                            || text.contains("\"themeConfig\"")
+                            || text.contains("\"profiles\"")
+                        {
+                            Err(comp_err.to_string())
+                        } else {
+                            Err(format!(
+                                "not a NekoTerm, Windows Terminal, or Electerm theme: {native_err}"
+                            ))
+                        }
+                    }
+                }
+            }
         },
-        ImportKind::Yaml => nekoterm_store::importers::parse_competitor_themes_bytes(path, data)
-            .map(clear_ids)
-            .map_err(|e| e.to_string()),
+        ImportKind::Yaml | ImportKind::Reg => {
+            nekoterm_store::importers::parse_competitor_themes_bytes(path, data)
+                .map(clear_ids)
+                .map_err(|e| e.to_string())
+        }
         ImportKind::Text => {
             if let Ok(s) = std::str::from_utf8(data)
                 && let Ok(mut t) = Theme::from_text(s)
@@ -479,9 +497,14 @@ pub fn parse_themes_bytes(path: &Path, data: &[u8]) -> Result<Vec<Theme>, String
                 }
                 return Ok(vec![t]);
             }
-            if let Ok(themes) = nekoterm_store::importers::parse_competitor_themes_bytes(path, data)
-            {
-                return Ok(clear_ids(themes));
+            match nekoterm_store::importers::parse_competitor_themes_bytes(path, data) {
+                Ok(themes) => return Ok(clear_ids(themes)),
+                Err(comp_err) => {
+                    let decoded = nekoterm_store::importers::common::decode_text(data);
+                    if nekoterm_store::importers::putty::looks_like_putty_reg(&decoded) {
+                        return Err(comp_err.to_string());
+                    }
+                }
             }
             let s = std::str::from_utf8(data).map_err(|_| "the file is not text".to_string())?;
             Theme::from_text(s)
@@ -2522,15 +2545,9 @@ impl SettingsDialog {
             cx,
             move |svc| {
                 let themes = import_themes_file(&path)?;
-                let mut created = Vec::with_capacity(themes.len());
-                for t in themes {
-                    let saved = svc
-                        .store()
-                        .create_theme(t)
-                        .map_err(|e| crate::app::describe_store_error(&e))?;
-                    created.push(saved);
-                }
-                Ok::<_, String>(created)
+                svc.store()
+                    .create_themes(themes)
+                    .map_err(|e| crate::app::describe_store_error(&e))
             },
             |this, r, cx| match r {
                 Some(Ok(themes)) if !themes.is_empty() => {
@@ -6586,6 +6603,45 @@ mod tests {
         assert_eq!(el_list.len(), 1);
         assert_eq!(el_list[0].name, "El Single");
         assert!(el_list[0].id.is_empty());
+
+        // Hostless UTF-16LE PuTTY Default Settings theme .reg imports cleanly, and a .reg without
+        // custom colours reports the PuTTY error instead of "the file is not text".
+        assert_eq!(
+            theme_import_kind(Path::new("dracula.reg"), b""),
+            ImportKind::Reg
+        );
+        let reg = "Windows Registry Editor Version 5.00\r\n\r\n\
+            [HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\Default%20Settings]\r\n\
+            \"Colour0\"=\"248,248,242\"\r\n\"Colour1\"=\"255,255,255\"\r\n\
+            \"Colour2\"=\"40,42,54\"\r\n\"Colour3\"=\"68,71,90\"\r\n\
+            \"Colour4\"=\"40,42,54\"\r\n\"Colour5\"=\"248,248,242\"\r\n\
+            \"Colour6\"=\"33,34,44\"\r\n\"Colour7\"=\"98,114,164\"\r\n\
+            \"Colour8\"=\"255,85,85\"\r\n\"Colour9\"=\"255,110,110\"\r\n\
+            \"Colour10\"=\"80,250,123\"\r\n\"Colour11\"=\"105,255,148\"\r\n\
+            \"Colour12\"=\"241,250,140\"\r\n\"Colour13\"=\"255,255,165\"\r\n\
+            \"Colour14\"=\"189,147,249\"\r\n\"Colour15\"=\"214,172,255\"\r\n\
+            \"Colour16\"=\"255,121,198\"\r\n\"Colour17\"=\"255,146,223\"\r\n\
+            \"Colour18\"=\"139,233,253\"\r\n\"Colour19\"=\"164,255,255\"\r\n\
+            \"Colour20\"=\"248,248,242\"\r\n\"Colour21\"=\"255,255,255\"\r\n";
+        let mut reg_utf16 = vec![0xFF, 0xFE];
+        for u in reg.encode_utf16() {
+            reg_utf16.extend_from_slice(&u.to_le_bytes());
+        }
+        let reg_list = parse_themes_bytes(Path::new("dracula.reg"), &reg_utf16).expect("putty reg");
+        assert_eq!(reg_list.len(), 1);
+        assert!(reg_list[0].id.is_empty());
+
+        let empty_reg = "Windows Registry Editor Version 5.00\r\n\r\n\
+            [HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\Plain]\r\n\"HostName\"=\"h\"\r\n";
+        let mut empty_utf16 = vec![0xFF, 0xFE];
+        for u in empty_reg.encode_utf16() {
+            empty_utf16.extend_from_slice(&u.to_le_bytes());
+        }
+        let reg_err = parse_themes_bytes(Path::new("plain.reg"), &empty_utf16).unwrap_err();
+        assert!(
+            reg_err.contains("no custom PuTTY colour schemes"),
+            "{reg_err}"
+        );
     }
 
     #[test]
