@@ -476,6 +476,105 @@ impl ShellState {
         output_text(term, start, end)
     }
 
+    /// Read the command currently being edited on the primary screen for pre-Enter inspection.
+    ///
+    /// Prefers the active OSC 133;B prompt-end mark when the shell is waiting for input (no C mark
+    /// yet) and the span from that mark to the end of the cursor's wrapped logical line is within
+    /// 8 rows. Otherwise falls back to the cursor's wrapped logical line (bounded to 8 rows).
+    /// Returns `None` on the alternate screen, when `max_bytes == 0`, or when the extracted text is
+    /// blank.
+    pub fn current_input_line<T>(&mut self, term: &Term<T>, max_bytes: usize) -> Option<String> {
+        const MAX_ROWS: i64 = 8;
+        if max_bytes == 0 || !self.sync(term) {
+            return None;
+        }
+        let cols = term.columns();
+        let screen_lines = term.screen_lines();
+        if cols == 0 || screen_lines == 0 {
+            return None;
+        }
+        let top = -(history(term) as i64);
+        let screen_last = screen_lines as i64 - 1;
+        let cursor_row = i64::from(term.grid().cursor.point.line.0);
+        if cursor_row < top || cursor_row > screen_last {
+            return None;
+        }
+        let mut end_row = cursor_row;
+        while end_row < screen_last && wrapped(term, end_row) && (end_row - cursor_row) < MAX_ROWS {
+            end_row += 1;
+        }
+
+        // Prefer active OSC 133;B mark when waiting for input and within MAX_ROWS.
+        let mut start_row_col: Option<(i64, usize)> = None;
+        if let Some(last) = self.marks.records().back()
+            && last.output.is_none()
+            && let Some(input_pos) = last.input
+        {
+            let mark_row = line_of_id(term, input_pos.line);
+            if mark_row >= top && mark_row <= cursor_row && (end_row - mark_row) < MAX_ROWS {
+                start_row_col = Some((mark_row, (input_pos.col as usize).min(cols)));
+            }
+        }
+
+        let (start_row, start_col) = match start_row_col {
+            Some(sc) => sc,
+            None => {
+                let mut s = cursor_row;
+                while s > top && wrapped(term, s - 1) && (end_row - s + 1) < MAX_ROWS {
+                    s -= 1;
+                }
+                (s, 0)
+            }
+        };
+        let end_row = end_row.min(start_row + MAX_ROWS - 1);
+
+        let mut out = String::new();
+        let mut row = start_row;
+        while row <= end_row {
+            let Ok(r_idx) = i32::try_from(row) else {
+                break;
+            };
+            let from = if row == start_row { start_col } else { 0 };
+            let line = &term.grid()[Line(r_idx)];
+            let mut text = String::new();
+            for c in from..cols {
+                let cell: &Cell = &line[Column(c)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                text.push(if cell.c.is_control() { ' ' } else { cell.c });
+                if let Some(z) = cell.zerowidth() {
+                    text.extend(z.iter().copied().filter(|ch| !ch.is_control()).take(8));
+                }
+            }
+            let continues = wrapped(term, row) && row < end_row;
+            if !continues {
+                let trimmed = text.trim_end_matches(' ').len();
+                text.truncate(trimmed);
+            }
+            out.push_str(&text);
+            if !continues && row < end_row {
+                out.push('\n');
+            }
+            if out.len() > max_bytes {
+                let mut cut = max_bytes;
+                while cut > 0 && !out.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                out.truncate(cut);
+                break;
+            }
+            row += 1;
+        }
+        let trimmed = out.trim_end_matches([' ', '\n']).len();
+        out.truncate(trimmed);
+        if out.trim().is_empty() {
+            None
+        } else {
+            Some(out)
+        }
+    }
+
     /// Note where every mark is before a resize (see [`Anchors`]).
     pub fn anchors<T>(&mut self, term: &Term<T>) -> Option<Anchors> {
         if self.marks.is_empty() || !self.sync(term) {
@@ -1499,5 +1598,57 @@ mod tests {
         assert_eq!(start, end);
         assert_eq!(rec.output_last_row(), None);
         assert_eq!(block_selection(&r.term, start, end), None);
+    }
+
+    #[test]
+    fn current_input_line_prefers_osc133_b_mark_and_joins_wrapped_rows() {
+        let mut r = Rig::new(20, 6, 50);
+        // Prompt with OSC 133;A and 133;B, followed by a command that wraps across two rows.
+        r.feed(b"\x1b]133;A\x07user@prod:~$ \x1b]133;B\x07sudo rm -rf /var/www");
+        let got =
+            r.st.current_input_line(&r.term, 4096)
+                .expect("should read command");
+        assert_eq!(got, "sudo rm -rf /var/www");
+    }
+
+    #[test]
+    fn current_input_line_falls_back_to_wrapped_cursor_line_without_marks() {
+        let mut r = Rig::new(16, 6, 50);
+        r.feed(b"root@prod:~# rm -rf /etc");
+        let got =
+            r.st.current_input_line(&r.term, 4096)
+                .expect("fallback line");
+        assert_eq!(got, "root@prod:~# rm -rf /etc");
+    }
+
+    #[test]
+    fn current_input_line_ignores_finished_osc133_mark_and_alt_screen() {
+        let mut r = Rig::new(40, 6, 50);
+        r.command("echo ok", 1, 0);
+        // After D mark with no new A/B mark, typing a new line uses fallback (not old B mark).
+        r.feed(b"$ reboot");
+        assert_eq!(
+            r.st.current_input_line(&r.term, 4096).as_deref(),
+            Some("$ reboot")
+        );
+        // Alternate screen returns None.
+        r.feed(b"\x1b[?1049hrm -rf /");
+        assert_eq!(r.st.current_input_line(&r.term, 4096), None);
+    }
+
+    #[test]
+    fn current_input_line_bounds_rows_and_max_bytes_on_utf8_boundary() {
+        let mut r = Rig::new(10, 12, 50);
+        // 10 rows of wrapped text (100 bytes) -> capped to 8 rows (80 chars) and also max_bytes.
+        let long = "a".repeat(100);
+        r.feed(long.as_bytes());
+        let capped_rows = r.st.current_input_line(&r.term, 4096).expect("capped rows");
+        assert!(capped_rows.len() <= 80, "len={}", capped_rows.len());
+
+        // UTF-8 boundary truncation (multi-byte char 'é' is 2 bytes).
+        let mut r2 = Rig::new(40, 4, 50);
+        r2.feed("ééééé".as_bytes());
+        let capped_bytes = r2.st.current_input_line(&r2.term, 5).expect("utf8 cut");
+        assert_eq!(capped_bytes, "éé");
     }
 }

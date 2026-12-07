@@ -57,6 +57,29 @@ pub fn confirm_click_in_grace(
     danger && in_grace(opened, now)
 }
 
+/// Whether the text typed into a [`crate::app::ConfirmPhrase`] input matches the required phrase
+/// (exact case-sensitive match after trimming surrounding whitespace).
+pub fn phrase_matches(entered: &str, expected: &str) -> bool {
+    !expected.is_empty() && entered.trim() == expected
+}
+
+/// Whether confirming a dialog is permitted right now: outside `DANGER_GRACE` (when `danger`) AND,
+/// if a confirmation phrase is required, the typed phrase matches `expected`.
+pub fn can_confirm_with_phrase(
+    phrase: Option<(&str, &str)>,
+    danger: bool,
+    opened: std::time::Instant,
+    now: std::time::Instant,
+) -> bool {
+    if confirm_click_in_grace(danger, opened, now) {
+        return false;
+    }
+    match phrase {
+        Some((entered, expected)) => phrase_matches(entered, expected),
+        None => true,
+    }
+}
+
 /// How long a dialog raised by external input ([`ConfirmSpec::quiet_period`]) must have seen no key
 /// press before its non-default buttons answer.
 pub const QUIET_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
@@ -226,6 +249,9 @@ pub struct ConfirmDialog {
     cancel_focus: FocusHandle,
     confirm_focus: FocusHandle,
     alt_focus: FocusHandle,
+    /// Optional confirmation-phrase input when `spec.require_phrase` is set.
+    phrase_field: Option<Entity<TextField>>,
+    _phrase_sub: Option<Subscription>,
     scroll: ScrollHandle,
     opened: std::time::Instant,
 }
@@ -247,17 +273,43 @@ impl ConfirmDialog {
         // The texts embed bookmark titles, which can come from an imported file or a server.
         spec.title = crate::ui::display::display_text(&spec.title, 120);
         spec.message = crate::ui::display::display_text(&spec.message, 500);
+        if spec.require_phrase.is_some() {
+            // A phrase-gated confirmation never starts on Confirm or answers on bare Enter.
+            spec.starts_on_confirm = false;
+        }
         let cancel_focus = cx.focus_handle().tab_stop(true);
         let confirm_focus = cx.focus_handle().tab_stop(true);
         let alt_focus = cx.focus_handle().tab_stop(true);
-        if spec.starts_on_confirm {
-            // Something the user has just asked for: Enter confirms (keys typed before the dialog
-            // could be seen are still ignored on a dangerous one).
-            window.focus(&confirm_focus);
-        } else if spec.danger {
-            // Default focus is Cancel: a stray Enter or Space cannot confirm.
-            window.focus(&cancel_focus);
-        }
+        let (phrase_field, phrase_sub) = if let Some(phrase) = &spec.require_phrase {
+            let ph = crate::ui::display::display_text(&phrase.expected, 40);
+            let field = cx.new(|cx| TextField::new("confirm-phrase-field", cx).placeholder(ph));
+            let sub =
+                cx.subscribe_in(
+                    &field,
+                    window,
+                    |this, _f, ev: &FieldEvent, window, cx| match ev {
+                        FieldEvent::Submit => {
+                            if this.confirm_allowed(std::time::Instant::now(), cx) {
+                                this.confirm(window, cx);
+                            }
+                        }
+                        FieldEvent::Cancel => cx.emit(AppRequest::CloseDialog),
+                        FieldEvent::Changed => cx.notify(),
+                    },
+                );
+            field.update(cx, |f, _| f.focus(window));
+            (Some(field), Some(sub))
+        } else {
+            if spec.starts_on_confirm {
+                // Something the user has just asked for: Enter confirms (keys typed before the dialog
+                // could be seen are still ignored on a dangerous one).
+                window.focus(&confirm_focus);
+            } else if spec.danger {
+                // Default focus is Cancel: a stray Enter or Space cannot confirm.
+                window.focus(&cancel_focus);
+            }
+            (None, None)
+        };
         let opened = std::time::Instant::now();
         ConfirmDialog {
             gate: QuietGate::new(spec.quiet_period, opened),
@@ -267,16 +319,33 @@ impl ConfirmDialog {
             cancel_focus,
             confirm_focus,
             alt_focus,
+            phrase_field,
+            _phrase_sub: phrase_sub,
             scroll: ScrollHandle::new(),
             opened,
         }
     }
 
+    fn phrase_ready(&self, cx: &gpui::App) -> bool {
+        match (&self.spec.require_phrase, &self.phrase_field) {
+            (Some(req), Some(field)) => phrase_matches(field.read(cx).text(), &req.expected),
+            (Some(_), None) => false,
+            (None, _) => true,
+        }
+    }
+
+    fn confirm_allowed(&self, now: std::time::Instant, cx: &gpui::App) -> bool {
+        let phrase = match (&self.spec.require_phrase, &self.phrase_field) {
+            (Some(req), Some(field)) => Some((field.read(cx).text(), req.expected.as_str())),
+            (Some(req), None) => Some(("", req.expected.as_str())),
+            (None, _) => None,
+        };
+        can_confirm_with_phrase(phrase, self.spec.danger, self.opened, now)
+    }
+
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self
-            .gate
-            .allows(GateButton::Confirm, std::time::Instant::now())
-        {
+        let now = std::time::Instant::now();
+        if !self.confirm_allowed(now, cx) || !self.gate.allows(GateButton::Confirm, now) {
             return;
         }
         let then = self.spec.then.clone();
@@ -432,6 +501,23 @@ impl Render for ConfirmDialog {
             }
             body = body.child(list);
         }
+        if let (Some(req), Some(field)) = (&self.spec.require_phrase, &self.phrase_field) {
+            field.update(cx, |f, _| f.set_palette(p));
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(hsla(p.danger))
+                            .child(crate::ui::display::display_text(&req.prompt, 160)),
+                    )
+                    .child(field.clone()),
+            );
+        }
+        let confirm_enabled = self.phrase_ready(cx);
         let alt_button = self.spec.alt.as_ref().map(|alt| {
             button(
                 "alt",
@@ -480,15 +566,11 @@ impl Render for ConfirmDialog {
                     } else {
                         ButtonKind::Primary
                     },
-                    true,
+                    confirm_enabled,
                     &p,
                     cx.listener(|this, _e: &gpui::ClickEvent, window, cx| {
                         // A pointer click counts too: the dialog can appear under a click.
-                        if !confirm_click_in_grace(
-                            this.spec.danger,
-                            this.opened,
-                            std::time::Instant::now(),
-                        ) {
+                        if this.confirm_allowed(std::time::Instant::now(), cx) {
                             this.confirm(window, cx)
                         }
                     }),
@@ -811,5 +893,42 @@ mod tests {
             Some(String::new()),
             "a rename to nothing means the automatic label"
         );
+    }
+
+    #[test]
+    fn confirm_phrase_requires_exact_match_and_grace_period() {
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        assert!(phrase_matches("DELETE", "DELETE"));
+        assert!(phrase_matches("  DELETE  ", "DELETE"));
+        assert!(!phrase_matches("delete", "DELETE"));
+        assert!(!phrase_matches("", "DELETE"));
+        assert!(!phrase_matches("DELETE!", "DELETE"));
+        assert!(!phrase_matches("anything", ""));
+
+        // Even with matching phrase, DANGER_GRACE blocks early confirm.
+        assert!(!can_confirm_with_phrase(
+            Some(("DELETE", "DELETE")),
+            true,
+            t,
+            ms(200)
+        ));
+        // After grace, wrong phrase still blocks.
+        assert!(!can_confirm_with_phrase(
+            Some(("delete", "DELETE")),
+            true,
+            t,
+            ms(600)
+        ));
+        // After grace with exact phrase -> allowed.
+        assert!(can_confirm_with_phrase(
+            Some(("DELETE", "DELETE")),
+            true,
+            t,
+            ms(600)
+        ));
+        // No phrase required -> follows grace only.
+        assert!(!can_confirm_with_phrase(None, true, t, ms(200)));
+        assert!(can_confirm_with_phrase(None, true, t, ms(600)));
     }
 }

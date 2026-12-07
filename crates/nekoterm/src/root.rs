@@ -193,25 +193,54 @@ impl Pane {
         match self {
             Pane::Local(v) => {
                 let tv = v.read(cx);
-                tv.session_live() && !tv.inband_blocks_batch()
+                tv.session_live() && !tv.inband_blocks_batch() && !tv.is_observe()
             }
             Pane::Ssh(v) => {
                 let s = v.read(cx);
                 !s.has_prompt()
+                    && !s.is_observe()
                     && s.terminal_view().is_some_and(|t| {
                         let tv = t.read(cx);
-                        tv.session_live() && !tv.inband_blocks_batch()
+                        tv.session_live() && !tv.inband_blocks_batch() && !tv.is_observe()
                     })
             }
             Pane::Stream(v) => {
                 let s = v.read(cx);
                 s.at_terminal(cx)
+                    && !s.is_observe()
                     && s.terminal_view().is_some_and(|t| {
                         let tv = t.read(cx);
-                        tv.session_live() && !tv.inband_blocks_batch()
+                        tv.session_live() && !tv.inband_blocks_batch() && !tv.is_observe()
                     })
             }
             Pane::RemoteDesktop(_) | Pane::Notice(_) => false,
+        }
+    }
+    /// Whether Observe mode (read-only pane lock) is active on this pane.
+    fn is_observe(&self, cx: &gpui::App) -> bool {
+        match self {
+            Pane::Local(v) => v.read(cx).is_observe(),
+            Pane::Ssh(v) => v.read(cx).is_observe(),
+            Pane::Stream(v) => v.read(cx).is_observe(),
+            Pane::RemoteDesktop(_) | Pane::Notice(_) => false,
+        }
+    }
+    /// Set Observe mode (read-only pane lock) on this pane (persists across auto-reconnects).
+    fn set_observe(&self, on: bool, cx: &mut gpui::App) {
+        match self {
+            Pane::Local(v) => v.update(cx, |v, cx| v.set_observe(on, cx)),
+            Pane::Ssh(v) => v.update(cx, |v, cx| v.set_observe(on, cx)),
+            Pane::Stream(v) => v.update(cx, |v, cx| v.set_observe(on, cx)),
+            Pane::RemoteDesktop(_) | Pane::Notice(_) => {}
+        }
+    }
+    /// Update the Prod Shield pre-Enter command firewall state on this pane.
+    fn set_prod_firewall(&self, active: bool, custom_rules: Arc<Vec<String>>, cx: &mut gpui::App) {
+        match self {
+            Pane::Local(v) => v.update(cx, |v, _| v.set_prod_firewall(active, custom_rules)),
+            Pane::Ssh(v) => v.update(cx, |v, cx| v.set_prod_firewall(active, custom_rules, cx)),
+            Pane::Stream(v) => v.update(cx, |v, cx| v.set_prod_firewall(active, custom_rules, cx)),
+            Pane::RemoteDesktop(_) | Pane::Notice(_) => {}
         }
     }
     /// The logging settings the next session of this pane starts with (the running log is untouched).
@@ -361,6 +390,9 @@ pub(crate) struct PaneState {
     /// Connection history metadata `(label, target, kind)` for SSH/stream panes so re-subscribing
     /// on cross-window tab transfer keeps Recent connection recording self-contained.
     history_target: Option<(String, String, &'static str)>,
+    /// Per-pane broadcast opt-out: excluded from `eligible_panes`; turning on ejects immediately,
+    /// turning off never auto-rejoins an in-flight broadcast.
+    broadcast_opt_out: bool,
     /// The subscription to the view's events. Its closure captures the pane id, never a tab.
     _sub: Option<Subscription>,
 }
@@ -797,6 +829,12 @@ enum ActiveMenu {
         menu: Entity<crate::ui::menu::ContextMenu>,
         _sub: Subscription,
     },
+    /// The `⋮` overflow menu on a tiled or floating pane header (Observe Mode, Broadcast opt-out).
+    PaneHeader {
+        pane: PaneId,
+        menu: Entity<crate::ui::menu::ContextMenu>,
+        _sub: Subscription,
+    },
     /// The right-click menu of an icon of the left panel's rail.
     Rail {
         menu: Entity<crate::ui::menu::ContextMenu>,
@@ -813,7 +851,8 @@ impl ActiveMenu {
             ActiveMenu::Files { menu, .. }
             | ActiveMenu::Toolbar { menu, .. }
             | ActiveMenu::Rail { menu, .. }
-            | ActiveMenu::Snap { menu, .. } => menu.clone().into_any_element(),
+            | ActiveMenu::Snap { menu, .. }
+            | ActiveMenu::PaneHeader { menu, .. } => menu.clone().into_any_element(),
         }
     }
 }
@@ -1847,11 +1886,16 @@ impl Root {
                 let h = s.content_height();
                 let menu = s.menu_open();
                 let menu_changed = menu != this.sidebar_menu_seen;
-                if g != this.seen_tree_gen || (h - this.sidebar_h_seen).abs() > 0.5 || menu_changed
-                {
+                let tree_changed = g != this.seen_tree_gen;
+                if tree_changed || (h - this.sidebar_h_seen).abs() > 0.5 || menu_changed {
                     this.seen_tree_gen = g;
                     this.sidebar_h_seen = h;
                     this.sidebar_menu_seen = menu;
+                    if tree_changed {
+                        this.sync_prod_firewalls(cx);
+                        this.sync_files_prod_locks(cx);
+                        this.check_broadcast_prod_mix(cx);
+                    }
                     if menu_changed {
                         this.sync_focus(window, cx);
                     }
@@ -2639,6 +2683,7 @@ impl Root {
             open_label: title,
             activity: Default::default(),
             history_target: None,
+            broadcast_opt_out: false,
             _sub: Some(sub),
         }
     }
@@ -2696,6 +2741,20 @@ impl Root {
                     }
                     ViewEvent::Pointed => this.pane_clicked(id, window, cx),
                     ViewEvent::ExternalDrop(_) | ViewEvent::RemoteDrop { .. } => {}
+                    ViewEvent::FirewallBlocked {
+                        line,
+                        hit,
+                        submit,
+                        session_token,
+                    } => this.on_firewall_blocked(
+                        id,
+                        line.clone(),
+                        hit.clone(),
+                        submit.clone(),
+                        *session_token,
+                        window,
+                        cx,
+                    ),
                 })
             }
             Pane::Ssh(view) => {
@@ -2740,6 +2799,8 @@ impl Root {
                     SshEvent::Established => {
                         this.sync_pane_visibility(cx);
                         this.quick_established(id, cx);
+                        this.sync_prod_firewalls(cx);
+                        this.sync_files_prod_locks(cx);
                         if let Some(f) = v.read(cx).files_view() {
                             let dest = v.read(cx).files_destination();
                             let route = v.read(cx).files_route();
@@ -2821,6 +2882,20 @@ impl Root {
                     SshEvent::FilesLocalChanged(p) => {
                         this.refresh_local_if_affected(p, cx);
                     }
+                    SshEvent::FirewallBlocked {
+                        line,
+                        hit,
+                        submit,
+                        session_token,
+                    } => this.on_firewall_blocked(
+                        id,
+                        line.clone(),
+                        hit.clone(),
+                        submit.clone(),
+                        *session_token,
+                        window,
+                        cx,
+                    ),
                 })
             }
             Pane::Stream(view) => {
@@ -2887,6 +2962,20 @@ impl Root {
                             this.sync_focus(window, cx);
                         }
                     }
+                    StreamEvent::FirewallBlocked {
+                        line,
+                        hit,
+                        submit,
+                        session_token,
+                    } => this.on_firewall_blocked(
+                        id,
+                        line.clone(),
+                        hit.clone(),
+                        submit.clone(),
+                        *session_token,
+                        window,
+                        cx,
+                    ),
                 })
             }
             Pane::RemoteDesktop(view) => {
@@ -3166,6 +3255,7 @@ impl Root {
                     }
                 }
                 root.apply_to_pane_ids(&ids, window, cx);
+                root.check_broadcast_prod_mix(cx);
                 cx.notify();
             },
         );
@@ -3302,6 +3392,7 @@ impl Root {
             svc.ssh_pool().detach_all();
         }
         self.apply_to_panes(window, cx);
+        self.check_broadcast_prod_mix(cx);
         self.apply_sizes(window, cx);
         if crate::status_bar::enabled(&old) != crate::status_bar::enabled(&settings) {
             self.resize_all(window, cx);
@@ -3541,6 +3632,8 @@ impl Root {
                 }
             }
         }
+        self.sync_prod_firewalls(cx);
+        self.sync_files_prod_locks(cx);
     }
 
     fn save_extra(&self, key: &'static str, value: serde_json::Value, cx: &mut Context<Self>) {
@@ -3887,6 +3980,7 @@ impl Root {
             open_label: title,
             activity: Default::default(),
             history_target,
+            broadcast_opt_out: false,
             _sub: Some(sub),
         };
         self.push_state_tab(id, state, at, window, cx)
@@ -4212,6 +4306,7 @@ impl Root {
             open_label: title,
             activity: Default::default(),
             history_target: None,
+            broadcast_opt_out: false,
             _sub: Some(sub),
         }
     }
@@ -4402,6 +4497,7 @@ impl Root {
             open_label: label,
             activity: Default::default(),
             history_target,
+            broadcast_opt_out: false,
             _sub: Some(sub),
         }
     }
@@ -4512,6 +4608,7 @@ impl Root {
             open_label: title,
             activity: Default::default(),
             history_target,
+            broadcast_opt_out: false,
             _sub: Some(sub),
         }
     }
@@ -4614,6 +4711,7 @@ impl Root {
             open_label: title,
             activity: Default::default(),
             history_target,
+            broadcast_opt_out: false,
             _sub: Some(sub),
         }
     }
@@ -5282,6 +5380,7 @@ impl Root {
             quiet_period: false,
             alt: None,
             details: Vec::new(),
+            require_phrase: None,
             then: std::rc::Rc::new(move |window, cx| {
                 this.update(cx, |r, cx| r.connect_pane_again_fresh(id, window, cx))
             }),
@@ -5636,6 +5735,7 @@ impl Root {
                 v.update(cx, |v, _| v.set_broadcast_active(active));
             }
         }
+        self.sync_prod_firewalls(cx);
     }
 
     fn select(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -5735,6 +5835,7 @@ impl Root {
                         danger: false,
                     })
                     .collect(),
+                require_phrase: None,
                 then: std::rc::Rc::new(move |window, cx| {
                     this.update(cx, |r, cx| {
                         if let Some(i) = r.ws.tab_index_by_id(tab_id) {
@@ -5792,6 +5893,7 @@ impl Root {
                 quiet_period: false,
                 alt: None,
                 details: Vec::new(),
+                require_phrase: None,
                 then: std::rc::Rc::new(move |window, cx| {
                     this.update(cx, |r, cx| r.close_pane_back_to(id, back_to, window, cx))
                 }),
@@ -5957,6 +6059,7 @@ impl Root {
             quiet_period: false,
             alt: None,
             details: Vec::new(),
+            require_phrase: None,
             then: std::rc::Rc::new(move |_window, cx| {
                 cx.defer(move |cx| {
                     crate::window_hub::quit_now_all(install, cx);
@@ -6006,6 +6109,7 @@ impl Root {
                 quiet_period: false,
                 alt: None,
                 details: Vec::new(),
+                require_phrase: None,
                 then: std::rc::Rc::new(move |window, cx| {
                     this.update(cx, |r, cx| r.close_window_preserving_app(window, cx));
                 }),
@@ -8408,6 +8512,7 @@ impl Root {
                 quiet_period: false,
                 alt: None,
                 details: Vec::new(),
+                require_phrase: None,
                 then: std::rc::Rc::new(move |window, cx| {
                     let (rec, action) = (rec.clone(), action.clone());
                     this.update(cx, |r, cx| {
@@ -8500,6 +8605,7 @@ impl Root {
                     quiet_period: false,
                     alt: None,
                     details: trust.lines.clone(),
+                    require_phrase: None,
                     then: std::rc::Rc::new(move |window, cx| {
                         let (rec, id, fp) = (rec.clone(), id.clone(), fp.clone());
                         this.update(cx, |r, cx| {
@@ -8674,6 +8780,7 @@ impl Root {
                 self.open_inband_picker(nekoterm_core::inband::Direction::Download, cx)
             }
             Action::ToggleTransfers => self.toggle_transfers_view(window, cx),
+            Action::ToggleObserveMode => self.toggle_observe_active(window, cx),
             Action::QuickConnect => self.open_quick_connect(None, window, cx),
             Action::ToggleSidebar => self.set_sidebar_visible(!self.sidebar_visible, window, cx),
             Action::ToggleQuickCommands => self.toggle_quick_commands(window, cx),
@@ -8785,6 +8892,7 @@ impl Root {
                             quiet_period: false,
                             alt: None,
                             details: Vec::new(),
+                            require_phrase: None,
                             then: std::rc::Rc::new(move |window, cx| {
                                 this.update(cx, |r, cx| r.connect_pane_again(id, false, window, cx))
                             }),
@@ -8816,6 +8924,7 @@ impl Root {
                             quiet_period: false,
                             alt: None,
                             details: Vec::new(),
+                            require_phrase: None,
                             then: std::rc::Rc::new(move |window, cx| {
                                 this.update(cx, |r, cx| r.connect_pane_again_fresh(id, window, cx))
                             }),
@@ -9120,7 +9229,16 @@ impl Root {
             return;
         }
         let is_private = self.active_pane_is_private(cx);
-        if !ai_insert_needs_confirm(is_private, &cmd, &clean) {
+        let fw_hit = if crate::prod_shield::firewall_enabled(&self.settings)
+            && nekoterm_store::quick_commands::has_line_break(&clean)
+            && self.pane_env_label(src, cx).is_production
+        {
+            let custom = crate::prod_shield::custom_rules(&self.settings);
+            crate::prod_shield::inspect_multiline(&clean, &custom)
+        } else {
+            None
+        };
+        if fw_hit.is_none() && !ai_insert_needs_confirm(is_private, &cmd, &clean) {
             if let Some(t) = self.ws.pane(src).and_then(|p| p.view.terminal(cx))
                 && t.update(cx, |v, cx| v.paste_text(&clean, cx))
             {
@@ -9135,9 +9253,30 @@ impl Root {
         let session = self.quick_session(src, cx);
         let this = cx.entity();
         let clean_send = clean.clone();
-        let message = ai_insert_warning_message(is_private, &cmd, &clean);
+        let mut details = Vec::new();
+        let (title, message) = if let Some(hit) = fw_hit {
+            details.push(binding_trust::DetailLine {
+                label: "Prod Shield rule".into(),
+                text: crate::ui::display::display_text(&hit.detail, 200),
+                danger: true,
+            });
+            (
+                "PROD SHIELD: Insert multi-line command into Production?".to_string(),
+                format!(
+                    "Multi-line command targets a Production pane and matched a destructive rule ({}). {}",
+                    crate::ui::display::display_text(&hit.detail, 160),
+                    ai_insert_warning_message(is_private, &cmd, &clean)
+                ),
+            )
+        } else {
+            (
+                "Insert command into terminal?".to_string(),
+                ai_insert_warning_message(is_private, &cmd, &clean),
+            )
+        };
+        details.extend(crate::quick_review::detail_rows(&clean, false));
         let spec = app::ConfirmSpec {
-            title: "Insert command into terminal?".into(),
+            title,
             message,
             confirm_label: "Insert (no Enter)".into(),
             danger: true,
@@ -9145,7 +9284,8 @@ impl Root {
             unattended: false,
             quiet_period: false,
             alt: None,
-            details: crate::quick_review::detail_rows(&clean, false),
+            details,
+            require_phrase: None,
             then: Rc::new(move |_w, cx| {
                 let text = clean_send.clone();
                 this.update(cx, |r, cx| {
@@ -9199,19 +9339,52 @@ impl Root {
         let session = self.quick_session(src, cx);
         let this = cx.entity();
         let clean_send = clean.clone();
+        let fw_hit = if crate::prod_shield::firewall_enabled(&self.settings)
+            && self.pane_env_label(src, cx).is_production
+        {
+            let custom = crate::prod_shield::custom_rules(&self.settings);
+            crate::prod_shield::inspect_multiline(&clean, &custom)
+        } else {
+            None
+        };
+        let mut details = Vec::new();
+        let (title, message, confirm_label) = if let Some(hit) = fw_hit {
+            details.push(binding_trust::DetailLine {
+                label: "Prod Shield rule".into(),
+                text: crate::ui::display::display_text(&hit.detail, 200),
+                danger: true,
+            });
+            (
+                "PROD SHIELD: Run destructive AI command on Production?".to_string(),
+                format!(
+                    "This AI-suggested command targets a Production pane and matched a destructive rule ({}). Review every line first ({}).",
+                    crate::ui::display::display_text(&hit.detail, 160),
+                    crate::quick_review::summary(&clean)
+                ),
+                "Run anyway".to_string(),
+            )
+        } else {
+            (
+                "Run AI-suggested command in terminal?".to_string(),
+                format!(
+                    "The text below will be sent to the active terminal and Enter will be pressed. Review every line first ({}).",
+                    crate::quick_review::summary(&clean)
+                ),
+                "Run in terminal".to_string(),
+            )
+        };
+        details.extend(crate::quick_review::detail_rows(&clean, true));
         let spec = app::ConfirmSpec {
-            title: "Run AI-suggested command in terminal?".into(),
-            message: format!(
-                "The text below will be sent to the active terminal and Enter will be pressed. Review every line first ({}).",
-                crate::quick_review::summary(&clean)
-            ),
-            confirm_label: "Run in terminal".into(),
+            title,
+            message,
+            confirm_label,
             danger: true,
             starts_on_confirm: false,
             unattended: false,
             quiet_period: false,
             alt: None,
-            details: crate::quick_review::detail_rows(&clean, true),
+            details,
+            require_phrase: None,
             then: Rc::new(move |_w, cx| {
                 let text = clean_send.clone();
                 this.update(cx, |r, cx| {
@@ -10205,11 +10378,11 @@ impl Root {
         self.all_panes()
     }
 
-    /// The panes that can receive typing now (live, at their terminal).
+    /// The panes that can receive typing now (live, at their terminal, not opted out of broadcast).
     fn eligible_panes(&self, cx: &gpui::App) -> Vec<PaneId> {
         self.ws
             .panes()
-            .filter(|(_, p)| p.view.at_terminal(cx))
+            .filter(|(_, p)| p.view.at_terminal(cx) && !p.broadcast_opt_out)
             .map(|(id, _)| id)
             .collect()
     }
@@ -10454,6 +10627,63 @@ impl Root {
             Vec::new()
         };
         let go = paste_targets_for(src, broadcast, receivers);
+        // Prod Shield pre-paste firewall: when pasting text with a line break into any Production
+        // pane (and input is NOT hidden — never inspect password pastes), gate destructive commands
+        // through a dangerous ConfirmDialog with DANGER_GRACE even if ui.paste_confirm is off.
+        if !hidden
+            && nekoterm_store::quick_commands::has_line_break(&text)
+            && crate::prod_shield::firewall_enabled(&self.settings)
+            && self.any_pane_is_prod(&go, cx)
+        {
+            let custom = crate::prod_shield::custom_rules(&self.settings);
+            if let Some(hit) = crate::prod_shield::inspect_multiline(&text, &custom) {
+                let was_hidden: Vec<PaneId> = go
+                    .iter()
+                    .copied()
+                    .filter(|id| self.pane_input_hidden(*id, cx))
+                    .collect();
+                let answer: std::rc::Rc<str> = text.into();
+                let this = cx.entity();
+                let mut details = vec![binding_trust::DetailLine {
+                    label: "Prod Shield rule".into(),
+                    text: crate::ui::display::display_text(&hit.detail, 200),
+                    danger: true,
+                }];
+                details.extend(crate::quick_review::detail_rows(&answer, false));
+                let spec = app::ConfirmSpec {
+                    title: if go.len() > 1 {
+                        format!(
+                            "PROD SHIELD: Paste destructive command into {} panes?",
+                            go.len()
+                        )
+                    } else {
+                        "PROD SHIELD: Paste destructive command into Production?".into()
+                    },
+                    message: format!(
+                        "This multi-line paste targets a Production pane and matched a destructive command rule ({}). Line breaks run commands immediately in most shells.",
+                        crate::ui::display::display_text(&hit.detail, 160)
+                    ),
+                    confirm_label: "Paste anyway".into(),
+                    danger: true,
+                    starts_on_confirm: false,
+                    unattended: false,
+                    quiet_period: false,
+                    alt: None,
+                    details,
+                    require_phrase: None,
+                    then: std::rc::Rc::new(move |_window, cx| {
+                        let answer = answer.clone();
+                        let go = go.clone();
+                        let was_hidden = was_hidden.clone();
+                        this.update(cx, |r, cx| {
+                            r.finish_paste(&answer, &go, &was_hidden, cx);
+                        });
+                    }),
+                };
+                self.open_dialog(DialogKind::Confirm(spec), window, cx);
+                return;
+            }
+        }
         let setting_on = crate::paste_confirm::enabled(&self.settings);
         let crate::paste_confirm::Plan::Ask { preview } =
             crate::paste_confirm::plan(&text, hidden, setting_on, go.len())
@@ -10630,23 +10860,136 @@ impl Root {
     fn toggle_broadcast(
         &mut self,
         scope: broadcast::Scope,
-        _window: &mut Window,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cur = crate::window_hub::global_broadcast(cx);
+        let origin = crate::window_hub::broadcast_origin(cx);
+        let is_stopping = cur.scope() == Some(scope)
+            && (scope == broadcast::Scope::All || origin == Some(self.window_id));
+        if is_stopping {
+            self.finish_toggle_broadcast(scope, &[], false, cx);
+            return;
+        }
+        let (_tab, shown) = self.shown_tab_panes();
+        let local_all = self.all_panes();
+        let local_eligible = self.eligible_panes(cx);
+        let (scope_panes, eligible) = if scope == broadcast::Scope::All {
+            (
+                crate::window_hub::all_panes_across_windows_with_local(
+                    Some((self.window_id, &local_all)),
+                    cx,
+                ),
+                crate::window_hub::eligible_panes_across_windows_with_local(
+                    Some((self.window_id, &local_eligible)),
+                    cx,
+                ),
+            )
+        } else {
+            (shown.clone(), local_eligible.clone())
+        };
+        let candidates: Vec<PaneId> = scope_panes
+            .iter()
+            .copied()
+            .filter(|p| eligible.contains(p))
+            .collect();
+        if candidates.len() >= 2 {
+            let guard = crate::prod_shield::broadcast_guard(&self.settings);
+            if guard != crate::prod_shield::BroadcastGuardMode::Off {
+                let envs = self.pane_envs_for(&candidates, cx);
+                let pairs: Vec<(PaneId, bool)> = candidates
+                    .iter()
+                    .map(|p| (*p, envs.get(p).is_some_and(|e| e.is_production)))
+                    .collect();
+                if let crate::prod_shield::BroadcastMix::Mixed {
+                    prod_panes,
+                    other_panes,
+                } = crate::prod_shield::classify_broadcast_mix(&pairs)
+                {
+                    match guard {
+                        crate::prod_shield::BroadcastGuardMode::Off => {}
+                        crate::prod_shield::BroadcastGuardMode::Block => {
+                            self.toast(
+                                ToastLevel::Warning,
+                                format!(
+                                    "Broadcast blocked: cannot mix {} Production and {} non-Production pane(s) (Prod Shield).",
+                                    prod_panes.len(),
+                                    other_panes.len()
+                                ),
+                                cx,
+                            );
+                            return;
+                        }
+                        crate::prod_shield::BroadcastGuardMode::Confirm => {
+                            let this = cx.entity();
+                            let this_alt = cx.entity();
+                            let prod_for_alt = prod_panes.clone();
+                            let spec = app::ConfirmSpec {
+                                title: "Mix Production and non-Production panes?".into(),
+                                message: format!(
+                                    "This broadcast targets {} Production pane{} and {} non-Production pane{} at the same time. Every keystroke will be sent to all of them.",
+                                    prod_panes.len(),
+                                    if prod_panes.len() == 1 { "" } else { "s" },
+                                    other_panes.len(),
+                                    if other_panes.len() == 1 { "" } else { "s" },
+                                ),
+                                confirm_label: "Broadcast anyway".into(),
+                                danger: true,
+                                starts_on_confirm: false,
+                                unattended: false,
+                                quiet_period: false,
+                                alt: Some(app::ConfirmAlt {
+                                    label: "Exclude PROD panes".into(),
+                                    then: Rc::new(move |_w, cx| {
+                                        let exclude = prod_for_alt.clone();
+                                        this_alt.update(cx, |r, cx| {
+                                            r.finish_toggle_broadcast(scope, &exclude, false, cx);
+                                        });
+                                    }),
+                                }),
+                                details: Vec::new(),
+                                require_phrase: None,
+                                then: Rc::new(move |_w, cx| {
+                                    this.update(cx, |r, cx| {
+                                        r.finish_toggle_broadcast(scope, &[], true, cx);
+                                    });
+                                }),
+                            };
+                            self.open_dialog(DialogKind::Confirm(spec), window, cx);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        self.finish_toggle_broadcast(scope, &[], false, cx);
+    }
+
+    fn finish_toggle_broadcast(
+        &mut self,
+        scope: broadcast::Scope,
+        exclude: &[PaneId],
+        mixed_prod_approved: bool,
         cx: &mut Context<Self>,
     ) {
         let (tab, shown) = self.shown_tab_panes();
         let all = self.all_panes();
         let local_eligible = self.eligible_panes(cx);
-        let (res, ended) = crate::window_hub::toggle_broadcast(
+        let (res, ended) = crate::window_hub::toggle_broadcast_with_exclusions(
             self.window_id,
             scope,
             tab,
             &shown,
             &all,
             &local_eligible,
+            exclude,
+            mixed_prod_approved,
             cx,
         );
         if res == broadcast::Toggled::NeedsTwoPanes {
-            let why = if scope == broadcast::Scope::Tab {
+            let why = if !exclude.is_empty() {
+                "Fewer than two non-Production panes remain; broadcast was not started."
+            } else if scope == broadcast::Scope::Tab {
                 "Broadcast needs a tab with at least two panes that are at their terminal."
             } else if crate::window_hub::window_count(cx) > 1 {
                 "Broadcast needs at least two panes at their terminal across open windows."
@@ -10660,6 +11003,361 @@ impl Root {
         }
         self.derive_broadcast_flags(cx);
         cx.notify();
+    }
+
+    fn local_pane_envs(&self, cx: &gpui::App) -> HashMap<PaneId, crate::prod_shield::PaneEnv> {
+        self.ws
+            .panes()
+            .map(|(id, ps)| (id, self.pane_state_env_label(id, ps, cx)))
+            .collect()
+    }
+
+    fn pane_envs_for(
+        &self,
+        panes: &[PaneId],
+        cx: &gpui::App,
+    ) -> HashMap<PaneId, crate::prod_shield::PaneEnv> {
+        let local = self.local_pane_envs(cx);
+        crate::window_hub::pane_env_for_panes_with_local(Some((self.window_id, &local)), panes, cx)
+    }
+
+    pub(super) fn any_pane_is_prod(&self, panes: &[PaneId], cx: &gpui::App) -> bool {
+        if panes.is_empty() {
+            return false;
+        }
+        let envs = self.pane_envs_for(panes, cx);
+        panes
+            .iter()
+            .any(|p| envs.get(p).is_some_and(|e| e.is_production))
+    }
+
+    /// Derive `prod_firewall` on every terminal pane in this window: enabled when the setting is
+    /// on AND either the pane itself is Production OR it participates in an active broadcast that
+    /// has at least one Production member (across all windows for `Scope::All`).
+    fn sync_prod_firewalls(&mut self, cx: &mut Context<Self>) {
+        let fw_on = crate::prod_shield::firewall_enabled(&self.settings);
+        let custom = Arc::new(crate::prod_shield::custom_rules(&self.settings));
+        let bc = self.effective_broadcast(cx);
+        let broadcast_has_prod = fw_on && bc.is_on() && self.any_pane_is_prod(bc.members(), cx);
+        let updates: Vec<(PaneId, bool)> = self
+            .ws
+            .panes()
+            .map(|(id, ps)| {
+                let arm = fw_on
+                    && (self.pane_state_env_label(id, ps, cx).is_production
+                        || (broadcast_has_prod && bc.contains(id)));
+                (id, arm)
+            })
+            .collect();
+        for (id, arm) in updates {
+            if let Some(ps) = self.ws.pane(id) {
+                ps.view.set_prod_firewall(arm, custom.clone(), cx);
+            }
+        }
+    }
+
+    /// Sync SFTP Prod-Lock onto every standalone and docked `FilesView` in this window.
+    /// For docked views, Production status is the union of `Dock::state` and every open SSH pane
+    /// sharing `Dock::host` (fail-safe).
+    pub(super) fn sync_files_prod_locks(&mut self, cx: &mut Context<Self>) {
+        let lock_on = crate::prod_shield::sftp_lock_enabled(&self.settings);
+        let mut host_is_prod: HashMap<files_toggle::HostKey, bool> = HashMap::new();
+        let mut standalone: Vec<(Entity<crate::files::FilesView>, bool)> = Vec::new();
+        for (id, ps) in self.ws.panes() {
+            let is_prod = self.pane_state_env_label(id, ps, cx).is_production;
+            if let Pane::Ssh(v) = &ps.view {
+                let host = v.read(cx).host_key();
+                if is_prod {
+                    host_is_prod.insert(host, true);
+                }
+                if let Some(f) = v.read(cx).files_view() {
+                    standalone.push((f, lock_on && is_prod));
+                }
+            }
+        }
+        let mut docked: Vec<(Entity<crate::files::FilesView>, bool)> = Vec::new();
+        for d in &self.docks {
+            let dock_prod = self.pane_state_env_label(d.id, &d.state, cx).is_production
+                || host_is_prod.get(&d.host).copied().unwrap_or(false);
+            if let Some(f) = d.state.view.files(cx) {
+                docked.push((f, lock_on && dock_prod));
+            }
+        }
+        for (f, locked) in standalone.into_iter().chain(docked) {
+            let info = locked.then(|| crate::files::ProdLockInfo {
+                label: "Production".into(),
+            });
+            f.update(cx, |v, cx| v.set_prod_lock(info, cx));
+        }
+    }
+
+    /// Fail-closed check when bookmark/profile labels or settings change while a broadcast is
+    /// already running: if the active set is now a PROD + non-PROD mix and was NOT explicitly
+    /// approved as mixed, stop broadcast immediately and explain why.
+    fn check_broadcast_prod_mix(&mut self, cx: &mut Context<Self>) {
+        let bc = self.effective_broadcast(cx);
+        if !bc.is_on() {
+            return;
+        }
+        if crate::prod_shield::broadcast_guard(&self.settings)
+            == crate::prod_shield::BroadcastGuardMode::Off
+        {
+            return;
+        }
+        if crate::window_hub::broadcast_mixed_prod_approved(cx) {
+            return;
+        }
+        let members = bc.members();
+        let envs = self.pane_envs_for(members, cx);
+        let pairs: Vec<(PaneId, bool)> = members
+            .iter()
+            .map(|p| (*p, envs.get(p).is_some_and(|e| e.is_production)))
+            .collect();
+        if matches!(
+            crate::prod_shield::classify_broadcast_mix(&pairs),
+            crate::prod_shield::BroadcastMix::Mixed { .. }
+        ) && crate::window_hub::stop_broadcast(None, cx)
+        {
+            self.derive_broadcast_flags(cx);
+            self.toast(
+                ToastLevel::Warning,
+                "Broadcast stopped: a participating pane became Production while broadcasting (Prod Shield).".into(),
+                cx,
+            );
+            cx.notify();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_firewall_blocked(
+        &mut self,
+        pane: PaneId,
+        line: String,
+        hit: crate::prod_shield::FirewallHit,
+        submit: crate::view::SubmitKey,
+        session_token: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sanitized_cmd = crate::ui::display::display_text(&line, 300);
+        let sanitized_rule = crate::ui::display::display_text(&hit.detail, 200);
+        let bc = self.effective_broadcast(cx);
+        let bc_targets = if bc.is_on() && self.ws.active_pane_id() == Some(pane) {
+            self.broadcast_targets(cx)
+        } else {
+            Vec::new()
+        };
+        let message = if bc_targets.len() > 1 {
+            format!(
+                "Prod Shield blocked this command before Enter because broadcast typing targets {} panes including Production.",
+                bc_targets.len()
+            )
+        } else {
+            "Prod Shield blocked this command before Enter on a Production pane. Review it before running.".into()
+        };
+        let this = cx.entity();
+        let spec = app::ConfirmSpec {
+            title: "PROD SHIELD: Run destructive command?".into(),
+            message,
+            confirm_label: "Run anyway".into(),
+            danger: true,
+            starts_on_confirm: false,
+            unattended: false,
+            quiet_period: false,
+            alt: None,
+            details: vec![
+                binding_trust::DetailLine {
+                    label: "Matched rule".into(),
+                    text: sanitized_rule,
+                    danger: true,
+                },
+                binding_trust::DetailLine {
+                    label: "Command".into(),
+                    text: sanitized_cmd,
+                    danger: false,
+                },
+            ],
+            require_phrase: None,
+            then: Rc::new(move |_w, cx| {
+                let submit = submit.clone();
+                this.update(cx, |r, cx| {
+                    // TOCTOU re-checks: pane still alive & active, session token unchanged, not
+                    // in Observe mode, and input not hidden.
+                    if r.ws.active_pane_id() != Some(pane) {
+                        r.toast(
+                            ToastLevel::Info,
+                            "Active pane changed while the question was open: command was not submitted.".into(),
+                            cx,
+                        );
+                        return;
+                    }
+                    let Some(tv) = r.ws.pane(pane).and_then(|p| p.view.terminal(cx)) else {
+                        return;
+                    };
+                    let (tok, obs, hidden) = {
+                        let t = tv.read(cx);
+                        (t.session_token(), t.is_observe(), t.input_hidden())
+                    };
+                    if tok != session_token || obs || hidden {
+                        r.toast(
+                            ToastLevel::Info,
+                            "Pane state changed while the question was open: command was not submitted.".into(),
+                            cx,
+                        );
+                        return;
+                    }
+                    let sent = tv.update(cx, |v, cx| v.send_approved_submit(&submit, cx));
+                    if sent && r.effective_broadcast(cx).is_on() {
+                        let typed = crate::view::Typed::Key {
+                            key: submit.key.clone(),
+                            key_char: submit.key_char.clone(),
+                            mods: submit.mods,
+                            hidden: false,
+                        };
+                        r.typed_in(pane, &typed, cx);
+                    }
+                });
+            }),
+        };
+        self.open_dialog(DialogKind::Confirm(spec), window, cx);
+    }
+
+    fn toggle_observe_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pane) = self.ws.active_pane_id() else {
+            return;
+        };
+        self.toggle_observe_pane(pane, window, cx);
+    }
+
+    pub(super) fn toggle_observe_pane(
+        &mut self,
+        pane: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ps) = self.ws.pane(pane) else {
+            return;
+        };
+        if matches!(ps.view, Pane::RemoteDesktop(_) | Pane::Notice(_)) {
+            return;
+        }
+        let next = !ps.view.is_observe(cx);
+        ps.view.set_observe(next, cx);
+        self.broadcast_reconcile(true, cx);
+        self.apply_sizes(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_pane_broadcast_opt_out(
+        &mut self,
+        pane: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ps) = self.ws.pane_mut(pane) else {
+            return;
+        };
+        let next = !ps.broadcast_opt_out;
+        ps.broadcast_opt_out = next;
+        if next {
+            self.broadcast_reconcile(true, cx);
+        }
+        self.apply_sizes(window, cx);
+        cx.notify();
+    }
+
+    fn open_pane_header_menu(
+        &mut self,
+        pane: PaneId,
+        at: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::ui::menu::{ContextMenu, MenuEvent, MenuItem};
+        if self.focus_state(window, cx).blocks_content() {
+            return;
+        }
+        let Some(ps) = self.ws.pane(pane) else {
+            return;
+        };
+        let observe = ps.view.is_observe(cx);
+        let opt_out = ps.broadcast_opt_out;
+        let obs_label = if observe {
+            "Turn off observe mode (read-only)"
+        } else {
+            "Observe mode (read-only)"
+        };
+        let mut obs_item = MenuItem::new("pane_toggle_observe", obs_label);
+        if let Some(k) = self.keymap.label(&Action::ToggleObserveMode) {
+            obs_item = obs_item.shortcut(k);
+        }
+        let bcast_label = if opt_out {
+            "Include in broadcast"
+        } else {
+            "Exclude from broadcast"
+        };
+        let items = vec![
+            obs_item,
+            MenuItem::new("pane_toggle_broadcast_opt_out", bcast_label),
+        ];
+        let menu = cx.new(|cx| ContextMenu::new(items, at, self.palette, cx));
+        let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
+            let open_pane = match this.active_menu.take() {
+                Some(ActiveMenu::PaneHeader { pane, .. }) => Some(pane),
+                other => {
+                    this.active_menu = other;
+                    None
+                }
+            };
+            let back = match ev {
+                MenuEvent::Chosen(_) => true,
+                MenuEvent::Dismissed => {
+                    crate::ui::focus::restore_after_dismiss(window.focused(cx), m.focus_handle(cx))
+                }
+            };
+            if back {
+                this.intent = Some(Intent::ActivePane);
+            }
+            this.sync_focus(window, cx);
+            if let (MenuEvent::Chosen(id), Some(p)) = (ev, open_pane) {
+                match id.as_str() {
+                    "pane_toggle_observe" => this.toggle_observe_pane(p, window, cx),
+                    "pane_toggle_broadcast_opt_out" => {
+                        this.toggle_pane_broadcast_opt_out(p, window, cx)
+                    }
+                    _ => {}
+                }
+            }
+            cx.notify();
+        });
+        self.active_menu = Some(ActiveMenu::PaneHeader {
+            pane,
+            menu,
+            _sub: sub,
+        });
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    fn check_pane_header_menu(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(ActiveMenu::PaneHeader { pane, .. }) = &self.active_menu else {
+            return;
+        };
+        let stale = !window.is_window_active()
+            || self.palette_view.is_some()
+            || !self.modals.is_empty()
+            || self.ws.tab_index_of(*pane) != Some(self.ws.active);
+        if stale {
+            self.active_menu = None;
+            let this = cx.entity();
+            window.defer(cx, move |window, cx| {
+                this.update(cx, |r, cx| {
+                    r.intent = Some(Intent::ActivePane);
+                    r.sync_focus(window, cx);
+                    cx.notify();
+                })
+            });
+        }
     }
 
     fn stop_broadcast(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -12084,6 +12782,7 @@ impl Root {
                     quiet_period: false,
                     alt: None,
                     details: trust.lines.clone(),
+                    require_phrase: None,
                     then: std::rc::Rc::new(move |window, cx| {
                         let (id, fp, again) = (id.clone(), fp.clone(), again.clone());
                         this.update(cx, |r, cx| {
@@ -12895,7 +13594,17 @@ impl Root {
                 let pane_title = crate::ui::display::display_text(&ps.title, 48);
                 let hover = p.hover;
                 let text_col = p.text;
-                let (t_float, t_zoom, t_close) = (this.clone(), this.clone(), this.clone());
+                let observe = ps.view.is_observe(cx);
+                let opt_out = ps.broadcast_opt_out;
+                let (t_obs_badge, t_opt_out, t_obs_btn, t_menu, t_float, t_zoom, t_close) = (
+                    this.clone(),
+                    this.clone(),
+                    this.clone(),
+                    this.clone(),
+                    this.clone(),
+                    this.clone(),
+                    this.clone(),
+                );
                 let mut title_part = div()
                     .flex_1()
                     .min_w_0()
@@ -12919,6 +13628,56 @@ impl Root {
                 if let Some(chip) = chip {
                     title_part = title_part.child(chip);
                 }
+                if observe {
+                    title_part = title_part.child(
+                        div()
+                            .id(("pane-observe-badge", id.raw()))
+                            .cursor_pointer()
+                            .tooltip(crate::ui::tooltip::chrome_tooltip(
+                                "Observe mode (read-only) — click to unlock",
+                                p,
+                            ))
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(move |_e, window, cx| {
+                                t_obs_badge.update(cx, |r, cx| {
+                                    if r.focus_state(window, cx).blocks_content() {
+                                        return;
+                                    }
+                                    r.toggle_observe_pane(id, window, cx);
+                                })
+                            })
+                            .child(crate::ui::widgets::badge(
+                                "OBSERVE",
+                                p.warn,
+                                crate::ui::palette::text_on(p.warn),
+                            )),
+                    );
+                }
+                if opt_out {
+                    title_part = title_part.child(
+                        div()
+                            .id(("pane-nobcast-pill", id.raw()))
+                            .cursor_pointer()
+                            .tooltip(crate::ui::tooltip::chrome_tooltip(
+                                "Excluded from broadcast typing — click to include in future broadcasts",
+                                p,
+                            ))
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(move |_e, window, cx| {
+                                t_opt_out.update(cx, |r, cx| {
+                                    if r.focus_state(window, cx).blocks_content() {
+                                        return;
+                                    }
+                                    r.toggle_pane_broadcast_opt_out(id, window, cx);
+                                })
+                            })
+                            .child(crate::ui::widgets::badge("NO BCAST", p.raised, p.text_dim)),
+                    );
+                }
                 if casting {
                     title_part = title_part.child(crate::ui::widgets::badge(
                         "\u{25cf} CAST",
@@ -12937,6 +13696,11 @@ impl Root {
                         .text_color(hsla(title_color))
                         .child(pane_title),
                 );
+                let obs_tip = if observe {
+                    "Turn off observe mode (unlock typing)"
+                } else {
+                    "Observe mode (read-only lock)"
+                };
                 let hdr = div()
                     .id(("pane-header", id.raw()))
                     .absolute()
@@ -12973,6 +13737,49 @@ impl Root {
                         },
                     )
                     .child(title_part)
+                    .child(
+                        div()
+                            .id(("pane-observe-btn", id.raw()))
+                            .px(px(4.0))
+                            .rounded(px(3.0))
+                            .text_size(px(10.0))
+                            .text_color(hsla(if observe { p.warn } else { p.text_dim }))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hsla(hover)).text_color(hsla(text_col)))
+                            .tooltip(crate::ui::tooltip::chrome_tooltip(obs_tip, p))
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(move |_e, window, cx| {
+                                t_obs_btn.update(cx, |r, cx| {
+                                    if r.focus_state(window, cx).blocks_content() {
+                                        return;
+                                    }
+                                    r.toggle_observe_pane(id, window, cx);
+                                })
+                            })
+                            .child(if observe { "Unlock" } else { "Observe" }),
+                    )
+                    .child(
+                        div()
+                            .id(("pane-menu-btn", id.raw()))
+                            .px(px(4.0))
+                            .rounded(px(3.0))
+                            .text_size(px(11.0))
+                            .text_color(hsla(p.text_dim))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hsla(hover)).text_color(hsla(text_col)))
+                            .tooltip(crate::ui::tooltip::chrome_tooltip("Pane options", p))
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(move |ev, window, cx| {
+                                t_menu.update(cx, |r, cx| {
+                                    r.open_pane_header_menu(id, ev.position(), window, cx)
+                                })
+                            })
+                            .child("\u{22EE}"),
+                    )
                     .child(
                         div()
                             .id(("pane-float-btn", id.raw()))
@@ -13230,7 +14037,24 @@ impl Root {
             };
             let border_color = mark.unwrap_or(p.border);
             let drag_title = ps.title.clone();
-            let (t_move, t_esc, t_dock_btn, t_snap, t_zoom, t_close) = (
+            let f_observe = ps.view.is_observe(cx);
+            let f_opt_out = ps.broadcast_opt_out;
+            let (
+                t_move,
+                t_esc,
+                t_f_obs_badge,
+                t_f_opt_out,
+                t_f_obs_btn,
+                t_f_menu,
+                t_dock_btn,
+                t_snap,
+                t_zoom,
+                t_close,
+            ) = (
+                this.clone(),
+                this.clone(),
+                this.clone(),
+                this.clone(),
                 this.clone(),
                 this.clone(),
                 this.clone(),
@@ -13329,6 +14153,61 @@ impl Root {
             if let Some(chip) = chip {
                 hdr = hdr.child(chip);
             }
+            if f_observe {
+                hdr = hdr.child(
+                    div()
+                        .id(("float-observe-badge", id.raw()))
+                        .cursor_pointer()
+                        .tooltip(crate::ui::tooltip::chrome_tooltip(
+                            "Observe mode (read-only) — click to unlock",
+                            p,
+                        ))
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |_e, window, cx| {
+                            t_f_obs_badge.update(cx, |r, cx| {
+                                if r.focus_state(window, cx).blocks_content() {
+                                    return;
+                                }
+                                r.toggle_observe_pane(id, window, cx);
+                            })
+                        })
+                        .child(crate::ui::widgets::badge(
+                            "OBSERVE",
+                            p.warn,
+                            crate::ui::palette::text_on(p.warn),
+                        )),
+                );
+            }
+            if f_opt_out {
+                hdr = hdr.child(
+                    div()
+                        .id(("float-nobcast-pill", id.raw()))
+                        .cursor_pointer()
+                        .tooltip(crate::ui::tooltip::chrome_tooltip(
+                            "Excluded from broadcast typing — click to include in future broadcasts",
+                            p,
+                        ))
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |_e, window, cx| {
+                            t_f_opt_out.update(cx, |r, cx| {
+                                if r.focus_state(window, cx).blocks_content() {
+                                    return;
+                                }
+                                r.toggle_pane_broadcast_opt_out(id, window, cx);
+                            })
+                        })
+                        .child(crate::ui::widgets::badge("NO BCAST", p.raised, p.text_dim)),
+                );
+            }
+            let f_obs_tip = if f_observe {
+                "Turn off observe mode (unlock typing)"
+            } else {
+                "Observe mode (read-only lock)"
+            };
             hdr = hdr
                 .child(
                     div()
@@ -13338,6 +14217,49 @@ impl Root {
                         .text_color(hsla(if id == active { p.text } else { p.text_dim }))
                         .truncate()
                         .child(drag_title),
+                )
+                .child(
+                    div()
+                        .id(("float-observe-btn", id.raw()))
+                        .px(px(4.0))
+                        .rounded(px(3.0))
+                        .text_size(px(10.0))
+                        .text_color(hsla(if f_observe { p.warn } else { p.text_dim }))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
+                        .tooltip(crate::ui::tooltip::chrome_tooltip(f_obs_tip, p))
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |_e, window, cx| {
+                            t_f_obs_btn.update(cx, |r, cx| {
+                                if r.focus_state(window, cx).blocks_content() {
+                                    return;
+                                }
+                                r.toggle_observe_pane(id, window, cx);
+                            })
+                        })
+                        .child(if f_observe { "Unlock" } else { "Observe" }),
+                )
+                .child(
+                    div()
+                        .id(("float-menu-btn", id.raw()))
+                        .px(px(4.0))
+                        .rounded(px(3.0))
+                        .text_size(px(11.0))
+                        .text_color(hsla(p.text_dim))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
+                        .tooltip(crate::ui::tooltip::chrome_tooltip("Pane options", p))
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |ev, window, cx| {
+                            t_f_menu.update(cx, |r, cx| {
+                                r.open_pane_header_menu(id, ev.position(), window, cx)
+                            })
+                        })
+                        .child("\u{22EE}"),
                 )
                 .child(
                     div()
@@ -13735,21 +14657,40 @@ impl Root {
             broadcast::COLOUR.2,
         );
         let fg = crate::ui::palette::text_on(bc);
+        let show_mixed_pill = crate::window_hub::broadcast_mixed_prod_approved(cx) && {
+            let members = bc_state.members();
+            let envs = self.pane_envs_for(members, cx);
+            let pairs: Vec<(PaneId, bool)> = members
+                .iter()
+                .map(|id| (*id, envs.get(id).is_some_and(|e| e.is_production)))
+                .collect();
+            matches!(
+                crate::prod_shield::classify_broadcast_mix(&pairs),
+                crate::prod_shield::BroadcastMix::Mixed { .. }
+            )
+        };
+        let mut bar = div()
+            .id("broadcast-bar")
+            .w_full()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(12.0))
+            .px_3()
+            .py(px(3.0))
+            .bg(hsla(bc))
+            .text_color(hsla(fg))
+            .text_size(px(12.0));
+        if show_mixed_pill {
+            bar = bar.child(crate::ui::widgets::badge(
+                "MIXED: PROD + OTHER",
+                p.danger,
+                crate::ui::palette::text_on(p.danger),
+            ));
+        }
         Some(
-            div()
-                .id("broadcast-bar")
-                .w_full()
-                .flex_none()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(12.0))
-                .px_3()
-                .py(px(3.0))
-                .bg(hsla(bc))
-                .text_color(hsla(fg))
-                .text_size(px(12.0))
-                .child(div().flex_1().child(broadcast::bar_text(scope, &sum)))
+            bar.child(div().flex_1().child(broadcast::bar_text(scope, &sum)))
                 .child(crate::ui::widgets::button(
                     "broadcast-stop",
                     "Stop",
@@ -13820,15 +14761,17 @@ impl Root {
         let Some(tab) = self.ws.tab_index_of(pane).and_then(|i| self.ws.tabs.get(i)) else {
             return 0.0;
         };
-        let casting = self
-            .ws
-            .pane(pane)
-            .and_then(|p| p.view.terminal(cx))
-            .is_some_and(|v| v.read(cx).is_casting());
+        let (casting, observe, opt_out) = self.ws.pane(pane).map_or((false, false, false), |p| {
+            (
+                p.view.terminal(cx).is_some_and(|v| v.read(cx).is_casting()),
+                p.view.is_observe(cx),
+                p.broadcast_opt_out,
+            )
+        });
         if tab.is_floating(pane) && tab.zoomed != Some(pane) {
             return crate::ui::floating::FLOATING_HEADER_HEIGHT;
         }
-        if casting {
+        if observe || casting || opt_out {
             return crate::ui::mark_bar::PANE_HEADER_HEIGHT;
         }
         if tab.zoomed == Some(pane) {
@@ -14063,6 +15006,7 @@ impl Render for Root {
         self.check_rail_menu(window, cx);
         self.check_toolbar_menu(window, cx);
         self.check_snap_menu(window, cx);
+        self.check_pane_header_menu(window, cx);
         self.check_sidebar_menu(window, cx);
         // Render only notices that the question shown in the window changed; `sync_focus_with`
         // (an event path) does the bookkeeping.
@@ -16681,6 +17625,7 @@ mod tests {
                         open_label: "dock".into(),
                         activity: Default::default(),
                         history_target: None,
+                        broadcast_opt_out: false,
                         _sub: Some(dock_sub),
                     },
                 });
@@ -16861,6 +17806,7 @@ mod tests {
                     open_label: "local".into(),
                     activity: Default::default(),
                     history_target: None,
+                    broadcast_opt_out: false,
                     _sub: Some(sub),
                 };
                 r.ws.push_tab(1, "local".into(), pid, ps);
@@ -17713,6 +18659,7 @@ mod gpui_tests {
             quiet_period: false,
             alt: None,
             details: Vec::new(),
+            require_phrase: None,
             then: Rc::new(|_, _| {}),
         });
         let unlock = DialogKind::Unlock {
@@ -17908,6 +18855,7 @@ mod gpui_tests {
                         open_label: "web.example".into(),
                         activity: Default::default(),
                         history_target: None,
+                        broadcast_opt_out: false,
                         _sub: None,
                     },
                 });
@@ -20286,6 +21234,7 @@ mod gpui_tests {
                         open_label: "dock-host".into(),
                         activity: Default::default(),
                         history_target: None,
+                        broadcast_opt_out: false,
                         _sub: None,
                     },
                 });
@@ -20532,6 +21481,7 @@ mod inband_root_tests {
                 open_label: "t".into(),
                 activity: Default::default(),
                 history_target: None,
+                broadcast_opt_out: false,
                 _sub: Some(sub),
             };
             let mut ws: Workspace<PaneState> = Workspace::default();

@@ -1808,6 +1808,7 @@ impl Sidebar {
                     quiet_period: false,
                     alt: None,
                     details: Vec::new(),
+                    require_phrase: None,
                     then: Rc::new(move |_w, cx| {
                         let id = id.clone();
                         me.update(cx, |s, cx| s.delete_bookmark(id, cx));
@@ -2596,6 +2597,7 @@ impl Sidebar {
             quiet_period: false,
             alt: None,
             details: Vec::new(),
+            require_phrase: None,
             then: Rc::new(move |_w, cx| {
                 let _ = sb.update(cx, |s, cx| {
                     s.perform_delete_layout(id.clone(), display.clone(), cx)

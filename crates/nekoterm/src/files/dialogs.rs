@@ -28,6 +28,10 @@ pub struct ConflictDialog {
     of: String,
     /// How many more questions wait behind this one.
     more: usize,
+    /// True when this conflict would overwrite an existing file on a Production host.
+    prod_lock: bool,
+    /// Unchecked by default on Production; must be ticked before Overwrite enables.
+    prod_armed: bool,
     focus: FocusHandle,
     skip_focus: FocusHandle,
     for_batch: bool,
@@ -49,6 +53,7 @@ impl ConflictDialog {
         conflict: Conflict,
         of: String,
         more: usize,
+        prod_lock: bool,
         cx: &mut Context<Self>,
     ) -> ConflictDialog {
         let skip_focus = cx.focus_handle().tab_stop(true);
@@ -57,6 +62,8 @@ impl ConflictDialog {
             conflict,
             of,
             more,
+            prod_lock,
+            prod_armed: false,
             focus: cx.focus_handle(),
             skip_focus,
             for_batch: false,
@@ -64,14 +71,23 @@ impl ConflictDialog {
         }
     }
 
+    /// Whether choosing `action` is allowed given `prod_lock` and `prod_armed`.
+    pub fn action_allowed(action: ConflictAction, prod_lock: bool, prod_armed: bool) -> bool {
+        !(prod_lock && action == ConflictAction::Overwrite && !prod_armed)
+    }
+
     fn choose(&mut self, action: ConflictAction, cx: &mut Context<Self>) {
         // A key typed before the dialog could be seen must not answer it (Esc excepted: it is Skip).
         if action != ConflictAction::Skip && in_grace(self.opened, std::time::Instant::now()) {
             return;
         }
+        if !Self::action_allowed(action, self.prod_lock, self.prod_armed) {
+            return;
+        }
         cx.emit(ConflictChoice {
             action,
-            for_batch: self.for_batch,
+            // Never persist batch Overwrite on a Production host.
+            for_batch: self.for_batch && !(self.prod_lock && action == ConflictAction::Overwrite),
         });
     }
 
@@ -96,7 +112,22 @@ impl Render for ConflictDialog {
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .text_color(hsla(p.text))
+            .text_color(hsla(p.text));
+        if self.prod_lock {
+            body = body.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(hsla(p.danger))
+                    .bg(hsla(p.panel))
+                    .text_size(px(12.0))
+                    .text_color(hsla(p.danger))
+                    .child("PROD LOCK: Overwriting an existing file on a Production host. Batch overwrite is disabled on Production."),
+            );
+        }
+        body = body
             .child(div().child(format!(
                 "\"{}\" already exists in the destination.",
                 super::model::safe_text(c.destination.as_str().as_bytes())
@@ -121,7 +152,11 @@ impl Render for ConflictDialog {
             )))
             .child(checkbox(
                 "conflict-batch",
-                "Do the same for the other conflicts of this batch",
+                if self.prod_lock {
+                    "Do the same for the other conflicts of this batch (Skip / Keep both only)"
+                } else {
+                    "Do the same for the other conflicts of this batch"
+                },
                 self.for_batch,
                 true,
                 &p,
@@ -130,6 +165,19 @@ impl Render for ConflictDialog {
                     cx.notify();
                 }),
             ));
+        if self.prod_lock {
+            body = body.child(checkbox(
+                "conflict-prod-arm",
+                "Allow overwriting on Production",
+                self.prod_armed,
+                true,
+                &p,
+                cx.listener(|this, _e, _w, cx| {
+                    this.prod_armed = !this.prod_armed;
+                    cx.notify();
+                }),
+            ));
+        }
         if self.more > 0 {
             body = body.child(
                 div()
@@ -168,7 +216,7 @@ impl Render for ConflictDialog {
                 "conflict-overwrite",
                 "Overwrite",
                 ButtonKind::Danger,
-                true,
+                Self::action_allowed(ConflictAction::Overwrite, self.prod_lock, self.prod_armed),
                 &p,
                 cx.listener(|this, _e, _w, cx| this.choose(ConflictAction::Overwrite, cx)),
             ))
@@ -193,5 +241,39 @@ impl Render for ConflictDialog {
                 body.into_any_element(),
                 Some(footer),
             ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prod_lock_gates_overwrite_until_armed() {
+        assert!(!ConflictDialog::action_allowed(
+            ConflictAction::Overwrite,
+            true,
+            false
+        ));
+        assert!(ConflictDialog::action_allowed(
+            ConflictAction::Overwrite,
+            true,
+            true
+        ));
+        assert!(ConflictDialog::action_allowed(
+            ConflictAction::Skip,
+            true,
+            false
+        ));
+        assert!(ConflictDialog::action_allowed(
+            ConflictAction::Rename,
+            true,
+            false
+        ));
+        assert!(ConflictDialog::action_allowed(
+            ConflictAction::Overwrite,
+            false,
+            false
+        ));
     }
 }

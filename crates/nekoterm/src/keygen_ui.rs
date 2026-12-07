@@ -187,6 +187,7 @@ impl KeygenDialog {
                     quiet_period: false,
                     alt: None,
                     details: Vec::new(),
+                    require_phrase: None,
                     then: std::rc::Rc::new(move |_w, cx| {
                         if let Some(spec) = pending.borrow_mut().take() {
                             let _ = me.update(cx, |this, cx| this.start_generate(spec, cx));
@@ -264,6 +265,7 @@ impl KeygenDialog {
             quiet_period: false,
             alt: None,
             details: Vec::new(),
+            require_phrase: None,
             then: std::rc::Rc::new(move |_w, cx| {
                 let pub_line = pub_line.clone();
                 let conn_weak = conn_weak.clone();

@@ -214,6 +214,7 @@ impl McpServersDialog {
                     danger: true,
                 },
             ],
+            require_phrase: None,
             then: Rc::new(move |_w, cx| {
                 this.update(cx, |d, cx| {
                     if let Some(s) = d.servers.iter_mut().find(|s| s.id == id) {

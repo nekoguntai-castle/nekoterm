@@ -1329,6 +1329,7 @@ impl LocalView {
             quiet_period: false,
             alt: None,
             details,
+            require_phrase: None,
             then: Rc::new(move |_w, cx| {
                 let (dir, items) = (dir.clone(), items.clone());
                 let _ = this.update(cx, |v, cx| v.start_delete(dir, items, cx));
@@ -1366,6 +1367,7 @@ impl LocalView {
                 quiet_period: false,
                 alt: None,
                 details: super::menu::detail_lines(details),
+                require_phrase: None,
                 then: Rc::new(|_w, _cx| {}),
             },
         ))));
