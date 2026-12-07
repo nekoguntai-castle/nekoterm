@@ -59,6 +59,8 @@ pub enum Gate {
     Hidden,
     /// A prompt of the app is showing (password, passphrase, host key, keyboard-interactive).
     AppPrompt,
+    /// The pane is in Observe mode (read-only lock).
+    ObserveMode,
     /// Ended, still connecting, or waiting on login automation.
     NotAtTerminal,
 }
@@ -88,6 +90,7 @@ pub enum Refusal {
     Damaged,
     Hidden,
     AppPrompt,
+    ObserveMode,
     NotAtTerminal,
 }
 
@@ -120,6 +123,7 @@ pub fn decide(f: &Facts) -> Decision {
         Gate::Ready => {}
         Gate::Hidden => return Decision::Refuse(Refusal::Hidden),
         Gate::AppPrompt => return Decision::Refuse(Refusal::AppPrompt),
+        Gate::ObserveMode => return Decision::Refuse(Refusal::ObserveMode),
         Gate::NotAtTerminal => return Decision::Refuse(Refusal::NotAtTerminal),
     }
     let panes = f.others + 1;
@@ -151,6 +155,7 @@ pub fn refusal_message(name: &str, r: Refusal) -> String {
         Refusal::AppPrompt => {
             "this pane is showing a prompt (password, host key or login) that needs an answer first"
         }
+        Refusal::ObserveMode => "this pane is in Observe mode (read-only)",
         Refusal::NotAtTerminal => "this pane has ended or is not at its terminal yet",
     };
     format!("Quick command \"{name}\" was not sent: {why}.")
@@ -263,6 +268,7 @@ pub fn gate_refusal(g: Gate) -> Option<Refusal> {
         Gate::Ready => None,
         Gate::Hidden => Some(Refusal::Hidden),
         Gate::AppPrompt => Some(Refusal::AppPrompt),
+        Gate::ObserveMode => Some(Refusal::ObserveMode),
         Gate::NotAtTerminal => Some(Refusal::NotAtTerminal),
     }
 }
@@ -780,6 +786,32 @@ mod tests {
         assert!(
             answer_message("n", Answer::Changed)
                 .is_some_and(|m| m.contains("changed") && m.contains("nothing was sent"))
+        );
+    }
+
+    #[test]
+    fn observe_mode_refuses_source_and_skips_broadcast_receivers() {
+        assert_eq!(gate_refusal(Gate::ObserveMode), Some(Refusal::ObserveMode));
+        assert!(refusal_message("deploy", Refusal::ObserveMode).contains("Observe"));
+
+        let c = Case {
+            src_gate: Gate::ObserveMode,
+            ..base()
+        };
+        assert_eq!(run(&c), Outcome::Refuse(Refusal::ObserveMode));
+
+        let c = Case {
+            planned: vec![pane(1), pane(2)],
+            broadcast_now: vec![pane(1), pane(2)],
+            gates: vec![(pane(2), Gate::ObserveMode)],
+            ..base()
+        };
+        assert_eq!(
+            run(&c),
+            Outcome::Send {
+                panes: vec![pane(1)],
+                skipped: 1
+            }
         );
     }
 }

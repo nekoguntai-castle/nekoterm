@@ -258,6 +258,7 @@ impl McpServersDialog {
                     danger: true,
                 },
             ],
+            require_phrase: None,
             then: Rc::new(move |_w, cx| {
                 this.update(cx, |d, cx| {
                     if d.saving {

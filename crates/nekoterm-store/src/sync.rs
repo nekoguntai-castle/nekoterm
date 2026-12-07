@@ -3550,6 +3550,14 @@ fn apply_local_tx(
                         continue;
                     }
                 }
+            } else if crate::settings_registry::is_extra_key(&k) {
+                if crate::settings_registry::find(&k)
+                    .is_some_and(|info| !info.check_value(&raw_val))
+                {
+                    warnings.push(format!("setting {k:?} skipped: invalid value"));
+                    continue;
+                }
+                raw_val
             } else {
                 raw_val
             };

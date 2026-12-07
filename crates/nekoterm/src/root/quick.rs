@@ -63,6 +63,8 @@ impl Root {
         };
         if p.view.has_prompt(cx) {
             Gate::AppPrompt
+        } else if p.view.is_observe(cx) {
+            Gate::ObserveMode
         } else if !p.view.at_terminal(cx) {
             Gate::NotAtTerminal
         } else if p
@@ -219,6 +221,7 @@ impl Root {
                             go,
                             skipped,
                             Some(resolved),
+                            false,
                             window,
                             cx,
                         )
@@ -250,27 +253,106 @@ impl Root {
             shown: approved.as_deref() == Some(fp.as_str()),
             damaged: q.check().is_err() || check_resolved_text(&resolved).is_err(),
         };
+        let fw_hit = if (q.enter || facts.has_break)
+            && crate::prod_shield::firewall_enabled(&self.settings)
+            && self.any_pane_is_prod(&go, cx)
+        {
+            let custom = crate::prod_shield::custom_rules(&self.settings);
+            crate::prod_shield::inspect_multiline(&resolved, &custom)
+        } else {
+            None
+        };
         match quick_run::decide(&facts) {
             Decision::Refuse(r) => {
                 self.toast(ToastLevel::Info, quick_run::refusal_message(&q.name, r), cx)
             }
-            Decision::Send => self.deliver_quick(&q.name, &resolved, q.enter, &go, skipped, cx),
+            Decision::Send => match fw_hit {
+                None => self.deliver_quick(&q.name, &resolved, q.enter, &go, skipped, cx),
+                Some(hit) => {
+                    let this = cx.entity();
+                    let name = q.name.clone();
+                    let mut details = vec![binding_trust::DetailLine {
+                        label: "Prod Shield rule".into(),
+                        text: crate::ui::display::display_text(&hit.detail, 200),
+                        danger: true,
+                    }];
+                    details.extend(quick_run::detail_lines(&resolved, q.enter));
+                    let spec = app::ConfirmSpec {
+                        title: format!(
+                            "PROD SHIELD: Run '{}'?",
+                            crate::ui::display::display_text(&q.name, 60)
+                        ),
+                        message: format!(
+                            "This quick command targets a Production pane and matched a destructive command rule ({}). Review every line before running.",
+                            crate::ui::display::display_text(&hit.detail, 160)
+                        ),
+                        confirm_label: "Run anyway".into(),
+                        danger: true,
+                        starts_on_confirm: false,
+                        unattended,
+                        quiet_period: false,
+                        alt: None,
+                        details,
+                        require_phrase: None,
+                        then: std::rc::Rc::new(move |window, cx| {
+                            let (id, fp, name, go) =
+                                (id.clone(), fp.clone(), name.clone(), go.clone());
+                            this.update(cx, |r, cx| {
+                                r.finish_quick_command(
+                                    id, fp, name, src, session, go, skipped, window, cx,
+                                )
+                            })
+                        }),
+                    };
+                    self.open_dialog(DialogKind::Confirm(spec), window, cx);
+                }
+            },
             Decision::Ask(question) => {
                 let this = cx.entity();
                 let name = q.name.clone();
+                let mut details = Vec::new();
+                let (title, message, confirm_label, starts_on_confirm) = if let Some(hit) = fw_hit {
+                    details.push(binding_trust::DetailLine {
+                        label: "Prod Shield rule".into(),
+                        text: crate::ui::display::display_text(&hit.detail, 200),
+                        danger: true,
+                    });
+                    (
+                        format!(
+                            "PROD SHIELD: {}",
+                            quick_run::question_title(&q.name, &question)
+                        ),
+                        format!(
+                            "Destructive command detected on a Production pane ({}). {}",
+                            crate::ui::display::display_text(&hit.detail, 160),
+                            quick_run::question_message(&question)
+                        ),
+                        "Run anyway".into(),
+                        false,
+                    )
+                } else {
+                    (
+                        quick_run::question_title(&q.name, &question),
+                        quick_run::question_message(&question),
+                        "Run".into(),
+                        // The user's own command (multi-line, or to several panes): Enter runs it. A
+                        // review of one never reviewed (imported) keeps Cancel first, and so does a
+                        // question that came up without them (a shortcut run).
+                        !question.review && !unattended,
+                    )
+                };
+                details.extend(quick_run::detail_lines(&resolved, q.enter));
                 let spec = app::ConfirmSpec {
-                    title: quick_run::question_title(&q.name, &question),
-                    message: quick_run::question_message(&question),
-                    confirm_label: "Run".into(),
+                    title,
+                    message,
+                    confirm_label,
                     danger: true,
-                    // The user's own command (multi-line, or to several panes): Enter runs it. A
-                    // review of one never reviewed (imported) keeps Cancel first, and so does a
-                    // question that came up without them (a shortcut run).
-                    starts_on_confirm: !question.review && !unattended,
+                    starts_on_confirm,
                     unattended,
                     quiet_period: false,
                     alt: None,
-                    details: quick_run::detail_lines(&resolved, q.enter),
+                    details,
+                    require_phrase: None,
                     then: std::rc::Rc::new(move |window, cx| {
                         let (id, fp, name, go) = (id.clone(), fp.clone(), name.clone(), go.clone());
                         this.update(cx, |r, cx| {
@@ -303,7 +385,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         self.finish_quick_command_inner(
-            id, shown, name, src, session, planned, skipped, None, window, cx,
+            id, shown, name, src, session, planned, skipped, None, true, window, cx,
         );
     }
 
@@ -318,6 +400,7 @@ impl Root {
         planned: Vec<PaneId>,
         skipped: usize,
         override_text: Option<String>,
+        firewall_confirmed: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -330,7 +413,7 @@ impl Root {
             window,
             cx,
             move || lookup(&svc, &want, Some(&shown_for_job)),
-            move |root: &mut Root, r, _window, cx| {
+            move |root: &mut Root, r, window, cx| {
                 let q = match r {
                     Ok((q, _)) => Some(q),
                     Err(Lookup::Gone) => None,
@@ -420,6 +503,68 @@ impl Root {
                                 );
                                 return;
                             }
+                            if !firewall_confirmed
+                                && (q.enter || has_line_break(&resolved))
+                                && crate::prod_shield::firewall_enabled(&root.settings)
+                                && root.any_pane_is_prod(&panes, cx)
+                            {
+                                let custom = crate::prod_shield::custom_rules(&root.settings);
+                                if let Some(hit) =
+                                    crate::prod_shield::inspect_multiline(&resolved, &custom)
+                                {
+                                    let this = cx.entity();
+                                    let mut details = vec![binding_trust::DetailLine {
+                                        label: "Prod Shield rule".into(),
+                                        text: crate::ui::display::display_text(&hit.detail, 200),
+                                        danger: true,
+                                    }];
+                                    details.extend(quick_run::detail_lines(&resolved, q.enter));
+                                    let spec = app::ConfirmSpec {
+                                        title: format!(
+                                            "PROD SHIELD: Run '{}'?",
+                                            crate::ui::display::display_text(&q.name, 60)
+                                        ),
+                                        message: format!(
+                                            "This quick command targets a Production pane and matched a destructive command rule ({}). Review every line before running.",
+                                            crate::ui::display::display_text(&hit.detail, 160)
+                                        ),
+                                        confirm_label: "Run anyway".into(),
+                                        danger: true,
+                                        starts_on_confirm: false,
+                                        unattended: false,
+                                        quiet_period: false,
+                                        alt: None,
+                                        details,
+                                        require_phrase: None,
+                                        then: std::rc::Rc::new(move |window, cx| {
+                                            let (id, shown, name, panes, resolved) = (
+                                                id.clone(),
+                                                shown.clone(),
+                                                name.clone(),
+                                                panes.clone(),
+                                                resolved.clone(),
+                                            );
+                                            this.update(cx, |r, cx| {
+                                                r.finish_quick_command_inner(
+                                                    id,
+                                                    shown,
+                                                    name,
+                                                    src,
+                                                    session,
+                                                    panes,
+                                                    skipped,
+                                                    Some(resolved),
+                                                    true,
+                                                    window,
+                                                    cx,
+                                                )
+                                            })
+                                        }),
+                                    };
+                                    root.open_dialog(DialogKind::Confirm(spec), window, cx);
+                                    return;
+                                }
+                            }
                             root.deliver_quick(&q.name, &resolved, q.enter, &panes, skipped, cx);
                         }
                     }
@@ -500,6 +645,7 @@ impl Root {
             quiet_period: false,
             alt: None,
             details: Vec::new(),
+            require_phrase: None,
             then: std::rc::Rc::new(move |_window, cx| {
                 let action = action.clone();
                 this.update(cx, |_r, cx| {
@@ -597,6 +743,7 @@ impl Root {
                     quiet_period: false,
                     alt: None,
                     details: quick_run::detail_lines(&preview_text, q.enter),
+                    require_phrase: None,
                     then: std::rc::Rc::new(move |window, cx| {
                         let (rec, id, content) = (rec.clone(), id.clone(), content.clone());
                         this.update(cx, |r, cx| {

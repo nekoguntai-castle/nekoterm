@@ -46,6 +46,8 @@ impl Root {
             .view
             .terminal(cx)
             .is_some_and(|v| v.read(cx).is_casting());
+        let observe = ps.view.is_observe(cx);
+        let broadcast_opt_out = ps.broadcast_opt_out;
         let state = MenuState {
             selection: req.selection,
             url: req.url,
@@ -56,6 +58,8 @@ impl Root {
             floating: tab.is_some_and(|t| t.is_floating(pane)),
             has_block: req.block_prompt_line.is_some(),
             recording,
+            observe,
+            broadcast_opt_out,
             keys: term_menu::PaneKeys::from_keymap(&self.keymap),
         };
         let items = term_menu::items(&state);
@@ -237,6 +241,8 @@ impl Root {
                 self.run_action(Action::ToggleAsciinemaRecord, window, cx)
             }
             Cmd::ExportAsciinema => self.run_action(Action::ExportAsciinema, window, cx),
+            Cmd::ToggleObserve => self.toggle_observe_pane(pane, window, cx),
+            Cmd::ToggleBroadcastOptOut => self.toggle_pane_broadcast_opt_out(pane, window, cx),
         }
     }
 
@@ -275,6 +281,7 @@ impl Root {
                     danger: false,
                 },
             ],
+            require_phrase: None,
             then: Rc::new(move |_window, cx| cx.open_url(&href)),
         };
         self.open_dialog(DialogKind::Confirm(spec), window, cx);
@@ -315,6 +322,7 @@ impl Root {
             quiet_period: true,
             alt: None,
             details,
+            require_phrase: None,
             then: Rc::new(move |_window, cx| cx.open_url(&url)),
         };
         self.open_dialog(DialogKind::Confirm(spec), window, cx);

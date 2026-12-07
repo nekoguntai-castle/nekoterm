@@ -324,6 +324,7 @@ mod tests {
                 quiet_period: false,
                 alt: None,
                 details: Vec::new(),
+                require_phrase: None,
                 then: Rc::new(|_, _| {}),
             })
         };

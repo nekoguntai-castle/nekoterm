@@ -177,9 +177,15 @@ impl SettingInfo {
             Kind::Choice(choices) => value
                 .as_str()
                 .is_some_and(|s| choices.iter().any(|c| c.value == s)),
-            Kind::TextList => value
-                .as_array()
-                .is_some_and(|a| a.iter().all(Value::is_string)),
+            Kind::TextList => {
+                if self.key == "ui.prod_shield_custom_rules" {
+                    check_prod_shield_custom_rules(value)
+                } else {
+                    value
+                        .as_array()
+                        .is_some_and(|a| a.iter().all(Value::is_string))
+                }
+            }
             Kind::ObjectList => {
                 if self.key == crate::triggers::SETTING_KEY {
                     crate::triggers::list_shape_ok(value)
@@ -824,6 +830,37 @@ const BELL_MODES: &[Choice] = &[
         label: "Audible",
     },
 ];
+
+const PROD_SHIELD_BROADCAST_GUARDS: &[Choice] = &[
+    Choice {
+        value: "confirm",
+        label: "Ask before mixing",
+    },
+    Choice {
+        value: "block",
+        label: "Block mixing",
+    },
+    Choice {
+        value: "off",
+        label: "Off",
+    },
+];
+
+/// Validate `ui.prod_shield_custom_rules`: at most 64 non-empty strings, each at most 200
+/// characters with no control characters.
+fn check_prod_shield_custom_rules(value: &Value) -> bool {
+    let Some(arr) = value.as_array() else {
+        return false;
+    };
+    if arr.len() > 64 {
+        return false;
+    }
+    arr.iter().all(|v| {
+        v.as_str().is_some_and(|s| {
+            !s.trim().is_empty() && s.chars().count() <= 200 && !s.chars().any(char::is_control)
+        })
+    })
+}
 
 /// A top-level setting.
 const fn row(
@@ -1570,6 +1607,80 @@ static REGISTRY: &[SettingInfo] = &[
         "bar",
     ]),
     row(
+        "ui.prod_shield_firewall",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(true)),
+        Some(Page::Terminal),
+        "Confirm destructive commands on Production panes",
+        "Inspects commands before Enter, multi-line paste, quick commands, and toolbar actions on Production panes and asks before running destructive operations. Absent means on",
+    )
+    .keywords(&[
+        "prod",
+        "production",
+        "shield",
+        "firewall",
+        "danger",
+        "command",
+        "confirm",
+        "protect",
+        "rm",
+    ]),
+    row(
+        "ui.prod_shield_custom_rules",
+        Kind::TextList,
+        DefaultValue::Absent(&DefaultValue::EmptyList),
+        Some(Page::Terminal),
+        "Extra Production command firewall rules",
+        "Additional case-insensitive command substrings to confirm before running on Production panes (up to 64 rules, 200 characters each)",
+    )
+    .keywords(&[
+        "prod",
+        "production",
+        "shield",
+        "firewall",
+        "custom",
+        "rules",
+        "patterns",
+        "block",
+    ]),
+    row(
+        "ui.prod_shield_broadcast_guard",
+        Kind::Choice(PROD_SHIELD_BROADCAST_GUARDS),
+        DefaultValue::Absent(&DefaultValue::Text("confirm")),
+        Some(Page::Terminal),
+        "Cross-environment broadcast guard",
+        "Ask before mixing or block broadcast typing when it targets both Production and non-Production panes. Absent means ask before mixing",
+    )
+    .keywords(&[
+        "prod",
+        "production",
+        "shield",
+        "broadcast",
+        "guard",
+        "mixed",
+        "batch",
+        "typing",
+    ]),
+    row(
+        "ui.prod_shield_sftp_lock",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(true)),
+        Some(Page::Terminal),
+        "Protect Production SFTP deletes, overwrites, and edits",
+        "Requires extra confirmation before deleting, overwriting, syncing remote changes, or editing remote files on Production hosts. Absent means on",
+    )
+    .keywords(&[
+        "prod",
+        "production",
+        "shield",
+        "sftp",
+        "files",
+        "lock",
+        "delete",
+        "overwrite",
+        "sync",
+    ]),
+    row(
         "cursor_style",
         Kind::Choice(CURSOR_STYLES),
         DefaultValue::Text("block"),
@@ -2098,6 +2209,53 @@ mod tests {
         assert_eq!(s.default.effective_json(), Value::Bool(true));
         assert_eq!(s.page, Some(Page::Terminal));
         assert!(!s.title.is_empty() && s.description.contains("line"));
+    }
+
+    #[test]
+    fn prod_shield_settings_are_registered_and_validated() {
+        let fw = find("ui.prod_shield_firewall").expect("firewall registered");
+        assert!(matches!(fw.kind, Kind::Bool));
+        assert_eq!(fw.default.effective_json(), json!(true));
+        assert_eq!(fw.page, Some(Page::Terminal));
+        assert!(fw.check_value(&Value::Null));
+        assert!(fw.check_value(&json!(false)));
+        assert!(!fw.check_value(&json!("yes")));
+
+        let rules = find("ui.prod_shield_custom_rules").expect("custom rules registered");
+        assert!(matches!(rules.kind, Kind::TextList));
+        assert_eq!(rules.default.effective_json(), json!([]));
+        assert_eq!(rules.page, Some(Page::Terminal));
+        assert!(rules.check_value(&Value::Null));
+        assert!(rules.check_value(&json!([])));
+        assert!(rules.check_value(&json!(["redis-cli flushall", "dropdb"])));
+        assert!(!rules.check_value(&json!([""])));
+        assert!(!rules.check_value(&json!(["   "])));
+        assert!(!rules.check_value(&json!(["bad\nrule"])));
+        assert!(!rules.check_value(&json!(["bad\x07rule"])));
+        let long_rule = "a".repeat(201);
+        assert!(!rules.check_value(&json!([long_rule])));
+        let max_rule = "a".repeat(200);
+        assert!(rules.check_value(&json!([max_rule])));
+        let ok_64: Vec<String> = (0..64).map(|i| format!("rule-{i}")).collect();
+        assert!(rules.check_value(&json!(ok_64)));
+        let too_many: Vec<String> = (0..65).map(|i| format!("rule-{i}")).collect();
+        assert!(!rules.check_value(&json!(too_many)));
+
+        let guard = find("ui.prod_shield_broadcast_guard").expect("broadcast guard registered");
+        assert_eq!(guard.default.effective_json(), json!("confirm"));
+        assert_eq!(guard.page, Some(Page::Terminal));
+        assert!(guard.check_value(&Value::Null));
+        assert!(guard.check_value(&json!("confirm")));
+        assert!(guard.check_value(&json!("block")));
+        assert!(guard.check_value(&json!("off")));
+        assert!(!guard.check_value(&json!("allow")));
+
+        let sftp = find("ui.prod_shield_sftp_lock").expect("sftp lock registered");
+        assert!(matches!(sftp.kind, Kind::Bool));
+        assert_eq!(sftp.default.effective_json(), json!(true));
+        assert_eq!(sftp.page, Some(Page::Terminal));
+        assert!(sftp.check_value(&Value::Null));
+        assert!(sftp.check_value(&json!(false)));
     }
 
     #[test]
@@ -2746,5 +2904,18 @@ mod search_reset_tests {
         assert!(ka.check_value(&json!(300)));
         assert!(!ka.check_value(&json!(-1)));
         assert!(!ka.check_value(&json!(301)));
+    }
+
+    #[test]
+    fn prod_shield_safety_rails_are_not_exchanged_while_custom_rules_are() {
+        // Safety-rail toggles stay machine-local so an untrusted import cannot silently disable
+        // Prod Shield protections.
+        assert!(!crate::settings::is_exchanged("ui.prod_shield_firewall"));
+        assert!(!crate::settings::is_exchanged(
+            "ui.prod_shield_broadcast_guard"
+        ));
+        assert!(!crate::settings::is_exchanged("ui.prod_shield_sftp_lock"));
+        // Custom rules only tighten matching and remain exchangeable (validated by registry).
+        assert!(crate::settings::is_exchanged("ui.prod_shield_custom_rules"));
     }
 }

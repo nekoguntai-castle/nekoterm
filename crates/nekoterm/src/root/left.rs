@@ -876,6 +876,7 @@ impl Root {
             open_label: title,
             activity: Default::default(),
             history_target: None,
+            broadcast_opt_out: false,
             _sub: Some(sub),
         };
         self.docks.push(Dock {
@@ -885,6 +886,7 @@ impl Root {
             state,
         });
         self.sync_share_roster(cx);
+        self.sync_files_prod_locks(cx);
         if !queued.is_empty() {
             ssh_entity.update(cx, |s, cx| {
                 for item in queued {
@@ -1420,6 +1422,7 @@ impl Root {
                     quiet_period: false,
                     alt: None,
                     details: Vec::new(),
+                    require_phrase: None,
                     then: std::rc::Rc::new(move |window, cx| {
                         this.update(cx, |r, cx| r.close_dock(host.clone(), window, cx))
                     }),
@@ -1508,6 +1511,7 @@ impl Root {
                     self.drain_pending_ledger_resumes(&f, dest, route, cx);
                 }
                 self.follow_terminal_check(cx);
+                self.sync_files_prod_locks(cx);
                 cx.notify();
             }
             SshEvent::TransfersChanged => {

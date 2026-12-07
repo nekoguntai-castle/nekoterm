@@ -1871,6 +1871,9 @@ impl TerminalView {
         direction: Direction,
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
+        if self.is_observe() {
+            return Err("Observe mode is on (read-only). Turn off Observe mode to transfer files.");
+        }
         if !self.is_running() || self.inband_control().is_none() {
             return Err("There is no live terminal session in this pane.");
         }
@@ -1892,6 +1895,10 @@ impl TerminalView {
     }
 
     pub fn accept_inband_receive(&mut self, cx: &mut Context<Self>) {
+        if self.is_observe() {
+            self.emit_observe_blocked_notice(cx);
+            return;
+        }
         let shared = self.terminal().map(|t| t.shared.clone());
         let Some(ctl) = self.inband_control() else {
             return;
@@ -1943,6 +1950,10 @@ impl TerminalView {
     }
 
     pub fn start_manual_inband_receive(&mut self, cx: &mut Context<Self>) {
+        if self.is_observe() {
+            self.emit_observe_blocked_notice(cx);
+            return;
+        }
         let shared = self.terminal().map(|t| t.shared.clone());
         let Some(ctl) = self.inband_control() else {
             return;
@@ -1986,6 +1997,10 @@ impl TerminalView {
     }
 
     pub fn accept_inband_send_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if self.is_observe() {
+            self.emit_observe_blocked_notice(cx);
+            return;
+        }
         let Some(ctl) = self.inband_control() else {
             return;
         };
