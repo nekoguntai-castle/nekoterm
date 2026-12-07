@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
 use crate::theme::{Appearance, Color, Theme};
-use crate::util::{is_unsafe_id_char, strip_password_from_userinfo};
+use crate::util::is_unsafe_id_char;
 
 /// Maximum size of a competitor export or theme file read from disk (16 MiB).
 pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -304,38 +304,63 @@ pub fn sanitize_optional_line(s: &str, max_len: usize) -> Option<String> {
     }
 }
 
-/// Strip any embedded `user:password@host` secret via [`strip_password_from_userinfo`].
-/// Returns `(cleaned, dropped_a_password)`.
-pub fn strip_userinfo_secret(s: &str) -> (String, bool) {
-    let cleaned = strip_password_from_userinfo(s);
-    let dropped = cleaned != s;
-    (cleaned, dropped)
+/// Strip an optional leading URI scheme (`ssh://`, `socks5://`, `http://`, etc.) when valid ASCII.
+fn strip_uri_scheme(s: &str) -> &str {
+    if let Some(pos) = s.find("://") {
+        let scheme = &s[..pos];
+        if !scheme.is_empty()
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        {
+            return &s[pos + 3..];
+        }
+    }
+    s
 }
 
-/// Sanitize a host field: strip any embedded userinfo password, remove whitespace and unsafe/control
-/// characters, and cap length. Returns `(host, extracted_user, dropped_secret)`.
+/// Sanitize a host field: strip an optional URI scheme, split at the last `@` to separate
+/// userinfo from host, discard any `:password` portion (even when the password contains `/`
+/// or spaces), remove whitespace and unsafe/control characters, and cap length.
+/// Returns `(host, extracted_user, dropped_secret)`.
 pub fn sanitize_host_and_user(raw: &str) -> (String, Option<String>, bool) {
     let trimmed = raw.trim();
-    let (stripped, dropped) = strip_userinfo_secret(trimmed);
-    let clean = sanitize_line(&stripped, MAX_FIELD_LEN);
-    // Strip optional scheme like `ssh://` or `telnet://` if someone pasted a URL into host.
-    let without_scheme = match clean.find("://") {
-        Some(i) => &clean[i + 3..],
-        None => clean.as_str(),
-    };
-    let (user, host_part) = match without_scheme.rfind('@') {
+    let without_scheme = strip_uri_scheme(trimmed);
+    let (user, host_part, dropped) = match without_scheme.rfind('@') {
         Some(at) => {
-            let u = sanitize_optional_line(&without_scheme[..at], 256);
-            (u, &without_scheme[at + 1..])
+            let userinfo = &without_scheme[..at];
+            let host_tail = &without_scheme[at + 1..];
+            match userinfo.split_once(':') {
+                Some((u, _pw)) => (sanitize_optional_line(u, 256), host_tail, true),
+                None => (sanitize_optional_line(userinfo, 256), host_tail, false),
+            }
         }
-        None => (None, without_scheme),
+        None => (None, without_scheme, false),
     };
-    let host: String = host_part
+    let clean_host = sanitize_line(host_part, MAX_FIELD_LEN);
+    let host: String = clean_host
         .chars()
         .filter(|c| !c.is_whitespace())
         .take(MAX_FIELD_LEN)
         .collect();
     (host, user, dropped)
+}
+
+/// Sanitize a proxy host field (`ProxyHost`, `socksProxyHost`, `proxyIp`, ...), stripping any
+/// embedded `user:password@` credentials. Returns `(host, extracted_user, dropped_secret)`.
+pub fn sanitize_proxy_host(raw: &str) -> (Option<String>, Option<String>, bool) {
+    let (host, user, dropped) = sanitize_host_and_user(raw);
+    let host = if host.is_empty() { None } else { Some(host) };
+    (host, user, dropped)
+}
+
+/// Sanitize an SSH private key path. Rejects inline PEM key material (`-----BEGIN ...`)
+/// so private keys are never stored in `key_path`. Returns `(key_path, dropped_secret)`.
+pub fn sanitize_key_path(raw: &str) -> (Option<String>, bool) {
+    if raw.to_ascii_uppercase().contains("-----BEGIN ") {
+        return (None, true);
+    }
+    (sanitize_optional_line(raw, MAX_FIELD_LEN), false)
 }
 
 /// Parse a port number from a string, returning `None` if 0 or invalid.

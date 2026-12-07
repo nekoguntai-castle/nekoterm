@@ -119,7 +119,7 @@ pub fn parse(text: &str) -> Result<ParsedImport> {
         let ptype = p.get_str("type").unwrap_or("").trim().to_ascii_lowercase();
         if ptype == "ssh" {
             if let Some(host) = p.get("options").and_then(|o| o.get_str("host")) {
-                if !host.trim().is_empty() {
+                if !common::sanitize_host_and_user(host).0.is_empty() {
                     emitted_ssh_ids.insert(pre_ids[idx].clone());
                 }
             }
@@ -198,11 +198,15 @@ pub fn parse(text: &str) -> Result<ParsedImport> {
                 };
 
                 if let Some(keys) = o.get("privateKeys").and_then(YamlValue::as_seq) {
-                    let valid_keys: Vec<String> = keys
-                        .iter()
-                        .filter_map(YamlValue::as_str)
-                        .filter_map(|s| common::sanitize_optional_line(s, MAX_FIELD_LEN))
-                        .collect();
+                    let mut valid_keys: Vec<String> = Vec::new();
+                    for raw_key in keys.iter().filter_map(YamlValue::as_str) {
+                        let (kp, dropped) = common::sanitize_key_path(raw_key);
+                        if dropped {
+                            dropped_secrets += 1;
+                        } else if let Some(k) = kp {
+                            valid_keys.push(k);
+                        }
+                    }
                     if let Some(first) = valid_keys.first() {
                         if first.to_ascii_lowercase().ends_with(".ppk") {
                             warnings.push(format!(
@@ -282,40 +286,48 @@ pub fn parse(text: &str) -> Result<ParsedImport> {
                     .and_then(|s| common::sanitize_optional_line(s, MAX_FIELD_LEN))
                 {
                     ssh.proxy = Some(Proxy::Command { command: cmd });
-                } else if let Some(sh) = o
-                    .get_str("socksProxyHost")
-                    .and_then(|s| common::sanitize_optional_line(s, MAX_FIELD_LEN))
-                {
-                    let sp = o
-                        .get("socksProxyPort")
-                        .and_then(YamlValue::as_u16)
-                        .filter(|&p| p > 0)
-                        .unwrap_or(1080);
-                    let su = o
-                        .get_str("socksProxyUser")
-                        .and_then(|s| common::sanitize_optional_line(s, 256));
-                    ssh.proxy = Some(Proxy::Socks5 {
-                        host: sh,
-                        port: sp,
-                        username: su,
-                    });
-                } else if let Some(hh) = o
-                    .get_str("httpProxyHost")
-                    .and_then(|s| common::sanitize_optional_line(s, MAX_FIELD_LEN))
-                {
-                    let hp = o
-                        .get("httpProxyPort")
-                        .and_then(YamlValue::as_u16)
-                        .filter(|&p| p > 0)
-                        .unwrap_or(8080);
-                    let hu = o
-                        .get_str("httpProxyUser")
-                        .and_then(|s| common::sanitize_optional_line(s, 256));
-                    ssh.proxy = Some(Proxy::Http {
-                        host: hh,
-                        port: hp,
-                        username: hu,
-                    });
+                } else if let Some(raw_sh) = o.get_str("socksProxyHost") {
+                    let (sh_opt, extracted_user, sh_dropped) = common::sanitize_proxy_host(raw_sh);
+                    if sh_dropped {
+                        dropped_secrets += 1;
+                    }
+                    if let Some(sh) = sh_opt {
+                        let sp = o
+                            .get("socksProxyPort")
+                            .and_then(YamlValue::as_u16)
+                            .filter(|&p| p > 0)
+                            .unwrap_or(1080);
+                        let su = o
+                            .get_str("socksProxyUser")
+                            .and_then(|s| common::sanitize_optional_line(s, 256))
+                            .or(extracted_user);
+                        ssh.proxy = Some(Proxy::Socks5 {
+                            host: sh,
+                            port: sp,
+                            username: su,
+                        });
+                    }
+                } else if let Some(raw_hh) = o.get_str("httpProxyHost") {
+                    let (hh_opt, extracted_user, hh_dropped) = common::sanitize_proxy_host(raw_hh);
+                    if hh_dropped {
+                        dropped_secrets += 1;
+                    }
+                    if let Some(hh) = hh_opt {
+                        let hp = o
+                            .get("httpProxyPort")
+                            .and_then(YamlValue::as_u16)
+                            .filter(|&p| p > 0)
+                            .unwrap_or(8080);
+                        let hu = o
+                            .get_str("httpProxyUser")
+                            .and_then(|s| common::sanitize_optional_line(s, 256))
+                            .or(extracted_user);
+                        ssh.proxy = Some(Proxy::Http {
+                            host: hh,
+                            port: hp,
+                            username: hu,
+                        });
+                    }
                 }
 
                 (title, Session::Ssh(ssh))
@@ -476,8 +488,13 @@ pub fn parse(text: &str) -> Result<ParsedImport> {
                 (title, Session::Local(local))
             }
             other => {
-                let label = if other.is_empty() { "unknown" } else { other };
-                *unsupported_types.entry(label.to_string()).or_insert(0) += 1;
+                let clean = common::sanitize_line(other, 64);
+                let label = if clean.is_empty() {
+                    "unknown".to_string()
+                } else {
+                    clean
+                };
+                *unsupported_types.entry(label).or_insert(0) += 1;
                 continue;
             }
         };
@@ -636,13 +653,6 @@ fn map_tabby_forward(
         .get_str("description")
         .and_then(|s| common::sanitize_optional_line(s, 128))
         .unwrap_or_default();
-    if let Some(bh) = &bind_host {
-        if common::is_non_loopback_bind(bh) {
-            warnings.push(format!(
-                "Tabby profile {title:?}: port forward listens on non-loopback address {bh}"
-            ));
-        }
-    }
     let fwd = match kind.as_str() {
         "local" => {
             let dest_host = v
@@ -683,5 +693,15 @@ fn map_tabby_forward(
         },
         _ => return None,
     };
-    fwd.problem().is_none().then_some(fwd)
+    if fwd.problem().is_some() {
+        return None;
+    }
+    if let Some(bh) = fwd.bind_host() {
+        if common::is_non_loopback_bind(bh) {
+            warnings.push(format!(
+                "Tabby profile {title:?}: port forward listens on non-loopback address {bh}"
+            ));
+        }
+    }
+    Some(fwd)
 }

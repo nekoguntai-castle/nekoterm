@@ -109,6 +109,7 @@ struct Parser<'a> {
 }
 
 pub fn parse_yaml(input: &str) -> Result<YamlValue> {
+    let input = input.strip_prefix('\u{feff}').unwrap_or(input);
     let mut lines = Vec::new();
     for (idx, raw_line) in input.lines().enumerate() {
         let raw = raw_line.strip_suffix('\r').unwrap_or(raw_line);
@@ -508,9 +509,11 @@ impl<'a> Parser<'a> {
         line_no: usize,
         depth: usize,
     ) -> Result<YamlValue> {
-        // Gather lines until balanced `[` / `{` (ignoring brackets inside quotes/comments).
+        // Gather lines until balanced `[` / `{` using incremental O(N) scanning.
         let mut buf = String::from(first);
-        while !flow_is_balanced(&buf) {
+        let mut balance = FlowBalance::default();
+        balance.feed_line(first);
+        while !balance.is_done() {
             let Some(next) = self.peek() else {
                 return Err(Error::BadExport(format!(
                     "YAML line {line_no}: unterminated flow collection"
@@ -518,6 +521,7 @@ impl<'a> Parser<'a> {
             };
             buf.push('\n');
             buf.push_str(next.trimmed);
+            balance.feed_line(next.trimmed);
             self.pos += 1;
             if buf.len() > 2 * 1024 * 1024 {
                 return Err(Error::BadExport(format!(
@@ -765,57 +769,70 @@ fn is_block_scalar_header(rest: &str) -> bool {
         .all(|c| matches!(c, '-' | '+' | '1'..='9'))
 }
 
-fn flow_is_balanced(s: &str) -> bool {
-    let mut depth = 0i32;
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    let mut in_single = false;
-    let mut in_double = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_single {
-            if b == b'\'' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                    i += 2;
-                    continue;
-                }
-                in_single = false;
-            }
-            i += 1;
-            continue;
-        }
-        if in_double {
-            if b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_double = false;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'\'' => in_single = true,
-            b'"' => in_double = true,
-            b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            b'[' | b'{' => depth += 1,
-            b']' | b'}' => {
-                depth -= 1;
-                if depth <= 0 {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
+#[derive(Default)]
+struct FlowBalance {
+    depth: i32,
+    in_single: bool,
+    in_double: bool,
+    escaped: bool,
+    done: bool,
+}
+
+impl FlowBalance {
+    fn is_done(&self) -> bool {
+        self.done || (!self.in_single && !self.in_double && self.depth <= 0)
     }
-    depth <= 0
+
+    fn feed_line(&mut self, line: &str) {
+        if self.done {
+            return;
+        }
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if self.in_single {
+                if b == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    self.in_single = false;
+                }
+                i += 1;
+                continue;
+            }
+            if self.in_double {
+                if self.escaped {
+                    self.escaped = false;
+                } else if b == b'\\' {
+                    self.escaped = true;
+                } else if b == b'"' {
+                    self.in_double = false;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'\'' => self.in_single = true,
+                b'"' => self.in_double = true,
+                b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => {
+                    // Comment runs to end of this line.
+                    break;
+                }
+                b'[' | b'{' => self.depth += 1,
+                b']' | b'}' => {
+                    self.depth -= 1;
+                    if self.depth <= 0 {
+                        self.done = true;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
 }
 
 /// Find the byte index of the key/value `:` separator in a block mapping line.
