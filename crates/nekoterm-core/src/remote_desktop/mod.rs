@@ -48,6 +48,30 @@ impl RemoteDesktopProtocol {
     }
 }
 
+/// RDP security protocol negotiation mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RdpSecurityMode {
+    /// Offer CredSSP/NLA and TLS; accept whichever the server selects (never plaintext RDP).
+    #[default]
+    Auto,
+    /// Require CredSSP/NLA (`PROTOCOL_HYBRID`); fail if the server cannot negotiate NLA.
+    NlaOnly,
+    /// Offer TLS only (`PROTOCOL_SSL`); fail if the server requires CredSSP/NLA.
+    TlsOnly,
+}
+
+/// RDP clipboard redirection (`CLIPRDR`) mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RdpClipboardMode {
+    /// Do not request the `cliprdr` virtual channel.
+    #[default]
+    Off,
+    /// Open `cliprdr`, buffer incoming text, and transfer only on explicit user action.
+    Manual,
+    /// Open `cliprdr` and allow bidirectional clipboard synchronization.
+    Bidirectional,
+}
+
 /// Summary of an X.509 certificate presented during RDP TLS negotiation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CertificateInfo {
@@ -78,6 +102,9 @@ pub struct RemoteDesktopConfig {
     pub connect_timeout: Duration,
     pub tls_accept_self_signed: bool,
     pub cert_verifier: Option<CertVerifyCallback>,
+    pub security_mode: RdpSecurityMode,
+    pub clipboard_mode: RdpClipboardMode,
+    pub dynamic_resize: bool,
 }
 
 impl Default for RemoteDesktopConfig {
@@ -95,6 +122,9 @@ impl Default for RemoteDesktopConfig {
             connect_timeout: Duration::from_secs(15),
             tls_accept_self_signed: false,
             cert_verifier: None,
+            security_mode: RdpSecurityMode::Auto,
+            clipboard_mode: RdpClipboardMode::Off,
+            dynamic_resize: true,
         }
     }
 }
@@ -114,6 +144,9 @@ impl fmt::Debug for RemoteDesktopConfig {
             .field("connect_timeout", &self.connect_timeout)
             .field("tls_accept_self_signed", &self.tls_accept_self_signed)
             .field("cert_verifier", &self.cert_verifier.is_some())
+            .field("security_mode", &self.security_mode)
+            .field("clipboard_mode", &self.clipboard_mode)
+            .field("dynamic_resize", &self.dynamic_resize)
             .finish()
     }
 }
@@ -279,6 +312,11 @@ pub enum RemoteDesktopEvent {
     FrameUpdated {
         dirty: DirtyRect,
     },
+    Resized {
+        width: u16,
+        height: u16,
+    },
+    DynamicResizeSupported(bool),
     Bell,
     ServerClipboard(String),
     Disconnected(DisconnectReason),
@@ -299,6 +337,7 @@ pub enum RemoteDesktopCommand {
     },
     SendCtrlAltDel,
     ClientClipboard(String),
+    SetClipboardEnabled(bool),
     RequestResize {
         width: u16,
         height: u16,

@@ -1,15 +1,23 @@
-//! Pure-Rust RDP protocol engine implementing MS-RDPBCGR transport, negotiation, TLS upgrade,
-//! MCS/GCC channel setup, Fast-Path / Slow-Path bitmap updates (with RLE decompression), and
-//! Fast-Path keyboard/pointer input.
+//! Pure-Rust RDP protocol engine implementing MS-RDPBCGR transport, negotiation (CredSSP/NLA +
+//! TLS), MCS/GCC channel setup (including `cliprdr` and `drdynvc` SVCs), Deactivation-Reactivation,
+//! Fast-Path / Slow-Path bitmap updates (with RLE decompression), and Fast-Path keyboard/pointer
+//! input.
+
+pub mod cliprdr;
+pub mod credssp;
+pub mod display_control;
+pub mod ntlm;
 
 use super::framebuffer::{DirtyRect, Framebuffer, MAX_FB_PIXELS, validate_dimensions};
 use super::{
-    CertVerifyCallback, CertificateInfo, DisconnectReason, MAX_DESKTOP_NAME_LEN,
-    RemoteDesktopCommand, RemoteDesktopConfig, RemoteDesktopError, RemoteDesktopEvent,
-    sanitize_text, send_frame_updated,
+    CertVerifyCallback, CertificateInfo, DisconnectReason, MAX_DESKTOP_NAME_LEN, RdpClipboardMode,
+    RdpSecurityMode, RemoteDesktopCommand, RemoteDesktopConfig, RemoteDesktopError,
+    RemoteDesktopEvent, sanitize_text, send_frame_updated,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
+use cliprdr::{CLIPRDR_CHANNEL_NAME, CLIPRDR_CHANNEL_OPTIONS, CliprdrState};
+use display_control::{DRDYNVC_CHANNEL_NAME, DRDYNVC_CHANNEL_OPTIONS, DisplayControlState};
 use rustls::DigitallySignedStruct;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature};
@@ -27,8 +35,10 @@ pub const MAX_TPKT_LEN: usize = 65_535;
 pub const MAX_FASTPATH_LEN: usize = 4 * 1024 * 1024;
 /// Maximum number of bitmap rectangles in a single update PDU.
 const MAX_BITMAP_RECTS: usize = 4096;
-/// Maximum PDUs consumed while waiting for Demand Active during handshake.
+/// Maximum PDUs consumed on the IO channel while waiting for Demand Active during handshake or reactivation.
 const MAX_HANDSHAKE_PDUS: usize = 64;
+/// Maximum non-IO / Fast-Path / SVC PDUs consumed while waiting for Demand Active during reactivation.
+const MAX_REACTIVATION_NON_IO_PDUS: usize = 2048;
 /// Fast-Path output update header compression flag (`FASTPATH_OUTPUT_COMPRESSION_USED`).
 const FASTPATH_OUTPUT_COMPRESSION_USED: u8 = 0x02;
 
@@ -110,6 +120,7 @@ const PTRFLAGS_WHEEL_NEGATIVE: u16 = 0x0100;
 pub enum SelectedProtocol {
     Rdp,
     Ssl,
+    Hybrid,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -238,9 +249,7 @@ pub fn parse_x224_connection_confirm(
         TYPE_RDP_NEG_RSP => match val {
             PROTOCOL_RDP => Ok(SelectedProtocol::Rdp),
             PROTOCOL_SSL => Ok(SelectedProtocol::Ssl),
-            PROTOCOL_HYBRID | PROTOCOL_HYBRID_EX => Err(RemoteDesktopError::NegotiationFailed(
-                "Server requires CredSSP/NLA".into(),
-            )),
+            PROTOCOL_HYBRID => Ok(SelectedProtocol::Hybrid),
             other => Err(RemoteDesktopError::NegotiationFailed(format!(
                 "Server selected unsupported RDP security protocol 0x{other:08x}"
             ))),
@@ -251,6 +260,114 @@ pub fn parse_x224_connection_confirm(
         other => Err(RemoteDesktopError::Protocol(format!(
             "unexpected RDP negotiation message type 0x{other:02x}"
         ))),
+    }
+}
+
+/// Cancel-safe incremental reader for TPKT and Fast-Path Output PDUs.
+///
+/// Safe inside `tokio::select!`: every `.await` is a single `read_buf` call appending into
+/// `self.buf`, and bytes are only drained once a full frame is buffered.
+#[derive(Default)]
+pub struct PduReader {
+    buf: Vec<u8>,
+}
+
+impl PduReader {
+    pub fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(8192),
+        }
+    }
+
+    fn try_parse(&mut self) -> Result<Option<IncomingPdu>, RemoteDesktopError> {
+        if self.buf.is_empty() {
+            return Ok(None);
+        }
+        let b0 = self.buf[0];
+        if (b0 & 0x03) == 0x03 {
+            if b0 != 0x03 {
+                return Err(RemoteDesktopError::Protocol(format!(
+                    "unsupported TPKT version byte 0x{b0:02x}"
+                )));
+            }
+            if self.buf.len() < 4 {
+                return Ok(None);
+            }
+            let total_len = usize::from(u16::from_be_bytes([self.buf[2], self.buf[3]]));
+            if !(4..=MAX_TPKT_LEN).contains(&total_len) {
+                return Err(RemoteDesktopError::Protocol(format!(
+                    "invalid TPKT length {total_len}"
+                )));
+            }
+            if self.buf.len() < total_len {
+                return Ok(None);
+            }
+            let payload = self.buf[4..total_len].to_vec();
+            self.buf.drain(..total_len);
+            if self.buf.is_empty() && self.buf.capacity() > 65_536 {
+                self.buf.shrink_to(8192);
+            }
+            Ok(Some(IncomingPdu::Tpkt(payload)))
+        } else if (b0 & 0x03) == 0x00 {
+            if self.buf.len() < 2 {
+                return Ok(None);
+            }
+            let len1 = self.buf[1];
+            let (total_len, hdr_bytes) = if (len1 & 0x80) != 0 {
+                if self.buf.len() < 3 {
+                    return Ok(None);
+                }
+                (
+                    (usize::from(len1 & 0x7F) << 8) | usize::from(self.buf[2]),
+                    3usize,
+                )
+            } else {
+                (usize::from(len1), 2usize)
+            };
+            if total_len < hdr_bytes || total_len > MAX_FASTPATH_LEN {
+                return Err(RemoteDesktopError::Protocol(format!(
+                    "invalid Fast-Path PDU length {total_len}"
+                )));
+            }
+            if self.buf.len() < total_len {
+                return Ok(None);
+            }
+            let payload = self.buf[hdr_bytes..total_len].to_vec();
+            self.buf.drain(..total_len);
+            if self.buf.is_empty() && self.buf.capacity() > 65_536 {
+                self.buf.shrink_to(8192);
+            }
+            Ok(Some(IncomingPdu::FastPath {
+                header: b0,
+                payload,
+            }))
+        } else {
+            Err(RemoteDesktopError::Protocol(format!(
+                "invalid RDP frame header byte 0x{b0:02x}"
+            )))
+        }
+    }
+
+    /// Read the next complete TPKT or Fast-Path PDU in a cancel-safe manner.
+    pub async fn next_pdu<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+    ) -> Result<IncomingPdu, RemoteDesktopError> {
+        loop {
+            if let Some(pdu) = self.try_parse()? {
+                return Ok(pdu);
+            }
+            if self.buf.capacity() - self.buf.len() < 4096 {
+                self.buf.reserve(4096);
+            }
+            let n = reader
+                .read_buf(&mut self.buf)
+                .await
+                .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+            if n == 0 {
+                return Err(RemoteDesktopError::Io("unexpected EOF".into()));
+            }
+        }
     }
 }
 
@@ -429,38 +546,56 @@ fn push_per_len(out: &mut Vec<u8>, len: usize) {
     }
 }
 
-/// Build GCC Conference Create Request + MCS Connect-Initial (T.124 / T.125).
+/// Build GCC Conference Create Request + MCS Connect-Initial (T.124 / T.125) without SVCs.
 pub fn encode_mcs_connect_initial(width: u16, height: u16, use_tls: bool) -> Vec<u8> {
-    // Client Core Data (CS_CORE)
+    let proto = if use_tls { PROTOCOL_SSL } else { PROTOCOL_RDP };
+    encode_mcs_connect_initial_with_channels(width, height, proto, &[])
+}
+
+/// Build GCC Conference Create Request + MCS Connect-Initial (T.124 / T.125) with explicit
+/// `serverSelectedProtocol` (`CS_CORE[208..212]`) and Static Virtual Channels (`CS_NET`).
+pub fn encode_mcs_connect_initial_with_channels(
+    width: u16,
+    height: u16,
+    selected_protocol_bits: u32,
+    channels: &[([u8; 8], u32)],
+) -> Vec<u8> {
+    // Client Core Data (CS_CORE, 212 bytes body -> 216 bytes with header)
     let mut core = Vec::with_capacity(212);
-    core.extend_from_slice(&0x0008_0004u32.to_le_bytes()); // version RDP 5.0+
-    core.extend_from_slice(&width.to_le_bytes());
-    core.extend_from_slice(&height.to_le_bytes());
-    core.extend_from_slice(&0xCA01u16.to_le_bytes()); // colorDepth: RNS_UD_COLOR_8BPP
-    core.extend_from_slice(&0xAA03u16.to_le_bytes()); // SASSequence
-    core.extend_from_slice(&0x0409u32.to_le_bytes()); // keyboardLayout: US English
-    core.extend_from_slice(&2600u32.to_le_bytes()); // clientBuild
-    push_utf16le_fixed(&mut core, "NekoTerm", 32); // clientName
-    core.extend_from_slice(&4u32.to_le_bytes()); // keyboardType: IBM enhanced 101/102
-    core.extend_from_slice(&0u32.to_le_bytes()); // keyboardSubType
-    core.extend_from_slice(&12u32.to_le_bytes()); // keyboardFunctionKey
-    core.extend_from_slice(&[0u8; 64]); // imeFileName
-    core.extend_from_slice(&0xCA01u16.to_le_bytes()); // postBeta2ColorDepth
-    core.extend_from_slice(&1u16.to_le_bytes()); // clientProductId
-    core.extend_from_slice(&0u32.to_le_bytes()); // serialNumber
-    core.extend_from_slice(&24u16.to_le_bytes()); // highColorDepth: 24bpp
-    core.extend_from_slice(&0x000Fu16.to_le_bytes()); // supportedColorDepths: 15/16/24/32
-    core.extend_from_slice(&0x0003u16.to_le_bytes()); // earlyCapabilityFlags (ERRINFO + 32BPP)
-    core.resize(212, 0);
+    core.extend_from_slice(&0x0008_0004u32.to_le_bytes()); // [0..4] version RDP 5.0+
+    core.extend_from_slice(&width.to_le_bytes()); // [4..6] desktopWidth
+    core.extend_from_slice(&height.to_le_bytes()); // [6..8] desktopHeight
+    core.extend_from_slice(&0xCA01u16.to_le_bytes()); // [8..10] colorDepth: RNS_UD_COLOR_8BPP
+    core.extend_from_slice(&0xAA03u16.to_le_bytes()); // [10..12] SASSequence
+    core.extend_from_slice(&0x0409u32.to_le_bytes()); // [12..16] keyboardLayout: US English
+    core.extend_from_slice(&2600u32.to_le_bytes()); // [16..20] clientBuild
+    push_utf16le_fixed(&mut core, "NekoTerm", 32); // [20..52] clientName
+    core.extend_from_slice(&4u32.to_le_bytes()); // [52..56] keyboardType: IBM enhanced 101/102
+    core.extend_from_slice(&0u32.to_le_bytes()); // [56..60] keyboardSubType
+    core.extend_from_slice(&12u32.to_le_bytes()); // [60..64] keyboardFunctionKey
+    core.extend_from_slice(&[0u8; 64]); // [64..128] imeFileName
+    core.extend_from_slice(&0xCA01u16.to_le_bytes()); // [128..130] postBeta2ColorDepth
+    core.extend_from_slice(&1u16.to_le_bytes()); // [130..132] clientProductId
+    core.extend_from_slice(&0u32.to_le_bytes()); // [132..136] serialNumber
+    core.extend_from_slice(&24u16.to_le_bytes()); // [136..138] highColorDepth: 24bpp
+    core.extend_from_slice(&0x000Fu16.to_le_bytes()); // [138..140] supportedColorDepths: 15/16/24/32
+    core.extend_from_slice(&0x0003u16.to_le_bytes()); // [140..142] earlyCapabilityFlags (ERRINFO + 32BPP)
+    core.extend_from_slice(&[0u8; 64]); // [142..206] clientDigProductId
+    core.push(0); // [206] connectionType
+    core.push(0); // [207] pad1octet
+    core.extend_from_slice(&selected_protocol_bits.to_le_bytes()); // [208..212] serverSelectedProtocol
 
     let mut sec = Vec::with_capacity(8);
-    let _ = use_tls;
-    let enc_methods: u32 = 0;
-    sec.extend_from_slice(&enc_methods.to_le_bytes());
+    sec.extend_from_slice(&0u32.to_le_bytes()); // encryptionMethods (Enhanced Security = 0)
     sec.extend_from_slice(&0u32.to_le_bytes()); // extEncryptionMethods
 
-    let mut net = Vec::with_capacity(4);
-    net.extend_from_slice(&0u32.to_le_bytes()); // channelCount = 0
+    let chan_slice = &channels[..channels.len().min(31)];
+    let mut net = Vec::with_capacity(4 + chan_slice.len() * 12);
+    net.extend_from_slice(&(chan_slice.len() as u32).to_le_bytes());
+    for (name, options) in chan_slice {
+        net.extend_from_slice(name);
+        net.extend_from_slice(&options.to_le_bytes());
+    }
 
     let mut cluster = Vec::with_capacity(8);
     cluster.extend_from_slice(&0x0000_000Du32.to_le_bytes());
@@ -505,6 +640,7 @@ pub struct McsConnectInfo {
     pub io_channel: u16,
     pub encryption_method: u32,
     pub encryption_level: u32,
+    pub channel_ids: Vec<u16>,
 }
 
 fn ber_skip_tlv(buf: &[u8], pos: &mut usize, expected_tag: u8) -> Result<(), RemoteDesktopError> {
@@ -617,6 +753,7 @@ pub fn decode_mcs_connect_response(
         io_channel: 1003,
         encryption_method: 0,
         encryption_level: 0,
+        channel_ids: Vec::new(),
     };
 
     while gpos.checked_add(4).is_some_and(|p| p <= end) {
@@ -639,6 +776,17 @@ pub fn decode_mcs_connect_response(
             }
             SC_NET if body.len() >= 4 => {
                 info.io_channel = u16::from_le_bytes([body[0], body[1]]);
+                let chan_count = usize::from(u16::from_le_bytes([body[2], body[3]])).min(31);
+                info.channel_ids.clear();
+                let mut cpos = 4usize;
+                for _ in 0..chan_count {
+                    if cpos + 2 > body.len() {
+                        break;
+                    }
+                    info.channel_ids
+                        .push(u16::from_le_bytes([body[cpos], body[cpos + 1]]));
+                    cpos += 2;
+                }
             }
             _ => {}
         }
@@ -892,6 +1040,10 @@ fn encode_confirm_active_pdu(share_id: u32, user_id: u16, width: u16, height: u1
 
     // 10. Font (0x000E)
     push_cap(&mut caps, 0x000E, &[1, 0, 0, 0]);
+    cap_count += 1;
+
+    // 11. Virtual Channel (0x0014)
+    push_cap(&mut caps, 0x0014, &[0u8; 4]);
     cap_count += 1;
 
     let src_desc = b"RDP\0";
@@ -1752,25 +1904,35 @@ fn build_tls_connector(
 // Session State Machine
 // ---------------------------------------------------------------------------
 
+fn requested_protocols_for_mode(mode: RdpSecurityMode) -> u32 {
+    match mode {
+        RdpSecurityMode::Auto => PROTOCOL_HYBRID | PROTOCOL_SSL,
+        RdpSecurityMode::NlaOnly => PROTOCOL_HYBRID,
+        RdpSecurityMode::TlsOnly => PROTOCOL_SSL,
+    }
+}
+
 pub(crate) async fn run_session(
-    config: RemoteDesktopConfig,
+    mut config: RemoteDesktopConfig,
     fb: Arc<Mutex<Framebuffer>>,
     cmd_rx: mpsc::Receiver<RemoteDesktopCommand>,
     ev_tx: mpsc::Sender<RemoteDesktopEvent>,
 ) -> Result<(), RemoteDesktopError> {
-    let host = config.host.trim();
+    let host = config.host.trim().to_string();
     let mut tcp = tokio::time::timeout(
         config.connect_timeout,
-        TcpStream::connect((host, config.port)),
+        TcpStream::connect((host.as_str(), config.port)),
     )
     .await
     .map_err(|_| RemoteDesktopError::TimedOut)?
     .map_err(|e| RemoteDesktopError::Connect(e.to_string()))?;
     let _ = tcp.set_nodelay(true);
 
-    // 1. X.224 Connection Request / Confirm + TLS upgrade (strictly TLS-only)
-    let tls_stream = tokio::time::timeout(config.connect_timeout, async {
-        let cr = encode_x224_connection_request(PROTOCOL_SSL, config.username.as_deref());
+    let req_protocols = requested_protocols_for_mode(config.security_mode);
+
+    // 1. X.224 Connection Request / Confirm + TLS upgrade + optional CredSSP/NLA
+    let (tls_stream, selected_bits) = tokio::time::timeout(config.connect_timeout, async {
+        let cr = encode_x224_connection_request(req_protocols, config.username.as_deref());
         tcp.write_all(&cr)
             .await
             .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
@@ -1785,25 +1947,109 @@ pub(crate) async fn run_session(
             ));
         };
         let selected = parse_x224_connection_confirm(&cc_payload)?;
-        if selected != SelectedProtocol::Ssl {
-            return Err(RemoteDesktopError::NegotiationFailed(
-                "Server refused TLS encryption; plaintext RDP is not allowed.".into(),
-            ));
+        match (selected, config.security_mode) {
+            (SelectedProtocol::Rdp, _) => {
+                return Err(RemoteDesktopError::NegotiationFailed(
+                    "Server refused TLS encryption; plaintext RDP is not allowed.".into(),
+                ));
+            }
+            (SelectedProtocol::Hybrid, RdpSecurityMode::TlsOnly) => {
+                return Err(RemoteDesktopError::NegotiationFailed(
+                    "Server requires CredSSP/NLA".into(),
+                ));
+            }
+            (SelectedProtocol::Ssl, RdpSecurityMode::NlaOnly) => {
+                return Err(RemoteDesktopError::NegotiationFailed(
+                    "Server does not support CredSSP/NLA".into(),
+                ));
+            }
+            _ => {}
+        }
+
+        // Validate credentials upfront when Hybrid (CredSSP/NLA) was negotiated.
+        if selected == SelectedProtocol::Hybrid {
+            let has_user = config
+                .username
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|u| !u.is_empty());
+            if !has_user {
+                return Err(RemoteDesktopError::AuthFailed(
+                    "Username is required for CredSSP/NLA".into(),
+                ));
+            }
+            let has_pw = config.password.as_ref().is_some_and(|p| !p.is_empty());
+            if !has_pw {
+                return Err(RemoteDesktopError::AuthRequired);
+            }
         }
 
         let connector = build_tls_connector(&config)?;
         let server_name = ServerName::try_from(config.host.trim().to_string())
             .map_err(|_| RemoteDesktopError::InvalidConfig("invalid TLS server name".into()))?;
-        connector
+        let mut tls_stream = connector
             .connect(server_name, tcp)
             .await
-            .map_err(|e| RemoteDesktopError::TlsRejected(e.to_string()))
+            .map_err(|e| RemoteDesktopError::TlsRejected(e.to_string()))?;
+
+        let selected_bits = if selected == SelectedProtocol::Hybrid {
+            let leaf_cert_der = tls_stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|certs| certs.first())
+                .map(|c| c.as_ref().to_vec())
+                .ok_or_else(|| {
+                    RemoteDesktopError::TlsRejected(
+                        "Server presented no TLS certificate for CredSSP binding".into(),
+                    )
+                })?;
+            let subject_pub_key = credssp::extract_subject_public_key(&leaf_cert_der)?;
+            let username = config
+                .username
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .ok_or_else(|| {
+                    RemoteDesktopError::AuthFailed("Username is required for CredSSP/NLA".into())
+                })?;
+            let pw = config
+                .password
+                .take()
+                .filter(|p| !p.is_empty())
+                .ok_or(RemoteDesktopError::AuthRequired)?;
+            let res = credssp::run_credssp(
+                &mut tls_stream,
+                &leaf_cert_der,
+                &subject_pub_key,
+                config.domain.as_deref(),
+                username,
+                &pw,
+            )
+            .await;
+            drop(pw);
+            res?;
+            PROTOCOL_HYBRID
+        } else {
+            PROTOCOL_SSL
+        };
+
+        Ok::<_, RemoteDesktopError>((tls_stream, selected_bits))
     })
     .await
     .map_err(|_| RemoteDesktopError::TimedOut)??;
 
     let (r, w) = tokio::io::split(tls_stream);
-    run_after_transport(config, true, BufReader::new(r), w, fb, cmd_rx, ev_tx).await
+    run_after_transport_with_protocol(
+        config,
+        selected_bits,
+        BufReader::new(r),
+        w,
+        fb,
+        cmd_rx,
+        ev_tx,
+    )
+    .await
 }
 
 fn handle_fastpath_payload(
@@ -1859,20 +2105,61 @@ fn handle_fastpath_payload(
     Ok(())
 }
 
-fn parse_demand_active_share_id(body: &[u8]) -> Option<u32> {
+/// Parse a `DemandActivePDU`, returning `(share_id, optional_server_bitmap_dimensions)`.
+fn parse_demand_active(body: &[u8]) -> Option<(u32, Option<(u16, u16)>)> {
     if body.len() < 10 {
         return None;
     }
     let total_len = usize::from(u16::from_le_bytes([body[0], body[1]]));
     let pdu_type_raw = u16::from_le_bytes([body[2], body[3]]);
-    if total_len == body.len()
-        && (pdu_type_raw & 0xFFF0) == 0x0010
-        && (pdu_type_raw & 0x000F) == (PDUTYPE_DEMANDACTIVEPDU & 0x000F)
+    if total_len != body.len()
+        || (pdu_type_raw & 0xFFF0) != 0x0010
+        || (pdu_type_raw & 0x000F) != (PDUTYPE_DEMANDACTIVEPDU & 0x000F)
     {
-        Some(u32::from_le_bytes([body[6], body[7], body[8], body[9]]))
-    } else {
-        None
+        return None;
     }
+    let share_id = u32::from_le_bytes([body[6], body[7], body[8], body[9]]);
+    let mut dims = None;
+
+    if body.len() >= 18 {
+        let src_desc_len = usize::from(u16::from_le_bytes([body[10], body[11]]));
+        let combined_caps_len = usize::from(u16::from_le_bytes([body[12], body[13]]));
+        let caps_hdr_start = 14usize.checked_add(src_desc_len);
+        if let Some(start) = caps_hdr_start
+            && start + 4 <= body.len()
+        {
+            let num_caps = usize::from(u16::from_le_bytes([body[start], body[start + 1]])).min(64);
+            let mut cpos = start + 4;
+            let caps_end = start.saturating_add(combined_caps_len).min(body.len());
+            for _ in 0..num_caps {
+                if cpos + 4 > caps_end {
+                    break;
+                }
+                let cap_type = u16::from_le_bytes([body[cpos], body[cpos + 1]]);
+                let cap_len = usize::from(u16::from_le_bytes([body[cpos + 2], body[cpos + 3]]));
+                if cap_len < 4 || cpos + cap_len > caps_end {
+                    break;
+                }
+                // TS_BITMAP_CAPABILITYSET (0x0002): desktopWidth at body[8..10], desktopHeight at [10..12]
+                if cap_type == 0x0002 && cap_len >= 16 {
+                    let cap_body = &body[cpos + 4..cpos + cap_len];
+                    let w = u16::from_le_bytes([cap_body[8], cap_body[9]]);
+                    let h = u16::from_le_bytes([cap_body[10], cap_body[11]]);
+                    if validate_dimensions(w, h).is_ok() {
+                        dims = Some((w, h));
+                    }
+                }
+                cpos += cap_len;
+            }
+        }
+    }
+
+    Some((share_id, dims))
+}
+
+#[cfg(test)]
+fn parse_demand_active_share_id(body: &[u8]) -> Option<u32> {
+    parse_demand_active(body).map(|(sid, _)| sid)
 }
 
 fn is_license_pdu(body: &[u8]) -> bool {
@@ -1883,21 +2170,121 @@ fn is_license_pdu(body: &[u8]) -> bool {
     (sec_flags & SEC_LICENSE_PKT) != 0 && body[2] == 0 && body[3] == 0
 }
 
+struct HandshakeResult {
+    user_id: u16,
+    io_channel: u16,
+    cliprdr_channel: Option<u16>,
+    drdynvc_channel: Option<u16>,
+    width: u16,
+    height: u16,
+}
+
+async fn send_activation_sequence<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    user_id: u16,
+    io_channel: u16,
+    share_id: u32,
+    width: u16,
+    height: u16,
+) -> Result<(), RemoteDesktopError> {
+    for pdu_bytes in [
+        encode_confirm_active_pdu(share_id, user_id, width, height),
+        encode_synchronize_pdu(share_id, user_id),
+        encode_control_pdu(share_id, user_id, 4), // CTRLACTION_COOPERATE
+        encode_control_pdu(share_id, user_id, 1), // CTRLACTION_REQUEST_CONTROL
+        encode_font_list_pdu(share_id, user_id),
+    ] {
+        let mcs = encode_mcs_send_data_request(user_id, io_channel, &pdu_bytes);
+        let tpkt = wrap_x224_data(&mcs)?;
+        writer
+            .write_all(&tpkt)
+            .await
+            .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+    }
+    writer
+        .flush()
+        .await
+        .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+    Ok(())
+}
+
+async fn write_svc_chunks<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    user_id: u16,
+    channel_id: u16,
+    chunks: &[Vec<u8>],
+) -> Result<(), RemoteDesktopError> {
+    if chunks.is_empty() {
+        return Ok(());
+    }
+    for chunk in chunks {
+        let mcs = encode_mcs_send_data_request(user_id, channel_id, chunk);
+        let tpkt = wrap_x224_data(&mcs)?;
+        writer
+            .write_all(&tpkt)
+            .await
+            .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+    }
+    writer
+        .flush()
+        .await
+        .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+    Ok(())
+}
+
+fn validate_svc_channel_id(
+    channel_id: u16,
+    io_channel: u16,
+    user_id: u16,
+    other_svc: Option<u16>,
+) -> Result<u16, RemoteDesktopError> {
+    if channel_id == 0
+        || channel_id == io_channel
+        || channel_id == user_id
+        || other_svc == Some(channel_id)
+    {
+        return Err(RemoteDesktopError::Protocol(format!(
+            "invalid or colliding SVC channel ID {channel_id} in SC_NET"
+        )));
+    }
+    Ok(channel_id)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn rdp_handshake<R, W>(
     config: &mut RemoteDesktopConfig,
-    use_tls: bool,
+    selected_protocol_bits: u32,
+    pdu_reader: &mut PduReader,
     reader: &mut R,
     writer: &mut W,
     fb: &Arc<Mutex<Framebuffer>>,
     req_w: u16,
     req_h: u16,
-) -> Result<(), RemoteDesktopError>
+) -> Result<HandshakeResult, RemoteDesktopError>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    // Build requested Static Virtual Channels (CS_NET)
+    let mut requested_svcs: Vec<([u8; 8], u32)> = Vec::new();
+    let mut cliprdr_idx = None;
+    let mut drdynvc_idx = None;
+    if config.clipboard_mode != RdpClipboardMode::Off {
+        cliprdr_idx = Some(requested_svcs.len());
+        requested_svcs.push((CLIPRDR_CHANNEL_NAME, CLIPRDR_CHANNEL_OPTIONS));
+    }
+    if config.dynamic_resize {
+        drdynvc_idx = Some(requested_svcs.len());
+        requested_svcs.push((DRDYNVC_CHANNEL_NAME, DRDYNVC_CHANNEL_OPTIONS));
+    }
+
     // 2. MCS Connect-Initial / Connect-Response
-    let mcs_init = encode_mcs_connect_initial(req_w, req_h, use_tls);
+    let mcs_init = encode_mcs_connect_initial_with_channels(
+        req_w,
+        req_h,
+        selected_protocol_bits,
+        &requested_svcs,
+    );
     let tpkt_init = wrap_x224_data(&mcs_init)?;
     writer
         .write_all(&tpkt_init)
@@ -1908,14 +2295,14 @@ where
         .await
         .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
 
-    let IncomingPdu::Tpkt(resp_tpkt) = read_pdu(reader).await? else {
+    let IncomingPdu::Tpkt(resp_tpkt) = pdu_reader.next_pdu(reader).await? else {
         return Err(RemoteDesktopError::Protocol(
             "expected TPKT MCS Connect-Response".into(),
         ));
     };
     let mcs_info = decode_mcs_connect_response(&resp_tpkt)?;
 
-    // 3. Erect Domain + Attach User + Channel Join
+    // 3. Erect Domain + Attach User + Channel Join (user + IO + every assigned SVC channel)
     let erect = wrap_x224_data(&encode_mcs_erect_domain())?;
     let attach = wrap_x224_data(&encode_mcs_attach_user())?;
     writer
@@ -1931,14 +2318,43 @@ where
         .await
         .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
 
-    let IncomingPdu::Tpkt(attach_cfm) = read_pdu(reader).await? else {
+    let IncomingPdu::Tpkt(attach_cfm) = pdu_reader.next_pdu(reader).await? else {
         return Err(RemoteDesktopError::Protocol(
             "expected MCS AttachUserConfirm".into(),
         ));
     };
     let user_id = decode_mcs_attach_user_confirm(&attach_cfm)?;
 
-    for chan in [user_id, mcs_info.io_channel] {
+    // Validate assigned SVC channel IDs against 0, io_channel, user_id, and collisions.
+    let cliprdr_channel = match cliprdr_idx.and_then(|i| mcs_info.channel_ids.get(i).copied()) {
+        Some(id) => Some(validate_svc_channel_id(
+            id,
+            mcs_info.io_channel,
+            user_id,
+            None,
+        )?),
+        None => None,
+    };
+    let drdynvc_channel = match drdynvc_idx.and_then(|i| mcs_info.channel_ids.get(i).copied()) {
+        Some(id) => Some(validate_svc_channel_id(
+            id,
+            mcs_info.io_channel,
+            user_id,
+            cliprdr_channel,
+        )?),
+        None => None,
+    };
+
+    let mut channels_to_join = Vec::with_capacity(2 + mcs_info.channel_ids.len());
+    channels_to_join.push(user_id);
+    channels_to_join.push(mcs_info.io_channel);
+    for &svc_id in &mcs_info.channel_ids {
+        if svc_id != 0 && !channels_to_join.contains(&svc_id) {
+            channels_to_join.push(svc_id);
+        }
+    }
+
+    for chan in channels_to_join {
         let join = wrap_x224_data(&encode_mcs_channel_join(user_id, chan))?;
         writer
             .write_all(&join)
@@ -1948,7 +2364,7 @@ where
             .flush()
             .await
             .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
-        let IncomingPdu::Tpkt(join_cfm) = read_pdu(reader).await? else {
+        let IncomingPdu::Tpkt(join_cfm) = pdu_reader.next_pdu(reader).await? else {
             return Err(RemoteDesktopError::Protocol(
                 "expected MCS ChannelJoinConfirm".into(),
             ));
@@ -1956,9 +2372,14 @@ where
         let _joined = decode_mcs_channel_join_confirm(&join_cfm)?;
     }
 
-    // 4. Client Info PDU (zeroize buffers and drop config.password immediately after auth)
+    // 4. Client Info PDU (zeroize buffers; omit password / INFO_AUTOLOGON when Hybrid NLA was used)
     {
-        let pw = config.password.take();
+        let pw = if selected_protocol_bits == PROTOCOL_HYBRID {
+            drop(config.password.take());
+            None
+        } else {
+            config.password.take()
+        };
         let info_pdu = encode_client_info_pdu(
             config.domain.as_deref(),
             config.username.as_deref(),
@@ -1981,7 +2402,7 @@ where
     }
 
     // 5. Wait for Demand Active PDU (handling optional Licensing PDUs along the way, capped)
-    let share_id = {
+    let (share_id, server_dims) = {
         let mut seen = 0usize;
         loop {
             if seen >= MAX_HANDSHAKE_PDUS {
@@ -1990,20 +2411,19 @@ where
                 ));
             }
             seen += 1;
-            let pdu = read_pdu(reader).await?;
+            let pdu = pdu_reader.next_pdu(reader).await?;
             let IncomingPdu::Tpkt(tpkt) = pdu else {
                 continue;
             };
-            let (_, body) = decode_mcs_send_data_indication(&tpkt)?;
-            if body.len() < 4 {
+            let Ok((chan, body)) = decode_mcs_send_data_indication(&tpkt) else {
+                continue;
+            };
+            if chan != mcs_info.io_channel || body.len() < 4 {
                 continue;
             }
             // Distinguish TS_SHARECONTROLHEADER from TS_SECURITY_HEADER (license packet).
-            // A DemandActivePDU whose totalLength has bit 7 set (e.g. 128..255 or 384..511) would
-            // match SEC_LICENSE_PKT (0x0080) if flagsHi == 0 and the ShareControl header were not
-            // checked first.
-            if let Some(sid) = parse_demand_active_share_id(body) {
-                break sid;
+            if let Some(parsed) = parse_demand_active(body) {
+                break parsed;
             }
             if is_license_pdu(body) {
                 continue;
@@ -2011,33 +2431,231 @@ where
         }
     };
 
-    // 6. Confirm Active + Synchronize + Control + Font List
-    for pdu_bytes in [
-        encode_confirm_active_pdu(share_id, user_id, req_w, req_h),
-        encode_synchronize_pdu(share_id, user_id),
-        encode_control_pdu(share_id, user_id, 4), // CTRLACTION_COOPERATE
-        encode_control_pdu(share_id, user_id, 1), // CTRLACTION_REQUEST_CONTROL
-        encode_font_list_pdu(share_id, user_id),
-    ] {
-        let mcs = encode_mcs_send_data_request(user_id, mcs_info.io_channel, &pdu_bytes);
-        let tpkt = wrap_x224_data(&mcs)?;
-        writer
-            .write_all(&tpkt)
-            .await
-            .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+    let (active_w, active_h) = server_dims.unwrap_or((req_w, req_h));
+    if (active_w, active_h) != (req_w, req_h) {
+        let mut guard = fb.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.resize(active_w, active_h)?;
     }
-    writer
-        .flush()
-        .await
-        .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
-    let _ = fb;
-    Ok(())
+
+    // 6. Confirm Active + Synchronize + Control + Font List
+    send_activation_sequence(
+        writer,
+        user_id,
+        mcs_info.io_channel,
+        share_id,
+        active_w,
+        active_h,
+    )
+    .await?;
+
+    Ok(HandshakeResult {
+        user_id,
+        io_channel: mcs_info.io_channel,
+        cliprdr_channel,
+        drdynvc_channel,
+        width: active_w,
+        height: active_h,
+    })
+}
+
+enum ReactivateOutcome {
+    Active { width: u16, height: u16 },
+    Exit,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_deactivation_reactivation<R, W>(
+    timeout_dur: std::time::Duration,
+    user_id: u16,
+    io_channel: u16,
+    cliprdr_channel: Option<u16>,
+    drdynvc_channel: Option<u16>,
+    cur_w: u16,
+    cur_h: u16,
+    view_only: &mut bool,
+    cliprdr: &mut CliprdrState,
+    display_control: &mut DisplayControlState,
+    pdu_reader: &mut PduReader,
+    reader: &mut R,
+    writer: &mut W,
+    fb: &Arc<Mutex<Framebuffer>>,
+    cmd_rx: &mut mpsc::Receiver<RemoteDesktopCommand>,
+    ev_tx: &mpsc::Sender<RemoteDesktopEvent>,
+) -> Result<ReactivateOutcome, RemoteDesktopError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    tokio::time::timeout(timeout_dur, async {
+        let mut io_seen = 0usize;
+        let mut other_seen = 0usize;
+        loop {
+            if io_seen >= MAX_HANDSHAKE_PDUS || other_seen >= MAX_REACTIVATION_NON_IO_PDUS {
+                return Err(RemoteDesktopError::Protocol(
+                    "RDP server did not send Demand Active PDU during reactivation".into(),
+                ));
+            }
+            tokio::select! {
+                cmd_opt = cmd_rx.recv() => {
+                    match cmd_opt {
+                        None | Some(RemoteDesktopCommand::Disconnect) => {
+                            let _ = ev_tx
+                                .send(RemoteDesktopEvent::Disconnected(
+                                    DisconnectReason::ClientRequested,
+                                ))
+                                .await;
+                            return Ok(ReactivateOutcome::Exit);
+                        }
+                        Some(RemoteDesktopCommand::RequestResize { width, height }) => {
+                            display_control.queue_pending_resize(width, height);
+                        }
+                        Some(RemoteDesktopCommand::SetViewOnly(v)) => {
+                            *view_only = v;
+                        }
+                        Some(RemoteDesktopCommand::SetClipboardEnabled(en)) => {
+                            cliprdr.set_enabled(en);
+                        }
+                        _ => {}
+                    }
+                }
+                pdu_res = pdu_reader.next_pdu(reader) => {
+                    let pdu = match pdu_res {
+                        Ok(p) => p,
+                        Err(RemoteDesktopError::Io(_)) => {
+                            let _ = ev_tx
+                                .send(RemoteDesktopEvent::Disconnected(
+                                    DisconnectReason::ServerClosed(
+                                        "Server deactivated and closed the RDP session".into(),
+                                    ),
+                                ))
+                                .await;
+                            return Ok(ReactivateOutcome::Exit);
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    let IncomingPdu::Tpkt(tpkt) = pdu else {
+                        other_seen += 1;
+                        continue;
+                    };
+                    let Ok((chan, body)) = decode_mcs_send_data_indication(&tpkt) else {
+                        other_seen += 1;
+                        continue;
+                    };
+                    if Some(chan) == cliprdr_channel {
+                        other_seen += 1;
+                        let act = cliprdr.on_svc_pdu(body, *view_only);
+                        write_svc_chunks(writer, user_id, chan, &act.outbound_chunks).await?;
+                        if let Some(text) = act.server_clipboard {
+                            let _ = ev_tx.send(RemoteDesktopEvent::ServerClipboard(text)).await;
+                        }
+                        continue;
+                    }
+                    if Some(chan) == drdynvc_channel {
+                        other_seen += 1;
+                        let act = display_control.on_svc_pdu(body);
+                        write_svc_chunks(writer, user_id, chan, &act.outbound_chunks).await?;
+                        if let Some(sup) = act.support_changed {
+                            let _ = ev_tx
+                                .send(RemoteDesktopEvent::DynamicResizeSupported(sup))
+                                .await;
+                        }
+                        continue;
+                    }
+                    if chan != io_channel {
+                        other_seen += 1;
+                        continue;
+                    }
+                    io_seen += 1;
+                    if body.len() >= 22 {
+                        let pdu_type_raw = u16::from_le_bytes([body[2], body[3]]);
+                        if (pdu_type_raw & 0xFFF0) == 0x0010
+                            && (pdu_type_raw & 0x000F) == (PDUTYPE_DATAPDU & 0x000F)
+                            && body[14] == PDUTYPE2_SET_ERROR_INFO_PDU
+                        {
+                            let code =
+                                u32::from_le_bytes([body[18], body[19], body[20], body[21]]);
+                            if code != 0 {
+                                let _ = ev_tx
+                                    .send(RemoteDesktopEvent::Disconnected(
+                                        DisconnectReason::Other(format!(
+                                            "RDP session ended (code 0x{code:08x})"
+                                        )),
+                                    ))
+                                    .await;
+                                return Ok(ReactivateOutcome::Exit);
+                            }
+                        }
+                    }
+                    if let Some((new_share_id, dims)) = parse_demand_active(body) {
+                        let (new_w, new_h) = dims.unwrap_or((cur_w, cur_h));
+                        {
+                            let mut guard =
+                                fb.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                            guard.resize(new_w, new_h)?;
+                        }
+                        send_activation_sequence(
+                            writer,
+                            user_id,
+                            io_channel,
+                            new_share_id,
+                            new_w,
+                            new_h,
+                        )
+                        .await?;
+                        let _ = ev_tx
+                            .send(RemoteDesktopEvent::Resized {
+                                width: new_w,
+                                height: new_h,
+                            })
+                            .await;
+                        if let Some(dvc_chan) = drdynvc_channel {
+                            let follow_chunks =
+                                display_control.on_resized(new_w, new_h, *view_only);
+                            write_svc_chunks(writer, user_id, dvc_chan, &follow_chunks).await?;
+                        } else {
+                            let _ = display_control.on_resized(new_w, new_h, *view_only);
+                        }
+                        return Ok(ReactivateOutcome::Active {
+                            width: new_w,
+                            height: new_h,
+                        });
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| RemoteDesktopError::TimedOut)?
 }
 
 /// Drive RDP session from MCS Connect-Initial onwards over any negotiated TLS stream.
 pub async fn run_after_transport<R, W>(
     mut config: RemoteDesktopConfig,
     use_tls: bool,
+    reader: R,
+    writer: W,
+    fb: Arc<Mutex<Framebuffer>>,
+    cmd_rx: mpsc::Receiver<RemoteDesktopCommand>,
+    ev_tx: mpsc::Sender<RemoteDesktopEvent>,
+) -> Result<(), RemoteDesktopError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    if !use_tls {
+        drop(config.password.take());
+        return Err(RemoteDesktopError::NegotiationFailed(
+            "Server refused TLS encryption; plaintext RDP is not allowed.".into(),
+        ));
+    }
+    run_after_transport_with_protocol(config, PROTOCOL_SSL, reader, writer, fb, cmd_rx, ev_tx).await
+}
+
+/// Drive RDP session from MCS Connect-Initial onwards with an explicit `serverSelectedProtocol`
+/// bitmask (`PROTOCOL_SSL` or `PROTOCOL_HYBRID`).
+pub async fn run_after_transport_with_protocol<R, W>(
+    mut config: RemoteDesktopConfig,
+    selected_protocol_bits: u32,
     mut reader: R,
     mut writer: W,
     fb: Arc<Mutex<Framebuffer>>,
@@ -2048,7 +2666,7 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    if !use_tls {
+    if selected_protocol_bits == PROTOCOL_RDP {
         drop(config.password.take());
         return Err(RemoteDesktopError::NegotiationFailed(
             "Server refused TLS encryption; plaintext RDP is not allowed.".into(),
@@ -2063,12 +2681,14 @@ where
         guard.resize(req_w, req_h)?;
     }
 
+    let mut pdu_reader = PduReader::new();
     let timeout_dur = config.connect_timeout;
     let handshake_res = tokio::time::timeout(
         timeout_dur,
         rdp_handshake(
             &mut config,
-            use_tls,
+            selected_protocol_bits,
+            &mut pdu_reader,
             &mut reader,
             &mut writer,
             &fb,
@@ -2078,14 +2698,16 @@ where
     )
     .await;
     drop(config.password.take());
-    handshake_res.map_err(|_| RemoteDesktopError::TimedOut)??;
+    let hs = handshake_res.map_err(|_| RemoteDesktopError::TimedOut)??;
 
     let desktop_name = sanitize_text(&config.host, MAX_DESKTOP_NAME_LEN);
+    let mut cur_w = hs.width;
+    let mut cur_h = hs.height;
     let _ = ev_tx
         .send(RemoteDesktopEvent::Connected {
             desktop_name,
-            width: req_w,
-            height: req_h,
+            width: cur_w,
+            height: cur_h,
         })
         .await;
 
@@ -2093,6 +2715,8 @@ where
     let mut prev_buttons = 0u8;
     let mut last_x = 0u16;
     let mut last_y = 0u16;
+    let mut cliprdr = CliprdrState::new(config.clipboard_mode != RdpClipboardMode::Off);
+    let mut display_control = DisplayControlState::new(cur_w, cur_h);
 
     loop {
         tokio::select! {
@@ -2166,33 +2790,89 @@ where
                             writer.flush().await.map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
                         }
                     }
-                    RemoteDesktopCommand::ClientClipboard(_)
-                    | RemoteDesktopCommand::RequestResize { .. } => {}
+                    RemoteDesktopCommand::ClientClipboard(text) => {
+                        if let Some(chan) = hs.cliprdr_channel {
+                            let chunks = cliprdr.set_local_clipboard(&text, view_only);
+                            write_svc_chunks(&mut writer, hs.user_id, chan, &chunks).await?;
+                        }
+                    }
+                    RemoteDesktopCommand::SetClipboardEnabled(en) => {
+                        cliprdr.set_enabled(en);
+                    }
+                    RemoteDesktopCommand::RequestResize { width, height } => {
+                        if let Some(chan) = hs.drdynvc_channel {
+                            let chunks = display_control.request_resize(width, height, view_only);
+                            write_svc_chunks(&mut writer, hs.user_id, chan, &chunks).await?;
+                        }
+                    }
                 }
             }
-            pdu_res = read_pdu(&mut reader) => {
+            pdu_res = pdu_reader.next_pdu(&mut reader) => {
                 let pdu = pdu_res?;
                 match pdu {
                     IncomingPdu::FastPath { payload, .. } => {
                         handle_fastpath_payload(&payload, &fb, &ev_tx)?;
                     }
                     IncomingPdu::Tpkt(tpkt) => {
-                        let Ok((_, body)) = decode_mcs_send_data_indication(&tpkt) else {
+                        let Ok((chan, body)) = decode_mcs_send_data_indication(&tpkt) else {
                             continue;
                         };
-                        if body.len() < 6 {
+                        if Some(chan) == hs.cliprdr_channel {
+                            let act = cliprdr.on_svc_pdu(body, view_only);
+                            write_svc_chunks(&mut writer, hs.user_id, chan, &act.outbound_chunks)
+                                .await?;
+                            if let Some(text) = act.server_clipboard {
+                                let _ = ev_tx.send(RemoteDesktopEvent::ServerClipboard(text)).await;
+                            }
                             continue;
                         }
-                        let pdu_type = u16::from_le_bytes([body[2], body[3]]) & 0x000F;
-                        if pdu_type == (PDUTYPE_DEACTIVATEALLPDU & 0x000F) {
-                            let _ = ev_tx
-                                .send(RemoteDesktopEvent::Disconnected(
-                                    DisconnectReason::ServerClosed(
-                                        "Server deactivated the RDP session".into(),
-                                    ),
-                                ))
-                                .await;
-                            return Ok(());
+                        if Some(chan) == hs.drdynvc_channel {
+                            let act = display_control.on_svc_pdu(body);
+                            write_svc_chunks(&mut writer, hs.user_id, chan, &act.outbound_chunks)
+                                .await?;
+                            if let Some(sup) = act.support_changed {
+                                let _ = ev_tx
+                                    .send(RemoteDesktopEvent::DynamicResizeSupported(sup))
+                                    .await;
+                            }
+                            continue;
+                        }
+                        if chan != hs.io_channel || body.len() < 6 {
+                            continue;
+                        }
+                        let pdu_type_raw = u16::from_le_bytes([body[2], body[3]]);
+                        let pdu_type = pdu_type_raw & 0x000F;
+                        if (pdu_type_raw & 0xFFF0) == 0x0010
+                            && pdu_type == (PDUTYPE_DEACTIVATEALLPDU & 0x000F)
+                        {
+                            match handle_deactivation_reactivation(
+                                timeout_dur,
+                                hs.user_id,
+                                hs.io_channel,
+                                hs.cliprdr_channel,
+                                hs.drdynvc_channel,
+                                cur_w,
+                                cur_h,
+                                &mut view_only,
+                                &mut cliprdr,
+                                &mut display_control,
+                                &mut pdu_reader,
+                                &mut reader,
+                                &mut writer,
+                                &fb,
+                                &mut cmd_rx,
+                                &ev_tx,
+                            )
+                            .await?
+                            {
+                                ReactivateOutcome::Active { width, height } => {
+                                    cur_w = width;
+                                    cur_h = height;
+                                    prev_buttons = 0;
+                                }
+                                ReactivateOutcome::Exit => return Ok(()),
+                            }
+                            continue;
                         }
                         if pdu_type == (PDUTYPE_DATAPDU & 0x000F) && body.len() >= 18 {
                             let pdu_type2 = body[14];
@@ -2251,7 +2931,7 @@ mod tests {
 
     #[test]
     fn tpkt_and_x224_negotiation_encoding_and_failures() {
-        let cr = encode_x224_connection_request(PROTOCOL_SSL | PROTOCOL_RDP, Some("alice"));
+        let cr = encode_x224_connection_request(PROTOCOL_HYBRID | PROTOCOL_SSL, Some("alice"));
         assert_eq!(&cr[0..2], &[0x03, 0x00]);
         let total = u16::from_be_bytes([cr[2], cr[3]]) as usize;
         assert_eq!(total, cr.len());
@@ -2266,6 +2946,16 @@ mod tests {
         assert_eq!(
             parse_x224_connection_confirm(&cc_ssl).unwrap(),
             SelectedProtocol::Ssl
+        );
+
+        // Hybrid Confirm
+        let cc_hybrid = [
+            0x06, 0xD0, 0x00, 0x00, 0x12, 0x34, 0x00, 0x02, 0x00, 0x08, 0x00, 0x02, 0x00, 0x00,
+            0x00,
+        ];
+        assert_eq!(
+            parse_x224_connection_confirm(&cc_hybrid).unwrap(),
+            SelectedProtocol::Hybrid
         );
 
         // NLA / CredSSP Failure
@@ -2316,19 +3006,47 @@ mod tests {
     }
 
     #[test]
-    fn mcs_connect_initial_and_response_roundtrip() {
-        let init = encode_mcs_connect_initial(1280, 720, true);
+    fn mcs_connect_initial_writes_server_selected_protocol_and_svc_channels() {
+        let channels = [
+            (CLIPRDR_CHANNEL_NAME, CLIPRDR_CHANNEL_OPTIONS),
+            (DRDYNVC_CHANNEL_NAME, DRDYNVC_CHANNEL_OPTIONS),
+        ];
+        let init = encode_mcs_connect_initial_with_channels(1280, 720, PROTOCOL_HYBRID, &channels);
         assert_eq!(&init[0..2], &MCS_CONNECT_INITIAL_TAG.to_be_bytes());
 
-        // Construct a valid MCS Connect-Response containing SC_NET io_channel = 1005.
+        // Find CS_CORE block header (0xC001, len 216) and verify CS_CORE[208..212] == PROTOCOL_HYBRID
+        let cs_core_hdr = [0x01u8, 0xC0, 216, 0x00];
+        let core_pos = init
+            .windows(4)
+            .position(|w| w == cs_core_hdr)
+            .expect("CS_CORE block not found");
+        let core_body = &init[core_pos + 4..core_pos + 4 + 212];
+        let selected_proto = u32::from_le_bytes([
+            core_body[208],
+            core_body[209],
+            core_body[210],
+            core_body[211],
+        ]);
+        assert_eq!(selected_proto, PROTOCOL_HYBRID);
+
+        // Verify CS_NET contains both cliprdr\0 and drdynvc\0
+        assert!(init.windows(8).any(|w| w == CLIPRDR_CHANNEL_NAME));
+        assert!(init.windows(8).any(|w| w == DRDYNVC_CHANNEL_NAME));
+
+        // Construct MCS Connect-Response containing SC_NET io_channel = 1005 + SVC channels [1006, 1007]
         let mut sc_blocks = Vec::new();
         push_gcc_block(
             &mut sc_blocks,
             SC_CORE,
-            &[0x04, 0x00, 0x08, 0x00, 0x01, 0x00, 0x00, 0x00],
+            &[0x04, 0x00, 0x08, 0x00, 0x02, 0x00, 0x00, 0x00],
         );
         push_gcc_block(&mut sc_blocks, SC_SECURITY, &[0, 0, 0, 0, 0, 0, 0, 0]);
-        push_gcc_block(&mut sc_blocks, SC_NET, &[0xED, 0x03, 0x00, 0x00]); // 1005
+        let mut sc_net = Vec::new();
+        sc_net.extend_from_slice(&1005u16.to_le_bytes()); // io_channel
+        sc_net.extend_from_slice(&2u16.to_le_bytes()); // channelCount
+        sc_net.extend_from_slice(&1006u16.to_le_bytes()); // cliprdr
+        sc_net.extend_from_slice(&1007u16.to_le_bytes()); // drdynvc
+        push_gcc_block(&mut sc_blocks, SC_NET, &sc_net);
 
         let mut gcc = Vec::from(
             &b"\x00\x05\x00\x14\x7c\x00\x01\x10\x14\x76\x0a\x01\x01\x00\x01\xc0\x00McDn"[..],
@@ -2352,7 +3070,7 @@ mod tests {
 
         let info = decode_mcs_connect_response(&x224).unwrap();
         assert_eq!(info.io_channel, 1005);
-        assert_eq!(info.encryption_method, 0);
+        assert_eq!(info.channel_ids, vec![1006, 1007]);
     }
 
     #[test]
@@ -2360,8 +3078,6 @@ mod tests {
         let fb = Arc::new(Mutex::new(Framebuffer::new(8, 8).unwrap()));
 
         // 1. Uncompressed 24-bpp 2x2 bottom-up at (0, 0)
-        // Bottom row (y=1): [1, 2, 3], [4, 5, 6]
-        // Top row (y=0):    [7, 8, 9], [10, 11, 12]
         let mut upd = Vec::new();
         upd.extend_from_slice(&1u16.to_le_bytes()); // 1 rect
         upd.extend_from_slice(&0u16.to_le_bytes()); // left
@@ -2437,53 +3153,135 @@ mod tests {
         assert_eq!(pkts[0][2], FASTPATH_INPUT_EVENT_MOUSE << 5);
     }
 
+    fn build_mcs_connect_response(io_channel: u16, svc_channels: &[u16]) -> Vec<u8> {
+        let mut sc_blocks = Vec::new();
+        push_gcc_block(
+            &mut sc_blocks,
+            SC_CORE,
+            &[0x04, 0x00, 0x08, 0x00, 0x01, 0x00, 0x00, 0x00],
+        );
+        push_gcc_block(&mut sc_blocks, SC_SECURITY, &[0, 0, 0, 0, 0, 0, 0, 0]);
+        let mut sc_net = Vec::new();
+        sc_net.extend_from_slice(&io_channel.to_le_bytes());
+        sc_net.extend_from_slice(&(svc_channels.len() as u16).to_le_bytes());
+        for &ch in svc_channels {
+            sc_net.extend_from_slice(&ch.to_le_bytes());
+        }
+        push_gcc_block(&mut sc_blocks, SC_NET, &sc_net);
+        let mut gcc = Vec::from(
+            &b"\x00\x05\x00\x14\x7c\x00\x01\x10\x14\x76\x0a\x01\x01\x00\x01\xc0\x00McDn"[..],
+        );
+        push_per_len(&mut gcc, sc_blocks.len());
+        gcc.extend_from_slice(&sc_blocks);
+        let mut mcs_body = Vec::new();
+        mcs_body.extend_from_slice(&[0x0A, 0x01, 0x00]);
+        mcs_body.extend_from_slice(&ber_integer(0));
+        mcs_body.extend_from_slice(&ber_domain_params([34, 2, 0, 1, 0, 1, 65535, 2]));
+        mcs_body.extend_from_slice(&ber_octet_string(&gcc));
+        let mut mcs_resp = Vec::new();
+        mcs_resp.extend_from_slice(&MCS_CONNECT_RESPONSE_TAG.to_be_bytes());
+        ber_push_len(&mut mcs_resp, mcs_body.len());
+        mcs_resp.extend_from_slice(&mcs_body);
+        wrap_x224_data(&mcs_resp).unwrap()
+    }
+
+    fn build_demand_active_pdu(total_len: usize, share_id: u32) -> Vec<u8> {
+        assert!(total_len >= 26);
+        let mut da = Vec::with_capacity(total_len);
+        da.extend_from_slice(&(total_len as u16).to_le_bytes());
+        da.extend_from_slice(&(PDUTYPE_DEMANDACTIVEPDU | 0x0010).to_le_bytes());
+        da.extend_from_slice(&1002u16.to_le_bytes());
+        da.extend_from_slice(&share_id.to_le_bytes());
+        da.extend_from_slice(&4u16.to_le_bytes()); // sourceDescLen
+        let caps_payload_len = total_len - 26;
+        da.extend_from_slice(&((4 + caps_payload_len) as u16).to_le_bytes()); // combinedCapsLen
+        da.extend_from_slice(b"RDP\0");
+        da.extend_from_slice(&0u16.to_le_bytes()); // numCaps
+        da.extend_from_slice(&0u16.to_le_bytes()); // pad
+        da.resize(total_len - 4, 0);
+        da.extend_from_slice(&0u32.to_le_bytes()); // sessionId
+        assert_eq!(da.len(), total_len);
+        da
+    }
+
+    fn build_demand_active_with_bitmap_size(share_id: u32, w: u16, h: u16) -> Vec<u8> {
+        let mut bmp_body = [0u8; 24];
+        bmp_body[0..2].copy_from_slice(&24u16.to_le_bytes());
+        bmp_body[8..10].copy_from_slice(&w.to_le_bytes());
+        bmp_body[10..12].copy_from_slice(&h.to_le_bytes());
+        let mut caps = Vec::new();
+        push_cap(&mut caps, 0x0002, &bmp_body);
+
+        let total_len = 26 + caps.len();
+        let mut da = Vec::with_capacity(total_len);
+        da.extend_from_slice(&(total_len as u16).to_le_bytes());
+        da.extend_from_slice(&(PDUTYPE_DEMANDACTIVEPDU | 0x0010).to_le_bytes());
+        da.extend_from_slice(&1002u16.to_le_bytes());
+        da.extend_from_slice(&share_id.to_le_bytes());
+        da.extend_from_slice(&4u16.to_le_bytes());
+        da.extend_from_slice(&((4 + caps.len()) as u16).to_le_bytes());
+        da.extend_from_slice(b"RDP\0");
+        da.extend_from_slice(&1u16.to_le_bytes()); // numCaps = 1
+        da.extend_from_slice(&0u16.to_le_bytes()); // pad
+        da.extend_from_slice(&caps);
+        da.extend_from_slice(&0u32.to_le_bytes()); // sessionId
+        da
+    }
+
+    fn wrap_mcs_send_data_ind_on(channel_id: u16, payload: &[u8]) -> Vec<u8> {
+        let mut ind = vec![
+            MCS_SEND_DATA_IND,
+            0x00,
+            0x00,
+            (channel_id >> 8) as u8,
+            channel_id as u8,
+            0x70,
+        ];
+        push_per_len(&mut ind, payload.len());
+        ind.extend_from_slice(payload);
+        wrap_x224_data(&ind).unwrap()
+    }
+
+    fn wrap_mcs_send_data_ind(payload: &[u8]) -> Vec<u8> {
+        wrap_mcs_send_data_ind_on(1003, payload)
+    }
+
+    fn decode_client_mcs_send_data_req(tpkt: &[u8]) -> (u16, Vec<u8>) {
+        let mcs = &tpkt[3..];
+        assert_eq!(mcs[0], MCS_SEND_DATA_REQ);
+        let chan = u16::from_be_bytes([mcs[3], mcs[4]]);
+        let (pos, len) = if (mcs[6] & 0x80) != 0 {
+            (
+                8usize,
+                (usize::from(mcs[6] & 0x3F) << 8) | usize::from(mcs[7]),
+            )
+        } else {
+            (7usize, usize::from(mcs[6]))
+        };
+        (chan, mcs[pos..pos + len].to_vec())
+    }
+
     #[tokio::test]
     async fn oversized_packet_and_run_after_transport_mock_session() {
-        // Test oversized TPKT/FastPath rejection directly.
-        let oversized_tpkt = [0x03u8, 0x00, 0x00, 0x02]; // length = 2 < 4
+        let oversized_tpkt = [0x03u8, 0x00, 0x00, 0x02];
         let mut cursor = std::io::Cursor::new(oversized_tpkt);
         assert!(read_pdu(&mut cursor).await.is_err());
 
-        let mut cursor2 = std::io::Cursor::new([0x00u8, 0x01]); // length 1 < 2
+        let mut cursor2 = std::io::Cursor::new([0x00u8, 0x01]);
         assert!(read_pdu(&mut cursor2).await.is_err());
 
-        // Full in-process mock RDP server over an in-memory duplex stream (simulating post-TLS transport).
         let (srv_stream, cli_stream) = tokio::io::duplex(64 * 1024);
         let (srv_r, mut srv_w) = tokio::io::split(srv_stream);
         let (cli_r, cli_w) = tokio::io::split(cli_stream);
 
         let srv = tokio::spawn(async move {
             let mut srv_r = BufReader::new(srv_r);
-            // MCS Connect-Initial
             let _ = read_pdu(&mut srv_r).await.unwrap();
-            let mut sc_blocks = Vec::new();
-            push_gcc_block(
-                &mut sc_blocks,
-                SC_CORE,
-                &[0x04, 0x00, 0x08, 0x00, 0x01, 0x00, 0x00, 0x00],
-            );
-            push_gcc_block(&mut sc_blocks, SC_SECURITY, &[0, 0, 0, 0, 0, 0, 0, 0]);
-            push_gcc_block(&mut sc_blocks, SC_NET, &[0xEB, 0x03, 0x00, 0x00]); // 1003
-            let mut gcc = Vec::from(
-                &b"\x00\x05\x00\x14\x7c\x00\x01\x10\x14\x76\x0a\x01\x01\x00\x01\xc0\x00McDn"[..],
-            );
-            push_per_len(&mut gcc, sc_blocks.len());
-            gcc.extend_from_slice(&sc_blocks);
-            let mut mcs_body = Vec::new();
-            mcs_body.extend_from_slice(&[0x0A, 0x01, 0x00]);
-            mcs_body.extend_from_slice(&ber_integer(0));
-            mcs_body.extend_from_slice(&ber_domain_params([34, 2, 0, 1, 0, 1, 65535, 2]));
-            mcs_body.extend_from_slice(&ber_octet_string(&gcc));
-            let mut mcs_resp = Vec::new();
-            mcs_resp.extend_from_slice(&MCS_CONNECT_RESPONSE_TAG.to_be_bytes());
-            ber_push_len(&mut mcs_resp, mcs_body.len());
-            mcs_resp.extend_from_slice(&mcs_body);
             srv_w
-                .write_all(&wrap_x224_data(&mcs_resp).unwrap())
+                .write_all(&build_mcs_connect_response(1003, &[]))
                 .await
                 .unwrap();
 
-            // Erect Domain + Attach User
             let _ = read_pdu(&mut srv_r).await.unwrap();
             let _ = read_pdu(&mut srv_r).await.unwrap();
             srv_w
@@ -2491,7 +3289,6 @@ mod tests {
                 .await
                 .unwrap();
 
-            // Channel Join user (1006) & io_channel (1003)
             for chan in [1006u16, 1003u16] {
                 let _ = read_pdu(&mut srv_r).await.unwrap();
                 let mut cfm = vec![MCS_CHANNEL_JOIN_CFM, 0x00, 0x00, 0x05];
@@ -2503,59 +3300,36 @@ mod tests {
                     .unwrap();
             }
 
-            // Client Info PDU
             let _ = read_pdu(&mut srv_r).await.unwrap();
-
-            // Send Demand Active PDU (share_id = 0x0001_0001)
-            let mut da = Vec::new();
-            da.extend_from_slice(&26u16.to_le_bytes());
-            da.extend_from_slice(&(PDUTYPE_DEMANDACTIVEPDU | 0x0010).to_le_bytes());
-            da.extend_from_slice(&1002u16.to_le_bytes());
-            da.extend_from_slice(&0x0001_0001u32.to_le_bytes());
-            da.extend_from_slice(&4u16.to_le_bytes()); // sourceDescLen
-            da.extend_from_slice(&4u16.to_le_bytes()); // combinedCapsLen
-            da.extend_from_slice(b"RDP\0");
-            da.extend_from_slice(&0u16.to_le_bytes()); // numCaps
-            da.extend_from_slice(&0u16.to_le_bytes()); // pad
-            da.extend_from_slice(&0u32.to_le_bytes()); // sessionId
-            let mut ind = vec![MCS_SEND_DATA_IND, 0x00, 0x00, 0x03, 0xEB, 0x70];
-            push_per_len(&mut ind, da.len());
-            ind.extend_from_slice(&da);
-            srv_w
-                .write_all(&wrap_x224_data(&ind).unwrap())
-                .await
-                .unwrap();
-
-            // Read Confirm Active + Sync + Cooperate + ReqCtrl + FontList (5 PDUs)
+            let da = build_demand_active_pdu(26, 0x0001_0001);
+            srv_w.write_all(&wrap_mcs_send_data_ind(&da)).await.unwrap();
             for _ in 0..5 {
                 let _ = read_pdu(&mut srv_r).await.unwrap();
             }
 
-            // Send a Fast-Path Bitmap Update (1x1 pixel at (0,0) = BGR [0xAA, 0xBB, 0xCC])
             let mut bmp = Vec::new();
             bmp.extend_from_slice(&UPDATETYPE_BITMAP.to_le_bytes());
-            bmp.extend_from_slice(&1u16.to_le_bytes()); // 1 rect
-            bmp.extend_from_slice(&0u16.to_le_bytes()); // left
-            bmp.extend_from_slice(&0u16.to_le_bytes()); // top
-            bmp.extend_from_slice(&0u16.to_le_bytes()); // right
-            bmp.extend_from_slice(&0u16.to_le_bytes()); // bottom
-            bmp.extend_from_slice(&1u16.to_le_bytes()); // w
-            bmp.extend_from_slice(&1u16.to_le_bytes()); // h
-            bmp.extend_from_slice(&24u16.to_le_bytes()); // bpp
-            bmp.extend_from_slice(&0u16.to_le_bytes()); // flags
-            bmp.extend_from_slice(&3u16.to_le_bytes()); // len
+            bmp.extend_from_slice(&1u16.to_le_bytes());
+            bmp.extend_from_slice(&0u16.to_le_bytes());
+            bmp.extend_from_slice(&0u16.to_le_bytes());
+            bmp.extend_from_slice(&0u16.to_le_bytes());
+            bmp.extend_from_slice(&0u16.to_le_bytes());
+            bmp.extend_from_slice(&1u16.to_le_bytes());
+            bmp.extend_from_slice(&1u16.to_le_bytes());
+            bmp.extend_from_slice(&24u16.to_le_bytes());
+            bmp.extend_from_slice(&0u16.to_le_bytes());
+            bmp.extend_from_slice(&3u16.to_le_bytes());
             bmp.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
 
             let mut fp = Vec::new();
-            fp.push(0x00); // Fast-Path Output header
+            fp.push(0x00);
             let total = 2 + 1 + 2 + bmp.len();
             fp.push(total as u8);
-            fp.push(FASTPATH_UPDATETYPE_BITMAP); // frag=0, comp=0
+            fp.push(FASTPATH_UPDATETYPE_BITMAP);
             fp.extend_from_slice(&(bmp.len() as u16).to_le_bytes());
             fp.extend_from_slice(&bmp);
             srv_w.write_all(&fp).await.unwrap();
 
-            // Read Fast-Path Scancode input from client
             let mut inp = [0u8; 4];
             srv_r.read_exact(&mut inp).await.unwrap();
             assert_eq!(inp, [0x04, 4, 0x00, 0x1E]);
@@ -2570,6 +3344,7 @@ mod tests {
             password: Some(Zeroizing::new("secret".into())),
             width: 8,
             height: 8,
+            dynamic_resize: false,
             ..Default::default()
         };
         let fb = Arc::new(Mutex::new(Framebuffer::new(8, 8).unwrap()));
@@ -2627,67 +3402,119 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_session_refuses_plaintext_rdp_downgrade_and_missing_neg_tail() {
-        for send_neg_rsp in [true, false] {
+    async fn run_session_refuses_plaintext_rdp_downgrade_and_honors_security_mode() {
+        for (mode, expected_req) in [
+            (RdpSecurityMode::Auto, PROTOCOL_HYBRID | PROTOCOL_SSL),
+            (RdpSecurityMode::NlaOnly, PROTOCOL_HYBRID),
+            (RdpSecurityMode::TlsOnly, PROTOCOL_SSL),
+        ] {
+            for send_neg_rsp in [true, false] {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let srv = tokio::spawn(async move {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let pdu = read_pdu(&mut sock).await.unwrap();
+                    let IncomingPdu::Tpkt(cr) = pdu else {
+                        panic!("expected TPKT CR");
+                    };
+                    let neg_req = &cr[cr.len() - 8..];
+                    assert_eq!(neg_req[0], TYPE_RDP_NEG_REQ);
+                    let requested =
+                        u32::from_le_bytes([neg_req[4], neg_req[5], neg_req[6], neg_req[7]]);
+                    assert_eq!(requested, expected_req);
+
+                    let cc = if send_neg_rsp {
+                        wrap_tpkt(&[
+                            14,
+                            0xD0,
+                            0x00,
+                            0x00,
+                            0x12,
+                            0x34,
+                            0x00,
+                            TYPE_RDP_NEG_RSP,
+                            0x00,
+                            0x08,
+                            0x00,
+                            0x00,
+                            0x00,
+                            0x00,
+                            0x00,
+                        ])
+                        .unwrap()
+                    } else {
+                        wrap_tpkt(&[6, 0xD0, 0x00, 0x00, 0x12, 0x34, 0x00]).unwrap()
+                    };
+                    sock.write_all(&cc).await.unwrap();
+                });
+
+                let cfg = RemoteDesktopConfig {
+                    protocol: RemoteDesktopProtocol::Rdp,
+                    host: "127.0.0.1".into(),
+                    port,
+                    password: Some(Zeroizing::new("secret".into())),
+                    security_mode: mode,
+                    ..Default::default()
+                };
+                let (_session, mut ev_rx) = RemoteDesktopSession::connect(cfg).unwrap();
+                let ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    ev,
+                    RemoteDesktopEvent::Disconnected(DisconnectReason::NegotiationFailed(
+                        "Server refused TLS encryption; plaintext RDP is not allowed.".into()
+                    ))
+                );
+                srv.await.unwrap();
+            }
+        }
+
+        // NlaOnly rejects server choosing SSL-only
+        {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let srv = tokio::spawn(async move {
                 let (mut sock, _) = listener.accept().await.unwrap();
-                let pdu = read_pdu(&mut sock).await.unwrap();
-                let IncomingPdu::Tpkt(cr) = pdu else {
-                    panic!("expected TPKT CR");
-                };
-                // Verify client requested PROTOCOL_SSL ONLY (no PROTOCOL_RDP fallback).
-                let neg_req = &cr[cr.len() - 8..];
-                assert_eq!(neg_req[0], TYPE_RDP_NEG_REQ);
-                let requested =
-                    u32::from_le_bytes([neg_req[4], neg_req[5], neg_req[6], neg_req[7]]);
-                assert_eq!(requested, PROTOCOL_SSL);
-
-                let cc = if send_neg_rsp {
-                    wrap_tpkt(&[
-                        14,
-                        0xD0,
-                        0x00,
-                        0x00,
-                        0x12,
-                        0x34,
-                        0x00,
-                        TYPE_RDP_NEG_RSP,
-                        0x00,
-                        0x08,
-                        0x00,
-                        0x00,
-                        0x00,
-                        0x00,
-                        0x00,
-                    ])
-                    .unwrap()
-                } else {
-                    // Omit RDP_NEG_RSP tail entirely.
-                    wrap_tpkt(&[6, 0xD0, 0x00, 0x00, 0x12, 0x34, 0x00]).unwrap()
-                };
+                let _ = read_pdu(&mut sock).await.unwrap();
+                let cc = wrap_tpkt(&[
+                    14,
+                    0xD0,
+                    0x00,
+                    0x00,
+                    0x12,
+                    0x34,
+                    0x00,
+                    TYPE_RDP_NEG_RSP,
+                    0x00,
+                    0x08,
+                    0x00,
+                    0x01,
+                    0x00,
+                    0x00,
+                    0x00,
+                ])
+                .unwrap();
                 sock.write_all(&cc).await.unwrap();
             });
-
             let cfg = RemoteDesktopConfig {
                 protocol: RemoteDesktopProtocol::Rdp,
                 host: "127.0.0.1".into(),
                 port,
-                password: Some(Zeroizing::new("secret".into())),
+                security_mode: RdpSecurityMode::NlaOnly,
                 ..Default::default()
             };
-            let (_session, mut ev_rx) = RemoteDesktopSession::connect(cfg).unwrap();
+            let (_s, mut ev_rx) = RemoteDesktopSession::connect(cfg).unwrap();
             let ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(
+            assert!(matches!(
                 ev,
-                RemoteDesktopEvent::Disconnected(DisconnectReason::NegotiationFailed(
-                    "Server refused TLS encryption; plaintext RDP is not allowed.".into()
-                ))
-            );
+                RemoteDesktopEvent::Disconnected(DisconnectReason::NegotiationFailed(ref m))
+                    if m.contains("CredSSP/NLA")
+            ));
             srv.await.unwrap();
         }
 
@@ -2720,23 +3547,20 @@ mod tests {
     fn apply_bitmap_update_rejects_hostile_20byte_rect_and_enforces_pixel_budget() {
         let fb = Arc::new(Mutex::new(Framebuffer::new(16, 16).unwrap()));
 
-        // 20-byte hostile TS_BITMAP_DATA: count=1, left=0, top=0, right=65535, bottom=65535,
-        // width=65535, height=65535, len=0. Must return Err cleanly with zero panic / OOM.
         let mut hostile = Vec::with_capacity(20);
-        hostile.extend_from_slice(&1u16.to_le_bytes()); // count
-        hostile.extend_from_slice(&0u16.to_le_bytes()); // left
-        hostile.extend_from_slice(&0u16.to_le_bytes()); // top
-        hostile.extend_from_slice(&65535u16.to_le_bytes()); // right
-        hostile.extend_from_slice(&65535u16.to_le_bytes()); // bottom
-        hostile.extend_from_slice(&65535u16.to_le_bytes()); // width
-        hostile.extend_from_slice(&65535u16.to_le_bytes()); // height
-        hostile.extend_from_slice(&24u16.to_le_bytes()); // bpp
-        hostile.extend_from_slice(&0u16.to_le_bytes()); // flags
-        hostile.extend_from_slice(&0u16.to_le_bytes()); // length
+        hostile.extend_from_slice(&1u16.to_le_bytes());
+        hostile.extend_from_slice(&0u16.to_le_bytes());
+        hostile.extend_from_slice(&0u16.to_le_bytes());
+        hostile.extend_from_slice(&65535u16.to_le_bytes());
+        hostile.extend_from_slice(&65535u16.to_le_bytes());
+        hostile.extend_from_slice(&65535u16.to_le_bytes());
+        hostile.extend_from_slice(&65535u16.to_le_bytes());
+        hostile.extend_from_slice(&24u16.to_le_bytes());
+        hostile.extend_from_slice(&0u16.to_le_bytes());
+        hostile.extend_from_slice(&0u16.to_le_bytes());
         assert_eq!(hostile.len(), 20);
         assert!(apply_bitmap_update(&hostile, &fb).is_err());
 
-        // Small rect (left=0, right=1, top=0, bottom=1) with width=65535, height=65535 must also fail before allocating.
         let mut hostile2 = Vec::new();
         hostile2.extend_from_slice(&1u16.to_le_bytes());
         hostile2.extend_from_slice(&0u16.to_le_bytes());
@@ -2750,7 +3574,6 @@ mod tests {
         hostile2.extend_from_slice(&0u16.to_le_bytes());
         assert!(apply_bitmap_update(&hostile2, &fb).is_err());
 
-        // Multi-rect cumulative pixel budget (> 2 * MAX_FB_PIXELS): 3 rects of 4096x2048 each.
         let big_fb = Arc::new(Mutex::new(Framebuffer::new(4096, 2048).unwrap()));
         let mut multi = Vec::new();
         multi.extend_from_slice(&3u16.to_le_bytes());
@@ -2774,7 +3597,6 @@ mod tests {
     fn fastpath_rejects_mppc_compression_and_attach_user_rejects_overflow() {
         let fb = Arc::new(Mutex::new(Framebuffer::new(8, 8).unwrap()));
         let (ev_tx, _ev_rx) = mpsc::channel(4);
-        // header byte with FASTPATH_OUTPUT_COMPRESSION_USED (bit 1 of compression = 0x80)
         let fp_payload = [
             0x80 | FASTPATH_UPDATETYPE_BITMAP,
             0x00,
@@ -2786,7 +3608,6 @@ mod tests {
         let err = handle_fastpath_payload(&fp_payload, &fb, &ev_tx).unwrap_err();
         assert!(err.to_string().contains("MPPC"), "{err}");
 
-        // MCS AttachUserConfirm with user_id offset = u16::MAX must error cleanly, not overflow.
         let tpkt = [0x02, 0xF0, 0x80, MCS_ATTACH_USER_CFM, 0x00, 0xFF, 0xFF];
         assert!(decode_mcs_attach_user_confirm(&tpkt).is_err());
     }
@@ -2800,24 +3621,8 @@ mod tests {
         let srv = tokio::spawn(async move {
             let mut srv_r = BufReader::new(srv_r);
             let _ = read_pdu(&mut srv_r).await.unwrap();
-            let mut sc_blocks = Vec::new();
-            push_gcc_block(&mut sc_blocks, SC_NET, &[0xEB, 0x03, 0x00, 0x00]);
-            let mut gcc = Vec::from(
-                &b"\x00\x05\x00\x14\x7c\x00\x01\x10\x14\x76\x0a\x01\x01\x00\x01\xc0\x00McDn"[..],
-            );
-            push_per_len(&mut gcc, sc_blocks.len());
-            gcc.extend_from_slice(&sc_blocks);
-            let mut mcs_body = Vec::new();
-            mcs_body.extend_from_slice(&[0x0A, 0x01, 0x00]);
-            mcs_body.extend_from_slice(&ber_integer(0));
-            mcs_body.extend_from_slice(&ber_domain_params([34, 2, 0, 1, 0, 1, 65535, 2]));
-            mcs_body.extend_from_slice(&ber_octet_string(&gcc));
-            let mut mcs_resp = Vec::new();
-            mcs_resp.extend_from_slice(&MCS_CONNECT_RESPONSE_TAG.to_be_bytes());
-            ber_push_len(&mut mcs_resp, mcs_body.len());
-            mcs_resp.extend_from_slice(&mcs_body);
             srv_w
-                .write_all(&wrap_x224_data(&mcs_resp).unwrap())
+                .write_all(&build_mcs_connect_response(1003, &[]))
                 .await
                 .unwrap();
 
@@ -2837,14 +3642,10 @@ mod tests {
                     .await
                     .unwrap();
             }
-            let _ = read_pdu(&mut srv_r).await.unwrap(); // Client Info
+            let _ = read_pdu(&mut srv_r).await.unwrap();
 
-            // Flood > MAX_HANDSHAKE_PDUS licensing PDUs without sending Demand Active.
-            let lic = [0x80u8, 0x00, 0x00, 0x00]; // SEC_LICENSE_PKT
-            let mut ind = vec![MCS_SEND_DATA_IND, 0x00, 0x00, 0x03, 0xEB, 0x70];
-            push_per_len(&mut ind, lic.len());
-            ind.extend_from_slice(&lic);
-            let pkt = wrap_x224_data(&ind).unwrap();
+            let lic = [0x80u8, 0x00, 0x00, 0x00];
+            let pkt = wrap_mcs_send_data_ind(&lic);
             for _ in 0..=MAX_HANDSHAKE_PDUS {
                 if srv_w.write_all(&pkt).await.is_err() {
                     break;
@@ -2859,6 +3660,7 @@ mod tests {
             RemoteDesktopConfig {
                 width: 8,
                 height: 8,
+                dynamic_resize: false,
                 ..Default::default()
             },
             true,
@@ -2915,7 +3717,6 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        // Proves IPv6 TCP connection succeeded and reached X.224 TLS downgrade check.
         assert_eq!(
             ev,
             RemoteDesktopEvent::Disconnected(DisconnectReason::NegotiationFailed(
@@ -2923,32 +3724,6 @@ mod tests {
             ))
         );
         let _ = srv.await;
-    }
-
-    fn build_demand_active_pdu(total_len: usize, share_id: u32) -> Vec<u8> {
-        assert!(total_len >= 26);
-        let mut da = Vec::with_capacity(total_len);
-        da.extend_from_slice(&(total_len as u16).to_le_bytes());
-        da.extend_from_slice(&(PDUTYPE_DEMANDACTIVEPDU | 0x0010).to_le_bytes());
-        da.extend_from_slice(&1002u16.to_le_bytes());
-        da.extend_from_slice(&share_id.to_le_bytes());
-        da.extend_from_slice(&4u16.to_le_bytes()); // sourceDescLen
-        let caps_payload_len = total_len - 26;
-        da.extend_from_slice(&((4 + caps_payload_len) as u16).to_le_bytes()); // combinedCapsLen
-        da.extend_from_slice(b"RDP\0");
-        da.extend_from_slice(&0u16.to_le_bytes()); // numCaps
-        da.extend_from_slice(&0u16.to_le_bytes()); // pad
-        da.resize(total_len - 4, 0);
-        da.extend_from_slice(&0u32.to_le_bytes()); // sessionId
-        assert_eq!(da.len(), total_len);
-        da
-    }
-
-    fn wrap_mcs_send_data_ind(payload: &[u8]) -> Vec<u8> {
-        let mut ind = vec![MCS_SEND_DATA_IND, 0x00, 0x00, 0x03, 0xEB, 0x70];
-        push_per_len(&mut ind, payload.len());
-        ind.extend_from_slice(payload);
-        wrap_x224_data(&ind).unwrap()
     }
 
     #[test]
@@ -2959,7 +3734,6 @@ mod tests {
             assert_eq!(parse_demand_active_share_id(&da), Some(0xDEAD_BEEF));
             assert!(!is_license_pdu(&da));
         }
-        // A real licensing PDU has flagsHi == 0 (body[2] == 0 && body[3] == 0).
         let lic = [0x80u8, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06];
         assert_eq!(parse_demand_active_share_id(&lic), None);
         assert!(is_license_pdu(&lic));
@@ -2976,27 +3750,10 @@ mod tests {
                 let srv = tokio::spawn(async move {
                     let mut srv_r = BufReader::new(srv_r);
                     let _ = read_pdu(&mut srv_r).await.unwrap();
-                    let mut sc_blocks = Vec::new();
-                    push_gcc_block(&mut sc_blocks, SC_NET, &[0xEB, 0x03, 0x00, 0x00]);
-                    let mut gcc = Vec::from(
-                        &b"\x00\x05\x00\x14\x7c\x00\x01\x10\x14\x76\x0a\x01\x01\x00\x01\xc0\x00McDn"[..],
-                    );
-                    push_per_len(&mut gcc, sc_blocks.len());
-                    gcc.extend_from_slice(&sc_blocks);
-                    let mut mcs_body = Vec::new();
-                    mcs_body.extend_from_slice(&[0x0A, 0x01, 0x00]);
-                    mcs_body.extend_from_slice(&ber_integer(0));
-                    mcs_body.extend_from_slice(&ber_domain_params([34, 2, 0, 1, 0, 1, 65535, 2]));
-                    mcs_body.extend_from_slice(&ber_octet_string(&gcc));
-                    let mut mcs_resp = Vec::new();
-                    mcs_resp.extend_from_slice(&MCS_CONNECT_RESPONSE_TAG.to_be_bytes());
-                    ber_push_len(&mut mcs_resp, mcs_body.len());
-                    mcs_resp.extend_from_slice(&mcs_body);
                     srv_w
-                        .write_all(&wrap_x224_data(&mcs_resp).unwrap())
+                        .write_all(&build_mcs_connect_response(1003, &[]))
                         .await
                         .unwrap();
-
                     let _ = read_pdu(&mut srv_r).await.unwrap();
                     let _ = read_pdu(&mut srv_r).await.unwrap();
                     srv_w
@@ -3015,10 +3772,8 @@ mod tests {
                             .await
                             .unwrap();
                     }
-                    let _ = read_pdu(&mut srv_r).await.unwrap(); // Client Info
+                    let _ = read_pdu(&mut srv_r).await.unwrap();
 
-                    // Send a real licensing PDU (SEC_LICENSE_PKT with flagsHi == 0), then a
-                    // DemandActivePDU whose totalLength has bit 7 set (160 or 400).
                     let lic = [0x80u8, 0x00, 0x00, 0x00, 0xFF, 0x03, 0x10, 0x00];
                     srv_w
                         .write_all(&wrap_mcs_send_data_ind(&lic))
@@ -3027,7 +3782,6 @@ mod tests {
                     let da = build_demand_active_pdu(total_len, 0x0001_0007);
                     srv_w.write_all(&wrap_mcs_send_data_ind(&da)).await.unwrap();
 
-                    // Read Confirm Active + Sync + Cooperate + ReqCtrl + FontList (5 PDUs)
                     for _ in 0..5 {
                         let _ = read_pdu(&mut srv_r).await.unwrap();
                     }
@@ -3041,6 +3795,7 @@ mod tests {
                         RemoteDesktopConfig {
                             width: 8,
                             height: 8,
+                            dynamic_resize: false,
                             ..Default::default()
                         },
                         true,
@@ -3083,27 +3838,10 @@ mod tests {
             let srv = tokio::spawn(async move {
                 let mut srv_r = BufReader::new(srv_r);
                 let _ = read_pdu(&mut srv_r).await.unwrap();
-                let mut sc_blocks = Vec::new();
-                push_gcc_block(&mut sc_blocks, SC_NET, &[0xEB, 0x03, 0x00, 0x00]);
-                let mut gcc = Vec::from(
-                    &b"\x00\x05\x00\x14\x7c\x00\x01\x10\x14\x76\x0a\x01\x01\x00\x01\xc0\x00McDn"[..],
-                );
-                push_per_len(&mut gcc, sc_blocks.len());
-                gcc.extend_from_slice(&sc_blocks);
-                let mut mcs_body = Vec::new();
-                mcs_body.extend_from_slice(&[0x0A, 0x01, 0x00]);
-                mcs_body.extend_from_slice(&ber_integer(0));
-                mcs_body.extend_from_slice(&ber_domain_params([34, 2, 0, 1, 0, 1, 65535, 2]));
-                mcs_body.extend_from_slice(&ber_octet_string(&gcc));
-                let mut mcs_resp = Vec::new();
-                mcs_resp.extend_from_slice(&MCS_CONNECT_RESPONSE_TAG.to_be_bytes());
-                ber_push_len(&mut mcs_resp, mcs_body.len());
-                mcs_resp.extend_from_slice(&mcs_body);
                 srv_w
-                    .write_all(&wrap_x224_data(&mcs_resp).unwrap())
+                    .write_all(&build_mcs_connect_response(1003, &[]))
                     .await
                     .unwrap();
-
                 let _ = read_pdu(&mut srv_r).await.unwrap();
                 let _ = read_pdu(&mut srv_r).await.unwrap();
                 srv_w
@@ -3127,10 +3865,6 @@ mod tests {
                     let _ = read_pdu(&mut srv_r).await.unwrap();
                 }
 
-                // Read 3 Fast-Path mouse packets (9 bytes each):
-                // 1. Left button down at (10, 20)
-                // 2. Left button up emitted when SetViewOnly(true) arrives
-                // 3. Left button down again after SetViewOnly(false) (must have PTRFLAGS_DOWN!)
                 let mut pkts = Vec::new();
                 for _ in 0..3 {
                     let mut buf = [0u8; 9];
@@ -3148,6 +3882,7 @@ mod tests {
                     RemoteDesktopConfig {
                         width: 64,
                         height: 64,
+                        dynamic_resize: false,
                         ..Default::default()
                     },
                     true,
@@ -3206,6 +3941,620 @@ mod tests {
             let _ = tokio::time::timeout(Duration::from_secs(2), cli_task).await;
         })
         .await
-        .expect("g4_rdp_set_view_only test timed out");
+        .expect("g4 test timed out");
+    }
+
+    #[tokio::test]
+    async fn end_to_end_cliprdr_display_control_and_deactivation_reactivation() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (srv_stream, cli_stream) = tokio::io::duplex(128 * 1024);
+            let (srv_r, mut srv_w) = tokio::io::split(srv_stream);
+            let (cli_r, cli_w) = tokio::io::split(cli_stream);
+
+            const CLIP_CHAN: u16 = 1004;
+            const DVC_CHAN: u16 = 1005;
+
+            let srv = tokio::spawn(async move {
+                let mut srv_r = BufReader::new(srv_r);
+
+                // 1. Verify MCS Connect-Initial carries PROTOCOL_HYBRID in CS_CORE[208..212]
+                //    and requests cliprdr\0 + drdynvc\0 in CS_NET.
+                let IncomingPdu::Tpkt(ci) = read_pdu(&mut srv_r).await.unwrap() else {
+                    panic!("expected Connect-Initial");
+                };
+                let cs_core_hdr = [0x01u8, 0xC0, 216, 0x00];
+                let core_pos = ci.windows(4).position(|w| w == cs_core_hdr).unwrap();
+                let sel_proto = u32::from_le_bytes([
+                    ci[core_pos + 4 + 208],
+                    ci[core_pos + 4 + 209],
+                    ci[core_pos + 4 + 210],
+                    ci[core_pos + 4 + 211],
+                ]);
+                assert_eq!(sel_proto, PROTOCOL_HYBRID);
+                assert!(ci.windows(8).any(|w| w == CLIPRDR_CHANNEL_NAME));
+                assert!(ci.windows(8).any(|w| w == DRDYNVC_CHANNEL_NAME));
+
+                srv_w
+                    .write_all(&build_mcs_connect_response(1003, &[CLIP_CHAN, DVC_CHAN]))
+                    .await
+                    .unwrap();
+
+                // Erect Domain + Attach User
+                let _ = read_pdu(&mut srv_r).await.unwrap();
+                let _ = read_pdu(&mut srv_r).await.unwrap();
+                srv_w
+                    .write_all(&wrap_x224_data(&[MCS_ATTACH_USER_CFM, 0x00, 0x00, 0x05]).unwrap())
+                    .await
+                    .unwrap();
+
+                // Join user(1006), io(1003), cliprdr(1004), drdynvc(1005)
+                for chan in [1006u16, 1003, CLIP_CHAN, DVC_CHAN] {
+                    let _ = read_pdu(&mut srv_r).await.unwrap();
+                    let mut cfm = vec![MCS_CHANNEL_JOIN_CFM, 0x00, 0x00, 0x05];
+                    cfm.extend_from_slice(&chan.to_be_bytes());
+                    cfm.extend_from_slice(&chan.to_be_bytes());
+                    srv_w
+                        .write_all(&wrap_x224_data(&cfm).unwrap())
+                        .await
+                        .unwrap();
+                }
+
+                // Client Info PDU: verify INFO_AUTOLOGON (0x0008) is NOT set under Hybrid NLA!
+                let IncomingPdu::Tpkt(info_tpkt) = read_pdu(&mut srv_r).await.unwrap() else {
+                    panic!("expected Client Info");
+                };
+                let (info_chan, info_body) = decode_client_mcs_send_data_req(&info_tpkt);
+                assert_eq!(info_chan, 1003);
+                let info_flags =
+                    u32::from_le_bytes([info_body[8], info_body[9], info_body[10], info_body[11]]);
+                assert_eq!(
+                    info_flags & 0x0000_0008,
+                    0,
+                    "INFO_AUTOLOGON must be clear for Hybrid"
+                );
+
+                // Initial Demand Active (800x600)
+                let da1 = build_demand_active_with_bitmap_size(0x0001_0001, 800, 600);
+                srv_w
+                    .write_all(&wrap_mcs_send_data_ind(&da1))
+                    .await
+                    .unwrap();
+                for _ in 0..5 {
+                    let _ = read_pdu(&mut srv_r).await.unwrap();
+                }
+
+                // 2. CLIPRDR handshake + server -> client text
+                let mon_ready = cliprdr::chunk_svc_pdu(&[1, 0, 0, 0, 0, 0, 0, 0], 0)
+                    .pop()
+                    .unwrap();
+                srv_w
+                    .write_all(&wrap_mcs_send_data_ind_on(CLIP_CHAN, &mon_ready))
+                    .await
+                    .unwrap();
+                // Client replies CB_CLIP_CAPS + empty CB_FORMAT_LIST
+                for _ in 0..2 {
+                    let IncomingPdu::Tpkt(t) = read_pdu(&mut srv_r).await.unwrap() else {
+                        panic!("expected cliprdr handshake PDU");
+                    };
+                    let (ch, _) = decode_client_mcs_send_data_req(&t);
+                    assert_eq!(ch, CLIP_CHAN);
+                }
+
+                // Server announces CF_UNICODETEXT
+                let mut fmt_list = vec![2, 0, 0, 0, 36, 0, 0, 0];
+                fmt_list.extend_from_slice(&13u32.to_le_bytes());
+                fmt_list.extend_from_slice(&[0u8; 32]);
+                let svc_fl = cliprdr::chunk_svc_pdu(&fmt_list, 0).pop().unwrap();
+                srv_w
+                    .write_all(&wrap_mcs_send_data_ind_on(CLIP_CHAN, &svc_fl))
+                    .await
+                    .unwrap();
+                // Client sends CB_FORMAT_LIST_RESPONSE + CB_FORMAT_DATA_REQUEST
+                for _ in 0..2 {
+                    let _ = read_pdu(&mut srv_r).await.unwrap();
+                }
+                // Server replies with "hi from rdp" in UTF-16LE
+                let mut txt: Vec<u8> = "hi from rdp\0"
+                    .encode_utf16()
+                    .flat_map(u16::to_le_bytes)
+                    .collect();
+                let mut resp = Vec::new();
+                resp.extend_from_slice(&5u16.to_le_bytes()); // CB_FORMAT_DATA_RESPONSE
+                resp.extend_from_slice(&1u16.to_le_bytes()); // CB_RESPONSE_OK
+                resp.extend_from_slice(&(txt.len() as u32).to_le_bytes());
+                resp.append(&mut txt);
+                let svc_resp = cliprdr::chunk_svc_pdu(&resp, 0).pop().unwrap();
+                srv_w
+                    .write_all(&wrap_mcs_send_data_ind_on(CLIP_CHAN, &svc_resp))
+                    .await
+                    .unwrap();
+
+                // 3. DisplayControl DVC negotiation
+                let dvc_caps = cliprdr::chunk_svc_pdu(&[0x50, 0x00, 0x02, 0x00], 0)
+                    .pop()
+                    .unwrap();
+                srv_w
+                    .write_all(&wrap_mcs_send_data_ind_on(DVC_CHAN, &dvc_caps))
+                    .await
+                    .unwrap();
+                let _ = read_pdu(&mut srv_r).await.unwrap(); // client caps rsp
+
+                let mut dvc_create = vec![0x10u8, 1]; // CREATE, chan 1
+                dvc_create.extend_from_slice(display_control::DISPLAY_CONTROL_DVC_NAME.as_bytes());
+                dvc_create.push(0);
+                let svc_create = cliprdr::chunk_svc_pdu(&dvc_create, 0).pop().unwrap();
+                srv_w
+                    .write_all(&wrap_mcs_send_data_ind_on(DVC_CHAN, &svc_create))
+                    .await
+                    .unwrap();
+                let _ = read_pdu(&mut srv_r).await.unwrap(); // client create rsp
+
+                let mut disp_caps = vec![0x30u8, 1]; // DYNVC_DATA, chan 1
+                disp_caps.extend_from_slice(&5u32.to_le_bytes()); // DISPLAYCONTROL_PDU_TYPE_CAPS
+                disp_caps.extend_from_slice(&20u32.to_le_bytes());
+                disp_caps.extend_from_slice(&1u32.to_le_bytes());
+                disp_caps.extend_from_slice(&3840u32.to_le_bytes());
+                disp_caps.extend_from_slice(&2160u32.to_le_bytes());
+                let svc_dc = cliprdr::chunk_svc_pdu(&disp_caps, 0).pop().unwrap();
+                srv_w
+                    .write_all(&wrap_mcs_send_data_ind_on(DVC_CHAN, &svc_dc))
+                    .await
+                    .unwrap();
+
+                // 4. Read client's DISPLAYCONTROL_MONITOR_LAYOUT_PDU for RequestResize(1441, 900)
+                let IncomingPdu::Tpkt(layout_tpkt) = read_pdu(&mut srv_r).await.unwrap() else {
+                    panic!("expected Monitor Layout PDU");
+                };
+                let (lchan, lbody) = decode_client_mcs_send_data_req(&layout_tpkt);
+                assert_eq!(lchan, DVC_CHAN);
+                // 8-byte SVC hdr + 2-byte DVC DATA hdr + 28-byte offset to Width
+                let req_w = u32::from_le_bytes([lbody[38], lbody[39], lbody[40], lbody[41]]);
+                let req_h = u32::from_le_bytes([lbody[42], lbody[43], lbody[44], lbody[45]]);
+                assert_eq!((req_w, req_h), (1440, 900));
+
+                // 5. Server triggers Deactivation-Reactivation to 1440x900
+                let mut deact = Vec::new();
+                deact.extend_from_slice(&14u16.to_le_bytes());
+                deact.extend_from_slice(&(PDUTYPE_DEACTIVATEALLPDU | 0x0010).to_le_bytes());
+                deact.extend_from_slice(&1002u16.to_le_bytes());
+                deact.extend_from_slice(&0x0001_0001u32.to_le_bytes());
+                deact.extend_from_slice(&4u16.to_le_bytes());
+                deact.extend_from_slice(&[0u8; 2]);
+                srv_w
+                    .write_all(&wrap_mcs_send_data_ind(&deact))
+                    .await
+                    .unwrap();
+
+                let da2 = build_demand_active_with_bitmap_size(0x0001_0002, 1440, 900);
+                srv_w
+                    .write_all(&wrap_mcs_send_data_ind(&da2))
+                    .await
+                    .unwrap();
+                // Client re-sends 5 activation PDUs
+                for _ in 0..5 {
+                    let _ = read_pdu(&mut srv_r).await.unwrap();
+                }
+            });
+
+            let cfg = RemoteDesktopConfig {
+                protocol: RemoteDesktopProtocol::Rdp,
+                host: "127.0.0.1".into(),
+                port: 3389,
+                username: Some("alice".into()),
+                password: Some(Zeroizing::new("secret".into())),
+                width: 800,
+                height: 600,
+                clipboard_mode: RdpClipboardMode::Bidirectional,
+                dynamic_resize: true,
+                ..Default::default()
+            };
+            let fb = Arc::new(Mutex::new(Framebuffer::new(800, 600).unwrap()));
+            let (cmd_tx, cmd_rx) = mpsc::channel(16);
+            let (ev_tx, mut ev_rx) = mpsc::channel(16);
+            let fb_cli = Arc::clone(&fb);
+            let cli_task = tokio::spawn(async move {
+                run_after_transport_with_protocol(
+                    cfg,
+                    PROTOCOL_HYBRID,
+                    BufReader::new(cli_r),
+                    cli_w,
+                    fb_cli,
+                    cmd_rx,
+                    ev_tx,
+                )
+                .await
+            });
+
+            let mut got_clip = false;
+            let mut got_dvc_supported = false;
+            let mut got_resized = false;
+            while let Ok(Some(ev)) =
+                tokio::time::timeout(Duration::from_secs(3), ev_rx.recv()).await
+            {
+                match ev {
+                    RemoteDesktopEvent::ServerClipboard(t) => {
+                        assert_eq!(t, "hi from rdp");
+                        got_clip = true;
+                    }
+                    RemoteDesktopEvent::DynamicResizeSupported(true) => {
+                        got_dvc_supported = true;
+                        cmd_tx
+                            .send(RemoteDesktopCommand::RequestResize {
+                                width: 1441,
+                                height: 900,
+                            })
+                            .await
+                            .unwrap();
+                    }
+                    RemoteDesktopEvent::Resized { width, height } => {
+                        assert_eq!((width, height), (1440, 900));
+                        let g = fb.lock().unwrap();
+                        assert_eq!((g.width(), g.height()), (1440, 900));
+                        got_resized = true;
+                        break;
+                    }
+                    RemoteDesktopEvent::Disconnected(r) => panic!("unexpected disconnect: {r:?}"),
+                    _ => {}
+                }
+            }
+            assert!(got_clip && got_dvc_supported && got_resized);
+            tokio::time::timeout(Duration::from_secs(2), srv)
+                .await
+                .unwrap()
+                .unwrap();
+            let _ = cmd_tx.send(RemoteDesktopCommand::Disconnect).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), cli_task).await;
+        })
+        .await
+        .expect("end_to_end test timed out");
+    }
+
+    #[tokio::test]
+    async fn deactivation_followed_by_clean_eof_reports_server_closed() {
+        let (srv_stream, cli_stream) = tokio::io::duplex(64 * 1024);
+        let (srv_r, mut srv_w) = tokio::io::split(srv_stream);
+        let (cli_r, cli_w) = tokio::io::split(cli_stream);
+
+        let srv = tokio::spawn(async move {
+            let mut srv_r = BufReader::new(srv_r);
+            let _ = read_pdu(&mut srv_r).await.unwrap();
+            srv_w
+                .write_all(&build_mcs_connect_response(1003, &[]))
+                .await
+                .unwrap();
+            let _ = read_pdu(&mut srv_r).await.unwrap();
+            let _ = read_pdu(&mut srv_r).await.unwrap();
+            srv_w
+                .write_all(&wrap_x224_data(&[MCS_ATTACH_USER_CFM, 0x00, 0x00, 0x05]).unwrap())
+                .await
+                .unwrap();
+            for chan in [1006u16, 1003u16] {
+                let _ = read_pdu(&mut srv_r).await.unwrap();
+                let mut cfm = vec![MCS_CHANNEL_JOIN_CFM, 0x00, 0x00, 0x05];
+                cfm.extend_from_slice(&chan.to_be_bytes());
+                cfm.extend_from_slice(&chan.to_be_bytes());
+                srv_w
+                    .write_all(&wrap_x224_data(&cfm).unwrap())
+                    .await
+                    .unwrap();
+            }
+            let _ = read_pdu(&mut srv_r).await.unwrap();
+            let da = build_demand_active_pdu(26, 0x0001_0001);
+            srv_w.write_all(&wrap_mcs_send_data_ind(&da)).await.unwrap();
+            for _ in 0..5 {
+                let _ = read_pdu(&mut srv_r).await.unwrap();
+            }
+            // Send Deactivate All then immediately drop socket (logoff)
+            let mut deact = Vec::new();
+            deact.extend_from_slice(&14u16.to_le_bytes());
+            deact.extend_from_slice(&(PDUTYPE_DEACTIVATEALLPDU | 0x0010).to_le_bytes());
+            deact.extend_from_slice(&1002u16.to_le_bytes());
+            deact.extend_from_slice(&0x0001_0001u32.to_le_bytes());
+            deact.extend_from_slice(&4u16.to_le_bytes());
+            deact.extend_from_slice(&[0u8; 2]);
+            srv_w
+                .write_all(&wrap_mcs_send_data_ind(&deact))
+                .await
+                .unwrap();
+            drop(srv_w);
+        });
+
+        let fb = Arc::new(Mutex::new(Framebuffer::new(64, 64).unwrap()));
+        let (_cmd_tx, cmd_rx) = mpsc::channel(8);
+        let (ev_tx, mut ev_rx) = mpsc::channel(8);
+        let cli_task = tokio::spawn(async move {
+            run_after_transport(
+                RemoteDesktopConfig {
+                    width: 64,
+                    height: 64,
+                    dynamic_resize: false,
+                    ..Default::default()
+                },
+                true,
+                BufReader::new(cli_r),
+                cli_w,
+                fb,
+                cmd_rx,
+                ev_tx,
+            )
+            .await
+        });
+
+        let _ = ev_rx.recv().await; // Connected
+        let ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(
+                ev,
+                RemoteDesktopEvent::Disconnected(DisconnectReason::ServerClosed(_))
+            ),
+            "expected ServerClosed, got {ev:?}"
+        );
+        let _ = srv.await;
+        let _ = cli_task.await;
+    }
+
+    #[test]
+    fn parse_x224_rejects_unrequested_protocol_hybrid_ex() {
+        let cc_hybrid_ex = [
+            0x06,
+            0xD0,
+            0x00,
+            0x00,
+            0x12,
+            0x34,
+            0x00,
+            TYPE_RDP_NEG_RSP,
+            0x00,
+            0x08,
+            0x00,
+            0x08,
+            0x00,
+            0x00,
+            0x00,
+        ];
+        let err = parse_x224_connection_confirm(&cc_hybrid_ex).unwrap_err();
+        assert!(err.to_string().contains("0x00000008"), "{err}");
+    }
+
+    #[test]
+    fn validate_svc_channel_id_rejects_zero_io_user_and_duplicates() {
+        assert!(validate_svc_channel_id(0, 1003, 1006, None).is_err());
+        assert!(validate_svc_channel_id(1003, 1003, 1006, None).is_err());
+        assert!(validate_svc_channel_id(1006, 1003, 1006, None).is_err());
+        assert!(validate_svc_channel_id(1004, 1003, 1006, Some(1004)).is_err());
+        assert_eq!(
+            validate_svc_channel_id(1004, 1003, 1006, None).unwrap(),
+            1004
+        );
+        assert_eq!(
+            validate_svc_channel_id(1005, 1003, 1006, Some(1004)).unwrap(),
+            1005
+        );
+    }
+
+    #[tokio::test]
+    async fn sc_net_colliding_channel_id_is_rejected_during_handshake() {
+        let (srv_stream, cli_stream) = tokio::io::duplex(64 * 1024);
+        let (srv_r, mut srv_w) = tokio::io::split(srv_stream);
+        let (cli_r, cli_w) = tokio::io::split(cli_stream);
+
+        let srv = tokio::spawn(async move {
+            let mut srv_r = BufReader::new(srv_r);
+            let _ = read_pdu(&mut srv_r).await.unwrap();
+            // Assign cliprdr == drdynvc == 1004 (collision!)
+            srv_w
+                .write_all(&build_mcs_connect_response(1003, &[1004, 1004]))
+                .await
+                .unwrap();
+            let _ = read_pdu(&mut srv_r).await.unwrap();
+            let _ = read_pdu(&mut srv_r).await.unwrap();
+            srv_w
+                .write_all(&wrap_x224_data(&[MCS_ATTACH_USER_CFM, 0x00, 0x00, 0x05]).unwrap())
+                .await
+                .unwrap();
+        });
+
+        let fb = Arc::new(Mutex::new(Framebuffer::new(64, 64).unwrap()));
+        let (_cmd_tx, cmd_rx) = mpsc::channel(8);
+        let (ev_tx, _ev_rx) = mpsc::channel(8);
+        let err = run_after_transport(
+            RemoteDesktopConfig {
+                width: 64,
+                height: 64,
+                clipboard_mode: RdpClipboardMode::Manual,
+                dynamic_resize: true,
+                ..Default::default()
+            },
+            true,
+            BufReader::new(cli_r),
+            cli_w,
+            fb,
+            cmd_rx,
+            ev_tx,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("colliding SVC channel"), "{err}");
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn cancel_safe_pdu_reader_survives_split_demand_active_with_interleaved_commands() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (srv_stream, cli_stream) = tokio::io::duplex(64 * 1024);
+            let (srv_r, mut srv_w) = tokio::io::split(srv_stream);
+            let (cli_r, cli_w) = tokio::io::split(cli_stream);
+
+            const DVC_CHAN: u16 = 1005;
+
+            let srv = tokio::spawn(async move {
+                let mut srv_r = BufReader::new(srv_r);
+                let _ = read_pdu(&mut srv_r).await.unwrap();
+                srv_w
+                    .write_all(&build_mcs_connect_response(1003, &[DVC_CHAN]))
+                    .await
+                    .unwrap();
+                let _ = read_pdu(&mut srv_r).await.unwrap();
+                let _ = read_pdu(&mut srv_r).await.unwrap();
+                srv_w
+                    .write_all(&wrap_x224_data(&[MCS_ATTACH_USER_CFM, 0x00, 0x00, 0x05]).unwrap())
+                    .await
+                    .unwrap();
+                for chan in [1006u16, 1003, DVC_CHAN] {
+                    let _ = read_pdu(&mut srv_r).await.unwrap();
+                    let mut cfm = vec![MCS_CHANNEL_JOIN_CFM, 0x00, 0x00, 0x05];
+                    cfm.extend_from_slice(&chan.to_be_bytes());
+                    cfm.extend_from_slice(&chan.to_be_bytes());
+                    srv_w
+                        .write_all(&wrap_x224_data(&cfm).unwrap())
+                        .await
+                        .unwrap();
+                }
+                let _ = read_pdu(&mut srv_r).await.unwrap(); // Client Info
+                let da1 = build_demand_active_with_bitmap_size(0x0001_0001, 800, 600);
+                srv_w
+                    .write_all(&wrap_mcs_send_data_ind(&da1))
+                    .await
+                    .unwrap();
+                for _ in 0..5 {
+                    let _ = read_pdu(&mut srv_r).await.unwrap();
+                }
+
+                // Negotiate DisplayControl DVC
+                let dvc_caps = cliprdr::chunk_svc_pdu(&[0x50, 0x00, 0x02, 0x00], 0)
+                    .pop()
+                    .unwrap();
+                srv_w
+                    .write_all(&wrap_mcs_send_data_ind_on(DVC_CHAN, &dvc_caps))
+                    .await
+                    .unwrap();
+                let _ = read_pdu(&mut srv_r).await.unwrap();
+
+                let mut dvc_create = vec![0x10u8, 1];
+                dvc_create.extend_from_slice(display_control::DISPLAY_CONTROL_DVC_NAME.as_bytes());
+                dvc_create.push(0);
+                let svc_create = cliprdr::chunk_svc_pdu(&dvc_create, 0).pop().unwrap();
+                srv_w
+                    .write_all(&wrap_mcs_send_data_ind_on(DVC_CHAN, &svc_create))
+                    .await
+                    .unwrap();
+                let _ = read_pdu(&mut srv_r).await.unwrap();
+
+                let mut disp_caps = vec![0x30u8, 1];
+                disp_caps.extend_from_slice(&5u32.to_le_bytes());
+                disp_caps.extend_from_slice(&20u32.to_le_bytes());
+                disp_caps.extend_from_slice(&1u32.to_le_bytes());
+                disp_caps.extend_from_slice(&3840u32.to_le_bytes());
+                disp_caps.extend_from_slice(&2160u32.to_le_bytes());
+                let svc_dc = cliprdr::chunk_svc_pdu(&disp_caps, 0).pop().unwrap();
+                srv_w
+                    .write_all(&wrap_mcs_send_data_ind_on(DVC_CHAN, &svc_dc))
+                    .await
+                    .unwrap();
+
+                // Send Deactivate All
+                let mut deact = Vec::new();
+                deact.extend_from_slice(&14u16.to_le_bytes());
+                deact.extend_from_slice(&(PDUTYPE_DEACTIVATEALLPDU | 0x0010).to_le_bytes());
+                deact.extend_from_slice(&1002u16.to_le_bytes());
+                deact.extend_from_slice(&0x0001_0001u32.to_le_bytes());
+                deact.extend_from_slice(&4u16.to_le_bytes());
+                deact.extend_from_slice(&[0u8; 2]);
+                srv_w
+                    .write_all(&wrap_mcs_send_data_ind(&deact))
+                    .await
+                    .unwrap();
+
+                // Write FIRST HALF of DemandActivePDU, pause so client select! polls cmd_rx
+                // while next_pdu is mid-frame, then write SECOND HALF!
+                let da2 = build_demand_active_with_bitmap_size(0x0001_0002, 1280, 720);
+                let da2_wire = wrap_mcs_send_data_ind(&da2);
+                let split_at = 7; // mid-header/payload
+                srv_w.write_all(&da2_wire[..split_at]).await.unwrap();
+                srv_w.flush().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                srv_w.write_all(&da2_wire[split_at..]).await.unwrap();
+                srv_w.flush().await.unwrap();
+
+                // Expect 5 reactivation PDUs + 1 coalesced MonitorLayout PDU for (1600, 900)!
+                for _ in 0..5 {
+                    let _ = read_pdu(&mut srv_r).await.unwrap();
+                }
+                let IncomingPdu::Tpkt(layout_tpkt) = read_pdu(&mut srv_r).await.unwrap() else {
+                    panic!("expected coalesced MonitorLayout PDU");
+                };
+                let (lchan, lbody) = decode_client_mcs_send_data_req(&layout_tpkt);
+                assert_eq!(lchan, DVC_CHAN);
+                let req_w = u32::from_le_bytes([lbody[38], lbody[39], lbody[40], lbody[41]]);
+                let req_h = u32::from_le_bytes([lbody[42], lbody[43], lbody[44], lbody[45]]);
+                assert_eq!((req_w, req_h), (1600, 900));
+            });
+
+            let fb = Arc::new(Mutex::new(Framebuffer::new(800, 600).unwrap()));
+            let (cmd_tx, cmd_rx) = mpsc::channel(16);
+            let (ev_tx, mut ev_rx) = mpsc::channel(16);
+            let cli_task = tokio::spawn(async move {
+                run_after_transport(
+                    RemoteDesktopConfig {
+                        width: 800,
+                        height: 600,
+                        dynamic_resize: true,
+                        ..Default::default()
+                    },
+                    true,
+                    BufReader::new(cli_r),
+                    cli_w,
+                    fb,
+                    cmd_rx,
+                    ev_tx,
+                )
+                .await
+            });
+
+            // Wait for DynamicResizeSupported(true), then fire interleaved RequestResize commands
+            // right while the server splits DemandActivePDU across two writes!
+            while let Ok(Some(ev)) =
+                tokio::time::timeout(Duration::from_secs(3), ev_rx.recv()).await
+            {
+                match ev {
+                    RemoteDesktopEvent::DynamicResizeSupported(true) => {
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        cmd_tx
+                            .send(RemoteDesktopCommand::RequestResize {
+                                width: 1360,
+                                height: 768,
+                            })
+                            .await
+                            .unwrap();
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        cmd_tx
+                            .send(RemoteDesktopCommand::RequestResize {
+                                width: 1600,
+                                height: 900,
+                            })
+                            .await
+                            .unwrap();
+                    }
+                    RemoteDesktopEvent::Resized { width, height } => {
+                        assert_eq!((width, height), (1280, 720));
+                        break;
+                    }
+                    RemoteDesktopEvent::Disconnected(r) => panic!("unexpected disconnect: {r:?}"),
+                    _ => {}
+                }
+            }
+
+            tokio::time::timeout(Duration::from_secs(2), srv)
+                .await
+                .unwrap()
+                .unwrap();
+            let _ = cmd_tx.send(RemoteDesktopCommand::Disconnect).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), cli_task).await;
+        })
+        .await
+        .expect("cancel-safe split DemandActive test timed out");
     }
 }
