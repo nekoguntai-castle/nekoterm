@@ -1410,7 +1410,9 @@ fn rename_retry_with(
 }
 
 fn rename_retry(from: &Path, to: &Path) -> std::io::Result<()> {
-    rename_retry_with(from, to, Duration::from_millis(250), fs::rename)
+    rename_retry_with(from, to, Duration::from_millis(250), |f, t| {
+        fs::rename(f, t)
+    })
 }
 
 #[cfg(test)]
