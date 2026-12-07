@@ -23,6 +23,7 @@ mod fsops;
 mod localfs;
 mod partial;
 pub mod path;
+pub mod preview;
 mod progress;
 mod pump;
 mod queue;
@@ -50,6 +51,10 @@ pub use partial::{
 pub use path::{
     LocalName, LocalNameRules, NameSet, RemoteName, RemotePath, check_remote_name,
     sanitize_component,
+};
+pub use preview::{
+    MAX_IMAGE_PREVIEW_BYTES, MAX_TEXT_PREVIEW_BYTES, PREVIEW_PROBE_BYTES, PREVIEW_TIMEOUT,
+    PreviewFetch, PreviewReadOptions, RasterImageFormat, read_preview, sniff_raster_image,
 };
 pub use progress::{ProgressSnapshot, RateEstimator};
 pub use queue::{
