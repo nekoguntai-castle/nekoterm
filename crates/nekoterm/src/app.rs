@@ -103,6 +103,13 @@ impl Services {
     /// from a background closure). A `BackendChanged` error from the returned handle means
     /// the setting moved on: call [`Services::forget_secret_store`] and ask again.
     pub fn secret_store(&self) -> nekoterm_store::Result<Arc<dyn SecretStore>> {
+        self.secret_store_with_probe(&nekoterm_store::keychain::Keychain::probe)
+    }
+
+    fn secret_store_with_probe(
+        &self,
+        probe: &dyn Fn() -> nekoterm_store::Result<()>,
+    ) -> nekoterm_store::Result<Arc<dyn SecretStore>> {
         // The keychain breaker closing (a retry, or a call that answered after all) makes the
         // cached handle stale: the manager and the writes must see the same keychain.
         let epoch = nekoterm_store::keychain::breaker_epoch();
@@ -117,13 +124,19 @@ impl Services {
         // Resolve WITHOUT holding the lock: the probe can wait minutes for an unlock dialog, and
         // everything else that wants the handle (or forgets it) must not queue behind it.
         let generation = self.secret_generation.load(Ordering::SeqCst);
-        let s = self.store.secret_store()?;
-        let mut g = self.secret.lock().unwrap_or_else(|e| e.into_inner());
-        if self.secret_generation.load(Ordering::SeqCst) == generation {
-            *g = Some(CachedSecretStore {
-                handle: s.clone(),
-                breaker_epoch: epoch,
-            });
+        let s = self.store.secret_store_with_probe(probe)?;
+        // Never cache a transient fallback handle while `Auto` is unresolved: a keychain that
+        // starts or recovers later in this process must be picked up on the next call.
+        let transient =
+            self.store.auto_choice_waiting_for_keychain() || self.store.is_transient_vault();
+        if !transient {
+            let mut g = self.secret.lock().unwrap_or_else(|e| e.into_inner());
+            if self.secret_generation.load(Ordering::SeqCst) == generation {
+                *g = Some(CachedSecretStore {
+                    handle: s.clone(),
+                    breaker_epoch: epoch,
+                });
+            }
         }
         Ok(s)
     }
@@ -828,5 +841,28 @@ mod tests {
         let svc = Services::new(Store::open_in_memory().unwrap());
         assert!(svc.ssh_pool().is_empty());
         assert_eq!(svc.ssh_pool().total_leases(), 0);
+    }
+
+    #[test]
+    fn transient_vault_fallback_is_not_cached_and_recovers_when_keychain_starts() {
+        use nekoterm_store::secrets::BackendKind;
+        use nekoterm_store::settings::SecretBackendChoice;
+
+        let svc = Services::new(Store::open_in_memory().unwrap());
+        svc.store()
+            .update_settings(|s| s.secret_backend = SecretBackendChoice::Auto)
+            .unwrap();
+
+        let fallback = svc
+            .secret_store_with_probe(&|| Err(nekoterm_store::Error::KeychainNotRunning))
+            .unwrap();
+        assert_eq!(fallback.kind(), BackendKind::Vault);
+        assert!(svc.store().is_transient_vault());
+
+        // Without calling `forget_secret_store()`, the transient fallback must not be cached,
+        // so once the keychain starts it resolves to `Keychain`.
+        let recovered = svc.secret_store_with_probe(&|| Ok(())).unwrap();
+        assert_eq!(recovered.kind(), BackendKind::Keychain);
+        assert!(!svc.store().is_transient_vault());
     }
 }

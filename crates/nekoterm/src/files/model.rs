@@ -565,6 +565,14 @@ impl Listing {
         true
     }
 
+    /// Clear streamed entries (e.g. if an initial unbuffered listing fails with empty `cwd`).
+    pub fn clear_entries(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.hidden_total = 0;
+        self.revision += 1;
+    }
+
     /// The listing stops here because [`MAX_LISTED`] was reached; what was received stays.
     /// False when stale (mutates nothing).
     pub fn cut_off(&mut self, gn: u64) -> bool {
@@ -745,6 +753,30 @@ impl Selection {
 
     pub fn cursor_row(&self, list: &Listing) -> Option<usize> {
         self.cursor.as_deref().and_then(|n| list.row_of(n))
+    }
+
+    pub fn set_cursor(&mut self, name: &[u8]) {
+        self.cursor = Some(name.to_vec());
+    }
+
+    /// Resolve the single-item row to act on: explicit `target` (right-clicked row), else the
+    /// selected cursor row, else the sole visible selected entry (e.g. `Ctrl+A` on 1 item).
+    pub fn target_row(&self, list: &Listing, target: Option<&[u8]>) -> Option<usize> {
+        if let Some(name) = target
+            && let Some(row) = list.row_of(name)
+        {
+            return Some(row);
+        }
+        if let Some(row) = self.cursor_row(list)
+            && list.at(row).is_some_and(|e| self.is_selected(&e.raw))
+        {
+            return Some(row);
+        }
+        let entries = self.entries_in_order(list);
+        if let [sole] = entries.as_slice() {
+            return list.row_of(&sole.raw);
+        }
+        None
     }
 
     /// A click on row `row`: plain selects only it, Ctrl toggles it, Shift selects from the
@@ -1776,6 +1808,39 @@ mod tests {
         let mut s = Selection::default();
         s.select_all(&l);
         assert_eq!(s.names_in_order(&l), vec![b"v".to_vec()]);
+    }
+
+    #[test]
+    fn target_row_handles_explicit_target_ctrl_a_and_deselected_cursor() {
+        let mut l = Listing::default();
+        let g = l.begin(false);
+        l.batch(
+            g,
+            vec![e("a", FileType::File, 1, 1), e("b", FileType::File, 1, 1)],
+        );
+        l.finish(g, 0);
+
+        let mut s = Selection::default();
+        // Select a, then Ctrl-click b (so {a, b} selected, cursor=b). Right-click on a targets a.
+        s.click(0, Mods::None, &l);
+        s.click(1, Mods::Ctrl, &l);
+        assert_eq!(s.target_row(&l, Some(b"a")), Some(0));
+
+        // Ctrl-click b again to deselect b: cursor is on b (deselected), sole selected is a.
+        s.click(1, Mods::Ctrl, &l);
+        assert_eq!(s.cursor_row(&l), Some(1));
+        assert!(!s.is_selected(b"b"));
+        assert_eq!(s.target_row(&l, None), Some(0));
+
+        // Ctrl+A on a 1-entry listing (cursor is None) still targets the sole selected entry.
+        let mut l1 = Listing::default();
+        let g1 = l1.begin(false);
+        l1.batch(g1, vec![e("only", FileType::File, 1, 1)]);
+        l1.finish(g1, 0);
+        let mut s1 = Selection::default();
+        s1.select_all(&l1);
+        assert_eq!(s1.cursor_row(&l1), None);
+        assert_eq!(s1.target_row(&l1, None), Some(0));
     }
 
     #[test]

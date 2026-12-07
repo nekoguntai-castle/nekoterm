@@ -382,17 +382,32 @@ impl Shared {
         writer.finish()
     }
 
-    /// Sync inline graphics state with `grid` and return `(store_gen, visible_placements)`.
+    /// Return visible inline placements for `grid` without mutating `GraphicsStore` (read-only).
     pub fn graphics_visible(
         &self,
         grid: crate::shell_state::GridMeta,
     ) -> (u64, Vec<(Placement, u32, u32)>) {
-        let mut g = lock(&self.graphics);
+        let g = lock(&self.graphics);
+        if grid.epoch != g.epoch()
+            || (grid.alt_screen && grid.alt_screen_epoch != g.alt_screen_epoch())
+        {
+            return (g.generation(), Vec::new());
+        }
         let oldest = grid.scrolled.saturating_sub(grid.history as i64);
-        g.sync(grid.epoch, grid.alt_screen, oldest);
         let first_id = grid.scrolled.saturating_sub(grid.display_offset as i64);
-        let vis = g.visible_placements(first_id, grid.screen_lines, grid.alt_screen);
+        let mut vis = g.visible_placements(first_id, grid.screen_lines, grid.alt_screen);
+        if !grid.alt_screen {
+            vis.retain(|(p, _, _)| p.bottom_line() >= oldest);
+        }
         (g.generation(), vis)
+    }
+
+    /// Synchronize `shell` and `graphics` stores while holding `term.lock()`.
+    pub fn sync_stores(&self, term: &Term<Listener>) {
+        let meta = crate::shell_state::GridMeta::from_term(term);
+        lock(&self.shell).sync(term);
+        let oldest = meta.scrolled.saturating_sub(meta.history as i64);
+        lock(&self.graphics).sync(meta.epoch, meta.alt_screen, meta.alt_screen_epoch, oldest);
     }
 
     #[cfg(test)]
@@ -487,21 +502,6 @@ impl Shared {
     }
 
     /// Apply a pre-scanned, pre-decoded event at the current cursor position under `term`.
-    fn apply_prepared_event(
-        &self,
-        processor: &mut Processor,
-        term: &mut Term<Listener>,
-        ev: PreparedStreamEvent,
-        session: &dyn Session,
-    ) {
-        match ev {
-            PreparedStreamEvent::Shell(sev) => self.shell_event(term, sev, session),
-            PreparedStreamEvent::Graphics(gev) => {
-                self.graphics_event_prepared(processor, term, gev, session);
-            }
-        }
-    }
-
     fn graphics_event_prepared(
         &self,
         processor: &mut Processor,
@@ -529,7 +529,7 @@ impl Shared {
         let outcome = {
             let mut g = lock(&self.graphics);
             let oldest = meta.scrolled.saturating_sub(meta.history as i64);
-            g.sync(meta.epoch, meta.alt_screen, oldest);
+            g.sync(meta.epoch, meta.alt_screen, meta.alt_screen_epoch, oldest);
             g.apply_prepared(ev, pcur)
         };
         if outcome.move_cursor_down_rows > 0 {
@@ -571,6 +571,13 @@ impl Shared {
         }
     }
 
+    /// Record a bell event (from emulator `BEL` or alert trigger) and wake the UI.
+    pub fn ring_bell(&self) {
+        self.bell.store(true, Ordering::SeqCst);
+        self.bell_seq.fetch_add(1, Ordering::SeqCst);
+        self.notify.mark();
+    }
+
     /// Queue a message from NekoTerm for the tab's notice bar and wake the UI.
     pub fn push_notice(&self, text: String) {
         if text.is_empty() {
@@ -583,8 +590,13 @@ impl Shared {
             }
             n.push(text);
         }
-        self.stream_dirty.store(true, Ordering::SeqCst);
         self.notify.mark();
+    }
+
+    /// Mark in-band asks closed and immediately answer any pending asks with `Skip`.
+    pub fn close_inband(&self) {
+        self.inband_closed.store(true, Ordering::SeqCst);
+        self.skip_pending_inband_asks();
     }
 
     /// Queue a file-collision question from `DirSink::on_ask` and wake the UI.
@@ -665,9 +677,7 @@ impl EventListener for Listener {
                 self.session.write(format(size).as_bytes());
             }
             TermEvent::Bell => {
-                self.shared.bell.store(true, Ordering::SeqCst);
-                self.shared.bell_seq.fetch_add(1, Ordering::SeqCst);
-                self.mark_dirty();
+                self.shared.ring_bell();
             }
             TermEvent::ClipboardStore(ClipboardType::Clipboard, text) => {
                 self.shared.push_clipboard(text);
@@ -974,6 +984,7 @@ impl Terminal {
         {
             let mut term = self.term.lock();
             term.set_options(opts.config());
+            self.shared.sync_stores(&term);
             self.shared.sync_term_state(&term, true);
         }
         self.shared.notify.mark();
@@ -1017,23 +1028,44 @@ impl Terminal {
         }
         {
             let mut term = self.term.lock();
-            // Reflow renumbers lines: note where the marks are, resize, put them back.
-            let mut shell = lock(&self.shared.shell);
+            // Reflow renumbers lines: note where the marks and primary graphics are, resize, put them back.
             let alt = term
                 .mode()
                 .contains(alacritty_terminal::term::TermMode::ALT_SCREEN);
-            let anchors = shell.anchors(&term);
+            let anchors = lock(&self.shared.shell).anchors(&term);
+            let gfx_anchors = if !alt {
+                let lines = lock(&self.shared.graphics).primary_anchor_lines();
+                crate::shell_state::LineAnchors::capture(&term, &lines)
+            } else {
+                None
+            };
             term.resize(Dims {
                 cols: usize::from(cols),
                 lines: usize::from(rows),
             });
-            match anchors {
-                Some(a) => shell.restore(&term, a),
-                // A full-screen program is shown: the primary screen cannot be read, so the
-                // marks (taken before it started) cannot be carried over the resize.
-                None if alt => shell.marks.clear(),
-                None => {}
+            {
+                let mut shell = lock(&self.shared.shell);
+                match anchors {
+                    Some(a) => shell.restore(&term, a),
+                    // A full-screen program is shown: the primary screen cannot be read, so the
+                    // marks (taken before it started) cannot be carried over the resize.
+                    None if alt => shell.marks.clear(),
+                    None => {}
+                }
             }
+            {
+                let mut g = lock(&self.shared.graphics);
+                g.clear_alt_placements();
+                if let Some(ga) = gfx_anchors {
+                    let resolved = ga.resolve(&term);
+                    g.remap_primary_anchors(|old| resolved.get(&old).copied().flatten());
+                } else if alt {
+                    // A full-screen program is shown: the primary screen cannot be read, so the
+                    // primary image anchors cannot be carried over the resize.
+                    g.remap_primary_anchors(|_| None);
+                }
+            }
+            self.shared.sync_stores(&term);
             self.shared.sync_term_state(&term, true);
         }
         self.session.resize(cols, rows);
@@ -1042,8 +1074,7 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        self.shared.inband_closed.store(true, Ordering::SeqCst);
-        self.shared.skip_pending_inband_asks();
+        self.shared.close_inband();
         self.session.close();
     }
 }
@@ -1295,7 +1326,7 @@ fn take_event(
             if let Some(m) = matcher {
                 alert_scan.feed(&b, m, batch_alerts, &mut |hit| {
                     if hit.bell {
-                        shared.bell.store(true, Ordering::SeqCst);
+                        shared.ring_bell();
                     }
                     if hit.notify {
                         let mut q = lock(&shared.trigger_alerts);
@@ -1438,46 +1469,6 @@ fn tell_log_trouble(shared: &Shared) {
     }
 }
 
-enum PreparedStreamEvent {
-    Shell(ShellEvent),
-    Graphics(PreparedGraphics),
-}
-
-impl PreparedStreamEvent {
-    fn needs_sync_flush(&self) -> bool {
-        matches!(
-            self,
-            PreparedStreamEvent::Shell(ShellEvent::Mark { .. }) | PreparedStreamEvent::Graphics(_)
-        )
-    }
-}
-
-fn prepare_stream_event(shared: &Shared, ev: StreamEvent) -> Option<PreparedStreamEvent> {
-    match ev {
-        StreamEvent::Shell(sev) => Some(PreparedStreamEvent::Shell(sev)),
-        StreamEvent::Graphics(gev) => {
-            if !shared.terminal_graphics.load(Ordering::Acquire) {
-                return None;
-            }
-            let prep = match gev {
-                GraphicsEvent::Kitty(cmd) => {
-                    let asm = {
-                        let mut g = lock(&shared.graphics);
-                        g.assemble_kitty_chunk(cmd)
-                    };
-                    match asm {
-                        KittyAssembly::Buffered => return None,
-                        KittyAssembly::Failed(out) => PreparedGraphics::Outcome(out),
-                        KittyAssembly::Complete(full) => decode_prepared_kitty(full)?,
-                    }
-                }
-                other => decode_prepared_graphics(other)?,
-            };
-            Some(PreparedStreamEvent::Graphics(prep))
-        }
-    }
-}
-
 /// The VT parser and the scanner for shell integration's escape sequences, which the emulator
 /// ignores: the scanner finds them in the bytes about to be parsed, the parser gets the bytes in
 /// pieces that end right after each one, and the event is applied then, when the emulator's
@@ -1499,9 +1490,10 @@ impl Parser {
     }
 }
 
-/// Pre-scan and pre-decode graphics in `batch` outside `term.lock()`, then feed `batch` into the
-/// emulator while holding `term.lock()` for at most [`MAX_LOCK_HOLD`] at a time so the UI thread
-/// can paint and handle input without stalling on image decoding.
+/// Scan `batch` into `(bytes, Option<StreamEvent>)` segments, then feed them into `term` while
+/// holding `term.lock()` for at most [`MAX_LOCK_HOLD`] at a time. Graphics assembly runs after
+/// preceding bytes (including `\x1bc` RIS) are parsed into `term`, while image decoding runs
+/// outside `term.lock()`.
 fn parse_batch(
     parser: &mut Parser,
     term: &FairMutex<Term<Listener>>,
@@ -1509,71 +1501,128 @@ fn parse_batch(
     batch: &[Bytes],
     last_compacted_scrolled: &mut u64,
 ) {
-    let t_pre = Instant::now();
-    let mut segments: Vec<(Bytes, Option<PreparedStreamEvent>)> = Vec::with_capacity(batch.len());
+    let t_scan = Instant::now();
+    let mut segments: Vec<(Bytes, Option<StreamEvent>)> = Vec::with_capacity(batch.len());
     for frame in batch {
         let mut off = 0usize;
         while off < frame.len() {
             let (n, ev) = parser.scanner.scan(&frame[off..]);
             let seg = frame.slice(off..off + n);
-            let prep = ev.and_then(|e| prepare_stream_event(shared, e));
-            segments.push((seg, prep));
+            segments.push((seg, ev));
             off += n;
         }
     }
-    let mut parse = t_pre.elapsed();
+    let mut parse = t_scan.elapsed();
 
     let mut wait = Duration::ZERO;
     let t = Instant::now();
     let mut guard = term.lock();
     wait += t.elapsed();
     let mut held_since = Instant::now();
-    for (seg, mut prep) in segments {
+    for (seg, ev) in segments {
+        let (mut shell_ev, gfx_ev) = match ev {
+            Some(StreamEvent::Shell(sev)) => (Some(sev), None),
+            Some(StreamEvent::Graphics(gev)) => (None, Some(gev)),
+            None => (None, None),
+        };
         if seg.is_empty() {
-            if let Some(ev) = prep {
-                let needs_sync = ev.needs_sync_flush();
+            if let Some(sev) = shell_ev {
+                let needs_sync = matches!(sev, ShellEvent::Mark { .. });
                 let session = &*parser.session;
                 let t = Instant::now();
                 crate::shell_state::advance_with_sync(
                     &mut parser.processor,
                     &mut guard,
                     &[],
-                    Some(ev),
+                    Some(sev),
                     needs_sync,
-                    |proc, term, ev| shared.apply_prepared_event(proc, term, ev, session),
+                    |_proc, term, ev| shared.shell_event(term, ev, session),
                 );
                 parse += t.elapsed();
             }
-            continue;
-        }
-        let mut chunks = seg.chunks(PARSE_SLICE).peekable();
-        while let Some(slice) = chunks.next() {
-            let ev = if chunks.peek().is_none() {
-                prep.take()
-            } else {
-                None
-            };
-            let needs_sync = ev
-                .as_ref()
-                .is_some_and(PreparedStreamEvent::needs_sync_flush);
-            let session = &*parser.session;
-            let t = Instant::now();
-            crate::shell_state::advance_with_sync(
-                &mut parser.processor,
-                &mut guard,
-                slice,
-                ev,
-                needs_sync,
-                |proc, term, ev| shared.apply_prepared_event(proc, term, ev, session),
-            );
-            parse += t.elapsed();
-            if held_since.elapsed() >= MAX_LOCK_HOLD {
-                shared.sync_term_state(&guard, true);
-                drop(guard);
+        } else {
+            let mut chunks = seg.chunks(PARSE_SLICE).peekable();
+            while let Some(slice) = chunks.next() {
+                let ev = if chunks.peek().is_none() {
+                    shell_ev.take()
+                } else {
+                    None
+                };
+                let needs_sync = matches!(ev, Some(ShellEvent::Mark { .. }));
+                let session = &*parser.session;
                 let t = Instant::now();
-                guard = term.lock();
-                wait += t.elapsed();
-                held_since = Instant::now();
+                crate::shell_state::advance_with_sync(
+                    &mut parser.processor,
+                    &mut guard,
+                    slice,
+                    ev,
+                    needs_sync,
+                    |_proc, term, ev| shared.shell_event(term, ev, session),
+                );
+                parse += t.elapsed();
+                if held_since.elapsed() >= MAX_LOCK_HOLD {
+                    shared.sync_term_state(&guard, true);
+                    drop(guard);
+                    let t = Instant::now();
+                    guard = term.lock();
+                    wait += t.elapsed();
+                    held_since = Instant::now();
+                }
+            }
+        }
+        if let Some(gev) = gfx_ev
+            && shared.terminal_graphics.load(Ordering::Acquire)
+        {
+            let reopen_sync = if parser.processor.sync_bytes_count() > 0 {
+                parser.processor.stop_sync(&mut *guard);
+                true
+            } else {
+                false
+            };
+            let meta = crate::shell_state::GridMeta::from_term(&guard);
+            let oldest = meta.scrolled.saturating_sub(meta.history as i64);
+            let asm_or_gev = {
+                let mut g = lock(&shared.graphics);
+                g.sync(meta.epoch, meta.alt_screen, meta.alt_screen_epoch, oldest);
+                match gev {
+                    GraphicsEvent::Kitty(cmd) => Ok(g.assemble_kitty_chunk(cmd)),
+                    other => Err(other),
+                }
+            };
+            let prep = match asm_or_gev {
+                Ok(KittyAssembly::Buffered) => None,
+                Ok(KittyAssembly::Failed(out)) => Some(PreparedGraphics::Outcome(out)),
+                Ok(KittyAssembly::Complete(full)) => {
+                    drop(guard);
+                    let t_dec = Instant::now();
+                    let decoded = decode_prepared_kitty(full);
+                    parse += t_dec.elapsed();
+                    let t_wait = Instant::now();
+                    guard = term.lock();
+                    wait += t_wait.elapsed();
+                    held_since = Instant::now();
+                    decoded
+                }
+                Err(other) => {
+                    drop(guard);
+                    let t_dec = Instant::now();
+                    let decoded = decode_prepared_graphics(other);
+                    parse += t_dec.elapsed();
+                    let t_wait = Instant::now();
+                    guard = term.lock();
+                    wait += t_wait.elapsed();
+                    held_since = Instant::now();
+                    decoded
+                }
+            };
+            if let Some(prep) = prep {
+                let session = &*parser.session;
+                let t = Instant::now();
+                shared.graphics_event_prepared(&mut parser.processor, &mut guard, prep, session);
+                parse += t.elapsed();
+            }
+            if reopen_sync {
+                crate::shell_state::begin_sync(&mut parser.processor, &mut guard);
             }
         }
     }
@@ -1585,6 +1634,7 @@ fn parse_batch(
     if should_compact {
         *last_compacted_scrolled = guard.grid().scrolled_lines();
     }
+    shared.sync_stores(&guard);
     shared.sync_term_state(&guard, true);
     // Drop the lock before compacting so a waiting UI frame gets its turn on FairMutex.
     drop(guard);
@@ -1890,7 +1940,10 @@ mod tests {
             *lock(&r.term.shared.notices),
             ["The saved password was not used: type it again below."]
         );
-        assert!(r.term.shared.stream_dirty.load(Ordering::SeqCst));
+        assert!(
+            !r.term.shared.stream_dirty.load(Ordering::SeqCst),
+            "push_notice must not set stream_dirty on local/SSH tabs"
+        );
     }
 
     /// Wait until the parser has taken `n` bytes (the wake-up alone can come from an earlier batch).
@@ -3111,6 +3164,228 @@ mod tests {
         assert!(
             any_compacted,
             "expected flood compaction to shrink short scrollback rows"
+        );
+    }
+
+    #[test]
+    fn push_notice_does_not_set_stream_dirty_while_session_state_does() {
+        let r = rig();
+        r.term.shared.push_notice("hello".into());
+        assert!(!r.term.shared.stream_dirty.load(Ordering::SeqCst));
+        assert_eq!(lock(&r.term.shared.notices).as_slice(), ["hello"]);
+
+        let (wake_tx, _wake_rx) = futures::channel::mpsc::unbounded();
+        let shared = Shared::new_for_test(wake_tx);
+        shared.push_notice("notice".into());
+        assert!(!shared.stream_dirty.load(Ordering::SeqCst));
+
+        // SessionEvent::State still sets stream_dirty.
+        r.out
+            .send(SessionEvent::State(
+                nekoterm_core::stream::StateChange::Connected,
+            ))
+            .expect("parser alive");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !r.term.shared.stream_dirty.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(r.term.shared.stream_dirty.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn close_inband_auto_skips_queued_and_late_asks() {
+        use nekoterm_core::inband::{Collision, DirSink, FileMeta, FileSink, SinkOpen};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a.txt"), b"existing").expect("write existing");
+
+        let (wake_tx, _wake_rx) = futures::channel::mpsc::unbounded();
+        let shared = Arc::new(Shared::new_for_test(wake_tx));
+
+        // 1. Queued ask before close_inband() is answered Skip when close_inband() runs.
+        let shared1 = shared.clone();
+        let dir1 = dir.path().to_path_buf();
+        let h1 = std::thread::spawn(move || {
+            let mut sink = DirSink::new(&dir1, Collision::Ask).on_ask(
+                move |req| shared1.push_inband_ask(req),
+                Duration::from_secs(5),
+            );
+            sink.open(&FileMeta::file("a.txt", Some(20)))
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while lock(&shared.inband_queue).is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(lock(&shared.inband_queue).len(), 1);
+        shared.close_inband();
+        assert!(matches!(
+            h1.join().expect("thread1").expect("open1"),
+            SinkOpen::Skip
+        ));
+
+        // 2. Late ask after close_inband() is immediately answered Skip without queuing.
+        let shared2 = shared.clone();
+        let start = Instant::now();
+        let mut sink2 = DirSink::new(dir.path(), Collision::Ask).on_ask(
+            move |req| shared2.push_inband_ask(req),
+            Duration::from_secs(5),
+        );
+        let res2 = sink2
+            .open(&FileMeta::file("a.txt", Some(20)))
+            .expect("open2");
+        assert!(matches!(res2, SinkOpen::Skip));
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "late ask after close_inband must answer Skip immediately"
+        );
+        assert!(lock(&shared.inband_queue).is_empty());
+    }
+
+    #[test]
+    fn alert_trigger_bell_increments_bell_seq() {
+        let mut r = rig();
+        let matcher = nekoterm_store::triggers::TriggerMatcher::compile(&[
+            nekoterm_store::triggers::TriggerRule {
+                id: "t1".into(),
+                name: "Err".into(),
+                enabled: true,
+                pattern: "ERROR".into(),
+                is_regex: false,
+                case_sensitive: true,
+                highlight_fg: None,
+                highlight_bg: None,
+                notify: false,
+                bell: true,
+            },
+        ]);
+        r.term.set_triggers(Arc::new(matcher));
+        assert_eq!(r.term.shared.bell_seq.load(Ordering::SeqCst), 0);
+        r.send("ERROR happened\r\n");
+        settle(&mut r);
+        assert!(r.term.shared.bell.load(Ordering::SeqCst));
+        assert_eq!(r.term.shared.bell_seq.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn ris_resets_pending_kitty_chunks_in_same_batch_and_graphics_visible_is_readonly() {
+        let mut r = rig();
+        // Base64 of 1x1 RGBA [1, 2, 3, 4] = "AQIDBA==".
+        let b64 = "AQIDBA==";
+        let mid = 4;
+        // Batch: start chunked Kitty i=42 (m=1), then RIS (\x1bc), then orphan continuation (m=0).
+        let seq = format!(
+            "\x1b_Ga=T,f=32,s=1,v=1,i=42,m=1;{}\x1b\\\x1bc\x1b_Gm=0;{}\x1b\\",
+            &b64[..mid],
+            &b64[mid..]
+        );
+        r.send(&seq);
+        settle(&mut r);
+        {
+            let g = lock(&r.term.shared.graphics);
+            assert_eq!(g.epoch(), 1);
+            assert!(
+                g.placements().is_empty(),
+                "chunk before RIS must not assemble with chunk after RIS"
+            );
+            assert_eq!(g.image_count(), 0);
+        }
+
+        // Now place an image under epoch=1, then query graphics_visible with stale epoch=0.
+        let good = format!("\x1b_Ga=T,f=32,s=1,v=1,i=7;{b64}\x1b\\");
+        r.send(&good);
+        settle(&mut r);
+        let stale_meta = crate::shell_state::GridMeta {
+            scrolled: 0,
+            history: 0,
+            display_offset: 0,
+            screen_lines: 10,
+            epoch: 0,
+            alt_screen: false,
+            alt_screen_epoch: 0,
+        };
+        let (_gen, vis) = r.term.shared.graphics_visible(stale_meta);
+        assert!(vis.is_empty());
+        let g = lock(&r.term.shared.graphics);
+        assert_eq!(
+            g.epoch(),
+            1,
+            "stale graphics_visible must never rewind epoch"
+        );
+        assert_eq!(g.placements().len(), 1);
+        assert_eq!(g.image_count(), 1);
+    }
+
+    #[test]
+    fn resize_remaps_primary_graphics_anchors_and_clears_alt_placements() {
+        let mut r = rig();
+        let b64 = "AQIDBA==";
+        // Print 6 lines on 40x10 screen, then place an image at cursor (line 6).
+        for i in 0..6 {
+            r.send(&format!("line {i}\r\n"));
+        }
+        r.send(&format!("\x1b_Ga=T,f=32,s=1,v=1,i=5;{b64}\x1b\\"));
+        settle(&mut r);
+        let before_line = lock(&r.term.shared.graphics).placements()[0].anchor_line;
+        assert_eq!(before_line, 6);
+
+        // Shrink height from 10 to 4 -> top lines push into scrollback, anchor remains valid in visible/history.
+        r.term.resize(40, 4);
+        let after_shrink = lock(&r.term.shared.graphics).placements()[0].anchor_line;
+        // Grow height back to 12 -> lines pulled from history, anchor advances accordingly.
+        r.term.resize(40, 12);
+        let after_grow = lock(&r.term.shared.graphics).placements()[0].anchor_line;
+        assert_ne!(after_shrink, after_grow);
+        // Verify cursor's stable line matches after_grow (since cursor stayed on that line).
+        let cursor_stable = {
+            let term = r.term.term.lock();
+            i64::try_from(term.grid().scrolled_lines()).unwrap()
+                + i64::from(term.grid().cursor.point.line.0)
+        };
+        assert_eq!(after_grow, cursor_stable);
+
+        // Enter alt-screen, place an image, resize -> alt-screen placement is cleared.
+        r.send(&format!(
+            "\x1b[?1049h\x1b_Ga=T,f=32,s=1,v=1,i=8;{b64}\x1b\\"
+        ));
+        settle(&mut r);
+        assert!(
+            lock(&r.term.shared.graphics)
+                .placements()
+                .iter()
+                .any(|p| p.alt_screen)
+        );
+        r.term.resize(40, 10);
+        assert!(
+            lock(&r.term.shared.graphics)
+                .placements()
+                .iter()
+                .all(|p| !p.alt_screen),
+            "alt-screen placements must be cleared on resize"
+        );
+    }
+
+    #[test]
+    fn alt_screen_resize_clears_primary_graphics_placements() {
+        let mut r = rig();
+        let b64 = "AQIDBA==";
+        for i in 0..6 {
+            r.send(&format!("line {i}\r\n"));
+        }
+        r.send(&format!("\x1b_Ga=T,f=32,s=1,v=1,i=5;{b64}\x1b\\"));
+        settle(&mut r);
+        assert_eq!(lock(&r.term.shared.graphics).placements().len(), 1);
+
+        // Enter alt-screen, place an alt-screen image, then resize while alt-screen is active.
+        r.send(&format!(
+            "\x1b[?1049h\x1b_Ga=T,f=32,s=1,v=1,i=8;{b64}\x1b\\"
+        ));
+        settle(&mut r);
+        assert_eq!(lock(&r.term.shared.graphics).placements().len(), 2);
+
+        r.term.resize(20, 6);
+        assert!(
+            lock(&r.term.shared.graphics).placements().is_empty(),
+            "resizing in alt-screen must clear both alt-screen and primary placements so stale pre-reflow anchors never survive"
         );
     }
 }

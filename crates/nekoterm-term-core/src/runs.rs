@@ -135,11 +135,16 @@ pub fn text_segments(row: &[CellView], pool: &[char]) -> Vec<Segment> {
         if cell.width == 0 {
             continue;
         }
-        if zwj_open && let Some(s) = out.last_mut() {
-            s.text.push(cell.ch);
-            s.text.extend(cell.zerowidth(pool));
-            zwj_open = cell.zerowidth(pool).last() == Some(&ZWJ);
-            continue;
+        if zwj_open {
+            if !is_blank(cell) && out.last().is_some_and(|s| s.style == cell.style) {
+                if let Some(s) = out.last_mut() {
+                    s.text.push(cell.ch);
+                    s.text.extend(cell.zerowidth(pool));
+                    zwj_open = cell.zerowidth(pool).last() == Some(&ZWJ);
+                }
+                continue;
+            }
+            zwj_open = false;
         }
         if cell.zw_len > 0 {
             if let Some(s) = cur.take() {
@@ -419,5 +424,57 @@ mod tests {
         let box_segs = text_segments(&row("│   │", s), &[]);
         assert_eq!(box_segs.len(), 1);
         assert_eq!((box_segs[0].col, box_segs[0].text.as_str()), (0, "│   │"));
+    }
+
+    #[test]
+    fn zwj_open_resets_on_blank_and_style_change() {
+        let s1 = style(FG);
+        let s2 = style(RED);
+        let pool = [ZWJ];
+        let zwj_cell = |ch: char, st: TextStyle| CellView {
+            ch,
+            width: 2,
+            style: st,
+            bg: BG,
+            zw_start: 0,
+            zw_len: 1,
+            link: 0,
+        };
+
+        // 1. Trailing ZWJ followed by blank then ASCII text must not swallow the blank or text.
+        let r1 = vec![
+            zwj_cell('\u{1f468}', s1),
+            CellView::new('\0', 0, s1, BG),
+            cell(' ', s1),
+            cell('x', s1),
+        ];
+        let segs1 = text_segments(&r1, &pool);
+        assert_eq!(segs1.len(), 2, "{segs1:?}");
+        assert_eq!(segs1[0].text, "\u{1f468}\u{200d}");
+        assert_eq!((segs1[1].col, segs1[1].text.as_str()), (3, "x"));
+
+        // 2. Trailing ZWJ followed by a different-style cell must not absorb it into s1's segment.
+        let r2 = vec![
+            zwj_cell('\u{1f468}', s1),
+            CellView::new('\0', 0, s1, BG),
+            cell('y', s2),
+        ];
+        let segs2 = text_segments(&r2, &pool);
+        assert_eq!(segs2.len(), 2, "{segs2:?}");
+        assert_eq!(segs2[0].text, "\u{1f468}\u{200d}");
+        assert_eq!(segs2[0].style, s1);
+        assert_eq!((segs2[1].col, segs2[1].text.as_str()), (2, "y"));
+        assert_eq!(segs2[1].style, s2);
+
+        // 3. Same-style non-blank ZWJ continuation still joins cleanly.
+        let r3 = vec![
+            zwj_cell('\u{1f468}', s1),
+            CellView::new('\0', 0, s1, BG),
+            CellView::new('\u{1f469}', 2, s1, BG),
+            CellView::new('\0', 0, s1, BG),
+        ];
+        let segs3 = text_segments(&r3, &pool);
+        assert_eq!(segs3.len(), 1, "{segs3:?}");
+        assert_eq!(segs3[0].text, "\u{1f468}\u{200d}\u{1f469}");
     }
 }

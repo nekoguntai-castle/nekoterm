@@ -327,6 +327,10 @@ pub struct Term<T> {
 
     /// Config directly for the terminal.
     config: Config,
+
+    /// NekoTerm patch: monotonic counter bumped on every `swap_alt` so fast exit+re-entry of
+    /// the alternate screen within a single batch is observable.
+    alt_screen_epoch: u64,
 }
 
 /// Configuration options for the [`Term`].
@@ -441,6 +445,7 @@ impl<T> Term<T> {
             selection: Default::default(),
             title: Default::default(),
             mode: Default::default(),
+            alt_screen_epoch: 0,
         }
     }
 
@@ -651,6 +656,11 @@ impl<T> Term<T> {
         &mut self.grid
     }
 
+    /// NekoTerm patch: monotonic counter bumped on every `swap_alt`.
+    pub fn alt_screen_epoch(&self) -> u64 {
+        self.alt_screen_epoch
+    }
+
     /// NekoTerm patch: compact trailing default cells in scrollback rows across both primary and
     /// alternate grids (so primary scrollback is still compacted while `ALT_SCREEN` is active).
     pub fn compact_scrollback(&mut self) -> usize {
@@ -736,6 +746,7 @@ impl<T> Term<T> {
 
         mem::swap(&mut self.grid, &mut self.inactive_grid);
         self.mode ^= TermMode::ALT_SCREEN;
+        self.alt_screen_epoch += 1;
         self.selection = None;
         self.mark_fully_damaged();
     }
@@ -3442,5 +3453,22 @@ mod tests {
         );
         assert!(text.contains("primary 0"));
         assert!(text.contains("primary 25"));
+    }
+
+    #[test]
+    fn alt_screen_epoch_increments_on_every_swap_alt() {
+        let size = TermSize::new(80, 4);
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+        let mut parser: ansi::Processor = ansi::Processor::new();
+
+        assert_eq!(term.alt_screen_epoch(), 0);
+        parser.advance(&mut term, b"\x1b[?1049h");
+        assert!(term.mode().contains(TermMode::ALT_SCREEN));
+        assert_eq!(term.alt_screen_epoch(), 1);
+
+        // Exit and immediately re-enter in one sequence: still in ALT_SCREEN, epoch jumped by 2.
+        parser.advance(&mut term, b"\x1b[?1049l\x1b[?1049h");
+        assert!(term.mode().contains(TermMode::ALT_SCREEN));
+        assert_eq!(term.alt_screen_epoch(), 3);
     }
 }

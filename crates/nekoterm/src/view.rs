@@ -871,6 +871,7 @@ pub struct TerminalView {
     bell_task: Option<gpui::Task<()>>,
     last_audible_bell: Option<Instant>,
     last_scroll_offset: usize,
+    scroll_sync_pending: bool,
     default_title: String,
     pub title: String,
     /// A local shell that Enter can start again after it ended.
@@ -990,6 +991,7 @@ impl TerminalView {
             bell_task: None,
             last_audible_bell: None,
             last_scroll_offset: 0,
+            scroll_sync_pending: false,
             default_title: title.clone(),
             title,
             restartable,
@@ -1509,6 +1511,9 @@ impl TerminalView {
             return;
         }
         self.visible = visible;
+        if visible {
+            self.sync_scroll_event(cx);
+        }
         let dirty = self
             .lifecycle
             .running_mut()
@@ -1551,6 +1556,7 @@ impl TerminalView {
 
     /// Emit `ViewEvent::ScrollChanged` only when `scrollback_offset()` actually changed.
     pub(super) fn sync_scroll_event(&mut self, cx: &mut Context<Self>) {
+        self.scroll_sync_pending = false;
         let offset = self.scrollback_offset();
         if offset != self.last_scroll_offset {
             self.last_scroll_offset = offset;
@@ -1694,6 +1700,7 @@ impl TerminalView {
         }
         drop(term);
         if moved {
+            self.sync_scroll_event(cx);
             cx.notify();
         }
         moved
@@ -1904,8 +1911,10 @@ impl TerminalView {
             self.font_size = target;
             self.metrics = None;
             self.ensure_metrics(window);
-            self.apply_size();
-            self.frame = Frame::default();
+            if self.apply_size() {
+                self.sync_scroll_event(cx);
+            }
+            self.reset_frame(Some(window));
             self.hovered_link = None;
         }
         let pill = if new_delta == 0.0 {
@@ -1991,6 +2000,8 @@ impl TerminalView {
         }
         if emu_changed && let Some(t) = self.lifecycle.terminal() {
             t.set_options(settings.emu());
+            self.find_mark_stale();
+            self.sync_scroll_event(cx);
         }
         if let Some(t) = self.lifecycle.terminal() {
             if osc52_re_enabled {
@@ -2003,7 +2014,9 @@ impl TerminalView {
         if font_changed {
             self.metrics = None;
             self.ensure_metrics(window);
-            self.apply_size();
+            if self.apply_size() {
+                self.sync_scroll_event(cx);
+            }
             self.hovered_link = None;
         }
         if font_changed || theme_changed {
@@ -2239,7 +2252,17 @@ impl TerminalView {
     pub fn set_bounds(&mut self, bounds: Bounds<Pixels>, window: &Window) {
         self.ensure_metrics(window);
         self.bounds = Some(bounds);
-        self.apply_size();
+        if self.apply_size() {
+            self.scroll_sync_pending = true;
+        }
+    }
+
+    fn set_bounds_cx(&mut self, bounds: Bounds<Pixels>, window: &Window, cx: &mut Context<Self>) {
+        self.ensure_metrics(window);
+        self.bounds = Some(bounds);
+        if self.apply_size() || self.scroll_sync_pending {
+            self.sync_scroll_event(cx);
+        }
     }
 
     /// Resize to a content area of `size` (the window less the tab bar) without waiting for a paint.
@@ -2258,8 +2281,10 @@ impl TerminalView {
         self.find.is_some()
     }
 
-    fn apply_size(&mut self) {
-        let Some(l) = self.layout() else { return };
+    fn apply_size(&mut self) -> bool {
+        let Some(l) = self.layout() else {
+            return false;
+        };
         let mut resized = false;
         if let Some(t) = self.lifecycle.terminal_mut() {
             let before = t.size();
@@ -2271,6 +2296,7 @@ impl TerminalView {
             self.find_mark_stale();
             self.hovered_link = None;
         }
+        resized
     }
 
     fn on_wake(&mut self, cx: &mut Context<Self>) {
@@ -2435,7 +2461,7 @@ impl TerminalView {
             if let ViewLifecycle::Running(s) =
                 std::mem::replace(&mut self.lifecycle, ViewLifecycle::Empty)
             {
-                s.terminal.shared.skip_pending_inband_asks();
+                s.terminal.shared.close_inband();
                 let end = s
                     .terminal
                     .shared
@@ -2468,6 +2494,8 @@ impl TerminalView {
         if decision.notify || exited {
             self.sync_scroll_event(cx);
             cx.notify();
+        } else if self.scroll_sync_pending {
+            self.sync_scroll_event(cx);
         }
         if bell_seq != self.last_bell_seq {
             self.last_bell_seq = bell_seq;
@@ -2512,6 +2540,9 @@ impl TerminalView {
         if !self.restartable {
             return;
         }
+        if let Some(t) = self.lifecycle.terminal() {
+            t.shared.close_inband();
+        }
         let _ = self.cancel_inband_for_close(cx);
         self.inband.reset_for_restart();
         let (cols, rows) = self.lifecycle.terminal().map_or((80, 24), Terminal::size);
@@ -2537,6 +2568,9 @@ impl TerminalView {
         };
         self.install(started, cx);
         // A new shell: what the bar found belongs to the old one.
+        if let Some(f) = self.find.as_mut() {
+            f.finder.clear_matches();
+        }
         self.find_mark_stale();
         self.sync_scroll_event(cx);
         cx.emit(ViewEvent::TitleChanged);
@@ -2748,7 +2782,8 @@ impl TerminalView {
                     crate::inband_ui::InbandPhase::ManualPicker(_) => {
                         self.close_inband_picker(w, cx);
                     }
-                    crate::inband_ui::InbandPhase::Transferring(_) => {
+                    crate::inband_ui::InbandPhase::Starting(_)
+                    | crate::inband_ui::InbandPhase::Transferring(_) => {
                         self.cancel_inband(cx);
                     }
                     _ => {}
@@ -3895,7 +3930,7 @@ impl Render for TerminalView {
                 canvas(
                     move |bounds, window, cx| {
                         // The layout follows the real size of the element before anything is drawn.
-                        prepaint_entity.update(cx, |v, _| v.set_bounds(bounds, window));
+                        prepaint_entity.update(cx, |v, cx| v.set_bounds_cx(bounds, window, cx));
                     },
                     move |bounds, _, window, cx| paint_grid(&entity, bounds, window, cx),
                 )
@@ -4098,7 +4133,7 @@ impl TerminalView {
 impl Drop for TerminalView {
     fn drop(&mut self) {
         if let Some(t) = self.lifecycle.terminal() {
-            t.shared.skip_pending_inband_asks();
+            t.shared.close_inband();
         }
         if let Some(id) = self.inband.state.begin_cancel()
             && let Some(ctl) = self.inband_control()
@@ -5781,5 +5816,187 @@ mod tests {
         assert!(!link_modifier_held(true, false, true));
         assert!(!link_modifier_held(false, false, false));
         assert_eq!(link_modifier_held(false, true, false), IS_MACOS);
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn hidden_notice_and_lifecycle_inband_and_scroll_sync(cx: &mut gpui::TestAppContext) {
+        use crate::session::{Connected, EventSource, Session, SessionEvent};
+        use gpui::AppContext as _;
+        use nekoterm_core::inband::{Collision, DirSink, FileMeta, FileSink, SinkOpen};
+        use std::sync::atomic::Ordering::SeqCst;
+
+        struct NoopSession;
+        impl Session for NoopSession {
+            fn write(&self, _data: &[u8]) {}
+            fn resize(&self, _cols: u16, _rows: u16) {}
+            fn close(&self) {}
+        }
+        struct ChanEvents(std::sync::mpsc::Receiver<SessionEvent>);
+        impl EventSource for ChanEvents {
+            fn recv(&mut self) -> Option<SessionEvent> {
+                self.0.recv().ok()
+            }
+        }
+        struct Host {
+            view: Entity<TerminalView>,
+        }
+        impl Render for Host {
+            fn render(
+                &mut self,
+                _w: &mut gpui::Window,
+                _cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                div().size_full().child(self.view.clone())
+            }
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let view = cx.update(|app| {
+            app.new(|cx| {
+                TerminalView::from_connected_with(
+                    TermSettings::default(),
+                    Arc::new(Theme::default()),
+                    "view-test".into(),
+                    Connected {
+                        session: Arc::new(NoopSession),
+                        events: Box::new(ChanEvents(rx)),
+                    },
+                    None,
+                    40,
+                    5,
+                    cx,
+                )
+            })
+        });
+        let v2 = view.clone();
+        let (_, vcx) = cx.add_window_view(move |_, _| Host { view: v2 });
+
+        let scroll_events = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let scroll_events2 = scroll_events.clone();
+        let notices = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let notices2 = notices.clone();
+        let _sub = vcx.update(|_, app| {
+            app.subscribe(&view, move |_, ev, _| match ev {
+                ViewEvent::ScrollChanged => {
+                    scroll_events2.fetch_add(1, SeqCst);
+                }
+                ViewEvent::Notice(n) => {
+                    notices2.lock().unwrap().push(n.clone());
+                }
+                _ => {}
+            })
+        });
+
+        // 1. Hidden tab receives a notice -> delivered via on_wake without setting stream_dirty.
+        vcx.update(|_, app| {
+            view.update(app, |v, cx| v.set_visible(false, cx));
+        });
+        tx.send(SessionEvent::Notice("hidden notice".into()))
+            .expect("send notice");
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while notices.lock().unwrap().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            vcx.run_until_parked();
+        }
+        assert_eq!(notices.lock().unwrap().as_slice(), ["hidden notice"]);
+        let stream_dirty = vcx.update(|_, app| {
+            view.read(app)
+                .terminal()
+                .expect("term")
+                .shared
+                .stream_dirty
+                .load(SeqCst)
+        });
+        assert!(!stream_dirty, "notice must not arm stream_dirty");
+
+        // 2. Output scrolls back + prompt mark; jump_to_line and apply(scrollback_lines) emit ScrollChanged.
+        let mut msg = String::from("\x1b]133;A\x07$ first\r\n\x1b]133;B\x07\x1b]133;C\x07");
+        for i in 0..120 {
+            msg.push_str(&format!("line {i}\r\n"));
+        }
+        msg.push_str("\x1b]133;D;0\x07");
+        tx.send(SessionEvent::Output(bytes::Bytes::from(msg)))
+            .expect("send output");
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while vcx.update(|_, app| {
+            view.read(app)
+                .terminal()
+                .expect("term")
+                .shared
+                .shell
+                .lock()
+                .unwrap()
+                .marks
+                .records()
+                .is_empty()
+        }) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        let prompt_line = vcx.update(|_, app| {
+            view.read(app)
+                .terminal()
+                .expect("term")
+                .shared
+                .shell
+                .lock()
+                .unwrap()
+                .marks
+                .records()[0]
+                .prompt
+                .line
+        });
+        let before_scroll = scroll_events.load(SeqCst);
+        vcx.update(|_, app| {
+            view.update(app, |v, cx| {
+                assert!(v.jump_to_line(prompt_line, cx));
+            });
+        });
+        vcx.run_until_parked();
+        assert!(
+            scroll_events.load(SeqCst) > before_scroll,
+            "jump_to_line must sync_scroll_event"
+        );
+
+        // Shrink scrollback_lines via apply -> trims history, clamps offset, marks find stale, emits ScrollChanged.
+        let before_apply = scroll_events.load(SeqCst);
+        vcx.update(|window, app| {
+            view.update(app, |v, cx| {
+                v.open_find(window, cx);
+                let mut smaller = v.settings.clone();
+                smaller.scrollback_lines = 0;
+                v.apply(&smaller, v.theme.clone(), window, cx);
+                assert!(v.find.as_ref().expect("find").needs_search);
+            });
+        });
+        assert!(
+            scroll_events.load(SeqCst) > before_apply,
+            "apply with emu_changed must sync_scroll_event"
+        );
+
+        // 3. Running -> Ended calls close_inband() so late DirSink asks auto-Skip.
+        let shared = vcx.update(|_, app| view.read(app).terminal().expect("term").shared.clone());
+        tx.send(SessionEvent::End(SessionEnd::ClosedByRemote))
+            .expect("send end");
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while vcx.update(|_, app| view.read(app).is_running()) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            vcx.run_until_parked();
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("x.txt"), b"old").expect("write");
+        let shared2 = shared.clone();
+        let mut sink = DirSink::new(dir.path(), Collision::Ask).on_ask(
+            move |req| shared2.push_inband_ask(req),
+            std::time::Duration::from_secs(5),
+        );
+        let res = sink.open(&FileMeta::file("x.txt", Some(10))).expect("open");
+        assert!(
+            matches!(res, SinkOpen::Skip),
+            "late ask after Running -> Ended must immediately Skip"
+        );
     }
 }

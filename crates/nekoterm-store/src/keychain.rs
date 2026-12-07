@@ -34,6 +34,8 @@ pub const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(10);
 static ACTIVATION_MS: AtomicU64 = AtomicU64::new(10_000);
 /// The last probe found the keyring activatable but it did not start in time.
 static ACTIVATION_PENDING: AtomicBool = AtomicBool::new(false);
+/// The last probe found no keyring running on the bus.
+static NOT_RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// Change the activation deadline (tests only).
 #[doc(hidden)]
@@ -46,6 +48,16 @@ pub fn set_activation_timeout_for_tests(d: Duration) {
 /// fixing the choice (the next start asks again).
 pub fn activation_pending() -> bool {
     ACTIVATION_PENDING.load(Ordering::SeqCst)
+}
+
+/// The last probe found no keyring running on the bus. `Auto` then uses the vault for this run
+/// without fixing the choice until a keyring starts or the vault is initialised.
+pub fn not_running() -> bool {
+    NOT_RUNNING.load(Ordering::SeqCst)
+}
+
+pub(crate) fn set_not_running(v: bool) {
+    NOT_RUNNING.store(v, Ordering::SeqCst);
 }
 
 /// How long the explicit "Try again" gives a keyring that is installed but not running to be
@@ -378,9 +390,8 @@ impl Guard {
     }
 
     pub fn reset(&self) {
-        if self.tripped.swap(false, Ordering::SeqCst) {
-            self.epoch.fetch_add(1, Ordering::SeqCst);
-        }
+        self.tripped.store(false, Ordering::SeqCst);
+        self.epoch.fetch_add(1, Ordering::SeqCst);
         self.forget_alive();
     }
 
@@ -735,6 +746,7 @@ impl Keychain {
             return Err(Error::KeychainStillWaiting);
         }
         ACTIVATION_PENDING.store(false, Ordering::SeqCst);
+        NOT_RUNNING.store(false, Ordering::SeqCst);
         let has_live = live.is_some();
         let exercise = move || {
             struct Cleanup<'a> {
@@ -765,20 +777,27 @@ impl Keychain {
                 )),
             }
         };
-        match live {
+        let r = match live {
             Some(l) => {
-                match guard.run(short, l) {
-                    Err(Error::KeychainNotRunning) => Self::start_if_activatable(guard, short)?,
-                    r => r?,
+                let alive = match guard.run(short, l) {
+                    Err(Error::KeychainNotRunning) => Self::start_if_activatable(guard, short),
+                    r => r,
+                };
+                match alive {
+                    Ok(()) => guard.run_long(long, exercise, None),
+                    Err(e) => Err(e),
                 }
-                guard.run_long(long, exercise, None)
             }
             // On macOS, Keychain access can show an interactive OS authorization modal that a
             // human cannot answer within `PROBE_TIMEOUT` (3 s); use the cancellable long budget
             // without tripping the circuit breaker.
             None if cfg!(target_os = "macos") => guard.run_long(long, exercise, None),
             None => guard.run(short, exercise),
+        };
+        if matches!(r, Err(Error::KeychainNotRunning)) {
+            NOT_RUNNING.store(true, Ordering::SeqCst);
         }
+        r
     }
 
     /// Nobody owns the keyring's name. If the bus can start it on demand (a lazily started
@@ -828,7 +847,15 @@ impl Keychain {
                 },
                 r => r,
             }
-            .inspect(|_| ACTIVATION_PENDING.store(false, Ordering::SeqCst)),
+            .inspect(|_| {
+                ACTIVATION_PENDING.store(false, Ordering::SeqCst);
+                NOT_RUNNING.store(false, Ordering::SeqCst);
+            })
+            .inspect_err(|e| {
+                if matches!(e, Error::KeychainNotRunning) {
+                    NOT_RUNNING.store(true, Ordering::SeqCst);
+                }
+            }),
             None => Self::probe(),
         }
     }
@@ -1356,6 +1383,12 @@ mod tests {
         g.trip();
         g.reset();
         assert!(g.epoch() > e1);
+        // Resetting an untripped guard (such as `retry_probe` after `KeychainNotRunning`)
+        // also bumps the epoch so cached fallback handles are invalidated.
+        let e2 = g.epoch();
+        assert!(!g.is_tripped());
+        g.reset();
+        assert!(g.epoch() > e2);
     }
 
     #[test]

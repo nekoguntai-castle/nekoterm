@@ -82,10 +82,18 @@ pub fn selection_after_delete(ids: &[String], id: &str) -> Option<String> {
 }
 
 /// The selection after the list was read again: kept when it still exists, else the first.
+#[cfg(test)]
 pub fn selection_after_reload(cur: Option<&str>, list: &[QuickCommand]) -> Option<String> {
     cur.filter(|c| list.iter().any(|q| q.id == *c))
         .map(str::to_string)
         .or_else(|| list.first().map(|q| q.id.clone()))
+}
+
+/// Reconcile selection against the currently visible (filtered) slice of quick commands.
+pub fn selection_for_visible(cur: Option<&str>, visible: &[&QuickCommand]) -> Option<String> {
+    cur.filter(|c| visible.iter().any(|q| q.id == *c))
+        .map(str::to_string)
+        .or_else(|| visible.first().map(|q| q.id.clone()))
 }
 
 /// Unique sorted non-empty folder names across `list`.
@@ -187,11 +195,15 @@ impl QuickUi {
         let mut subs = Vec::new();
         subs.push(cx.subscribe(
             &search,
-            |_this: &mut SettingsDialog, f, ev: &FieldEvent, cx| match ev {
-                FieldEvent::Changed => cx.notify(),
+            |this: &mut SettingsDialog, f, ev: &FieldEvent, cx| match ev {
+                FieldEvent::Changed => {
+                    this.quick_reconcile_selection(cx);
+                    cx.notify();
+                }
                 FieldEvent::Cancel => {
                     if !f.read(cx).text().is_empty() {
                         f.update(cx, |tf, cx| tf.clear(cx));
+                        this.quick_reconcile_selection(cx);
                         cx.notify();
                     }
                 }
@@ -313,8 +325,6 @@ impl SettingsDialog {
                 }
                 match r {
                     Some(Ok((list, bms))) => {
-                        this.quick.selected =
-                            selection_after_reload(this.quick.selected.as_deref(), &list);
                         let folders = unique_folders(&list);
                         let n_folders = folders.len();
                         this.quick
@@ -332,6 +342,7 @@ impl SettingsDialog {
                         this.quick.bookmarks = bms;
                         this.set_quick_commands_meta(&list);
                         this.quick.list = Some(list);
+                        this.quick_reconcile_selection(cx);
                     }
                     Some(Err(e)) => {
                         this.quick.list.get_or_insert_with(Vec::new);
@@ -344,9 +355,25 @@ impl SettingsDialog {
         );
     }
 
-    fn quick_selected(&self) -> Option<&QuickCommand> {
+    fn quick_reconcile_selection(&mut self, cx: &gpui::App) {
+        let Some(list) = self.quick.list.as_ref() else {
+            self.quick.selected = None;
+            return;
+        };
+        let query = self.quick.search.read(cx).text().to_string();
+        let bm_map: HashMap<String, String> = self.quick.bookmarks.iter().cloned().collect();
+        let visible = filter_quick_commands(list, &bm_map, &query);
+        self.quick.selected = selection_for_visible(self.quick.selected.as_deref(), &visible);
+    }
+
+    fn quick_selected(&self, cx: &gpui::App) -> Option<&QuickCommand> {
         let id = self.quick.selected.as_deref()?;
-        self.quick.list.as_ref()?.iter().find(|q| q.id == id)
+        let list = self.quick.list.as_ref()?;
+        let query = self.quick.search.read(cx).text().to_string();
+        let bm_map: HashMap<String, String> = self.quick.bookmarks.iter().cloned().collect();
+        filter_quick_commands(list, &bm_map, &query)
+            .into_iter()
+            .find(|q| q.id == id)
     }
 
     pub fn open_quick_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -497,7 +524,7 @@ impl SettingsDialog {
     }
 
     fn quick_duplicate(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.quick.selected.clone() else {
+        let Some(id) = self.quick_selected(cx).map(|q| q.id.clone()) else {
             return;
         };
         with_store(
@@ -527,7 +554,7 @@ impl SettingsDialog {
         if !self.quick.search.read(cx).text().trim().is_empty() {
             return;
         }
-        let Some(id) = self.quick.selected.clone() else {
+        let Some(id) = self.quick_selected(cx).map(|q| q.id.clone()) else {
             return;
         };
         with_store(
@@ -550,7 +577,7 @@ impl SettingsDialog {
     }
 
     fn quick_ask_delete(&mut self, cx: &mut Context<Self>) {
-        let Some(q) = self.quick_selected() else {
+        let Some(q) = self.quick_selected(cx) else {
             return;
         };
         let (id, name) = (q.id.clone(), display_text(&q.name, 60));
@@ -650,7 +677,7 @@ impl SettingsDialog {
                 cx.notify();
             }
             ("enter", false) => {
-                if let Some(id) = self.quick.selected.clone() {
+                if let Some(id) = self.quick_selected(cx).map(|q| q.id.clone()) {
                     self.quick_begin_edit(Some(id), window, cx);
                 }
             }
@@ -824,7 +851,7 @@ impl SettingsDialog {
                 );
             rows = rows.child(focus_ring_edge(row, p));
         }
-        let has_sel = self.quick_selected().is_some();
+        let has_sel = self.quick_selected(cx).is_some();
         let n = list.len();
         let pos = self
             .quick
@@ -853,7 +880,7 @@ impl SettingsDialog {
                 has_sel,
                 p,
                 cx.listener(|this, _e, window, cx| {
-                    if let Some(id) = this.quick.selected.clone() {
+                    if let Some(id) = this.quick_selected(cx).map(|q| q.id.clone()) {
                         this.quick_begin_edit(Some(id), window, cx);
                     }
                 }),
@@ -1115,5 +1142,116 @@ mod tests {
         assert_eq!(filter_quick_commands(&list, &bms, "df -h")[0].id, "3");
         assert_eq!(filter_quick_commands(&list, &bms, "prod")[0].id, "2");
         assert!(filter_quick_commands(&list, &bms, "nonexistent").is_empty());
+    }
+
+    #[test]
+    fn selection_for_visible_keeps_visible_or_falls_back_to_first_visible() {
+        let a = cmd("1", "Logs", "Ops", "journalctl -f", None);
+        let b = cmd("2", "Restart", "Deploy", "systemctl restart", None);
+        let vis = vec![&b];
+        assert_eq!(selection_for_visible(Some("1"), &vis).as_deref(), Some("2"));
+        assert_eq!(selection_for_visible(Some("2"), &vis).as_deref(), Some("2"));
+        assert_eq!(selection_for_visible(Some("1"), &[]), None);
+        assert_eq!(
+            selection_for_visible(Some("2"), &[&a, &b]).as_deref(),
+            Some("2")
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn quick_selection_reconciles_on_search_and_reload_and_never_acts_on_filtered_out(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::super::{SettingsDialog, SettingsSection};
+        use gpui::{VisualTestContext, size};
+
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let q1 = store
+            .create_quick_command(&QuickCommandInput {
+                name: "Alpha".into(),
+                text: "echo alpha".into(),
+                enter: true,
+                description: String::new(),
+                folder: String::new(),
+                bookmark_id: None,
+            })
+            .unwrap();
+        let q2 = store
+            .create_quick_command(&QuickCommandInput {
+                name: "Beta".into(),
+                text: "echo beta".into(),
+                enter: true,
+                description: String::new(),
+                folder: String::new(),
+                bookmark_id: None,
+            })
+            .unwrap();
+        let svc = crate::app::Services::new(store);
+        cx.update(|app| app.set_global(svc.clone()));
+
+        let (dialog, cx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
+            SettingsDialog::new(SettingsSection::QuickCommands, window, cx)
+        });
+        cx.simulate_resize(size(px(1000.0), px(640.0)));
+        cx.run_until_parked();
+
+        dialog.update(cx, |d, cx| {
+            d.quick_reload(cx);
+        });
+        cx.run_until_parked();
+
+        dialog.read_with(cx, |d, app| {
+            assert_eq!(d.quick.selected.as_deref(), Some(q1.id.as_str()));
+            assert!(d.quick_selected(app).is_some());
+        });
+
+        // Filter to Beta: selection must reconcile to q2.
+        dialog.update(cx, |d, cx| {
+            d.quick.search.update(cx, |f, cx| f.insert_text("beta", cx));
+        });
+        cx.run_until_parked();
+        dialog.read_with(cx, |d, app| {
+            assert_eq!(d.quick.selected.as_deref(), Some(q2.id.as_str()));
+            assert_eq!(
+                d.quick_selected(app).map(|q| q.id.as_str()),
+                Some(q2.id.as_str())
+            );
+        });
+
+        // Filter to nothing: selection becomes None and quick_selected is None.
+        dialog.update(cx, |d, cx| {
+            d.quick
+                .search
+                .update(cx, |f, cx| f.insert_text("-nomatch", cx));
+        });
+        cx.run_until_parked();
+        dialog.read_with(cx, |d, app| {
+            assert_eq!(d.quick.selected, None);
+            assert!(d.quick_selected(app).is_none());
+        });
+
+        // Even if selected was somehow stale (e.g. q1 while filter is "beta"), quick_selected rejects it.
+        dialog.update(cx, |d, cx| {
+            d.quick.search.update(cx, |f, cx| f.set_text("beta", cx));
+            d.quick.selected = Some(q1.id.clone());
+            assert!(d.quick_selected(cx).is_none());
+            d.quick_duplicate(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            svc.store().list_quick_commands().unwrap().len(),
+            2,
+            "quick_duplicate must not act on filtered-out command"
+        );
+
+        // Reload while filter is "beta" must reconcile selection to q2, not q1.
+        dialog.update(cx, |d, cx| {
+            d.quick_reload(cx);
+        });
+        cx.run_until_parked();
+        dialog.read_with(cx, |d, _| {
+            assert_eq!(d.quick.selected.as_deref(), Some(q2.id.as_str()));
+        });
     }
 }

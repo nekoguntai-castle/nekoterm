@@ -14,7 +14,7 @@ use super::localfs;
 use super::path::{LocalNameRules, NameSet, RemotePath, check_remote_name, sanitize_component};
 use super::transfer::{
     Dest, FileEvent, FileOutcome, Info, LocalChild, Place, RemoteNames, Run, Signal, SkipReason,
-    SymlinkPolicy, transfer_file,
+    SymlinkPolicy, transfer_file_counted,
 };
 use super::wire::FileType;
 use crate::ssh::Untrusted;
@@ -152,7 +152,7 @@ impl Lister {
     }
 }
 
-type FileDone = (Untrusted, u64, Result<FileOutcome, SftpError>);
+type FileDone = (Untrusted, u64, u64, Result<FileOutcome, SftpError>);
 
 struct Job {
     src: Place,
@@ -329,7 +329,7 @@ pub(crate) async fn transfer_tree(
             }
             tokio::select! {
                 biased;
-                Some((label, size, res)) = inflight.next(), if !inflight.is_empty() => {
+                Some((label, size, counted, res)) = inflight.next(), if !inflight.is_empty() => {
                     match res {
                         Ok(FileOutcome::Completed { bytes, destination, .. }) => {
                             ctx_ref.rep().files_completed += 1;
@@ -340,14 +340,20 @@ pub(crate) async fn transfer_tree(
                         }
                         Ok(FileOutcome::Skipped(SkipReason::FinishedEarlier)) => {
                             // Done and counted by an earlier attempt: neither counted nor announced again.
-                            run.tracker.add_bytes(size);
+                            let rem = size.saturating_sub(counted);
+                            if rem > 0 {
+                                run.tracker.add_bytes(rem);
+                            }
                             run.tracker.file_done();
                         }
                         Ok(FileOutcome::Skipped(reason)) => {
                             ctx_ref.rep().files_skipped += 1;
                             run.temps.clear_failure(&label.to_string());
                             // Skipped bytes count as done so the bar still reaches the end.
-                            run.tracker.add_bytes(size);
+                            let rem = size.saturating_sub(counted);
+                            if rem > 0 {
+                                run.tracker.add_bytes(rem);
+                            }
                             run.tracker.file_done();
                             run.emit(FileEvent::Skipped { path: label, reason });
                         }
@@ -375,12 +381,12 @@ pub(crate) async fn transfer_tree(
                                 let Some(fctl) = run.fctl.begin(&key, &run.ctl) else {
                                     // Whatever an earlier attempt left of it goes too.
                                     run.temps.remove_partial_of(&j.dst).await;
-                                    return (j.label, size, Ok(FileOutcome::Skipped(SkipReason::UserSkipped)));
+                                    return (j.label, size, 0, Ok(FileOutcome::Skipped(SkipReason::UserSkipped)));
                                 };
                                 let frun = Run { ctl: fctl, label: Some(j.label.clone()), ..run.clone() };
                                 run.tracker.set_current(Some(j.label.clone()));
                                 run.emit(FileEvent::Started { path: j.label.clone() });
-                                let r = transfer_file(&frun, &j.src, &j.dst, &j.info, Some(&j.names), run.opts.symlinks == SymlinkPolicy::Follow).await;
+                                let (r, counted) = transfer_file_counted(&frun, &j.src, &j.dst, &j.info, Some(&j.names), run.opts.symlinks == SymlinkPolicy::Follow).await;
                                 run.fctl.end(&key);
                                 // A file the user skipped ends as a cancel of that file alone.
                                 let r = match r {
@@ -396,7 +402,7 @@ pub(crate) async fn transfer_tree(
                                     }
                                     r => r,
                                 };
-                                (j.label, size, r)
+                                (j.label, size, counted, r)
                             }));
                         }
                         None => open = false,
@@ -794,7 +800,25 @@ fn walk<'a>(
                         if new {
                             ctx.rep().dirs_created += 1;
                         }
-                        let a = child_ancestors.unwrap_or_else(|| ancestors.clone());
+                        let a = match child_ancestors {
+                            Some(a) => a,
+                            None if o.symlinks == SymlinkPolicy::Follow => {
+                                let mut a = ancestors.clone();
+                                match dir_key(&child_src).await {
+                                    Ok(k) => {
+                                        if !a.contains(&k) {
+                                            a.push(k);
+                                        }
+                                    }
+                                    Err(e) if e.is_transient() || e.ends_session() => {
+                                        return Err(e);
+                                    }
+                                    Err(_) => {}
+                                }
+                                a
+                            }
+                            None => ancestors.clone(),
+                        };
                         let end = walk(
                             ctx,
                             child_src,
@@ -1005,5 +1029,155 @@ mod tests {
             batches += 1;
         }
         assert_eq!((total, batches), (600, 3));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn follow_symlinks_tracks_plain_directories_in_ancestors_to_catch_loops() {
+        use super::super::partial::TempFiles;
+        use super::super::progress::Tracker;
+        use super::super::transfer::{ControlToken, FileControl, TransferOptions};
+        use std::time::Duration;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let d = tempfile::tempdir().unwrap();
+            let src_root = d.path().join("src");
+            let dst_root = d.path().join("dst");
+            std::fs::create_dir_all(src_root.join("sub").join("inner")).unwrap();
+            std::fs::write(src_root.join("sub").join("a.txt"), b"hello").unwrap();
+            // Two-hop loop through plain directories: src -> sub -> inner -> ../sub.
+            std::os::unix::fs::symlink(
+                src_root.join("sub"),
+                src_root.join("sub").join("inner").join("loop_to_sub"),
+            )
+            .unwrap();
+
+            let opts = Arc::new(TransferOptions {
+                symlinks: SymlinkPolicy::Follow,
+                ..TransferOptions::default()
+            });
+            let tracker = Arc::new(Tracker::new(Duration::from_millis(10), Box::new(|_| {})));
+            let run = Run {
+                opts,
+                ctl: ControlToken::new(),
+                tracker,
+                ask: Arc::new(tokio::sync::Mutex::new(())),
+                temps: TempFiles::new(),
+                umask: 0o022,
+                files: None,
+                fctl: FileControl::new(),
+                label: None,
+            };
+            let res = transfer_tree(
+                &run,
+                &Place::Local(src_root),
+                &Place::Local(dst_root.clone()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(res.report.files_completed, 1, "sub must not be duplicated");
+            assert!(
+                res.report
+                    .warnings
+                    .iter()
+                    .any(|w| w.as_str().contains("symbolic link loop not followed")),
+                "expected loop warning: {:?}",
+                res.report.warnings
+            );
+            assert!(dst_root.join("sub").join("a.txt").exists());
+            assert!(
+                !dst_root
+                    .join("sub")
+                    .join("inner")
+                    .join("loop_to_sub")
+                    .exists()
+            );
+        })
+        .await
+        .expect("follow_symlinks_tracks_plain_directories_in_ancestors_to_catch_loops timed out");
+    }
+
+    #[tokio::test]
+    async fn tree_post_copy_skip_does_not_double_count_into_max_total_bytes() {
+        use super::super::partial::TempFiles;
+        use super::super::progress::Tracker;
+        use super::super::transfer::{
+            Conflict, ConflictAction, ConflictDecision, ConflictPolicy, ConflictResolver,
+            ControlToken, FileControl, TransferOptions,
+        };
+        use std::time::Duration;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let d = tempfile::tempdir().unwrap();
+            let src_root = d.path().join("src");
+            let dst_root = d.path().join("dst");
+            std::fs::create_dir_all(&src_root).unwrap();
+            std::fs::create_dir_all(&dst_root).unwrap();
+            std::fs::write(src_root.join("a.bin"), vec![b'x'; 100]).unwrap();
+
+            let dst_race = dst_root.join("a.bin");
+            let raced = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let raced_cb = raced.clone();
+            let tracker = Arc::new(Tracker::new(
+                Duration::from_millis(10),
+                Box::new(move |snap| {
+                    if snap.bytes_done > 0
+                        && !raced_cb.swap(true, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        let _ = std::fs::write(&dst_race, b"appeared-mid-copy");
+                    }
+                }),
+            ));
+            struct SkipResolver(Arc<std::sync::atomic::AtomicUsize>);
+            impl ConflictResolver for SkipResolver {
+                fn resolve<'a>(
+                    &'a self,
+                    _c: &'a Conflict,
+                ) -> std::pin::Pin<
+                    Box<dyn std::future::Future<Output = ConflictDecision> + Send + 'a>,
+                > {
+                    Box::pin(async move {
+                        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        ConflictDecision {
+                            action: ConflictAction::Skip,
+                            apply_to_all: false,
+                        }
+                    })
+                }
+            }
+            let asks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let opts = Arc::new(TransferOptions {
+                conflict: ConflictPolicy::Ask,
+                resolver: Some(Arc::new(SkipResolver(asks.clone()))),
+                max_total_bytes: Some(150),
+                keep_partial_on_failure: false,
+                ..TransferOptions::default()
+            });
+            let run = Run {
+                opts,
+                ctl: ControlToken::new(),
+                tracker: tracker.clone(),
+                ask: Arc::new(tokio::sync::Mutex::new(())),
+                temps: TempFiles::new(),
+                umask: 0o022,
+                files: None,
+                fctl: FileControl::new(),
+                label: None,
+            };
+            let res = transfer_tree(&run, &Place::Local(src_root), &Place::Local(dst_root))
+                .await
+                .unwrap();
+            assert_eq!(asks.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(res.report.files_skipped, 1);
+            assert_eq!(
+                tracker
+                    .counters
+                    .bytes_done
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                100
+            );
+        })
+        .await
+        .expect("tree_post_copy_skip_does_not_double_count_into_max_total_bytes timed out");
     }
 }

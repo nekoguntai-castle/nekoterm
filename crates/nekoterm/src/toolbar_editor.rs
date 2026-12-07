@@ -656,6 +656,25 @@ impl ToolbarEditor {
     }
 
     pub fn emit_done(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.selected_id.as_deref()
+            && let Some(item) = self.working.find_item(id)
+            && let ToolbarItemKind::Button { action, .. } = &item.kind
+            && matches!(actions::parse(action), Ok(Action::SendText { .. }))
+        {
+            let latest = self.send_text_field.read(cx).text().to_string();
+            let normalized = actions::normalize_send_text(&latest);
+            if let Err(e) =
+                actions::check_send_text(&normalized, MAX_SEND_TEXT_BYTES, MAX_SEND_TEXT_LINES)
+            {
+                self.validation_error = Some(format!("Send text: {e}"));
+                cx.notify();
+                return;
+            }
+        }
+        if self.validation_error.is_some() {
+            cx.notify();
+            return;
+        }
         if let Err(why) = nekoterm_store::toolbar::validate_config(&self.working) {
             self.validation_error = Some(why);
             cx.notify();
@@ -1225,12 +1244,23 @@ impl ToolbarEditor {
             .child(grid)
     }
 
+    fn toggle_send_enter(&mut self, enter_val: bool, cx: &mut Context<Self>) {
+        let latest = self.send_text_field.read(cx).text().to_string();
+        let normalized = actions::normalize_send_text(&latest);
+        self.apply_selected_action(
+            Action::SendText {
+                text: normalized,
+                enter: !enter_val,
+            },
+            cx,
+        );
+    }
+
     fn render_action_args(&self, action: &Action, cx: &Context<Self>) -> Div {
         let p = self.palette;
         match action {
-            Action::SendText { text, enter } => {
+            Action::SendText { enter, .. } => {
                 let enter_val = *enter;
-                let text_val = text.clone();
                 div()
                     .flex()
                     .flex_col()
@@ -1243,19 +1273,7 @@ impl ToolbarEditor {
                         true,
                         &p,
                         cx.listener(move |this, _, _, cx| {
-                            let latest = this.send_text_field.read(cx).text().to_string();
-                            let normalized = actions::normalize_send_text(if latest.is_empty() {
-                                &text_val
-                            } else {
-                                &latest
-                            });
-                            this.apply_selected_action(
-                                Action::SendText {
-                                    text: normalized,
-                                    enter: !enter_val,
-                                },
-                                cx,
-                            );
+                            this.toggle_send_enter(enter_val, cx);
                         }),
                     ))
             }
@@ -2441,6 +2459,146 @@ mod tests {
             assert!(
                 h.ed.read(app).config().find_item("drag-rm").is_none(),
                 "off-bar drop onto scrim must still remove item"
+            );
+        });
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn emit_done_rejects_when_send_text_field_is_empty_or_invalid(cx: &mut gpui::TestAppContext) {
+        let mut initial = ToolbarConfig::default();
+        initial.add_item(
+            ToolbarItem {
+                id: "st-1".into(),
+                kind: ToolbarItemKind::Button {
+                    action: Action::SendText {
+                        text: "echo old".into(),
+                        enter: true,
+                    }
+                    .text(),
+                    icon: None,
+                    label: Some("Send".into()),
+                    tooltip: None,
+                },
+            },
+            None,
+        );
+
+        let ed = cx.new(|cx| {
+            ToolbarEditor::new(
+                initial,
+                Vec::new(),
+                Vec::new(),
+                Palette::from_theme(&nekoterm_store::theme::builtin_themes()[0]),
+                cx,
+            )
+        });
+
+        let done_count = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let done_c = done_count.clone();
+        cx.update(|cx| {
+            cx.subscribe(&ed, move |_, ev, _| {
+                if matches!(ev, ToolbarEditorEvent::Done { .. }) {
+                    done_c.set(done_c.get() + 1);
+                }
+            })
+            .detach();
+        });
+
+        ed.update(cx, |e, cx| {
+            e.select_item(Some("st-1".into()), cx);
+            e.send_text_field.update(cx, |f, cx| {
+                f.set_text("", cx);
+                cx.emit(FieldEvent::Changed);
+            });
+        });
+        cx.run_until_parked();
+
+        ed.update(cx, |e, cx| {
+            assert!(
+                e.validation_error.is_some(),
+                "clearing send_text_field must set validation_error"
+            );
+            e.emit_done(cx);
+        });
+        assert_eq!(
+            done_count.get(),
+            0,
+            "emit_done must not save stale SendText when send_text_field is empty"
+        );
+
+        // Even if validation_error was cleared externally, emit_done re-validates send_text_field.
+        ed.update(cx, |e, cx| {
+            e.validation_error = None;
+            e.emit_done(cx);
+            assert!(e.validation_error.is_some());
+        });
+        assert_eq!(done_count.get(), 0);
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn toggling_send_enter_while_send_text_field_empty_does_not_resurrect_stale_text(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut initial = ToolbarConfig::default();
+        initial.add_item(
+            ToolbarItem {
+                id: "st-1".into(),
+                kind: ToolbarItemKind::Button {
+                    action: Action::SendText {
+                        text: "echo old".into(),
+                        enter: true,
+                    }
+                    .text(),
+                    icon: None,
+                    label: Some("Send".into()),
+                    tooltip: None,
+                },
+            },
+            None,
+        );
+
+        let ed = cx.new(|cx| {
+            ToolbarEditor::new(
+                initial,
+                Vec::new(),
+                Vec::new(),
+                Palette::from_theme(&nekoterm_store::theme::builtin_themes()[0]),
+                cx,
+            )
+        });
+
+        ed.update(cx, |e, cx| {
+            e.select_item(Some("st-1".into()), cx);
+            e.send_text_field.update(cx, |f, cx| {
+                f.set_text("", cx);
+                cx.emit(FieldEvent::Changed);
+            });
+        });
+        cx.run_until_parked();
+
+        ed.update(cx, |e, cx| {
+            assert!(e.validation_error.is_some());
+            e.toggle_send_enter(true, cx);
+            assert!(
+                e.validation_error.is_some(),
+                "toggling Press Enter must not clear validation_error when send_text_field is empty"
+            );
+            let item = e.config().find_item("st-1").expect("item exists");
+            assert_eq!(
+                item.kind,
+                ToolbarItemKind::Button {
+                    action: Action::SendText {
+                        text: "echo old".into(),
+                        enter: true,
+                    }
+                    .text(),
+                    icon: None,
+                    label: Some("Send".into()),
+                    tooltip: None,
+                },
+                "toggling Press Enter must not mutate enter flag while input is invalid"
             );
         });
     }

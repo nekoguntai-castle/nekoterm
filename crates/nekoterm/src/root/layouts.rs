@@ -17,12 +17,10 @@ use std::time::Duration;
 
 const SESSION_SAVE_DEBOUNCE: Duration = Duration::from_millis(1500);
 
-/// Resolve a tab's layout tree for layout/session capture, falling back to a single leaf for a
-/// floating-only tab.
+/// Resolve a tab's layout tree for layout/session capture, including floating panes and
+/// arranging floating-only tabs as a grid.
 fn tab_capture_layout(tab: &crate::ui::panes::Tab) -> Option<crate::ui::panes::Layout> {
-    tab.layout.clone().or_else(|| {
-        (!tab.floating.is_empty()).then_some(crate::ui::panes::Layout::Leaf(tab.active))
-    })
+    crate::ui::dock::effective_source_layout(tab)
 }
 
 impl Root {
@@ -1221,5 +1219,32 @@ mod tests {
             verify_layout_unchanged(&store, &orig.id, &fp),
             Err(LayoutVerifyError::Missing)
         ));
+    }
+
+    #[test]
+    fn tab_capture_layout_includes_floating_panes_in_mixed_and_floating_only_tabs() {
+        let mut ws = crate::ui::panes::Workspace::<u8>::default();
+        let p_tiled = PaneId::alloc();
+        let p_float = PaneId::alloc();
+        let area = Rect::new(0.0, 0.0, 1000.0, 640.0);
+
+        let mixed = ws.push_tab(1, "mixed".into(), p_tiled, 1);
+        ws.split_pane(p_tiled, Axis::Horizontal, p_float, 2)
+            .unwrap();
+        assert!(ws.toggle_float_pane_in(p_float, area).is_some());
+        let mixed_layout = tab_capture_layout(&ws.tabs[mixed]).expect("mixed layout");
+        assert_eq!(mixed_layout.leaves(), vec![p_tiled, p_float]);
+
+        let pf1 = PaneId::alloc();
+        let pf2 = PaneId::alloc();
+        let float_only = ws.push_tab(2, "float-only".into(), pf1, 3);
+        ws.split_pane(pf1, Axis::Horizontal, pf2, 4).unwrap();
+        assert!(ws.toggle_float_pane_in(pf1, area).is_some());
+        assert!(ws.toggle_float_pane_in(pf2, area).is_some());
+        let float_layout = tab_capture_layout(&ws.tabs[float_only]).expect("float layout");
+        let leaves = float_layout.leaves();
+        assert_eq!(leaves.len(), 2);
+        assert!(leaves.contains(&pf1));
+        assert!(leaves.contains(&pf2));
     }
 }
