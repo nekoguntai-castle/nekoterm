@@ -3314,6 +3314,15 @@ impl Render for Sidebar {
                 p,
             ))
             .child(with_tooltip(
+                header_btn("sb-discover-hosts", "\u{25ce}", false).on_click(cx.listener(
+                    |_s, _e, _w, cx| {
+                        cx.emit(AppRequest::Run(crate::actions::Action::DiscoverHosts))
+                    },
+                )),
+                "Discover hosts (Tailscale / Cloud / VMs)",
+                p,
+            ))
+            .child(with_tooltip(
                 header_btn("sb-quick-connect", ">_", false).on_click(cx.listener(
                     |_s, _e, _w, cx| cx.emit(AppRequest::Run(crate::actions::Action::QuickConnect)),
                 )),
