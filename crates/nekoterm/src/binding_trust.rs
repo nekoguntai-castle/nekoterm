@@ -763,6 +763,13 @@ fn entry_lines(
                     true,
                 ));
             }
+            if r.clipboard_mode == nekoterm_store::model::RdpClipboardMode::Bidirectional {
+                out.push(DetailLine::new(
+                    l("Clipboard"),
+                    "bidirectional clipboard sync (shares clipboard automatically with the host)",
+                    true,
+                ));
+            }
         }
         Session::Vnc(v) => {
             let user = if v.username.trim().is_empty() {
@@ -1644,5 +1651,28 @@ mod tests {
         toolbar::save_to_settings(&mut s, &cfg);
         assert!(apply(&mut s, &[]));
         assert!(!records(&s).contains(&rec));
+    }
+
+    #[test]
+    fn rdp_bidirectional_clipboard_adds_trust_warning_line() {
+        let mut bm = Bookmark::rdp("Win", "win.example", "alice");
+        if let Session::Rdp(ref mut r) = bm.session {
+            r.clipboard_mode = nekoterm_store::model::RdpClipboardMode::Bidirectional;
+        }
+        let resolved = resolve(&bm, &|_| None);
+        let lines = resolved.lines();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.danger && l.label == "Clipboard" && l.text.contains("bidirectional")),
+            "expected bidirectional clipboard warning in {lines:?}"
+        );
+
+        let mut bm_manual = Bookmark::rdp("WinManual", "win.example", "alice");
+        if let Session::Rdp(ref mut r) = bm_manual.session {
+            r.clipboard_mode = nekoterm_store::model::RdpClipboardMode::Manual;
+        }
+        let lines_manual = resolve(&bm_manual, &|_| None).lines();
+        assert!(!lines_manual.iter().any(|l| l.label == "Clipboard"));
     }
 }

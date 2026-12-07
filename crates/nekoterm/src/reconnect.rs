@@ -77,7 +77,7 @@ pub fn is_retryable_reason(reason: &Reason) -> bool {
         | Reason::SerialUnplugged
         | Reason::SerialNotFound
         | Reason::SerialBusy
-        | Reason::RdpCredSspUnsupported
+        | Reason::RdpNlaRequired
         | Reason::ProgramEnded(_)
         | Reason::Cancelled
         | Reason::Other(_) => false,
@@ -392,7 +392,7 @@ mod tests {
             Reason::SerialUnplugged,
             Reason::SerialNotFound,
             Reason::SerialBusy,
-            Reason::RdpCredSspUnsupported,
+            Reason::RdpNlaRequired,
             Reason::ProgramEnded("exited with status 0".into()),
             Reason::ProgramEnded("exited with status 1".into()),
             Reason::Cancelled,

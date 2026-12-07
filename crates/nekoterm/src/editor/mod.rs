@@ -3320,25 +3320,111 @@ impl BookmarkEditor {
                 .child(div().w(px(90.0)).child(self.field("rdp_height")));
             c = c.child(form_row(
                 "Resolution",
-                Some("Requested desktop size (up to 4096x2048).".into()),
+                Some("Initial requested desktop size (up to 4096x2048).".into()),
                 res,
+                &p,
+            ));
+            c = c.child(form_row(
+                "Dynamic resize",
+                Some("Resize the remote desktop automatically when the pane resizes (requires DisplayControl support on the server).".into()),
+                self.check(
+                    "rdp-dynamic-resize".into(),
+                    "Match remote desktop to pane size",
+                    m.rdp_dynamic_resize,
+                    cx,
+                    |m, v| m.rdp_dynamic_resize = v,
+                ),
+                &p,
+            ));
+            let sec_pick = |label: &'static str,
+                            v: nekoterm_store::model::RdpSecurityMode,
+                            cx: &mut Context<Self>| {
+                segment(
+                    eid(format!("rdp-sec-{label}")),
+                    label,
+                    m.rdp_security_mode == v,
+                    &p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        this.sync(cx);
+                        this.m.rdp_security_mode = v;
+                        this.on_changed(cx);
+                    }),
+                )
+            };
+            c = c.child(form_row(
+                "Security",
+                None,
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(segmented(
+                        "rdp-security-mode",
+                        &p,
+                        vec![
+                            sec_pick(
+                                "Auto (NLA / TLS)",
+                                nekoterm_store::model::RdpSecurityMode::Auto,
+                                cx,
+                            ),
+                            sec_pick(
+                                "NLA only",
+                                nekoterm_store::model::RdpSecurityMode::NlaOnly,
+                                cx,
+                            ),
+                            sec_pick(
+                                "TLS only",
+                                nekoterm_store::model::RdpSecurityMode::TlsOnly,
+                                cx,
+                            ),
+                        ],
+                    ))
+                    .child(message(RDP_TLS_ONLY_NOTE, p.text_dim)),
+                &p,
+            ));
+            let clip_pick = |label: &'static str,
+                             v: nekoterm_store::model::RdpClipboardMode,
+                             cx: &mut Context<Self>| {
+                segment(
+                    eid(format!("rdp-clip-{label}")),
+                    label,
+                    m.rdp_clipboard_mode == v,
+                    &p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        this.sync(cx);
+                        this.m.rdp_clipboard_mode = v;
+                        this.on_changed(cx);
+                    }),
+                )
+            };
+            c = c.child(form_row(
+                "Clipboard",
+                Some("Private tabs limit clipboard to Manual; View-only disables outbound clipboard.".into()),
+                segmented(
+                    "rdp-clipboard-mode",
+                    &p,
+                    vec![
+                        clip_pick("Off", nekoterm_store::model::RdpClipboardMode::Off, cx),
+                        clip_pick("Manual", nekoterm_store::model::RdpClipboardMode::Manual, cx),
+                        clip_pick(
+                            "Bidirectional",
+                            nekoterm_store::model::RdpClipboardMode::Bidirectional,
+                            cx,
+                        ),
+                    ],
+                ),
                 &p,
             ));
             c = c.child(form_row(
                 "TLS",
                 Some("Enable only for trusted hosts with self-signed certificates.".into()),
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(self.check(
-                        "rdp-tls-self".into(),
-                        "Accept self-signed certificates",
-                        m.rdp_tls_accept_self_signed,
-                        cx,
-                        |m, v| m.rdp_tls_accept_self_signed = v,
-                    ))
-                    .child(message(RDP_TLS_ONLY_NOTE, p.text_dim)),
+                self.check(
+                    "rdp-tls-self".into(),
+                    "Accept self-signed certificates",
+                    m.rdp_tls_accept_self_signed,
+                    cx,
+                    |m, v| m.rdp_tls_accept_self_signed = v,
+                ),
                 &p,
             ));
         }
@@ -3675,8 +3761,8 @@ impl Render for BookmarkEditor {
     }
 }
 
-/// Helper note shown under the RDP TLS option in the bookmark editor (non-focusable).
-const RDP_TLS_ONLY_NOTE: &str = "Uses TLS-only RDP (such as xrdp or hosts with NLA turned off). CredSSP/NLA is planned for a later release.";
+/// Helper note shown under the RDP Security option in the bookmark editor (non-focusable).
+const RDP_TLS_ONLY_NOTE: &str = "Auto negotiates CredSSP/NLA (recommended for Windows) or TLS; use TLS only for non-NLA hosts such as xrdp. Plaintext RDP is never allowed.";
 
 /// Tiny conditional-builder helper (gpui's `when` needs the `FluentBuilder` trait import).
 trait WhenSsh: Sized {
@@ -3693,8 +3779,9 @@ mod tests {
 
     #[test]
     fn rdp_tls_only_note_mentions_tls_only_and_credssp_nla() {
-        assert!(RDP_TLS_ONLY_NOTE.contains("TLS-only"));
         assert!(RDP_TLS_ONLY_NOTE.contains("CredSSP/NLA"));
+        assert!(RDP_TLS_ONLY_NOTE.contains("TLS only"));
+        assert!(RDP_TLS_ONLY_NOTE.contains("Plaintext RDP is never allowed"));
     }
 
     /// The editor opened a bookmark while it named profile P. P is deleted (the store clears the

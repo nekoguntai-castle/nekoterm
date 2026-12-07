@@ -5,8 +5,8 @@
 use nekoterm_core::ssh::{valid_host, valid_user};
 use nekoterm_store::Bookmark;
 use nekoterm_store::model::{
-    AuthMethod, InlineHost, JumpHost, LocalSession, PortForward, Proxy, RdpSession, Session,
-    SshSession, VncSession, default_auth_order,
+    AuthMethod, InlineHost, JumpHost, LocalSession, PortForward, Proxy, RdpClipboardMode,
+    RdpSecurityMode, RdpSession, Session, SshSession, VncSession, default_auth_order,
 };
 use nekoterm_store::util::has_control_chars;
 use std::collections::BTreeMap;
@@ -113,6 +113,9 @@ pub struct FormModel {
     pub rdp_width: String,
     pub rdp_height: String,
     pub rdp_tls_accept_self_signed: bool,
+    pub rdp_security_mode: RdpSecurityMode,
+    pub rdp_clipboard_mode: RdpClipboardMode,
+    pub rdp_dynamic_resize: bool,
     pub rd_view_only: bool,
     pub rd_scale_to_fit: bool,
     // overrides
@@ -273,6 +276,9 @@ impl FormModel {
             rdp_width: "1280".into(),
             rdp_height: "720".into(),
             rdp_tls_accept_self_signed: false,
+            rdp_security_mode: RdpSecurityMode::Auto,
+            rdp_clipboard_mode: RdpClipboardMode::Off,
+            rdp_dynamic_resize: true,
             rd_view_only: false,
             rd_scale_to_fit: true,
             profile_id: b.profile_id.clone(),
@@ -434,6 +440,9 @@ impl FormModel {
                 m.rdp_width = r.width.to_string();
                 m.rdp_height = r.height.to_string();
                 m.rdp_tls_accept_self_signed = r.tls_accept_self_signed;
+                m.rdp_security_mode = r.security_mode;
+                m.rdp_clipboard_mode = r.clipboard_mode;
+                m.rdp_dynamic_resize = r.dynamic_resize;
                 m.rd_view_only = r.view_only;
                 m.rd_scale_to_fit = r.scale_to_fit;
             }
@@ -613,6 +622,9 @@ impl FormModel {
                 r.width = self.rdp_width.trim().parse().unwrap_or(1280);
                 r.height = self.rdp_height.trim().parse().unwrap_or(720);
                 r.tls_accept_self_signed = self.rdp_tls_accept_self_signed;
+                r.security_mode = self.rdp_security_mode;
+                r.clipboard_mode = self.rdp_clipboard_mode;
+                r.dynamic_resize = self.rdp_dynamic_resize;
                 r.view_only = self.rd_view_only;
                 r.scale_to_fit = self.rd_scale_to_fit;
                 b.session = Session::Rdp(r);
@@ -1785,6 +1797,9 @@ mod tests {
             s.view_only = true;
             s.scale_to_fit = false;
             s.tls_accept_self_signed = true;
+            s.security_mode = RdpSecurityMode::NlaOnly;
+            s.clipboard_mode = RdpClipboardMode::Bidirectional;
+            s.dynamic_resize = false;
             s.extra.insert("future".into(), json!(42));
         }
         let mut m = FormModel::from_bookmark(&rdp);

@@ -20,12 +20,16 @@ use gpui::{
     Subscription, Task, Window, canvas, div, fill, point, px, size,
 };
 use nekoterm_core::remote_desktop::{
-    DisconnectReason, RemoteDesktopCommand, RemoteDesktopConfig, RemoteDesktopEvent as CoreEvent,
-    RemoteDesktopProtocol, RemoteDesktopSession,
+    DisconnectReason, RdpClipboardMode, RdpSecurityMode, RemoteDesktopCommand, RemoteDesktopConfig,
+    RemoteDesktopEvent as CoreEvent, RemoteDesktopProtocol, RemoteDesktopSession,
 };
 use nekoterm_store::lease::Leased;
-use nekoterm_store::model::{RdpSession, VncSession};
+use nekoterm_store::model::{
+    RdpClipboardMode as StoreClipboardMode, RdpSecurityMode as StoreSecurityMode, RdpSession,
+    VncSession,
+};
 use nekoterm_store::{SecretKey, SecretString};
+use sha2::{Digest, Sha256};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -51,6 +55,9 @@ pub struct RemoteDesktopPlan {
     pub view_only: bool,
     pub scale_to_fit: bool,
     pub tls_accept_self_signed: bool,
+    pub security_mode: RdpSecurityMode,
+    pub clipboard_mode: RdpClipboardMode,
+    pub dynamic_resize: bool,
     pub label: String,
     pub bookmark_id: Option<String>,
     pub trust: Option<Box<crate::binding_trust::Trust>>,
@@ -67,6 +74,9 @@ impl std::fmt::Debug for RemoteDesktopPlan {
             .field("port", &self.port)
             .field("username", &self.username)
             .field("has_password", &self.password.is_some())
+            .field("security_mode", &self.security_mode)
+            .field("clipboard_mode", &self.clipboard_mode)
+            .field("dynamic_resize", &self.dynamic_resize)
             .field("private", &self.private)
             .finish()
     }
@@ -91,6 +101,17 @@ impl RemoteDesktopPlan {
             view_only: r.view_only,
             scale_to_fit: r.scale_to_fit,
             tls_accept_self_signed: r.tls_accept_self_signed,
+            security_mode: match r.security_mode {
+                StoreSecurityMode::Auto => RdpSecurityMode::Auto,
+                StoreSecurityMode::NlaOnly => RdpSecurityMode::NlaOnly,
+                StoreSecurityMode::TlsOnly => RdpSecurityMode::TlsOnly,
+            },
+            clipboard_mode: match r.clipboard_mode {
+                StoreClipboardMode::Off => RdpClipboardMode::Off,
+                StoreClipboardMode::Manual => RdpClipboardMode::Manual,
+                StoreClipboardMode::Bidirectional => RdpClipboardMode::Bidirectional,
+            },
+            dynamic_resize: r.dynamic_resize,
             label,
             bookmark_id,
             trust: None,
@@ -118,6 +139,9 @@ impl RemoteDesktopPlan {
             view_only: v.view_only,
             scale_to_fit: v.scale_to_fit,
             tls_accept_self_signed: false,
+            security_mode: RdpSecurityMode::Auto,
+            clipboard_mode: RdpClipboardMode::Off,
+            dynamic_resize: false,
             label,
             bookmark_id,
             trust: None,
@@ -384,6 +408,24 @@ fn rdp_target_changed(
         || prev.domain != next.domain
         || prev.private != next.private
         || prev.tls_accept_self_signed != next.tls_accept_self_signed
+        || prev.security_mode != next.security_mode
+        || prev.clipboard_mode != next.clipboard_mode
+        || prev.dynamic_resize != next.dynamic_resize
+}
+
+fn clip_sha256(text: &str) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(text.as_bytes());
+    h.finalize().into()
+}
+
+fn aligned_resize_target(vw: f32, vh: f32) -> Option<(u16, u16)> {
+    if !vw.is_finite() || !vh.is_finite() || vw < 200.0 || vh < 200.0 {
+        return None;
+    }
+    let w = ((vw.floor() as i32).clamp(200, 4096) as u16 & !1).max(200);
+    let h = (vh.floor() as i32).clamp(200, 4096) as u16;
+    Some((w, h))
 }
 
 fn button_bit(b: MouseButton) -> u8 {
@@ -428,6 +470,11 @@ pub struct RemoteDesktopView {
     retired_images: Vec<Arc<RenderImage>>,
     fb_dirty: bool,
     remote_clipboard: Option<String>,
+    last_sent_clip_hash: Option<[u8; 32]>,
+    last_recv_clip_hash: Option<[u8; 32]>,
+    dynamic_resize_supported: bool,
+    resize_gen: u64,
+    last_resize_target: Option<(u16, u16)>,
     pending_save: Option<(String, nekoterm_store::Destination, Zeroizing<String>)>,
     buttons_held: u8,
     last_fb_pos: Option<(u16, u16)>,
@@ -437,7 +484,9 @@ pub struct RemoteDesktopView {
     pending_pw_prompt: Option<Option<String>>,
     restart_guard: crate::streams::restart::RestartGuard,
     _poll_task: Option<Task<()>>,
+    _resize_task: Option<Task<()>>,
     _dialog_focus_in: Option<Subscription>,
+    _focus_in: Option<Subscription>,
     _focus_out: Option<Subscription>,
 }
 
@@ -498,6 +547,11 @@ impl RemoteDesktopView {
             retired_images: Vec::new(),
             fb_dirty: false,
             remote_clipboard: None,
+            last_sent_clip_hash: None,
+            last_recv_clip_hash: None,
+            dynamic_resize_supported: false,
+            resize_gen: 0,
+            last_resize_target: None,
             pending_save: None,
             buttons_held: 0,
             last_fb_pos: None,
@@ -507,7 +561,9 @@ impl RemoteDesktopView {
             pending_pw_prompt: None,
             restart_guard: crate::streams::restart::RestartGuard::default(),
             _poll_task: None,
+            _resize_task: None,
             _dialog_focus_in: None,
+            _focus_in: None,
             _focus_out: None,
         };
         let dialog = view.dialog_focus.clone();
@@ -515,6 +571,9 @@ impl RemoteDesktopView {
             this.banner_shown_again();
         }));
         let focus = view.focus.clone();
+        view._focus_in = Some(cx.on_focus_in(&focus, window, |this, _w, cx| {
+            this.on_pane_focus_in(cx);
+        }));
         view._focus_out = Some(cx.on_focus_out(&focus, window, |this, _ev, _w, cx| {
             this.release_held_inputs();
             cx.notify();
@@ -611,6 +670,123 @@ impl RemoteDesktopView {
         out
     }
 
+    /// Effective RDP clipboard mode (Private tabs are clamped to Manual max).
+    fn effective_clipboard_mode(&self) -> RdpClipboardMode {
+        if self.plan.protocol != RemoteDesktopProtocol::Rdp {
+            return RdpClipboardMode::Off;
+        }
+        if self.plan.private && self.plan.clipboard_mode == RdpClipboardMode::Bidirectional {
+            RdpClipboardMode::Manual
+        } else {
+            self.plan.clipboard_mode
+        }
+    }
+
+    fn clear_clipboard_state(&mut self) {
+        self.remote_clipboard = None;
+        self.last_sent_clip_hash = None;
+        self.last_recv_clip_hash = None;
+    }
+
+    fn reset_resize_state(&mut self) {
+        self.resize_gen = self.resize_gen.wrapping_add(1);
+        self._resize_task = None;
+        self.last_resize_target = None;
+        self.dynamic_resize_supported = false;
+    }
+
+    fn on_pane_focus_in(&mut self, cx: &App) {
+        if self.plan.protocol == RemoteDesktopProtocol::Rdp
+            && self.effective_clipboard_mode() == RdpClipboardMode::Bidirectional
+            && !self.plan.private
+            && !self.plan.view_only
+            && self.is_connected()
+        {
+            self.send_os_clipboard_to_remote(cx, false);
+        }
+    }
+
+    fn send_os_clipboard_to_remote(&mut self, cx: &App, force: bool) {
+        if !self.is_connected() || self.plan.view_only {
+            return;
+        }
+        if self.plan.protocol == RemoteDesktopProtocol::Rdp
+            && self.effective_clipboard_mode() == RdpClipboardMode::Off
+        {
+            return;
+        }
+        let Some(text) = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .filter(|t| !t.is_empty())
+        else {
+            return;
+        };
+        let hash = clip_sha256(&text);
+        if !force
+            && (self.last_recv_clip_hash == Some(hash) || self.last_sent_clip_hash == Some(hash))
+        {
+            return;
+        }
+        self.last_sent_clip_hash = Some(hash);
+        if let Some(sess) = &self.session {
+            sess.try_send(RemoteDesktopCommand::ClientClipboard(text));
+        }
+    }
+
+    fn viewport_pixels(&self) -> Option<(f32, f32)> {
+        if let Some(b) = self.canvas_bounds.get() {
+            return Some((f32::from(b.size.width), f32::from(b.size.height)));
+        }
+        self.pane_size.map(|s| {
+            (
+                f32::from(s.width),
+                (f32::from(s.height) - BAR_HEIGHT).max(0.0),
+            )
+        })
+    }
+
+    fn schedule_dynamic_resize(&mut self, vw: f32, vh: f32, cx: &mut Context<Self>) {
+        if self.plan.protocol != RemoteDesktopProtocol::Rdp
+            || !self.plan.dynamic_resize
+            || !self.dynamic_resize_supported
+            || !self.is_connected()
+            || self.plan.view_only
+        {
+            return;
+        }
+        let Some((w, h)) = aligned_resize_target(vw, vh) else {
+            return;
+        };
+        if (w, h) == self.fb_size || self.last_resize_target == Some((w, h)) {
+            return;
+        }
+        self.last_resize_target = Some((w, h));
+        self.resize_gen = self.resize_gen.wrapping_add(1);
+        let generation = self.resize_gen;
+        self._resize_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            let _ = this.update(cx, |view, _cx| {
+                if view.resize_gen != generation
+                    || !view.is_connected()
+                    || !view.plan.dynamic_resize
+                    || !view.dynamic_resize_supported
+                    || view.plan.view_only
+                {
+                    return;
+                }
+                if let Some(sess) = &view.session {
+                    sess.try_send(RemoteDesktopCommand::RequestResize {
+                        width: w,
+                        height: h,
+                    });
+                }
+            });
+        }));
+    }
+
     pub fn set_pane_size(&mut self, size: gpui::Size<Pixels>) {
         self.pane_size = Some(size);
     }
@@ -626,11 +802,12 @@ impl RemoteDesktopView {
         self.release_held_inputs();
         self.session = None;
         self._poll_task = None;
+        self.reset_resize_state();
         self.fb_dirty = false;
         self.buttons_held = 0;
         self.pressed_keys.clear();
         self.last_fb_pos = None;
-        self.remote_clipboard = None;
+        self.clear_clipboard_state();
         self.pending_save = None;
         self.session_password = None;
         self.plan.release_password();
@@ -654,6 +831,7 @@ impl RemoteDesktopView {
     pub fn clear_secrets(&mut self, cx: &mut Context<Self>) {
         self.session_password = None;
         self.pending_save = None;
+        self.clear_clipboard_state();
         self.plan.release_password();
         self.plan.password = None;
         if let Phase::NeedPassword {
@@ -700,7 +878,8 @@ impl RemoteDesktopView {
             .reset_for(StartKind::Reconnect { target_changed }, None);
         self.session_password = None;
         self.pending_save = None;
-        self.remote_clipboard = None;
+        self.clear_clipboard_state();
+        self.reset_resize_state();
         self.start_or_prompt_password(window, cx);
     }
 
@@ -722,6 +901,7 @@ impl RemoteDesktopView {
         self.release_held_inputs();
         self.session = None;
         self._poll_task = None;
+        self.reset_resize_state();
         self.pending_pw_prompt = None;
         self.pending_save = None;
         self.down_state.reset_for(StartKind::RestartSame, None);
@@ -794,13 +974,15 @@ impl RemoteDesktopView {
         self.release_held_inputs();
         self.session = None;
         self._poll_task = None;
+        self.reset_resize_state();
         self.pending_pw_prompt = None;
         self.down_state.reset_for(StartKind::RestartSame, None);
         self.buttons_held = 0;
         self.pressed_keys.clear();
         self.last_fb_pos = None;
         self.fb_dirty = false;
-        self.remote_clipboard = None;
+        self.clear_clipboard_state();
+        self.reset_resize_state();
         if let Some(old) = self.current_image.take() {
             let _ = window.drop_image(old);
         }
@@ -831,6 +1013,9 @@ impl RemoteDesktopView {
             connect_timeout: Duration::from_secs(15),
             tls_accept_self_signed: self.plan.tls_accept_self_signed,
             cert_verifier: None,
+            security_mode: self.plan.security_mode,
+            clipboard_mode: self.effective_clipboard_mode(),
+            dynamic_resize: self.plan.dynamic_resize,
         };
 
         let (session, mut ev_rx) = match RemoteDesktopSession::connect(cfg) {
@@ -911,14 +1096,46 @@ impl RemoteDesktopView {
                 cx.notify();
                 (true, false)
             }
+            CoreEvent::Resized { width, height } => {
+                self.fb_size = (width.max(1), height.max(1));
+                self.fb_dirty = true;
+                self.last_fb_pos = None;
+                self.scroll_offset = (0.0, 0.0);
+                self.last_resize_target = Some(self.fb_size);
+                cx.notify();
+                (true, false)
+            }
+            CoreEvent::DynamicResizeSupported(supported) => {
+                self.dynamic_resize_supported = supported;
+                if supported && let Some((vw, vh)) = self.viewport_pixels() {
+                    self.schedule_dynamic_resize(vw, vh, cx);
+                }
+                cx.notify();
+                (true, false)
+            }
             CoreEvent::Bell => {
                 cx.emit(RemoteDesktopViewEvent::Bell);
                 (true, false)
             }
             CoreEvent::ServerClipboard(text) => {
+                if self.plan.protocol == RemoteDesktopProtocol::Rdp
+                    && self.effective_clipboard_mode() == RdpClipboardMode::Off
+                {
+                    return (true, false);
+                }
                 let clean = nekoterm_core::remote_desktop::sanitize_clipboard(&text);
                 if !clean.is_empty() {
-                    self.remote_clipboard = Some(clean);
+                    let hash = clip_sha256(&clean);
+                    self.remote_clipboard = Some(clean.clone());
+                    if self.plan.protocol == RemoteDesktopProtocol::Rdp
+                        && self.effective_clipboard_mode() == RdpClipboardMode::Bidirectional
+                        && !self.plan.private
+                        && self.last_sent_clip_hash != Some(hash)
+                        && self.last_recv_clip_hash != Some(hash)
+                    {
+                        self.last_recv_clip_hash = Some(hash);
+                        cx.write_to_clipboard(ClipboardItem::new_string(clean));
+                    }
                     cx.notify();
                 }
                 (true, false)
@@ -927,6 +1144,8 @@ impl RemoteDesktopView {
                 let was_connected = self.is_connected();
                 self.session = None;
                 self.pending_save = None;
+                self.reset_resize_state();
+                self.clear_clipboard_state();
                 self.fb_dirty = false;
                 self.buttons_held = 0;
                 self.pressed_keys.clear();
@@ -1419,12 +1638,13 @@ impl RemoteDesktopView {
         }
         self.session = None;
         self._poll_task = None;
+        self.reset_resize_state();
         self.pending_save = None;
         self.fb_dirty = false;
         self.buttons_held = 0;
         self.pressed_keys.clear();
         self.last_fb_pos = None;
-        self.remote_clipboard = None;
+        self.clear_clipboard_state();
         if let Some(old) = self.current_image.take() {
             let _ = window.drop_image(old);
         }
@@ -1475,6 +1695,19 @@ impl RemoteDesktopView {
             return;
         }
         let ks = &ev.keystroke;
+        let is_paste = (ks.key == "v" && ks.modifiers.control && !ks.modifiers.alt)
+            || (ks.key == "insert"
+                && ks.modifiers.shift
+                && !ks.modifiers.control
+                && !ks.modifiers.alt);
+        if is_paste
+            && self.plan.protocol == RemoteDesktopProtocol::Rdp
+            && self.effective_clipboard_mode() == RdpClipboardMode::Bidirectional
+            && !self.plan.private
+            && !self.plan.view_only
+        {
+            self.send_os_clipboard_to_remote(cx, false);
+        }
         let keysym = keystroke_to_vnc_keysym(&ks.key, ks.key_char.as_deref(), ks.modifiers.shift)
             .unwrap_or(0);
         let scancode = keystroke_to_rdp_scancode(&ks.key)
@@ -1655,6 +1888,16 @@ impl RemoteDesktopView {
             "View-only: Off"
         };
         let connected = self.is_connected();
+        let is_rdp = self.plan.protocol == RemoteDesktopProtocol::Rdp;
+        let eff_clip = self.effective_clipboard_mode();
+        let clip_mode_label = match eff_clip {
+            RdpClipboardMode::Off => None,
+            RdpClipboardMode::Manual => Some("Clip: Manual"),
+            RdpClipboardMode::Bidirectional => Some("Clip: Auto"),
+        };
+        let auto_resize_active = self.plan.dynamic_resize && self.dynamic_resize_supported;
+        let auto_resize_enabled =
+            connected && self.dynamic_resize_supported && !self.plan.view_only;
 
         type ChipClick =
             Box<dyn Fn(&mut RemoteDesktopView, &mut Window, &mut Context<RemoteDesktopView>)>;
@@ -1724,16 +1967,65 @@ impl RemoteDesktopView {
             .child(div().text_color(hsla(p.text)).child(name))
             .child(div().text_color(hsla(p.text_dim)).child(res))
             .child(div().flex_1())
+            .when_some(clip_mode_label, |d, label| {
+                d.child(
+                    div()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(3.0))
+                        .border_1()
+                        .border_color(hsla(p.border))
+                        .text_color(hsla(p.text_dim))
+                        .child(label),
+                )
+            })
+            .when(is_rdp && eff_clip != RdpClipboardMode::Off, |d| {
+                d.child(chip(
+                    "rd-send-clip",
+                    "Send clipboard".into(),
+                    false,
+                    connected && !self.plan.view_only,
+                    Box::new(|this, _w, cx| {
+                        this.send_os_clipboard_to_remote(cx, true);
+                    }),
+                ))
+            })
             .when(self.remote_clipboard.is_some(), |d| {
                 d.child(chip(
                     "rd-copy-clip",
-                    "Copy remote clipboard".into(),
+                    if is_rdp {
+                        "Copy remote".into()
+                    } else {
+                        "Copy remote clipboard".into()
+                    },
                     false,
                     true,
                     Box::new(|this, _w, cx| {
                         if let Some(text) = &this.remote_clipboard {
                             cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                         }
+                    }),
+                ))
+            })
+            .when(is_rdp, |d| {
+                d.child(chip(
+                    "rd-auto-resize",
+                    "Auto-resize".into(),
+                    auto_resize_active,
+                    auto_resize_enabled,
+                    Box::new(|this, _w, cx| {
+                        this.plan.dynamic_resize = !this.plan.dynamic_resize;
+                        if this.plan.dynamic_resize {
+                            this.last_resize_target = None;
+                            if let Some((vw, vh)) = this.viewport_pixels() {
+                                this.schedule_dynamic_resize(vw, vh, cx);
+                            }
+                        } else {
+                            this.resize_gen = this.resize_gen.wrapping_add(1);
+                            this._resize_task = None;
+                            this.last_resize_target = None;
+                        }
+                        cx.notify();
                     }),
                 ))
             })
@@ -1816,6 +2108,9 @@ impl Render for RemoteDesktopView {
         }
         if let Some(err) = self.pending_pw_prompt.take() {
             self.open_password_prompt(err, window, cx);
+        }
+        if let Some((vw, vh)) = self.viewport_pixels() {
+            self.schedule_dynamic_resize(vw, vh, cx);
         }
         let p = palette::current(cx);
         let bar = self.bar(&p, cx);
@@ -2026,10 +2321,16 @@ impl Render for RemoteDesktopView {
     }
 }
 
+fn is_rdp_nla_required_msg(lower: &str) -> bool {
+    lower.contains("requires credssp")
+        || lower.contains("credssp/nla required")
+        || lower.contains("requires tls with user authentication")
+}
+
 fn reason_from_message(protocol: RemoteDesktopProtocol, msg: &str) -> Reason {
     let lower = msg.to_ascii_lowercase();
-    if protocol == RemoteDesktopProtocol::Rdp && lower.contains("credssp") {
-        Reason::RdpCredSspUnsupported
+    if protocol == RemoteDesktopProtocol::Rdp && is_rdp_nla_required_msg(&lower) {
+        Reason::RdpNlaRequired
     } else if lower.contains("timed out") {
         Reason::TimedOut
     } else if lower.contains("connection refused") {
@@ -2054,8 +2355,8 @@ fn reason_from_disconnect(protocol: RemoteDesktopProtocol, reason: &DisconnectRe
         | DisconnectReason::Io(m)
         | DisconnectReason::Other(m) => {
             let lower = m.to_ascii_lowercase();
-            if protocol == RemoteDesktopProtocol::Rdp && lower.contains("credssp") {
-                Reason::RdpCredSspUnsupported
+            if protocol == RemoteDesktopProtocol::Rdp && is_rdp_nla_required_msg(&lower) {
+                Reason::RdpNlaRequired
             } else if lower.contains("timed out") {
                 Reason::TimedOut
             } else if lower.contains("connection refused") {
@@ -2158,25 +2459,63 @@ mod tests {
     }
 
     #[test]
-    fn rdp_credssp_errors_map_to_plain_english_unsupported_reason() {
+    fn rdp_nla_required_errors_map_to_plain_english_reason() {
         for msg in [
             "Server requires CredSSP/NLA",
             "Server requires TLS with user authentication (CredSSP/NLA)",
             "Negotiation failed: CredSSP/NLA required",
         ] {
             let reason = reason_from_message(RemoteDesktopProtocol::Rdp, msg);
-            assert_eq!(reason, Reason::RdpCredSspUnsupported, "{msg}");
+            assert_eq!(reason, Reason::RdpNlaRequired, "{msg}");
             let shown = reason.shown();
             assert!(shown.headline.contains("CredSSP/NLA"));
+            assert!(shown.headline.contains("Auto"));
             assert!(shown.headline.contains("TLS-only"));
 
             // Untrusted VNC error strings mentioning CredSSP must never show the RDP banner.
             assert_eq!(
                 reason_from_message(RemoteDesktopProtocol::Vnc, msg),
                 Reason::Other(msg.to_string()),
-                "VNC must not map {msg} to RdpCredSspUnsupported"
+                "VNC must not map {msg} to RdpNlaRequired"
             );
         }
+
+        // CredSSP auth failure maps to AuthRejected, not RdpNlaRequired.
+        assert_eq!(
+            reason_from_disconnect(
+                RemoteDesktopProtocol::Rdp,
+                &DisconnectReason::AuthFailed("CredSSP authentication failed".into())
+            ),
+            Reason::AuthRejected
+        );
+    }
+
+    #[test]
+    fn aligned_resize_target_enforces_bounds_and_even_width() {
+        assert_eq!(aligned_resize_target(199.0, 400.0), None);
+        assert_eq!(aligned_resize_target(400.0, 199.0), None);
+        assert_eq!(aligned_resize_target(1281.7, 721.9), Some((1280, 721)));
+        assert_eq!(aligned_resize_target(5000.0, 5000.0), Some((4096, 4096)));
+    }
+
+    #[test]
+    fn rdp_plan_propagates_security_clipboard_and_resize_and_detects_target_change() {
+        let s = RdpSession {
+            host: "win.example".into(),
+            security_mode: StoreSecurityMode::NlaOnly,
+            clipboard_mode: StoreClipboardMode::Bidirectional,
+            dynamic_resize: false,
+            ..Default::default()
+        };
+        let p1 = RemoteDesktopPlan::from_rdp("Win".into(), None, &s, None);
+        assert_eq!(p1.security_mode, RdpSecurityMode::NlaOnly);
+        assert_eq!(p1.clipboard_mode, RdpClipboardMode::Bidirectional);
+        assert!(!p1.dynamic_resize);
+
+        let mut p2 = p1.clone();
+        assert!(!rdp_target_changed(&p1, false, &p2));
+        p2.security_mode = RdpSecurityMode::Auto;
+        assert!(rdp_target_changed(&p1, false, &p2));
     }
 }
 
@@ -2205,6 +2544,9 @@ mod gpui_tests {
             view_only: false,
             scale_to_fit: true,
             tls_accept_self_signed: false,
+            security_mode: RdpSecurityMode::Auto,
+            clipboard_mode: RdpClipboardMode::Off,
+            dynamic_resize: true,
             label: "Test Host".into(),
             bookmark_id: bookmark_id.map(str::to_string),
             trust: None,
@@ -2917,6 +3259,110 @@ mod gpui_tests {
                     matches!(v.phase, Phase::NeedPassword { .. }),
                     "start_or_prompt_password must prompt when leased password is no longer live"
                 );
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn rdp_resized_and_clipboard_safety_gates(cx: &mut gpui::TestAppContext) {
+        // 1. Bidirectional RDP clipboard syncs sanitized text, prevents ping-pong, and clears on lock.
+        let mut plan = test_plan(RemoteDesktopProtocol::Rdp, None);
+        plan.clipboard_mode = RdpClipboardMode::Bidirectional;
+        let (view, win) = cx.update(|cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("initial-local".into()));
+            let mut created = None;
+            let win = cx
+                .open_window(Default::default(), |window, cx| {
+                    let entity = cx.new(|cx| {
+                        RemoteDesktopView::new(
+                            plan,
+                            TermSettings::default(),
+                            Arc::new(Theme::default()),
+                            None,
+                            window,
+                            cx,
+                        )
+                    });
+                    created = Some(entity.clone());
+                    entity
+                })
+                .unwrap();
+            (created.unwrap(), win)
+        });
+
+        cx.update_window(win.into(), |_, _window, cx| {
+            view.update(cx, |v, cx| {
+                let (sess, mut cmd_rx) = RemoteDesktopSession::new_loopback_for_test(
+                    RemoteDesktopProtocol::Rdp,
+                    800,
+                    600,
+                )
+                .unwrap();
+                v.session = Some(sess);
+                v.phase = Phase::Connected;
+                v.last_fb_pos = Some((10, 20));
+                v.scroll_offset = (30.0, 40.0);
+
+                // CoreEvent::Resized updates fb_size, marks dirty, resets pointer/scroll.
+                let _ = v.handle_core_event(
+                    CoreEvent::Resized {
+                        width: 1440,
+                        height: 900,
+                    },
+                    cx,
+                );
+                assert_eq!(v.fb_size, (1440, 900));
+                assert!(v.fb_dirty);
+                assert_eq!(v.last_fb_pos, None);
+                assert_eq!(v.scroll_offset, (0.0, 0.0));
+
+                // DynamicResizeSupported updates support state.
+                let _ = v.handle_core_event(CoreEvent::DynamicResizeSupported(true), cx);
+                assert!(v.dynamic_resize_supported);
+
+                // Incoming server clipboard writes sanitized text to OS clipboard in Bidirectional mode.
+                let _ =
+                    v.handle_core_event(CoreEvent::ServerClipboard("from-rdp\u{202e}!".into()), cx);
+                assert_eq!(v.remote_clipboard.as_deref(), Some("from-rdp!"));
+                assert_eq!(
+                    cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+                    Some("from-rdp!")
+                );
+
+                // Focus-in with the same received clipboard MUST NOT echo back (ping-pong prevented).
+                v.on_pane_focus_in(cx);
+                assert!(cmd_rx.try_recv().is_err());
+
+                // New local clipboard IS sent on focus-in unless view_only.
+                cx.write_to_clipboard(ClipboardItem::new_string("fresh-local".into()));
+                v.plan.view_only = true;
+                v.on_pane_focus_in(cx);
+                assert!(cmd_rx.try_recv().is_err());
+
+                v.plan.view_only = false;
+                v.on_pane_focus_in(cx);
+                assert_eq!(
+                    cmd_rx.try_recv().unwrap(),
+                    RemoteDesktopCommand::ClientClipboard("fresh-local".into())
+                );
+
+                // Private tab clamps Bidirectional -> Manual and never auto-writes OS clipboard.
+                v.plan.private = true;
+                assert_eq!(v.effective_clipboard_mode(), RdpClipboardMode::Manual);
+                let _ =
+                    v.handle_core_event(CoreEvent::ServerClipboard("private-remote".into()), cx);
+                assert_eq!(v.remote_clipboard.as_deref(), Some("private-remote"));
+                assert_eq!(
+                    cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+                    Some("fresh-local")
+                );
+
+                // clear_secrets wipes clipboard buffers and hashes.
+                v.clear_secrets(cx);
+                assert!(v.remote_clipboard.is_none());
+                assert!(v.last_sent_clip_hash.is_none());
+                assert!(v.last_recv_clip_hash.is_none());
             });
         })
         .unwrap();
