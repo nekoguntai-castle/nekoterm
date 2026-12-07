@@ -1,0 +1,117 @@
+# NekoTerm Roadmap
+
+Back to the [README](../README.md) · Live engineering status: [TRACKER.md](TRACKER.md).
+
+This document outlines the `v0.1.0` release baseline and the planned feature milestones for subsequent releases.
+
+## `v0.1.0` — First Official Release (Current)
+
+`v0.1.0` establishes NekoTerm's core architecture and ships all six planned release waves:
+
+- **Core platform**: native Rust application with GPU-rendered UI (`gpui`), `alacritty_terminal` emulation, UI-agnostic session/protocol library (`nekoterm-core`), and SQLite persistence with an encrypted secrets vault (`nekoterm-store`).
+- **Wave 1 — Terminal ergonomics & core unlocks**: overlay scrollbar, per-pane font zoom, OSC 8 and wrapped plain-URL clicking, bell/DECSCUSR cursor parity, command palette quick-switcher, tab strip overflow & menu actions, shell/WSL picker, `~/.ssh/config` host discovery & import, live SSH port-forwarding Tunnels manager, and in-band transfers (ZMODEM, XMODEM, YMODEM, trzsz).
+- **Wave 2 — SSH, SFTP & snippets**: SSH connection sharing across splits and Files views, opt-in `ForwardAgent` with host-key-bound consent, write-only-by-default OSC 52 clipboard, OSC 9/777/99 notifications, Kitty keyboard protocol (`CSI u`), font ligatures, SFTP edit-in-place and `chmod`, SSH/Telnet auto-reconnect, `known_hosts` manager, and Quick Commands v2 (`{{placeholder}}` variables, folders, scoping).
+- **Wave 3 — Workspace, sync & cross-platform parity**: saved workspace layouts & opt-in session restore, multi-window support with tab tear-off/re-attach and cross-window broadcast, macOS parity (`Cmd` keybindings, `libproc` CWD, deep links, `.dmg` packaging & updater), and local-first encrypted file sync (`nekoterm-sync-v1`, 3-way conflict preview, optional watch-folder auto-sync).
+- **Wave 4 — Custom chrome, toolbar & advanced layouts**: custom title bar with tab strip (including Windows 11 Snap Layouts) and system title bar option, customizable global toolbar (drag-and-drop editing, widgets, Send Text), floating/cascaded panes, drag-to-rearrange drop zones, arrange presets, snap zones, and unfocused pane dimming.
+- **Wave 5 — Power-user terminal & ops extras**: inline graphics (Kitty graphics, Sixel, iTerm2), OSC 133 semantic output blocks (click-to-select, sticky prompt, duration badges), asciinema `.cast` recording/export, keyword highlight & trigger rules, built-in SSH keygen & `ssh-copy-id`, opt-in remote resource bar, Docker/Kubernetes container shell discovery, and `en`/`ja` translations.
+- **Wave 6 — Remote desktop & AI/MCP**: native pure-Rust TLS-only RDP and VNC panes with `rdp://` and `vnc://` deep links, opt-in provider-agnostic AI assistant drawer (mandatory confirmation before execution), read-only `nekoterm --mcp` stdio server, opt-in MCP client, and widgets panel.
+- **Workspace & Files refinements**: dockable view rail (left, right, top, bottom edge, or floating window), left/right/bottom docks and own-window views, per-terminal SFTP place memory, SFTP directory compare & 5-preset sync, and a cross-restart transfer ledger.
+
+### Final pre-tag readiness items for `v0.1.0`
+
+- Main window bounds persistence (`feat/main-window-bounds`) and final RDP TLS-only / Settings polish (`fix/v010-rdp-label-and-polish`).
+- Windows on-screen verification pass and updated README screenshots.
+- Real OS keychain verification (beyond fake D-Bus and in-memory store harnesses).
+- macOS hardware sanity check on Apple Silicon / Intel Macs.
+- Owner sign-off on the final `v0.1.0` release tag.
+
+---
+
+## `v0.1.1` — Safety & Switching Release
+
+Focused on making NekoTerm safer for production operations and effortless to adopt from existing terminal/SSH clients.
+
+### Prod Shield (Active Environment-Aware Guardrails)
+
+- **Pre-Enter command firewall**: client-side inspection before sending commands on `PROD`-tagged or guarded panes, gated behind `DANGER_GRACE` confirmation so destructive commands cannot be fired by reflex.
+- **Observe Mode**: one-click read-only pane lock to inspect logs and live output without risking accidental keystrokes or pastes.
+- **Cross-environment broadcast guard**: warn or block when starting or maintaining broadcast typing across a mix of `PROD` and `DEV`/`STG` panes.
+- **SFTP Prod-Lock**: extra confirmation on `PROD` hosts before delete, overwrite, or mirror-delete operations.
+
+### Competitor Bookmark & Theme Importers
+
+Previewed, non-destructive importers with conflict and trust summaries for:
+
+- **PuTTY** (Windows registry sessions)
+- **MobaXterm** (`.mxtsessions`)
+- **Tabby** (`config.yaml`)
+- **Electerm**
+- **Windows Terminal** (`settings.json`)
+
+### First-Run Welcome Tab & `v0.1.0` Follow-ups
+
+- **First-run Welcome Tab**: guided onboarding for quick connect, bookmark/theme import, shell integration setup, and appearance presets.
+- **`v0.1.0` follow-ups**:
+  - `sftp://` deep-link support.
+  - Telnet connect-timeout and TCP keepalive fields in the bookmark editor.
+  - Per-pane broadcast opt-out toggles in the pane header menu.
+  - Keyboard navigation across docked left/right/bottom panel views.
+
+---
+
+## `v0.2.0` — Remote Ops & Distribution Release
+
+Focused on full-compatibility Windows remote desktop, multi-host operations, hardware-backed SSH, and trusted distribution channels.
+
+### RDP CredSSP/NLA, Clipboard & Dynamic Resize
+
+- Full **CredSSP / NLA (Network Level Authentication)** support so NekoTerm connects directly to standard Windows 10/11 and Windows Server hosts with NLA enabled.
+- Bidirectional clipboard redirection and dynamic desktop resize.
+
+### Live Broadcast "Fleet Diff"
+
+- Aggregate OSC 133 command exit codes and normalized output across broadcast panes.
+- Automatically highlight outlier hosts and show inline diffs against the majority output.
+
+### Code Signing & Package Managers
+
+- **Windows Authenticode** code signing and **Apple Developer ID** signing + notarization to eliminate SmartScreen and Gatekeeper warnings.
+- Official distribution manifests for **winget**, **Scoop**, **Homebrew Cask**, **AUR**, and **Flatpak**.
+
+### Hardware Keys & Dynamic Host Discovery
+
+- **FIDO2 hardware security keys**: `sk-ssh-ed25519` / YubiKey verification across platforms.
+- **Dynamic host discovery**: integration with Tailscale, AWS SSM / EC2, and local VM inventory sources.
+
+### Power-User Session Features
+
+- **`tmux -CC` control mode** integration.
+- **Mosh** and **Eternal Terminal** resilient session support.
+- **SFTP inline remote file quick-preview** without leaving the browser.
+
+---
+
+## `v0.3.0+` — Workflow Intelligence & Ecosystem
+
+### Unified Session "Flight Recorder"
+
+- Local-only, secret-redacted per-session timeline linking:
+  - OSC 133 commands, exit codes, and durations,
+  - SFTP edit-in-place pre-edit snapshots (with one-click **SFTP Undo**), and
+  - Active port-forward events.
+- One-click export of a session timeline to a **redacted Markdown postmortem** or a **parameterized Quick Command / Runbook**.
+
+### Extended Automation & Ecosystem
+
+- Richer opt-in MCP and CLI control surface for scripted workflows.
+- Expanded locale coverage beyond English and Japanese.
+- Evaluation of **SPICE** remote desktop support.
+
+---
+
+## Positioning & Design Principles
+
+- **Niche**: native Rust GPU-rendered terminal performance combined with a complete remote-ops suite (SSH, SFTP, Telnet/Serial, RDP/VNC), security-by-construction (destination-bound secrets, host-key-bound consent, untrusted server text sanitization, Private tabs), and local-first zero telemetry.
+- **Deliberate non-goals**:
+  - **No Electron or webview**: all UI and protocol handling stay native Rust.
+  - **No mandatory cloud or account**: bookmarks, secrets, layouts, and encrypted sync remain strictly under user control.
