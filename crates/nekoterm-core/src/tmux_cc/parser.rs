@@ -2,13 +2,14 @@
 //!
 //! Detects the DCS entry sequence `\x1bP1000p` across arbitrary chunk boundaries, parses
 //! control-mode notifications and `%begin`/`%end`/`%error` command blocks with strict
-//! [`MAX_LINE_BYTES`] and [`MAX_COMMAND_RESPONSE_LINES`] caps, unescapes octal `%output` /
-//! `%extended-output` payloads safely, and cleanly returns to passthrough mode on `%exit` or
-//! ST (`\x1b\\`).
+//! [`MAX_LINE_BYTES`], [`MAX_COMMAND_RESPONSE_LINES`], and [`MAX_COMMAND_RESPONSE_BYTES`] caps,
+//! unescapes octal `%output` / `%extended-output` payloads safely, and cleanly returns to
+//! passthrough mode on `%exit` or standalone ST (`\x1b\\`).
 
 use super::{
-    MAX_COMMAND_RESPONSE_LINES, MAX_LABEL_CHARS, MAX_LINE_BYTES, TmuxError, TmuxEvent, TmuxPaneId,
-    TmuxSessionId, TmuxWindowId, parse_ascii_i64, parse_ascii_u64, sanitize_label,
+    MAX_COMMAND_RESPONSE_BYTES, MAX_COMMAND_RESPONSE_LINES, MAX_LABEL_CHARS, MAX_LINE_BYTES,
+    TmuxError, TmuxEvent, TmuxPaneId, TmuxSessionId, TmuxWindowId, parse_ascii_i64,
+    parse_ascii_u64, sanitize_label,
 };
 
 /// Wire DCS sequence emitted by `tmux -CC` upon entering control mode.
@@ -32,6 +33,7 @@ pub struct FeedOutput {
 #[derive(Debug)]
 pub(crate) enum ParsedEvent {
     Event(TmuxEvent),
+    Aborted(TmuxError),
     CommandBlock {
         flags: i64,
         ok: bool,
@@ -55,6 +57,7 @@ struct ActiveBlock {
     number: u64,
     flags: i64,
     lines: Vec<String>,
+    total_bytes: usize,
 }
 
 /// Stateful, chunk-boundary-invariant parser for the `tmux -CC` wire protocol.
@@ -90,7 +93,7 @@ impl Parser {
     /// Resets the parser back to initial passthrough state, discarding buffered data.
     pub fn reset(&mut self) {
         self.mode = Mode::Passthrough { dcs_matched: 0 };
-        self.line_buf.clear();
+        self.clear_line_buf();
         self.active_block = None;
     }
 
@@ -122,6 +125,7 @@ impl Parser {
         let mut out = FeedOutput::default();
         self.feed_with_sink(data, &mut out.passthrough, |ev| match ev {
             ParsedEvent::Event(e) => out.events.push(e),
+            ParsedEvent::Aborted(err) => out.events.push(TmuxEvent::ProtocolError(err)),
             ParsedEvent::CommandBlock { ok, lines, .. } => {
                 out.events.push(TmuxEvent::CommandResponse {
                     id: None,
@@ -206,20 +210,12 @@ impl Parser {
                     }
                 }
                 Mode::Control { in_esc: true } => {
+                    // `in_esc` is only ever entered outside an active block at line start
+                    // (`self.active_block.is_none() && self.line_buf.is_empty()`).
                     let b = data[i];
                     i += 1;
                     if b == b'\\' {
                         self.handle_st(&mut on_event);
-                    } else if self.line_buf.len() >= MAX_LINE_BYTES {
-                        // Pending ESC would push the line over MAX_LINE_BYTES.
-                        self.abort_control_mode(
-                            TmuxError::LineTooLong {
-                                limit: MAX_LINE_BYTES,
-                            },
-                            &mut on_event,
-                        );
-                        // Reprocess `b` in Passthrough mode.
-                        i -= 1;
                     } else {
                         self.line_buf.push(0x1b);
                         self.mode = Mode::Control { in_esc: false };
@@ -227,83 +223,85 @@ impl Parser {
                         i -= 1;
                     }
                 }
-                Mode::Control { in_esc: false } => match memchr::memchr2(b'\n', 0x1b, &data[i..]) {
-                    Some(off) => {
-                        let chunk = &data[i..i + off];
-                        if self.line_buf.len() + chunk.len() > MAX_LINE_BYTES {
-                            let take = MAX_LINE_BYTES.saturating_sub(self.line_buf.len());
-                            i += take;
-                            self.abort_control_mode(
-                                TmuxError::LineTooLong {
-                                    limit: MAX_LINE_BYTES,
-                                },
-                                &mut on_event,
-                            );
-                            continue;
-                        }
-                        self.line_buf.extend_from_slice(chunk);
-                        let delim = data[i + off];
-                        i += off + 1;
-                        if delim == b'\n' {
+                Mode::Control { in_esc: false } => {
+                    // Recognize standalone ST (`\x1b\\`) only outside an active `%begin` block
+                    // and at the very beginning of a line so OSC 8 hyperlinks or mid-line escapes
+                    // can never prematurely break out of control mode.
+                    if self.active_block.is_none() && self.line_buf.is_empty() && data[i] == 0x1b {
+                        i += 1;
+                        self.mode = Mode::Control { in_esc: true };
+                        continue;
+                    }
+                    match memchr::memchr(b'\n', &data[i..]) {
+                        Some(off) => {
+                            let chunk = &data[i..i + off];
+                            if self.line_buf.len() + chunk.len() > MAX_LINE_BYTES {
+                                let take = MAX_LINE_BYTES.saturating_sub(self.line_buf.len());
+                                i += take;
+                                self.abort_control_mode(
+                                    TmuxError::LineTooLong {
+                                        limit: MAX_LINE_BYTES,
+                                    },
+                                    &mut on_event,
+                                );
+                                continue;
+                            }
+                            self.line_buf.extend_from_slice(chunk);
+                            i += off + 1;
                             if self.line_buf.last() == Some(&b'\r') {
                                 self.line_buf.pop();
                             }
                             self.process_buffered_line(&mut on_event);
-                        } else {
-                            self.mode = Mode::Control { in_esc: true };
+                        }
+                        None => {
+                            let chunk = &data[i..];
+                            if self.line_buf.len() + chunk.len() > MAX_LINE_BYTES {
+                                let take = MAX_LINE_BYTES.saturating_sub(self.line_buf.len());
+                                i += take;
+                                self.abort_control_mode(
+                                    TmuxError::LineTooLong {
+                                        limit: MAX_LINE_BYTES,
+                                    },
+                                    &mut on_event,
+                                );
+                                continue;
+                            }
+                            self.line_buf.extend_from_slice(chunk);
+                            return;
                         }
                     }
-                    None => {
-                        let chunk = &data[i..];
-                        if self.line_buf.len() + chunk.len() > MAX_LINE_BYTES {
-                            let take = MAX_LINE_BYTES.saturating_sub(self.line_buf.len());
-                            i += take;
-                            self.abort_control_mode(
-                                TmuxError::LineTooLong {
-                                    limit: MAX_LINE_BYTES,
-                                },
-                                &mut on_event,
-                            );
-                            continue;
-                        }
-                        self.line_buf.extend_from_slice(chunk);
-                        return;
-                    }
-                },
+                }
             }
+        }
+    }
+
+    fn clear_line_buf(&mut self) {
+        if self.line_buf.capacity() > 4096 {
+            self.line_buf = Vec::new();
+        } else {
+            self.line_buf.clear();
         }
     }
 
     fn enter_control_mode<F: FnMut(ParsedEvent)>(&mut self, on_event: &mut F) {
         self.mode = Mode::Control { in_esc: false };
-        self.line_buf.clear();
+        self.clear_line_buf();
         self.active_block = None;
         on_event(ParsedEvent::Event(TmuxEvent::Entered));
     }
 
     fn abort_control_mode<F: FnMut(ParsedEvent)>(&mut self, err: TmuxError, on_event: &mut F) {
         self.mode = Mode::Passthrough { dcs_matched: 0 };
-        self.line_buf.clear();
+        self.clear_line_buf();
         self.active_block = None;
-        on_event(ParsedEvent::Event(TmuxEvent::ProtocolError(err)));
+        on_event(ParsedEvent::Aborted(err));
     }
 
     fn handle_st<F: FnMut(ParsedEvent)>(&mut self, on_event: &mut F) {
-        if self.active_block.is_none() && !self.line_buf.is_empty() {
-            if self.line_buf.last() == Some(&b'\r') {
-                self.line_buf.pop();
-            }
-            self.process_buffered_line(on_event);
-        } else {
-            self.line_buf.clear();
-        }
-        let still_in_control = matches!(self.mode, Mode::Control { .. });
         self.active_block = None;
-        self.line_buf.clear();
+        self.clear_line_buf();
         self.mode = Mode::Passthrough { dcs_matched: 0 };
-        if still_in_control {
-            on_event(ParsedEvent::Event(TmuxEvent::Exited { reason: None }));
-        }
+        on_event(ParsedEvent::Event(TmuxEvent::Exited { reason: None }));
     }
 
     fn process_buffered_line<F: FnMut(ParsedEvent)>(&mut self, on_event: &mut F) {
@@ -317,33 +315,26 @@ impl Parser {
 
     fn process_line<F: FnMut(ParsedEvent)>(&mut self, line: &[u8], on_event: &mut F) {
         if self.active_block.is_some() {
-            if let Some((kind, time, number, flags)) = parse_block_guard(line) {
-                match kind {
-                    GuardKind::Begin => {
-                        on_event(ParsedEvent::Event(TmuxEvent::ProtocolError(
-                            TmuxError::NestedBlockBegin,
-                        )));
-                        return;
-                    }
-                    GuardKind::End | GuardKind::Error => {
-                        let matches_active = self.active_block.as_ref().is_some_and(|b| {
-                            b.time == time && b.number == number && b.flags == flags
+            // Inside an active `%begin..%end` block, ONLY close when `%end` or `%error` matches
+            // the active `(time, number, flags)` guard exactly. Any other line (including literal
+            // `%begin ...` or non-matching `%end ...` in captured pane output) is preserved
+            // verbatim as command output.
+            if let Some((kind @ (GuardKind::End | GuardKind::Error), time, number, flags)) =
+                parse_block_guard(line)
+            {
+                let matches_active = self
+                    .active_block
+                    .as_ref()
+                    .is_some_and(|b| b.time == time && b.number == number && b.flags == flags);
+                if matches_active {
+                    if let Some(block) = self.active_block.take() {
+                        on_event(ParsedEvent::CommandBlock {
+                            flags: block.flags,
+                            ok: kind == GuardKind::End,
+                            lines: block.lines,
                         });
-                        if matches_active {
-                            if let Some(block) = self.active_block.take() {
-                                on_event(ParsedEvent::CommandBlock {
-                                    flags: block.flags,
-                                    ok: kind == GuardKind::End,
-                                    lines: block.lines,
-                                });
-                            }
-                        } else {
-                            on_event(ParsedEvent::Event(TmuxEvent::ProtocolError(
-                                TmuxError::UnexpectedBlockEnd,
-                            )));
-                        }
-                        return;
                     }
+                    return;
                 }
             }
 
@@ -357,7 +348,19 @@ impl Parser {
                     );
                     return;
                 }
-                block.lines.push(String::from_utf8_lossy(line).into_owned());
+                let text = String::from_utf8_lossy(line).into_owned();
+                let next_bytes = block.total_bytes.saturating_add(text.len());
+                if next_bytes > MAX_COMMAND_RESPONSE_BYTES {
+                    self.abort_control_mode(
+                        TmuxError::ResponseTooLarge {
+                            limit: MAX_COMMAND_RESPONSE_BYTES,
+                        },
+                        on_event,
+                    );
+                    return;
+                }
+                block.total_bytes = next_bytes;
+                block.lines.push(text);
             }
             return;
         }
@@ -385,6 +388,7 @@ impl Parser {
                         number,
                         flags,
                         lines: Vec::new(),
+                        total_bytes: 0,
                     });
                 }
                 _ => on_event(ParsedEvent::Event(TmuxEvent::ProtocolError(
@@ -513,7 +517,10 @@ enum GuardKind {
 }
 
 fn parse_block_guard(line: &[u8]) -> Option<(GuardKind, u64, u64, i64)> {
-    let mut parts = line.split(|&b| b == b' ').filter(|p| !p.is_empty());
+    if !line.starts_with(b"%") {
+        return None;
+    }
+    let mut parts = line.split(|&b| b == b' ');
     let kind = match parts.next()? {
         b"%begin" => GuardKind::Begin,
         b"%end" => GuardKind::End,
@@ -742,8 +749,8 @@ mod tests {
     fn split_chunk_dcs_and_st_identical_to_whole_feed() {
         let stream = concat!(
             "before\x1b[32mgreen\x1bP10\x1bP1000p\n",
-            "%begin 1700000000 1 1\n",
-            "%end 1700000000 1 1\n",
+            "%begin 1700000000 1 0\n",
+            "%end 1700000000 1 0\n",
             "%session-changed $0 main\n",
             "%window-add @0\n",
             "%output %0 hello\\015\\012\n",
@@ -911,17 +918,20 @@ mod tests {
     }
 
     #[test]
-    fn rejects_nested_begin_and_stray_or_mismatched_end() {
+    fn rejects_stray_end_and_preserves_non_matching_or_indented_guards_in_block() {
         let wire = concat!(
             "\x1bP1000p",
-            "%end 1 1 0\n",
-            "%error 1 2 0\n",
-            "%begin 10 20 0\n",
+            "%end 1 1 1\n",
+            "%error 1 2 1\n",
+            "%begin 10 20 1\n",
             "line one\n",
-            "%begin 10 21 0\n",
-            "%end 10 99 0\n",
+            "    %begin 10 21 1\n",
+            "  %end 10 20 1\n",
+            "%end  10 20 1\n",
+            "%begin 10 21 1\n",
+            "%end 10 99 1\n",
             "line two\n",
-            "%end 10 20 0\n",
+            "%end 10 20 1\n",
             "%exit\n"
         )
         .as_bytes();
@@ -934,12 +944,18 @@ mod tests {
                 TmuxEvent::Entered,
                 TmuxEvent::ProtocolError(TmuxError::UnexpectedBlockEnd),
                 TmuxEvent::ProtocolError(TmuxError::UnexpectedBlockEnd),
-                TmuxEvent::ProtocolError(TmuxError::NestedBlockBegin),
-                TmuxEvent::ProtocolError(TmuxError::UnexpectedBlockEnd),
                 TmuxEvent::CommandResponse {
                     id: None,
                     ok: true,
-                    lines: vec![String::from("line one"), String::from("line two")],
+                    lines: vec![
+                        String::from("line one"),
+                        String::from("    %begin 10 21 1"),
+                        String::from("  %end 10 20 1"),
+                        String::from("%end  10 20 1"),
+                        String::from("%begin 10 21 1"),
+                        String::from("%end 10 99 1"),
+                        String::from("line two"),
+                    ],
                 },
                 TmuxEvent::Exited { reason: None },
             ]
@@ -955,6 +971,7 @@ mod tests {
         let mut parser = Parser::new();
         let out = parser.feed(&wire);
         assert!(!parser.is_control_mode());
+        assert!(parser.line_buf.capacity() <= 4096);
         assert_eq!(
             out.events,
             vec![
@@ -977,6 +994,7 @@ mod tests {
             small_chunks.events.extend(step.events);
         }
         assert!(!p2.is_control_mode());
+        assert!(p2.line_buf.capacity() <= 4096);
         assert_eq!(out, small_chunks);
     }
 
@@ -984,7 +1002,7 @@ mod tests {
     fn aborts_control_mode_on_response_line_cap() {
         let mut wire = Vec::new();
         wire.extend_from_slice(DCS_START);
-        wire.extend_from_slice(b"%begin 1 1 0\n");
+        wire.extend_from_slice(b"%begin 1 1 1\n");
         for _ in 0..=MAX_COMMAND_RESPONSE_LINES {
             wire.extend_from_slice(b"x\n");
         }
@@ -1004,24 +1022,53 @@ mod tests {
     }
 
     #[test]
-    fn preserves_ansi_escapes_in_command_response_and_handles_st_mid_block() {
-        // ANSI SGR inside capture-pane response must NOT prematurely end control mode,
-        // while ST `\x1b\\` mid-block cleanly discards the incomplete block and exits.
-        let wire = concat!(
-            "\x1bP1000p",
-            "%begin 1 1 0\n",
-            "\x1b[32mcolored line\x1b[0m\n",
-            "\n",
-            "%end 1 1 0\n",
-            "%begin 1 2 0\n",
-            "incomplete",
-            "\x1b\\",
-            "back_to_shell"
-        )
-        .as_bytes();
+    fn aborts_control_mode_on_cumulative_response_byte_cap_and_shrinks_line_buf() {
+        let line_len = 128 * 1024;
+        let line_count = (MAX_COMMAND_RESPONSE_BYTES / line_len) + 1;
+        let mut line = vec![b'B'; line_len];
+        line.push(b'\n');
 
-        let whole = feed_whole(wire);
-        assert_eq!(whole, feed_one_byte_at_a_time(wire));
+        let mut parser = Parser::new();
+        parser.feed(DCS_START);
+        parser.feed(b"%begin 1 1 1\n");
+        let mut saw_abort = false;
+        for _ in 0..line_count {
+            let out = parser.feed(&line);
+            if out
+                .events
+                .contains(&TmuxEvent::ProtocolError(TmuxError::ResponseTooLarge {
+                    limit: MAX_COMMAND_RESPONSE_BYTES,
+                }))
+            {
+                saw_abort = true;
+                break;
+            }
+        }
+        assert!(saw_abort);
+        assert!(!parser.is_control_mode());
+        assert!(parser.line_buf.capacity() <= 4096);
+
+        // Also verify `reset()` drops oversized `line_buf` capacity.
+        parser.feed(DCS_START);
+        parser.feed(&vec![b'C'; 64 * 1024]);
+        assert!(parser.line_buf.capacity() > 4096);
+        parser.reset();
+        assert!(parser.line_buf.capacity() <= 4096);
+    }
+
+    #[test]
+    fn osc8_and_mid_line_st_do_not_break_out_of_control_mode() {
+        // OSC 8 hyperlinks containing `\x1b\\` inside `%begin..%end` AND inside `%window-renamed`
+        // must NOT prematurely terminate control mode; standalone `\x1b\\` at line start outside
+        // a block still exits cleanly.
+        let osc8 = "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\";
+        let wire = format!(
+            "\x1bP1000p%begin 1 1 1\n{osc8}\n\x1b\\\n\n%end 1 1 1\n%window-renamed @1 a{osc8}b\n%window-add @2\n\x1b\\back_to_shell"
+        );
+        let bytes = wire.as_bytes();
+
+        let whole = feed_whole(bytes);
+        assert_eq!(whole, feed_one_byte_at_a_time(bytes));
         assert_eq!(whole.passthrough, b"back_to_shell");
         assert_eq!(
             whole.events,
@@ -1030,8 +1077,13 @@ mod tests {
                 TmuxEvent::CommandResponse {
                     id: None,
                     ok: true,
-                    lines: vec![String::from("\x1b[32mcolored line\x1b[0m"), String::new()],
+                    lines: vec![String::from(osc8), String::from("\x1b\\"), String::new()],
                 },
+                TmuxEvent::WindowRenamed {
+                    window: TmuxWindowId(1),
+                    name: String::from("a]8;;https://example.com\\link]8;;\\b"),
+                },
+                TmuxEvent::WindowAdd(TmuxWindowId(2)),
                 TmuxEvent::Exited { reason: None },
             ]
         );

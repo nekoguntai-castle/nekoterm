@@ -31,6 +31,8 @@ use parser::ParsedEvent;
 pub const MAX_LINE_BYTES: usize = 256 * 1024;
 /// Maximum lines accepted inside a single `%begin`..`%end`/`%error` command response.
 pub const MAX_COMMAND_RESPONSE_LINES: usize = 65_536;
+/// Maximum cumulative UTF-8 bytes accepted inside a single `%begin`..`%end`/`%error` command response (16 MiB).
+pub const MAX_COMMAND_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum concurrent in-flight commands queued for FIFO correlation.
 pub const MAX_INFLIGHT_COMMANDS: usize = 256;
 /// Maximum nesting depth allowed in a parsed tmux layout tree.
@@ -146,19 +148,19 @@ pub enum TmuxError {
     LineTooLong { limit: usize },
     /// A `%begin`..`%end` response exceeded [`MAX_COMMAND_RESPONSE_LINES`]; control mode was aborted.
     ResponseTooLong { limit: usize },
+    /// A `%begin`..`%end` response exceeded [`MAX_COMMAND_RESPONSE_BYTES`]; control mode was aborted.
+    ResponseTooLarge { limit: usize },
     /// Caller attempted to enqueue more than [`MAX_INFLIGHT_COMMANDS`] pending commands.
     TooManyInflightCommands { limit: usize },
     /// Tracked window count reached [`MAX_TMUX_WINDOWS`].
     WindowLimitExceeded { limit: usize },
-    /// Received a stray `%end`/`%error` outside a block or mismatched with the active `%begin`.
+    /// Received a stray `%end`/`%error` outside an active command block.
     UnexpectedBlockEnd,
-    /// Received a nested `%begin` while already inside a command response block.
-    NestedBlockBegin,
     /// A control-mode notification line was syntactically invalid.
     MalformedNotification(String),
     /// A tmux window layout string failed validation.
     InvalidLayout(LayoutError),
-    /// Outbound command was empty, over [`MAX_LINE_BYTES`], or contained `\n`, `\r`, or `\0`.
+    /// Outbound command was empty/whitespace, a `#` comment, over [`MAX_LINE_BYTES`], or contained `\n`, `\r`, or `\0`.
     InvalidCommand,
     /// Attempted to enqueue an outbound tmux command while not actively in control mode.
     NotAttached,
@@ -179,6 +181,9 @@ impl fmt::Display for TmuxError {
             TmuxError::ResponseTooLong { limit } => {
                 write!(f, "tmux command response exceeded {limit} lines")
             }
+            TmuxError::ResponseTooLarge { limit } => {
+                write!(f, "tmux command response exceeded {limit} bytes")
+            }
             TmuxError::TooManyInflightCommands { limit } => {
                 write!(f, "too many in-flight tmux commands (limit {limit})")
             }
@@ -186,9 +191,8 @@ impl fmt::Display for TmuxError {
                 write!(f, "tmux window count exceeded limit ({limit})")
             }
             TmuxError::UnexpectedBlockEnd => {
-                write!(f, "unexpected or mismatched %end/%error guard")
+                write!(f, "unexpected %end/%error outside active command block")
             }
-            TmuxError::NestedBlockBegin => write!(f, "nested %begin inside active command block"),
             TmuxError::MalformedNotification(msg) => {
                 write!(f, "malformed tmux notification: {msg}")
             }
@@ -408,18 +412,25 @@ impl TmuxClient {
         self.parser
             .feed_with_sink(data, &mut out.passthrough, |parsed| match parsed {
                 ParsedEvent::CommandBlock { flags, ok, lines } => {
-                    // In tmux control mode, `flags & 1 != 0` marks blocks initiated outside
-                    // control-mode stdin (such as the implicit initial attach/new-session block).
-                    // Those never consume a client-queued `CommandId`. If `flags & 1 == 0` and
-                    // `pending` is empty (e.g., an initial attach block with flags=0 before the
-                    // client queued any command), `pop_front()` also yields `None`.
+                    // In real tmux (`cmd-queue.c`), commands sent by the control-mode client over
+                    // stdin set `CMDQ_STATE_CONTROL` -> `flags = 1` (`(flags & 1) != 0`), whereas
+                    // the implicit initial attach/new-session block and non-control hooks carry
+                    // `flags = 0` (`(flags & 1) == 0`). Only client-originated blocks pop from
+                    // the FIFO queue.
                     let id = if (flags & 1) != 0 {
-                        None
-                    } else {
                         pending.pop_front()
+                    } else {
+                        None
                     };
                     out.events
                         .push(TmuxEvent::CommandResponse { id, ok, lines });
+                }
+                ParsedEvent::Aborted(err) => {
+                    *phase = TmuxPhase::Aborted;
+                    state.clear();
+                    pending.clear();
+                    outbound.clear();
+                    out.events.push(TmuxEvent::ProtocolError(err));
                 }
                 ParsedEvent::Event(ev) => {
                     let extra_err = apply_event(phase, state, pending, outbound, &ev);
@@ -523,7 +534,7 @@ impl TmuxClient {
         self.queue_command(&cmd)
     }
 
-    /// Enqueues `capture-pane -p -e -t %<pane> -S ...`.
+    /// Enqueues `capture-pane -p -e -C -t %<pane> -S ...`.
     pub fn capture_pane(
         &mut self,
         pane: TmuxPaneId,
@@ -575,10 +586,14 @@ impl TmuxClient {
 }
 
 fn validate_outbound_command(cmd: &str) -> Result<(), TmuxError> {
-    if cmd.is_empty() || cmd.len() > MAX_LINE_BYTES {
+    if cmd.len() > MAX_LINE_BYTES {
         return Err(TmuxError::InvalidCommand);
     }
     if cmd.bytes().any(|b| matches!(b, b'\n' | b'\r' | 0)) {
+        return Err(TmuxError::InvalidCommand);
+    }
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
         return Err(TmuxError::InvalidCommand);
     }
     Ok(())
@@ -604,14 +619,6 @@ fn apply_event(
             pending.clear();
             outbound.clear();
         }
-        TmuxEvent::ProtocolError(
-            TmuxError::LineTooLong { .. } | TmuxError::ResponseTooLong { .. },
-        ) => {
-            *phase = TmuxPhase::Aborted;
-            state.clear();
-            pending.clear();
-            outbound.clear();
-        }
         TmuxEvent::WindowAdd(window) => {
             if !state.windows.contains_key(window) {
                 if state.windows.len() >= MAX_TMUX_WINDOWS {
@@ -626,9 +633,7 @@ fn apply_event(
             if let Some(removed) = state.windows.remove(window)
                 && let Some(layout) = removed.layout
             {
-                for pane in layout.pane_ids() {
-                    state.paused_panes.remove(&pane);
-                }
+                prune_removed_paused_panes(state, &layout.pane_ids());
             }
             if state.active_window == Some(*window) {
                 state.active_window = None;
@@ -657,6 +662,12 @@ fn apply_event(
                 Ok(parsed) => (Some(parsed), None),
                 Err(err) => (None, Some(TmuxError::InvalidLayout(err))),
             };
+            let old_panes: Vec<TmuxPaneId> = state
+                .windows
+                .get(window)
+                .and_then(|w| w.layout.as_ref())
+                .map(TmuxLayout::pane_ids)
+                .unwrap_or_default();
             let entry = if let Some(existing) = state.windows.get_mut(window) {
                 existing
             } else if state.windows.len() < MAX_TMUX_WINDOWS {
@@ -676,6 +687,7 @@ fn apply_event(
             if flags.as_deref().is_some_and(|f| f.contains('*')) {
                 state.active_window = Some(*window);
             }
+            prune_removed_paused_panes(state, &old_panes);
             if let Some(err) = layout_err {
                 return Some(err);
             }
@@ -719,6 +731,18 @@ fn apply_event(
         | TmuxEvent::ProtocolError(_) => {}
     }
     None
+}
+
+fn prune_removed_paused_panes(state: &mut TmuxState, old_panes: &[TmuxPaneId]) {
+    if old_panes.is_empty() || state.paused_panes.is_empty() {
+        return;
+    }
+    let live_panes: BTreeSet<TmuxPaneId> = state.all_pane_ids().into_iter().collect();
+    for pane in old_panes {
+        if !live_panes.contains(pane) {
+            state.paused_panes.remove(pane);
+        }
+    }
 }
 
 pub(crate) fn parse_prefixed_u64(bytes: &[u8], prefix: u8) -> Option<u64> {
@@ -829,7 +853,7 @@ mod tests {
         assert_eq!(entered.events, vec![TmuxEvent::Entered]);
         assert!(client.is_active());
 
-        // Pipeline two client commands BEFORE tmux's implicit initial attach block (`flags = 1`) arrives.
+        // Pipeline two client commands BEFORE tmux's implicit initial attach block (`flags = 0`) arrives.
         let id1 = client.list_windows().expect("queue list-windows");
         let id2 = client
             .refresh_client_size(120, 40)
@@ -840,16 +864,17 @@ mod tests {
         assert!(wire_out.contains("refresh-client -C 120x40\n"));
         assert!(!client.has_outbound());
 
-        // Server sends implicit initial attach block (flags=1), then ok reply to id1, then error reply to id2.
+        // Real tmux sends implicit initial attach block with `flags = 0`, followed by client
+        // command replies with `flags = 1` (`CMDQ_STATE_CONTROL`).
         let replies = concat!(
-            "%begin 1700000000 1 1\n",
-            "%end 1700000000 1 1\n",
-            "%begin 1700000000 2 0\n",
+            "%begin 1700000000 1 0\n",
+            "%end 1700000000 1 0\n",
+            "%begin 1700000000 2 1\n",
             "@0 1 b25d,80x24,0,0,0 bash\n",
-            "%end 1700000000 2 0\n",
-            "%begin 1700000000 3 0\n",
+            "%end 1700000000 2 1\n",
+            "%begin 1700000000 3 1\n",
             "bad size\n",
-            "%error 1700000000 3 0\n"
+            "%error 1700000000 3 1\n"
         );
         let out = client.feed(replies.as_bytes());
         assert_eq!(client.pending_command_count(), 0);
@@ -892,7 +917,7 @@ mod tests {
         );
 
         let id1 = client.new_window().expect("queue new-window");
-        let reply = client.feed(b"%begin 1 2 0\n%end 1 2 0\n");
+        let reply = client.feed(b"%begin 1 2 1\n%end 1 2 1\n");
         assert_eq!(
             reply.events,
             vec![TmuxEvent::CommandResponse {
@@ -935,10 +960,23 @@ mod tests {
     }
 
     #[test]
-    fn rejects_newline_and_nul_injection_in_queue_command() {
+    fn rejects_newline_nul_blank_and_comment_in_queue_command() {
         let mut client = TmuxClient::new();
         client.feed(DCS_START);
         assert_eq!(client.queue_command(""), Err(TmuxError::InvalidCommand));
+        assert_eq!(client.queue_command("   "), Err(TmuxError::InvalidCommand));
+        assert_eq!(
+            client.queue_command("\t \t"),
+            Err(TmuxError::InvalidCommand)
+        );
+        assert_eq!(
+            client.queue_command("# tmux comment"),
+            Err(TmuxError::InvalidCommand)
+        );
+        assert_eq!(
+            client.queue_command("   # indented comment"),
+            Err(TmuxError::InvalidCommand)
+        );
         assert_eq!(
             client.queue_command("list-windows\nkill-server"),
             Err(TmuxError::InvalidCommand)
@@ -961,12 +999,12 @@ mod tests {
         let _old_id = client.list_windows().expect("old cmd");
         assert_eq!(client.pending_command_count(), 1);
 
-        // Session exits and immediately re-enters with a fresh initial block in ONE chunk.
-        let combined = b"%exit\n\x1b\\\x1bP1000p\n%begin 9 1 0\n%end 9 1 0\n";
+        // Session exits and immediately re-enters with a `flags = 1` block in ONE chunk.
+        let combined = b"%exit\n\x1b\\\x1bP1000p\n%begin 9 1 1\n%end 9 1 1\n";
         let out = client.feed(combined);
         assert_eq!(client.phase(), TmuxPhase::Active);
         assert_eq!(client.pending_command_count(), 0);
-        // The new session's initial block must NOT correlate with `_old_id`!
+        // The new session's block must NOT correlate with `_old_id`!
         assert_eq!(
             out.events,
             vec![
@@ -1066,5 +1104,61 @@ mod tests {
                 limit: MAX_LINE_BYTES
             })]
         );
+    }
+
+    #[test]
+    fn layout_change_prunes_killed_paused_panes_but_preserves_joined_panes() {
+        let mut client = TmuxClient::new();
+        client.feed(DCS_START);
+
+        // Window @1 starts with panes %0, %1, %2; pause %1 and %2.
+        client.feed(
+            b"%layout-change @1 adc3,159x48,0,0{79x48,0,0,0,79x48,80,0[79x24,80,0,1,79x23,80,25,2]}\n",
+        );
+        client.feed(b"%pause %1\n%pause %2\n");
+        assert!(client.state().paused_panes.contains(&TmuxPaneId(1)));
+        assert!(client.state().paused_panes.contains(&TmuxPaneId(2)));
+
+        // Pane %1 moves to window @2 (`join-pane`) before @1's layout shrinks to only %0
+        // (pane %2 was killed).
+        let w2_layout = format!("{:04x},80x24,0,0,1", tmux_layout_checksum("80x24,0,0,1"));
+        client.feed(format!("%layout-change @2 {w2_layout}\n").as_bytes());
+        client.feed(b"%layout-change @1 b25d,80x24,0,0,0\n");
+
+        // %2 is gone everywhere -> pruned; %1 still lives in @2 -> preserved!
+        assert!(client.state().paused_panes.contains(&TmuxPaneId(1)));
+        assert!(!client.state().paused_panes.contains(&TmuxPaneId(2)));
+    }
+
+    #[test]
+    fn client_aborts_exhaustively_on_response_too_large() {
+        let mut client = TmuxClient::new();
+        client.feed(DCS_START);
+        client.list_windows().expect("queue cmd");
+        client.feed(b"%begin 1 1 1\n");
+
+        let line_len = 128 * 1024;
+        let line_count = (MAX_COMMAND_RESPONSE_BYTES / line_len) + 1;
+        let mut line = vec![b'X'; line_len];
+        line.push(b'\n');
+
+        let mut saw_err = false;
+        for _ in 0..line_count {
+            let out = client.feed(&line);
+            if out
+                .events
+                .contains(&TmuxEvent::ProtocolError(TmuxError::ResponseTooLarge {
+                    limit: MAX_COMMAND_RESPONSE_BYTES,
+                }))
+            {
+                saw_err = true;
+                break;
+            }
+        }
+        assert!(saw_err);
+        assert_eq!(client.phase(), TmuxPhase::Aborted);
+        assert_eq!(client.pending_command_count(), 0);
+        assert!(!client.has_outbound());
+        assert_eq!(client.list_windows(), Err(TmuxError::NotAttached));
     }
 }

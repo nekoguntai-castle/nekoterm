@@ -69,12 +69,16 @@ pub fn encode_list_windows() -> String {
 }
 
 /// Encodes `capture-pane` to dump the visible pane (plus `history_lines` of scrollback) to the
-/// control-mode command response stream with ANSI style escapes preserved.
+/// control-mode command response stream with ANSI style escapes preserved and non-printable bytes
+/// (including ESC) octal-escaped (`-C`).
+///
+/// `history_lines` is clamped to `i32::MAX` so `-S -<n>` never overflows tmux's signed line offset.
 pub fn encode_capture_pane(pane: TmuxPaneId, history_lines: u32) -> String {
+    let history_lines = history_lines.min(i32::MAX as u32);
     if history_lines == 0 {
-        format!("capture-pane -p -e -t {pane} -S 0")
+        format!("capture-pane -p -e -C -t {pane} -S 0")
     } else {
-        format!("capture-pane -p -e -t {pane} -S -{history_lines}")
+        format!("capture-pane -p -e -C -t {pane} -S -{history_lines}")
     }
 }
 
@@ -193,11 +197,15 @@ mod tests {
         );
         assert_eq!(
             encode_capture_pane(TmuxPaneId(4), 0),
-            "capture-pane -p -e -t %4 -S 0"
+            "capture-pane -p -e -C -t %4 -S 0"
         );
         assert_eq!(
             encode_capture_pane(TmuxPaneId(4), 2000),
-            "capture-pane -p -e -t %4 -S -2000"
+            "capture-pane -p -e -C -t %4 -S -2000"
+        );
+        assert_eq!(
+            encode_capture_pane(TmuxPaneId(4), u32::MAX),
+            format!("capture-pane -p -e -C -t %4 -S -{}", i32::MAX)
         );
         assert_eq!(encode_new_window(), "new-window");
         assert_eq!(
