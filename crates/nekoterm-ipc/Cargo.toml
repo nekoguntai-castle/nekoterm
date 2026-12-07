@@ -1,6 +1,6 @@
 [package]
 name = "nekoterm-ipc"
-version = "0.1.0"
+version = "0.1.1"
 license = "PolyForm-Noncommercial-1.0.0"
 edition = "2024"
 description = "UI-agnostic single-instance hand-over IPC and deep-link parsing for NekoTerm"

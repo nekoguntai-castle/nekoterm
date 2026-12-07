@@ -5,6 +5,26 @@ section of its own version in a "What's new" tab, once, the first time it runs a
 and the notes of a release are taken from the same section. One heading per version, `## ` and
 the version exactly as `nekoterm --version` prints it; plain lines and `- ` bullets only.
 
+## 0.1.1
+
+Safety and switching release for NekoTerm: active Production guardrails, previewed competitor importers, first-run onboarding, and v0.1.0 follow-ups.
+
+Prod Shield
+- Pre-Enter command firewall on Production-tagged panes (and broadcasts targeting Production panes) with danger-grace confirmation, safe bypass at password prompts and alternate-screen programs, custom rule patterns, and multiline paste, Quick Commands, toolbar, and AI gating.
+- Observe Mode read-only pane lock (Ctrl+Shift+F9, clickable OBSERVE badge, and pane/context menus) that persists across reconnects and blocks typing, IME, paste, broadcast, mouse reporting, alt-screen scroll arrows, file drops, in-band transfers, and serial line controls.
+- Cross-environment broadcast guard (Confirm, Block, or Off) that warns or stops when mixing Production and non-Production panes, fails closed on live label changes, and adds per-pane broadcast opt-out (pane header menu and NO BCAST pill).
+- SFTP Prod-Lock with a PROD LOCK badge, typed DELETE confirmation for remote deletes and mirror-deletes, explicit per-file arming for remote overwrites (never auto-cached), and an edit-in-local-editor warning.
+
+Competitor importers
+- Previewed, non-destructive bookmark and theme importers for PuTTY (.reg exports and live Windows Registry sessions), MobaXterm (.mxtsessions), Tabby (config.yaml), Electerm (JSON), and Windows Terminal (settings.json).
+- Plaintext passwords and inline private keys are never imported, repeat imports preserve Skip/Overwrite/Duplicate matching, and Settings > Themes supports transactional multi-theme imports.
+
+Onboarding and follow-ups
+- First-run Welcome tab on fresh installs with quick links to Quick Connect, Import, Appearance settings, Shell integration setup, and a new local terminal.
+- sftp:// deep-link support (confirmed before opening in Files mode, with OS URL-handler registration on Linux, Windows, and macOS).
+- Telnet connect-timeout and TCP keepalive fields in the bookmark editor.
+- Keyboard navigation across docked left, bottom, and right panel views and tabs (Ctrl+Shift+F11/F12, Ctrl+Shift+F10, Ctrl+Alt+Shift+PageUp/PageDown), including focusable History/Transfers panel rows.
+
 ## 0.1.0
 
 First official release of NekoTerm, a native, GPU-rendered terminal and remote-access client written in Rust.

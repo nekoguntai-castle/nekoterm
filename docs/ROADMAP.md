@@ -4,7 +4,7 @@ Back to the [README](../README.md) · Live engineering status: [TRACKER.md](TRAC
 
 This document outlines the `v0.1.0` release baseline and the planned feature milestones for subsequent releases.
 
-## `v0.1.0` — First Official Release (Current)
+## `v0.1.0` — First Official Release (Shipped)
 
 `v0.1.0` establishes NekoTerm's core architecture and ships all six planned release waves:
 
@@ -26,9 +26,9 @@ This document outlines the `v0.1.0` release baseline and the planned feature mil
 
 ---
 
-## `v0.1.1` — Safety & Switching Release
+## `v0.1.1` — Safety & Switching Release (Current)
 
-Focused on making NekoTerm safer for production operations and effortless to adopt from existing terminal/SSH clients.
+Shipped in PRs #257–#259 (plus README visual gallery in PR #256), focused on making NekoTerm safer for production operations and effortless to adopt from existing terminal/SSH clients.
 
 ### Prod Shield (Active Environment-Aware Guardrails)
 
@@ -41,7 +41,7 @@ Focused on making NekoTerm safer for production operations and effortless to ado
 
 Previewed, non-destructive importers with conflict and trust summaries for:
 
-- **PuTTY** (Windows registry sessions)
+- **PuTTY** (`.reg` exports and Windows registry sessions)
 - **MobaXterm** (`.mxtsessions`)
 - **Tabby** (`config.yaml`)
 - **Electerm**

@@ -2,7 +2,7 @@
 <!-- Embedded into nekoterm.exe by build.rs (a manifest file next to the exe is NOT used: it did not work in the field).
      Without Common Controls v6 the exe fails at load with "entry point TaskDialogIndirect not found". -->
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="castle.nekoguntai.NekoTerm" version="0.1.0.0" processorArchitecture="*"/>
+  <assemblyIdentity type="win32" name="castle.nekoguntai.NekoTerm" version="0.1.1.0" processorArchitecture="*"/>
   <description>NekoTerm</description>
   <dependency>
     <dependentAssembly>
