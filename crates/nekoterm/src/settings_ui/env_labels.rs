@@ -10,7 +10,10 @@ use crate::tab_mark;
 use crate::ui::palette::{Palette, hsla};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::{ButtonKind, button, checkbox, section_title};
-use gpui::{AppContext, Context, Div, Entity, ParentElement, Styled, Subscription, div, px};
+use gpui::{
+    AppContext, Context, Div, Entity, Focusable, ParentElement, Styled, Subscription, Window, div,
+    px,
+};
 use nekoterm_store::Color;
 use nekoterm_store::env_label::{self, EnvLabel, MAX_CUSTOM, MAX_NAME, MAX_SHORT, SETTING_KEY};
 use serde_json::{Value, json};
@@ -22,7 +25,26 @@ pub struct EnvRow {
     pub short: Entity<TextField>,
     pub color: Entity<TextField>,
     pub badge: bool,
+    pub was_stored: bool,
     pub _subs: Vec<Subscription>,
+}
+
+impl EnvRow {
+    fn is_focused(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.name.read(cx).focus_handle(cx).is_focused(window)
+            || self.short.read(cx).focus_handle(cx).is_focused(window)
+            || self.color.read(cx).focus_handle(cx).is_focused(window)
+    }
+
+    fn input(&self, cx: &gpui::App) -> RowInput {
+        RowInput {
+            id: self.id.clone(),
+            name: self.name.read(cx).text().to_string(),
+            short: self.short.read(cx).text().to_string(),
+            color: self.color.read(cx).text().to_string(),
+            badge: self.badge,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -178,6 +200,57 @@ pub fn settle_badges(waiting: bool, badges: &mut HashMap<String, bool>) {
     }
 }
 
+/// How an existing open row reconciles with a fresh stored list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RowSyncAction {
+    Keep,
+    Update(EnvLabel),
+    Remove,
+}
+
+fn row_matches_label(r: &RowInput, l: &EnvLabel) -> bool {
+    r.name.trim() == l.name
+        && r.short.trim() == l.short
+        && env_label::parse_color(r.color.trim()) == Some(l.color)
+        && r.badge == l.badge
+}
+
+/// Decide what to do with an existing open row when a fresh stored list arrives without
+/// pending/in-flight writes from this dialog:
+/// - Externally deleted stored rows (`was_stored && next_stored.is_none()`) are removed so
+///   subsequent `env_save` calls do not resurrect them.
+/// - Newly added unsaved local drafts (`!was_stored`) and currently focused rows are preserved.
+/// - Unmodified stored rows whose stored definition changed externally are updated.
+pub fn plan_row_sync(
+    row: &RowInput,
+    was_stored: bool,
+    focused: bool,
+    prev_stored: Option<&EnvLabel>,
+    next_stored: Option<&EnvLabel>,
+) -> RowSyncAction {
+    match next_stored {
+        None => {
+            if was_stored {
+                RowSyncAction::Remove
+            } else {
+                RowSyncAction::Keep
+            }
+        }
+        Some(next) => {
+            if focused {
+                return RowSyncAction::Keep;
+            }
+            if let Some(prev) = prev_stored
+                && row_matches_label(row, prev)
+                && !row_matches_label(row, next)
+            {
+                return RowSyncAction::Update(next.clone());
+            }
+            RowSyncAction::Keep
+        }
+    }
+}
+
 /// Ids stored but with no row and not just deleted: the rows an open page is missing.
 pub fn rows_to_add(
     row_ids: &[String],
@@ -197,6 +270,9 @@ impl SettingsDialog {
     }
 
     fn env_open(&mut self, cx: &mut Context<Self>) {
+        if self.env.opened {
+            return;
+        }
         self.env.opened = true;
         let customs: Vec<EnvLabel> = self
             .env_labels_now()
@@ -210,12 +286,14 @@ impl SettingsDialog {
                 &l.short,
                 &l.color.to_hex(),
                 l.badge,
+                true,
                 cx,
             );
             self.env.rows.push(row);
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn env_row(
         &mut self,
         id: String,
@@ -223,6 +301,7 @@ impl SettingsDialog {
         short: &str,
         color: &str,
         badge: bool,
+        was_stored: bool,
         cx: &mut Context<Self>,
     ) -> EnvRow {
         let p = crate::ui::palette::current(cx);
@@ -250,6 +329,7 @@ impl SettingsDialog {
             short,
             color,
             badge,
+            was_stored,
             _subs: subs,
         }
     }
@@ -297,15 +377,16 @@ impl SettingsDialog {
     }
 
     /// The saved list changed under an open page (an import): take it over unless an edit of
-    /// ours is still waiting to be written or in flight, and add a row for each label that has none.
-    pub(super) fn env_resync(&mut self, cx: &mut Context<Self>) {
+    /// ours is still waiting to be written or in flight, reconciling deleted/edited unmodified rows
+    /// and adding a row for each label that has none.
+    pub(super) fn env_resync(&mut self, window: Option<&Window>, cx: &mut Context<Self>) {
         let waiting = self.pending.contains_key(SETTING_KEY) || self.writes.is_busy();
         settle_badges(waiting, &mut self.env.badges);
         if waiting {
             return;
         }
         let fresh = crate::app::settings(cx).extra.get(SETTING_KEY).cloned();
-        self.env_apply_stored(fresh, cx);
+        self.env_apply_stored(fresh, window, cx);
     }
 
     /// Settle built-in badge overrides and deleted-id tombstones once our own settings write has
@@ -321,10 +402,16 @@ impl SettingsDialog {
             return;
         }
         let fresh = saved.extra.get(SETTING_KEY).cloned();
-        self.env_apply_stored(fresh, cx);
+        self.env_apply_stored(fresh, None, cx);
     }
 
-    fn env_apply_stored(&mut self, fresh: Option<Value>, cx: &mut Context<Self>) {
+    fn env_apply_stored(
+        &mut self,
+        fresh: Option<Value>,
+        window: Option<&Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_stored = self.env_labels_now();
         match &fresh {
             Some(v) => {
                 self.s.extra.insert(SETTING_KEY.to_string(), v.clone());
@@ -340,6 +427,39 @@ impl SettingsDialog {
         if !self.env.opened {
             return;
         }
+        let existing = std::mem::take(&mut self.env.rows);
+        let mut reconciled = Vec::with_capacity(existing.len());
+        for mut row in existing {
+            let input = row.input(cx);
+            let focused = window.is_some_and(|w| row.is_focused(w, cx));
+            let prev = prev_stored.iter().find(|l| !l.builtin && l.id == row.id);
+            let next = stored.iter().find(|l| !l.builtin && l.id == row.id);
+            match plan_row_sync(&input, row.was_stored, focused, prev, next) {
+                RowSyncAction::Remove => {}
+                RowSyncAction::Update(l) => {
+                    let hex = l.color.to_hex();
+                    row.name.update(cx, |f, cx| {
+                        f.set_text(&l.name, cx);
+                        f.set_invalid(false, cx);
+                    });
+                    row.short.update(cx, |f, cx| f.set_text(&l.short, cx));
+                    row.color.update(cx, |f, cx| {
+                        f.set_text(&hex, cx);
+                        f.set_invalid(false, cx);
+                    });
+                    row.badge = l.badge;
+                    row.was_stored = true;
+                    reconciled.push(row);
+                }
+                RowSyncAction::Keep => {
+                    if next.is_some() {
+                        row.was_stored = true;
+                    }
+                    reconciled.push(row);
+                }
+            }
+        }
+        self.env.rows = reconciled;
         let ids: Vec<String> = self.env.rows.iter().map(|r| r.id.clone()).collect();
         for id in rows_to_add(&ids, &stored, &self.env.deleted) {
             if let Some(l) = env_label::find(&stored, &id).cloned() {
@@ -349,6 +469,7 @@ impl SettingsDialog {
                     &l.short,
                     &l.color.to_hex(),
                     l.badge,
+                    true,
                     cx,
                 );
                 self.env.rows.push(row);
@@ -386,9 +507,10 @@ impl SettingsDialog {
                     f.set_invalid(false, cx);
                 });
                 row.badge = l.badge;
+                row.was_stored = true;
                 next.push(row);
             } else {
-                next.push(self.env_row(l.id, &l.name, &l.short, &hex, l.badge, cx));
+                next.push(self.env_row(l.id, &l.name, &l.short, &hex, l.badge, true, cx));
             }
         }
         self.env.rows = next;
@@ -402,7 +524,15 @@ impl SettingsDialog {
         if self.env.rows.len() >= MAX_CUSTOM {
             return;
         }
-        let row = self.env_row(env_label::new_custom_id(), "", "", "#8b5cf6", true, cx);
+        let row = self.env_row(
+            env_label::new_custom_id(),
+            "",
+            "",
+            "#8b5cf6",
+            true,
+            false,
+            cx,
+        );
         self.env.rows.push(row);
         cx.notify();
     }
@@ -751,5 +881,147 @@ mod tests {
         let gone: HashSet<String> = ["c-b".to_string()].into();
         assert_eq!(plan_rows(&both, &rows, &gone).customs.len(), 1);
         assert!(rows_to_add(&["c-a".to_string()], &both, &gone).is_empty());
+    }
+
+    #[test]
+    fn plan_row_sync_removes_deleted_updates_unmodified_and_preserves_draft_or_focused() {
+        let prev = stored(&[row("c-a", "A", "#112233"), row("c-b", "B", "#445566")]);
+        let mut edited_a = prev[0].clone();
+        edited_a.name = "A-ext".into();
+
+        // c-b deleted externally -> Remove.
+        assert_eq!(
+            plan_row_sync(
+                &row("c-b", "B", "#445566"),
+                true,
+                false,
+                Some(&prev[1]),
+                None
+            ),
+            RowSyncAction::Remove
+        );
+
+        // Unmodified, unfocused c-a edited externally -> Update.
+        assert_eq!(
+            plan_row_sync(
+                &row("c-a", "A", "#112233"),
+                true,
+                false,
+                Some(&prev[0]),
+                Some(&edited_a)
+            ),
+            RowSyncAction::Update(edited_a.clone())
+        );
+
+        // Focused c-a edited externally -> Keep local focus/edits.
+        assert_eq!(
+            plan_row_sync(
+                &row("c-a", "A", "#112233"),
+                true,
+                true,
+                Some(&prev[0]),
+                Some(&edited_a)
+            ),
+            RowSyncAction::Keep
+        );
+
+        // Locally modified invalid row -> Keep.
+        assert_eq!(
+            plan_row_sync(
+                &row("c-a", "A", "#11"),
+                true,
+                false,
+                Some(&prev[0]),
+                Some(&edited_a)
+            ),
+            RowSyncAction::Keep
+        );
+
+        // Newly added unsaved local draft (!was_stored, not in fresh) -> Keep.
+        assert_eq!(
+            plan_row_sync(&row("c-draft", "", "#8b5cf6"), false, false, None, None),
+            RowSyncAction::Keep
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn env_apply_stored_drops_externally_deleted_rows_so_env_save_cannot_resurrect_them(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::super::{SettingsDialog, SettingsSection};
+        use gpui::{VisualTestContext, size};
+
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let initial_val = env_label::to_setting(&stored(&[
+            row("c-a", "Alpha", "#112233"),
+            row("c-b", "Beta", "#445566"),
+        ]));
+        store
+            .update_settings(|s| {
+                s.extra.insert(SETTING_KEY.to_string(), initial_val.clone());
+            })
+            .unwrap();
+        let initial_settings = store.settings().unwrap();
+        let svc = crate::app::Services::new(store);
+        cx.update(|app| {
+            app.set_global(svc.clone());
+            app.set_global(crate::app::SettingsGlobal(std::sync::Arc::new(
+                initial_settings,
+            )));
+        });
+
+        let (dialog, cx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
+            SettingsDialog::new(SettingsSection::Connections, window, cx)
+        });
+        cx.simulate_resize(size(px(1000.0), px(640.0)));
+        cx.run_until_parked();
+
+        dialog.update(cx, |d, cx| {
+            d.env_open(cx);
+            d.env_add(cx); // unsaved draft row
+            assert_eq!(d.env.rows.len(), 3);
+        });
+
+        // External deletion of c-b and external rename of c-a.
+        let updated_val = env_label::to_setting(&stored(&[row("c-a", "Alpha2", "#112233")]));
+        svc.store()
+            .update_settings(|s| {
+                s.extra.insert(SETTING_KEY.to_string(), updated_val.clone());
+            })
+            .unwrap();
+        let updated_settings = svc.store().settings().unwrap();
+        cx.update(|_, app| {
+            app.set_global(crate::app::SettingsGlobal(std::sync::Arc::new(
+                updated_settings,
+            )));
+        });
+        cx.run_until_parked();
+
+        dialog.update(cx, |d, cx| {
+            // c-b must be removed, c-a updated, and the unsaved draft preserved.
+            assert_eq!(d.env.rows.len(), 2);
+            assert!(d.env.rows.iter().all(|r| r.id != "c-b"));
+            let a = d.env.rows.iter().find(|r| r.id == "c-a").unwrap();
+            assert_eq!(a.name.read(cx).text(), "Alpha2");
+
+            // Now save (e.g. toggle built-in badge): c-b must NOT be resurrected!
+            d.env_toggle_builtin("staging".into(), false, cx);
+            d.flush(cx);
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while dialog.read_with(cx, |d, _| d.writes.is_busy()) {
+            assert!(std::time::Instant::now() < deadline);
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let persisted = svc.store().settings().unwrap();
+        let labels = env_label::labels(persisted.extra.get(SETTING_KEY));
+        assert!(
+            env_label::find(&labels, "c-b").is_none(),
+            "env_save must never resurrect externally deleted c-b"
+        );
+        assert_eq!(env_label::find(&labels, "c-a").unwrap().name, "Alpha2");
     }
 }

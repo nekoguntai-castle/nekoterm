@@ -1334,4 +1334,50 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(backend.add_calls.load(Ordering::SeqCst), 1);
     }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn failed_remote_remove_retains_entry_and_surfaces_error(cx: &mut TestAppContext) {
+        let initial = vec![ForwardInfo {
+            id: 1,
+            spec: ForwardSpec::Remote {
+                bind_host: None,
+                bind_port: 9000,
+                dest_host: "127.0.0.1".into(),
+                dest_port: 80,
+            },
+            bound_port: 9000,
+            state: ForwardState::Active,
+            active_connections: 0,
+            total_connections: 0,
+            bytes_up: 0,
+            bytes_down: 0,
+            last_error: None,
+        }];
+        let backend = MockBackend::new(initial);
+        backend.hold_remove.store(true, Ordering::SeqCst);
+        let (dialog, _closed, _changed, cx) = open_dialog(cx, backend.clone());
+
+        dialog.update(cx, |d, cx| d.remove_forward(1, cx));
+        cx.run_until_parked();
+        dialog.read_with(cx, |d, _| {
+            assert!(d.removing.contains(&1));
+            assert_eq!(d.forwards.len(), 1);
+        });
+
+        let gate = backend
+            .remove_gate
+            .lock()
+            .unwrap()
+            .take()
+            .expect("remove gate");
+        let _ = gate.send(Err("cancel timed out".into()));
+        cx.run_until_parked();
+
+        dialog.read_with(cx, |d, _| {
+            assert!(!d.removing.contains(&1));
+            assert_eq!(d.forwards.len(), 1);
+            assert_eq!(d.remove_error.as_deref(), Some("cancel timed out"));
+        });
+    }
 }

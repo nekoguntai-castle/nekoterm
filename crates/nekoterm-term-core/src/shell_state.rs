@@ -92,6 +92,11 @@ pub fn advance_with_sync<T: EventListener, E>(
     }
 }
 
+/// Begin synchronized update (mode 2026) on `processor` and `term`.
+pub fn begin_sync<T: EventListener>(processor: &mut Processor, term: &mut Term<T>) {
+    processor.advance(term, BEGIN_SYNC);
+}
+
 /// Most bytes of output one "copy output of last command" takes.
 pub const MAX_COPY_BYTES: usize = 1 << 20;
 
@@ -175,6 +180,7 @@ pub struct GridMeta {
     pub screen_lines: usize,
     pub epoch: u64,
     pub alt_screen: bool,
+    pub alt_screen_epoch: u64,
 }
 
 impl GridMeta {
@@ -186,6 +192,7 @@ impl GridMeta {
             screen_lines: term.screen_lines(),
             epoch: term.grid().epoch(),
             alt_screen: alt_screen(term),
+            alt_screen_epoch: term.alt_screen_epoch(),
         }
     }
 }
@@ -266,12 +273,15 @@ pub fn compute_sticky_prompt<'a>(
 
 impl ShellState {
     fn sync_meta(&mut self, grid: GridMeta) -> bool {
-        if grid.alt_screen {
+        if grid.epoch < self.epoch {
             return false;
         }
-        if grid.epoch != self.epoch {
+        if grid.epoch > self.epoch {
             self.epoch = grid.epoch;
             self.marks.clear();
+        }
+        if grid.alt_screen {
+            return false;
         }
         let oldest = grid.scrolled.saturating_sub(grid.history as i64);
         self.marks.trim_before(oldest);
@@ -335,25 +345,27 @@ impl ShellState {
     }
 
     /// The prompt lines in the viewport, as (row, the command failed), computed from plain
-    /// [`GridMeta`] without holding the terminal lock.
+    /// [`GridMeta`] without holding the terminal lock or mutating `ShellState`.
     #[cfg(test)]
-    pub fn gutter_for(&mut self, grid: GridMeta) -> Vec<(usize, bool)> {
+    pub fn gutter_for(&self, grid: GridMeta) -> Vec<(usize, bool)> {
         self.gutter_blocks_for(grid)
             .into_iter()
             .map(|g| (g.row, g.failed))
             .collect()
     }
 
-    /// The prompt marks in the viewport, including block identity and duration badge.
-    pub fn gutter_blocks_for(&mut self, grid: GridMeta) -> Vec<GutterMark> {
-        if self.marks.is_empty() || !self.sync_meta(grid) {
+    /// The prompt marks in the viewport, including block identity and duration badge (read-only).
+    pub fn gutter_blocks_for(&self, grid: GridMeta) -> Vec<GutterMark> {
+        if self.marks.is_empty() || grid.alt_screen || grid.epoch != self.epoch {
             return Vec::new();
         }
         let offset = grid.display_offset as i64;
         let rows = grid.screen_lines as i64;
+        let oldest = grid.scrolled.saturating_sub(grid.history as i64);
         let first_id = grid.scrolled.saturating_sub(offset);
+        let min_line = first_id.max(oldest);
         let records = self.marks.records();
-        let start = records.partition_point(|r| r.prompt.line < first_id);
+        let start = records.partition_point(|r| r.prompt.line < min_line);
         records
             .iter()
             .skip(start)
@@ -372,14 +384,19 @@ impl ShellState {
             .collect()
     }
 
-    /// Sticky prompt header for the current viewport if the active block's prompt scrolled off-top.
-    pub fn sticky_prompt_for(&mut self, grid: GridMeta, enabled: bool) -> Option<StickyPrompt> {
-        if self.marks.is_empty() || !self.sync_meta(grid) {
+    /// Sticky prompt header for the current viewport if the active block's prompt scrolled off-top
+    /// (read-only).
+    pub fn sticky_prompt_for(&self, grid: GridMeta, enabled: bool) -> Option<StickyPrompt> {
+        if !enabled || self.marks.is_empty() || grid.alt_screen || grid.epoch != self.epoch {
             return None;
         }
+        let oldest = grid.scrolled.saturating_sub(grid.history as i64);
         let first_id = grid.scrolled.saturating_sub(grid.display_offset as i64);
         compute_sticky_prompt(
-            self.marks.records().iter(),
+            self.marks
+                .records()
+                .iter()
+                .filter(|r| r.prompt.line >= oldest),
             first_id,
             grid.screen_lines,
             grid.alt_screen,
@@ -437,7 +454,7 @@ impl ShellState {
 
     /// The prompt lines in the viewport, as (row, the command failed).
     #[cfg(test)]
-    pub fn gutter<T>(&mut self, term: &Term<T>) -> Vec<(usize, bool)> {
+    pub fn gutter<T>(&self, term: &Term<T>) -> Vec<(usize, bool)> {
         self.gutter_for(GridMeta::from_term(term))
     }
 
@@ -621,6 +638,72 @@ impl LogicalLines {
 pub struct Anchors {
     map: HashMap<Pos, Option<(usize, usize, u32)>>,
     max_k: usize,
+}
+
+#[derive(Debug)]
+enum AnchorKind {
+    Logical(usize, usize),
+    BelowCursor(i64),
+}
+
+/// Stable-line anchors captured before a resize so primary-screen placements can be remapped
+/// across vertical/horizontal reflows alongside [`ShellState`] marks.
+#[derive(Debug)]
+pub struct LineAnchors {
+    map: HashMap<LineId, Option<AnchorKind>>,
+    max_k: usize,
+}
+
+impl LineAnchors {
+    /// Capture anchors for `lines` on the primary screen (`None` while in alternate screen).
+    pub fn capture<T>(term: &Term<T>, lines: &[LineId]) -> Option<Self> {
+        if alt_screen(term) || lines.is_empty() {
+            return None;
+        }
+        let oldest_row = lines.iter().copied().min().map(|id| line_of_id(term, id));
+        let starts = LogicalLines::of_bound(term, oldest_row, None);
+        let cursor_row = i64::from(term.grid().cursor.point.line.0);
+        let mut map = HashMap::with_capacity(lines.len());
+        let mut max_k = 0usize;
+        for &line_id in lines {
+            let row = line_of_id(term, line_id);
+            let kind = if let Some((k, within)) = starts.locate(row) {
+                max_k = max_k.max(k);
+                Some(AnchorKind::Logical(k, within))
+            } else if row > starts.cursor_end {
+                Some(AnchorKind::BelowCursor(row - cursor_row))
+            } else {
+                None
+            };
+            map.insert(line_id, kind);
+        }
+        Some(Self { map, max_k })
+    }
+
+    /// Resolve captured lines against the resized primary terminal grid.
+    pub fn resolve<T>(&self, term: &Term<T>) -> HashMap<LineId, Option<LineId>> {
+        let starts = LogicalLines::of_bound(term, None, Some(self.max_k + 1));
+        let cursor_row = i64::from(term.grid().cursor.point.line.0);
+        let screen_lines = term.screen_lines() as i64;
+        self.map
+            .iter()
+            .map(|(&old_id, kind)| {
+                let new_id = match kind {
+                    Some(AnchorKind::Logical(k, within)) => {
+                        starts.row_of(*k, *within).and_then(|r| id_of_line(term, r))
+                    }
+                    Some(AnchorKind::BelowCursor(delta)) => {
+                        let row = cursor_row + *delta;
+                        (row >= 0 && row < screen_lines)
+                            .then(|| id_of_line(term, row))
+                            .flatten()
+                    }
+                    None => None,
+                };
+                (old_id, new_id)
+            })
+            .collect()
+    }
 }
 
 /// Build an `alacritty_terminal` simple selection covering a command block's output `(start, end)`.
@@ -1499,5 +1582,30 @@ mod tests {
         assert_eq!(start, end);
         assert_eq!(rec.output_last_row(), None);
         assert_eq!(block_selection(&r.term, start, end), None);
+    }
+
+    #[test]
+    fn stale_grid_meta_queries_do_not_rewind_epoch_or_wipe_marks() {
+        let mut r = Rig::new(40, 10, 100);
+        // Capture a stale GridMeta at epoch 0.
+        let stale_meta = GridMeta::from_term(&r.term);
+        assert_eq!(stale_meta.epoch, 0);
+
+        // Reset terminal (RIS -> epoch 1) and record a command mark under epoch 1.
+        r.feed(b"\x1bc");
+        r.command("echo hi", 1, 0);
+        assert_eq!(r.st.marks.records().len(), 1);
+        let live_meta = GridMeta::from_term(&r.term);
+        assert_eq!(live_meta.epoch, 1);
+
+        // Stale UI queries must return empty/None without rewinding self.epoch or clearing marks.
+        assert!(r.st.gutter_blocks_for(stale_meta).is_empty());
+        assert!(r.st.sticky_prompt_for(stale_meta, true).is_none());
+        assert_eq!(r.st.marks.records().len(), 1);
+        assert!(!r.st.sync_meta(stale_meta));
+        assert_eq!(r.st.marks.records().len(), 1);
+
+        // Live queries with epoch 1 still see the live mark.
+        assert_eq!(r.st.gutter_blocks_for(live_meta).len(), 1);
     }
 }

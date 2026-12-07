@@ -731,7 +731,7 @@ fn collect_hops(
                 }
                 // A saved jump host is looked up in ssh_config like any saved host. Only its
                 // endpoint counts: its own ProxyJump / proxy are not applied to a hop.
-                let (ep, _) = endpoint_of_session(&jb.title, js, cfg)?;
+                let (ep, resolved) = endpoint_of_session(&jb.title, js, cfg)?;
                 let dest = nekoterm_store::Destination::new(&ep.host, ep.port, &ep.user);
                 out.push(Hop {
                     ep,
@@ -744,7 +744,10 @@ fn collect_hops(
                         dest: Some(dest),
                     },
                     proxy: js.proxy.clone(),
-                    legacy: js.legacy_algorithms,
+                    legacy: js.legacy_algorithms
+                        || resolved
+                            .as_ref()
+                            .is_some_and(|r| r.options.legacy_algorithms),
                     title: jb.title.clone(),
                 });
             }
@@ -2544,5 +2547,25 @@ mod tests {
         let p_dev = plan_from_bookmark(&b_dev, &|_| None, &d).expect("dev plan");
         assert_eq!(p_dev.options.connect_timeout_secs, 5);
         assert_eq!(p_dev.options.keepalive_interval_secs, Some(60));
+    }
+
+    #[test]
+    fn jump_bookmark_inherits_ssh_config_legacy_algorithms() {
+        let d = with_cfg(
+            "Host legacy-bastion\n  HostName 10.0.0.1\n  KexAlgorithms +diffie-hellman-group14-sha1\n",
+        );
+        let bastion = Bookmark::ssh("bastion", "legacy-bastion", "ops");
+        let l = lookup_of(vec![bastion.clone()]);
+        let mut target = through(None, vec![by_ref(&bastion)]);
+        s_mut(&mut target).legacy_algorithms = true;
+
+        let p = plan_from_bookmark(&target, &l, &d).expect("matching legacy algorithms");
+        assert!(p.options.legacy_algorithms);
+
+        // If the target has legacy_algorithms = false while the jump bookmark inherits true from
+        // ssh_config, the mismatch must be caught rather than ignored.
+        s_mut(&mut target).legacy_algorithms = false;
+        let err = plan_from_bookmark(&target, &l, &d).unwrap_err();
+        assert!(matches!(err, PlanError::LegacyMismatch { .. }), "{err}");
     }
 }

@@ -705,7 +705,10 @@ impl Store {
             SecretBackendChoice::Auto => match s.secret_backend_resolved {
                 Some(k) => k,
                 None => match probe() {
-                    Ok(()) => BackendKind::Keychain,
+                    Ok(()) => {
+                        crate::keychain::set_not_running(false);
+                        BackendKind::Keychain
+                    }
                     // A keychain that hangs is not a reason to fix the choice for good: use the
                     // vault for now, but persist that only once the vault exists (and so may hold
                     // secrets), because a keychain that recovers later would otherwise take new
@@ -713,7 +716,13 @@ impl Store {
                     // The same for a keychain that is not running (nothing owns its name on the
                     // bus; the probe never starts one): it may be started later.
                     // And for a keyring the bus can start on demand that did not start in time.
-                    Err(Error::KeychainNotAnswering | Error::KeychainNotRunning) => {
+                    Err(Error::KeychainNotAnswering) => {
+                        transient_vault = crate::keychain::activation_pending()
+                            || matches!(self.vault().state(), Ok(BackendState::NotInitialised));
+                        BackendKind::Vault
+                    }
+                    Err(Error::KeychainNotRunning) => {
+                        crate::keychain::set_not_running(true);
                         transient_vault = crate::keychain::activation_pending()
                             || matches!(self.vault().state(), Ok(BackendState::NotInitialised));
                         BackendKind::Vault
@@ -723,7 +732,7 @@ impl Store {
                     // fixes nothing for good (the question comes again next time) rather than
                     // quietly moving the user to the vault.
                     Err(e @ (Error::KeychainCancelled | Error::KeychainStillWaiting)) => {
-                        return Err(e)
+                        return Err(e);
                     }
                     Err(_) => BackendKind::Vault,
                 },
@@ -783,13 +792,24 @@ impl Store {
         }
     }
 
-    /// Automatic choice, still open, and the keychain is not answering in this process: the
-    /// built-in vault is being used for now.
+    /// Automatic choice, still open, and the keychain is not answering, not running, or still
+    /// activating in this process: the built-in vault is being used for now.
     pub fn auto_choice_waiting_for_keychain(&self) -> bool {
         matches!(
             self.backend_pointers(),
             Ok((SecretBackendChoice::Auto, None))
-        ) && crate::keychain::not_answering()
+        ) && (crate::keychain::not_answering()
+            || crate::keychain::activation_pending()
+            || crate::keychain::not_running())
+    }
+
+    /// True when `Auto` is still unresolved (`secret_backend_resolved == None`), meaning any `Vault`
+    /// fallback handle returned for it is transient and must not be permanently cached.
+    pub fn is_transient_vault(&self) -> bool {
+        matches!(
+            self.backend_pointers(),
+            Ok((SecretBackendChoice::Auto, None))
+        )
     }
 
     /// The configured choice and the persisted resolution, read cheaply.
@@ -874,6 +894,7 @@ impl Store {
             _ => false,
         };
         let mut bound_keys: Vec<SecretKey> = Vec::new();
+        let mut to_rebind: Vec<(SecretKey, SecretString)> = Vec::new();
         // Written to the target, left in the source for lack of proof, copies that differ.
         let mut written = 0usize;
         let mut differ = 0usize;
@@ -918,10 +939,8 @@ impl Store {
                 KeyPlan::Copy { delete_source } => {
                     put_checked(to, &k, &v)?;
                     written += 1;
-                    if revouch {
-                        if let Some(tk) = &tgt_key {
-                            self.rebind_secret(&k, &v, tk)?;
-                        }
+                    if revouch && tgt_key.is_some() {
+                        to_rebind.push((k.clone(), v));
                     }
                     if !delete_source {
                         if k.slot == slots::PASSPHRASE {
@@ -935,17 +954,13 @@ impl Store {
                 KeyPlan::Replace => {
                     put_checked(to, &k, &v)?;
                     written += 1;
-                    if revouch {
-                        if let Some(tk) = &tgt_key {
-                            self.rebind_secret(&k, &v, tk)?;
-                        }
+                    if revouch && tgt_key.is_some() {
+                        to_rebind.push((k.clone(), v));
                     }
                 }
                 KeyPlan::DropSource => {
-                    if revouch {
-                        if let Some(tk) = &tgt_key {
-                            self.rebind_secret(&k, &v, tk)?;
-                        }
+                    if revouch && tgt_key.is_some() {
+                        to_rebind.push((k.clone(), v));
                     }
                 }
             }
@@ -964,22 +979,45 @@ impl Store {
                 }
             }
         }
+        let sync_key_id = crate::sync::sync_passphrase_key(&self.profile_id()?);
+        let mut sync_copied = false;
+        if let Some(v) = from.get(&sync_key_id)? {
+            match to.get(&sync_key_id)? {
+                Some(t) if t != v => differ += 1,
+                Some(_) => sync_copied = true,
+                None => {
+                    put_checked(to, &sync_key_id, &v)?;
+                    written += 1;
+                    sync_copied = true;
+                }
+            }
+        }
+        let still_wanted_ok = match still_wanted {
+            Some(f) => f()?,
+            None => true,
+        };
         let mut report = MigrationReport {
             copied: written,
             deleted_from_source: 0,
             differ,
             unproven,
             no_record,
-            choice_changed: false,
+            choice_changed: !still_wanted_ok,
         };
-        let delete_source = delete_source && {
-            let ok = match still_wanted {
-                Some(f) => f()?,
-                None => true,
-            };
-            report.choice_changed = !ok;
-            ok
-        };
+        if still_wanted_ok && !to_rebind.is_empty() {
+            if let Some(tk) = &tgt_key {
+                warm_resolver();
+                self.with_tx(|tx| {
+                    for (k, v) in &to_rebind {
+                        if let Some(b) = crate::bookmarks::get_raw(tx, &k.owner)? {
+                            crate::binding::bind_on(tx, &b, k, v, tk)?;
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        let delete_source = delete_source && still_wanted_ok;
         if delete_source {
             for k in &copied {
                 if from.delete(k)? {
@@ -987,6 +1025,9 @@ impl Store {
                 }
             }
             if ai_copied && from.kind() != to.kind() && from.delete(&ai_key_id)? {
+                report.deleted_from_source += 1;
+            }
+            if sync_copied && from.kind() != to.kind() && from.delete(&sync_key_id)? {
                 report.deleted_from_source += 1;
             }
             // The source's key goes only when nothing bound is left there that it vouches for,
@@ -1269,5 +1310,223 @@ mod tests {
             .lease_ai_api_key(&same_kind)
             .expect("also in same_kind")
             .is_some());
+    }
+
+    #[test]
+    fn migrate_secrets_moves_sync_passphrase_between_backends() {
+        let s = Store::open_in_memory().expect("store");
+        let vault = s
+            .vault()
+            .with_params(crate::crypto::KdfParams::weak_for_tests());
+        vault.init("pw").expect("init");
+        let sync_key = crate::sync::sync_passphrase_key(&s.profile_id().unwrap());
+        vault
+            .set(&sync_key, &SecretString::new("sync-secret-pass"))
+            .expect("save sync passphrase");
+
+        let target = MockKeychainStore::default();
+        let report = s.migrate_secrets(&vault, &target, true).expect("migrate");
+        assert_eq!((report.copied, report.deleted_from_source), (1, 1));
+        assert!(
+            vault.get(&sync_key).unwrap().is_none(),
+            "sync passphrase must be removed from source when delete_source = true"
+        );
+        assert_eq!(
+            target
+                .get(&sync_key)
+                .unwrap()
+                .map(|v| v.expose().to_string())
+                .as_deref(),
+            Some("sync-secret-pass")
+        );
+
+        // Same-kind migration must not delete the source sync passphrase.
+        let same_kind = MockKeychainStore::default();
+        let same_report = s
+            .migrate_secrets(&target, &same_kind, true)
+            .expect("same-kind migrate");
+        assert_eq!(
+            (same_report.copied, same_report.deleted_from_source),
+            (1, 0)
+        );
+        assert!(target.get(&sync_key).unwrap().is_some());
+        assert!(same_kind.get(&sync_key).unwrap().is_some());
+
+        // Differing sync passphrases in source and target must both stay untouched and increment `differ`.
+        vault
+            .set(&sync_key, &SecretString::new("other-sync-pass"))
+            .expect("save differing sync passphrase");
+        let diff_report = s.migrate_secrets(&vault, &target, true).expect("diff");
+        assert_eq!(diff_report.differ, 1);
+        assert_eq!(diff_report.deleted_from_source, 0);
+        assert_eq!(
+            vault
+                .get(&sync_key)
+                .unwrap()
+                .map(|v| v.expose().to_string())
+                .as_deref(),
+            Some("other-sync-pass")
+        );
+        assert_eq!(
+            target
+                .get(&sync_key)
+                .unwrap()
+                .map(|v| v.expose().to_string())
+                .as_deref(),
+            Some("sync-secret-pass")
+        );
+    }
+
+    #[test]
+    fn migrate_secrets_commits_rebind_only_after_all_copies_succeed() {
+        #[derive(Debug)]
+        struct FailAfterOneBookmarkSet {
+            inner: MockKeychainStore,
+            sets: std::sync::atomic::AtomicUsize,
+        }
+        impl SecretStore for FailAfterOneBookmarkSet {
+            fn kind(&self) -> BackendKind {
+                BackendKind::Keychain
+            }
+            fn state(&self) -> Result<BackendState> {
+                Ok(BackendState::Ready)
+            }
+            fn set(&self, key: &SecretKey, value: &SecretString) -> Result<()> {
+                // Fail on the second bookmark secret written during migration.
+                if !crate::binding::is_meta_owner(&key.owner)
+                    && self.sets.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 1
+                {
+                    return Err(Error::Keychain("simulated write failure".into()));
+                }
+                self.inner.set(key, value)
+            }
+            fn get(&self, key: &SecretKey) -> Result<Option<SecretString>> {
+                self.inner.get(key)
+            }
+            fn delete(&self, key: &SecretKey) -> Result<bool> {
+                self.inner.delete(key)
+            }
+        }
+
+        let s = Store::open_in_memory().expect("store");
+        let vault = s
+            .vault()
+            .with_params(crate::crypto::KdfParams::weak_for_tests());
+        vault.init("pw").expect("init");
+        // Pre-seed the target with its own distinct binding MAC key so `same_key == false`
+        // and migrating `b1`/`b2` requires re-vouching (`revouch == true`).
+        let b0 = s
+            .create_bookmark(Bookmark::ssh("z", "z.example", "u"))
+            .unwrap();
+        let target_inner = MockKeychainStore::default();
+        s.save_secret(
+            &target_inner,
+            &SecretKey::password(&b0.id),
+            &SecretString::new("pw0"),
+            None,
+        )
+        .unwrap();
+
+        let b1 = s
+            .create_bookmark(Bookmark::ssh("a", "a.example", "u"))
+            .unwrap();
+        let b2 = s
+            .create_bookmark(Bookmark::ssh("b", "b.example", "u"))
+            .unwrap();
+        let k1 = SecretKey::password(&b1.id);
+        let k2 = SecretKey::password(&b2.id);
+        s.save_secret(&vault, &k1, &SecretString::new("pw1"), None)
+            .unwrap();
+        s.save_secret(&vault, &k2, &SecretString::new("pw2"), None)
+            .unwrap();
+
+        let failing_target = FailAfterOneBookmarkSet {
+            inner: target_inner,
+            sets: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let err = s
+            .migrate_secrets(&vault, &failing_target, true)
+            .expect_err("partial migration must fail");
+        assert!(matches!(err, Error::Keychain(_)), "{err:?}");
+
+        // Source bindings and values must remain intact and verifiable under the source vault.
+        assert!(matches!(
+            s.read_secret(&vault, &k1, None).unwrap(),
+            crate::binding::SecretRead::Value(v) if v.expose() == "pw1"
+        ));
+        assert!(matches!(
+            s.read_secret(&vault, &k2, None).unwrap(),
+            crate::binding::SecretRead::Value(v) if v.expose() == "pw2"
+        ));
+    }
+
+    #[test]
+    fn migrate_gated_skips_rebind_when_choice_changes() {
+        let s = Store::open_in_memory().expect("store");
+        let vault = s
+            .vault()
+            .with_params(crate::crypto::KdfParams::weak_for_tests());
+        vault.init("pw").expect("init");
+        // Give the target its own distinct binding MAC key so re-vouching would corrupt the
+        // source binding if committed despite `still_wanted` returning `false`.
+        let b0 = s
+            .create_bookmark(Bookmark::ssh("z", "z.example", "u"))
+            .unwrap();
+        let target = MockKeychainStore::default();
+        s.save_secret(
+            &target,
+            &SecretKey::password(&b0.id),
+            &SecretString::new("pw0"),
+            None,
+        )
+        .unwrap();
+
+        let b1 = s
+            .create_bookmark(Bookmark::ssh("a", "a.example", "u"))
+            .unwrap();
+        let k1 = SecretKey::password(&b1.id);
+        s.save_secret(&vault, &k1, &SecretString::new("pw1"), None)
+            .unwrap();
+
+        let cancelled = || Ok(false);
+        let report = s
+            .migrate_gated(&vault, &target, true, Some(&cancelled))
+            .expect("cancelled move returns Ok with choice_changed");
+        assert!(report.choice_changed);
+        assert_eq!(report.deleted_from_source, 0);
+        // The source binding must still verify against the source vault's MAC key.
+        assert!(matches!(
+            s.read_secret(&vault, &k1, None).unwrap(),
+            crate::binding::SecretRead::Value(v) if v.expose() == "pw1"
+        ));
+    }
+
+    #[test]
+    fn auto_choice_waiting_for_keychain_includes_not_running() {
+        struct ResetNotRunning;
+        impl Drop for ResetNotRunning {
+            fn drop(&mut self) {
+                crate::keychain::set_not_running(false);
+            }
+        }
+        let _reset = ResetNotRunning;
+
+        let s = Store::open_in_memory().unwrap();
+        assert!(!s.auto_choice_waiting_for_keychain());
+        assert!(s.is_transient_vault());
+
+        let h = s
+            .secret_store_with_probe(&|| Err(Error::KeychainNotRunning))
+            .unwrap();
+        assert_eq!(h.kind(), BackendKind::Vault);
+        assert_eq!(s.settings().unwrap().secret_backend_resolved, None);
+        assert!(s.auto_choice_waiting_for_keychain());
+        assert!(s.is_transient_vault());
+
+        // When the keychain answers on retry, both flags clear.
+        let h2 = s.secret_store_with_probe(&|| Ok(())).unwrap();
+        assert_eq!(h2.kind(), BackendKind::Keychain);
+        assert!(!s.auto_choice_waiting_for_keychain());
+        assert!(!s.is_transient_vault());
     }
 }

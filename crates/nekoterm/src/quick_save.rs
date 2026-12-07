@@ -36,7 +36,10 @@ struct Entry {
 }
 
 /// An entry extracted during a tab transfer between windows.
-pub struct TakenEntry(Entry);
+pub struct TakenEntry {
+    entry: Entry,
+    recheck: bool,
+}
 
 /// The tabs whose connection came from quick connect, and what each one's offer is doing. `K` is
 /// the tab (pane) id.
@@ -192,17 +195,39 @@ impl<K: Copy + Eq + Hash> Tracker<K> {
     }
 
     /// Take and return entries belonging to `keys` (for transferring a tab to another window).
+    /// In-flight `Checking` and `Saving` states belong to the source window's async store lookup /
+    /// modal ID and are sanitized so they never strand the target window.
     pub fn take_entries(&mut self, keys: &[K]) -> Vec<(K, TakenEntry)> {
         keys.iter()
-            .filter_map(|k| self.map.remove(k).map(|e| (*k, TakenEntry(e))))
+            .filter_map(|k| {
+                let Entry { text, phase } = self.map.remove(k)?;
+                let (phase, recheck) = match phase {
+                    Phase::Checking => (Phase::Connecting, true),
+                    Phase::Saving { .. } => (Phase::Offered, false),
+                    other => (other, false),
+                };
+                Some((
+                    *k,
+                    TakenEntry {
+                        entry: Entry { text, phase },
+                        recheck,
+                    },
+                ))
+            })
             .collect()
     }
 
-    /// Insert entries previously taken from another window's tracker.
-    pub fn insert_entries(&mut self, entries: Vec<(K, TakenEntry)>) {
-        for (k, TakenEntry(e)) in entries {
-            self.map.insert(k, e);
+    /// Insert entries previously taken from another window's tracker. Returns keys that were
+    /// mid-check in the source window and should re-run bookmark matching in the new window.
+    pub fn insert_entries(&mut self, entries: Vec<(K, TakenEntry)>) -> Vec<K> {
+        let mut recheck = Vec::new();
+        for (k, taken) in entries {
+            if taken.recheck {
+                recheck.push(k);
+            }
+            self.map.insert(k, taken.entry);
         }
+        recheck
     }
 }
 
@@ -534,5 +559,32 @@ mod tests {
         assert!(could_match("telnet://router", &s("telnet", "router")));
         assert!(could_match("serial:COM3", &s("serial", "COM3")));
         assert!(!could_match("", &s("ssh", "")));
+    }
+
+    #[test]
+    fn take_entries_sanitizes_in_flight_checking_and_saving_phases() {
+        let mut src = T::default();
+        // 1. Checking -> downgraded to Connecting with recheck = true.
+        assert!(src.track(1, "alice@checking", false));
+        assert_eq!(src.established(1).as_deref(), Some("alice@checking"));
+        // 2. Saving { modal: Some(42), .. } -> downgraded to Offered (no stale modal ID).
+        offered(&mut src, 2, "bob@saving");
+        assert_eq!(src.accept(2, 1_000).as_deref(), Some("bob@saving"));
+        src.editing(2, Some(42));
+        // 3. Offered -> preserved.
+        offered(&mut src, 3, "carol@offered");
+
+        let taken = src.take_entries(&[1, 2, 3]);
+        assert_eq!(taken.len(), 3);
+        assert_eq!(src.offer(3), None);
+
+        let mut dst = T::default();
+        let recheck = dst.insert_entries(taken);
+        assert_eq!(recheck, vec![1]);
+        assert_eq!(dst.offer(1), None);
+        assert_eq!(dst.established(1).as_deref(), Some("alice@checking"));
+        assert_eq!(dst.offer(2), Some("bob@saving"));
+        assert!(dst.editor_closed(42).is_empty());
+        assert_eq!(dst.offer(3), Some("carol@offered"));
     }
 }

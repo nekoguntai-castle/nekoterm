@@ -1312,6 +1312,43 @@ impl TransferQueue {
         true
     }
 
+    /// Remove partial files left by a `Failed` transfer directly from its `TempFiles` ledger,
+    /// without requeuing or running the transfer again. Refuses with [`SftpError::Conflict`] if
+    /// another active or cleaning transfer overlaps its destination.
+    pub fn clean_failed(&self, id: TransferId) -> Result<(), SftpError> {
+        let show = |l: &Location| match l {
+            Location::Local(p) => Untrusted::line(&p.display().to_string(), 200),
+            Location::Remote(_, p) => p.display(),
+        };
+        let cleanup = {
+            let mut g = lock(&self.sh.inner);
+            let e = g
+                .entries
+                .get(&id)
+                .ok_or(SftpError::Limit("unknown transfer"))?;
+            if !matches!(e.state, TransferState::Failed { .. }) {
+                return Err(SftpError::Limit("transfer is not failed"));
+            }
+            if e.cleaning {
+                return Ok(());
+            }
+            let ndst = norm_dst_of(e);
+            let dst_display = show(&e.spec.destination);
+            if g.entries.iter().any(|(other_id, other)| {
+                *other_id != id
+                    && (!other.state.is_terminal() || other.cleaning)
+                    && overlaps(&other.norm_dst, &ndst)
+            }) {
+                return Err(SftpError::Conflict { path: dst_display });
+            }
+            begin_cleanup(&mut g, id)
+        };
+        if let Some(t) = cleanup {
+            self.spawn_cleanup(id, t);
+        }
+        Ok(())
+    }
+
     /// The clean-up task of a cancelled transfer: removes its partial files (bounded, never
     /// reconnecting), then releases the destination and says so.
     fn spawn_cleanup(&self, id: TransferId, temps: TempFiles) {
@@ -3377,5 +3414,131 @@ mod tests {
         assert_eq!(lock(&q.sh.inner).entries[&id].wait, WaitNote::Withdrawn);
         end_attempt(&q, id, 1, stopped());
         wait_attempt_running(&q, 2).await;
+    }
+
+    #[tokio::test]
+    async fn clean_failed_removes_partials_without_running_transfer_or_stealing_reserved_dst() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let d = tempfile::tempdir().unwrap();
+            let src_dir = d.path().join("src");
+            let dst_dir = d.path().join("dst");
+            std::fs::create_dir_all(&src_dir).unwrap();
+            std::fs::create_dir_all(&dst_dir).unwrap();
+            std::fs::write(src_dir.join("1.bin"), vec![1u8; 5_000]).unwrap();
+            std::fs::write(src_dir.join("2.bin"), vec![2u8; 5_000]).unwrap();
+
+            let q = TransferQueue::new(QueueConfig::default()).unwrap();
+            let ev = q.events();
+            let mut sp = spec(&src_dir, &dst_dir);
+            sp.options.max_total_bytes = Some(7_000);
+            sp.options.keep_partial_on_failure = true;
+            sp.options.tree_concurrency = 1;
+            let id = q.enqueue(sp).unwrap();
+
+            let seen = tokio::time::timeout(Duration::from_secs(3), drain_until_terminal(&ev, id))
+                .await
+                .expect("timed out waiting for failed transfer");
+            assert!(
+                matches!(seen.last(), Some(TransferState::Failed { .. })),
+                "{seen:?}"
+            );
+            assert!(
+                !partials(&dst_dir).is_empty(),
+                "failed transfer with keep_partial_on_failure should leave .nekopart"
+            );
+
+            // Drain any trailing events before calling clean_failed.
+            while ev.try_recv().is_some() {}
+
+            // Reserve destination with a separate paused transfer: clean_failed must refuse.
+            let other_src = d.path().join("other.bin");
+            let other_dst = dst_dir.join("other.bin");
+            std::fs::write(&other_src, vec![3u8; 2_000_000]).unwrap();
+            let mut other_sp = spec(&other_src, &other_dst);
+            other_sp.options.rate_limit = Some(500_000);
+            let other_id = q.enqueue(other_sp).unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let QueueEvent::Progress {
+                        id: pid, progress, ..
+                    } = ev.recv().await
+                        && pid == other_id
+                        && progress.bytes_done > 0
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for other_id progress");
+            assert!(q.pause(other_id));
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let QueueEvent::State {
+                        id: sid,
+                        state: TransferState::Paused,
+                        ..
+                    } = ev.recv().await
+                        && sid == other_id
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for other_id pause");
+            let err = q.clean_failed(id).unwrap_err();
+            assert!(matches!(err, SftpError::Conflict { .. }), "{err:?}");
+            assert!(
+                !partials(&dst_dir).is_empty(),
+                "clean_failed must not delete partials while destination is reserved"
+            );
+
+            // Cancel and finish the unrelated transfer, then clean_failed succeeds without running `id`.
+            assert!(q.cancel(other_id));
+            tokio::time::timeout(Duration::from_secs(3), q.wait_cleaned(other_id))
+                .await
+                .expect("timed out waiting for other_id cleanup");
+            let count_before = q.transfers().len();
+            while ev.try_recv().is_some() {}
+
+            q.clean_failed(id).unwrap();
+            tokio::time::timeout(Duration::from_secs(3), q.wait_cleaned(id))
+                .await
+                .expect("timed out waiting for clean_failed");
+            assert!(
+                partials(&dst_dir).is_empty(),
+                "clean_failed must remove the failed transfer's .nekopart"
+            );
+            assert_eq!(q.transfers().len(), count_before, "must not requeue");
+            assert_eq!(
+                q.transfers()
+                    .into_iter()
+                    .find(|t| t.id == id)
+                    .unwrap()
+                    .attempt,
+                1,
+                "failed transfer must not re-run"
+            );
+            let mut saw_cleaned = false;
+            while let Some(e) = ev.try_recv() {
+                assert!(
+                    !matches!(
+                        e,
+                        QueueEvent::State {
+                            state: TransferState::Running,
+                            ..
+                        }
+                    ),
+                    "clean_failed must never start a transfer: {e:?}"
+                );
+                if matches!(e, QueueEvent::CleanedUp { id: cid } if cid == id) {
+                    saw_cleaned = true;
+                }
+            }
+            assert!(saw_cleaned, "expected CleanedUp event for failed transfer");
+        })
+        .await
+        .expect("clean_failed test timed out");
     }
 }

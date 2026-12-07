@@ -292,6 +292,9 @@ struct Ctl {
     /// The write/control handle (a clone of the reader's port). `None` while the device is
     /// away, and after close (dropping it releases the port).
     slot: Mutex<Option<Box<dyn SerialPort>>>,
+    /// Whether `reconnect` is configured (write errors drop the handle and discard input
+    /// instead of killing the session).
+    reconnect: bool,
     /// Settings as last applied; reconnects reopen with these.
     settings: Mutex<SerialSettings>,
     dtr: Mutex<Option<bool>>,
@@ -314,6 +317,7 @@ impl Ctl {
         Ctl {
             name: name.to_string(),
             slot: Mutex::new(None),
+            reconnect: opts.reconnect.is_some(),
             settings: Mutex::new(opts.settings.clone()),
             dtr: Mutex::new(opts.dtr),
             rts: Mutex::new(opts.rts),
@@ -418,7 +422,31 @@ impl Write for SlotWriter {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "session closed"));
         }
         let r = match g.as_mut() {
-            Some(p) => p.write(buf),
+            Some(p) => match p.write(buf) {
+                Ok(0) if !buf.is_empty() && self.0.reconnect => {
+                    self.0.drop_handle(&mut g);
+                    self.0
+                        .discarded
+                        .fetch_add(buf.len() as u64, Ordering::Relaxed);
+                    Ok(buf.len())
+                }
+                Err(e)
+                    if self.0.reconnect
+                        && !matches!(
+                            e.kind(),
+                            io::ErrorKind::TimedOut
+                                | io::ErrorKind::WouldBlock
+                                | io::ErrorKind::Interrupted
+                        ) =>
+                {
+                    self.0.drop_handle(&mut g);
+                    self.0
+                        .discarded
+                        .fetch_add(buf.len() as u64, Ordering::Relaxed);
+                    Ok(buf.len())
+                }
+                other => other,
+            },
             None => {
                 // Device away: input is dropped, not queued for a later replay.
                 self.0
@@ -575,6 +603,16 @@ impl SerialSource {
         self.notice(side, NoticeKind::LinkUp, "serial port reconnected");
     }
 
+    /// True when the writer dropped the shared write handle on a link-loss error while
+    /// reconnect is active and the session has not been closed.
+    fn writer_lost_port(&self) -> bool {
+        let g = lock(&self.ctl.slot);
+        self.reconnect.is_some()
+            && self.shared.life.is_running()
+            && !self.ctl.released.load(Ordering::SeqCst)
+            && g.is_none()
+    }
+
     /// The device is gone: reconnect if configured, otherwise end the session.
     fn gone(&mut self, side: &mut Vec<Side>, e: io::Error) -> io::Result<Read> {
         if self.reconnect.is_some() && self.shared.life.is_running() {
@@ -632,6 +670,10 @@ impl Source for SerialSource {
             );
             return Ok(Read::Timeout);
         }
+        if self.writer_lost_port() {
+            self.lost(side);
+            return Ok(Read::Progress);
+        }
         let Some(port) = self.port.as_mut() else {
             return Ok(Read::Timeout);
         };
@@ -662,7 +704,12 @@ impl Source for SerialSource {
                         | io::ErrorKind::Interrupted
                 ) =>
             {
-                Ok(Read::Timeout)
+                if self.writer_lost_port() {
+                    self.lost(side);
+                    Ok(Read::Progress)
+                } else {
+                    Ok(Read::Timeout)
+                }
             }
             Err(e) => self.gone(side, e),
         }
@@ -961,3 +1008,314 @@ impl ByteSession for SerialSession {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod slot_writer_tests {
+    use super::*;
+    use serialport::{ClearBuffer, SerialPort};
+    use std::io::Read;
+
+    #[derive(Clone, Copy)]
+    enum WriteBehavior {
+        Pass,
+        AlwaysErr(io::ErrorKind),
+        OnceErr(io::ErrorKind),
+    }
+
+    struct FaultyWritePort {
+        inner: Box<dyn SerialPort>,
+        behavior: Arc<Mutex<WriteBehavior>>,
+    }
+
+    impl Read for FaultyWritePort {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+
+    impl Write for FaultyWritePort {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let mut b = lock(&self.behavior);
+            match *b {
+                WriteBehavior::Pass => {
+                    drop(b);
+                    self.inner.write(buf)
+                }
+                WriteBehavior::AlwaysErr(kind) => Err(io::Error::new(kind, "EIO")),
+                WriteBehavior::OnceErr(kind) => {
+                    *b = WriteBehavior::Pass;
+                    Err(io::Error::new(kind, "busy"))
+                }
+            }
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    impl SerialPort for FaultyWritePort {
+        fn name(&self) -> Option<String> {
+            self.inner.name()
+        }
+        fn baud_rate(&self) -> serialport::Result<u32> {
+            self.inner.baud_rate()
+        }
+        fn data_bits(&self) -> serialport::Result<serialport::DataBits> {
+            self.inner.data_bits()
+        }
+        fn flow_control(&self) -> serialport::Result<serialport::FlowControl> {
+            self.inner.flow_control()
+        }
+        fn parity(&self) -> serialport::Result<serialport::Parity> {
+            self.inner.parity()
+        }
+        fn stop_bits(&self) -> serialport::Result<serialport::StopBits> {
+            self.inner.stop_bits()
+        }
+        fn timeout(&self) -> Duration {
+            self.inner.timeout()
+        }
+        fn set_baud_rate(&mut self, b: u32) -> serialport::Result<()> {
+            self.inner.set_baud_rate(b)
+        }
+        fn set_data_bits(&mut self, b: serialport::DataBits) -> serialport::Result<()> {
+            self.inner.set_data_bits(b)
+        }
+        fn set_flow_control(&mut self, f: serialport::FlowControl) -> serialport::Result<()> {
+            self.inner.set_flow_control(f)
+        }
+        fn set_parity(&mut self, p: serialport::Parity) -> serialport::Result<()> {
+            self.inner.set_parity(p)
+        }
+        fn set_stop_bits(&mut self, s: serialport::StopBits) -> serialport::Result<()> {
+            self.inner.set_stop_bits(s)
+        }
+        fn set_timeout(&mut self, t: Duration) -> serialport::Result<()> {
+            self.inner.set_timeout(t)
+        }
+        fn write_request_to_send(&mut self, level: bool) -> serialport::Result<()> {
+            self.inner.write_request_to_send(level)
+        }
+        fn write_data_terminal_ready(&mut self, level: bool) -> serialport::Result<()> {
+            self.inner.write_data_terminal_ready(level)
+        }
+        fn read_clear_to_send(&mut self) -> serialport::Result<bool> {
+            self.inner.read_clear_to_send()
+        }
+        fn read_data_set_ready(&mut self) -> serialport::Result<bool> {
+            self.inner.read_data_set_ready()
+        }
+        fn read_ring_indicator(&mut self) -> serialport::Result<bool> {
+            self.inner.read_ring_indicator()
+        }
+        fn read_carrier_detect(&mut self) -> serialport::Result<bool> {
+            self.inner.read_carrier_detect()
+        }
+        fn bytes_to_read(&self) -> serialport::Result<u32> {
+            self.inner.bytes_to_read()
+        }
+        fn bytes_to_write(&self) -> serialport::Result<u32> {
+            self.inner.bytes_to_write()
+        }
+        fn clear(&self, b: ClearBuffer) -> serialport::Result<()> {
+            self.inner.clear(b)
+        }
+        fn try_clone(&self) -> serialport::Result<Box<dyn SerialPort>> {
+            Ok(Box::new(FaultyWritePort {
+                inner: self.inner.try_clone()?,
+                behavior: self.behavior.clone(),
+            }))
+        }
+        fn set_break(&self) -> serialport::Result<()> {
+            self.inner.set_break()
+        }
+        fn clear_break(&self) -> serialport::Result<()> {
+            self.inner.clear_break()
+        }
+    }
+
+    #[test]
+    fn write_error_with_reconnect_transitions_to_link_down_without_killing_session() {
+        let dev1 = mock::Device::new();
+        let dev2 = mock::Device::new();
+        let behavior = Arc::new(Mutex::new(WriteBehavior::Pass));
+        let open_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let env = {
+            let dev1 = dev1.clone();
+            let dev2 = dev2.clone();
+            let behavior = behavior.clone();
+            let open_count = open_count.clone();
+            Arc::new(Env {
+                open: Box::new(move |_name, _s, t| {
+                    let n = open_count.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        let mut p = dev1.open_handle();
+                        let _ = p.set_timeout(t);
+                        Ok(Box::new(FaultyWritePort {
+                            inner: Box::new(p),
+                            behavior: behavior.clone(),
+                        }))
+                    } else {
+                        let mut p = dev2.open_handle();
+                        let _ = p.set_timeout(t);
+                        Ok(Box::new(p))
+                    }
+                }),
+                identify: Box::new(|_| None),
+            })
+        };
+
+        let mut opts = SerialOptions::new(9600);
+        opts.reconnect = Some(Reconnect {
+            interval: Duration::from_millis(20),
+            give_up_after: None,
+            same_device_only: false,
+        });
+
+        let (s, mut rx) = SerialSession::open_with(env, "/dev/mock0", opts).expect("threads");
+        let t0 = Instant::now();
+        while s.state() != SessionState::Running {
+            assert!(t0.elapsed() < Duration::from_secs(5), "never running");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Simulate write failure (e.g. USB unplug caught on write before read notices).
+        *lock(&behavior) = WriteBehavior::AlwaysErr(io::ErrorKind::BrokenPipe);
+        assert!(s.try_write(Bytes::from_static(b"AT\r")));
+
+        let mut saw_down = false;
+        let mut saw_up = false;
+        while !(saw_down && saw_up) {
+            assert!(
+                t0.elapsed() < Duration::from_secs(5),
+                "timed out waiting for LinkDown+LinkUp; state={:?}",
+                s.state()
+            );
+            match rx.try_recv() {
+                Ok(SessionEvent::StateChanged(StateChange::LinkDown)) => saw_down = true,
+                Ok(SessionEvent::StateChanged(StateChange::LinkUp)) => saw_up = true,
+                Ok(SessionEvent::End(e)) => {
+                    panic!("write error with reconnect=true killed the session: {e:?}")
+                }
+                Ok(_) => {}
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+
+        assert_eq!(s.state(), SessionState::Running);
+        assert!(s.discarded_input() >= 3, "{}", s.discarded_input());
+
+        // Subsequent write reaches the reconnected port.
+        assert!(s.try_write(Bytes::from_static(b"OK\r")));
+        let t1 = Instant::now();
+        while dev2.written.lock().unwrap().as_slice() != b"OK\r" {
+            assert!(t1.elapsed() < Duration::from_secs(5), "never wrote to dev2");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        s.close();
+    }
+
+    #[test]
+    fn write_error_without_reconnect_fails_session_and_would_block_retries_when_reconnecting() {
+        // 1. `reconnect = false`: write error must still fail the session.
+        let dev = mock::Device::new();
+        let ctl_no_rec = Arc::new(Ctl::new("p", &SerialOptions::new(9600)));
+        let mut p = dev.open_handle();
+        let _ = p.set_timeout(Duration::from_millis(20));
+        assert!(ctl_no_rec.install(Box::new(FaultyWritePort {
+            inner: Box::new(p),
+            behavior: Arc::new(Mutex::new(WriteBehavior::AlwaysErr(
+                io::ErrorKind::BrokenPipe,
+            ))),
+        })));
+        let mut w_no_rec = SlotWriter(ctl_no_rec.clone());
+        let err = w_no_rec.write(b"AT\r").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(ctl_no_rec.discarded.load(Ordering::Relaxed), 0);
+
+        // 2. `reconnect = true` + transient `WouldBlock`: must propagate `WouldBlock` for retry
+        // without dropping the handle or counting discarded bytes.
+        let mut opts = SerialOptions::new(9600);
+        opts.reconnect = Some(Reconnect::default());
+        let ctl_rec = Arc::new(Ctl::new("p", &opts));
+        assert!(ctl_rec.install(Box::new(FaultyWritePort {
+            inner: Box::new(dev.open_handle()),
+            behavior: Arc::new(Mutex::new(WriteBehavior::OnceErr(
+                io::ErrorKind::WouldBlock,
+            ))),
+        })));
+        let mut w_rec = SlotWriter(ctl_rec.clone());
+        let err = w_rec.write(b"AT\r").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert!(lock(&ctl_rec.slot).is_some(), "handle must stay installed");
+        assert_eq!(ctl_rec.discarded.load(Ordering::Relaxed), 0);
+        assert_eq!(w_rec.write(b"AT\r").unwrap(), 3);
+    }
+
+    #[test]
+    fn writer_lost_port_is_false_after_local_close_or_release() {
+        let mut opts = SerialOptions::new(9600);
+        opts.reconnect = Some(Reconnect::default());
+        let ctl = Arc::new(Ctl::new("p", &opts));
+        let (stream, parts, _rx) = stream::new_session({
+            let ctl = ctl.clone();
+            move |_| Box::new(SerialBackend(ctl))
+        });
+        assert!(parts.shared.life.opened());
+
+        let env = Arc::new(Env {
+            open: Box::new(|_, _, _| Err(io::Error::other("unused"))),
+            identify: Box::new(|_| None),
+        });
+        let src = SerialSource {
+            env,
+            ctl: ctl.clone(),
+            shared: parts.shared.clone(),
+            port: None,
+            cur_timeout: TICK_FAST,
+            rx: Translator::new(Eol::Keep),
+            echo: None,
+            reconnect: opts.reconnect.clone(),
+            announce: true,
+            buf: vec![0u8; 64].into_boxed_slice(),
+            tmp: Vec::new(),
+            down_since: None,
+            next_attempt: Instant::now(),
+            mismatch_told: false,
+        };
+
+        // Running, not released, slot empty -> writer lost port.
+        assert!(src.writer_lost_port());
+
+        // Local close started (life no longer running) even before ctl.release() -> false.
+        stream.close();
+        assert!(!src.writer_lost_port());
+
+        // Also test released flag while life is still running.
+        let ctl2 = Arc::new(Ctl::new("p2", &opts));
+        let (_stream2, parts2, _rx2) = stream::new_session({
+            let ctl2 = ctl2.clone();
+            move |_| Box::new(SerialBackend(ctl2))
+        });
+        assert!(parts2.shared.life.opened());
+        let src2 = SerialSource {
+            env: src.env.clone(),
+            ctl: ctl2.clone(),
+            shared: parts2.shared.clone(),
+            port: None,
+            cur_timeout: TICK_FAST,
+            rx: Translator::new(Eol::Keep),
+            echo: None,
+            reconnect: opts.reconnect,
+            announce: true,
+            buf: vec![0u8; 64].into_boxed_slice(),
+            tmp: Vec::new(),
+            down_since: None,
+            next_attempt: Instant::now(),
+            mismatch_told: false,
+        };
+        assert!(src2.writer_lost_port());
+        ctl2.release();
+        assert!(!src2.writer_lost_port());
+    }
+}

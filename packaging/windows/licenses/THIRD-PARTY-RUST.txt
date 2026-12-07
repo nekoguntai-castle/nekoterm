@@ -17,14 +17,14 @@ two programs. Not listed: crates that only other operating systems use, test-onl
 crates, and everything that runs only while building (build scripts, procedural
 macros and the crates only they use). The Rust standard library is Part 3.
 
-  arm64    aarch64-pc-windows-msvc    nekoterm        491 crates
+  arm64    aarch64-pc-windows-msvc    nekoterm        492 crates
   arm64    aarch64-pc-windows-msvc    nekoterm-setup   13 crates
-  arm64    aarch64-pc-windows-msvc    both            491 crates
-  x64      x86_64-pc-windows-msvc     nekoterm        494 crates
+  arm64    aarch64-pc-windows-msvc    both            492 crates
+  x64      x86_64-pc-windows-msvc     nekoterm        495 crates
   x64      x86_64-pc-windows-msvc     nekoterm-setup   13 crates
-  x64      x86_64-pc-windows-msvc     both            494 crates
+  x64      x86_64-pc-windows-msvc     both            495 crates
 
-Total: 496 distinct crate versions (third-party only).
+Total: 497 distinct crate versions (third-party only).
 
 How a licence is chosen. A crate declared "A OR B" may be used under either; NekoTerm
 uses the option that comes first in this fixed order: MIT, MIT-0 and 0BSD, Apache-2.0,
@@ -3452,19 +3452,26 @@ windows_x86_64_msvc 0.53.1
   Repository:       https://github.com/microsoft/windows-rs
   Texts:            T308 (license-apache-2.0), T309 (license-mit)
 
+winreg 0.56.0
+  Declared licence: MIT
+  Used under:       MIT
+  Source:           crates.io
+  Repository:       https://github.com/gentoo90/winreg-rs
+  Texts:            T310 (LICENSE)
+
 winsafe 0.0.19
   Declared licence: MIT
   Used under:       MIT
   Source:           crates.io
   Repository:       https://github.com/rodrigocfd/winsafe
-  Texts:            T310 (LICENSE.md)
+  Texts:            T311 (LICENSE.md)
 
 wnaf 0.14.1
   Declared licence: Apache-2.0 OR MIT
   Used under:       MIT
   Source:           crates.io
   Repository:       https://github.com/RustCrypto/elliptic-curves
-  Texts:            T004 (LICENSE-APACHE), T311 (LICENSE-MIT)
+  Texts:            T004 (LICENSE-APACHE), T312 (LICENSE-MIT)
 
 writeable 0.6.4
   Declared licence: Unicode-3.0
@@ -3478,14 +3485,14 @@ xmlwriter 0.1.0
   Used under:       MIT
   Source:           crates.io
   Repository:       https://github.com/RazrFalcon/xmlwriter
-  Texts:            T312 (LICENSE)
+  Texts:            T313 (LICENSE)
 
 y4m 0.8.0
   Declared licence: MIT
   Used under:       MIT
   Source:           crates.io
   Repository:       https://github.com/image-rs/y4m.git
-  Texts:            T313 (LICENSE)
+  Texts:            T314 (LICENSE)
 
 yoke 0.8.4
   Declared licence: Unicode-3.0
@@ -3506,14 +3513,14 @@ zed-reqwest 0.12.15-zed
   Used under:       MIT
   Source:           crates.io
   Repository:       https://github.com/seanmonstar/reqwest
-  Texts:            T314 (LICENSE-APACHE), T315 (LICENSE-MIT)
+  Texts:            T315 (LICENSE-APACHE), T316 (LICENSE-MIT)
 
 zerocopy 0.8.66
   Declared licence: BSD-2-Clause OR Apache-2.0 OR MIT
   Used under:       MIT
   Source:           crates.io
   Repository:       https://github.com/google/zerocopy
-  Texts:            T316 (LICENSE-APACHE), T317 (LICENSE-BSD), T318 (LICENSE-MIT)
+  Texts:            T317 (LICENSE-APACHE), T318 (LICENSE-BSD), T319 (LICENSE-MIT)
 
 zerofrom 0.1.8
   Declared licence: Unicode-3.0
@@ -3555,7 +3562,7 @@ zune-core 0.5.4
   Used under:       MIT
   Source:           crates.io
   Repository:       https://github.com/etemesi254/zune-image
-  Texts:            T054 (LICENSE-APACHE), T319 (LICENSE-MIT), T320 (LICENSE-ZLIB)
+  Texts:            T054 (LICENSE-APACHE), T320 (LICENSE-MIT), T321 (LICENSE-ZLIB)
 
 zune-inflate 0.2.54
   Declared licence: MIT OR Apache-2.0 OR Zlib
@@ -3568,7 +3575,7 @@ zune-jpeg 0.5.15
   Used under:       MIT
   Source:           crates.io
   Repository:       https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg
-  Texts:            T054 (LICENSE-APACHE), T319 (LICENSE-MIT), T320 (LICENSE-ZLIB)
+  Texts:            T054 (LICENSE-APACHE), T320 (LICENSE-MIT), T321 (LICENSE-ZLIB)
 
 ==============================================================================
 PART 2: LICENCE TEXTS
@@ -19404,7 +19411,30 @@ Applies to 32 crates: windows 0.61.3, windows 0.62.2, windows-collections 0.2.0,
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE
 
-[T310] LICENSE.md
+[T310] LICENSE
+Applies to 1 crate: winreg 0.56.0
+------------------------------------------------------------------------------
+Copyright (c) 2015 Igor Shaula
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+[T311] LICENSE.md
 Applies to 1 crate: winsafe 0.0.19
 ------------------------------------------------------------------------------
 Copyright (c) 2019-present, Rodrigo Cesar de Freitas Dias
@@ -19427,7 +19457,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-[T311] LICENSE-MIT
+[T312] LICENSE-MIT
 Applies to 1 crate: wnaf 0.14.1
 ------------------------------------------------------------------------------
 Copyright (c) 2026 RustCrypto Developers
@@ -19457,7 +19487,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-[T312] LICENSE
+[T313] LICENSE
 Applies to 1 crate: xmlwriter 0.1.0
 ------------------------------------------------------------------------------
 The MIT License (MIT)
@@ -19482,7 +19512,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-[T313] LICENSE
+[T314] LICENSE
 Applies to 1 crate: y4m 0.8.0
 ------------------------------------------------------------------------------
 The MIT License (MIT)
@@ -19508,7 +19538,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-[T314] LICENSE-APACHE
+[T315] LICENSE-APACHE
 Applies to 1 crate: zed-reqwest 0.12.15-zed
 ------------------------------------------------------------------------------
                               Apache License
@@ -19713,7 +19743,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-[T315] LICENSE-MIT
+[T316] LICENSE-MIT
 Applies to 1 crate: zed-reqwest 0.12.15-zed
 ------------------------------------------------------------------------------
 Copyright (c) 2016-2025 Sean McArthur
@@ -19736,7 +19766,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-[T316] LICENSE-APACHE
+[T317] LICENSE-APACHE
 Applies to 1 crate: zerocopy 0.8.66
 ------------------------------------------------------------------------------
                                  Apache License
@@ -19941,7 +19971,7 @@ Applies to 1 crate: zerocopy 0.8.66
    See the License for the specific language governing permissions and
    limitations under the License.
 
-[T317] LICENSE-BSD
+[T318] LICENSE-BSD
 Applies to 1 crate: zerocopy 0.8.66
 ------------------------------------------------------------------------------
 Copyright 2019 The Fuchsia Authors.
@@ -19969,7 +19999,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-[T318] LICENSE-MIT
+[T319] LICENSE-MIT
 Applies to 1 crate: zerocopy 0.8.66
 ------------------------------------------------------------------------------
 Copyright 2023 The Fuchsia Authors
@@ -19998,7 +20028,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-[T319] LICENSE-MIT
+[T320] LICENSE-MIT
 Applies to 2 crates: zune-core 0.5.4, zune-jpeg 0.5.15
 ------------------------------------------------------------------------------
 MIT License
@@ -20023,7 +20053,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-[T320] LICENSE-ZLIB
+[T321] LICENSE-ZLIB
 Applies to 2 crates: zune-core 0.5.4, zune-jpeg 0.5.15
 ------------------------------------------------------------------------------
 zlib License
