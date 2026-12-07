@@ -87,7 +87,9 @@ impl Protocol {
     /// Brief non-focusable hint shown under the options row when a protocol has a caveat.
     pub fn protocol_hint(self) -> Option<&'static str> {
         match self {
-            Protocol::Rdp => Some("RDP uses TLS-only (non-NLA hosts)."),
+            Protocol::Rdp => Some(
+                "RDP uses Auto (CredSSP/NLA or TLS) with clipboard off; save a bookmark to customize.",
+            ),
             _ => None,
         }
     }
@@ -733,7 +735,9 @@ mod tests {
         assert!(Protocol::Serial.uses_baud() && !Protocol::Serial.uses_port());
         assert_eq!(
             Protocol::Rdp.protocol_hint(),
-            Some("RDP uses TLS-only (non-NLA hosts).")
+            Some(
+                "RDP uses Auto (CredSSP/NLA or TLS) with clipboard off; save a bookmark to customize."
+            )
         );
         for p in [
             Protocol::Ssh,

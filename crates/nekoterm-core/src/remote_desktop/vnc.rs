@@ -540,7 +540,8 @@ async fn handle_vnc_command<W: AsyncWrite + Unpin>(
                     .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
             }
         }
-        RemoteDesktopCommand::RequestResize { .. } => {}
+        RemoteDesktopCommand::RequestResize { .. }
+        | RemoteDesktopCommand::SetClipboardEnabled(_) => {}
     }
     Ok(true)
 }
@@ -1063,6 +1064,8 @@ mod tests {
                 }
                 RemoteDesktopEvent::Bell => got_bell = true,
                 RemoteDesktopEvent::ServerClipboard(s) => got_clip = Some(s),
+                RemoteDesktopEvent::Resized { .. }
+                | RemoteDesktopEvent::DynamicResizeSupported(_) => {}
                 RemoteDesktopEvent::Disconnected(_) => break,
             }
             if got_connected && saw_8x8 && got_bell && got_clip.is_some() && !sent_pointer {
