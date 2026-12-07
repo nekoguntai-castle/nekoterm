@@ -17,12 +17,12 @@ This document outlines the `v0.1.0` release baseline and the planned feature mil
 - **Wave 6 — Remote desktop & AI/MCP**: native pure-Rust TLS-only RDP and VNC panes with `rdp://` and `vnc://` deep links, opt-in provider-agnostic AI assistant drawer (mandatory confirmation before execution), read-only `nekoterm --mcp` stdio server, opt-in MCP client, and widgets panel.
 - **Workspace & Files refinements**: dockable view rail (left, right, top, bottom edge, or floating window), left/right/bottom docks and own-window views, per-terminal SFTP place memory, SFTP directory compare & 5-preset sync, cross-restart transfer ledger, main window bounds persistence, Windows Terminal / PuTTY mouse presets, and TLS-only RDP guidance.
 
-### Final pre-tag readiness items for `v0.1.0`
+### `v0.1.0` verification status
 
-- Windows on-screen verification pass and updated README screenshots.
-- Real OS keychain verification (beyond fake D-Bus and in-memory store harnesses).
-- macOS hardware sanity check on Apple Silicon / Intel Macs.
-- Owner sign-off on the final `v0.1.0` release tag.
+- Windows ARM64 on-screen verification pass and README screenshots: completed.
+- Real Windows Credential Manager round-trip (`NEKOTERM_REAL_KEYCHAIN_TESTS=1`): verified on Windows 11 ARM64.
+- Linux x86_64 CI, unit tests, and E2E suites: green.
+- macOS `.dmg` hardware verification: deferred to post-`v0.1.0` (preview `.dmg` builds remain published via release CI).
 
 ---
 
