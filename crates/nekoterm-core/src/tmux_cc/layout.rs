@@ -4,6 +4,7 @@
 //! limits so hostile or corrupted layout strings can never trigger stack overflows, integer
 //! overflows, or unbounded allocations.
 
+use std::collections::BTreeSet;
 use std::fmt;
 
 use super::{MAX_LAYOUT_DEPTH, MAX_TMUX_PANES, TmuxPaneId};
@@ -33,6 +34,8 @@ pub enum LayoutError {
     InvalidCoordinates,
     /// Pane ID is missing, non-numeric, or overflows `u64`.
     InvalidPaneId,
+    /// The same pane ID appeared more than once in a single layout string.
+    DuplicatePaneId(TmuxPaneId),
     /// Nesting depth exceeded [`MAX_LAYOUT_DEPTH`].
     DepthLimitExceeded { limit: usize },
     /// Total leaf pane count exceeded [`MAX_TMUX_PANES`].
@@ -62,6 +65,9 @@ impl fmt::Display for LayoutError {
             LayoutError::InvalidDimensions => write!(f, "invalid tmux layout dimensions"),
             LayoutError::InvalidCoordinates => write!(f, "invalid tmux layout coordinates"),
             LayoutError::InvalidPaneId => write!(f, "invalid tmux layout pane id"),
+            LayoutError::DuplicatePaneId(id) => {
+                write!(f, "duplicate pane id {id} in tmux layout")
+            }
             LayoutError::DepthLimitExceeded { limit } => {
                 write!(f, "tmux layout nesting depth exceeds limit ({limit})")
             }
@@ -263,6 +269,7 @@ pub fn parse_layout(input: &str) -> Result<TmuxLayout, LayoutError> {
         pos: 0,
         base_offset,
         pane_count: 0,
+        seen_panes: BTreeSet::new(),
     };
     let root = parser.parse_node(0)?;
     if parser.pos < parser.bytes.len() {
@@ -296,6 +303,7 @@ struct LayoutParser<'a> {
     pos: usize,
     base_offset: usize,
     pane_count: usize,
+    seen_panes: BTreeSet<TmuxPaneId>,
 }
 
 impl<'a> LayoutParser<'a> {
@@ -378,9 +386,12 @@ impl<'a> LayoutParser<'a> {
                         limit: MAX_TMUX_PANES,
                     });
                 }
-                let pane_id = self.parse_u64(LayoutError::InvalidPaneId)?;
+                let pane_id = TmuxPaneId(self.parse_u64(LayoutError::InvalidPaneId)?);
+                if !self.seen_panes.insert(pane_id) {
+                    return Err(LayoutError::DuplicatePaneId(pane_id));
+                }
                 Ok(TmuxLayoutNode::Pane {
-                    id: TmuxPaneId(pane_id),
+                    id: pane_id,
                     width,
                     height,
                     x,
@@ -668,5 +679,21 @@ mod tests {
             parse_layout("80x24,0,0{40x24,0,0,0}extra"),
             Err(LayoutError::TrailingData { .. })
         ));
+    }
+
+    #[test]
+    fn rejects_duplicate_pane_ids() {
+        let dup = with_checksum("80x24,0,0{40x24,0,0,5,39x24,41,0,5}");
+        assert_eq!(
+            parse_layout(&dup),
+            Err(LayoutError::DuplicatePaneId(TmuxPaneId(5)))
+        );
+
+        let nested_dup =
+            with_checksum("80x24,0,0{40x24,0,0,1,39x24,41,0[39x12,41,0,2,39x11,41,13,1]}");
+        assert_eq!(
+            parse_layout(&nested_dup),
+            Err(LayoutError::DuplicatePaneId(TmuxPaneId(1)))
+        );
     }
 }
