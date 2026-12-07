@@ -845,6 +845,12 @@ pub struct SettingsDialog {
     held_changed: std::collections::HashSet<&'static str>,
     /// A settings change arrived while a write was running and was not looked at.
     resync_deferred: bool,
+    /// A write settled while `resync_deferred` was true: defer `json_on_writes_settled` until
+    /// `resync_from_store` completes so any queued JSON open exports the resynced `self.s`.
+    json_settle_after_resync: bool,
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    test_json_settle: Option<std::rc::Rc<std::cell::RefCell<Vec<(bool, AppSettings)>>>>,
     log_ui: logging::LogUi,
     json: json_view::JsonView,
     quick: quick_commands::QuickUi,
@@ -1580,6 +1586,9 @@ impl SettingsDialog {
             resync_gen: 0,
             secrets_gen: 0,
             resync_deferred: false,
+            json_settle_after_resync: false,
+            #[cfg(test)]
+            test_json_settle: None,
             focused_key: None,
             held_changed: Default::default(),
             log_ui,
@@ -1852,8 +1861,18 @@ impl SettingsDialog {
                     // A newer read (or a write that began and ended) took over.
                     return;
                 }
-                if let Some(Some(fresh)) = r {
-                    this.apply_resync(&fresh, cx);
+                match r {
+                    Some(Some(fresh)) => {
+                        this.apply_resync(&fresh, cx);
+                        if std::mem::take(&mut this.json_settle_after_resync) {
+                            this.settle_json_open(true, cx);
+                        }
+                    }
+                    _ => {
+                        if std::mem::take(&mut this.json_settle_after_resync) {
+                            this.settle_json_open(false, cx);
+                        }
+                    }
                 }
             },
         );
@@ -2212,26 +2231,39 @@ impl SettingsDialog {
                 // What other windows or a sync pull changed while this write ran.
                 if std::mem::take(&mut self.resync_deferred) {
                     // Something else changed while this ran: the newest stored settings are the
-                    // answer, not this write's own snapshot.
+                    // answer, not this write's own snapshot. Wait for the resync read to apply
+                    // before settling any queued JSON open so it never exports stale `self.s`.
+                    self.json_settle_after_resync = true;
                     self.resync_from_store(cx);
                 } else {
+                    self.json_settle_after_resync = false;
                     self.apply_resync(&saved, cx);
+                    self.settle_json_open(true, cx);
                 }
-                self.json_on_writes_settled(true, cx);
             }
             WriteFinish::Settle(None) => {
+                self.json_settle_after_resync = false;
                 if std::mem::take(&mut self.resync_deferred) {
                     self.resync_from_store(cx);
                 }
-                self.json_on_writes_settled(false, cx);
+                self.settle_json_open(false, cx);
             }
             WriteFinish::Reconcile(current) => {
                 let persisted = current.unwrap_or_else(|| (*crate::app::settings(cx)).clone());
                 // Everything is taken from what is stored: nothing is left to look at again.
                 self.resync_deferred = false;
+                self.json_settle_after_resync = false;
                 self.reconcile_from_persisted(persisted, cx);
             }
         }
+    }
+
+    fn settle_json_open(&mut self, persisted: bool, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        if let Some(hook) = &self.test_json_settle {
+            hook.borrow_mut().push((persisted, self.s.clone()));
+        }
+        self.json_on_writes_settled(persisted, cx);
     }
 
     fn reconcile_from_persisted(&mut self, persisted: AppSettings, cx: &mut Context<Self>) {
@@ -2387,6 +2419,7 @@ impl SettingsDialog {
         self.flush(cx);
         self.s.theme_id = id.clone();
         let seq = self.writes.begin();
+        self.resync_gen += 1;
         let theme_tok = self.theme_apply_checks.next();
         let id2 = id.clone();
         with_store(
@@ -6986,5 +7019,131 @@ mod merge_tests {
         });
         cx.run_until_parked();
         assert_eq!(svc.store().settings().unwrap().theme_id, DEFAULT_DARK_ID);
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn deferred_resync_completes_before_json_on_writes_settled_exports_settings(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::{SettingsDialog, SettingsSection};
+        use gpui::{VisualTestContext, px, size};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let svc = crate::app::Services::new(store);
+        cx.update(|app| app.set_global(svc.clone()));
+
+        let (dialog, cx): (_, &mut VisualTestContext) = cx
+            .add_window_view(|window, cx| SettingsDialog::new(SettingsSection::Window, window, cx));
+        cx.simulate_resize(size(px(1000.0), px(640.0)));
+        cx.run_until_parked();
+
+        let settled: Rc<RefCell<Vec<(bool, nekoterm_store::settings::AppSettings)>>> =
+            Rc::new(RefCell::new(Vec::new()));
+        let settled_hook = settled.clone();
+
+        // Case 1: Write settles while resync_deferred is true. Store already holds newer
+        // scrollback_lines = 4242 written elsewhere. json_on_writes_settled must NOT run
+        // synchronously with stale pre-resync self.s; it must run after apply_resync with 4242.
+        let stale_saved = svc.store().settings().unwrap();
+        assert_ne!(stale_saved.scrollback_lines, 4242);
+        svc.store()
+            .update_settings(|s| s.scrollback_lines = 4242)
+            .unwrap();
+
+        dialog.update(cx, |d, cx| {
+            d.test_json_settle = Some(settled_hook);
+            let seq = d.writes.begin();
+            d.sync_resync(cx);
+            assert!(d.resync_deferred);
+            d.finish_tracked_write(seq, false, Some(stale_saved.clone()), cx);
+        });
+        assert!(
+            settled.borrow().is_empty(),
+            "json_on_writes_settled must wait for deferred resync_from_store before exporting"
+        );
+        cx.run_until_parked();
+        {
+            let calls = settled.borrow();
+            assert_eq!(
+                calls.len(),
+                1,
+                "expected exactly one settled call: {calls:?}"
+            );
+            assert!(calls[0].0, "resynced settle must pass persisted=true");
+            assert_eq!(
+                calls[0].1.scrollback_lines, 4242,
+                "exported settings must reflect resynced store state, not stale pre-resync self.s"
+            );
+            let exported = nekoterm_store::settings_json::export(&calls[0].1);
+            assert!(
+                exported.contains("\"scrollback_lines\": 4242"),
+                "{exported}"
+            );
+        }
+        settled.borrow_mut().clear();
+
+        // Case 2: Superseded resync (a second sync_resync bumps resync_gen while the first
+        // deferred resync is in flight) must still settle once with the newest store state.
+        svc.store()
+            .update_settings(|s| s.scrollback_lines = 7777)
+            .unwrap();
+        dialog.update(cx, |d, cx| {
+            let seq = d.writes.begin();
+            d.sync_resync(cx);
+            d.finish_tracked_write(seq, false, Some(stale_saved.clone()), cx);
+            // Supersede the in-flight resync_from_store with a newer one.
+            d.sync_resync(cx);
+        });
+        cx.run_until_parked();
+        {
+            let calls = settled.borrow();
+            assert_eq!(calls.len(), 1, "superseded resync must settle exactly once");
+            assert!(calls[0].0);
+            assert_eq!(calls[0].1.scrollback_lines, 7777);
+        }
+        settled.borrow_mut().clear();
+
+        // Case 3: Normal settle with resync_deferred == false settles immediately.
+        let mut immediate_saved = svc.store().settings().unwrap();
+        immediate_saved.scrollback_lines = 8888;
+        dialog.update(cx, |d, cx| {
+            let seq = d.writes.begin();
+            assert!(!d.resync_deferred);
+            d.finish_tracked_write(seq, false, Some(immediate_saved), cx);
+        });
+        {
+            let calls = settled.borrow();
+            assert_eq!(calls.len(), 1);
+            assert!(calls[0].0);
+            assert_eq!(calls[0].1.scrollback_lines, 8888);
+        }
+        settled.borrow_mut().clear();
+
+        // Case 4: Resync failure (Services unavailable) settles with persisted=false so
+        // pending_open is never stranded.
+        cx.update(|_, app| {
+            app.remove_global::<crate::app::Services>();
+        });
+        dialog.update(cx, |d, cx| {
+            let seq = d.writes.begin();
+            d.sync_resync(cx);
+            d.finish_tracked_write(seq, false, Some(stale_saved), cx);
+        });
+        cx.run_until_parked();
+        {
+            let calls = settled.borrow();
+            assert_eq!(
+                calls.len(),
+                1,
+                "failed resync must still settle pending_open"
+            );
+            assert!(
+                !calls[0].0,
+                "failed resync must settle with persisted=false"
+            );
+        }
     }
 }

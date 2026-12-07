@@ -779,6 +779,78 @@ struct FloatDragSession {
     start_y: f32,
 }
 
+/// Tracks which window originated GPUI's App-global `active_drag` so a background window
+/// (opening a modal, closing a tab, or handling deactivation) never aborts another window's drag.
+#[derive(Default)]
+struct ActiveDragOwner {
+    /// Window explicitly known to own the currently active GPUI drag.
+    owner: Option<gpui::WindowId>,
+    /// Window that received the most recent left mouse-down while no drag was active.
+    /// Serves as fallback when a child view starts a GPUI drag via `.on_drag(...)` directly.
+    pending_mouse_down: Option<gpui::WindowId>,
+}
+
+impl gpui::Global for ActiveDragOwner {}
+
+fn note_drag_mouse_down(window_id: gpui::WindowId, cx: &mut gpui::App) {
+    if !cx.has_active_drag() {
+        cx.set_global(ActiveDragOwner {
+            owner: None,
+            pending_mouse_down: Some(window_id),
+        });
+    }
+}
+
+fn note_drag_mouse_move(window_id: gpui::WindowId, cx: &mut gpui::App) {
+    if !cx.has_active_drag() {
+        if cx.has_global::<ActiveDragOwner>() {
+            cx.global_mut::<ActiveDragOwner>().owner = None;
+        }
+        return;
+    }
+    let owner = cx.try_global::<ActiveDragOwner>().and_then(|t| t.owner);
+    if owner.is_none() {
+        let pending = if cx.has_global::<ActiveDragOwner>() {
+            cx.global_mut::<ActiveDragOwner>().pending_mouse_down.take()
+        } else {
+            None
+        };
+        cx.set_global(ActiveDragOwner {
+            owner: Some(pending.unwrap_or(window_id)),
+            pending_mouse_down: None,
+        });
+    }
+}
+
+fn note_drag_owner(window_id: gpui::WindowId, cx: &mut gpui::App) {
+    cx.set_global(ActiveDragOwner {
+        owner: Some(window_id),
+        pending_mouse_down: None,
+    });
+}
+
+fn clear_drag_owner_if_owned(window_id: gpui::WindowId, cx: &mut gpui::App) {
+    if cx.has_global::<ActiveDragOwner>() {
+        let tracker = cx.global_mut::<ActiveDragOwner>();
+        if tracker.owner == Some(window_id) {
+            tracker.owner = None;
+        }
+        if tracker.pending_mouse_down == Some(window_id) {
+            tracker.pending_mouse_down = None;
+        }
+    }
+}
+
+fn clear_drag_owner_if_idle(window_id: gpui::WindowId, cx: &mut gpui::App) {
+    if !cx.has_active_drag() && cx.has_global::<ActiveDragOwner>() {
+        let tracker = cx.global_mut::<ActiveDragOwner>();
+        tracker.owner = None;
+        if tracker.pending_mouse_down == Some(window_id) {
+            tracker.pending_mouse_down = None;
+        }
+    }
+}
+
 /// The one root-owned context menu open at a time (mutually exclusive by construction).
 enum ActiveMenu {
     Term(Box<ctx_menu::TermMenu>),
@@ -1216,6 +1288,8 @@ pub struct Root {
     tab_drag_hover: Option<tab_menu::TabDragHover>,
     /// While a pane header is dragged: hovered tab, `+`, or 5-zone pane target (`root/tab_menu.rs`).
     pane_drag_hover: Option<tab_menu::PaneDragHover>,
+    /// Live `PaneDrag` started from a pane header or floating grip in this window.
+    active_pane_drag: Option<PaneId>,
     /// Active move or resize session for a floating pane (`ui/floating.rs`).
     float_drag: Option<FloatDragSession>,
     /// In-window snap target previewed while dragging a floating pane near an edge or corner.
@@ -1781,6 +1855,7 @@ impl Root {
             headed: Vec::new(),
             tab_drag_hover: None,
             pane_drag_hover: None,
+            active_pane_drag: None,
             float_drag: None,
             snap_preview: None,
             active_tab_drag: None,
@@ -1915,9 +1990,8 @@ impl Root {
                     // Any key release while another window is active will not arrive here.
                     this.key_repeat.clear();
                     let mut changed = false;
-                    let over_other_window = if cx.has_active_drag()
-                        && this.active_tab_drag.is_some()
-                    {
+                    let owns_drag = this.owns_active_drag(window, cx);
+                    let over_other_window = if owns_drag && this.active_tab_drag.is_some() {
                         // Cancel stale tab drags (e.g. Alt-Tab mid-drag) unless the pointer is
                         // actively over another NekoTerm window waiting to receive the drop.
                         let pos = window.mouse_position();
@@ -1942,8 +2016,9 @@ impl Root {
                         false
                     };
                     if !over_other_window {
-                        if cx.has_active_drag() {
+                        if owns_drag {
                             cx.stop_active_drag(window);
+                            clear_drag_owner_if_owned(this.window_id, cx);
                             changed = true;
                         }
                         if this.active_tab_drag.take().is_some() {
@@ -1954,10 +2029,16 @@ impl Root {
                             changed = true;
                         }
                     }
+                    if !cx.has_active_drag() {
+                        clear_drag_owner_if_owned(this.window_id, cx);
+                    }
                     if this.tab_drag_hover.take().is_some() {
                         changed = true;
                     }
                     if this.pane_drag_hover.take().is_some() {
+                        changed = true;
+                    }
+                    if this.active_pane_drag.take().is_some() {
                         changed = true;
                     }
                     if this.float_drag.take().is_some() {
@@ -6044,6 +6125,8 @@ impl Root {
         self.active_menu = None;
         self.tab_drag_hover = None;
         self.active_tab_drag = None;
+        self.active_pane_drag = None;
+        clear_drag_owner_if_owned(self.window_id, cx);
         crate::window_hub::save_window_main_bounds_now(window, self.bounds_settled, cx);
         let waits = self.begin_window_shutdown(cx);
         crate::window_hub::add_cleanups(waits, cx);
@@ -6831,6 +6914,7 @@ impl Root {
     /// callback cannot close anything else. Closing a tab's last pane closes the tab.
     fn close_pane(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
         let closing_dragged = self.float_drag.is_some_and(|s| s.pane_id == id)
+            || self.active_pane_drag == Some(id)
             || self.snap_preview.is_some_and(|(p, _)| p == id)
             || matches!(
                 self.pane_drag_hover,
@@ -7747,6 +7831,7 @@ impl Root {
                 let fs: Vec<_> = self
                     .modals
                     .iter()
+                    .filter(|m| !matches!(m.role, ModalRole::UnlockQueue(_)))
                     .filter_map(|m| m.on_unlock.clone())
                     .collect();
                 for f in fs {
@@ -7798,6 +7883,13 @@ impl Root {
 
     fn set_modal_role(&mut self, id: u64, role: ModalRole) {
         if let Some(m) = self.modals.iter_mut().find(|m| m.id == id) {
+            if matches!(role, ModalRole::UnlockQueue(_)) {
+                // `UnlockQueue` is closed explicitly by `start_pending()` (on its own
+                // `VaultUnlocked` or `on_vault_unlocked_elsewhere`); keeping the generic
+                // `DialogKind::Unlock` `on_unlock` close handler would cause an unrelated
+                // same-window `VaultUnlocked` to close the modal and cancel queued connects.
+                m.on_unlock = None;
+            }
             m.role = role;
         }
     }
@@ -8244,13 +8336,46 @@ impl Root {
         cx.notify();
     }
 
+    /// Whether this window owns the currently active GPUI drag.
+    ///
+    /// GPUI stores `active_drag` globally on `App`, so `cx.stop_active_drag(window)` from a
+    /// non-owning background window would abort an active drag in another window.
+    fn owns_active_drag(&self, window: &Window, cx: &gpui::App) -> bool {
+        if !cx.has_active_drag() {
+            return false;
+        }
+        if let Some(tracker) = cx.try_global::<ActiveDragOwner>() {
+            if let Some(owner) = tracker.owner {
+                return owner == self.window_id;
+            }
+            if let Some(pending) = tracker.pending_mouse_down {
+                return pending == self.window_id;
+            }
+        }
+        if let Some(drag) = &self.active_tab_drag {
+            return drag.source_window == self.window_id;
+        }
+        if self.float_drag.is_some()
+            || self.active_pane_drag.is_some()
+            || self.pane_drag_hover.is_some()
+            || self.rail_drag.is_some()
+            || self.rail_grip
+            || self.files_drag
+        {
+            return true;
+        }
+        window.is_window_active()
+    }
+
     fn cancel_all_drags(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let owns_drag = self.owns_active_drag(window, cx);
         self.cancel_pane_drag(window, cx);
         self.active_tab_drag = None;
         self.tab_drag_hover = None;
         self.tab_tear_off_hint.set(false);
-        if cx.has_active_drag() {
+        if owns_drag && cx.has_active_drag() {
             cx.stop_active_drag(window);
+            clear_drag_owner_if_owned(self.window_id, cx);
         }
     }
 
@@ -11104,11 +11229,14 @@ impl Root {
     }
 
     fn cancel_pane_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let owns_drag = self.owns_active_drag(window, cx);
         self.float_drag = None;
         self.snap_preview = None;
         self.pane_drag_hover = None;
-        if cx.has_active_drag() && self.active_tab_drag.is_none() {
+        self.active_pane_drag = None;
+        if owns_drag && self.active_tab_drag.is_none() {
             cx.stop_active_drag(window);
+            clear_drag_owner_if_owned(self.window_id, cx);
         }
     }
 
@@ -13163,18 +13291,26 @@ impl Root {
                             pane_id: id,
                             title: drag_title,
                         },
-                        move |d, _at, _window, cx| {
-                            let title = d.title.clone();
-                            cx.new(|cx| PaneGhost {
-                                title,
-                                palette: p,
-                                _esc: cx.intercept_keystrokes(|ev, window, cx| {
-                                    if ev.keystroke.key == "escape" && cx.has_active_drag() {
-                                        cx.stop_active_drag(window);
-                                        cx.stop_propagation();
-                                    }
-                                }),
-                            })
+                        {
+                            let this_drag = this.clone();
+                            move |d, _at, window, cx| {
+                                let pane_id = d.pane_id;
+                                note_drag_owner(window.window_handle().window_id(), cx);
+                                this_drag.update(cx, |r, _| {
+                                    r.active_pane_drag = Some(pane_id);
+                                });
+                                let title = d.title.clone();
+                                cx.new(|cx| PaneGhost {
+                                    title,
+                                    palette: p,
+                                    _esc: cx.intercept_keystrokes(|ev, window, cx| {
+                                        if ev.keystroke.key == "escape" && cx.has_active_drag() {
+                                            cx.stop_active_drag(window);
+                                            cx.stop_propagation();
+                                        }
+                                    }),
+                                })
+                            }
                         },
                     )
                     .child(title_part)
@@ -13488,6 +13624,8 @@ impl Root {
                             window.defer(cx, |window, cx| {
                                 cx.stop_active_drag(window);
                             });
+                        } else {
+                            note_drag_owner(window.window_handle().window_id(), cx);
                         }
                         let cancel_this = t_esc.clone();
                         cx.new(|cx| FloatDragGhost {
@@ -13515,18 +13653,27 @@ impl Root {
                                 pane_id: id,
                                 title: drag_title.clone(),
                             },
-                            move |d, _at, _window, cx| {
-                                let title = d.title.clone();
-                                cx.new(|cx| PaneGhost {
-                                    title,
-                                    palette: p,
-                                    _esc: cx.intercept_keystrokes(|ev, window, cx| {
-                                        if ev.keystroke.key == "escape" && cx.has_active_drag() {
-                                            cx.stop_active_drag(window);
-                                            cx.stop_propagation();
-                                        }
-                                    }),
-                                })
+                            {
+                                let this_drag = this.clone();
+                                move |d, _at, window, cx| {
+                                    let pane_id = d.pane_id;
+                                    note_drag_owner(window.window_handle().window_id(), cx);
+                                    this_drag.update(cx, |r, _| {
+                                        r.active_pane_drag = Some(pane_id);
+                                    });
+                                    let title = d.title.clone();
+                                    cx.new(|cx| PaneGhost {
+                                        title,
+                                        palette: p,
+                                        _esc: cx.intercept_keystrokes(|ev, window, cx| {
+                                            if ev.keystroke.key == "escape" && cx.has_active_drag()
+                                            {
+                                                cx.stop_active_drag(window);
+                                                cx.stop_propagation();
+                                            }
+                                        }),
+                                    })
+                                }
                             },
                         )
                         .child("\u{22EE}\u{22EE}"),
@@ -13763,6 +13910,8 @@ impl Root {
                                 window.defer(cx, |window, cx| {
                                     cx.stop_active_drag(window);
                                 });
+                            } else {
+                                note_drag_owner(window.window_handle().window_id(), cx);
                             }
                             let cancel_this = t_res_esc.clone();
                             cx.new(|cx| FloatDragGhost {
@@ -13863,6 +14012,7 @@ impl Root {
         } else if !cx.has_active_drag() {
             self.snap_preview = None;
             self.float_drag = None;
+            self.active_pane_drag = None;
         }
 
         let (t_drag_m, t_drag_r, t_drop_m, t_drop_r, t_up_out) = (
@@ -14124,11 +14274,13 @@ impl Root {
         if self.closing_window || !self.modals.is_empty() {
             self.tab_drag_hover = None;
             cx.stop_active_drag(window);
+            clear_drag_owner_if_owned(drag.source_window, cx);
             return;
         }
         let this_win = self.window_id;
         let has_hover = self.tab_drag_hover.take().is_some();
         cx.stop_active_drag(window);
+        clear_drag_owner_if_owned(drag.source_window, cx);
 
         if !in_win {
             let win_bounds = window.bounds();
@@ -14932,19 +15084,23 @@ impl Render for Root {
             |_, _, _| {},
             move |_, _, window, _| {
                 let touch_down = touch_capture.clone();
-                window.on_mouse_event(move |ev: &gpui::MouseDownEvent, phase, _window, cx| {
+                window.on_mouse_event(move |ev: &gpui::MouseDownEvent, phase, window, cx| {
                     if phase == gpui::DispatchPhase::Capture
                         && matches!(
                             ev.button,
                             gpui::MouseButton::Left | gpui::MouseButton::Right
                         )
                     {
+                        if ev.button == gpui::MouseButton::Left {
+                            note_drag_mouse_down(window.window_handle().window_id(), cx);
+                        }
                         touch_down.update(cx, |r, cx| r.touch(cx));
                     }
                 });
                 let touch_move = touch_capture.clone();
-                window.on_mouse_event(move |_ev: &gpui::MouseMoveEvent, phase, _window, cx| {
+                window.on_mouse_event(move |_ev: &gpui::MouseMoveEvent, phase, window, cx| {
                     if phase == gpui::DispatchPhase::Capture {
+                        note_drag_mouse_move(window.window_handle().window_id(), cx);
                         touch_move.update(cx, |r, cx| r.touch(cx));
                     }
                 });
@@ -14961,9 +15117,17 @@ impl Render for Root {
                 // the drop targets decide (`RailDrag`, `RailGrip`).
                 let rail_out = touch_capture.clone();
                 window.on_mouse_event(move |ev: &gpui::MouseUpEvent, phase, window, cx| {
-                    if phase != gpui::DispatchPhase::Capture || !cx.has_active_drag() {
+                    if phase != gpui::DispatchPhase::Capture {
                         return;
                     }
+                    let from = window.window_handle().window_id();
+                    if !cx.has_active_drag() {
+                        clear_drag_owner_if_owned(from, cx);
+                        return;
+                    }
+                    window.defer(cx, move |_w, cx| {
+                        clear_drag_owner_if_idle(from, cx);
+                    });
                     let vp = window.viewport_size();
                     let (x, y) = (f32::from(ev.position.x), f32::from(ev.position.y));
                     let outside =
@@ -14976,7 +15140,6 @@ impl Render for Root {
                     };
                     let b = window.bounds();
                     let at = (f32::from(b.origin.x) + x, f32::from(b.origin.y) + y);
-                    let from = window.window_handle().window_id();
                     cx.defer(move |cx| crate::rail_window::let_go(what, at, from, cx));
                 });
             },
@@ -15042,12 +15205,14 @@ impl Render for Root {
             .on_drag_move::<crate::files::rows::DragData>(
                 cx.listener(|this, _e, _w, _cx| this.files_drag = true),
             )
-            .on_drag_move::<gpui::ExternalPaths>(
-                cx.listener(|this, _e, _w, _cx| this.files_drag = true),
-            )
+            .on_drag_move::<gpui::ExternalPaths>(cx.listener(|this, _e, _w, cx| {
+                this.files_drag = true;
+                note_drag_owner(this.window_id, cx);
+            }))
             .on_drag_move::<crate::ui::tab_drag::TabDrag>(cx.listener(
                 |this, ev: &gpui::DragMoveEvent<crate::ui::tab_drag::TabDrag>, window, cx| {
                     let drag = ev.drag(cx).clone();
+                    note_drag_owner(drag.source_window, cx);
                     this.active_tab_drag = Some(drag.clone());
                     let pos = ev.event.position;
                     let vp = window.viewport_size();
@@ -17370,6 +17535,215 @@ mod tests {
                 "D7a: standalone Unlock dialog must close when vault unlocks elsewhere"
             );
         });
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn unrelated_same_window_vault_unlocked_keeps_unlock_queue_and_pending(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{VisualTestContext, px, size};
+
+        let (root, cx): (_, &mut VisualTestContext) =
+            cx.add_window_view(super::Root::new_ready_for_test);
+        cx.simulate_resize(size(px(1200.0), px(700.0)));
+        cx.run_until_parked();
+
+        let p1 = root.update_in(cx, |r, window, cx| add_test_notice_tab(r, "t1", window, cx));
+        cx.run_until_parked();
+
+        let (queue_id, standalone_id) = root.update_in(cx, |r, window, cx| {
+            // Queue a connect that needs vault unlock -> opens ModalRole::UnlockQueue.
+            r.on_prepared(
+                "missing-bm".into(),
+                super::Dest::ReplaceInPlace(p1),
+                None,
+                false,
+                super::Prepared::NeedsUnlock {
+                    bookmark_title: "missing".into(),
+                },
+                window,
+                cx,
+            );
+            let queue_id = r
+                .unlock_queue_modal()
+                .expect("UnlockQueue modal should be open")
+                .0;
+            assert!(!r.pending.is_empty());
+
+            // Open an unrelated standalone Unlock dialog in the same window.
+            let standalone_id = r
+                .open_dialog_id(
+                    DialogKind::Unlock {
+                        reason: "unrelated unlock".into(),
+                    },
+                    window,
+                    cx,
+                )
+                .expect("standalone Unlock modal should open");
+            assert_ne!(standalone_id, queue_id);
+            assert_eq!(r.modals.len(), 2);
+
+            // Emit VaultUnlocked from the unrelated modal (source != queue_id).
+            r.handle_request(
+                crate::app::AppRequest::VaultUnlocked,
+                Some(standalone_id),
+                window,
+                cx,
+            );
+            (queue_id, standalone_id)
+        });
+        cx.run_until_parked();
+
+        root.read_with(cx, |r, _| {
+            assert_eq!(
+                r.unlock_queue_modal().map(|(id, _)| id),
+                Some(queue_id),
+                "unrelated same-window VaultUnlocked must not close UnlockQueue modal"
+            );
+            assert!(
+                !r.pending.is_empty(),
+                "unrelated same-window VaultUnlocked must not cancel queued pending connects"
+            );
+            assert!(
+                !r.modals.iter().any(|m| m.id == standalone_id),
+                "standalone Unlock modal must still close on same-window VaultUnlocked"
+            );
+            assert_eq!(r.modals.len(), 1);
+        });
+
+        // Unlocking from the UnlockQueue modal itself must still resume pending and close it.
+        root.update_in(cx, |r, window, cx| {
+            r.handle_request(
+                crate::app::AppRequest::VaultUnlocked,
+                Some(queue_id),
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        root.read_with(cx, |r, _| {
+            assert!(r.unlock_queue_modal().is_none());
+            assert!(r.pending.is_empty());
+        });
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn background_window_modal_or_deactivation_preserves_other_window_drag(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{VisualTestContext, px, size};
+
+        let w1 = cx.add_window(super::Root::new_ready_for_test);
+        let w2 = cx.add_window(|w, cx| {
+            let mut r = super::Root::new(w, cx, Vec::new(), true);
+            r.initial = None;
+            r.sidebar_visible = false;
+            r
+        });
+        cx.run_until_parked();
+
+        let _ = w1.update(cx, |r, window, cx| {
+            add_test_notice_tab(r, "w1-t1", window, cx);
+            add_test_notice_tab(r, "w1-t2", window, cx);
+        });
+        let _ = w2.update(cx, |r, window, cx| {
+            add_test_notice_tab(r, "w2-t1", window, cx);
+            window.activate_window();
+        });
+        cx.run_until_parked();
+
+        let mut vcx1 = VisualTestContext::from_window(w1.into(), cx);
+        vcx1.simulate_resize(size(px(1200.0), px(700.0)));
+        vcx1.refresh().expect("draw w1");
+
+        let tab0_center = vcx1.read(|app| {
+            let r1 = w1.entity(app).expect("r1").read(app);
+            r1.tab_bounds_for_test(0).expect("tab 0 bounds").center()
+        });
+
+        // Start an active GPUI TabDrag owned by Window 1 while Window 2 is active, then activate
+        // Window 1 so Window 2's `observe_window_activation` deactivation branch runs.
+        vcx1.simulate_mouse_down(
+            tab0_center,
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        vcx1.simulate_mouse_move(
+            gpui::point(tab0_center.x + px(16.0), tab0_center.y),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        assert!(
+            vcx1.read(|app| app.has_active_drag()),
+            "Window 1 tab drag must be active"
+        );
+        let _ = w1.update(&mut vcx1, |_, window, _| {
+            window.activate_window();
+        });
+        vcx1.run_until_parked();
+        assert!(
+            vcx1.read(|app| app.has_active_drag()),
+            "deactivating non-owning Window 2 must not cancel Window 1's active drag"
+        );
+
+        // Opening a modal in background Window 2 must NOT cancel Window 1's active drag.
+        let _ = w2.update(&mut vcx1, |r2, window, cx| {
+            r2.open_dialog(DialogKind::About, window, cx);
+            assert_eq!(r2.modals.len(), 1);
+        });
+        assert!(
+            vcx1.read(|app| app.has_active_drag()),
+            "push_modal in background Window 2 must not cancel Window 1's active drag"
+        );
+
+        // Calling cancel_pane_drag on background Window 2 must NOT cancel Window 1's active drag.
+        let _ = w2.update(&mut vcx1, |r2, window, cx| {
+            r2.cancel_pane_drag(window, cx);
+        });
+        assert!(
+            vcx1.read(|app| app.has_active_drag()),
+            "cancel_pane_drag in background Window 2 must not cancel Window 1's active drag"
+        );
+
+        // Opening a modal in the drag-owning Window 1 MUST cancel its own active drag.
+        let _ = w1.update(&mut vcx1, |r1, window, cx| {
+            r1.open_dialog(DialogKind::About, window, cx);
+            assert_eq!(r1.modals.len(), 1);
+        });
+        assert!(
+            !vcx1.read(|app| app.has_active_drag()),
+            "push_modal in drag-owning Window 1 must cancel its active drag"
+        );
+
+        // Dismiss Window 1's modal, start a fresh drag in Window 1, and verify that deactivating
+        // the drag-owning Window 1 itself still cancels its own drag.
+        let _ = w1.update(&mut vcx1, |r1, window, cx| {
+            let id = r1.modals[0].id;
+            r1.remove_modal(id, window, cx);
+        });
+        vcx1.refresh().expect("redraw w1");
+        vcx1.simulate_mouse_down(
+            tab0_center,
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        vcx1.simulate_mouse_move(
+            gpui::point(tab0_center.x + px(16.0), tab0_center.y),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        assert!(
+            vcx1.read(|app| app.has_active_drag()),
+            "second Window 1 tab drag must be active"
+        );
+        vcx1.deactivate_window();
+        vcx1.run_until_parked();
+        assert!(
+            !vcx1.read(|app| app.has_active_drag()),
+            "deactivating drag-owning Window 1 must cancel its own active drag"
+        );
     }
 
     #[cfg(not(windows))]
