@@ -952,6 +952,8 @@ fn drop_mismatched_pending_uploads(
 /// Active FIDO2 hardware security key touch prompt state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TouchPromptState {
+    /// Named jump/target hop when connecting through multiple hops (`hop.total > 1`).
+    hop: Option<String>,
     key_type: String,
     fingerprint: String,
     comment: nekoterm_core::ssh::Untrusted,
@@ -959,23 +961,48 @@ struct TouchPromptState {
 
 impl TouchPromptState {
     fn callout_text(&self) -> String {
-        format!(
-            "Touch your security key ({}, {}) — press Esc to cancel",
-            self.key_type, self.fingerprint
-        )
+        match &self.hop {
+            Some(hop) => format!(
+                "Touch your security key for {hop} ({}, {}) — press Esc to cancel",
+                self.key_type, self.fingerprint
+            ),
+            None => format!(
+                "Touch your security key ({}, {}) — press Esc to cancel",
+                self.key_type, self.fingerprint
+            ),
+        }
     }
+}
+
+/// Log lines emitted for a security-key touch prompt: keeps untrusted agent comments clearly
+/// attributed on a separate line rather than interpolating them into NekoTerm's own instruction.
+fn touch_log_lines(
+    hop: &nekoterm_core::ssh::Hop,
+    key_type: &str,
+    fingerprint: &str,
+    comment: &nekoterm_core::ssh::Untrusted,
+) -> Vec<String> {
+    let mut lines = vec![format!(
+        "Touch your security key for {} ({key_type}, {fingerprint})...",
+        hop.describe()
+    )];
+    if !comment.is_empty() {
+        lines.push(format!("Key comment (from SSH agent): {comment}"));
+    }
+    lines
 }
 
 /// Pure transition rule for `touch_waiting` across `Progress` notifications.
 fn apply_touch_progress(touch: &mut Option<TouchPromptState>, p: &Progress) {
     match p {
         Progress::SecurityKeyTouch {
+            hop,
             key_type,
             fingerprint,
             comment,
-            ..
         } => {
             *touch = Some(TouchPromptState {
+                hop: (hop.total > 1).then(|| hop.describe()),
                 key_type: key_type.clone(),
                 fingerprint: fingerprint.clone(),
                 comment: comment.clone(),
@@ -984,11 +1011,18 @@ fn apply_touch_progress(touch: &mut Option<TouchPromptState>, p: &Progress) {
         Progress::SecurityKeyDone { .. }
         | Progress::Connected
         | Progress::Connecting { .. }
+        | Progress::Handshake { .. }
         | Progress::Authenticating { .. } => {
             *touch = None;
         }
-        Progress::Handshake { .. } | Progress::Banner { .. } | Progress::Warning(_) => {}
+        Progress::Banner { .. } | Progress::Warning(_) => {}
     }
+}
+
+/// Whether this progress event requires live user interaction (suppressing auto-reconnect loops
+/// if the attempt later times out or fails while the user is away).
+fn progress_is_interactive(p: &Progress) -> bool {
+    matches!(p, Progress::SecurityKeyTouch { .. })
 }
 
 /// Entering any down, running, or closed state always clears a pending security key touch prompt.
@@ -3730,6 +3764,8 @@ impl SshView {
     }
 
     fn make_prompt(&mut self, req: PromptReq, cx: &mut Context<Self>) {
+        // An interactive prompt is mutually exclusive with a pending security-key touch banner.
+        self.touch_waiting = None;
         #[cfg(feature = "test-hooks")]
         {
             let kind = match &req {
@@ -4085,6 +4121,12 @@ impl SshView {
         match m {
             UiMsg::Progress(p) => {
                 apply_touch_progress(&mut self.touch_waiting, &p);
+                if progress_is_interactive(&p) {
+                    // Treat physical touch prompts like interactive prompts so auto-reconnect
+                    // does not loop re-triggering security key / Windows Hello dialogs when
+                    // the user is away.
+                    self.saw_interactive_prompt = true;
+                }
                 match p {
                     Progress::Connecting {
                         host,
@@ -4127,18 +4169,9 @@ impl SshView {
                         fingerprint,
                         comment,
                     } => {
-                        let line = if comment.is_empty() {
-                            format!(
-                                "Touch your security key for {} ({key_type}, {fingerprint})...",
-                                hop.describe()
-                            )
-                        } else {
-                            format!(
-                                "Touch your security key for {} ({key_type}, {fingerprint}, {comment})...",
-                                hop.describe()
-                            )
-                        };
-                        self.log_ours(line);
+                        for line in touch_log_lines(&hop, &key_type, &fingerprint, &comment) {
+                            self.log_ours(line);
+                        }
                         self.set_state(State::Authenticating);
                     }
                     Progress::SecurityKeyDone { .. } => {}
@@ -6006,6 +6039,7 @@ impl Render for SshView {
                     }
                 }
                 if let Some(touch) = &self.touch_waiting
+                    && self.prompt.is_none()
                     && !self.state.is_down()
                 {
                     col = col.child(self.touch_callout(touch, &pal));
@@ -7110,6 +7144,66 @@ mod tests {
 
     #[cfg(not(windows))]
     #[gpui::test]
+    async fn ssh_view_security_key_touch_timeout_suppresses_auto_reconnect(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(|w, cx| {
+            let mut v = SshView::new(
+                test_ssh_start("alice@one.example"),
+                SavedSecrets::default(),
+                TermSettings::default(),
+                Arc::new(Theme::default()),
+                None,
+                w,
+                cx,
+            );
+            v._connect = None;
+            v._pump = None;
+            v
+        });
+        set_auto_reconnect_global(cx, true);
+
+        cx.update(|_w, app| {
+            view.update(app, |v, cx| {
+                v.auto_reconnect.on_connected();
+                v.on_msg(
+                    UiMsg::Progress(Progress::SecurityKeyTouch {
+                        hop: nekoterm_core::ssh::Hop {
+                            host: "one.example".into(),
+                            port: 22,
+                            user: "alice".into(),
+                            index: 0,
+                            total: 1,
+                        },
+                        key_type: "sk-ssh-ed25519@openssh.com".into(),
+                        fingerprint: "SHA256:touch".into(),
+                        comment: nekoterm_core::ssh::Untrusted::line("token", 80),
+                    }),
+                    cx,
+                );
+                assert!(v.saw_interactive_prompt);
+                assert!(v.touch_waiting.is_some());
+                v.on_msg(
+                    UiMsg::Connected(
+                        Err(SshError::Timeout {
+                            stage: "agent authentication",
+                        }),
+                        80,
+                        24,
+                        Vec::new(),
+                    ),
+                    cx,
+                );
+                assert!(v.touch_waiting.is_none());
+            });
+        });
+
+        assert!(!view.read_with(cx, |v, _| v.auto_reconnect.is_counting_down()));
+        assert_eq!(view.read_with(cx, |v, _| v.auto_reconnect.attempts()), 0);
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
     async fn ssh_view_reconnect_question_open_clears_attempting_and_asked(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -8122,18 +8216,79 @@ mod touch_prompt_tests {
     }
 
     #[test]
-    fn touch_prompt_sets_callout_and_clears_on_done_connected_and_down_states() {
+    fn touch_prompt_sets_callout_and_clears_on_done_handshake_connected_and_down_states() {
         let mut touch: Option<TouchPromptState> = None;
-        apply_touch_progress(&mut touch, &touch_progress());
+        let tp = touch_progress();
+        assert!(progress_is_interactive(&tp));
+        assert!(!progress_is_interactive(&Progress::SecurityKeyDone {
+            hop: test_hop()
+        }));
+        assert!(!progress_is_interactive(&Progress::Connected));
+
+        apply_touch_progress(&mut touch, &tp);
         let active = touch.as_ref().expect("touch active");
+        assert_eq!(active.hop, None);
         assert_eq!(
             active.callout_text(),
             "Touch your security key (sk-ssh-ed25519@openssh.com, SHA256:abc123) — press Esc to cancel"
         );
         assert_eq!(active.comment.as_str(), "yubikey-5");
 
+        // Multi-hop touch prompt names the hop asking for the touch.
+        let jump_hop = Hop {
+            host: "bastion.example".into(),
+            port: 22,
+            user: "ops".into(),
+            index: 0,
+            total: 2,
+        };
+        apply_touch_progress(
+            &mut touch,
+            &Progress::SecurityKeyTouch {
+                hop: jump_hop.clone(),
+                key_type: "sk-ssh-ed25519@openssh.com".into(),
+                fingerprint: "SHA256:abc123".into(),
+                comment: Untrusted::line("jump-key", 80),
+            },
+        );
+        let jump_active = touch.as_ref().expect("jump touch active");
+        assert_eq!(
+            jump_active.callout_text(),
+            "Touch your security key for bastion.example:22 (hop 1 of 2) (sk-ssh-ed25519@openssh.com, SHA256:abc123) — press Esc to cancel"
+        );
+
+        // Log lines keep untrusted agent comment on its own attributed line.
+        let lines = touch_log_lines(
+            &jump_hop,
+            "sk-ssh-ed25519@openssh.com",
+            "SHA256:abc123",
+            &Untrusted::line("jump-key", 80),
+        );
+        assert_eq!(lines.len(), 2);
+        assert!(!lines[0].contains("jump-key"));
+        assert_eq!(lines[1], "Key comment (from SSH agent): jump-key");
+
+        let no_comment_lines = touch_log_lines(
+            &test_hop(),
+            "sk-ssh-ed25519@openssh.com",
+            "SHA256:abc123",
+            &Untrusted::line("", 80),
+        );
+        assert_eq!(no_comment_lines.len(), 1);
+
         // Clears on SecurityKeyDone.
         apply_touch_progress(&mut touch, &Progress::SecurityKeyDone { hop: test_hop() });
+        assert!(touch.is_none());
+
+        // Clears on Handshake (e.g. advancing to the next hop).
+        apply_touch_progress(&mut touch, &touch_progress());
+        assert!(touch.is_some());
+        apply_touch_progress(
+            &mut touch,
+            &Progress::Handshake {
+                host: "target.example".into(),
+            },
+        );
         assert!(touch.is_none());
 
         // Clears on Connected.
@@ -8248,6 +8403,26 @@ mod touch_view_tests {
             v.on_end(SessionEnd::Exited(1), cx);
             assert!(v.touch_waiting.is_none());
             assert!(v.state.is_down());
+        });
+
+        // 6. make_prompt defensively clears touch_waiting (mutual exclusion).
+        view.update(cx, |v, cx| {
+            v.set_state(State::Authenticating);
+            v.on_msg(UiMsg::Progress(touch_progress()), cx);
+            assert!(v.touch_waiting.is_some());
+            let (reply, _rx) = oneshot::channel();
+            v.make_prompt(
+                PromptReq::Password {
+                    req: PasswordRequest {
+                        hop: test_hop(),
+                        attempt: 1,
+                    },
+                    reply,
+                },
+                cx,
+            );
+            assert!(v.touch_waiting.is_none());
+            assert!(v.prompt.is_some());
         });
     }
 }
