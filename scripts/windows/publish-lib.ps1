@@ -226,6 +226,8 @@ function Invoke-ForgejoMirror([string]$Script, [hashtable]$Params, [string[]]$Se
 function New-HttpInvoker([string]$ForgejoBase, [string]$ForgejoToken, [string]$GitHubToken = '', [switch]$AllowLoopbackHttp) {
     {
         param([string]$Method, [string]$Url, $Body = $null, [string]$InFile = '', [string]$OutFile = '', [string]$Accept = 'application/json')
+        $ErrorActionPreference = 'Stop'
+        Set-StrictMode -Version 2.0
         $fjAuthority = ([uri]$ForgejoBase).Authority
         $first = [uri]$Url
         $okScheme = { param([uri]$u) $u.Scheme -eq 'https' -or ($AllowLoopbackHttp -and $u.Scheme -eq 'http' -and $u.Host -eq '127.0.0.1') }
@@ -273,7 +275,8 @@ function New-HttpInvoker([string]$ForgejoBase, [string]$ForgejoToken, [string]$G
             }
             Remove-Variable -Name fjStatus, fjHeaders -Scope Local -ErrorAction Ignore
             $res = Invoke-RestMethod @p
-            $code = [int]$fjStatus
+            $statusVar = Get-Variable -Name fjStatus -Scope Local -ErrorAction Ignore
+            $code = if ($statusVar) { [int]$statusVar.Value } else { 0 }
             if ($code -in 301, 302, 303, 307, 308) {
                 throw "unexpected redirect (HTTP $code) from the server"
             }
