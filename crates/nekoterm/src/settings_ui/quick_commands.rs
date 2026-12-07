@@ -574,6 +574,7 @@ impl SettingsDialog {
             quiet_period: false,
             alt: None,
             details: Vec::new(),
+            require_phrase: None,
             then: std::rc::Rc::new(move |_w, cx| {
                 let (id, ids) = (id.clone(), ids.clone());
                 me.update(cx, |_d, cx| {

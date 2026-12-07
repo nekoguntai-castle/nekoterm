@@ -519,6 +519,7 @@ impl Root {
             quiet_period: true,
             alt,
             details,
+            require_phrase: None,
             then: Rc::new(move |window, cx| {
                 let (t, r) = (shown.clone(), resolved.clone());
                 this.update(cx, |r_, cx| r_.open_resolved(&t, r, window, cx))

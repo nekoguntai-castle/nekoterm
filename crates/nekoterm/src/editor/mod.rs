@@ -1496,6 +1496,7 @@ impl BookmarkEditor {
             quiet_period: false,
             alt: None,
             details: Vec::new(),
+            require_phrase: None,
             then: Rc::new(move |_w, cx| {
                 me.update(cx, |_, cx| cx.emit(AppRequest::CloseDialog));
             }),
@@ -1760,6 +1761,7 @@ impl BookmarkEditor {
                 }),
             }),
             details: Vec::new(),
+            require_phrase: None,
             then: Rc::new(move |window, cx| {
                 me.update(cx, |ed, cx| {
                     ed.try_save_picked(connect, Pick::Mine, window, cx)

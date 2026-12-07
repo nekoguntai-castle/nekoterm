@@ -1421,6 +1421,15 @@ fn apply(
                     continue;
                 }
                 v
+            } else if crate::settings_registry::is_extra_key(k) {
+                if crate::settings_registry::find(k).is_some_and(|info| !info.check_value(v)) {
+                    report
+                        .warnings
+                        .push(format!("setting {k:?} skipped: invalid value"));
+                    report.record("setting", k, k, Action::Invalid);
+                    continue;
+                }
+                v
             } else {
                 v
             };

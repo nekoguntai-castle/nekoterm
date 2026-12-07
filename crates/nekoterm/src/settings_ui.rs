@@ -795,6 +795,8 @@ pub struct SettingsDialog {
     shell_err: Option<String>,
     shell_args: Entity<TextField>,
     args_err: Option<String>,
+    prod_custom_rules: Entity<TextField>,
+    prod_custom_rules_err: Option<String>,
     startup_layout: Entity<Select>,
     startup_layouts: Option<Vec<nekoterm_store::layouts::SavedLayout>>,
     import_path: Entity<TextField>,
@@ -1062,6 +1064,13 @@ impl SettingsDialog {
                 .placeholder("arguments")
                 .with_text(&join_shell_args(&s.default_shell_args))
         });
+        let prod_custom_rules = cx.new(|cx| {
+            TextField::new("settings-prod-custom-rules", cx)
+                .placeholder("e.g. redis-cli flushall, dropdb")
+                .with_text(&crate::prod_shield::format_custom_rules_input(
+                    &crate::prod_shield::custom_rules(&s),
+                ))
+        });
         let import_path = cx.new(|cx| {
             TextField::new("settings-import-path", cx).placeholder("Path to a theme file")
         });
@@ -1252,6 +1261,28 @@ impl SettingsDialog {
                 FieldEvent::Cancel => this.close(cx),
             }),
         );
+        subs.push(cx.subscribe(
+            &prod_custom_rules,
+            |this, f, ev: &FieldEvent, cx| match ev {
+                FieldEvent::Changed => {
+                    let t = f.read(cx).text().to_string();
+                    match crate::prod_shield::parse_custom_rules_input(&t) {
+                        Ok(rules) => {
+                            this.prod_custom_rules_err = None;
+                            this.queue(
+                                crate::prod_shield::CUSTOM_RULES_KEY,
+                                move |s| crate::prod_shield::set_custom_rules(s, rules.clone()),
+                                cx,
+                            );
+                        }
+                        Err(e) => this.prod_custom_rules_err = Some(e),
+                    }
+                    cx.notify();
+                }
+                FieldEvent::Submit => this.flush(cx),
+                FieldEvent::Cancel => this.close(cx),
+            },
+        ));
         subs.push(
             cx.subscribe(&import_path, |this, f, ev: &FieldEvent, cx| match ev {
                 FieldEvent::Submit => {
@@ -1476,6 +1507,10 @@ impl SettingsDialog {
                 ("default_shell", shell.read(cx).focus_handle(cx)),
                 ("default_shell_args", shell_args.read(cx).focus_handle(cx)),
                 (
+                    crate::prod_shield::CUSTOM_RULES_KEY,
+                    prod_custom_rules.read(cx).focus_handle(cx),
+                ),
+                (
                     crate::sync_ui::SYNC_PATH_KEY,
                     sync_path.read(cx).focus_handle(cx),
                 ),
@@ -1551,6 +1586,8 @@ impl SettingsDialog {
             shell_err: None,
             shell_args,
             args_err: None,
+            prod_custom_rules,
+            prod_custom_rules_err: None,
             startup_layout,
             startup_layouts: None,
             import_path,
@@ -2738,6 +2775,7 @@ impl SettingsDialog {
             quiet_period: false,
             alt: None,
             details: Vec::new(),
+            require_phrase: None,
             then: std::rc::Rc::new(move |_w, cx| {
                 let id = id.clone();
                 me.update(cx, |d, cx| {
@@ -2945,6 +2983,7 @@ impl SettingsDialog {
             quiet_period: false,
             alt: None,
             details: Vec::new(),
+            require_phrase: None,
             then: std::rc::Rc::new(move |_w, cx| {
                 me.update(cx, |d, cx| d.reset_all_keybindings(cx));
             }),
@@ -2994,6 +3033,7 @@ impl SettingsDialog {
         for f in [
             &self.shell,
             &self.shell_args,
+            &self.prod_custom_rules,
             &self.import_path,
             &self.export_path,
             &self.sync_path,
@@ -5138,6 +5178,114 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
+            .child(section_title("Prod Shield", p))
+            .child({
+                let fw_on = crate::prod_shield::firewall_enabled(&self.s);
+                self.check_row(
+                    crate::prod_shield::FIREWALL_KEY,
+                    checkbox(
+                        "prod-shield-firewall",
+                        "Confirm destructive commands on Production panes",
+                        fw_on,
+                        true,
+                        p,
+                        cx.listener(move |this, _e, _w, cx| {
+                            let next = !fw_on;
+                            this.queue(
+                                crate::prod_shield::FIREWALL_KEY,
+                                move |s| crate::prod_shield::set_firewall_enabled(s, next),
+                                cx,
+                            );
+                            this.flush(cx);
+                        }),
+                    ),
+                    p,
+                    cx,
+                )
+            })
+            .child({
+                let mut col = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(self.prod_custom_rules.clone());
+                if let Some(err) = &self.prod_custom_rules_err {
+                    col = col.child(message(err.clone(), p.danger));
+                }
+                self.setting_row_stacked(
+                    crate::prod_shield::CUSTOM_RULES_KEY,
+                    form_row_stacked(
+                        "Extra blocked command patterns",
+                        Some("Comma-separated case-insensitive substrings to confirm on Production panes (up to 64 rules)".into()),
+                        col,
+                        p,
+                    ),
+                    p,
+                    cx,
+                )
+            })
+            .child({
+                use crate::prod_shield::BroadcastGuardMode;
+                let guard = crate::prod_shield::broadcast_guard(&self.s);
+                let guard_segs = [
+                    (BroadcastGuardMode::Confirm, "Ask before mixing", 0usize),
+                    (BroadcastGuardMode::Block, "Block mixing", 1usize),
+                    (BroadcastGuardMode::Off, "Off", 2usize),
+                ]
+                .into_iter()
+                .map(|(m, label, idx)| {
+                    segment(
+                        ("prod-bcast-guard", idx),
+                        label,
+                        guard == m,
+                        p,
+                        cx.listener(move |this, _e, _w, cx| {
+                            this.queue(
+                                crate::prod_shield::BROADCAST_GUARD_KEY,
+                                move |s| crate::prod_shield::set_broadcast_guard(s, m),
+                                cx,
+                            );
+                            this.flush(cx);
+                        }),
+                    )
+                })
+                .collect();
+                self.setting_row_stacked(
+                    crate::prod_shield::BROADCAST_GUARD_KEY,
+                    form_row_stacked(
+                        "Cross-environment broadcast guard",
+                        Some("Guards broadcast typing when Production and non-Production panes are mixed".into()),
+                        segmented("prod-bcast-guard-mode", p, guard_segs),
+                        p,
+                    ),
+                    p,
+                    cx,
+                )
+            })
+            .child({
+                let lock_on = crate::prod_shield::sftp_lock_enabled(&self.s);
+                self.check_row(
+                    crate::prod_shield::SFTP_LOCK_KEY,
+                    checkbox(
+                        "prod-shield-sftp-lock",
+                        "Protect Production SFTP deletes, overwrites, and edits",
+                        lock_on,
+                        true,
+                        p,
+                        cx.listener(move |this, _e, _w, cx| {
+                            let next = !lock_on;
+                            this.queue(
+                                crate::prod_shield::SFTP_LOCK_KEY,
+                                move |s| crate::prod_shield::set_sftp_lock_enabled(s, next),
+                                cx,
+                            );
+                            this.flush(cx);
+                        }),
+                    ),
+                    p,
+                    cx,
+                )
+            })
             }
         }
     }

@@ -299,6 +299,8 @@ pub enum Action {
     /// Show the file views with History (the old Transfers view: SFTP + in-band transfers and the
     /// ledger) drawn, or hide the file views of its place (`left_panel::history_toggle`).
     ToggleTransfers,
+    /// Toggle Observe mode (read-only pane lock) on the active pane.
+    ToggleObserveMode,
 }
 
 /// What an argument may hold.
@@ -1094,6 +1096,11 @@ pub const KINDS: &[KindInfo] = &[
         &[],
     ),
     plain("toggle_transfers", "History", &[]),
+    plain(
+        "toggle_observe_mode",
+        "Toggle observe mode (read-only)",
+        &["ctrl-shift-f9"],
+    ),
 ];
 
 /// Why a stored or typed action text was not accepted.
@@ -1514,6 +1521,7 @@ impl Action {
             Action::InbandSendFile => ("inband_send_file", vec![]),
             Action::InbandReceiveFile => ("inband_receive_file", vec![]),
             Action::ToggleTransfers => ("toggle_transfers", vec![]),
+            Action::ToggleObserveMode => ("toggle_observe_mode", vec![]),
         }
     }
 
@@ -1947,6 +1955,7 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         "inband_send_file" => Action::InbandSendFile,
         "inband_receive_file" => Action::InbandReceiveFile,
         "toggle_transfers" => Action::ToggleTransfers,
+        "toggle_observe_mode" => Action::ToggleObserveMode,
         other => return Err(ParseError::UnknownAction(other.into())),
     };
     Ok(action)
@@ -4129,9 +4138,10 @@ mod tests {
                 Action::ToggleTransfers => 82,
                 Action::FilesFollowTerminal => 83,
                 Action::FilesGoTerminalFolder => 84,
+                Action::ToggleObserveMode => 85,
             }
         }
-        const VARIANTS: usize = 85;
+        const VARIANTS: usize = 86;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -4507,7 +4517,8 @@ mod tests {
                 | Action::InbandReceiveFile
                 | Action::FilesFollowTerminal
                 | Action::FilesGoTerminalFolder
-                | Action::ToggleTransfers => false,
+                | Action::ToggleTransfers
+                | Action::ToggleObserveMode => false,
                 Action::OpenBookmark { .. }
                 | Action::ToggleBroadcast { .. }
                 | Action::RunQuickCommand { .. }

@@ -708,6 +708,13 @@ pub enum SshEvent {
         origin: Option<gpui::WeakEntity<crate::files::FilesView>>,
         text: String,
     },
+    /// Prod Shield pre-Enter firewall intercepted a destructive command in the embedded terminal.
+    FirewallBlocked {
+        line: String,
+        hit: crate::prod_shield::FirewallHit,
+        submit: crate::view::SubmitKey,
+        session_token: u64,
+    },
 }
 
 /// Where a line of the connection log came from. Server text is never drawn like our own.
@@ -1026,6 +1033,11 @@ pub struct SshView {
     _share_watch: Option<Task<()>>,
     /// The OS window whose focus-in subscriptions are currently registered.
     bound_window: Option<gpui::WindowId>,
+    /// Observe mode (read-only pane lock), persisted across auto-reconnects.
+    observe: bool,
+    /// Prod Shield pre-Enter command firewall state, persisted across auto-reconnects.
+    prod_firewall: bool,
+    prod_custom_rules: Arc<Vec<String>>,
 }
 
 /// How long the "save password?" notice stays (the secret is dropped when it goes).
@@ -1608,6 +1620,9 @@ impl SshView {
             prompt: None,
             term: None,
             _term_sub: None,
+            observe: false,
+            prod_firewall: false,
+            prod_custom_rules: Arc::new(Vec::new()),
             notices: Vec::new(),
             capture: Arc::new(Mutex::new(TypedCapture::default())),
             focus: cx.focus_handle(),
@@ -1692,6 +1707,9 @@ impl SshView {
             prompt: None,
             term: None,
             _term_sub: None,
+            observe: false,
+            prod_firewall: false,
+            prod_custom_rules: Arc::new(Vec::new()),
             notices,
             capture: Arc::new(Mutex::new(TypedCapture::default())),
             focus: cx.focus_handle(),
@@ -1768,6 +1786,9 @@ impl SshView {
             prompt: None,
             term: None,
             _term_sub: None,
+            observe: false,
+            prod_firewall: false,
+            prod_custom_rules: Arc::new(Vec::new()),
             notices: Vec::new(),
             capture: Arc::new(Mutex::new(TypedCapture::default())),
             focus: cx.focus_handle(),
@@ -1892,6 +1913,9 @@ impl SshView {
             prompt: None,
             term: None,
             _term_sub: None,
+            observe: false,
+            prod_firewall: false,
+            prod_custom_rules: Arc::new(Vec::new()),
             notices: Vec::new(),
             capture: Arc::new(Mutex::new(TypedCapture::default())),
             focus: cx.focus_handle(),
@@ -2014,6 +2038,9 @@ impl SshView {
             prompt: None,
             term: None,
             _term_sub: None,
+            observe: false,
+            prod_firewall: false,
+            prod_custom_rules: Arc::new(Vec::new()),
             notices: Vec::new(),
             capture: Arc::new(Mutex::new(TypedCapture::default())),
             focus: cx.focus_handle(),
@@ -2767,6 +2794,31 @@ impl SshView {
 
     pub fn terminal_view(&self) -> Option<Entity<TerminalView>> {
         self.term.clone()
+    }
+
+    pub fn is_observe(&self) -> bool {
+        self.observe
+    }
+
+    pub fn set_observe(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.observe = on;
+        if let Some(tv) = &self.term {
+            tv.update(cx, |v, cx| v.set_observe(on, cx));
+        }
+        cx.notify();
+    }
+
+    pub fn set_prod_firewall(
+        &mut self,
+        active: bool,
+        custom_rules: Arc<Vec<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.prod_firewall = active;
+        self.prod_custom_rules = custom_rules.clone();
+        if let Some(tv) = &self.term {
+            tv.update(cx, |v, _| v.set_prod_firewall(active, custom_rules));
+        }
     }
 
     pub fn title(&self, cx: &App) -> String {
@@ -3776,6 +3828,8 @@ impl SshView {
             let host_label = self.start.label.clone();
             tv.set_inband_ledger_context(private, host_key, host_label);
             tv.set_drop_target(DropTargetKind::SshRemote);
+            tv.set_observe(self.observe, cx);
+            tv.set_prod_firewall(self.prod_firewall, self.prod_custom_rules.clone());
             tv
         });
         self._term_sub = Some(cx.subscribe(&view, |this, _v, ev, cx| match ev {
@@ -3826,6 +3880,17 @@ impl SshView {
                     });
                 }
             }
+            ViewEvent::FirewallBlocked {
+                line,
+                hit,
+                submit,
+                session_token,
+            } => cx.emit(SshEvent::FirewallBlocked {
+                line: line.clone(),
+                hit: hit.clone(),
+                submit: submit.clone(),
+                session_token: *session_token,
+            }),
         }));
         self.term = Some(view);
         self.state = State::Running;

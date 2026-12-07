@@ -65,6 +65,7 @@ mod palette_view;
 mod pane_question;
 mod paste_confirm;
 mod paste_dialog;
+mod prod_shield;
 mod profile_events;
 mod quick_connect;
 mod quick_drawer;

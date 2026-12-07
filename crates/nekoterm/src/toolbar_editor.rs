@@ -128,6 +128,7 @@ fn catalog_group_for_action(a: &Action) -> CatalogGroup {
         | Action::ManageTriggers
         | Action::ToggleBroadcast { .. }
         | Action::StopBroadcast
+        | Action::ToggleObserveMode
         | Action::ToggleQuickCommands
         | Action::RunQuickCommand { .. }
         | Action::SendText { .. } => CatalogGroup::Terminal,

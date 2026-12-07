@@ -1,0 +1,1519 @@
+//! Prod Shield: shared environment-label classification, pre-Enter command firewall,
+//! cross-environment broadcast guard, and settings accessors for Production safety rails.
+//!
+//! Everything here is pure logic with no GPUI window or store I/O so every rule and edge case is
+//! directly unit tested.
+
+use crate::ui::panes::PaneId;
+use nekoterm_store::env_label;
+use nekoterm_store::settings::AppSettings;
+
+/// Generic `ui.*` settings keys (absent means default).
+pub const FIREWALL_KEY: &str = "ui.prod_shield_firewall";
+pub const CUSTOM_RULES_KEY: &str = "ui.prod_shield_custom_rules";
+pub const BROADCAST_GUARD_KEY: &str = "ui.prod_shield_broadcast_guard";
+pub const SFTP_LOCK_KEY: &str = "ui.prod_shield_sftp_lock";
+
+/// Storage and UI bounds for custom command firewall rules.
+pub const MAX_CUSTOM_RULES: usize = 64;
+pub const MAX_CUSTOM_RULE_CHARS: usize = 200;
+
+/// Maximum recursion depth when inspecting `sh -c "..."` / `bash -c "..."` payloads.
+const MAX_SUBSHELL_DEPTH: usize = 3;
+
+/// What happens when starting a broadcast that mixes Production and non-Production panes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum BroadcastGuardMode {
+    /// Ask in a dangerous confirmation dialog ("Broadcast anyway" vs "Exclude PROD panes").
+    #[default]
+    Confirm,
+    /// Refuse to start the mixed broadcast and show a warning toast.
+    Block,
+    /// Allow mixed broadcasts without asking.
+    Off,
+}
+
+impl BroadcastGuardMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Confirm => "confirm",
+            Self::Block => "block",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "block" => Self::Block,
+            "off" => Self::Off,
+            _ => Self::Confirm,
+        }
+    }
+}
+
+/// Whether the pre-Enter / paste / quick-command firewall is enabled (absent -> `true`).
+pub fn firewall_enabled(s: &AppSettings) -> bool {
+    s.extra
+        .get(FIREWALL_KEY)
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+}
+
+pub fn set_firewall_enabled(s: &mut AppSettings, on: bool) {
+    if on {
+        s.extra.remove(FIREWALL_KEY);
+    } else {
+        s.extra.insert(FIREWALL_KEY.to_string(), false.into());
+    }
+}
+
+/// Bounded list of user-defined case-insensitive command firewall patterns.
+pub fn custom_rules(s: &AppSettings) -> Vec<String> {
+    let Some(arr) = s.extra.get(CUSTOM_RULES_KEY).and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|v| v.as_str())
+        .map(str::trim)
+        .filter(|r| {
+            !r.is_empty()
+                && r.chars().count() <= MAX_CUSTOM_RULE_CHARS
+                && !r.chars().any(char::is_control)
+        })
+        .take(MAX_CUSTOM_RULES)
+        .map(str::to_string)
+        .collect()
+}
+
+pub fn set_custom_rules(s: &mut AppSettings, rules: Vec<String>) {
+    if rules.is_empty() {
+        s.extra.remove(CUSTOM_RULES_KEY);
+    } else {
+        let vals: Vec<serde_json::Value> = rules
+            .into_iter()
+            .take(MAX_CUSTOM_RULES)
+            .map(serde_json::Value::String)
+            .collect();
+        s.extra
+            .insert(CUSTOM_RULES_KEY.to_string(), serde_json::Value::Array(vals));
+    }
+}
+
+/// Parse comma- or newline-separated custom rules typed in Settings.
+pub fn parse_custom_rules_input(raw: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for piece in raw.split([',', '\n']) {
+        let trimmed = piece.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err("Custom rules cannot contain control characters.".into());
+        }
+        if trimmed.chars().count() > MAX_CUSTOM_RULE_CHARS {
+            return Err(format!(
+                "Each custom rule must be at most {MAX_CUSTOM_RULE_CHARS} characters."
+            ));
+        }
+        if out.len() >= MAX_CUSTOM_RULES {
+            return Err(format!(
+                "At most {MAX_CUSTOM_RULES} custom rules are allowed."
+            ));
+        }
+        out.push(trimmed.to_string());
+    }
+    Ok(out)
+}
+
+pub fn format_custom_rules_input(rules: &[String]) -> String {
+    rules.join(", ")
+}
+
+/// Cross-environment broadcast guard mode (absent -> `Confirm`).
+pub fn broadcast_guard(s: &AppSettings) -> BroadcastGuardMode {
+    s.extra
+        .get(BROADCAST_GUARD_KEY)
+        .and_then(|v| v.as_str())
+        .map_or(BroadcastGuardMode::Confirm, BroadcastGuardMode::parse)
+}
+
+pub fn set_broadcast_guard(s: &mut AppSettings, mode: BroadcastGuardMode) {
+    if mode == BroadcastGuardMode::Confirm {
+        s.extra.remove(BROADCAST_GUARD_KEY);
+    } else {
+        s.extra
+            .insert(BROADCAST_GUARD_KEY.to_string(), mode.as_str().into());
+    }
+}
+
+/// Whether SFTP Prod-Lock is enabled on Production hosts (absent -> `true`).
+pub fn sftp_lock_enabled(s: &AppSettings) -> bool {
+    s.extra
+        .get(SFTP_LOCK_KEY)
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+}
+
+pub fn set_sftp_lock_enabled(s: &mut AppSettings, on: bool) {
+    if on {
+        s.extra.remove(SFTP_LOCK_KEY);
+    } else {
+        s.extra.insert(SFTP_LOCK_KEY.to_string(), false.into());
+    }
+}
+
+/// Resolved environment classification of a pane (shared source of truth with `tab_mark`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PaneEnv {
+    pub is_production: bool,
+    pub label_id: Option<String>,
+    pub label_name: Option<String>,
+}
+
+impl PaneEnv {
+    pub const NONE: Self = Self {
+        is_production: false,
+        label_id: None,
+        label_name: None,
+    };
+
+    pub fn from_label(label: Option<&env_label::EnvLabel>) -> Self {
+        match label {
+            Some(l) => Self {
+                is_production: l.id == env_label::PRODUCTION,
+                label_id: Some(l.id.clone()),
+                label_name: Some(l.name.clone()),
+            },
+            None => Self::NONE,
+        }
+    }
+}
+
+/// Classification of a broadcast target set by Production membership.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BroadcastMix {
+    NoProd,
+    AllProd {
+        prod_count: usize,
+    },
+    Mixed {
+        prod_panes: Vec<PaneId>,
+        other_panes: Vec<PaneId>,
+    },
+}
+
+/// Classify a set of candidate or active broadcast panes by whether each is marked Production.
+pub fn classify_broadcast_mix(panes: &[(PaneId, bool)]) -> BroadcastMix {
+    let mut prod_panes = Vec::new();
+    let mut other_panes = Vec::new();
+    for &(id, is_prod) in panes {
+        if is_prod {
+            prod_panes.push(id);
+        } else {
+            other_panes.push(id);
+        }
+    }
+    if prod_panes.is_empty() {
+        BroadcastMix::NoProd
+    } else if other_panes.is_empty() {
+        BroadcastMix::AllProd {
+            prod_count: prod_panes.len(),
+        }
+    } else {
+        BroadcastMix::Mixed {
+            prod_panes,
+            other_panes,
+        }
+    }
+}
+
+/// Whether a keystroke submits the current command line in a shell.
+/// Matches Enter / NumpadEnter (without Ctrl/Alt/Platform) and Ctrl+M / Ctrl+J.
+pub fn is_submit_key(key: &str, ctrl: bool, alt: bool, shift: bool, platform: bool) -> bool {
+    if alt || platform {
+        return false;
+    }
+    match key {
+        "enter" | "numpadenter" => !ctrl,
+        k if k.eq_ignore_ascii_case("m") || k.eq_ignore_ascii_case("j") => ctrl && !shift,
+        _ => false,
+    }
+}
+
+/// A destructive command matched by the Prod Shield firewall.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FirewallHit {
+    pub rule: &'static str,
+    pub detail: String,
+    pub matched_segment: String,
+}
+
+/// Strip a leading interactive shell or database prompt prefix (e.g. `user@prod:~$ `,
+/// `[root@prod ~]# `, `PS C:\> `, `mysql> `, `postgres=# `, `$ `, `# `) when reading the grid
+/// without an OSC 133;B mark. Leaves plain commands (including commands containing redirections
+/// like `echo hi > /tmp/x`) untouched.
+pub fn strip_prompt_prefix(line: &str) -> &str {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() {
+        return trimmed;
+    }
+    // Single-character standalone prompts: "$ cmd", "# cmd", "% cmd", "> cmd", "❯ cmd", "➜ cmd".
+    for prefix in ["$ ", "# ", "% ", "> ", "\u{276f} ", "\u{279c} ", ">>> "] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return rest.trim_start();
+        }
+    }
+    // Never strip if the line already starts with a known command or variable assignment.
+    let first_word = trimmed.split_whitespace().next().unwrap_or("");
+    if looks_like_command_start(first_word) {
+        return trimmed;
+    }
+
+    // Look for a prompt terminator (`$ `, `# `, `% `, `=# `, `=> `, `> `, `❯ `, `➜ `) within the
+    // first 80 characters. We require the prefix before the terminator to look like a prompt
+    // (no quotes, no pipes/semicolons, and for `> ` specifically it must resemble a prompt such as
+    // `PS ...>`, `C:\...>`, `mysql>`, `postgres=>`, etc., not shell output redirection).
+    let scan_end = trimmed
+        .char_indices()
+        .nth(80)
+        .map_or(trimmed.len(), |(i, _)| i);
+    let head = &trimmed[..scan_end];
+
+    // Check multi-char prompt endings first, then single-char ones.
+    for delim in [
+        "=# ",
+        "=> ",
+        "-> ",
+        "\u{276f} ",
+        "\u{279c} ",
+        "$ ",
+        "# ",
+        "% ",
+        "> ",
+    ] {
+        if let Some(idx) = head.find(delim) {
+            let before = &trimmed[..idx];
+            if before.contains(['\'', '"', '|', ';', '&']) {
+                continue;
+            }
+            if delim == "> " && !looks_like_angle_prompt(before) {
+                continue;
+            }
+            // A prompt before `$ `/`# `/`% ` is either bracketed (`[root@host ~]`), has `@` or `:`
+            // or `~` or `/`, or is a single token (like `bash-5.1`).
+            if matches!(delim, "$ " | "# " | "% ") && !looks_like_shell_prompt(before) {
+                continue;
+            }
+            return trimmed[idx + delim.len()..].trim_start();
+        }
+    }
+    trimmed
+}
+
+fn looks_like_command_start(word: &str) -> bool {
+    let base = command_basename(word);
+    let lower = base.to_ascii_lowercase();
+    if is_env_assignment(word) && !word.ends_with("=#") && !word.ends_with("=>") {
+        return true;
+    }
+    matches!(
+        lower.as_str(),
+        "sudo"
+            | "doas"
+            | "env"
+            | "nohup"
+            | "time"
+            | "command"
+            | "exec"
+            | "nice"
+            | "ionice"
+            | "timeout"
+            | "rm"
+            | "dd"
+            | "mkfs"
+            | "mke2fs"
+            | "wipefs"
+            | "fdisk"
+            | "parted"
+            | "gdisk"
+            | "sgdisk"
+            | "shred"
+            | "blkdiscard"
+            | "shutdown"
+            | "reboot"
+            | "poweroff"
+            | "halt"
+            | "init"
+            | "telinit"
+            | "systemctl"
+            | "kubectl"
+            | "terraform"
+            | "tofu"
+            | "docker"
+            | "helm"
+            | "iptables"
+            | "ip6tables"
+            | "ufw"
+            | "chmod"
+            | "chown"
+            | "drop"
+            | "truncate"
+            | "delete"
+            | "echo"
+            | "cat"
+            | "ls"
+            | "cd"
+            | "cp"
+            | "mv"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "psql"
+            | "mysql"
+            | "mariadb"
+            | "sqlite3"
+    ) || lower.starts_with("mkfs.")
+}
+
+fn looks_like_shell_prompt(before: &str) -> bool {
+    let b = before.trim();
+    if b.is_empty() {
+        return true;
+    }
+    if b.starts_with('[') && b.ends_with(']') {
+        return true;
+    }
+    if b.contains('@') || b.contains(':') || b.ends_with('~') {
+        return true;
+    }
+    // Single non-whitespace token (e.g. `bash-5.2`, `prod-web01`).
+    !b.contains(char::is_whitespace)
+}
+
+fn looks_like_angle_prompt(before: &str) -> bool {
+    let b = before.trim();
+    if b.is_empty() {
+        return true;
+    }
+    // PowerShell (`PS C:\Users\ops`), cmd (`C:\Users\ops`), DB/REPL prompts (`mysql`, `mariadb`,
+    // `sqlite`, `postgres`, `redis`), or single-token prompt (`prod>`).
+    if b.starts_with("PS ") || b.contains(":\\") {
+        return true;
+    }
+    if b.ends_with('=') || b.ends_with('-') {
+        return true;
+    }
+    !b.contains(char::is_whitespace)
+}
+
+/// Inspect a single command line (possibly with prompt prefix, pipes, `&&`, `||`, `;`).
+pub fn inspect_command(raw: &str, custom_rules: &[String]) -> Option<FirewallHit> {
+    inspect_command_depth(raw, custom_rules, 0)
+}
+
+/// Inspect multi-line text (paste, quick command, toolbar `SendText`, AI Run).
+pub fn inspect_multiline(text: &str, custom_rules: &[String]) -> Option<FirewallHit> {
+    // Check full text first for fork bombs or multi-line SQL statements.
+    if let Some(hit) = check_fork_bomb(text) {
+        return Some(hit);
+    }
+    for line in text.split(['\n', '\r']) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(hit) = inspect_command_depth(trimmed, custom_rules, 0) {
+            return Some(hit);
+        }
+    }
+    // Also inspect collapsed multi-line SQL (e.g. `DELETE FROM users\n;` without WHERE).
+    let collapsed = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if collapsed.contains(' ') {
+        for seg in split_segments(&collapsed) {
+            if let Some(hit) = check_sql(&seg) {
+                return Some(hit);
+            }
+        }
+    }
+    None
+}
+
+fn inspect_command_depth(raw: &str, custom_rules: &[String], depth: usize) -> Option<FirewallHit> {
+    let stripped = strip_prompt_prefix(raw);
+    if stripped.is_empty() {
+        return None;
+    }
+    if let Some(hit) = check_fork_bomb(stripped) {
+        return Some(hit);
+    }
+    for seg in split_segments(stripped) {
+        let seg_trimmed = seg.trim();
+        if seg_trimmed.is_empty() {
+            continue;
+        }
+        if let Some(hit) = check_sql(seg_trimmed) {
+            return Some(hit);
+        }
+        let tokens = tokenize(seg_trimmed);
+        if tokens.is_empty() {
+            continue;
+        }
+        let cmd_tokens = strip_wrappers(&tokens);
+        if cmd_tokens.is_empty() {
+            continue;
+        }
+        if let Some(hit) = check_command_tokens(cmd_tokens, seg_trimmed, custom_rules, depth) {
+            return Some(hit);
+        }
+    }
+    check_custom_rules(stripped, custom_rules)
+}
+
+/// Split a shell line on unquoted `;`, `&&`, `||`, `|`, and `\n`.
+fn split_segments(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut chars = line.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+            cur.push(c);
+            continue;
+        }
+        if in_double {
+            if c == '\\' {
+                cur.push(c);
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+                continue;
+            }
+            if c == '"' {
+                in_double = false;
+            }
+            cur.push(c);
+            continue;
+        }
+        match c {
+            '\\' => {
+                cur.push(c);
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            '\'' => {
+                in_single = true;
+                cur.push(c);
+            }
+            '"' => {
+                in_double = true;
+                cur.push(c);
+            }
+            ';' | '\n' => {
+                out.push(std::mem::take(&mut cur));
+            }
+            '|' => {
+                if chars.peek() == Some(&'|') {
+                    chars.next();
+                }
+                out.push(std::mem::take(&mut cur));
+            }
+            '&' if chars.peek() == Some(&'&') => {
+                chars.next();
+                out.push(std::mem::take(&mut cur));
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Tokenize one command segment, unquoting single/double quotes and backslash escapes.
+fn tokenize(seg: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut have = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = seg.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            } else {
+                cur.push(c);
+            }
+            have = true;
+            continue;
+        }
+        if in_double {
+            if c == '"' {
+                in_double = false;
+            } else if c == '\\' {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            } else {
+                cur.push(c);
+            }
+            have = true;
+            continue;
+        }
+        match c {
+            '\'' => {
+                in_single = true;
+                have = true;
+            }
+            '"' => {
+                in_double = true;
+                have = true;
+            }
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                    have = true;
+                }
+            }
+            c if c.is_whitespace() => {
+                if have {
+                    tokens.push(std::mem::take(&mut cur));
+                    have = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                have = true;
+            }
+        }
+    }
+    if have {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn command_basename(cmd: &str) -> &str {
+    let base = cmd.rsplit(['/', '\\']).next().unwrap_or(cmd);
+    base.strip_suffix(".exe").unwrap_or(base)
+}
+
+fn is_env_assignment(tok: &str) -> bool {
+    let Some((name, _)) = tok.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+}
+
+/// Strip leading `VAR=val`, `sudo`, `doas`, `env`, `nohup`, `time`, `command`, `exec`, `nice`,
+/// `ionice`, and `timeout` wrappers so destructive commands underneath are still caught.
+fn strip_wrappers(mut tokens: &[String]) -> &[String] {
+    loop {
+        while let Some(first) = tokens.first() {
+            if is_env_assignment(first) {
+                tokens = &tokens[1..];
+            } else {
+                break;
+            }
+        }
+        let Some(first) = tokens.first() else {
+            return tokens;
+        };
+        let cmd = command_basename(first);
+        match cmd {
+            "sudo" => {
+                tokens = &tokens[1..];
+                while let Some(arg) = tokens.first() {
+                    if arg == "--" {
+                        tokens = &tokens[1..];
+                        break;
+                    }
+                    if matches!(
+                        arg.as_str(),
+                        "-u" | "-g" | "-h" | "-p" | "-r" | "-t" | "-C" | "-T" | "-D" | "-R" | "-U"
+                    ) {
+                        tokens = tokens.get(2..).unwrap_or(&[]);
+                    } else if arg.starts_with('-') {
+                        tokens = &tokens[1..];
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "doas" => {
+                tokens = &tokens[1..];
+                while let Some(arg) = tokens.first() {
+                    if arg == "--" {
+                        tokens = &tokens[1..];
+                        break;
+                    }
+                    if matches!(arg.as_str(), "-u" | "-C") {
+                        tokens = tokens.get(2..).unwrap_or(&[]);
+                    } else if arg.starts_with('-') {
+                        tokens = &tokens[1..];
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "env" => {
+                tokens = &tokens[1..];
+                while let Some(arg) = tokens.first() {
+                    if arg == "--" {
+                        tokens = &tokens[1..];
+                        break;
+                    }
+                    if matches!(arg.as_str(), "-u" | "-C" | "-S") {
+                        tokens = tokens.get(2..).unwrap_or(&[]);
+                    } else if arg.starts_with('-') || is_env_assignment(arg) {
+                        tokens = &tokens[1..];
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "nohup" | "time" | "exec" => {
+                tokens = &tokens[1..];
+                while let Some(arg) = tokens.first() {
+                    if arg == "--" {
+                        tokens = &tokens[1..];
+                        break;
+                    }
+                    if arg.starts_with('-') {
+                        tokens = &tokens[1..];
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "command" => {
+                tokens = &tokens[1..];
+                while let Some(arg) = tokens.first() {
+                    if arg == "--" {
+                        tokens = &tokens[1..];
+                        break;
+                    }
+                    if arg.starts_with('-') {
+                        tokens = &tokens[1..];
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "nice" => {
+                tokens = &tokens[1..];
+                while let Some(arg) = tokens.first() {
+                    if arg == "--" {
+                        tokens = &tokens[1..];
+                        break;
+                    }
+                    if arg == "-n" {
+                        tokens = tokens.get(2..).unwrap_or(&[]);
+                    } else if arg.starts_with('-') {
+                        tokens = &tokens[1..];
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "ionice" => {
+                tokens = &tokens[1..];
+                while let Some(arg) = tokens.first() {
+                    if arg == "--" {
+                        tokens = &tokens[1..];
+                        break;
+                    }
+                    if matches!(arg.as_str(), "-c" | "-n") {
+                        tokens = tokens.get(2..).unwrap_or(&[]);
+                    } else if arg.starts_with('-') {
+                        tokens = &tokens[1..];
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "timeout" => {
+                tokens = &tokens[1..];
+                while let Some(arg) = tokens.first() {
+                    if arg == "--" {
+                        tokens = &tokens[1..];
+                        break;
+                    }
+                    if matches!(arg.as_str(), "-k" | "-s") {
+                        tokens = tokens.get(2..).unwrap_or(&[]);
+                    } else if arg.starts_with('-') {
+                        tokens = &tokens[1..];
+                    } else {
+                        break;
+                    }
+                }
+                // Drop the duration argument itself if present.
+                if !tokens.is_empty() {
+                    tokens = &tokens[1..];
+                }
+            }
+            _ => return tokens,
+        }
+    }
+}
+
+fn check_command_tokens(
+    tokens: &[String],
+    raw_seg: &str,
+    custom_rules: &[String],
+    depth: usize,
+) -> Option<FirewallHit> {
+    let cmd = command_basename(&tokens[0]);
+    let cmd_lower = cmd.to_ascii_lowercase();
+    let args = &tokens[1..];
+
+    // Inspect inline shell invocations (`sh -c "..."`, `bash -c "..."`, `zsh -c "..."`).
+    if depth < MAX_SUBSHELL_DEPTH
+        && matches!(cmd_lower.as_str(), "sh" | "bash" | "zsh" | "dash")
+        && let Some(pos) = args.iter().position(|a| a == "-c" || a == "-lc")
+        && let Some(inner) = args.get(pos + 1)
+        && let Some(hit) = inspect_command_depth(inner, custom_rules, depth + 1)
+    {
+        return Some(hit);
+    }
+
+    // Inspect SQL passed to CLI DB clients (`psql -c "..."`, `mysql -e "..."`, `sqlite3 db "..."`).
+    if matches!(cmd_lower.as_str(), "psql" | "mysql" | "mariadb" | "sqlite3") {
+        for arg in args {
+            if let Some(hit) = check_sql(arg) {
+                return Some(hit);
+            }
+        }
+    }
+
+    // 1. Destructive rm
+    if cmd_lower == "rm"
+        && let Some(hit) = check_rm(args, raw_seg)
+    {
+        return Some(hit);
+    }
+
+    // 2. Disk / filesystem destruction
+    if cmd_lower == "mkfs" || cmd_lower.starts_with("mkfs.") || cmd_lower == "mke2fs" {
+        return Some(hit("mkfs", "Formats a filesystem (mkfs)", raw_seg));
+    }
+    if cmd_lower == "dd"
+        && args
+            .iter()
+            .any(|a| a.to_ascii_lowercase().starts_with("of=/dev/"))
+    {
+        return Some(hit(
+            "dd_dev",
+            "Writes raw bytes directly to a block device (dd of=/dev/...)",
+            raw_seg,
+        ));
+    }
+    if matches!(
+        cmd_lower.as_str(),
+        "wipefs" | "fdisk" | "parted" | "gdisk" | "sgdisk" | "shred" | "blkdiscard"
+    ) {
+        return Some(hit(
+            "disk_wipe",
+            &format!("Modifies or erases disks/files ({cmd})"),
+            raw_seg,
+        ));
+    }
+
+    // 3. Host power / reboot
+    if matches!(
+        cmd_lower.as_str(),
+        "shutdown" | "reboot" | "poweroff" | "halt"
+    ) {
+        return Some(hit(
+            "host_power",
+            &format!("Shuts down or reboots the host ({cmd})"),
+            raw_seg,
+        ));
+    }
+    if matches!(cmd_lower.as_str(), "init" | "telinit")
+        && args
+            .first()
+            .is_some_and(|a| matches!(a.as_str(), "0" | "6"))
+    {
+        return Some(hit(
+            "host_power",
+            &format!("Changes runlevel to halt/reboot ({cmd} {})", args[0]),
+            raw_seg,
+        ));
+    }
+    if cmd_lower == "systemctl" {
+        let sub = first_positional(args, &["-H", "--host", "-M", "--machine"]);
+        if let Some(sub) = sub
+            && matches!(
+                sub.to_ascii_lowercase().as_str(),
+                "poweroff" | "reboot" | "halt" | "kexec"
+            )
+        {
+            return Some(hit(
+                "host_power",
+                &format!("Shuts down or reboots the host (systemctl {sub})"),
+                raw_seg,
+            ));
+        }
+    }
+
+    // 4. Kubernetes / Terraform / Docker / Helm
+    if cmd_lower == "kubectl"
+        && let Some(hit) = check_kubectl(args, raw_seg)
+    {
+        return Some(hit);
+    }
+    if matches!(cmd_lower.as_str(), "terraform" | "tofu") && args.iter().any(|a| a == "destroy") {
+        return Some(hit(
+            "terraform_destroy",
+            &format!("Destroys infrastructure ({cmd} destroy)"),
+            raw_seg,
+        ));
+    }
+    if cmd_lower == "docker" && check_docker_prune_all(args) {
+        return Some(hit(
+            "docker_prune",
+            "Removes all unused Docker images, containers, and networks (docker system prune -a)",
+            raw_seg,
+        ));
+    }
+    if cmd_lower == "helm" {
+        let sub = first_positional(
+            args,
+            &["-n", "--namespace", "--kube-context", "--kubeconfig"],
+        );
+        if sub.is_some_and(|s| matches!(s, "uninstall" | "delete" | "del" | "un")) {
+            return Some(hit(
+                "helm_uninstall",
+                "Uninstalls a Helm release (helm uninstall)",
+                raw_seg,
+            ));
+        }
+    }
+
+    // 5. Firewall / network lockout
+    if matches!(cmd_lower.as_str(), "iptables" | "ip6tables")
+        && args.iter().any(|a| a == "-F" || a == "--flush")
+    {
+        return Some(hit(
+            "firewall_flush",
+            &format!("Flushes firewall rules ({cmd} -F)"),
+            raw_seg,
+        ));
+    }
+    if cmd_lower == "ufw"
+        && args
+            .first()
+            .is_some_and(|a| matches!(a.as_str(), "disable" | "reset"))
+    {
+        return Some(hit(
+            "firewall_disable",
+            &format!("Disables or resets firewall (ufw {})", args[0]),
+            raw_seg,
+        ));
+    }
+
+    // 6. Recursive root chmod / chown
+    if cmd_lower == "chmod" && check_chmod_root(args) {
+        return Some(hit(
+            "chmod_root",
+            "Recursively sets world-writable permissions on a root/system directory (chmod -R 777)",
+            raw_seg,
+        ));
+    }
+    if cmd_lower == "chown" && check_chown_root(args) {
+        return Some(hit(
+            "chown_root",
+            "Recursively changes ownership of a root/system directory (chown -R)",
+            raw_seg,
+        ));
+    }
+
+    None
+}
+
+fn check_rm(args: &[String], raw_seg: &str) -> Option<FirewallHit> {
+    let mut recursive = false;
+    let mut force = false;
+    let mut no_preserve_root = false;
+    let mut targets = Vec::new();
+    let mut after_dd = false;
+
+    for arg in args {
+        if !after_dd && arg == "--" {
+            after_dd = true;
+            continue;
+        }
+        if !after_dd && arg.starts_with("--") {
+            match arg.as_str() {
+                "--recursive" => recursive = true,
+                "--force" => force = true,
+                "--no-preserve-root" => no_preserve_root = true,
+                _ => {}
+            }
+            continue;
+        }
+        if !after_dd && arg.starts_with('-') && arg.len() > 1 {
+            for ch in arg[1..].chars() {
+                match ch {
+                    'r' | 'R' => recursive = true,
+                    'f' => force = true,
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        targets.push(arg.as_str());
+    }
+
+    if no_preserve_root {
+        return Some(hit(
+            "rm_destructive",
+            "Destructive recursive removal (--no-preserve-root)",
+            raw_seg,
+        ));
+    }
+    if !(recursive && force) {
+        return None;
+    }
+    for target in targets {
+        if is_dangerous_rm_target(target) {
+            return Some(hit(
+                "rm_destructive",
+                &format!("Destructive recursive force removal (rm -rf {target})"),
+                raw_seg,
+            ));
+        }
+    }
+    None
+}
+
+fn is_dangerous_rm_target(raw: &str) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    if matches!(
+        raw,
+        "/" | "/*"
+            | "/."
+            | "/.*"
+            | "~"
+            | "~/"
+            | "~/*"
+            | "$HOME"
+            | "${HOME}"
+            | "."
+            | "./"
+            | "./*"
+            | ".."
+            | "../"
+            | "../*"
+            | "*"
+    ) {
+        return true;
+    }
+    // Collapse repeated slashes: `///`, `//etc`, `/etc/` -> `/etc`.
+    let mut norm = String::with_capacity(raw.len());
+    let mut prev_slash = false;
+    for c in raw.chars() {
+        if c == '/' {
+            if !prev_slash {
+                norm.push('/');
+            }
+            prev_slash = true;
+        } else {
+            prev_slash = false;
+            norm.push(c);
+        }
+    }
+    let trimmed = norm.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "/." || trimmed == "/*" {
+        return true;
+    }
+    const SYSTEM_DIRS: &[&str] = &[
+        "/etc", "/usr", "/var", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/dev", "/proc",
+        "/sys", "/root", "/home", "/opt", "/srv",
+    ];
+    for dir in SYSTEM_DIRS {
+        if trimmed == *dir || trimmed == format!("{dir}/*") {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_kubectl(args: &[String], raw_seg: &str) -> Option<FirewallHit> {
+    let mut i = 0;
+    let mut sub_idx = None;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if matches!(
+            a,
+            "-n" | "--namespace" | "--context" | "--kubeconfig" | "--cluster" | "--user"
+        ) {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        sub_idx = Some(i);
+        break;
+    }
+    let sub_idx = sub_idx?;
+    if args[sub_idx] != "delete" {
+        return None;
+    }
+    let rest = &args[sub_idx + 1..];
+    for a in rest {
+        if matches!(a.as_str(), "--all" | "--all-namespaces" | "-A") {
+            return Some(hit(
+                "kubectl_delete",
+                &format!("Bulk Kubernetes deletion (kubectl delete ... {a})"),
+                raw_seg,
+            ));
+        }
+    }
+    let resource = first_positional(
+        rest,
+        &["-n", "--namespace", "-f", "--filename", "-l", "--selector"],
+    );
+    if let Some(res) = resource {
+        let r = res.to_ascii_lowercase();
+        let kind = r.split('/').next().unwrap_or(&r);
+        if matches!(kind, "namespace" | "namespaces" | "ns" | "all") {
+            return Some(hit(
+                "kubectl_delete",
+                &format!("Deletes Kubernetes {kind} (kubectl delete {res})"),
+                raw_seg,
+            ));
+        }
+    }
+    None
+}
+
+fn check_docker_prune_all(args: &[String]) -> bool {
+    let mut saw_system = false;
+    let mut saw_prune = false;
+    let mut saw_all = false;
+    for a in args {
+        match a.as_str() {
+            "system" => saw_system = true,
+            "prune" if saw_system => saw_prune = true,
+            "--all" => saw_all = true,
+            s if s.starts_with('-') && !s.starts_with("--") && s[1..].contains('a') => {
+                saw_all = true;
+            }
+            _ => {}
+        }
+    }
+    saw_system && saw_prune && saw_all
+}
+
+fn check_chmod_root(args: &[String]) -> bool {
+    let mut recursive = false;
+    let mut positionals = Vec::new();
+    let mut after_dd = false;
+    for a in args {
+        if !after_dd && a == "--" {
+            after_dd = true;
+            continue;
+        }
+        if !after_dd && a.starts_with("--") {
+            if a == "--recursive" {
+                recursive = true;
+            }
+            continue;
+        }
+        if !after_dd && a.starts_with('-') && a.len() > 1 {
+            if a[1..].contains('R') {
+                recursive = true;
+            }
+            continue;
+        }
+        positionals.push(a.as_str());
+    }
+    if !recursive || positionals.len() < 2 {
+        return false;
+    }
+    let mode = positionals[0];
+    let world_writable = matches!(mode, "777" | "0777" | "a+rwx" | "ugo+rwx");
+    world_writable && positionals[1..].iter().any(|t| is_root_or_system_dir(t))
+}
+
+fn check_chown_root(args: &[String]) -> bool {
+    let mut recursive = false;
+    let mut positionals = Vec::new();
+    let mut after_dd = false;
+    for a in args {
+        if !after_dd && a == "--" {
+            after_dd = true;
+            continue;
+        }
+        if !after_dd && a.starts_with("--") {
+            if a == "--recursive" {
+                recursive = true;
+            }
+            continue;
+        }
+        if !after_dd && a.starts_with('-') && a.len() > 1 {
+            if a[1..].contains('R') {
+                recursive = true;
+            }
+            continue;
+        }
+        positionals.push(a.as_str());
+    }
+    recursive && positionals.len() >= 2 && positionals[1..].iter().any(|t| is_root_or_system_dir(t))
+}
+
+fn is_root_or_system_dir(raw: &str) -> bool {
+    if raw == "/" || raw == "/*" {
+        return true;
+    }
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() && raw.starts_with('/') {
+        return true;
+    }
+    const SYSTEM_DIRS: &[&str] = &[
+        "/etc", "/usr", "/var", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/root", "/home",
+    ];
+    SYSTEM_DIRS
+        .iter()
+        .any(|d| trimmed == *d || trimmed == format!("{d}/*"))
+}
+
+fn first_positional<'a>(args: &'a [String], value_flags: &[&str]) -> Option<&'a str> {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            return args.get(i + 1).map(String::as_str);
+        }
+        if value_flags.contains(&a) {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return Some(a);
+    }
+    None
+}
+
+/// Match destructive SQL statements (`DROP DATABASE|TABLE|SCHEMA`, `TRUNCATE TABLE`, or
+/// `DELETE FROM ...` without `WHERE`) case-insensitively on word boundaries.
+fn check_sql(seg: &str) -> Option<FirewallHit> {
+    let words: Vec<String> = seg
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_ascii_uppercase())
+        .collect();
+    if words.len() < 2 {
+        return None;
+    }
+    for i in 0..words.len().saturating_sub(1) {
+        if words[i] == "DROP" && matches!(words[i + 1].as_str(), "DATABASE" | "TABLE" | "SCHEMA") {
+            return Some(hit(
+                "sql_drop",
+                &format!("Destructive SQL statement (DROP {})", words[i + 1]),
+                seg,
+            ));
+        }
+        if words[i] == "TRUNCATE" && words[i + 1] == "TABLE" {
+            return Some(hit(
+                "sql_truncate",
+                "Destructive SQL statement (TRUNCATE TABLE)",
+                seg,
+            ));
+        }
+        if words[i] == "DELETE" && words[i + 1] == "FROM" {
+            let tail = &words[i + 2..];
+            if !tail.is_empty() && !tail.iter().any(|w| w == "WHERE") {
+                return Some(hit(
+                    "sql_delete_all",
+                    "Destructive SQL statement (DELETE FROM without WHERE)",
+                    seg,
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// Match classic shell fork bombs (`:(){ :|:& };:` and whitespace/name variants).
+fn check_fork_bomb(raw: &str) -> Option<FirewallHit> {
+    let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.contains(":(){:|:&};:") {
+        return Some(hit("fork_bomb", "Shell fork bomb pattern detected", raw));
+    }
+    // Generic `fn(){fn|fn&};fn` check.
+    if let Some(open) = compact.find("(){")
+        && open > 0
+        && let Some(close) = compact[open + 3..].find("}")
+    {
+        let body = &compact[open + 3..open + 3 + close];
+        let name_start = compact[..open]
+            .rfind([';', '&', '|', '\n'])
+            .map_or(0, |i| i + 1);
+        let name = &compact[name_start..open];
+        if !name.is_empty() && body.contains(&format!("{name}|{name}")) && body.contains('&') {
+            return Some(hit("fork_bomb", "Shell fork bomb pattern detected", raw));
+        }
+    }
+    None
+}
+
+fn check_custom_rules(stripped: &str, custom_rules: &[String]) -> Option<FirewallHit> {
+    if custom_rules.is_empty() {
+        return None;
+    }
+    let hay = stripped.to_ascii_lowercase();
+    for rule in custom_rules {
+        let needle = rule.trim();
+        if needle.is_empty() {
+            continue;
+        }
+        if hay.contains(&needle.to_ascii_lowercase()) {
+            return Some(hit(
+                "custom_rule",
+                &format!("Matched custom Prod Shield rule \"{needle}\""),
+                stripped,
+            ));
+        }
+    }
+    None
+}
+
+fn hit(rule: &'static str, detail: &str, matched_segment: &str) -> FirewallHit {
+    FirewallHit {
+        rule,
+        detail: detail.to_string(),
+        matched_segment: matched_segment.trim().to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_defaults_and_round_trips() {
+        let mut s = AppSettings::default();
+        assert!(firewall_enabled(&s));
+        assert!(custom_rules(&s).is_empty());
+        assert_eq!(broadcast_guard(&s), BroadcastGuardMode::Confirm);
+        assert!(sftp_lock_enabled(&s));
+
+        set_firewall_enabled(&mut s, false);
+        assert!(!firewall_enabled(&s));
+        set_firewall_enabled(&mut s, true);
+        assert!(!s.extra.contains_key(FIREWALL_KEY));
+
+        set_broadcast_guard(&mut s, BroadcastGuardMode::Block);
+        assert_eq!(broadcast_guard(&s), BroadcastGuardMode::Block);
+        set_broadcast_guard(&mut s, BroadcastGuardMode::Off);
+        assert_eq!(broadcast_guard(&s), BroadcastGuardMode::Off);
+        set_broadcast_guard(&mut s, BroadcastGuardMode::Confirm);
+        assert!(!s.extra.contains_key(BROADCAST_GUARD_KEY));
+
+        set_sftp_lock_enabled(&mut s, false);
+        assert!(!sftp_lock_enabled(&s));
+        set_sftp_lock_enabled(&mut s, true);
+        assert!(!s.extra.contains_key(SFTP_LOCK_KEY));
+
+        let parsed = parse_custom_rules_input("redis-cli flushall, dropdb , \n").unwrap();
+        assert_eq!(parsed, vec!["redis-cli flushall", "dropdb"]);
+        set_custom_rules(&mut s, parsed.clone());
+        assert_eq!(custom_rules(&s), parsed);
+        assert_eq!(
+            format_custom_rules_input(&parsed),
+            "redis-cli flushall, dropdb"
+        );
+        set_custom_rules(&mut s, Vec::new());
+        assert!(!s.extra.contains_key(CUSTOM_RULES_KEY));
+    }
+
+    #[test]
+    fn custom_rule_input_validation_enforces_bounds() {
+        assert!(parse_custom_rules_input("bad\x07rule").is_err());
+        let too_long = "x".repeat(MAX_CUSTOM_RULE_CHARS + 1);
+        assert!(parse_custom_rules_input(&too_long).is_err());
+        let too_many = (0..=MAX_CUSTOM_RULES)
+            .map(|i| format!("rule-{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(parse_custom_rules_input(&too_many).is_err());
+    }
+
+    #[test]
+    fn broadcast_mix_classification_handles_all_cases() {
+        let (a, b, c) = (PaneId::alloc(), PaneId::alloc(), PaneId::alloc());
+        assert_eq!(
+            classify_broadcast_mix(&[(a, false), (b, false)]),
+            BroadcastMix::NoProd
+        );
+        assert_eq!(
+            classify_broadcast_mix(&[(a, true), (b, true)]),
+            BroadcastMix::AllProd { prod_count: 2 }
+        );
+        assert_eq!(
+            classify_broadcast_mix(&[(a, true), (b, false), (c, true)]),
+            BroadcastMix::Mixed {
+                prod_panes: vec![a, c],
+                other_panes: vec![b],
+            }
+        );
+    }
+
+    #[test]
+    fn submit_key_detection_covers_enter_numpad_ctrl_m_ctrl_j() {
+        assert!(is_submit_key("enter", false, false, false, false));
+        assert!(is_submit_key("enter", false, false, true, false));
+        assert!(is_submit_key("numpadenter", false, false, false, false));
+        assert!(is_submit_key("m", true, false, false, false));
+        assert!(is_submit_key("j", true, false, false, false));
+        assert!(!is_submit_key("enter", false, true, false, false));
+        assert!(!is_submit_key("enter", true, false, false, false));
+        assert!(!is_submit_key("m", false, false, false, false));
+        assert!(!is_submit_key("m", true, false, true, false));
+        assert!(!is_submit_key("enter", false, false, false, true));
+    }
+
+    #[test]
+    fn prompt_stripping_removes_prompts_without_touching_commands() {
+        assert_eq!(strip_prompt_prefix("user@prod:~$ rm -rf /"), "rm -rf /");
+        assert_eq!(strip_prompt_prefix("[root@prod ~]# reboot"), "reboot");
+        assert_eq!(
+            strip_prompt_prefix("PS C:\\Users\\ops> rm -rf /"),
+            "rm -rf /"
+        );
+        assert_eq!(
+            strip_prompt_prefix("mysql> DROP DATABASE app;"),
+            "DROP DATABASE app;"
+        );
+        assert_eq!(
+            strip_prompt_prefix("postgres=# DROP TABLE users;"),
+            "DROP TABLE users;"
+        );
+        assert_eq!(strip_prompt_prefix("$ sudo poweroff"), "sudo poweroff");
+        assert_eq!(strip_prompt_prefix("# shutdown -h now"), "shutdown -h now");
+        // Plain command with redirection must NOT be stripped.
+        assert_eq!(
+            strip_prompt_prefix("echo hello > /tmp/out.txt"),
+            "echo hello > /tmp/out.txt"
+        );
+    }
+
+    #[test]
+    fn firewall_catches_high_confidence_destructive_commands() {
+        let cases = [
+            ("rm -rf /", "rm_destructive"),
+            ("sudo rm -rf /*", "rm_destructive"),
+            ("doas -u root env FOO=1 nohup rm -fr /etc", "rm_destructive"),
+            ("time command /bin/rm -rvf ~", "rm_destructive"),
+            ("rm -rf .", "rm_destructive"),
+            ("rm -rf *", "rm_destructive"),
+            ("rm --recursive --force /var/*", "rm_destructive"),
+            ("mkfs.ext4 /dev/sdb1", "mkfs"),
+            ("sudo dd if=/dev/zero of=/dev/sda bs=1M", "dd_dev"),
+            ("wipefs -a /dev/nvme0n1", "disk_wipe"),
+            ("fdisk /dev/sda", "disk_wipe"),
+            ("parted /dev/sda", "disk_wipe"),
+            ("shred -u secret.key", "disk_wipe"),
+            ("shutdown -h now", "host_power"),
+            ("sudo reboot", "host_power"),
+            ("poweroff", "host_power"),
+            ("halt", "host_power"),
+            ("init 0", "host_power"),
+            ("init 6", "host_power"),
+            ("systemctl reboot", "host_power"),
+            ("sudo systemctl --now poweroff", "host_power"),
+            ("DROP DATABASE prod;", "sql_drop"),
+            ("psql -c 'DROP TABLE users;'", "sql_drop"),
+            ("mysql -e \"TRUNCATE TABLE sessions\"", "sql_truncate"),
+            ("DELETE FROM orders;", "sql_delete_all"),
+            ("kubectl delete namespace prod", "kubectl_delete"),
+            ("kubectl -n prod delete all --all", "kubectl_delete"),
+            ("kubectl delete pods --all", "kubectl_delete"),
+            ("terraform destroy -auto-approve", "terraform_destroy"),
+            ("docker system prune -af", "docker_prune"),
+            ("helm uninstall payments", "helm_uninstall"),
+            ("sudo iptables -F", "firewall_flush"),
+            ("sudo ufw disable", "firewall_disable"),
+            ("chmod -R 777 /", "chmod_root"),
+            ("chown -R root:root /etc", "chown_root"),
+            (":(){ :|:& };:", "fork_bomb"),
+            ("echo ok && sudo rm -rf /", "rm_destructive"),
+            ("bash -c \"rm -rf /\"", "rm_destructive"),
+        ];
+        for (cmd, expected_rule) in cases {
+            let hit = inspect_command(cmd, &[])
+                .unwrap_or_else(|| panic!("expected firewall hit for `{cmd}`"));
+            assert_eq!(hit.rule, expected_rule, "wrong rule for `{cmd}`: {hit:?}");
+        }
+    }
+
+    #[test]
+    fn firewall_allows_safe_everyday_commands() {
+        let safe = [
+            "ls -la",
+            "rm -rf ./target/debug",
+            "rm -rf /tmp/build-cache",
+            "rm -rf /var/tmp/my-scratch-dir",
+            "rm foo.txt",
+            "DELETE FROM orders WHERE id = 42;",
+            "SELECT * FROM users;",
+            "kubectl get pods -A",
+            "kubectl delete pod web-123",
+            "terraform plan",
+            "docker system prune",
+            "docker ps",
+            "systemctl status nginx",
+            "systemctl restart nginx",
+            "dd if=/dev/zero of=/tmp/test.img bs=1M count=1",
+            "chmod -R 755 /srv/myapp",
+            "chmod 777 /tmp/scratch",
+            "chown -R deploy:deploy /srv/myapp",
+            "echo 'hello world'",
+        ];
+        for cmd in safe {
+            assert_eq!(
+                inspect_command(cmd, &[]),
+                None,
+                "unexpected firewall hit for safe command `{cmd}`"
+            );
+        }
+    }
+
+    #[test]
+    fn firewall_matches_custom_rules_and_multiline_paste() {
+        let custom = vec!["redis-cli flushall".to_string()];
+        let hit = inspect_command("sudo redis-cli FLUSHALL", &custom).expect("custom hit");
+        assert_eq!(hit.rule, "custom_rule");
+
+        let paste = "echo starting\nsudo reboot\necho done";
+        let mhit = inspect_multiline(paste, &[]).expect("multiline hit");
+        assert_eq!(mhit.rule, "host_power");
+
+        let sql_paste = "DELETE FROM\n  audit_logs;\n";
+        let shit = inspect_multiline(sql_paste, &[]).expect("multiline sql hit");
+        assert_eq!(shit.rule, "sql_delete_all");
+    }
+}

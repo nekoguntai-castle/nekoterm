@@ -316,6 +316,100 @@ impl Root {
             .retain(|p, _| self.ws.pane(*p).is_some());
     }
 
+    /// Resolve the effective environment label and bookmark metadata for one [`PaneState`].
+    /// Shared by [`Self::pane_marking`] and [`Self::pane_env_label`] so tab marks and Prod Shield
+    /// never disagree. When `ps.is_edited(cx)` is true (retargeted via "Edit and retry"), the old
+    /// bookmark's `layers.env_label` and folder labels are ignored while any profile label still
+    /// applies.
+    fn resolve_pane_env_parts(
+        &self,
+        pane: PaneId,
+        ps: &PaneState,
+        cx: &gpui::App,
+    ) -> (
+        crate::sidebar::BookmarkEnv,
+        nekoterm_store::profiles::Resolved,
+        Arc<Vec<nekoterm_store::env_label::EnvLabel>>,
+    ) {
+        let sidebar = self.sidebar.read(cx);
+        let edited = ps.is_edited(cx);
+        let live = ps.live_bookmark_id(cx).and_then(|id| sidebar.env_of(id));
+        let mut last = self.last_env.borrow_mut();
+        if let Some(env) = &live {
+            crate::mark_cache::remember_last(&mut last, pane, ps.live_bookmark_id(cx), env);
+        }
+        let opened = if edited {
+            crate::sidebar::BookmarkEnv::default()
+        } else {
+            crate::sidebar::BookmarkEnv {
+                label: ps.layers.env_label.clone(),
+                color: ps.layers.tint.clone(),
+                folders: sidebar
+                    .folder_labels_of(ps.layers.group_id.as_deref())
+                    .unwrap_or_default(),
+                profile_label: None,
+                profile_tint: None,
+            }
+        };
+        let env = crate::mark_cache::env_for(
+            live,
+            crate::mark_cache::last_for(&last, &pane, ps.live_bookmark_id(cx)),
+            opened,
+        );
+        drop(last);
+
+        let profile = self.profile_for(&ps.layers);
+        let resolved = resolve(&self.settings, profile, &ps.layers.overrides);
+        let all = self.env_labels_cached();
+        (env, resolved, all)
+    }
+
+    /// Resolved environment classification for an arbitrary [`PaneState`] (workspace pane or
+    /// docked SFTP browser). For private panes, if a profile sets `ui.env_label = "production"`,
+    /// this still reports `Production` (fail-safe).
+    pub(super) fn pane_state_env_label(
+        &self,
+        pane: PaneId,
+        ps: &PaneState,
+        cx: &gpui::App,
+    ) -> crate::prod_shield::PaneEnv {
+        let (env, resolved, all) = self.resolve_pane_env_parts(pane, ps, cx);
+        let profile_label = resolved
+            .values
+            .extra
+            .get(nekoterm_store::env_label::PROFILE_KEY)
+            .and_then(|v| v.as_str());
+        let labelled =
+            crate::tab_mark::labelled_for(&all, env.label.as_deref(), &env.folders, profile_label);
+        match labelled {
+            crate::tab_mark::Labelled::Known(l) => crate::prod_shield::PaneEnv::from_label(Some(l)),
+            _ => crate::prod_shield::PaneEnv::NONE,
+        }
+    }
+
+    /// Resolved environment classification for a workspace pane (shared source of truth with
+    /// [`Self::pane_marking`]). Fail-safe for private panes whose profile sets Production.
+    pub(super) fn pane_env_label(
+        &self,
+        pane: PaneId,
+        cx: &gpui::App,
+    ) -> crate::prod_shield::PaneEnv {
+        let Some(ps) = self.ws.pane(pane) else {
+            return crate::prod_shield::PaneEnv::NONE;
+        };
+        self.pane_state_env_label(pane, ps, cx)
+    }
+
+    /// Public cross-window accessor for [`Self::pane_env_label`].
+    pub(crate) fn pane_env_public(
+        &self,
+        pane: PaneId,
+        cx: &gpui::App,
+    ) -> Option<crate::prod_shield::PaneEnv> {
+        let ps = self.ws.pane(pane)?;
+        Some(self.pane_state_env_label(pane, ps, cx))
+    }
+
     /// What a pane's mark is (`tab_mark`) and the colour that washes its tab: where the session came
     /// from, the environment label that applies (the bookmark's own, then its folders', then the
     /// profile's), the user's own colour for the bookmark and whether the tab is private. The
@@ -332,9 +426,9 @@ impl Root {
         let Some(ps) = self.ws.pane(pane) else {
             return (tab_mark::Mark::NONE, None);
         };
-        let sidebar = self.sidebar.read(cx);
-        let tree_gen = sidebar.tree_gen();
+        let tree_gen = self.sidebar.read(cx).tree_gen();
         let private = self.pane_is_private(pane);
+        let edited = ps.is_edited(cx);
         let kind: u8 = match (&ps.view, ps.live_bookmark_id(cx)) {
             (Pane::Local(_), _) => 0,
             (_, Some(_)) => 1,
@@ -345,6 +439,7 @@ impl Root {
                 && k.tree_gen == tree_gen
                 && k.kind == kind
                 && k.private == private
+                && k.edited == edited
                 && k.bookmark.as_deref() == ps.live_bookmark_id(cx)
                 && k.layers == ps.layers
         };
@@ -352,36 +447,12 @@ impl Root {
             return hit;
         }
 
-        let live = ps.live_bookmark_id(cx).and_then(|id| sidebar.env_of(id));
-        let mut last = self.last_env.borrow_mut();
-        if let Some(env) = &live {
-            crate::mark_cache::remember_last(&mut last, pane, ps.live_bookmark_id(cx), env);
-        }
-        let opened = crate::sidebar::BookmarkEnv {
-            label: ps.layers.env_label.clone(),
-            color: ps.layers.tint.clone(),
-            folders: sidebar
-                .folder_labels_of(ps.layers.group_id.as_deref())
-                .unwrap_or_default(),
-            profile_label: None,
-            profile_tint: None,
-        };
-        let env = crate::mark_cache::env_for(
-            live,
-            crate::mark_cache::last_for(&last, &pane, ps.live_bookmark_id(cx)),
-            opened,
-        );
-        drop(last);
-
-        // One resolve of the settings serves the profile's label and the tab's colour.
-        let profile = self.profile_for(&ps.layers);
-        let resolved = resolve(&self.settings, profile, &ps.layers.overrides);
+        let (env, resolved, all) = self.resolve_pane_env_parts(pane, ps, cx);
         let profile_label = resolved
             .values
             .extra
             .get(nekoterm_store::env_label::PROFILE_KEY)
             .and_then(|v| v.as_str());
-        let all = self.env_labels_cached();
         let labelled =
             tab_mark::labelled_for(&all, env.label.as_deref(), &env.folders, profile_label);
         let label = match labelled {
@@ -408,6 +479,7 @@ impl Root {
             tree_gen,
             kind,
             private,
+            edited,
             bookmark: ps.live_bookmark_id(cx).map(str::to_string),
             layers: ps.layers.clone(),
         };
@@ -602,6 +674,7 @@ pub(super) struct MarkKey {
     tree_gen: u64,
     kind: u8,
     private: bool,
+    edited: bool,
     bookmark: Option<String>,
     layers: Layers,
 }

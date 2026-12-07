@@ -450,6 +450,7 @@ impl SettingsDialog {
             quiet_period: false,
             alt: None,
             details: Vec::new(),
+            require_phrase: None,
             then: std::rc::Rc::new(move |_w, cx| {
                 let id = id.clone();
                 me.update(cx, |this, cx| this.env_remove(&id, cx));
