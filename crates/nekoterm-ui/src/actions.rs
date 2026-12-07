@@ -1128,13 +1128,13 @@ pub const KINDS: &[KindInfo] = &[
                 id: "focus_next_panel",
                 title: "Focus next panel",
                 args: &[("target", "next")],
-                defaults: &["alt-f6"],
+                defaults: &["ctrl-shift-f11"],
             },
             Preset {
                 id: "focus_prev_panel",
                 title: "Focus previous panel",
                 args: &[("target", "prev")],
-                defaults: &["alt-shift-f6"],
+                defaults: &["ctrl-shift-f12"],
             },
             Preset {
                 id: "focus_left_panel",
@@ -1158,7 +1158,7 @@ pub const KINDS: &[KindInfo] = &[
                 id: "focus_terminal",
                 title: "Focus active terminal",
                 args: &[("target", "terminal")],
-                defaults: &["ctrl-shift-f9"],
+                defaults: &["ctrl-shift-f10"],
             },
         ],
     },
@@ -1177,13 +1177,13 @@ pub const KINDS: &[KindInfo] = &[
                 id: "next_panel_tab",
                 title: "Next panel tab",
                 args: &[("direction", "next")],
-                defaults: &["alt-f7"],
+                defaults: &["ctrl-alt-shift-pagedown"],
             },
             Preset {
                 id: "prev_panel_tab",
                 title: "Previous panel tab",
                 args: &[("direction", "prev")],
-                defaults: &["alt-shift-f7"],
+                defaults: &["ctrl-alt-shift-pageup"],
             },
         ],
     },
@@ -2516,31 +2516,31 @@ const NEW_DEFAULTS: &[(Action, &str)] = &[
         Action::FocusPanel {
             target: PanelTarget::Next,
         },
-        "alt-f6",
+        "ctrl-shift-f11",
     ),
     (
         Action::FocusPanel {
             target: PanelTarget::Prev,
         },
-        "alt-shift-f6",
+        "ctrl-shift-f12",
     ),
     (
         Action::FocusPanel {
             target: PanelTarget::Terminal,
         },
-        "ctrl-shift-f9",
+        "ctrl-shift-f10",
     ),
     (
         Action::CyclePanelTab {
             direction: TabDirection::Next,
         },
-        "alt-f7",
+        "ctrl-alt-shift-pagedown",
     ),
     (
         Action::CyclePanelTab {
             direction: TabDirection::Prev,
         },
-        "alt-shift-f7",
+        "ctrl-alt-shift-pageup",
     ),
     #[cfg(target_os = "macos")]
     (Action::SwitchToTab { index: 1 }, "cmd-1"),
@@ -5450,5 +5450,58 @@ mod tests {
         #[cfg(not(target_os = "macos"))]
         assert_eq!(km.label(&Action::NewTab).as_deref(), Some("Ctrl+Shift+T"));
         assert_eq!(km.lookup(&chord("ctrl-alt-j")), None);
+    }
+
+    #[test]
+    fn panel_navigation_default_chords_are_wm_safe_and_avoid_reserved_chords() {
+        let km = Keymap::from_overrides(&BTreeMap::new());
+        let expected = [
+            (
+                Action::FocusPanel {
+                    target: PanelTarget::Next,
+                },
+                "ctrl-shift-f11",
+            ),
+            (
+                Action::FocusPanel {
+                    target: PanelTarget::Prev,
+                },
+                "ctrl-shift-f12",
+            ),
+            (
+                Action::FocusPanel {
+                    target: PanelTarget::Terminal,
+                },
+                "ctrl-shift-f10",
+            ),
+            (
+                Action::CyclePanelTab {
+                    direction: TabDirection::Next,
+                },
+                "ctrl-alt-shift-pagedown",
+            ),
+            (
+                Action::CyclePanelTab {
+                    direction: TabDirection::Prev,
+                },
+                "ctrl-alt-shift-pageup",
+            ),
+        ];
+        for (act, text) in expected {
+            let c = chord(text);
+            assert_eq!(chord_rules(&c), Ok(()), "{text}");
+            assert_eq!(terminal_use(&c), None, "{text}");
+            assert_eq!(km.lookup(&c), Some(act), "{text}");
+        }
+        // Reserved / WM-intercepted chords must remain unbound by panel navigation.
+        for avoided in [
+            "alt-f6",
+            "alt-shift-f6",
+            "alt-f7",
+            "alt-shift-f7",
+            "ctrl-shift-f9",
+        ] {
+            assert_eq!(km.lookup(&chord(avoided)), None, "{avoided}");
+        }
     }
 }

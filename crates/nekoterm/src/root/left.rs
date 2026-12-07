@@ -2906,7 +2906,25 @@ impl Root {
     /// Keep the Transfers view only while it is on screen: made when it first shows, dropped when
     /// the sides are collapsed, show something else, or fold its half to a bar (its store
     /// subscription goes with it; its chip and page stay in `history_view`).
-    pub(super) fn sync_transfers_panel(&mut self, cx: &mut Context<Self>) {
+    ///
+    /// Derives `transfers_folded` from the current `sides` and `DockPlan` (using `known` when
+    /// called from `render_side` with a freshly computed plan) so tab switches never observe a
+    /// stale render cache.
+    fn sync_transfers_panel_with(
+        &mut self,
+        known: Option<(Side, left_panel::DockPlan)>,
+        cx: &mut Context<Self>,
+    ) {
+        let plan = self.panel.sides.side_of(View::Transfers).and_then(|s| {
+            if let Some((ks, kp)) = known
+                && ks == s
+            {
+                Some(kp)
+            } else {
+                self.side_plan(s)
+            }
+        });
+        self.transfers_folded = left_panel::transfers_is_folded(self.panel.sides, plan);
         let need = self.panel.floats.holds(View::Transfers)
             || left_panel::transfers_panel_needed(
                 self.sidebar_visible,
@@ -2938,6 +2956,10 @@ impl Root {
             self.transfers_panel = None;
             self._transfers_panel_sub = None;
         }
+    }
+
+    pub(super) fn sync_transfers_panel(&mut self, cx: &mut Context<Self>) {
+        self.sync_transfers_panel_with(None, cx);
     }
 
     /// The History shortcut (the old Transfers one): the
@@ -4106,12 +4128,7 @@ impl Root {
             Vec::new()
         };
         // The Transfers view lives only while it is drawn (not folded to a bar).
-        if mode.shows_transfers() {
-            self.transfers_folded = mode.shows_files()
-                && other_slot == Some(Slot::Transfers)
-                && !plan.bookmarks.is_shown();
-        }
-        self.sync_transfers_panel(cx);
+        self.sync_transfers_panel_with(Some((side, plan)), cx);
 
         // While a rail icon is dragged: the quarters and middles of this side's views take a
         // drop; the tab rows do not (a tab let go on its own row is a click that moved a few
@@ -5494,12 +5511,12 @@ impl Root {
             || self.dock_owns_handle(h, cx)
     }
 
-    fn dock_nav_input(&self, cx: &gpui::App) -> left_panel::DockNavInput {
+    fn dock_nav_input(&self, window: &Window, cx: &gpui::App) -> left_panel::DockNavInput {
         left_panel::DockNavInput {
             sides: self.panel.sides,
             floats: self.panel.floats,
             sidebar_visible: self.sidebar_visible,
-            bottom_drawn: self.bottom_drawn,
+            bottom_drawn: self.bottom_drawn_height(window) > 0.0,
             left_plan: self.side_plan(Side::Left),
             bottom_plan: self.side_plan(Side::Bottom),
             right_plan: self.side_plan(Side::Right),
@@ -5657,15 +5674,22 @@ impl Root {
 
     fn focus_dock_side(&mut self, side: Side, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(mode) = self.panel.sides.get(side) {
+            if side == Side::Bottom && self.bottom_fit_height(window) <= 0.0 {
+                self.bottom_drawn = false;
+                return;
+            }
             if !self.sidebar_visible {
                 self.set_sidebar_visible(true, window, cx);
             }
-            if side == Side::Bottom && !self.bottom_drawn {
-                return;
+            if side == Side::Bottom {
+                self.bottom_drawn = self.bottom_drawn_height(window) > 0.0;
+                if !self.bottom_drawn {
+                    return;
+                }
             }
             self.ensure_local(window, cx);
             self.sync_transfers_panel(cx);
-            let mut views = left_panel::dock_views_on_side(&self.dock_nav_input(cx), side);
+            let mut views = left_panel::dock_views_on_side(&self.dock_nav_input(window, cx), side);
             if views.is_empty() {
                 // If every focusable view on this side is currently folded to `Part::Bar`,
                 // unfold the first non-floated focusable candidate and re-check.
@@ -5681,7 +5705,8 @@ impl Root {
                         View::Files => self.shown_remote_dock(cx).is_some(),
                     };
                     if can_focus && self.unfold_view_on_side(side, v, cx) {
-                        views = left_panel::dock_views_on_side(&self.dock_nav_input(cx), side);
+                        views =
+                            left_panel::dock_views_on_side(&self.dock_nav_input(window, cx), side);
                         if !views.is_empty() {
                             break;
                         }
@@ -5717,7 +5742,7 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.focus_state(window, cx).blocks_content() {
+        if self.focus_state(window, cx).pointer_blocks_panes() {
             return;
         }
         use crate::actions::PanelTarget;
@@ -5727,7 +5752,8 @@ impl Root {
                 self.sync_focus(window, cx);
             }
             PanelTarget::Next | PanelTarget::Prev => {
-                let order = left_panel::dock_focus_order(&self.dock_nav_input(cx));
+                self.bottom_drawn = self.bottom_drawn_height(window) > 0.0;
+                let order = left_panel::dock_focus_order(&self.dock_nav_input(window, cx));
                 let cur = self.current_dock_target(window, cx);
                 if let Some(next) =
                     left_panel::next_dock_target(&order, cur, target == PanelTarget::Next)
@@ -5747,7 +5773,7 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.focus_state(window, cx).blocks_content() {
+        if self.focus_state(window, cx).pointer_blocks_panes() {
             return;
         }
         let Some(left_panel::DockTarget::View(side, mut active_view)) =
@@ -5766,12 +5792,25 @@ impl Root {
             }
         }
         let forward = direction == crate::actions::TabDirection::Next;
-        let Some((_, next_view)) =
-            left_panel::cycle_place_tab(self.panel.sides, active_view, forward)
-        else {
+        let remote_ready = self.shown_remote_dock(cx).is_some();
+        let can_focus = |v: View| match v {
+            View::Bookmarks
+            | View::Recent
+            | View::QuickCommands
+            | View::Transfers
+            | View::LocalFiles => true,
+            View::Files => remote_ready,
+        };
+        let Some((_, next_view)) = left_panel::cycle_focusable_place_tab(
+            self.panel.sides,
+            active_view,
+            forward,
+            can_focus,
+        ) else {
             return;
         };
         self.tab_pick(next_view, window, cx);
+        self.ensure_local(window, cx);
         self.sync_transfers_panel(cx);
         if let Some(h) = self.dock_view_focus_handle(next_view, cx) {
             self.intent = Some(Intent::Dock(h));

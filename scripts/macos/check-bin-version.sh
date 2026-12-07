@@ -86,8 +86,8 @@ fi
 
 # 2. Static scan: refuse any build containing NEKOTERM_UPDATE_TEST_* strings.
 if [ "$SKIP_STATIC_SCAN" -eq 0 ]; then
-  if LC_ALL=C grep -a -q -e "NEKOTERM_UPDATE_TEST_" -e "NEKOTERM_FILES_RATE_LIMIT" -e "NEKOTERM_OFFER_SECONDS" -e "NEKOTERM_AUTOLOCK_SECONDS" -e "NEKOTERM_NO_SHELL_HINT" "$BIN"; then
-    echo "check-bin-version.sh: REFUSING to package $BIN: it contains test-hook names (NEKOTERM_UPDATE_TEST_*, NEKOTERM_FILES_RATE_LIMIT, NEKOTERM_OFFER_SECONDS, NEKOTERM_AUTOLOCK_SECONDS, NEKOTERM_NO_SHELL_HINT). Build without --features update-test-hooks or test-hooks." >&2
+  if LC_ALL=C grep -a -q -e "NEKOTERM_UPDATE_TEST_" -e "NEKOTERM_FILES_RATE_LIMIT" -e "NEKOTERM_OFFER_SECONDS" -e "NEKOTERM_AUTOLOCK_SECONDS" -e "NEKOTERM_NO_SHELL_HINT" -e "NEKOTERM_NO_WELCOME" "$BIN"; then
+    echo "check-bin-version.sh: REFUSING to package $BIN: it contains test-hook names (NEKOTERM_UPDATE_TEST_*, NEKOTERM_FILES_RATE_LIMIT, NEKOTERM_OFFER_SECONDS, NEKOTERM_AUTOLOCK_SECONDS, NEKOTERM_NO_SHELL_HINT, NEKOTERM_NO_WELCOME). Build without --features update-test-hooks or test-hooks." >&2
     exit 1
   fi
 fi

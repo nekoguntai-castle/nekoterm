@@ -15,7 +15,7 @@ use crate::update::restore::{TabKind, TabRecord};
 use crate::whats_new::WhatsNew;
 use gpui::{
     Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, ScrollHandle, Styled, Window, div, px,
+    ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -501,13 +501,16 @@ impl Render for NoticeView {
                 )));
             }
         }
-        div()
+        let mut root = div()
             .id("notice-view")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .size_full()
-            .bg(hsla(p.bg))
-            .child(col)
+            .bg(hsla(p.bg));
+        if matches!(self.kind, NoticeKind::Welcome) {
+            root = root.overflow_y_scroll();
+        }
+        root.child(col)
     }
 }
 
