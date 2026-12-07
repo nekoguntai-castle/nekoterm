@@ -239,6 +239,8 @@ pub struct BarState {
     pub preview: bool,
     /// Quick-Preview pane is currently open.
     pub preview_open: bool,
+    /// Clicking TogglePreview will close Quick-Preview (rather than switching to another file).
+    pub preview_will_close: bool,
 }
 
 /// A command of the toolbar (or its "..." menu), for the browser it acts on.
@@ -380,6 +382,7 @@ enum Msg {
         what: &'static str,
         result: Result<(), SftpError>,
         select: Option<Vec<u8>>,
+        affected_path: Option<RemotePath>,
     },
     DeleteDone {
         id: u64,
@@ -460,6 +463,7 @@ impl Drop for SyncOpsRun {
 struct DeleteRun {
     id: u64,
     folder: OpFolder,
+    paths: Vec<RemotePath>,
     counts: Arc<ops::DeleteCounts>,
     label: String,
     _task: AbortOnDrop,
@@ -1121,6 +1125,7 @@ impl FilesView {
         );
         let preview_open = self.preview.is_open();
         let preview = preview_open || (connected && self.previewable_target(None).is_some());
+        let preview_will_close = self.preview_button_closes();
         BarState {
             up: self.cwd.parent().is_some(),
             refresh: connected,
@@ -1138,6 +1143,7 @@ impl FilesView {
             pin_private,
             preview,
             preview_open,
+            preview_will_close,
         }
     }
 
@@ -1636,6 +1642,19 @@ impl FilesView {
         )
     }
 
+    /// Close any open Quick-Preview and release all retired GPU image textures on `window`.
+    pub fn drop_gpu_images(&mut self, window: &mut Window) {
+        self.preview.close();
+        self.preview.drain_retired_images(window);
+    }
+
+    /// Close any open Quick-Preview and return all retired GPU image textures for deferred
+    /// window cleanup when this view is dropped without a `Window` reference.
+    pub fn take_gpu_images(&mut self) -> Vec<Arc<gpui::RenderImage>> {
+        self.preview.close();
+        self.preview.take_retired_images()
+    }
+
     /// Cancel every transfer, sync-ops task, and edit session and wait (at most `bound`) for
     /// cancelled work and the engine to remove partial/temporary files before closing `self.slot`.
     pub fn shutdown(&mut self, bound: Duration) -> oneshot::Receiver<bool> {
@@ -1824,11 +1843,17 @@ impl FilesView {
                 what,
                 result,
                 select,
+                affected_path,
             } => {
                 // The result may come after the user went to another folder: it then says so and
                 // leaves the folder shown, its selection and its listing alone.
                 let here = folder.is_shown(&self.cwd, self.nav_epoch);
                 let place = path_text(folder.dir.as_bytes());
+                if result.is_ok()
+                    && let Some(path) = affected_path
+                {
+                    self.preview.close_if_path_matches(&path);
+                }
                 match result {
                     Ok(()) if here => {
                         self.say(format!("{what}: done."), false);
@@ -1853,6 +1878,9 @@ impl FilesView {
                 let Some(run) = self.delete.take() else {
                     return;
                 };
+                if run.counts.removed() > 0 || result.is_ok() {
+                    self.preview.close_if_any_path_matches(&run.paths);
+                }
                 let text = ops::delete_summary(
                     run.counts.removed(),
                     run.counts.failed(),
@@ -2224,6 +2252,11 @@ impl FilesView {
         }
         self.pending_cwd = None;
         self.sel.prune(&self.listing);
+        let listing = &self.listing;
+        self.preview
+            .close_if_missing_in_dir(&self.cwd, listing.capped, listing.stopped, |raw| {
+                listing.contains_raw(raw)
+            });
         // For the end-to-end scripts: the text a name that is not plain is drawn as.
         if crate::stats::enabled() {
             for r in (0..self.listing.len()).take(2_000) {
@@ -2842,6 +2875,7 @@ impl FilesView {
             folder,
             "Create folder",
             Some(name.into_bytes()),
+            None,
             cx,
             move |c| async move { c.mkdir(path, None).await },
         );
@@ -2893,10 +2927,12 @@ impl FilesView {
         }
         // The item may have vanished since the dialog opened: the server says so.
         let (a, b) = (folder.dir.join(&from), folder.dir.join(to.as_bytes()));
+        let old_path = a.clone();
         self.run_op(
             folder,
             "Rename",
             Some(to.into_bytes()),
+            Some(old_path),
             cx,
             move |c| async move { c.rename(a, b, false).await },
         );
@@ -2907,6 +2943,7 @@ impl FilesView {
         folder: OpFolder,
         what: &'static str,
         select: Option<Vec<u8>>,
+        affected_path: Option<RemotePath>,
         cx: &mut Context<Self>,
         f: impl FnOnce(SftpClient) -> Fut + Send + 'static,
     ) where
@@ -2924,6 +2961,7 @@ impl FilesView {
                 what,
                 result,
                 select,
+                affected_path,
             });
         });
     }
@@ -3043,6 +3081,7 @@ impl FilesView {
             .iter()
             .map(|(name, kind)| (folder.dir.join(name), *kind))
             .collect();
+        let run_paths: Vec<RemotePath> = paths.iter().map(|(p, _)| p.clone()).collect();
         let (c2, tx) = (counts.clone(), self.tx.clone());
         let task = runtime::spawn(async move {
             let mut result = Ok(());
@@ -3061,6 +3100,7 @@ impl FilesView {
                 self.delete = Some(DeleteRun {
                     id,
                     folder,
+                    paths: run_paths,
                     counts,
                     label: format!("{n} item{}", plural(n as u64)),
                     _task: AbortOnDrop(h),
@@ -3207,6 +3247,21 @@ impl FilesView {
         let row = self.sel.target_row(&self.listing, target)?;
         let entry = self.listing.at(row)?;
         matches!(entry.kind, FileType::File | FileType::Symlink).then(|| entry.clone())
+    }
+
+    /// True when Quick-Preview is open and clicking TogglePreview will close it (rather than
+    /// switching to a newly selected file).
+    fn preview_button_closes(&self) -> bool {
+        let Some(active) = self.preview.active() else {
+            return false;
+        };
+        if self.link == Link::Up
+            && let Some(entry) = self.previewable_target(None)
+            && self.cwd.join(&entry.raw) != active.path
+        {
+            return false;
+        }
+        true
     }
 
     /// Toggle Quick-Preview for the currently selected file or symlink.
@@ -3992,9 +4047,14 @@ impl FilesView {
 
     fn apply_chmod(&mut self, folder: OpFolder, raw: Vec<u8>, mode: u32, cx: &mut Context<Self>) {
         let path = folder.dir.join(&raw);
-        self.run_op(folder, "Permissions", Some(raw), cx, move |c| async move {
-            c.set_permissions(path, mode).await
-        });
+        self.run_op(
+            folder,
+            "Permissions",
+            Some(raw),
+            None,
+            cx,
+            move |c| async move { c.set_permissions(path, mode).await },
+        );
     }
 
     // ------------------------------------------------------------ local editor
@@ -6751,6 +6811,7 @@ impl Render for FilesView {
             .child(div().flex_1().min_w(px(140.0)).child(path_or_crumbs));
 
         let preview_open = self.preview.is_open();
+        let preview_will_close = self.preview_button_closes();
         let can_preview = preview_open || (connected && self.previewable_target(None).is_some());
         let actions = div()
             .flex()
@@ -6763,7 +6824,7 @@ impl Render for FilesView {
             .flex_none()
             .child(self.small_button(
                 "files-preview",
-                if preview_open {
+                if preview_will_close {
                     "Hide preview"
                 } else {
                     "Preview"

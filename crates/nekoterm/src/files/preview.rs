@@ -17,7 +17,7 @@ use gpui::{
 };
 use nekoterm_core::ssh::sftp::{
     FileType, MAX_TEXT_PREVIEW_BYTES, PreviewReadOptions, RasterImageFormat, RemotePath,
-    SftpClient, read_preview,
+    SftpClient, SftpError, read_preview,
 };
 use std::rc::Rc;
 use std::sync::Arc;
@@ -359,11 +359,66 @@ impl PreviewState {
         true
     }
 
+    /// Close Quick-Preview if its active path matches `path` (e.g. after rename or delete).
+    pub fn close_if_path_matches(&mut self, path: &RemotePath) -> bool {
+        if self.active.as_ref().is_some_and(|a| a.path == *path) {
+            self.close()
+        } else {
+            false
+        }
+    }
+
+    /// Close Quick-Preview if its active path matches any path in `paths` (e.g. batch delete).
+    pub fn close_if_any_path_matches(&mut self, paths: &[RemotePath]) -> bool {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|a| paths.contains(&a.path))
+        {
+            self.close()
+        } else {
+            false
+        }
+    }
+
+    /// Close Quick-Preview if it belongs to `cwd` and is absent from a complete (non-capped,
+    /// non-stopped) directory refresh.
+    pub fn close_if_missing_in_dir(
+        &mut self,
+        cwd: &RemotePath,
+        capped: bool,
+        stopped: bool,
+        contains: impl FnOnce(&[u8]) -> bool,
+    ) -> bool {
+        if capped || stopped {
+            return false;
+        }
+        let missing = self
+            .active
+            .as_ref()
+            .is_some_and(|a| a.dir == *cwd && !contains(&a.raw_name));
+        if missing { self.close() } else { false }
+    }
+
     /// Drain retired GPU textures on the UI thread during `render`.
     pub fn drain_retired_images(&mut self, window: &mut Window) {
         for img in self.retired_images.drain(..) {
             let _ = window.drop_image(img);
         }
+    }
+
+    /// Take all retired GPU textures so a parent view can drop them on its next render when no
+    /// `Window` is available at teardown time.
+    pub fn take_retired_images(&mut self) -> Vec<Arc<RenderImage>> {
+        std::mem::take(&mut self.retired_images)
+    }
+}
+
+/// User-facing preview error message, preserving explicit preview timeout wording.
+pub(crate) fn preview_error_message(err: &SftpError) -> String {
+    match err {
+        SftpError::Timeout { op: "preview" } => "Preview timed out after 10 seconds.".to_string(),
+        other => super::board::plain_error(other),
     }
 }
 
@@ -376,7 +431,7 @@ pub async fn fetch_and_prepare(
 ) -> PreviewContent {
     let fetch = match read_preview(&client, &path, PreviewReadOptions::default()).await {
         Ok(f) => f,
-        Err(e) => return PreviewContent::Error(super::board::plain_error(&e)),
+        Err(e) => return PreviewContent::Error(preview_error_message(&e)),
     };
     match tokio::task::spawn_blocking(move || prepare_classified(&display_name, fetch)).await {
         Ok(content) => content,
@@ -737,7 +792,7 @@ pub fn render_preview_pane(
                         .flex_1()
                         .min_h(px(0.0))
                         .child(virtual_list(
-                            "files-preview-hex",
+                            "files-preview-hex-list",
                             tp.hex_lines.len(),
                             preview.scroll(),
                             p,
@@ -772,7 +827,7 @@ pub fn render_preview_pane(
                     .flex_1()
                     .min_h(px(0.0))
                     .child(virtual_list(
-                        "files-preview-hex",
+                        "files-preview-hex-list",
                         bp.hex_lines.len(),
                         preview.scroll(),
                         p,
@@ -800,8 +855,9 @@ pub fn render_preview_pane(
             .border_color(hsla(p.border));
     } else if compact {
         pane = pane
-            .h(px(220.0))
-            .flex_none()
+            .flex_1()
+            .min_h(px(120.0))
+            .max_h(px(260.0))
             .border_t_1()
             .border_color(hsla(p.border));
     } else {
@@ -1314,5 +1370,87 @@ mod tests {
             truncation_banner_text(MAX_TEXT_PREVIEW_BYTES, Some(1_048_576))
                 .starts_with("Showing first 256 KiB of ")
         );
+    }
+
+    #[test]
+    fn preview_closes_on_matching_delete_rename_or_missing_after_refresh() {
+        let mut st = PreviewState::new();
+        let dir = RemotePath::from("/srv");
+        let path = RemotePath::from("/srv/secret.txt");
+        st.begin_load(
+            dir.clone(),
+            path.clone(),
+            b"secret.txt".to_vec(),
+            FileType::File,
+            "secret.txt".into(),
+            1,
+            1,
+        );
+
+        // Unrelated rename/delete leaves preview open.
+        assert!(!st.close_if_path_matches(&RemotePath::from("/srv/other.txt")));
+        assert!(!st.close_if_any_path_matches(&[RemotePath::from("/srv/other.txt")]));
+        assert!(st.is_open());
+
+        // Matching rename closes preview immediately.
+        assert!(st.close_if_path_matches(&path));
+        assert!(!st.is_open());
+
+        // Matching batch delete closes preview immediately and retires any GPU image.
+        let seq = st.begin_load(
+            dir.clone(),
+            path.clone(),
+            b"secret.txt".to_vec(),
+            FileType::File,
+            "secret.txt".into(),
+            1,
+            1,
+        );
+        st.accept_result(
+            seq,
+            1,
+            1,
+            1,
+            1,
+            PreviewContent::Image {
+                format: RasterImageFormat::Png,
+                image: dummy_image(),
+                source_size: (2, 2),
+                total_size: 16,
+                downscaled: false,
+                is_symlink: false,
+            },
+        );
+        assert!(st.close_if_any_path_matches(&[RemotePath::from("/srv/a.txt"), path.clone(),]));
+        assert!(!st.is_open());
+        assert_eq!(st.take_retired_images().len(), 1);
+
+        // Refresh reconciliation: capped or stopped listings never evict an open preview,
+        // while a complete refresh where the file vanished closes it.
+        st.begin_load(
+            dir.clone(),
+            path,
+            b"secret.txt".to_vec(),
+            FileType::File,
+            "secret.txt".into(),
+            1,
+            1,
+        );
+        assert!(!st.close_if_missing_in_dir(&dir, true, false, |_| false));
+        assert!(!st.close_if_missing_in_dir(&dir, false, true, |_| false));
+        assert!(!st.close_if_missing_in_dir(&dir, false, false, |n| n == b"secret.txt"));
+        assert!(st.is_open());
+        assert!(st.close_if_missing_in_dir(&dir, false, false, |_| false));
+        assert!(!st.is_open());
+    }
+
+    #[test]
+    fn preview_timeout_error_message_names_ten_second_timeout() {
+        assert_eq!(
+            preview_error_message(&SftpError::Timeout { op: "preview" }),
+            "Preview timed out after 10 seconds."
+        );
+        let other = preview_error_message(&SftpError::Timeout { op: "read" });
+        assert_ne!(other, "Preview timed out after 10 seconds.");
     }
 }

@@ -168,10 +168,7 @@ async fn read_preview_inner(
         }
         FileType::Unknown => {
             let target = client.stat(path).await?;
-            if matches!(
-                target.file_type(),
-                FileType::Dir | FileType::Other | FileType::Symlink
-            ) {
+            if target.file_type() != FileType::File {
                 return Ok(PreviewFetch::NotRegular {
                     file_type: target.file_type(),
                     is_symlink: false,
@@ -195,10 +192,7 @@ async fn read_open_file(
 ) -> Result<PreviewFetch, SftpError> {
     // TOCTOU re-check on the open handle.
     let fstat = file.fstat().await?;
-    if matches!(
-        fstat.file_type(),
-        FileType::Dir | FileType::Symlink | FileType::Other
-    ) {
+    if fstat.file_type() != FileType::File {
         return Ok(PreviewFetch::NotRegular {
             file_type: fstat.file_type(),
             is_symlink,
@@ -809,6 +803,67 @@ mod tests {
             fetch,
             PreviewFetch::NotRegular {
                 file_type: FileType::Other,
+                is_symlink: false,
+            }
+        );
+        assert_eq!(counters.opens.load(Ordering::SeqCst), 1);
+        assert_eq!(counters.reads.load(Ordering::SeqCst), 0);
+        assert_eq!(counters.closes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn unknown_file_type_is_refused_before_open_and_in_fstat() {
+        // lstat + stat both omit permissions -> FileType::Unknown refused before FXP_OPEN.
+        let unknown = Attrs {
+            size: Some(12),
+            permissions: None,
+            ..Attrs::default()
+        };
+        let (client, counters) = spawn_mock_sftp(MockFile {
+            lstat: unknown.clone(),
+            stat: unknown.clone(),
+            fstat: unknown.clone(),
+            data: b"should-not-read".to_vec(),
+            read_delay: None,
+        })
+        .await;
+        let fetch = read_preview(
+            &client,
+            &RemotePath::from("/tmp/unknown"),
+            PreviewReadOptions::default(),
+        )
+        .await
+        .expect("unknown refused");
+        assert_eq!(
+            fetch,
+            PreviewFetch::NotRegular {
+                file_type: FileType::Unknown,
+                is_symlink: false,
+            }
+        );
+        assert_eq!(counters.opens.load(Ordering::SeqCst), 0);
+
+        // lstat says regular file, fstat omits permissions -> closed immediately without reading.
+        let reg = regular_attrs(Some(12));
+        let (client, counters) = spawn_mock_sftp(MockFile {
+            lstat: reg.clone(),
+            stat: reg,
+            fstat: unknown,
+            data: b"should-not-read".to_vec(),
+            read_delay: None,
+        })
+        .await;
+        let fetch = read_preview(
+            &client,
+            &RemotePath::from("/tmp/fstat-unknown"),
+            PreviewReadOptions::default(),
+        )
+        .await
+        .expect("fstat unknown refused");
+        assert_eq!(
+            fetch,
+            PreviewFetch::NotRegular {
+                file_type: FileType::Unknown,
                 is_symlink: false,
             }
         );
