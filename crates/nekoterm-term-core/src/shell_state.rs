@@ -351,6 +351,11 @@ impl ShellState {
         self.marks.last_started_seq()
     }
 
+    /// Strictly monotonic sequence number of the last orphan D mark (`0` if none yet).
+    pub fn last_orphan_end_seq(&self) -> u64 {
+        self.marks.last_orphan_end_seq()
+    }
+
     /// Extract the sanitized command string recorded for `command_seq`, if still present.
     pub fn command_for_seq(&self, command_seq: u64) -> Option<String> {
         self.marks

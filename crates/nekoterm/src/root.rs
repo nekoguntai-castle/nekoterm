@@ -2873,7 +2873,7 @@ impl Root {
             Pane::Local(view) => {
                 cx.subscribe_in(view, window, move |this, _v, ev, window, cx| match ev {
                     ViewEvent::TitleChanged => this.pane_title_changed(id, window, cx),
-                    ViewEvent::Typed(t) => this.typed_in(id, t, cx),
+                    ViewEvent::Typed(t) => this.typed_in(id, t, window, cx),
                     ViewEvent::ContextMenu(r) => this.open_term_menu(id, r.clone(), window, cx),
                     ViewEvent::OpenLink(u) => this.confirm_open_link(u.clone(), window, cx),
                     ViewEvent::Bell => {}
@@ -2888,8 +2888,15 @@ impl Root {
                     // when it was the last); anything else keeps it with a status line.
                     ViewEvent::Ended(end) if end.is_clean() => this.close_pane(id, window, cx),
                     ViewEvent::Ended(_) => {
-                        crate::window_hub::fleet_pane_ended(Some(this.window_id), id, false, cx);
+                        let was_private = this.ws.pane(id).is_some_and(|p| p.private);
+                        crate::window_hub::fleet_pane_ended(
+                            Some(this.window_id),
+                            id,
+                            was_private,
+                            cx,
+                        );
                         this.broadcast_reconcile(true, cx);
+                        this.apply_sizes(window, cx);
                     }
                     ViewEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
                     ViewEvent::TriggerAlert(n) => this.trigger_alert(n.clone(), cx),
@@ -2935,7 +2942,7 @@ impl Root {
                     ViewEvent::FleetMark {
                         session_token,
                         event,
-                    } => this.on_fleet_mark(id, *session_token, event.clone(), cx),
+                    } => this.on_fleet_mark(id, *session_token, event.clone(), window, cx),
                 })
             }
             Pane::Ssh(view) => {
@@ -2948,7 +2955,7 @@ impl Root {
                     SshEvent::SeparateConnection => {
                         this.separate_connection_question(id, window, cx)
                     }
-                    SshEvent::Typed(t) => this.typed_in(id, t, cx),
+                    SshEvent::Typed(t) => this.typed_in(id, t, window, cx),
                     SshEvent::ContextMenu(r) => this.open_term_menu(id, r.clone(), window, cx),
                     SshEvent::OpenLink(u) => this.confirm_open_link(u.clone(), window, cx),
                     SshEvent::Bell => {}
@@ -3092,14 +3099,25 @@ impl Root {
                     SshEvent::FleetMark {
                         session_token,
                         event,
-                    } => this.on_fleet_mark(id, *session_token, event.clone(), cx),
+                    } => this.on_fleet_mark(id, *session_token, event.clone(), window, cx),
+                    SshEvent::Disconnected => {
+                        let was_private = this.ws.pane(id).is_some_and(|p| p.private);
+                        crate::window_hub::fleet_pane_ended(
+                            Some(this.window_id),
+                            id,
+                            was_private,
+                            cx,
+                        );
+                        this.broadcast_reconcile(true, cx);
+                        this.apply_sizes(window, cx);
+                    }
                 })
             }
             Pane::Stream(view) => {
                 let ht = history_target.cloned();
                 cx.subscribe_in(view, window, move |this, v, ev, window, cx| match ev {
                     StreamEvent::TitleChanged => this.pane_title_changed(id, window, cx),
-                    StreamEvent::Typed(t) => this.typed_in(id, t, cx),
+                    StreamEvent::Typed(t) => this.typed_in(id, t, window, cx),
                     StreamEvent::ContextMenu(r) => this.open_term_menu(id, r.clone(), window, cx),
                     StreamEvent::OpenLink(u) => this.confirm_open_link(u.clone(), window, cx),
                     StreamEvent::Bell => {}
@@ -3189,7 +3207,18 @@ impl Root {
                     StreamEvent::FleetMark {
                         session_token,
                         event,
-                    } => this.on_fleet_mark(id, *session_token, event.clone(), cx),
+                    } => this.on_fleet_mark(id, *session_token, event.clone(), window, cx),
+                    StreamEvent::Disconnected => {
+                        let was_private = this.ws.pane(id).is_some_and(|p| p.private);
+                        crate::window_hub::fleet_pane_ended(
+                            Some(this.window_id),
+                            id,
+                            was_private,
+                            cx,
+                        );
+                        this.broadcast_reconcile(true, cx);
+                        this.apply_sizes(window, cx);
+                    }
                 })
             }
             Pane::RemoteDesktop(view) => {
@@ -6029,6 +6058,15 @@ impl Root {
         self.focus_pane(id, window, cx)
     }
 
+    pub(crate) fn apply_sizes_public(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_sizes(window, cx);
+    }
+
+    pub(crate) fn on_fleet_state_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_sizes(window, cx);
+        cx.notify();
+    }
+
     /// Build a [`crate::ui::fleet_diff::PaneInit`] and any buffered replay marks for a local pane.
     pub(crate) fn fleet_pane_init_public(
         &self,
@@ -6039,7 +6077,7 @@ impl Root {
         crate::ui::fleet_diff::PaneInit,
         Vec<(u64, crate::ui::fleet_diff::FleetMarkEvent)>,
     )> {
-        self.fleet_pane_init_with_override(pane_id, None, multiline, cx)
+        self.fleet_pane_init_with_override(pane_id, None, multiline, true, cx)
     }
 
     fn fleet_pane_init_with_override(
@@ -6047,6 +6085,7 @@ impl Root {
         pane_id: PaneId,
         pre_override: Option<&crate::view::PreSubmitSnapshot>,
         multiline: bool,
+        collect_replay: bool,
         cx: &mut gpui::App,
     ) -> Option<(
         crate::ui::fleet_diff::PaneInit,
@@ -6062,7 +6101,11 @@ impl Root {
         let host_token = if ps.private {
             None
         } else {
-            extract_host_token(&label)
+            match &ps.view {
+                Pane::Local(_) | Pane::RemoteDesktop(_) | Pane::Notice(_) => None,
+                Pane::Ssh(v) => extract_host_token(v.read(cx).current_destination().parts().0),
+                Pane::Stream(v) => extract_host_token(&v.read(cx).current_label()),
+            }
         };
         let env_badge = if ps.private {
             Some("PRIVATE".to_string())
@@ -6078,7 +6121,11 @@ impl Root {
                 target_seq: next_seq,
             }
         };
-        let replay = tv.update(cx, |v, _| v.take_replay_fleet_marks());
+        let replay = if collect_replay {
+            tv.update(cx, |v, _| v.take_replay_fleet_marks())
+        } else {
+            Vec::new()
+        };
         let init = crate::ui::fleet_diff::PaneInit {
             pane_id,
             label,
@@ -6087,6 +6134,7 @@ impl Root {
             is_private: ps.private,
             session_token: snap.session_token,
             mode,
+            target_orphan_seq: snap.orphan_end_seq.saturating_add(1),
             has_integration: snap.integration_seen,
             hidden_at_submit: snap.hidden,
         };
@@ -6098,6 +6146,7 @@ impl Root {
         pane_id: PaneId,
         session_token: u64,
         event: crate::ui::fleet_diff::FleetMarkEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let (changed, still_needs_capture) = crate::window_hub::fleet_apply_mark(
@@ -6114,6 +6163,7 @@ impl Root {
             tv.update(cx, |v, _| v.set_fleet_capture_armed(false));
         }
         if changed {
+            self.apply_sizes(window, cx);
             cx.notify();
         }
     }
@@ -6135,8 +6185,10 @@ impl Root {
         let mut local_inits = std::collections::HashMap::new();
         for &pid in all_panes {
             let pre_ovr = src.and_then(|(s_id, ovr)| (s_id == pid).then_some(ovr).flatten());
+            // Local replay marks are collected once in `commit_fleet_round` right after PTY writes
+            // so we never double-clone them.
             if let Some((mut init, replay)) =
-                self.fleet_pane_init_with_override(pid, pre_ovr, multiline, cx)
+                self.fleet_pane_init_with_override(pid, pre_ovr, multiline, false, cx)
             {
                 if force_hidden {
                     init.hidden_at_submit = true;
@@ -6159,7 +6211,7 @@ impl Root {
         collected
     }
 
-    /// Open a Fleet Diff round from pre-snapshotted pane inits and refresh any freshly arrived
+    /// Open a Fleet Diff round from pre-snapshotted pane inits and collect freshly arrived
     /// buffered marks from local panes (for fast local shells).
     pub(super) fn commit_fleet_round(
         &mut self,
@@ -6170,6 +6222,7 @@ impl Root {
             crate::ui::fleet_diff::PaneInit,
             Vec<(u64, crate::ui::fleet_diff::FleetMarkEvent)>,
         )>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if panes_with_replay.len() < 2 {
@@ -6178,8 +6231,7 @@ impl Root {
         // Pull any marks that arrived on local panes right after writing to their PTYs.
         for (init, replay) in &mut panes_with_replay {
             if let Some(tv) = self.ws.pane(init.pane_id).and_then(|p| p.view.terminal(cx)) {
-                let extra = tv.update(cx, |v, _| v.take_replay_fleet_marks());
-                replay.extend(extra);
+                *replay = tv.update(cx, |v, _| v.take_replay_fleet_marks());
             }
         }
         let started_ms = crate::stats::now_ns() / 1_000_000;
@@ -6192,6 +6244,7 @@ impl Root {
             panes_with_replay,
             cx,
         );
+        self.apply_sizes(window, cx);
         cx.notify();
     }
 
@@ -7024,9 +7077,10 @@ impl Root {
         &mut self,
         src: PaneId,
         typed: &crate::view::Typed,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.typed_in(src, typed, cx);
+        self.typed_in(src, typed, window, cx);
     }
 
     #[cfg(all(test, not(windows)))]
@@ -9840,6 +9894,11 @@ impl Root {
             FleetDiffPanelEvent::OpenShellSetup => {
                 self.open_dialog(DialogKind::ShellSetup, window, cx);
             }
+            FleetDiffPanelEvent::StateChanged => {
+                self.derive_broadcast_flags(cx);
+                self.apply_sizes(window, cx);
+                cx.notify();
+            }
             FleetDiffPanelEvent::Toast(level, msg) => self.toast(level, msg, cx),
         }
     }
@@ -11291,7 +11350,13 @@ impl Root {
 
     /// The pane `src` sent what the user typed; under broadcast the other receivers get it too,
     /// each encoding it with its own terminal modes.
-    fn typed_in(&mut self, src: PaneId, typed: &crate::view::Typed, cx: &mut Context<Self>) {
+    fn typed_in(
+        &mut self,
+        src: PaneId,
+        typed: &crate::view::Typed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let bc = self.effective_broadcast(cx);
         let Some(scope) = bc.scope() else {
             return;
@@ -11318,7 +11383,10 @@ impl Root {
                 let mut round_panes = Vec::with_capacity(1 + receivers.len());
                 round_panes.push(src);
                 round_panes.extend_from_slice(&receivers);
-                let hint = if typed.hidden() {
+                let src_hidden =
+                    should_redact_broadcast_submit(typed.hidden(), pre_submit.as_ref());
+                let src_private = self.ws.pane(src).is_some_and(|p| p.private);
+                let hint = if src_hidden || src_private {
                     String::new()
                 } else {
                     pre_submit
@@ -11330,7 +11398,7 @@ impl Root {
                     Some((src, pre_submit.as_ref())),
                     &round_panes,
                     false,
-                    typed.hidden(),
+                    src_hidden,
                     cx,
                 );
                 Some((hint, snap))
@@ -11349,7 +11417,7 @@ impl Root {
             crate::window_hub::deliver_typed_to_panes(Some(self.window_id), &remote, typed, cx);
         }
         if let Some((hint, snap)) = fleet_submit {
-            self.commit_fleet_round(src, scope, &hint, snap, cx);
+            self.commit_fleet_round(src, scope, &hint, snap, window, cx);
         }
     }
 
@@ -11435,12 +11503,12 @@ impl Root {
                     alt: None,
                     details,
                     require_phrase: None,
-                    then: std::rc::Rc::new(move |_window, cx| {
+                    then: std::rc::Rc::new(move |window, cx| {
                         let answer = answer.clone();
                         let go = go.clone();
                         let was_hidden = was_hidden.clone();
                         this.update(cx, |r, cx| {
-                            r.finish_paste(&answer, &go, &was_hidden, cx);
+                            r.finish_paste(&answer, &go, &was_hidden, window, cx);
                         });
                     }),
                 };
@@ -11452,7 +11520,7 @@ impl Root {
         let crate::paste_confirm::Plan::Ask { preview } =
             crate::paste_confirm::plan(&text, hidden, setting_on, go.len())
         else {
-            self.paste_into(&go, &text, cx);
+            self.paste_into(&go, &text, window, cx);
             return;
         };
         let (lines, bytes, panes) = (crate::paste_confirm::lines(&text), text.len(), go.len());
@@ -11473,12 +11541,12 @@ impl Root {
             preview_text: preview.then(|| text.clone()),
             password: !preview,
             offer_dont_ask: panes == 1 && preview,
-            then: std::rc::Rc::new(move |dont_ask, _window, cx| {
+            then: std::rc::Rc::new(move |dont_ask, window, cx| {
                 this.update(cx, |r, cx| {
                     if dont_ask {
                         r.turn_off_paste_question(cx);
                     }
-                    r.finish_paste(&answer, &go, &was_hidden, cx)
+                    r.finish_paste(&answer, &go, &was_hidden, window, cx)
                 })
             }),
         };
@@ -11535,6 +11603,7 @@ impl Root {
         text: &str,
         planned: &[PaneId],
         was_hidden: &[PaneId],
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.broadcast_reconcile(true, cx);
@@ -11583,7 +11652,7 @@ impl Root {
         if go.is_empty() {
             return;
         }
-        let done = self.paste_into(&go, text, cx);
+        let done = self.paste_into(&go, text, window, cx);
         if done == 0 {
             self.toast(
                 ToastLevel::Info,
@@ -11603,7 +11672,13 @@ impl Root {
     }
 
     /// Paste into each pane that can take it (across windows if needed); how many did.
-    fn paste_into(&mut self, panes: &[PaneId], text: &str, cx: &mut Context<Self>) -> usize {
+    fn paste_into(
+        &mut self,
+        panes: &[PaneId],
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
         let fleet_submit = if panes.len() >= 2
             && text.contains(['\r', '\n'])
             && let Some(scope) = self.effective_broadcast(cx).scope()
@@ -11614,8 +11689,9 @@ impl Root {
                 .filter(|id| panes.contains(id))
                 .unwrap_or(panes[0]);
             let any_hidden = panes.iter().any(|id| self.pane_input_hidden(*id, cx));
+            let src_private = self.ws.pane(src).is_some_and(|p| p.private);
             let snap = self.snapshot_fleet_panes(None, panes, true, any_hidden, cx);
-            let hint = if any_hidden { "" } else { text };
+            let hint = if any_hidden || src_private { "" } else { text };
             Some((src, scope, hint.to_string(), snap))
         } else {
             None
@@ -11637,7 +11713,7 @@ impl Root {
         if done >= 2
             && let Some((src, scope, hint, snap)) = fleet_submit
         {
-            self.commit_fleet_round(src, scope, &hint, snap, cx);
+            self.commit_fleet_round(src, scope, &hint, snap, window, cx);
         }
         done
     }
@@ -11653,7 +11729,7 @@ impl Root {
         let is_stopping = cur.scope() == Some(scope)
             && (scope == broadcast::Scope::All || origin == Some(self.window_id));
         if is_stopping {
-            self.finish_toggle_broadcast(scope, &[], false, cx);
+            self.finish_toggle_broadcast(scope, &[], false, window, cx);
             return;
         }
         let candidates = self.broadcast_candidates(scope, cx);
@@ -11704,7 +11780,7 @@ impl Root {
                                 quiet_period: false,
                                 alt: Some(app::ConfirmAlt {
                                     label: "Exclude PROD panes".into(),
-                                    then: Rc::new(move |_w, cx| {
+                                    then: Rc::new(move |window, cx| {
                                         this_alt.update(cx, |r, cx| {
                                             // Recompute live Production panes so panes promoted to
                                             // Production while the dialog was open are also excluded.
@@ -11719,14 +11795,16 @@ impl Root {
                                                         .is_some_and(|e| e.is_production)
                                                 })
                                                 .collect();
-                                            r.finish_toggle_broadcast(scope, &live_prod, false, cx);
+                                            r.finish_toggle_broadcast(
+                                                scope, &live_prod, false, window, cx,
+                                            );
                                             r.check_broadcast_prod_mix(cx);
                                         });
                                     }),
                                 }),
                                 details: Vec::new(),
                                 require_phrase: None,
-                                then: Rc::new(move |_w, cx| {
+                                then: Rc::new(move |window, cx| {
                                     let shown_prod = shown_prod.clone();
                                     this.update(cx, |r, cx| {
                                         if crate::prod_shield::broadcast_guard(&r.settings)
@@ -11761,7 +11839,7 @@ impl Root {
                                             );
                                             return;
                                         }
-                                        r.finish_toggle_broadcast(scope, &[], true, cx);
+                                        r.finish_toggle_broadcast(scope, &[], true, window, cx);
                                     });
                                 }),
                             };
@@ -11772,7 +11850,7 @@ impl Root {
                 }
             }
         }
-        self.finish_toggle_broadcast(scope, &[], false, cx);
+        self.finish_toggle_broadcast(scope, &[], false, window, cx);
     }
 
     fn broadcast_candidates(&self, scope: broadcast::Scope, cx: &gpui::App) -> Vec<PaneId> {
@@ -11804,6 +11882,7 @@ impl Root {
         scope: broadcast::Scope,
         exclude: &[PaneId],
         mixed_prod_approved: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let (tab, shown) = self.shown_tab_panes();
@@ -11837,6 +11916,7 @@ impl Root {
             self.toast(ToastLevel::Info, e.message().into(), cx);
         }
         self.derive_broadcast_flags(cx);
+        self.apply_sizes(window, cx);
         cx.notify();
     }
 
@@ -12079,7 +12159,7 @@ impl Root {
                 hidden,
                 pre_submit,
             };
-            self.typed_in(src, &typed, cx);
+            self.typed_in(src, &typed, window, cx);
         }
     }
 
@@ -12135,7 +12215,7 @@ impl Root {
                 },
             ],
             require_phrase: None,
-            then: Rc::new(move |_w, cx| {
+            then: Rc::new(move |window, cx| {
                 let submit = submit.clone();
                 let expected_targets = expected_targets.clone();
                 this.update(cx, |r, cx| {
@@ -12194,7 +12274,7 @@ impl Root {
                             hidden: false,
                             pre_submit,
                         };
-                        r.typed_in(pane, &typed, cx);
+                        r.typed_in(pane, &typed, window, cx);
                     }
                 });
             }),
@@ -12346,9 +12426,10 @@ impl Root {
         }
     }
 
-    fn stop_broadcast(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn stop_broadcast(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if crate::window_hub::stop_broadcast(Some(self.window_id), cx) {
             self.derive_broadcast_flags(cx);
+            self.apply_sizes(window, cx);
             cx.notify();
         }
     }
@@ -15828,17 +15909,12 @@ impl Root {
                 crate::ui::palette::text_on(p.danger),
             ));
         }
-        let fleet_summary =
-            crate::window_hub::with_fleet_diff(cx, |s| s.latest_summary()).flatten();
-        let (fleet_label, fleet_bg, fleet_fg) = match fleet_summary {
-            Some(ref s) if s.has_outliers || s.is_split => (
-                s.badge_text.clone(),
-                p.danger,
-                crate::ui::palette::text_on(p.danger),
-            ),
-            Some(ref s) => (s.badge_text.clone(), p.raised, p.text),
-            None => ("Fleet Diff".to_string(), p.raised, p.text),
-        };
+        let (fleet_label, fleet_bg, fleet_fg) =
+            match crate::window_hub::fleet_latest_summary_badge(cx) {
+                Some((text, true)) => (text, p.danger, crate::ui::palette::text_on(p.danger)),
+                Some((text, false)) => (text, p.raised, p.text),
+                None => ("Fleet Diff".to_string(), p.raised, p.text),
+            };
         let fleet_pill = div()
             .id("broadcast-fleet-diff")
             .flex_none()
@@ -15861,17 +15937,25 @@ impl Root {
             .child(fleet_label);
         // Live Fleet Diff pill sits strictly to the LEFT of `Stop` so `Stop` stays at the far right.
         Some(
-            bar.child(div().flex_1().child(broadcast::bar_text(scope, &sum)))
-                .child(fleet_pill)
-                .child(crate::ui::widgets::button(
-                    "broadcast-stop",
-                    "Stop",
-                    crate::ui::widgets::ButtonKind::Secondary,
-                    true,
-                    &p,
-                    cx.listener(|this, _e, window, cx| this.stop_broadcast(window, cx)),
-                ))
-                .into_any_element(),
+            bar.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(broadcast::bar_text(scope, &sum)),
+            )
+            .child(fleet_pill)
+            .child(crate::ui::widgets::button(
+                "broadcast-stop",
+                "Stop",
+                crate::ui::widgets::ButtonKind::Secondary,
+                true,
+                &p,
+                cx.listener(|this, _e, window, cx| this.stop_broadcast(window, cx)),
+            ))
+            .into_any_element(),
         )
     }
 }
@@ -15925,8 +16009,19 @@ impl Root {
     }
 }
 
-/// Extract a host-like token from a pane's stable label (e.g. `deploy@web-01.prod:22` ->
-/// `web-01.prod`), ignoring generic local shell labels.
+/// Whether a broadcast submit in `typed_in` must be redacted for Fleet Diff: true if the PTY
+/// reported no-echo (`typed_hidden`) OR if the pre-submit snapshot detected a hidden input prompt
+/// (such as an SSH `Password:` / `[sudo] password:` prompt where `input_echo_off()` is false).
+fn should_redact_broadcast_submit(
+    typed_hidden: bool,
+    pre_submit: Option<&crate::view::PreSubmitSnapshot>,
+) -> bool {
+    typed_hidden || pre_submit.is_some_and(|s| s.hidden)
+}
+
+/// Extract a host-like token from a remote pane's destination string (e.g.
+/// `deploy@web-01.prod:22` -> `web-01.prod`). Local shell panes must never call this (they pass
+/// `None` directly so shell names like `bash`/`zsh`/`pwsh` are never scrubbed as host tokens).
 fn extract_host_token(label: &str) -> Option<String> {
     let trimmed = label.trim();
     if trimmed.is_empty() {
@@ -15942,6 +16037,13 @@ fn extract_host_token(label: &str) -> Option<String> {
     };
     let host = host.trim();
     if host.len() < 3 || host.contains(char::is_whitespace) {
+        return None;
+    }
+    // Never treat common shell names as remote host tokens even if passed through a stream label.
+    if matches!(
+        host.to_ascii_lowercase().as_str(),
+        "bash" | "zsh" | "fish" | "cmd" | "cmd.exe" | "pwsh" | "pwsh.exe" | "powershell"
+    ) {
         return None;
     }
     Some(host.to_string())
@@ -15972,8 +16074,7 @@ impl Root {
         if !(self.effective_broadcast(cx).is_on() || self.fleet_diff_visible) {
             return false;
         }
-        crate::window_hub::with_fleet_diff(cx, |s| s.latest_outliers().contains(&pane))
-            .unwrap_or(false)
+        crate::window_hub::fleet_is_outlier(pane, cx)
     }
 
     /// The height of the strip above `pane` that holds its header (drag handle, mark chip, actions):
@@ -23479,6 +23580,75 @@ mod inband_root_tests {
         assert_eq!(
             tiled_pane_header_height(2, false, false, false, false, false),
             h
+        );
+    }
+}
+
+#[cfg(test)]
+mod fleet_diff_root_tests {
+    use super::*;
+
+    #[test]
+    fn tiled_pane_header_height_reserves_header_for_outlier_on_single_and_zoomed_panes() {
+        let h = crate::ui::mark_bar::PANE_HEADER_HEIGHT;
+        assert_eq!(
+            tiled_pane_header_height(1, false, false, false, false, false),
+            0.0
+        );
+        assert_eq!(
+            tiled_pane_header_height(1, false, false, false, false, true),
+            h
+        );
+        assert_eq!(
+            tiled_pane_header_height(2, true, false, false, false, false),
+            0.0
+        );
+        assert_eq!(
+            tiled_pane_header_height(2, true, false, false, false, true),
+            h
+        );
+    }
+
+    #[test]
+    fn ssh_password_prompt_redacts_broadcast_submit_even_when_echo_off_is_false() {
+        let snap_hidden = crate::view::PreSubmitSnapshot {
+            session_token: 1,
+            command_started_seq: 3,
+            orphan_end_seq: 0,
+            integration_seen: true,
+            command_seen: true,
+            hidden: true,
+            command_hint: Some("super-secret-password".into()),
+        };
+        // On SSH sessions `typed.hidden()` (`input_echo_off()`) is false, while
+        // `pre_submit.hidden` detects the `Password:` / `[sudo] password:` prompt.
+        assert!(should_redact_broadcast_submit(false, Some(&snap_hidden)));
+        assert!(should_redact_broadcast_submit(true, None));
+
+        let snap_visible = crate::view::PreSubmitSnapshot {
+            hidden: false,
+            ..snap_hidden
+        };
+        assert!(!should_redact_broadcast_submit(false, Some(&snap_visible)));
+    }
+
+    #[test]
+    fn extract_host_token_rejects_shell_names_and_extracts_remote_hosts() {
+        for shell in ["bash", "zsh", "fish", "cmd", "pwsh", "PowerShell", "sh"] {
+            assert_eq!(
+                extract_host_token(shell),
+                None,
+                "shell label {shell:?} must not become a host token"
+            );
+        }
+        assert_eq!(
+            extract_host_token("deploy@web-01.prod:22").as_deref(),
+            Some("web-01.prod")
+        );
+        assert_eq!(extract_host_token("[::1]:2222").as_deref(), Some("::1"));
+        assert_eq!(
+            extract_host_token("db-replica-02.internal").as_deref(),
+            Some("db-replica-02.internal")
         );
     }
 }

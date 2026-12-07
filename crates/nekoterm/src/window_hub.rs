@@ -2479,6 +2479,9 @@ pub fn toggle_broadcast_with_exclusions(
         if matches!(r.0, broadcast::Toggled::Started(_)) && mixed_prod_approved {
             rt.broadcast.set_mixed_prod_approved(true);
         }
+        if matches!(r.0, broadcast::Toggled::Stopped) || r.1.is_some() {
+            rt.fleet_diff.freeze_active();
+        }
         r
     });
     let ended = announce_stop(replaced, Some(window), cx);
@@ -2489,9 +2492,15 @@ pub fn toggle_broadcast_with_exclusions(
 /// The stop action and the Stop button, from any window. True when one was running.
 pub fn stop_broadcast(caller: Option<WindowId>, cx: &mut App) -> bool {
     ensure_runtime(cx);
-    let was = cx.update_global::<AppRuntime, _>(|rt, _| match caller {
-        Some(w) => rt.broadcast.stop_from(w),
-        None => rt.broadcast.stop(),
+    let was = cx.update_global::<AppRuntime, _>(|rt, _| {
+        let was = match caller {
+            Some(w) => rt.broadcast.stop_from(w),
+            None => rt.broadcast.stop(),
+        };
+        if was {
+            rt.fleet_diff.freeze_active();
+        }
+        was
     });
     if was {
         sync_all_broadcast_views(caller, cx);
@@ -2507,6 +2516,33 @@ fn broadcast_is_on(cx: &App) -> bool {
 /// The calling window: its id, all its panes, those at their terminal, its shown tab.
 pub type LocalPanes<'a> = (WindowId, &'a [PaneId], &'a [PaneId], Option<u64>);
 
+/// Apply mid-round broadcast membership drops (dead panes vs. newly ineligible panes such as
+/// Observe mode, `NO BCAST`, or SSH password prompts) and freeze the active round if broadcast
+/// stopped. Pure helper so unit tests can exercise the exact reconcile transition.
+fn reconcile_fleet_after_broadcast(
+    fleet: &mut crate::ui::fleet_diff::FleetDiffStore,
+    prev_members: &[PaneId],
+    after_members: &[PaneId],
+    live: &[PaneId],
+    eligible: &[PaneId],
+    stopped: bool,
+) -> bool {
+    let mut fleet_changed = false;
+    for &pid in prev_members {
+        if !after_members.contains(&pid) {
+            if !live.contains(&pid) {
+                fleet_changed |= fleet.handle_pane_ended(pid, false);
+            } else if !eligible.contains(&pid) {
+                fleet_changed |= fleet.mark_panes_left(&[pid]);
+            }
+        }
+    }
+    if stopped {
+        fleet.freeze_active();
+    }
+    fleet_changed
+}
+
 /// Keep the broadcast true to the panes of every window (`Owner::reconcile`). `local`: the calling
 /// window, its panes, those at their terminal and its shown tab (`None` between two states), used
 /// instead of reading it again.
@@ -2519,10 +2555,24 @@ pub fn reconcile_broadcast(local: Option<LocalPanes<'_>>, cx: &mut App) -> Optio
     let eligible =
         eligible_panes_across_windows_with_local(local.map(|(w, _, elig, _)| (w, elig)), cx);
     let shown = local.and_then(|(_, _, _, t)| t);
-    let stopped = cx.update_global::<AppRuntime, _>(|rt, _| {
-        rt.broadcast.reconcile(caller, &live, &eligible, shown)
+    let (stopped, fleet_changed) = cx.update_global::<AppRuntime, _>(|rt, _| {
+        let prev_members = rt.broadcast.current().members().to_vec();
+        let stopped = rt.broadcast.reconcile(caller, &live, &eligible, shown);
+        let after_members = rt.broadcast.current().members().to_vec();
+        let fleet_changed = reconcile_fleet_after_broadcast(
+            &mut rt.fleet_diff,
+            &prev_members,
+            &after_members,
+            &live,
+            &eligible,
+            stopped.is_some(),
+        );
+        (stopped, fleet_changed)
     });
     sync_all_broadcast_views(caller, cx);
+    if fleet_changed {
+        notify_all_windows_excluding(caller, cx);
+    }
     announce_stop(stopped, caller, cx)
 }
 
@@ -2551,7 +2601,13 @@ pub fn broadcast_active_closed(
     if !broadcast_is_on(cx) {
         return None;
     }
-    let stopped = cx.update_global::<AppRuntime, _>(|rt, _| rt.broadcast.active_closed(id));
+    let stopped = cx.update_global::<AppRuntime, _>(|rt, _| {
+        let stopped = rt.broadcast.active_closed(id);
+        if stopped.is_some() {
+            rt.fleet_diff.freeze_active();
+        }
+        stopped
+    });
     if stopped.is_some() {
         sync_all_broadcast_views(caller, cx);
     }
@@ -2566,6 +2622,9 @@ pub fn broadcast_leave(caller: Option<WindowId>, ids: &[PaneId], cx: &mut App) -
     let (stopped, fleet_changed) = cx.update_global::<AppRuntime, _>(|rt, _| {
         let fleet_changed = rt.fleet_diff.mark_panes_left(ids);
         let stopped = rt.broadcast.leave(ids);
+        if stopped.is_some() {
+            rt.fleet_diff.freeze_active();
+        }
         (stopped, fleet_changed)
     });
     sync_all_broadcast_views(caller, cx);
@@ -2578,7 +2637,13 @@ pub fn broadcast_leave(caller: Option<WindowId>, ids: &[PaneId], cx: &mut App) -
 /// The tab `tab_id` is leaving `window` for another window: a broadcast of that tab ends.
 pub fn broadcast_tab_moved(window: WindowId, tab_id: u64, cx: &mut App) -> Option<Ended> {
     ensure_runtime(cx);
-    let stopped = cx.update_global::<AppRuntime, _>(|rt, _| rt.broadcast.tab_moved(window, tab_id));
+    let stopped = cx.update_global::<AppRuntime, _>(|rt, _| {
+        let stopped = rt.broadcast.tab_moved(window, tab_id);
+        if stopped.is_some() {
+            rt.fleet_diff.freeze_active();
+        }
+        stopped
+    });
     if stopped.is_some() {
         sync_all_broadcast_views(Some(window), cx);
     }
@@ -2587,7 +2652,13 @@ pub fn broadcast_tab_moved(window: WindowId, tab_id: u64, cx: &mut App) -> Optio
 
 /// The window `window` closed: a broadcast of its tab ends and the window in front says so.
 fn broadcast_window_closed(window: WindowId, cx: &mut App) {
-    let stopped = cx.update_global::<AppRuntime, _>(|rt, _| rt.broadcast.window_closed(window));
+    let stopped = cx.update_global::<AppRuntime, _>(|rt, _| {
+        let stopped = rt.broadcast.window_closed(window);
+        if stopped.is_some() {
+            rt.fleet_diff.freeze_active();
+        }
+        stopped
+    });
     if stopped.is_some() {
         sync_all_broadcast_views(None, cx);
     }
@@ -2600,10 +2671,11 @@ pub fn sync_all_broadcast_views(excluding: Option<WindowId>, cx: &mut App) {
         if excluding == Some(id) {
             continue;
         }
-        let _ = handle.update(cx, |view, _, cx| {
+        let _ = handle.update(cx, |view, window, cx| {
             if let Ok(root) = view.downcast::<Root>() {
                 root.update(cx, |r, cx| {
                     r.derive_broadcast_flags_excluding(excluding, cx);
+                    r.apply_sizes_public(window, cx);
                     cx.notify();
                 });
             }
@@ -2798,9 +2870,9 @@ fn notify_all_windows_excluding(excluding: Option<WindowId>, cx: &mut App) {
         if excluding == Some(id) {
             continue;
         }
-        let _ = handle.update(cx, |view, _, cx| {
+        let _ = handle.update(cx, |view, window, cx| {
             if let Ok(root) = view.downcast::<Root>() {
-                root.update(cx, |_r, cx| cx.notify());
+                root.update(cx, |r, cx| r.on_fleet_state_changed(window, cx));
             }
         });
     }
@@ -2812,6 +2884,21 @@ pub fn with_fleet_diff<R>(
     f: impl FnOnce(&crate::ui::fleet_diff::FleetDiffStore) -> R,
 ) -> Option<R> {
     cx.try_global::<AppRuntime>().map(|rt| f(&rt.fleet_diff))
+}
+
+/// O(1) cached check for whether `pane_id` is currently flagged as an outlier in the latest round.
+pub fn fleet_is_outlier(pane_id: PaneId, cx: &App) -> bool {
+    cx.try_global::<AppRuntime>()
+        .is_some_and(|rt| rt.fleet_diff.is_latest_outlier(pane_id))
+}
+
+/// O(1) cached summary badge `(badge_text, is_alert)` for the broadcast bar pill.
+pub fn fleet_latest_summary_badge(cx: &App) -> Option<(String, bool)> {
+    cx.try_global::<AppRuntime>().and_then(|rt| {
+        rt.fleet_diff
+            .latest_summary_ref()
+            .map(|s| (s.badge_text.clone(), s.has_outliers || s.is_split))
+    })
 }
 
 /// Whether `pane_id` still needs `fleet_capture_armed` for an in-flight Fleet Diff round.
@@ -2986,12 +3073,13 @@ pub fn fleet_set_baseline_override(
     }
 }
 
-/// Clear all recorded Fleet Diff rounds and notify all windows.
+/// Clear all recorded Fleet Diff rounds, disarm capture in other windows, and notify all windows.
 pub fn fleet_clear(caller: Option<WindowId>, cx: &mut App) {
     if cx.try_global::<AppRuntime>().is_none() {
         return;
     }
     cx.update_global::<AppRuntime, _>(|rt, _| rt.fleet_diff.clear());
+    sync_all_broadcast_views(caller, cx);
     notify_all_windows_excluding(caller, cx);
 }
 
@@ -4589,12 +4677,12 @@ mod gpui_tests {
             root.run_action_for_test(Action::ToggleBroadcast { scope: Scope::All }, window, cx);
         });
         cx.run_until_parked();
-        let _ = w1.update(cx, |root, _, cx| {
+        let _ = w1.update(cx, |root, window, cx| {
             let hidden_key = crate::view::Typed::Text {
                 text: "s".into(),
                 hidden: true,
             };
-            root.deliver_or_type_for_test(p2_w1, &hidden_key, cx);
+            root.deliver_or_type_for_test(p2_w1, &hidden_key, window, cx);
         });
         cx.run_until_parked();
         cx.read(|app| {
@@ -5671,6 +5759,7 @@ mod fleet_diff_plumbing_tests {
                 is_private: false,
                 session_token: 100,
                 mode: CaptureMode::ExactSeq { target_seq: 4 },
+                target_orphan_seq: 1,
                 has_integration: true,
                 hidden_at_submit: false,
             },
@@ -5682,6 +5771,7 @@ mod fleet_diff_plumbing_tests {
                 is_private: false,
                 session_token: 200,
                 mode: CaptureMode::ExactSeq { target_seq: 1 },
+                target_orphan_seq: 1,
                 has_integration: true,
                 hidden_at_submit: false,
             },
@@ -5693,6 +5783,7 @@ mod fleet_diff_plumbing_tests {
                 is_private: false,
                 session_token: 300,
                 mode: CaptureMode::ExactSeq { target_seq: 1 },
+                target_orphan_seq: 1,
                 has_integration: true,
                 hidden_at_submit: true, // Layer 1 pre-submit hidden redaction
             },
@@ -5704,6 +5795,7 @@ mod fleet_diff_plumbing_tests {
                 is_private: true,
                 session_token: 400,
                 mode: CaptureMode::ExactSeq { target_seq: 1 },
+                target_orphan_seq: 1,
                 has_integration: true,
                 hidden_at_submit: false,
             },
@@ -5800,5 +5892,168 @@ mod fleet_diff_plumbing_tests {
         let p3_entry = rt.fleet_diff.latest_round().unwrap().pane(p3).unwrap();
         assert_eq!(p3_entry.outcome, PaneOutcome::PrivateCleared);
         assert_eq!(p3_entry.host_token, None);
+        assert_eq!(p3_entry.label, "Private session");
+    }
+
+    #[test]
+    fn broadcast_stop_freezes_active_round_and_disarms_multiline_and_no_integration_panes() {
+        let mut rt = AppRuntime::default();
+        let p0 = PaneId::alloc();
+        let p1 = PaneId::alloc();
+        rt.fleet_diff.open_round(
+            p0,
+            broadcast::Scope::Tab,
+            "cmd1\ncmd2",
+            1000,
+            vec![
+                PaneInit {
+                    pane_id: p0,
+                    label: "web-01".into(),
+                    host_token: Some("web-01".into()),
+                    env_badge: None,
+                    is_private: false,
+                    session_token: 1,
+                    mode: CaptureMode::MultiLine { min_seq: 1 },
+                    target_orphan_seq: 1,
+                    has_integration: true,
+                    hidden_at_submit: false,
+                },
+                PaneInit {
+                    pane_id: p1,
+                    label: "web-02".into(),
+                    host_token: Some("web-02".into()),
+                    env_badge: None,
+                    is_private: false,
+                    session_token: 2,
+                    mode: CaptureMode::ExactSeq { target_seq: 1 },
+                    target_orphan_seq: 1,
+                    has_integration: false,
+                    hidden_at_submit: false,
+                },
+            ],
+        );
+        assert!(rt.fleet_diff.apply_mark(
+            p0,
+            1,
+            FleetMarkEvent::CommandFinished {
+                command_seq: 1,
+                exit_code: Some(0),
+                duration_ms: Some(2),
+                output: Some("broadcast-out\n".into()),
+                truncated: false,
+                hidden: false,
+            }
+        ));
+        // Before broadcast stops, MultiLine (even completed) and NoIntegration still request capture.
+        assert!(rt.fleet_diff.pane_needs_capture(p0));
+        assert!(rt.fleet_diff.pane_needs_capture(p1));
+
+        // Broadcast stops -> freeze_active() is called.
+        rt.fleet_diff.freeze_active();
+        assert!(!rt.fleet_diff.pane_needs_capture(p0));
+        assert!(!rt.fleet_diff.pane_needs_capture(p1));
+
+        // Subsequent non-broadcast commands must NOT overwrite the frozen round.
+        assert!(!rt.fleet_diff.apply_mark(
+            p0,
+            1,
+            FleetMarkEvent::CommandFinished {
+                command_seq: 2,
+                exit_code: Some(1),
+                duration_ms: Some(1),
+                output: Some("later non-broadcast command\n".into()),
+                truncated: false,
+                hidden: false,
+            }
+        ));
+        assert!(!rt.fleet_diff.apply_mark(
+            p1,
+            2,
+            FleetMarkEvent::CommandFinished {
+                command_seq: 1,
+                exit_code: Some(0),
+                duration_ms: Some(1),
+                output: Some("later non-broadcast\n".into()),
+                truncated: false,
+                hidden: false,
+            }
+        ));
+        match &rt
+            .fleet_diff
+            .latest_round()
+            .unwrap()
+            .pane(p0)
+            .unwrap()
+            .outcome
+        {
+            PaneOutcome::Completed { raw_lines, .. } => {
+                assert_eq!(raw_lines, &["broadcast-out"]);
+            }
+            other => panic!("expected frozen Completed, got {other:?}"),
+        }
+        assert_eq!(
+            rt.fleet_diff
+                .latest_round()
+                .unwrap()
+                .pane(p1)
+                .unwrap()
+                .outcome,
+            PaneOutcome::NoIntegration
+        );
+    }
+
+    #[test]
+    fn reconcile_fleet_drops_dead_and_ineligible_panes_cleanly() {
+        let mut rt = AppRuntime::default();
+        let p_stay = PaneId::alloc();
+        let p_obs = PaneId::alloc();
+        let p_dead = PaneId::alloc();
+        let mk = |pid: PaneId, label: &str, tok: u64| PaneInit {
+            pane_id: pid,
+            label: label.into(),
+            host_token: None,
+            env_badge: None,
+            is_private: false,
+            session_token: tok,
+            mode: CaptureMode::ExactSeq { target_seq: 1 },
+            target_orphan_seq: 1,
+            has_integration: true,
+            hidden_at_submit: false,
+        };
+        rt.fleet_diff.open_round(
+            p_stay,
+            broadcast::Scope::Tab,
+            "sleep 5",
+            1000,
+            vec![
+                mk(p_stay, "stay", 1),
+                mk(p_obs, "observe-or-nobcast", 2),
+                mk(p_dead, "disconnected", 3),
+            ],
+        );
+
+        // p_obs toggled Observe / NO BCAST (still live, no longer eligible);
+        // p_dead disconnected/closed (no longer live);
+        // broadcast dropped below 2 members and stopped.
+        let changed = reconcile_fleet_after_broadcast(
+            &mut rt.fleet_diff,
+            &[p_stay, p_obs, p_dead],
+            &[],
+            &[p_stay, p_obs],
+            &[p_stay],
+            true,
+        );
+        assert!(changed);
+        let round = rt.fleet_diff.latest_round().unwrap();
+        assert!(round.frozen);
+        assert_eq!(round.pane(p_stay).unwrap().outcome, PaneOutcome::Pending);
+        assert_eq!(
+            round.pane(p_obs).unwrap().outcome,
+            PaneOutcome::LeftBroadcast
+        );
+        assert_eq!(
+            round.pane(p_dead).unwrap().outcome,
+            PaneOutcome::Disconnected
+        );
     }
 }

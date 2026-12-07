@@ -61,6 +61,7 @@ pub enum MarkTransition {
         duration: Option<Duration>,
     },
     OrphanCommandEnd {
+        orphan_seq: u64,
         exit: Option<i32>,
     },
 }
@@ -222,6 +223,9 @@ pub struct MarkTracker {
     /// Monotonic sequence number of the last accepted OSC 133;D that closed a command. Never
     /// reset by `clear()` or `remap()`.
     last_finished_seq: u64,
+    /// Strictly monotonic counter assigned on each accepted orphan OSC 133;D (`OrphanCommandEnd`).
+    /// Never reset by `clear()` or `remap()`.
+    orphan_end_seq: u64,
 }
 
 impl MarkTracker {
@@ -245,6 +249,11 @@ impl MarkTracker {
     /// Monotonic sequence of the most recently finished command (`0` if no D mark closed a command yet).
     pub fn last_finished_seq(&self) -> u64 {
         self.last_finished_seq
+    }
+
+    /// Monotonic sequence of the most recently observed orphan D mark (`0` if none yet).
+    pub fn last_orphan_end_seq(&self) -> u64 {
+        self.orphan_end_seq
     }
 
     /// Look up a record by its monotonic `command_seq` (scans from newest).
@@ -349,14 +358,26 @@ impl MarkTracker {
                                 duration: r.duration,
                             };
                         }
-                        return MarkTransition::OrphanCommandEnd { exit };
+                        self.orphan_end_seq = self.orphan_end_seq.saturating_add(1);
+                        return MarkTransition::OrphanCommandEnd {
+                            orphan_seq: self.orphan_end_seq,
+                            exit,
+                        };
                     }
                     if r.output.is_none() {
-                        return MarkTransition::OrphanCommandEnd { exit };
+                        self.orphan_end_seq = self.orphan_end_seq.saturating_add(1);
+                        return MarkTransition::OrphanCommandEnd {
+                            orphan_seq: self.orphan_end_seq,
+                            exit,
+                        };
                     }
                     MarkTransition::None
                 } else {
-                    MarkTransition::OrphanCommandEnd { exit }
+                    self.orphan_end_seq = self.orphan_end_seq.saturating_add(1);
+                    MarkTransition::OrphanCommandEnd {
+                        orphan_seq: self.orphan_end_seq,
+                        exit,
+                    }
                 }
             }
         }
@@ -815,11 +836,26 @@ mod tests {
         );
         assert_eq!(t.last_finished_seq(), 2);
 
-        // Orphan D without C emits OrphanCommandEnd.
+        // Orphan D without C emits OrphanCommandEnd with strictly monotonic orphan_seq.
         t.event_at_with_transition(PromptStart, None, p(20), t0);
         assert_eq!(
             t.event_at_with_transition(CommandEnd, Some(3), p(21), t0),
-            MarkTransition::OrphanCommandEnd { exit: Some(3) }
+            MarkTransition::OrphanCommandEnd {
+                orphan_seq: 1,
+                exit: Some(3),
+            }
         );
+        assert_eq!(t.last_orphan_end_seq(), 1);
+        t.clear();
+        assert_eq!(t.last_orphan_end_seq(), 1);
+        t.event_at_with_transition(PromptStart, None, p(22), t0);
+        assert_eq!(
+            t.event_at_with_transition(CommandEnd, Some(0), p(23), t0),
+            MarkTransition::OrphanCommandEnd {
+                orphan_seq: 2,
+                exit: Some(0),
+            }
+        );
+        assert_eq!(t.last_orphan_end_seq(), 2);
     }
 }

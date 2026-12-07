@@ -75,6 +75,7 @@ pub enum FleetMarkEvent {
         hidden: bool,
     },
     OrphanCommandEnd {
+        orphan_seq: u64,
         exit_code: Option<i32>,
         hidden: bool,
     },
@@ -139,6 +140,9 @@ pub struct PaneInit {
     pub is_private: bool,
     pub session_token: u64,
     pub mode: CaptureMode,
+    /// Next expected monotonic `orphan_end_seq` (`pre_orphan_seq + 1`) so an earlier round's
+    /// `OrphanCommandEnd` can never replay into a later round.
+    pub target_orphan_seq: u64,
     pub has_integration: bool,
     pub hidden_at_submit: bool,
 }
@@ -153,6 +157,8 @@ pub struct PaneEntry {
     pub is_private: bool,
     pub session_token: u64,
     pub mode: CaptureMode,
+    pub target_orphan_seq: u64,
+    last_orphan_seq: u64,
     pub outcome: PaneOutcome,
 }
 
@@ -243,11 +249,22 @@ pub struct FleetDiffStore {
     pub norm_options: NormOptions,
     /// Revision counter bumped on every mutation so UI caches can invalidate cheaply.
     revision: u64,
+    /// Cached analysis of the latest round, refreshed on every mutation so per-frame UI reads
+    /// (`is_latest_outlier`, `latest_summary_ref`, `latest_analysis_ref`) are O(1).
+    cached_latest: Option<RoundAnalysis>,
 }
 
 impl FleetDiffStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.saturating_add(1);
+        self.cached_latest = self
+            .rounds
+            .back()
+            .map(|r| analyze_round(r, &self.norm_options));
     }
 
     pub fn revision(&self) -> u64 {
@@ -293,7 +310,14 @@ impl FleetDiffStore {
         }
         self.next_round_id = self.next_round_id.saturating_add(1);
         let id = self.next_round_id;
-        let command_label = sanitize_command_label(command_hint);
+        let source_is_private = panes
+            .iter()
+            .any(|p| p.pane_id == source_pane && p.is_private);
+        let command_label = if source_is_private {
+            String::new()
+        } else {
+            sanitize_command_label(command_hint)
+        };
         let entries = panes
             .into_iter()
             .map(|p| {
@@ -318,6 +342,8 @@ impl FleetDiffStore {
                     is_private: p.is_private,
                     session_token: p.session_token,
                     mode: p.mode,
+                    target_orphan_seq: p.target_orphan_seq,
+                    last_orphan_seq: 0,
                     outcome,
                 }
             })
@@ -336,7 +362,7 @@ impl FleetDiffStore {
         while self.rounds.len() > MAX_ROUNDS {
             self.rounds.pop_front();
         }
-        self.revision = self.revision.saturating_add(1);
+        self.bump_revision();
         id
     }
 
@@ -346,7 +372,7 @@ impl FleetDiffStore {
             && !last.frozen
         {
             last.frozen = true;
-            self.revision = self.revision.saturating_add(1);
+            self.bump_revision();
         }
     }
 
@@ -354,7 +380,7 @@ impl FleetDiffStore {
     pub fn clear(&mut self) {
         if !self.rounds.is_empty() {
             self.rounds.clear();
-            self.revision = self.revision.saturating_add(1);
+            self.bump_revision();
         }
     }
 
@@ -364,7 +390,7 @@ impl FleetDiffStore {
             && round.baseline_override != pane_id
         {
             round.baseline_override = pane_id;
-            self.revision = self.revision.saturating_add(1);
+            self.bump_revision();
             return true;
         }
         false
@@ -374,7 +400,7 @@ impl FleetDiffStore {
     pub fn set_norm_options(&mut self, opts: NormOptions) -> bool {
         if self.norm_options != opts {
             self.norm_options = opts;
-            self.revision = self.revision.saturating_add(1);
+            self.bump_revision();
             return true;
         }
         false
@@ -457,35 +483,59 @@ impl FleetDiffStore {
                     entry.outcome = PaneOutcome::RedactedHidden;
                     true
                 } else {
-                    let (raw_lines, san_truncated) = match output {
-                        Some(raw) => sanitize_output(&raw),
-                        None => (Vec::new(), false),
-                    };
-                    entry.outcome = PaneOutcome::Completed {
-                        command_seq,
-                        exit_code,
-                        duration_ms,
-                        raw_lines,
-                        truncated: truncated || san_truncated,
-                    };
+                    match output {
+                        Some(raw) => {
+                            let (raw_lines, san_truncated) = sanitize_output(&raw);
+                            entry.outcome = PaneOutcome::Completed {
+                                command_seq,
+                                exit_code,
+                                duration_ms,
+                                raw_lines,
+                                truncated: truncated || san_truncated,
+                            };
+                        }
+                        None => {
+                            // Output was evicted from scrollback before D arrived: record as
+                            // PartialIntegration so it keeps exit-code checks without falsely
+                            // matching a legitimate zero-output pane.
+                            entry.outcome = PaneOutcome::PartialIntegration { exit_code };
+                        }
+                    }
                     true
                 }
             }
-            FleetMarkEvent::OrphanCommandEnd { exit_code, hidden } => {
-                let accepts_orphan = matches!(
-                    (&entry.mode, &entry.outcome),
-                    (_, PaneOutcome::Pending | PaneOutcome::NoIntegration)
-                        | (
-                            CaptureMode::MultiLine { .. },
-                            PaneOutcome::PartialIntegration { .. }
-                        )
-                );
-                if !accepts_orphan {
+            FleetMarkEvent::OrphanCommandEnd {
+                orphan_seq,
+                exit_code,
+                hidden,
+            } => {
+                let seq_ok = match entry.mode {
+                    CaptureMode::ExactSeq { .. } => {
+                        orphan_seq == entry.target_orphan_seq
+                            && matches!(
+                                entry.outcome,
+                                PaneOutcome::Pending | PaneOutcome::NoIntegration
+                            )
+                    }
+                    CaptureMode::MultiLine { .. } => {
+                        orphan_seq >= entry.target_orphan_seq
+                            && orphan_seq > entry.last_orphan_seq
+                            && matches!(
+                                entry.outcome,
+                                PaneOutcome::Pending
+                                    | PaneOutcome::NoIntegration
+                                    | PaneOutcome::PartialIntegration { .. }
+                            )
+                    }
+                };
+                if !seq_ok {
                     false
                 } else if hidden {
+                    entry.last_orphan_seq = orphan_seq;
                     entry.outcome = PaneOutcome::RedactedHidden;
                     true
                 } else {
+                    entry.last_orphan_seq = orphan_seq;
                     entry.outcome = PaneOutcome::PartialIntegration { exit_code };
                     true
                 }
@@ -499,7 +549,7 @@ impl FleetDiffStore {
         }
 
         if changed {
-            self.revision = self.revision.saturating_add(1);
+            self.bump_revision();
         }
         changed
     }
@@ -525,14 +575,14 @@ impl FleetDiffStore {
             }
         }
         if changed {
-            self.revision = self.revision.saturating_add(1);
+            self.bump_revision();
         }
         changed
     }
 
     /// Mark a pane as disconnected in the active unfrozen round, and if `scrub_private` is true
-    /// (or the entry is flagged `is_private`), scrub all captured output across ALL rounds
-    /// (including frozen history) to [`PaneOutcome::PrivateCleared`].
+    /// (or the entry is flagged `is_private`), scrub all captured output, host tokens, and labels
+    /// across ALL rounds (including frozen history) to [`PaneOutcome::PrivateCleared`].
     pub fn handle_pane_ended(&mut self, pane_id: PaneId, scrub_private: bool) -> bool {
         let mut changed = false;
         let last_idx = self.rounds.len().saturating_sub(1);
@@ -549,6 +599,10 @@ impl FleetDiffStore {
                         changed = true;
                     }
                     if entry.host_token.take().is_some() {
+                        changed = true;
+                    }
+                    if entry.label != "Private session" {
+                        entry.label = "Private session".to_string();
                         changed = true;
                     }
                     if round.source_pane == pane_id {
@@ -572,7 +626,7 @@ impl FleetDiffStore {
             }
         }
         if changed {
-            self.revision = self.revision.saturating_add(1);
+            self.bump_revision();
         }
         changed
     }
@@ -605,22 +659,39 @@ impl FleetDiffStore {
         })
     }
 
-    /// Analyze the latest round with the store's current normalization options.
+    /// Borrow the cached analysis of the latest round in O(1).
+    pub fn latest_analysis_ref(&self) -> Option<&RoundAnalysis> {
+        self.cached_latest.as_ref()
+    }
+
+    /// Analyze the latest round with the store's current normalization options (from cache).
     pub fn latest_analysis(&self) -> Option<RoundAnalysis> {
-        self.latest_round()
-            .map(|r| analyze_round(r, &self.norm_options))
+        self.cached_latest.clone()
+    }
+
+    /// O(1) outlier membership check against the cached latest round analysis.
+    pub fn is_latest_outlier(&self, pane_id: PaneId) -> bool {
+        self.cached_latest
+            .as_ref()
+            .is_some_and(|a| a.outliers.contains(&pane_id))
     }
 
     /// Query the set of outlier panes in the latest round.
     pub fn latest_outliers(&self) -> HashSet<PaneId> {
-        self.latest_analysis()
-            .map(|a| a.outliers)
+        self.cached_latest
+            .as_ref()
+            .map(|a| a.outliers.clone())
             .unwrap_or_default()
+    }
+
+    /// Borrow the cached badge summary for the latest round in O(1).
+    pub fn latest_summary_ref(&self) -> Option<&RoundSummary> {
+        self.cached_latest.as_ref().map(|a| &a.summary)
     }
 
     /// Query the badge summary for the latest round.
     pub fn latest_summary(&self) -> Option<RoundSummary> {
-        self.latest_analysis().map(|a| a.summary)
+        self.cached_latest.as_ref().map(|a| a.summary.clone())
     }
 }
 
@@ -641,8 +712,9 @@ fn seq_matches_start(mode: CaptureMode, outcome: &PaneOutcome, seq: u64) -> bool
                 PaneOutcome::Pending
                 | PaneOutcome::NoIntegration
                 | PaneOutcome::PartialIntegration { .. } => true,
-                PaneOutcome::Running { command_seq, .. }
-                | PaneOutcome::Completed { command_seq, .. } => seq >= *command_seq,
+                PaneOutcome::Running { command_seq, .. } => seq >= *command_seq,
+                // Never regress an already-Completed command back to Running on replay.
+                PaneOutcome::Completed { command_seq, .. } => seq > *command_seq,
                 PaneOutcome::RedactedHidden
                 | PaneOutcome::PrivateCleared
                 | PaneOutcome::LeftBroadcast
@@ -700,6 +772,8 @@ fn strip_escape_sequences(raw: &str) -> String {
             skip_csi_body(&mut chars);
         } else if c == '\u{9D}' {
             skip_osc_body(&mut chars);
+        } else if matches!(c, '\u{90}' | '\u{98}' | '\u{9E}' | '\u{9F}') {
+            skip_string_terminated(&mut chars);
         } else {
             out.push(c);
         }
@@ -726,8 +800,12 @@ fn skip_esc_sequence(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
         }
         '\x20'..='\x2F' => {
             while let Some(&c) = chars.peek() {
-                chars.next();
-                if ('\x30'..='\x7E').contains(&c) {
+                if ('\x20'..='\x2F').contains(&c) {
+                    chars.next();
+                } else {
+                    if ('\x30'..='\x7E').contains(&c) {
+                        chars.next();
+                    }
                     break;
                 }
             }
@@ -810,6 +888,10 @@ pub fn sanitize_output(raw: &str) -> (Vec<String>, bool) {
             skip_osc_body(&mut chars);
             continue;
         }
+        if matches!(c, '\u{90}' | '\u{98}' | '\u{9E}' | '\u{9F}') {
+            skip_string_terminated(&mut chars);
+            continue;
+        }
         if c == '\r' {
             continue;
         }
@@ -835,13 +917,12 @@ pub fn sanitize_output(raw: &str) -> (Vec<String>, bool) {
             continue;
         }
 
-        ended_with_newline = false;
-
         if cur_line_truncated {
             continue;
         }
 
         if c == '\t' {
+            ended_with_newline = false;
             for _ in 0..4 {
                 if cur_chars >= MAX_LINE_CHARS {
                     cur_line_truncated = true;
@@ -862,6 +943,8 @@ pub fn sanitize_output(raw: &str) -> (Vec<String>, bool) {
         if is_hidden_format_char(c) || c.is_control() {
             continue;
         }
+
+        ended_with_newline = false;
 
         if cur_chars >= MAX_LINE_CHARS {
             cur_line_truncated = true;
@@ -1493,13 +1576,8 @@ pub fn analyze_round(round: &FleetRound, opts: &NormOptions) -> RoundAnalysis {
         if clusters.len() >= 2 {
             let mut sizes: Vec<usize> = clusters.iter().map(|c| c.panes.len()).collect();
             sizes.sort_unstable_by(|a, b| b.cmp(a));
-            let top = sizes[0];
-            let tied: Vec<String> = sizes
-                .iter()
-                .take_while(|&&n| n == top)
-                .map(usize::to_string)
-                .collect();
-            format!("Fleet Diff · {} split", tied.join(" vs "))
+            let parts: Vec<String> = sizes.iter().map(usize::to_string).collect();
+            format!("Fleet Diff · {} split", parts.join(" vs "))
         } else {
             format!("Fleet Diff · {baseline_count} vs {outlier_count} split")
         }
@@ -1609,7 +1687,8 @@ pub fn compute_unified_diff(baseline: &[String], target: &[String]) -> DiffResul
         };
     }
 
-    let (mid_ops, fallback) = if a_mid.len() > MAX_DIFF_LINES || b_mid.len() > MAX_DIFF_LINES {
+    let mid_truncated = a_mid.len() > MAX_DIFF_LINES || b_mid.len() > MAX_DIFF_LINES;
+    let (mid_ops, fallback) = if mid_truncated {
         (fallback_ops(a_mid.len(), b_mid.len(), prefix), true)
     } else if let Some(ops) = myers_diff(a_mid, b_mid, prefix) {
         (ops, false)
@@ -1617,15 +1696,20 @@ pub fn compute_unified_diff(baseline: &[String], target: &[String]) -> DiffResul
         (fallback_ops(a_mid.len(), b_mid.len(), prefix), true)
     };
 
-    let mut all_ops = Vec::with_capacity(prefix + mid_ops.len() + suffix);
+    let mut all_ops =
+        Vec::with_capacity(prefix + mid_ops.len() + if mid_truncated { 0 } else { suffix });
     for i in 0..prefix {
         all_ops.push(EditOp::Equal(i, i));
     }
     all_ops.extend(mid_ops);
-    let a_suf_start = baseline.len() - suffix;
-    let b_suf_start = target.len() - suffix;
-    for k in 0..suffix {
-        all_ops.push(EditOp::Equal(a_suf_start + k, b_suf_start + k));
+    // When `fallback_ops` truncated `a_mid` or `b_mid`, do NOT append `suffix` Equal ops: doing so
+    // would skip omitted lines silently inside a single contiguous hunk.
+    if !mid_truncated {
+        let a_suf_start = baseline.len() - suffix;
+        let b_suf_start = target.len() - suffix;
+        for k in 0..suffix {
+            all_ops.push(EditOp::Equal(a_suf_start + k, b_suf_start + k));
+        }
     }
 
     let hunks = build_hunks(&all_ops, baseline, target, DIFF_CONTEXT_LINES);
@@ -1854,6 +1938,7 @@ mod tests {
             is_private: false,
             session_token: tok,
             mode: CaptureMode::ExactSeq { target_seq: seq },
+            target_orphan_seq: 1,
             has_integration: true,
             hidden_at_submit: false,
         }
@@ -2187,6 +2272,7 @@ mod tests {
             p[1],
             11,
             FleetMarkEvent::OrphanCommandEnd {
+                orphan_seq: 1,
                 exit_code: Some(2),
                 hidden: false,
             },
@@ -2463,5 +2549,319 @@ mod tests {
             store.latest_round().unwrap().pane(p0).unwrap().outcome,
             PaneOutcome::Pending
         );
+    }
+
+    #[test]
+    fn orphan_command_end_seq_prevents_replay_into_next_round_and_multiline_never_regresses() {
+        let p0 = PaneId::alloc();
+        let p1 = PaneId::alloc();
+        let mut store = FleetDiffStore::new();
+
+        // Round 1: p0 gets OrphanCommandEnd(orphan_seq=1, exit=1) and p1 gets hidden OrphanCommandEnd(orphan_seq=1).
+        store.open_round(
+            p0,
+            Scope::Tab,
+            "r1",
+            1,
+            vec![
+                mk_pane(p0, "ps1", None, 1, 10),
+                mk_pane(p1, "ps2", None, 1, 20),
+            ],
+        );
+        assert!(store.apply_mark(
+            p0,
+            10,
+            FleetMarkEvent::OrphanCommandEnd {
+                orphan_seq: 1,
+                exit_code: Some(1),
+                hidden: false,
+            }
+        ));
+        assert!(store.apply_mark(
+            p1,
+            20,
+            FleetMarkEvent::OrphanCommandEnd {
+                orphan_seq: 1,
+                exit_code: Some(0),
+                hidden: true,
+            }
+        ));
+        assert_eq!(
+            store.latest_round().unwrap().pane(p0).unwrap().outcome,
+            PaneOutcome::PartialIntegration { exit_code: Some(1) }
+        );
+        assert_eq!(
+            store.latest_round().unwrap().pane(p1).unwrap().outcome,
+            PaneOutcome::RedactedHidden
+        );
+
+        // Round 2: target_orphan_seq = 2. Replaying Round 1's orphan_seq=1 MUST be rejected!
+        let mut r2_p0 = mk_pane(p0, "ps1", None, 1, 10);
+        r2_p0.target_orphan_seq = 2;
+        let mut r2_p1 = mk_pane(p1, "ps2", None, 1, 20);
+        r2_p1.target_orphan_seq = 2;
+        store.open_round(p0, Scope::Tab, "r2", 2, vec![r2_p0, r2_p1]);
+
+        assert!(!store.apply_mark(
+            p0,
+            10,
+            FleetMarkEvent::OrphanCommandEnd {
+                orphan_seq: 1,
+                exit_code: Some(1),
+                hidden: false,
+            }
+        ));
+        assert!(!store.apply_mark(
+            p1,
+            20,
+            FleetMarkEvent::OrphanCommandEnd {
+                orphan_seq: 1,
+                exit_code: Some(0),
+                hidden: true,
+            }
+        ));
+        assert_eq!(
+            store.latest_round().unwrap().pane(p0).unwrap().outcome,
+            PaneOutcome::Pending
+        );
+        assert_eq!(
+            store.latest_round().unwrap().pane(p1).unwrap().outcome,
+            PaneOutcome::Pending
+        );
+        // Round 2's own orphan_seq=2 succeeds cleanly.
+        assert!(store.apply_mark(
+            p0,
+            10,
+            FleetMarkEvent::OrphanCommandEnd {
+                orphan_seq: 2,
+                exit_code: Some(0),
+                hidden: false,
+            }
+        ));
+        assert!(store.apply_mark(
+            p1,
+            20,
+            FleetMarkEvent::OrphanCommandEnd {
+                orphan_seq: 2,
+                exit_code: Some(0),
+                hidden: false,
+            }
+        ));
+        assert_eq!(
+            store.latest_round().unwrap().pane(p1).unwrap().outcome,
+            PaneOutcome::PartialIntegration { exit_code: Some(0) }
+        );
+
+        // MultiLine replay of CommandStarted(seq=5) after CommandFinished(seq=5) must NOT regress!
+        let mut ml = mk_pane(p0, "ml", None, 5, 10);
+        ml.mode = CaptureMode::MultiLine { min_seq: 5 };
+        store.open_round(p0, Scope::Tab, "ml", 3, vec![ml]);
+        assert!(store.apply_mark(
+            p0,
+            10,
+            FleetMarkEvent::CommandFinished {
+                command_seq: 5,
+                exit_code: Some(0),
+                duration_ms: Some(2),
+                output: Some("done".into()),
+                truncated: false,
+                hidden: false,
+            }
+        ));
+        assert!(!store.apply_mark(
+            p0,
+            10,
+            FleetMarkEvent::CommandStarted {
+                command_seq: 5,
+                command: Some("ml".into()),
+                hidden: false,
+                timestamp_ms: 10,
+            }
+        ));
+        assert!(matches!(
+            store.latest_round().unwrap().pane(p0).unwrap().outcome,
+            PaneOutcome::Completed { command_seq: 5, .. }
+        ));
+    }
+
+    #[test]
+    fn private_source_suppresses_command_label_and_scrubs_label_on_close() {
+        let p0 = PaneId::alloc();
+        let p1 = PaneId::alloc();
+        let mut store = FleetDiffStore::new();
+        let mut priv_src = mk_pane(
+            p0,
+            "secret@prod-db.internal",
+            Some("prod-db.internal"),
+            1,
+            1,
+        );
+        priv_src.is_private = true;
+        store.open_round(
+            p0,
+            Scope::Tab,
+            "cat /etc/shadow",
+            1,
+            vec![priv_src, mk_pane(p1, "web-01", Some("web-01"), 1, 2)],
+        );
+        // Source is private -> command_label suppressed from the start.
+        assert!(store.latest_round().unwrap().command_label.is_empty());
+        assert!(store.handle_pane_ended(p0, true));
+        let entry = store.latest_round().unwrap().pane(p0).unwrap();
+        assert_eq!(entry.outcome, PaneOutcome::PrivateCleared);
+        assert_eq!(entry.label, "Private session");
+        assert_eq!(entry.host_token, None);
+    }
+
+    #[test]
+    fn sanitize_output_drops_trailing_control_or_bidi_without_phantom_line_and_c1_strings() {
+        assert_eq!(sanitize_output("ok\n\x07"), (vec!["ok".to_string()], false));
+        assert_eq!(
+            sanitize_output("ok\n\u{200B}"),
+            (vec!["ok".to_string()], false)
+        );
+        // 8-bit DCS/APC string introducers stripped cleanly
+        assert_eq!(
+            sanitize_output("a\u{90}dcs-payload\u{9C}b\u{9F}apc\x1b\\c"),
+            (vec!["abc".to_string()], false)
+        );
+        // Unclosed ESC intermediate stops before newline
+        assert_eq!(
+            sanitize_output("a\x1b \nb"),
+            (vec!["a".to_string(), "b".to_string()], false)
+        );
+    }
+
+    #[test]
+    fn diff_fallback_preserves_line_continuity_and_split_badge_includes_all_clusters() {
+        // Truncated fallback with non-empty common suffix must not create a line-number jump.
+        let mut a: Vec<String> = vec!["hdr".into()];
+        let mut b: Vec<String> = vec!["hdr".into()];
+        for i in 0..(MAX_DIFF_LINES + 30) {
+            a.push(format!("a-{i}"));
+            b.push(format!("b-{i}"));
+        }
+        a.push("tail".into());
+        b.push("tail".into());
+
+        let diff = compute_unified_diff(&a, &b);
+        assert!(diff.fallback);
+        assert_eq!(diff.hunks.len(), 1);
+        let h = &diff.hunks[0];
+        let mut prev_old = None;
+        let mut prev_new = None;
+        for line in &h.lines {
+            match line {
+                DiffLine::Context {
+                    old_line, new_line, ..
+                } => {
+                    if let Some(p) = prev_old {
+                        assert_eq!(*old_line, p + 1, "old_line gap in fallback hunk");
+                    }
+                    if let Some(p) = prev_new {
+                        assert_eq!(*new_line, p + 1, "new_line gap in fallback hunk");
+                    }
+                    prev_old = Some(*old_line);
+                    prev_new = Some(*new_line);
+                }
+                DiffLine::Removed { old_line, .. } => {
+                    if let Some(p) = prev_old {
+                        assert_eq!(*old_line, p + 1, "old_line gap in fallback hunk");
+                    }
+                    prev_old = Some(*old_line);
+                }
+                DiffLine::Added { new_line, .. } => {
+                    if let Some(p) = prev_new {
+                        assert_eq!(*new_line, p + 1, "new_line gap in fallback hunk");
+                    }
+                    prev_new = Some(*new_line);
+                }
+            }
+        }
+
+        // 2 vs 2 vs 1 split badge includes minority cluster size.
+        let p = [
+            PaneId::alloc(),
+            PaneId::alloc(),
+            PaneId::alloc(),
+            PaneId::alloc(),
+            PaneId::alloc(),
+        ];
+        let mut store = FleetDiffStore::new();
+        store.open_round(
+            p[0],
+            Scope::Tab,
+            "uname",
+            1,
+            p.iter()
+                .enumerate()
+                .map(|(i, &id)| mk_pane(id, &format!("h{i}"), None, 1, i as u64 + 1))
+                .collect(),
+        );
+        for (i, (&id, out)) in p.iter().zip(["a", "a", "b", "b", "c"]).enumerate() {
+            store.apply_mark(
+                id,
+                i as u64 + 1,
+                FleetMarkEvent::CommandFinished {
+                    command_seq: 1,
+                    exit_code: Some(0),
+                    duration_ms: Some(1),
+                    output: Some(out.into()),
+                    truncated: false,
+                    hidden: false,
+                },
+            );
+        }
+        assert_eq!(
+            store.latest_summary_ref().unwrap().badge_text,
+            "Fleet Diff · 2 vs 2 vs 1 split"
+        );
+    }
+
+    #[test]
+    fn evicted_output_none_becomes_partial_integration_not_empty_match() {
+        let p0 = PaneId::alloc();
+        let p1 = PaneId::alloc();
+        let mut store = FleetDiffStore::new();
+        store.open_round(
+            p0,
+            Scope::Tab,
+            "dump",
+            1,
+            vec![
+                mk_pane(p0, "empty", None, 1, 1),
+                mk_pane(p1, "evicted", None, 1, 2),
+            ],
+        );
+        store.apply_mark(
+            p0,
+            1,
+            FleetMarkEvent::CommandFinished {
+                command_seq: 1,
+                exit_code: Some(0),
+                duration_ms: Some(1),
+                output: Some(String::new()),
+                truncated: false,
+                hidden: false,
+            },
+        );
+        store.apply_mark(
+            p1,
+            2,
+            FleetMarkEvent::CommandFinished {
+                command_seq: 1,
+                exit_code: Some(0),
+                duration_ms: Some(10),
+                output: None,
+                truncated: false,
+                hidden: false,
+            },
+        );
+        assert_eq!(
+            store.latest_round().unwrap().pane(p1).unwrap().outcome,
+            PaneOutcome::PartialIntegration { exit_code: Some(0) }
+        );
+        // Only p0 is in full-output clusters; p1 did not falsely cluster as empty output.
+        assert_eq!(store.latest_analysis_ref().unwrap().clusters.len(), 1);
     }
 }

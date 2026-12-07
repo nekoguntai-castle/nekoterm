@@ -425,6 +425,7 @@ pub fn pick_font(available: &[String]) -> Font {
 pub struct PreSubmitSnapshot {
     pub session_token: u64,
     pub command_started_seq: u64,
+    pub orphan_end_seq: u64,
     pub integration_seen: bool,
     pub command_seen: bool,
     pub hidden: bool,
@@ -1461,7 +1462,7 @@ impl TerminalView {
     /// command. Never reads the grid when input is hidden or alternate screen is active.
     pub fn pre_submit_snapshot(&self, include_command_hint: bool) -> Option<PreSubmitSnapshot> {
         let s = self.lifecycle.running()?;
-        let (command_started_seq, integration_seen, command_seen) =
+        let (command_started_seq, orphan_end_seq, integration_seen, command_seen) =
             s.terminal.shared.fleet_snapshot_meta();
         let hidden = self.input_hidden();
         let command_hint =
@@ -1475,6 +1476,7 @@ impl TerminalView {
         Some(PreSubmitSnapshot {
             session_token: s.token,
             command_started_seq,
+            orphan_end_seq,
             integration_seen,
             command_seen,
             hidden,

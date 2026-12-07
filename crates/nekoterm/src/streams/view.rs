@@ -70,6 +70,8 @@ pub enum StreamEvent {
     },
     /// A clean end: close the pane (and its tab when it was the last).
     Close,
+    /// Non-clean disconnect/end (pane stays open with disconnect banner; Fleet Diff marks ended).
+    Disconnected,
     /// The connection came up (last-used and history).
     Established,
     /// Something for a toast.
@@ -937,6 +939,9 @@ impl StreamView {
         let retryable =
             !end.is_clean() && crate::reconnect::is_retryable_end(self.transport(), &end, &reason);
         self.ended = Some(end);
+        if !matches!(self.ended, Some(ref e) if e.is_clean()) {
+            cx.emit(StreamEvent::Disconnected);
+        }
         if retryable {
             self.maybe_schedule_auto_reconnect(&reason, window, cx);
         } else {

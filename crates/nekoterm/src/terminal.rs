@@ -175,6 +175,8 @@ pub struct Shared {
     pub fleet_capture_armed: AtomicBool,
     /// Strictly monotonic mirror of `ShellState::last_started_seq()`.
     pub command_started_seq: AtomicU64,
+    /// Strictly monotonic mirror of `ShellState::last_orphan_end_seq()`.
+    pub orphan_end_seq: AtomicU64,
     /// Atomic mirror of `ShellState::integration_seen()`.
     pub integration_seen: AtomicBool,
     /// Atomic mirror of `ShellState::command_seen()`.
@@ -247,6 +249,7 @@ impl Shared {
             compacting: AtomicBool::new(false),
             fleet_capture_armed: AtomicBool::new(false),
             command_started_seq: AtomicU64::new(0),
+            orphan_end_seq: AtomicU64::new(0),
             integration_seen: AtomicBool::new(false),
             command_seen: AtomicBool::new(false),
             fleet_marks: Mutex::new(std::collections::VecDeque::new()),
@@ -268,10 +271,11 @@ impl Shared {
         lock(&self.fleet_marks).drain(..).collect()
     }
 
-    /// Lock-free snapshot of `(command_started_seq, integration_seen, command_seen)`.
-    pub fn fleet_snapshot_meta(&self) -> (u64, bool, bool) {
+    /// Lock-free snapshot of `(command_started_seq, orphan_end_seq, integration_seen, command_seen)`.
+    pub fn fleet_snapshot_meta(&self) -> (u64, u64, bool, bool) {
         (
             self.command_started_seq.load(Ordering::Acquire),
+            self.orphan_end_seq.load(Ordering::Acquire),
             self.integration_seen.load(Ordering::Acquire),
             self.command_seen.load(Ordering::Acquire),
         )
@@ -619,6 +623,8 @@ impl Shared {
                 let transition = st.mark_with_transition(term, kind, exit);
                 self.command_started_seq
                     .store(st.last_started_seq(), Ordering::Release);
+                self.orphan_end_seq
+                    .store(st.last_orphan_end_seq(), Ordering::Release);
                 if armed {
                     let hidden = self.gate.is_hidden(&self.facts(session));
                     let fleet_ev = match transition {
@@ -671,8 +677,9 @@ impl Shared {
                                 })
                             }
                         }
-                        MarkTransition::OrphanCommandEnd { exit } => {
+                        MarkTransition::OrphanCommandEnd { orphan_seq, exit } => {
                             Some(crate::ui::fleet_diff::FleetMarkEvent::OrphanCommandEnd {
+                                orphan_seq,
                                 exit_code: exit,
                                 hidden,
                             })
@@ -3517,7 +3524,7 @@ mod tests {
         // Disarmed by default: atomics update, queue stays empty.
         r.send("\x1b]133;A\x07$ \x1b]133;B\x07echo one\r\n\x1b]133;C\x07one\r\n\x1b]133;D;0\x07");
         settle(&mut r);
-        assert_eq!(r.term.shared.fleet_snapshot_meta(), (1, true, true));
+        assert_eq!(r.term.shared.fleet_snapshot_meta(), (1, 0, true, true));
         assert!(r.term.shared.take_fleet_marks().is_empty());
 
         // Arm capture: next command emits CommandStarted + CommandFinished with bounded output.
@@ -3526,7 +3533,7 @@ mod tests {
             "\x1b]133;A\x07$ \x1b]133;B\x07echo two\r\n\x1b]133;C\x07two-line\r\n\x1b]133;D;42\x07",
         );
         settle(&mut r);
-        assert_eq!(r.term.shared.fleet_snapshot_meta(), (2, true, true));
+        assert_eq!(r.term.shared.fleet_snapshot_meta(), (2, 0, true, true));
         let marks = r.term.shared.take_fleet_marks();
         assert_eq!(marks.len(), 2);
         assert!(matches!(

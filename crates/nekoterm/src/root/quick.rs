@@ -267,7 +267,7 @@ impl Root {
                 self.toast(ToastLevel::Info, quick_run::refusal_message(&q.name, r), cx)
             }
             Decision::Send => match fw_hit {
-                None => self.deliver_quick(&q.name, &resolved, q.enter, &go, skipped, cx),
+                None => self.deliver_quick(&q.name, &resolved, q.enter, &go, skipped, window, cx),
                 Some(hit) => {
                     let this = cx.entity();
                     let name = q.name.clone();
@@ -565,7 +565,9 @@ impl Root {
                                     return;
                                 }
                             }
-                            root.deliver_quick(&q.name, &resolved, q.enter, &panes, skipped, cx);
+                            root.deliver_quick(
+                                &q.name, &resolved, q.enter, &panes, skipped, window, cx,
+                            );
                         }
                     }
                 }
@@ -574,6 +576,7 @@ impl Root {
     }
 
     /// Send `text` (with optional `enter`) to each pane of `go` and say so when it was more than one.
+    #[allow(clippy::too_many_arguments)]
     fn deliver_quick(
         &mut self,
         cmd_name: &str,
@@ -581,6 +584,7 @@ impl Root {
         enter: bool,
         go: &[PaneId],
         skipped: usize,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let fleet_submit = if go.len() >= 2
@@ -610,12 +614,14 @@ impl Root {
             crate::window_hub::run_quick_in_panes(Some(self.window_id), &remote, text, enter, cx);
         }
         if let Some((src, scope, snap)) = fleet_submit {
-            let hint = if !cmd_name.trim().is_empty() {
+            let hint = if self.ws.pane(src).is_some_and(|p| p.private) {
+                ""
+            } else if !cmd_name.trim().is_empty() {
                 cmd_name
             } else {
                 text
             };
-            self.commit_fleet_round(src, scope, hint, snap, cx);
+            self.commit_fleet_round(src, scope, hint, snap, window, cx);
         }
         let name = crate::ui::display::display_text(cmd_name, 60);
         if go.len() > 1 || skipped > 0 {
