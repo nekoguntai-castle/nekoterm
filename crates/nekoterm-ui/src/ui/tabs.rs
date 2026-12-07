@@ -99,6 +99,8 @@ pub struct TabSpec {
     pub attention: bool,
     /// The tab shows one pane of several (`Tab::zoom_indicator`): a short marker by the title.
     pub zoomed: bool,
+    /// Native virtual tab mirrored from a `tmux -CC` window: renders a compact `"tmux"` badge.
+    pub tmux: bool,
     /// Output or a bell in a pane of the tab while it was not on screen (`tab_activity`): a small
     /// dot or bell after the badges. On the tab on screen only while it is zoomed and a pane hidden
     /// by the zoom has activity.
@@ -437,6 +439,20 @@ pub fn tab_strip(
                     .child("Private"),
             );
         }
+        if t.tmux {
+            tab = tab.child(
+                div()
+                    .id(("tab-tmux", tid))
+                    .flex_none()
+                    .px(px(4.0))
+                    .rounded(px(3.0))
+                    .border_1()
+                    .border_color(hsla(p.accent))
+                    .text_size(px(10.0))
+                    .text_color(hsla(p.accent_fg))
+                    .child("tmux"),
+            );
+        }
         if t.zoomed {
             tab = tab.child(
                 div()
@@ -741,6 +757,7 @@ mod tint_precedence_tests {
             kind_icon: None,
             attention: false,
             zoomed: false,
+            tmux: false,
             activity: Default::default(),
             tint,
             mark: crate::tab_mark::Mark::NONE,
@@ -914,6 +931,7 @@ mod reveal_tests {
             kind_icon: None,
             attention,
             zoomed: false,
+            tmux: false,
             activity,
             tint: None,
             mark: crate::tab_mark::Mark::NONE,

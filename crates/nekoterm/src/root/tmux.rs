@@ -1,0 +1,1050 @@
+//! Root-side orchestration for native `tmux -CC` workspace integration:
+//! gateway tab banner & status view, native virtual tabs/splits mirroring `%layout-change`,
+//! debounced window resizing, Prod Shield & Private inheritance, and clean detach/disconnect teardown.
+
+use super::*;
+use crate::session::SessionEnd;
+use crate::tmux_ui::{
+    NewTmuxPane, TmuxAdapterMsg, TmuxController, TmuxInheritedSecurity, TmuxTeardownWindow,
+    TmuxUiAction,
+};
+use crate::ui::display::tab_title_text;
+use crate::ui::widgets::{ButtonKind, button};
+use futures::StreamExt as _;
+use nekoterm_core::tmux_cc::{TmuxPaneId, TmuxSplitAxis, TmuxWindowId};
+
+/// Lifecycle phase of a `tmux -CC` gateway tab in `Root`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TmuxGatewayPhase {
+    /// `\x1bP1000p` arrived under `TmuxCcMode::Ask`; showing inline confirmation banner.
+    Asking,
+    /// Attached to tmux control mode; native virtual tabs mirror remote windows/splits.
+    Attached,
+}
+
+/// Per-gateway-pane state owned by `Root`.
+pub(super) struct TmuxGatewayState {
+    pub phase: TmuxGatewayPhase,
+    /// Original sanitized label of the gateway pane before renaming to `"tmux gateway · <host>"`.
+    pub host_label: String,
+    pub controller: TmuxController,
+    _cmd_task: Option<Task<()>>,
+    _resize_task: Option<Task<()>>,
+    resize_gen: u64,
+}
+
+/// Metadata linking a native virtual NekoTerm pane back to its tmux gateway, window, and pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TmuxVirtualPane {
+    pub gateway: PaneId,
+    pub window: TmuxWindowId,
+    pub pane: TmuxPaneId,
+}
+
+/// Format the gateway tab title (`"tmux gateway · <host>"`) from an untrusted or local host label.
+pub(super) fn gateway_tab_title(host_label: &str) -> String {
+    let clean = tab_title_text(host_label, "local");
+    format!("tmux gateway \u{00b7} {clean}")
+}
+
+/// Build the inherited [`Layers`] for a virtual tmux pane so Prod Shield `env_label`, profile,
+/// folder, tint, and overrides carry over from the gateway pane even if the gateway closes later.
+pub(super) fn inherited_layers_for_virtual(
+    gateway_layers: &Layers,
+    inherited: &TmuxInheritedSecurity,
+) -> Layers {
+    let mut layers = gateway_layers.clone();
+    if layers.env_label.is_none()
+        && let Some(id) = &inherited.env_label
+    {
+        layers.env_label = Some(id.clone());
+    }
+    layers
+}
+
+impl Root {
+    /// True if `tab_id` is a native virtual tab mirrored from a `tmux -CC` window.
+    pub(super) fn is_tmux_tab(&self, tab_id: u64) -> bool {
+        self.tmux_virtual_tabs.contains_key(&tab_id)
+    }
+
+    /// Write raw control-mode command bytes to a gateway pane's underlying terminal session.
+    fn write_tmux_gateway(&self, gateway_id: PaneId, bytes: &[u8], cx: &gpui::App) {
+        if bytes.is_empty() {
+            return;
+        }
+        if let Some(ps) = self.ws.pane(gateway_id)
+            && let Some(tv) = ps.view.terminal(cx)
+        {
+            tv.read(cx).send(bytes);
+        }
+    }
+
+    /// Ensure a `TmuxGatewayState` exists for `gateway_id`, spawning its wake pump task once.
+    fn ensure_tmux_gateway(
+        &mut self,
+        gateway_id: PaneId,
+        phase: TmuxGatewayPhase,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(gw) = self.tmux_gateways.get_mut(&gateway_id) {
+            gw.phase = phase;
+            return;
+        }
+        let host_label = self
+            .ws
+            .pane(gateway_id)
+            .map(|ps| {
+                if !ps.open_label.is_empty() {
+                    ps.open_label.clone()
+                } else {
+                    ps.title.clone()
+                }
+            })
+            .unwrap_or_else(|| "local".to_string());
+        let host_label = tab_title_text(&host_label, "local");
+
+        let (wake_tx, mut wake_rx) = futures::channel::mpsc::unbounded::<()>();
+        let wake = Arc::new(move || {
+            let _ = wake_tx.unbounded_send(());
+        });
+        let controller = TmuxController::new(Some(wake));
+        let cmd_task = cx.spawn(async move |this, cx| {
+            while wake_rx.next().await.is_some() {
+                let ok = this.update(cx, |root, cx| {
+                    let out = root
+                        .tmux_gateways
+                        .get_mut(&gateway_id)
+                        .map(|gw| gw.controller.drain_pane_cmds())
+                        .unwrap_or_default();
+                    if !out.is_empty() {
+                        root.write_tmux_gateway(gateway_id, &out, cx);
+                    }
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        });
+        self.tmux_gateways.insert(
+            gateway_id,
+            TmuxGatewayState {
+                phase,
+                host_label,
+                controller,
+                _cmd_task: Some(cmd_task),
+                _resize_task: None,
+                resize_gen: 0,
+            },
+        );
+    }
+
+    /// Handle a `TmuxAdapterMsg` emitted by a gateway pane's stream adapter.
+    pub(super) fn on_tmux_adapter_msg(
+        &mut self,
+        gateway_id: PaneId,
+        msg: TmuxAdapterMsg,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ws.pane(gateway_id).is_none() {
+            return;
+        }
+        match msg {
+            TmuxAdapterMsg::Offer => {
+                self.ensure_tmux_gateway(gateway_id, TmuxGatewayPhase::Asking, cx);
+                cx.notify();
+            }
+            TmuxAdapterMsg::OfferDismissed => {
+                let is_asking = self
+                    .tmux_gateways
+                    .get(&gateway_id)
+                    .is_some_and(|gw| gw.phase == TmuxGatewayPhase::Asking);
+                if is_asking {
+                    self.tmux_gateways.remove(&gateway_id);
+                    cx.notify();
+                }
+            }
+            TmuxAdapterMsg::WireBytes(bytes) => {
+                self.ensure_tmux_gateway(gateway_id, TmuxGatewayPhase::Attached, cx);
+                let actions = self
+                    .tmux_gateways
+                    .get_mut(&gateway_id)
+                    .map(|gw| gw.controller.feed_wire_bytes(&bytes))
+                    .unwrap_or_default();
+                self.apply_tmux_actions(gateway_id, actions, window, cx);
+            }
+            TmuxAdapterMsg::ControlEnded => {
+                if let Some(gw) = self.tmux_gateways.get_mut(&gateway_id)
+                    && gw.phase == TmuxGatewayPhase::Attached
+                {
+                    let torn = gw.controller.teardown(SessionEnd::Exited(0));
+                    let orig_label = gw.host_label.clone();
+                    self.tmux_gateways.remove(&gateway_id);
+                    self.teardown_tmux_virtual_tabs(&torn, window, cx);
+                    self.restore_gateway_label(gateway_id, &orig_label, window, cx);
+                }
+            }
+        }
+    }
+
+    /// User clicked "Attach native tabs" on the `Ask` inline banner.
+    pub(super) fn attach_tmux_gateway(
+        &mut self,
+        gateway_id: PaneId,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(gw) = self.tmux_gateways.get_mut(&gateway_id) {
+            gw.phase = TmuxGatewayPhase::Attached;
+        }
+        if let Some(ps) = self.ws.pane(gateway_id)
+            && let Some(tv) = ps.view.terminal(cx)
+            && let Some(ctl) = tv.read(cx).tmux_control()
+        {
+            ctl.attach();
+        }
+        cx.notify();
+    }
+
+    /// User clicked "Detach / Keep raw" on the `Ask` inline banner: releases buffered bytes back
+    /// to the raw terminal without injecting any remote commands.
+    pub(super) fn decline_tmux_gateway(
+        &mut self,
+        gateway_id: PaneId,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.tmux_gateways.remove(&gateway_id);
+        if let Some(ps) = self.ws.pane(gateway_id)
+            && let Some(tv) = ps.view.terminal(cx)
+            && let Some(ctl) = tv.read(cx).tmux_control()
+        {
+            ctl.keep_raw();
+        }
+        cx.notify();
+    }
+
+    /// Detach cleanly from tmux (`detach-client`) and tear down all local virtual tabs/panes
+    /// without killing the remote tmux session.
+    pub(super) fn detach_tmux_gateway(
+        &mut self,
+        gateway_id: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut gw) = self.tmux_gateways.remove(&gateway_id) else {
+            return;
+        };
+        if gw.phase == TmuxGatewayPhase::Asking {
+            if let Some(ps) = self.ws.pane(gateway_id)
+                && let Some(tv) = ps.view.terminal(cx)
+                && let Some(ctl) = tv.read(cx).tmux_control()
+            {
+                ctl.keep_raw();
+            }
+            cx.notify();
+            return;
+        }
+        let (outbound, torn) = gw.controller.detach();
+        if !outbound.is_empty() {
+            self.write_tmux_gateway(gateway_id, &outbound, cx);
+        }
+        if let Some(ps) = self.ws.pane(gateway_id)
+            && let Some(tv) = ps.view.terminal(cx)
+            && let Some(ctl) = tv.read(cx).tmux_control()
+        {
+            ctl.detach_complete();
+        }
+        self.teardown_tmux_virtual_tabs(&torn, window, cx);
+        self.restore_gateway_label(gateway_id, &gw.host_label, window, cx);
+        if let Some(tab_idx) = self.ws.tab_index_of(gateway_id) {
+            self.select(tab_idx, window, cx);
+        }
+    }
+
+    /// Handle abrupt gateway SSH/PTY disconnect or local close: tear down every virtual pane and
+    /// tab cleanly so zero zombie panes or dangling `PaneId`s remain.
+    pub(super) fn on_tmux_gateway_disconnected(
+        &mut self,
+        gateway_id: PaneId,
+        end: &SessionEnd,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut gw) = self.tmux_gateways.remove(&gateway_id) else {
+            return;
+        };
+        let torn = gw.controller.on_gateway_disconnected(end);
+        self.teardown_tmux_virtual_tabs(&torn, window, cx);
+        self.restore_gateway_label(gateway_id, &gw.host_label, window, cx);
+    }
+
+    /// Before closing a tab, if it contains any active tmux gateway pane(s), detach cleanly
+    /// (`detach-client`) and tear down their virtual tmux tabs without killing the remote tmux
+    /// session. Returns `true` if `tab_id` itself is a virtual tmux tab whose close was delegated
+    /// to tmux (`kill-pane` for its panes).
+    pub(super) fn prepare_close_tab_for_tmux(
+        &mut self,
+        tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(&(gateway_id, _)) = self.tmux_virtual_tabs.get(&tab_id)
+            && self
+                .tmux_gateways
+                .get(&gateway_id)
+                .is_some_and(|gw| gw.controller.is_active())
+        {
+            let pane_ids: Vec<TmuxPaneId> = self
+                .ws
+                .tab_index_by_id(tab_id)
+                .map(|idx| {
+                    self.ws.tabs[idx]
+                        .all_panes()
+                        .into_iter()
+                        .filter_map(|pid| self.tmux_virtual_panes.get(&pid).map(|vp| vp.pane))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !pane_ids.is_empty() {
+                let mut outbound = Vec::new();
+                if let Some(gw) = self.tmux_gateways.get_mut(&gateway_id) {
+                    for tp in pane_ids {
+                        outbound.extend_from_slice(&gw.controller.kill_pane(tp));
+                    }
+                }
+                self.write_tmux_gateway(gateway_id, &outbound, cx);
+                return true;
+            }
+        }
+
+        // If this tab contains any gateway pane(s), send `detach-client` and cleanly tear down
+        // all of their virtual tmux tabs BEFORE closing the gateway tab itself.
+        let gateway_panes: Vec<PaneId> = self
+            .ws
+            .tab_index_by_id(tab_id)
+            .map(|idx| {
+                self.ws.tabs[idx]
+                    .all_panes()
+                    .into_iter()
+                    .filter(|pid| self.tmux_gateways.contains_key(pid))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for gw_id in gateway_panes {
+            self.detach_tmux_gateway(gw_id, window, cx);
+        }
+        false
+    }
+
+    /// Route `SplitPane` on a virtual tmux pane to tmux (`split-window -h/-v -t %id`) so tmux
+    /// replies with `%layout-change` as the single source of truth. Returns `true` if handled.
+    pub(super) fn tmux_split_pane(&mut self, pane_id: PaneId, axis: Axis, cx: &gpui::App) -> bool {
+        let Some(&vp) = self.tmux_virtual_panes.get(&pane_id) else {
+            return false;
+        };
+        let tmux_axis = match axis {
+            Axis::Horizontal => TmuxSplitAxis::Horizontal,
+            Axis::Vertical => TmuxSplitAxis::Vertical,
+        };
+        let outbound = self
+            .tmux_gateways
+            .get_mut(&vp.gateway)
+            .map(|gw| gw.controller.split_window(vp.pane, tmux_axis))
+            .unwrap_or_default();
+        if !outbound.is_empty() {
+            self.write_tmux_gateway(vp.gateway, &outbound, cx);
+        }
+        true
+    }
+
+    /// Route user-initiated `ClosePane` on a virtual tmux pane to tmux (`kill-pane -t %id`).
+    /// Returns `true` if handled via tmux (pane will be removed when `%layout-change` / `%window-close`
+    /// arrives).
+    pub(super) fn tmux_kill_pane(&mut self, pane_id: PaneId, cx: &gpui::App) -> bool {
+        let Some(&vp) = self.tmux_virtual_panes.get(&pane_id) else {
+            return false;
+        };
+        let outbound = self
+            .tmux_gateways
+            .get_mut(&vp.gateway)
+            .filter(|gw| gw.controller.is_active())
+            .map(|gw| gw.controller.kill_pane(vp.pane))
+            .unwrap_or_default();
+        if outbound.is_empty() {
+            return false;
+        }
+        self.write_tmux_gateway(vp.gateway, &outbound, cx);
+        true
+    }
+
+    /// Notify the tmux controller when a virtual tmux tab's viewport grid size changes (debounced
+    /// `150 ms` and suppressed while applying an inbound `%layout-change`).
+    pub(super) fn tmux_on_tab_resized(
+        &mut self,
+        tab_id: u64,
+        cols: u16,
+        rows: u16,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(&(gateway_id, tmux_win)) = self.tmux_virtual_tabs.get(&tab_id) else {
+            return;
+        };
+        let Some(gw) = self.tmux_gateways.get_mut(&gateway_id) else {
+            return;
+        };
+        let now = Instant::now();
+        if !gw.controller.request_resize(tmux_win, cols, rows, now) {
+            return;
+        }
+        let delay = gw
+            .controller
+            .next_resize_deadline()
+            .map(|d| d.saturating_duration_since(now))
+            .unwrap_or(crate::tmux_ui::RESIZE_DEBOUNCE);
+        gw.resize_gen = gw.resize_gen.wrapping_add(1);
+        let resize_gen = gw.resize_gen;
+        gw._resize_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |root, cx| {
+                let out = root
+                    .tmux_gateways
+                    .get_mut(&gateway_id)
+                    .filter(|g| g.resize_gen == resize_gen)
+                    .map(|g| g.controller.flush_due_resizes(Instant::now()))
+                    .unwrap_or_default();
+                if !out.is_empty() {
+                    root.write_tmux_gateway(gateway_id, &out, cx);
+                }
+            });
+        }));
+    }
+
+    /// Render the inline `Ask` confirmation banner or `Attached` gateway status view for `pane_id`.
+    pub(super) fn render_tmux_gateway_overlay(
+        &self,
+        pane_id: PaneId,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let gw = self.tmux_gateways.get(&pane_id)?;
+        let this = cx.entity();
+        match gw.phase {
+            TmuxGatewayPhase::Asking => {
+                let (t_attach, t_decline) = (this.clone(), this);
+                Some(
+                    div()
+                        .id(("tmux-ask-banner", pane_id.raw()))
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .bg(hsla(p.panel))
+                        .border_b_1()
+                        .border_color(hsla(p.accent))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(hsla(p.text))
+                                        .child("tmux control mode detected"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(hsla(p.text_dim))
+                                        .child("Attach native tabs and splits for this tmux session, or keep raw output."),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(button(
+                                    ("tmux-ask-attach", pane_id.raw()),
+                                    "Attach native tabs",
+                                    ButtonKind::Primary,
+                                    true,
+                                    p,
+                                    move |_e, window, cx| {
+                                        t_attach.update(cx, |r, cx| {
+                                            r.attach_tmux_gateway(pane_id, window, cx);
+                                        });
+                                    },
+                                ))
+                                .child(button(
+                                    ("tmux-ask-decline", pane_id.raw()),
+                                    "Detach / Keep raw",
+                                    ButtonKind::Secondary,
+                                    true,
+                                    p,
+                                    move |_e, window, cx| {
+                                        t_decline.update(cx, |r, cx| {
+                                            r.decline_tmux_gateway(pane_id, window, cx);
+                                        });
+                                    },
+                                )),
+                        )
+                        .into_any_element(),
+                )
+            }
+            TmuxGatewayPhase::Attached => {
+                let summary = gw.controller.gateway_summary();
+                let header = gateway_tab_title(&gw.host_label);
+                let mut health = format!(
+                    "Connected \u{00b7} {} window{}, {} pane{}",
+                    summary.windows.len(),
+                    if summary.windows.len() == 1 { "" } else { "s" },
+                    summary.total_panes,
+                    if summary.total_panes == 1 { "" } else { "s" },
+                );
+                if summary.paused_panes > 0 {
+                    health.push_str(&format!(" \u{00b7} {} paused", summary.paused_panes));
+                }
+                let (t_new, t_detach) = (this.clone(), this.clone());
+                let mut win_list = div().flex().flex_col().gap(px(4.0)).w_full();
+                if summary.windows.is_empty() {
+                    win_list = win_list.child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(hsla(p.text_dim))
+                            .child("Synchronizing tmux windows\u{2026}"),
+                    );
+                } else {
+                    for w in &summary.windows {
+                        let tab_id = w.tab_id;
+                        let tmux_win = w.window;
+                        let t_pick = this.clone();
+                        let pane_word = if w.pane_count == 1 { "pane" } else { "panes" };
+                        let hover_bg = p.hover;
+                        win_list = win_list.child(
+                            div()
+                                .id(("tmux-gw-win", tab_id))
+                                .w_full()
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .rounded(px(5.0))
+                                .bg(hsla(p.panel))
+                                .border_1()
+                                .border_color(hsla(if w.active { p.accent } else { p.border }))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hsla(hover_bg)))
+                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(move |_e, window, cx| {
+                                    t_pick.update(cx, |r, cx| {
+                                        if let Some(idx) = r.ws.tab_index_by_id(tab_id) {
+                                            r.select(idx, window, cx);
+                                        }
+                                        let out = r
+                                            .tmux_gateways
+                                            .get_mut(&pane_id)
+                                            .map(|g| g.controller.select_window(tmux_win))
+                                            .unwrap_or_default();
+                                        r.write_tmux_gateway(pane_id, &out, cx);
+                                    });
+                                })
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(crate::ui::widgets::badge(
+                                            w.window.to_string(),
+                                            p.accent,
+                                            p.accent_fg,
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .text_color(hsla(p.text))
+                                                .child(w.name.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(hsla(p.text_dim))
+                                        .child(format!("{} {pane_word}", w.pane_count)),
+                                ),
+                        );
+                    }
+                }
+
+                let mut card = div()
+                    .w(px(520.0))
+                    .max_w_full()
+                    .p(px(18.0))
+                    .rounded(px(8.0))
+                    .bg(hsla(p.raised))
+                    .border_1()
+                    .border_color(hsla(p.border))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(15.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(hsla(p.text))
+                                    .child(header),
+                            )
+                            .when_some(summary.session_name, |d, name| {
+                                d.child(crate::ui::widgets::badge(name, p.accent, p.accent_fg))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(hsla(p.text_dim))
+                            .child(health),
+                    )
+                    .child(win_list)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(button(
+                                ("tmux-gw-new-win", pane_id.raw()),
+                                "New tmux window",
+                                ButtonKind::Secondary,
+                                true,
+                                p,
+                                move |_e, _window, cx| {
+                                    t_new.update(cx, |r, cx| {
+                                        let out = r
+                                            .tmux_gateways
+                                            .get_mut(&pane_id)
+                                            .map(|g| g.controller.new_window())
+                                            .unwrap_or_default();
+                                        r.write_tmux_gateway(pane_id, &out, cx);
+                                    });
+                                },
+                            ))
+                            .child(button(
+                                ("tmux-gw-detach", pane_id.raw()),
+                                "Detach tmux",
+                                ButtonKind::Danger,
+                                true,
+                                p,
+                                move |_e, window, cx| {
+                                    t_detach.update(cx, |r, cx| {
+                                        r.detach_tmux_gateway(pane_id, window, cx);
+                                    });
+                                },
+                            )),
+                    );
+
+                card = card.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                });
+
+                Some(
+                    div()
+                        .id(("tmux-gateway-view", pane_id.raw()))
+                        .absolute()
+                        .inset_0()
+                        .bg(hsla(p.bg))
+                        .p(px(24.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(card)
+                        .into_any_element(),
+                )
+            }
+        }
+    }
+
+    fn apply_tmux_actions(
+        &mut self,
+        gateway_id: PaneId,
+        actions: Vec<TmuxUiAction>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut need_title_refresh = false;
+        let mut need_notify = false;
+        for action in actions {
+            match action {
+                TmuxUiAction::Entered => {
+                    if let Some(gw) = self.tmux_gateways.get(&gateway_id) {
+                        let gw_title = gateway_tab_title(&gw.host_label);
+                        if let Some(ps) = self.ws.pane_mut(gateway_id) {
+                            ps.open_label = gw_title.clone();
+                            ps.title = gw_title;
+                        }
+                    }
+                    need_title_refresh = true;
+                }
+                TmuxUiAction::SessionChanged => {
+                    need_notify = true;
+                }
+                TmuxUiAction::WindowSynced {
+                    window: tmux_win,
+                    tab_id,
+                    name,
+                    layout,
+                    active,
+                    added_panes,
+                    removed_panes,
+                } => {
+                    self.apply_tmux_window_sync(
+                        gateway_id,
+                        tmux_win,
+                        tab_id,
+                        name,
+                        layout,
+                        active,
+                        added_panes,
+                        removed_panes,
+                        window,
+                        cx,
+                    );
+                    need_title_refresh = true;
+                }
+                TmuxUiAction::WindowRenamed { tab_id, name } => {
+                    let clean = tab_title_text(&name, "tmux");
+                    if let Some(idx) = self.ws.tab_index_by_id(tab_id) {
+                        let panes = self.ws.tabs[idx].all_panes();
+                        for pid in panes {
+                            if let Some(ps) = self.ws.pane_mut(pid) {
+                                ps.open_label = clean.clone();
+                                ps.title = clean.clone();
+                            }
+                        }
+                        self.ws.tabs[idx].title = clean;
+                    }
+                    need_title_refresh = true;
+                }
+                TmuxUiAction::WindowClosed { tab_id, pane_ids } => {
+                    let torn = vec![TmuxTeardownWindow {
+                        window: TmuxWindowId(0),
+                        tab_id,
+                        pane_ids,
+                    }];
+                    self.teardown_tmux_virtual_tabs(&torn, window, cx);
+                    need_title_refresh = true;
+                }
+                TmuxUiAction::ActiveWindowChanged => {
+                    need_notify = true;
+                }
+                TmuxUiAction::Exited { reason, torn_down } => {
+                    let orig_label = self
+                        .tmux_gateways
+                        .remove(&gateway_id)
+                        .map(|g| g.host_label)
+                        .unwrap_or_else(|| "local".into());
+                    self.teardown_tmux_virtual_tabs(&torn_down, window, cx);
+                    self.restore_gateway_label(gateway_id, &orig_label, window, cx);
+                    if let Some(r) = reason {
+                        let clean = tab_title_text(&r, "");
+                        if !clean.is_empty() {
+                            self.toast(ToastLevel::Info, format!("tmux exited: {clean}"), cx);
+                        }
+                    }
+                    need_title_refresh = true;
+                }
+                TmuxUiAction::Aborted { error, torn_down } => {
+                    let orig_label = self
+                        .tmux_gateways
+                        .remove(&gateway_id)
+                        .map(|g| g.host_label)
+                        .unwrap_or_else(|| "local".into());
+                    self.teardown_tmux_virtual_tabs(&torn_down, window, cx);
+                    self.restore_gateway_label(gateway_id, &orig_label, window, cx);
+                    self.toast(
+                        ToastLevel::Warning,
+                        format!("tmux control mode aborted: {error}"),
+                        cx,
+                    );
+                    need_title_refresh = true;
+                }
+                TmuxUiAction::Outbound(bytes) => {
+                    self.write_tmux_gateway(gateway_id, &bytes, cx);
+                }
+            }
+        }
+        if need_title_refresh {
+            self.refresh_titles(window, cx);
+        } else if need_notify {
+            cx.notify();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_tmux_window_sync(
+        &mut self,
+        gateway_id: PaneId,
+        tmux_win: TmuxWindowId,
+        tab_id: u64,
+        name: String,
+        layout: panes::Layout,
+        active: bool,
+        added_panes: Vec<NewTmuxPane>,
+        removed_panes: Vec<PaneId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(gw) = self.tmux_gateways.get_mut(&gateway_id) {
+            gw.controller.set_applying_inbound_layout(true);
+        }
+
+        // Snapshot security & privacy policy from gateway (CRITICAL: Private & Prod Shield inheritance).
+        let gw_private = self.pane_is_private(gateway_id);
+        let gw_env = self.pane_env_label(gateway_id, cx);
+        let (gw_layers, gw_bookmark_id, gw_observe) = match self.ws.pane(gateway_id) {
+            Some(ps) => (
+                ps.layers.clone(),
+                ps.live_bookmark_id(cx).map(str::to_string),
+                ps.view.is_observe(cx),
+            ),
+            None => (Layers::default(), None, false),
+        };
+        let inherited = TmuxInheritedSecurity::from_gateway(gw_private, &gw_env, gw_observe);
+        let virt_layers = inherited_layers_for_virtual(&gw_layers, &inherited);
+        let fw_enabled = crate::prod_shield::firewall_enabled(&self.settings);
+        let custom_rules = Arc::new(crate::prod_shield::custom_rules(&self.settings));
+        let clean_name = tab_title_text(&name, &tmux_win.to_string());
+        let size = self.content_size(window);
+
+        let mut new_states: Vec<(PaneId, PaneState)> = Vec::with_capacity(added_panes.len());
+        for new_pane in added_panes {
+            let pid = new_pane.pane_id;
+            let tmux_pane = new_pane.tmux_pane;
+            let mut settings = self.term_settings(&virt_layers, cx);
+            settings.log = None;
+            let tid = self.theme_id_of(&virt_layers, None, false).to_string();
+            let theme = self.renderer_theme(&tid, settings.min_contrast);
+            let (cols, rows) = estimate_grid_for(window, &settings.font, settings.font_size, size);
+            let pane_title = clean_name.clone();
+            let prod_fw = fw_enabled && inherited.is_production;
+            let rules = custom_rules.clone();
+            let obs = inherited.observe;
+            let view = cx.new(|cx| {
+                let mut tv = TerminalView::from_connected_with(
+                    settings,
+                    theme,
+                    pane_title.clone(),
+                    new_pane.connected,
+                    None,
+                    cols,
+                    rows,
+                    cx,
+                );
+                tv.set_observe(obs, cx);
+                tv.set_prod_firewall(prod_fw, rules);
+                tv
+            });
+            let pane = Pane::Local(view);
+            let sub = self.subscribe_pane(pid, &pane, None, window, cx);
+            self.tmux_virtual_panes.insert(
+                pid,
+                TmuxVirtualPane {
+                    gateway: gateway_id,
+                    window: tmux_win,
+                    pane: tmux_pane,
+                },
+            );
+            new_states.push((
+                pid,
+                PaneState {
+                    view: pane,
+                    title: clean_name.clone(),
+                    osc: String::new(),
+                    bookmark_id: gw_bookmark_id.clone(),
+                    fingerprint: None,
+                    layers: virt_layers.clone(),
+                    log: LogMeta {
+                        overrides: None,
+                        host: "tmux".into(),
+                        kind: "tmux",
+                        title: clean_name.clone(),
+                        stopped: false,
+                    },
+                    private: inherited.private,
+                    quick_text: None,
+                    open_label: clean_name.clone(),
+                    activity: Default::default(),
+                    history_target: None,
+                    broadcast_opt_out: false,
+                    _sub: Some(sub),
+                },
+            ));
+        }
+
+        self.tmux_virtual_tabs
+            .insert(tab_id, (gateway_id, tmux_win));
+
+        let was_new_tab = self.ws.tab_index_by_id(tab_id).is_none();
+        if was_new_tab {
+            let idx = self
+                .ws
+                .push_layout_tab(tab_id, clean_name, None, layout, new_states);
+            if active {
+                self.select(idx, window, cx);
+            }
+        } else if let Some(removed_states) = self.ws.sync_tab_layout(tab_id, layout, new_states) {
+            for (rid, st) in removed_states {
+                self.tmux_virtual_panes.remove(&rid);
+                let was_private = st.private;
+                drop(st);
+                crate::window_hub::fleet_pane_ended(Some(self.window_id), rid, was_private, cx);
+                self.pending.drop_pane(rid);
+            }
+        }
+
+        for rid in removed_panes {
+            self.tmux_virtual_panes.remove(&rid);
+        }
+
+        self.broadcast_reconcile(false, cx);
+        self.prune_marks();
+        self.sync_prod_firewalls(cx);
+        self.sync_pane_visibility(cx);
+        self.apply_sizes(window, cx);
+
+        if let Some(gw) = self.tmux_gateways.get_mut(&gateway_id) {
+            gw.controller.set_applying_inbound_layout(false);
+        }
+    }
+
+    /// Close virtual tmux tabs locally without sending `kill-pane` to tmux.
+    fn teardown_tmux_virtual_tabs(
+        &mut self,
+        windows: &[TmuxTeardownWindow],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if windows.is_empty() {
+            return;
+        }
+        let mut removed_any = false;
+        let old_active = self.ws.active;
+        for w in windows {
+            self.tmux_virtual_tabs.remove(&w.tab_id);
+            for pid in &w.pane_ids {
+                self.tmux_virtual_panes.remove(pid);
+            }
+            let Some(idx) = self.ws.tab_index_by_id(w.tab_id) else {
+                continue;
+            };
+            let removed = self.ws.close_tab(idx);
+            if removed.is_empty() {
+                continue;
+            }
+            removed_any = true;
+            let ids: Vec<(PaneId, bool)> =
+                removed.iter().map(|(id, st)| (*id, st.private)).collect();
+            drop(removed);
+            for &(id, was_private) in &ids {
+                self.tmux_virtual_panes.remove(&id);
+                crate::window_hub::fleet_pane_ended(Some(self.window_id), id, was_private, cx);
+                self.pending.drop_pane(id);
+            }
+        }
+        if removed_any {
+            self.broadcast_reconcile(false, cx);
+            self.prune_marks();
+            self.prune_quick_saves();
+            if !self.ws.is_empty() {
+                self.select(self.ws.active.min(self.ws.tabs.len() - 1), window, cx);
+            } else {
+                self.after_tab_removed(0, old_active, window, cx);
+            }
+        }
+    }
+
+    fn restore_gateway_label(
+        &mut self,
+        gateway_id: PaneId,
+        orig_label: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ps) = self.ws.pane_mut(gateway_id) {
+            ps.open_label = orig_label.to_string();
+            ps.title = orig_label.to_string();
+        }
+        self.refresh_titles(window, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gateway_tab_title_sanitizes_untrusted_host_text() {
+        assert_eq!(
+            gateway_tab_title("prod-web-01"),
+            "tmux gateway · prod-web-01"
+        );
+        assert_eq!(gateway_tab_title(""), "tmux gateway · local");
+        let hostile = gateway_tab_title("web\x1b]0;evil\x07\n\u{202e}host");
+        assert!(hostile.starts_with("tmux gateway · "));
+        assert!(!hostile.contains('\x1b'));
+        assert!(!hostile.contains('\n'));
+        assert!(!hostile.contains('\u{202e}'));
+    }
+
+    #[test]
+    fn virtual_tmux_panes_inherit_prod_shield_env_label_and_private_flag() {
+        let gw_layers = Layers {
+            profile_id: Some("prod-prof".into()),
+            env_label: None,
+            ..Layers::default()
+        };
+        let prod_env = crate::prod_shield::PaneEnv {
+            is_production: true,
+            label_id: Some("production".into()),
+            label_name: Some("Production".into()),
+        };
+        let sec = TmuxInheritedSecurity::from_gateway(true, &prod_env, true);
+        assert!(sec.private);
+        assert!(sec.is_production);
+        assert!(sec.observe);
+
+        let virt_layers = inherited_layers_for_virtual(&gw_layers, &sec);
+        assert_eq!(virt_layers.env_label.as_deref(), Some("production"));
+        assert_eq!(virt_layers.profile_id.as_deref(), Some("prod-prof"));
+    }
+}

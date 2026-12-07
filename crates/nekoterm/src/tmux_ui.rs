@@ -569,6 +569,7 @@ impl PreLayoutBuffer {
         self.bufs.clear();
     }
 
+    #[cfg(test)]
     pub fn pane_count(&self) -> usize {
         self.bufs.len()
     }
@@ -735,7 +736,7 @@ pub enum TmuxUiAction {
     /// Control mode entered (`\x1bP1000p`).
     Entered,
     /// Session metadata updated (`%session-changed`).
-    SessionChanged { name: String },
+    SessionChanged,
     /// A tmux window was added or its layout changed; `Root` creates or updates its native tab.
     WindowSynced {
         window: TmuxWindowId,
@@ -747,19 +748,11 @@ pub enum TmuxUiAction {
         removed_panes: Vec<PaneId>,
     },
     /// A tmux window was renamed (`%window-renamed`).
-    WindowRenamed {
-        window: TmuxWindowId,
-        tab_id: u64,
-        name: String,
-    },
+    WindowRenamed { tab_id: u64, name: String },
     /// A tmux window was closed (`%window-close`).
-    WindowClosed {
-        window: TmuxWindowId,
-        tab_id: u64,
-        pane_ids: Vec<PaneId>,
-    },
+    WindowClosed { tab_id: u64, pane_ids: Vec<PaneId> },
     /// Active tmux window changed (`%session-window-changed`).
-    ActiveWindowChanged { window: TmuxWindowId, tab_id: u64 },
+    ActiveWindowChanged,
     /// Control mode exited cleanly (`%exit` or ST `\x1b\\`).
     Exited {
         reason: Option<String>,
@@ -770,8 +763,6 @@ pub enum TmuxUiAction {
         error: String,
         torn_down: Vec<TmuxTeardownWindow>,
     },
-    /// Bytes outside tmux control mode (e.g., after `%exit`) to feed back to the gateway terminal.
-    Passthrough(Vec<u8>),
     /// Serialized tmux control-mode commands to write to the gateway session.
     Outbound(Vec<u8>),
 }
@@ -849,36 +840,13 @@ impl TmuxController {
         self.channel_cap_override = Some((cap, max_bytes, low));
     }
 
-    pub fn phase(&self) -> TmuxPhase {
-        self.client.phase()
-    }
-
     pub fn is_active(&self) -> bool {
         self.client.is_active()
     }
 
-    pub fn tab_id_for_window(&self, window: TmuxWindowId) -> Option<u64> {
-        self.window_to_tab.get(&window).copied()
-    }
-
-    pub fn window_for_tab(&self, tab_id: u64) -> Option<TmuxWindowId> {
-        self.tab_to_window.get(&tab_id).copied()
-    }
-
-    pub fn tmux_pane_for_local(&self, pane_id: PaneId) -> Option<(TmuxWindowId, TmuxPaneId)> {
-        self.local_to_pane.get(&pane_id).copied()
-    }
-
-    pub fn local_pane_for_tmux(&self, pane: TmuxPaneId) -> Option<PaneId> {
-        self.pane_to_local.get(&pane).copied()
-    }
-
+    #[cfg(test)]
     pub fn all_virtual_tab_ids(&self) -> Vec<u64> {
         self.window_to_tab.values().copied().collect()
-    }
-
-    pub fn applying_inbound_layout(&self) -> bool {
-        self.applying_inbound_layout
     }
 
     /// Suppress outbound resize requests while `Root` applies an inbound `%layout-change`.
@@ -947,9 +915,8 @@ impl TmuxController {
                     }
                     actions.push(TmuxUiAction::Entered);
                 }
-                TmuxEvent::SessionChanged { name, .. } => {
-                    let clean = tab_title_text(&name, "tmux");
-                    actions.push(TmuxUiAction::SessionChanged { name: clean });
+                TmuxEvent::SessionChanged { .. } => {
+                    actions.push(TmuxUiAction::SessionChanged);
                 }
                 TmuxEvent::Output { pane, data } | TmuxEvent::ExtendedOutput { pane, data, .. } => {
                     if let Some(ch) = self.channels.get(&pane) {
@@ -968,7 +935,6 @@ impl TmuxController {
                     self.window_names.insert(window, clean.clone());
                     if let Some(&tab_id) = self.window_to_tab.get(&window) {
                         actions.push(TmuxUiAction::WindowRenamed {
-                            window,
                             tab_id,
                             name: clean,
                         });
@@ -977,7 +943,6 @@ impl TmuxController {
                 TmuxEvent::WindowClose(window) => {
                     if let Some(closed) = self.close_window_mapping(window, SessionEnd::Exited(0)) {
                         actions.push(TmuxUiAction::WindowClosed {
-                            window: closed.window,
                             tab_id: closed.tab_id,
                             pane_ids: closed.pane_ids,
                         });
@@ -999,8 +964,8 @@ impl TmuxController {
                     }
                 }
                 TmuxEvent::SessionWindowChanged { window, .. } => {
-                    if let Some(&tab_id) = self.window_to_tab.get(&window) {
-                        actions.push(TmuxUiAction::ActiveWindowChanged { window, tab_id });
+                    if self.window_to_tab.contains_key(&window) {
+                        actions.push(TmuxUiAction::ActiveWindowChanged);
                     }
                 }
                 TmuxEvent::Pause(pane) => {
@@ -1077,9 +1042,6 @@ impl TmuxController {
 
         if self.client.has_outbound() {
             actions.push(TmuxUiAction::Outbound(self.client.take_outbound()));
-        }
-        if !out.passthrough.is_empty() {
-            actions.push(TmuxUiAction::Passthrough(out.passthrough));
         }
         actions
     }

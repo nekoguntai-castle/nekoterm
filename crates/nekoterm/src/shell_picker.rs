@@ -473,6 +473,7 @@ mod gpui_tests {
                     kind_icon: None,
                     attention: false,
                     zoomed: false,
+                    tmux: false,
                     tint: None,
                     mark: crate::tab_mark::Mark::NONE,
                     private: false,

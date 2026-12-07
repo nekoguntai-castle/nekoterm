@@ -5338,6 +5338,44 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
+            .child({
+                use crate::tmux_ui::TmuxCcMode;
+                let tmux_mode = crate::tmux_ui::mode(&self.s);
+                let tmux_segs = [
+                    (TmuxCcMode::Off, "Off", 0usize),
+                    (TmuxCcMode::Ask, "Ask", 1usize),
+                    (TmuxCcMode::Auto, "Auto", 2usize),
+                ]
+                .into_iter()
+                .map(|(m, label, idx)| {
+                    segment(
+                        ("tmux-cc-mode", idx),
+                        label,
+                        tmux_mode == m,
+                        p,
+                        cx.listener(move |this, _e, _w, cx| {
+                            this.queue(
+                                crate::tmux_ui::SETTING_KEY,
+                                move |s| crate::tmux_ui::set_mode(s, m),
+                                cx,
+                            );
+                            this.flush(cx);
+                        }),
+                    )
+                })
+                .collect();
+                self.setting_row_stacked(
+                    crate::tmux_ui::SETTING_KEY,
+                    form_row_stacked(
+                        "tmux control mode",
+                        Some("How to handle tmux -CC control mode sequences. Ask confirms before opening native tabs; Off passes bytes straight through; Auto attaches immediately".into()),
+                        segmented("tmux-cc-mode", p, tmux_segs),
+                        p,
+                    ),
+                    p,
+                    cx,
+                )
+            })
             .child(section_title("Prod Shield", p))
             .child({
                 let fw_on = crate::prod_shield::firewall_enabled(&self.s);

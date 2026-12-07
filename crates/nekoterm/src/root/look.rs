@@ -129,7 +129,7 @@ impl Root {
         resolve(&self.settings, self.profile_for(l), &l.overrides).values
     }
 
-    fn active_layers(&self) -> Layers {
+    pub(super) fn active_layers(&self) -> Layers {
         self.ws
             .active_pane()
             .map(|(_, p)| p.layers.clone())
@@ -331,6 +331,12 @@ impl Root {
         nekoterm_store::profiles::Resolved,
         Arc<Vec<nekoterm_store::env_label::EnvLabel>>,
     ) {
+        if let Some(vp) = self.tmux_virtual_panes.get(&pane)
+            && vp.gateway != pane
+            && let Some(gw_ps) = self.ws.pane(vp.gateway)
+        {
+            return self.resolve_pane_env_parts(vp.gateway, gw_ps, cx);
+        }
         let sidebar = self.sidebar.read(cx);
         let edited = ps.is_edited(cx);
         let live = ps.live_bookmark_id(cx).and_then(|id| sidebar.env_of(id));
@@ -426,10 +432,15 @@ impl Root {
         let Some(ps) = self.ws.pane(pane) else {
             return (tab_mark::Mark::NONE, None);
         };
+        let source_ps = self
+            .tmux_virtual_panes
+            .get(&pane)
+            .and_then(|vp| self.ws.pane(vp.gateway))
+            .unwrap_or(ps);
         let tree_gen = self.sidebar.read(cx).tree_gen();
         let private = self.pane_is_private(pane);
-        let edited = ps.is_edited(cx);
-        let kind: u8 = match (&ps.view, ps.live_bookmark_id(cx)) {
+        let edited = source_ps.is_edited(cx);
+        let kind: u8 = match (&source_ps.view, source_ps.live_bookmark_id(cx)) {
             (Pane::Local(_), _) => 0,
             (_, Some(_)) => 1,
             (_, None) => 2,
@@ -440,8 +451,8 @@ impl Root {
                 && k.kind == kind
                 && k.private == private
                 && k.edited == edited
-                && k.bookmark.as_deref() == ps.live_bookmark_id(cx)
-                && k.layers == ps.layers
+                && k.bookmark.as_deref() == source_ps.live_bookmark_id(cx)
+                && k.layers == source_ps.layers
         };
         if let Some(hit) = self.mark_cache.borrow().lookup(pane, same) {
             return hit;
@@ -460,7 +471,7 @@ impl Root {
             _ => None,
         };
         let own_colour = crate::tab_tint::for_resolved(env.color.as_deref(), &resolved.values);
-        let source = match (&ps.view, ps.live_bookmark_id(cx)) {
+        let source = match (&source_ps.view, source_ps.live_bookmark_id(cx)) {
             (Pane::Local(_), _) => Source::Local,
             (_, Some(id)) => Source::Bookmark(id),
             (_, None) => Source::Quick,
@@ -480,8 +491,8 @@ impl Root {
             kind,
             private,
             edited,
-            bookmark: ps.live_bookmark_id(cx).map(str::to_string),
-            layers: ps.layers.clone(),
+            bookmark: source_ps.live_bookmark_id(cx).map(str::to_string),
+            layers: source_ps.layers.clone(),
         };
         self.mark_cache.borrow_mut().fill(pane, key, answer)
     }

@@ -71,6 +71,7 @@ pub use look::WindowStatus;
 mod quick;
 mod strip;
 mod tab_menu;
+mod tmux;
 mod toolbar;
 
 const DEFAULT_SIDEBAR_WIDTH: f32 = 260.0;
@@ -1176,6 +1177,12 @@ pub struct Root {
     fleet_diff_panel: Entity<crate::fleet_diff_panel::FleetDiffPanel>,
     fleet_diff_visible: bool,
     fleet_diff_height: f32,
+    /// Active `tmux -CC` gateways keyed by the gateway pane's `PaneId`.
+    tmux_gateways: HashMap<PaneId, tmux::TmuxGatewayState>,
+    /// Native virtual panes mirrored from `tmux -CC` windows, keyed by local `PaneId`.
+    tmux_virtual_panes: HashMap<PaneId, tmux::TmuxVirtualPane>,
+    /// Native virtual tab ids mirrored from `tmux -CC` windows -> `(gateway_pane_id, tmux_window_id)`.
+    tmux_virtual_tabs: HashMap<u64, (PaneId, nekoterm_core::tmux_cc::TmuxWindowId)>,
     /// What each side shows and how it is split (remembered in the settings).
     panel: crate::left_panel::Docking,
     /// Remote browsers docked in the left panel, one per host (`root/left.rs`).
@@ -1835,6 +1842,9 @@ impl Root {
             fleet_diff_panel: fleet_diff_panel.clone(),
             fleet_diff_visible: false,
             fleet_diff_height: crate::fleet_diff_panel::DEFAULT_HEIGHT,
+            tmux_gateways: HashMap::new(),
+            tmux_virtual_panes: HashMap::new(),
+            tmux_virtual_tabs: HashMap::new(),
             panel: Default::default(),
             docks: Vec::new(),
             dock_opening: HashMap::new(),
@@ -2886,8 +2896,12 @@ impl Root {
                     ViewEvent::Notice(n) => this.pane_notice(id, n.clone(), cx),
                     // A clean exit (status 0) or a close we asked for closes the pane (and its tab
                     // when it was the last); anything else keeps it with a status line.
-                    ViewEvent::Ended(end) if end.is_clean() => this.close_pane(id, window, cx),
-                    ViewEvent::Ended(_) => {
+                    ViewEvent::Ended(end) if end.is_clean() => {
+                        this.on_tmux_gateway_disconnected(id, end, window, cx);
+                        this.close_pane(id, window, cx);
+                    }
+                    ViewEvent::Ended(end) => {
+                        this.on_tmux_gateway_disconnected(id, end, window, cx);
                         let was_private = this.ws.pane(id).is_some_and(|p| p.private);
                         crate::window_hub::fleet_pane_ended(
                             Some(this.window_id),
@@ -2943,7 +2957,7 @@ impl Root {
                         session_token,
                         event,
                     } => this.on_fleet_mark(id, *session_token, event.clone(), window, cx),
-                    ViewEvent::Tmux(_) => {}
+                    ViewEvent::Tmux(msg) => this.on_tmux_adapter_msg(id, msg.clone(), window, cx),
                 })
             }
             Pane::Ssh(view) => {
@@ -2966,6 +2980,12 @@ impl Root {
                         broadcast,
                     } => this.paste_in(id, text.clone(), *hidden, *broadcast, window, cx),
                     SshEvent::Close => {
+                        this.on_tmux_gateway_disconnected(
+                            id,
+                            &crate::session::SessionEnd::Exited(0),
+                            window,
+                            cx,
+                        );
                         this.pane_closes_itself(id);
                         this.close_pane(id, window, cx)
                     }
@@ -3101,8 +3121,14 @@ impl Root {
                         session_token,
                         event,
                     } => this.on_fleet_mark(id, *session_token, event.clone(), window, cx),
-                    SshEvent::Tmux(_) => {}
+                    SshEvent::Tmux(msg) => this.on_tmux_adapter_msg(id, msg.clone(), window, cx),
                     SshEvent::Disconnected => {
+                        this.on_tmux_gateway_disconnected(
+                            id,
+                            &crate::session::SessionEnd::Lost("SSH session disconnected".into()),
+                            window,
+                            cx,
+                        );
                         let was_private = this.ws.pane(id).is_some_and(|p| p.private);
                         crate::window_hub::fleet_pane_ended(
                             Some(this.window_id),
@@ -5947,6 +5973,22 @@ impl Root {
                 Pane::Local(_) | Pane::Notice(_) => {}
             }
         }
+        // Notify tmux of the active virtual tab's overall viewport grid size (debounced & guarded
+        // against inbound layout apply oscillation inside `TmuxController`).
+        if let Some(tab) = self.ws.tabs.get(self.ws.active)
+            && self.is_tmux_tab(tab.id)
+        {
+            let tab_id = tab.id;
+            let active_layers = self.active_layers();
+            let ts = self.term_settings(&active_layers, cx);
+            let (cols, rows) = estimate_grid_for(
+                window,
+                &ts.font,
+                ts.font_size,
+                gpui::size(px(area.w), px(area.h)),
+            );
+            self.tmux_on_tab_resized(tab_id, cols, rows, cx);
+        }
     }
 
     /// Every pane's label is derived afresh (a program's own title is untrusted text: sanitised and
@@ -6467,6 +6509,12 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.tmux_kill_pane(id, cx) {
+            return;
+        }
+        if self.tmux_gateways.contains_key(&id) {
+            self.detach_tmux_gateway(id, window, cx);
+        }
         if self.ws.pane(id).is_some()
             && let Some(t) = back_to
         {
@@ -7369,6 +7417,17 @@ impl Root {
         // One batch: the tab and all its panes leave the workspace together (nothing is re-laid-out
         // or resized on the way out), their sessions end when the states drop, and sizes, titles
         // and focus are settled once, for what is left.
+        let Some(tab_id) = self.ws.tabs.get(idx).map(|t| t.id) else {
+            return;
+        };
+        if self.prepare_close_tab_for_tmux(tab_id, window, cx) {
+            return;
+        }
+        // Re-resolve index by `tab_id` because detaching a gateway tab closed its virtual tabs first.
+        let Some(idx) = self.ws.tab_index_by_id(tab_id) else {
+            return;
+        };
+        self.tmux_virtual_tabs.remove(&tab_id);
         self.cancel_pane_drag(window, cx);
         let old_active = self.ws.active;
         let typing_in = (idx == old_active)
@@ -7379,6 +7438,9 @@ impl Root {
             return;
         }
         let ids: Vec<(PaneId, bool)> = removed.iter().map(|(id, st)| (*id, st.private)).collect();
+        for &(id, _) in &ids {
+            self.tmux_virtual_panes.remove(&id);
+        }
         for (_, st) in &removed {
             self.track_cleanup(&st.view, window, cx);
         }
@@ -7462,6 +7524,10 @@ impl Root {
         let Some((state, fate)) = self.ws.close_pane(id) else {
             return;
         };
+        self.tmux_virtual_panes.remove(&id);
+        if let TabFate::Removed { tab_id, .. } = fate {
+            self.tmux_virtual_tabs.remove(&tab_id);
+        }
         let was_private = state.private;
         // The tree, the map, the active pane and the zoom were updated together by the
         // workspace; dropping the state ends the session and releases the view. A file browser's
@@ -9734,6 +9800,9 @@ impl Root {
             return;
         };
         let axis = direction.axis(rect);
+        if self.tmux_split_pane(target, axis, cx) {
+            return;
+        }
         if let Some(why) = split_refusal(rect, axis) {
             self.toast(ToastLevel::Info, why.message().into(), cx);
             return;
@@ -14673,6 +14742,9 @@ impl Root {
                     )
                 })
                 .child(body);
+            if let Some(overlay) = self.render_tmux_gateway_overlay(id, &p, cx) {
+                cell = cell.child(overlay);
+            }
             // Subtle dim overlay on unfocused panes when enabled (no `.occlude()` so clicks pass through).
             let dim_alpha =
                 tiles::unfocused_dim_alpha(dim_pct, total_panes, is_zoomed, id == active);
@@ -16288,6 +16360,7 @@ impl Root {
                         })
                     }),
                     zoomed: t.zoom_indicator().is_some(),
+                    tmux: self.is_tmux_tab(t.id),
                     activity: {
                         let mut max = crate::tab_activity::Activity::None;
                         t.for_each_pane(|id| {
