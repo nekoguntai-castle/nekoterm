@@ -636,6 +636,16 @@ pub fn prune_closed_windows(cx: &mut App) {
             broadcast_window_closed(*id, cx);
         }
         reconcile_broadcast(None, cx);
+        if let Some(handle) = target_terminal_window(cx) {
+            let _ = handle.update(cx, |view, window, cx| {
+                if let Ok(root) = view.downcast::<Root>() {
+                    root.update(cx, |r, cx| {
+                        r.sync_window_globals(window, cx);
+                        r.sync_focus(window, cx);
+                    });
+                }
+            });
+        }
     }
     if sync_resumed {
         sync_auto_reconcile(true, cx);
@@ -1426,6 +1436,19 @@ pub fn broadcast_layouts_changed(excluding: Option<WindowId>, cx: &mut App) {
     }
 }
 
+pub fn broadcast_quick_commands_changed(excluding: Option<WindowId>, cx: &mut App) {
+    for (id, handle, _) in live_windows(cx) {
+        if excluding == Some(id) {
+            continue;
+        }
+        let _ = handle.update(cx, |view, _, cx| {
+            if let Ok(root) = view.downcast::<Root>() {
+                root.update(cx, |r, cx| r.on_quick_commands_changed(cx));
+            }
+        });
+    }
+}
+
 pub fn broadcast_recent_changed(excluding: Option<WindowId>, cx: &mut App) {
     for (id, handle, _) in live_windows(cx) {
         if excluding == Some(id) {
@@ -2089,10 +2112,10 @@ pub fn tear_off_tab_to_new_window(source_win: WindowId, tab_id: u64, cx: &mut Ap
         })
         .ok()
         .flatten();
-    let Some(((detached, quick_saves, moved_asks), _)) = extracted else {
+    let Some((bundle, _)) = extracted else {
         return false;
     };
-    let moved_panes: Vec<PaneId> = detached.tab.all_panes();
+    let moved_panes: Vec<PaneId> = bundle.detached.tab.all_panes();
 
     let mut bounds = Bounds::centered(None, clamp_window_size(size(px(1000.0), px(640.0))), cx);
     let _ = src_handle.update(cx, |_, window, _| {
@@ -2108,11 +2131,7 @@ pub fn tear_off_tab_to_new_window(source_win: WindowId, tab_id: u64, cx: &mut Ap
 
     let custom_titlebar = effective_custom_titlebar(cx);
     let os = crate::ui::titlebar::TitlebarOs::current();
-    let payload = std::rc::Rc::new(std::cell::RefCell::new(Some((
-        detached,
-        quick_saves,
-        moved_asks,
-    ))));
+    let payload = std::rc::Rc::new(std::cell::RefCell::new(Some(bundle)));
     let payload_in = payload.clone();
     let opened = cx.open_window(
         WindowOptions {
@@ -2123,11 +2142,11 @@ pub fn tear_off_tab_to_new_window(source_win: WindowId, tab_id: u64, cx: &mut Ap
             ..Default::default()
         },
         move |window, cx| {
-            let (d, qs, asks) = payload_in
+            let bundle = payload_in
                 .borrow_mut()
                 .take()
                 .expect("open_window runs builder once");
-            cx.new(|cx| Root::new_with_detached(window, cx, d, qs, asks, custom_titlebar))
+            cx.new(|cx| Root::new_with_detached(window, cx, bundle, custom_titlebar))
         },
     );
     match opened {
@@ -2138,11 +2157,11 @@ pub fn tear_off_tab_to_new_window(source_win: WindowId, tab_id: u64, cx: &mut Ap
         }
         Err(e) => {
             eprintln!("nekoterm: could not open a tear-off window: {e}");
-            if let Some((d, qs, asks)) = payload.borrow_mut().take() {
+            if let Some(bundle) = payload.borrow_mut().take() {
                 let _ = src_handle.update(cx, |view, window, cx| {
                     if let Ok(root) = view.downcast::<Root>() {
                         root.update(cx, |r, cx| {
-                            r.adopt_detached_tab(d, qs, asks, None, window, cx)
+                            let _ = r.adopt_detached_tab(bundle, None, None, window, cx);
                         });
                     }
                 });
@@ -2237,12 +2256,12 @@ pub fn transfer_tab_to_window(
         })
         .ok()
         .flatten();
-    let Some((detached_payload, pending_toast)) = extracted else {
+    let Some((bundle, pending_toast)) = extracted else {
         return false;
     };
-    let moved_panes: Vec<PaneId> = detached_payload.0.tab.all_panes();
+    let moved_panes: Vec<PaneId> = bundle.detached.tab.all_panes();
 
-    let payload = std::rc::Rc::new(std::cell::RefCell::new(Some(detached_payload)));
+    let payload = std::rc::Rc::new(std::cell::RefCell::new(Some(bundle)));
     let payload_in = payload.clone();
     let adopted = dst_handle
         .update(cx, |view, window, cx| {
@@ -2253,26 +2272,28 @@ pub fn transfer_tab_to_window(
                 if !r.is_accepting_transfer() {
                     return false;
                 }
-                let Some((detached, quick_saves, moved_asks)) = payload_in.borrow_mut().take()
-                else {
+                let Some(bundle) = payload_in.borrow_mut().take() else {
                     return false;
                 };
-                let moved_tab_id =
-                    r.adopt_detached_tab(detached, quick_saves, moved_asks, slot, window, cx);
-                if let Some((target_pane, dir)) = dock {
-                    r.dock_tab_onto_public(moved_tab_id, target_pane, dir, window, cx);
+                match r.adopt_detached_tab(bundle, slot, dock, window, cx) {
+                    Ok(_) => {
+                        window.activate_window();
+                        true
+                    }
+                    Err(rollback_bundle) => {
+                        *payload_in.borrow_mut() = Some(*rollback_bundle);
+                        false
+                    }
                 }
-                window.activate_window();
-                true
             })
         })
         .unwrap_or(false);
     if !adopted {
-        if let Some((d, qs, asks)) = payload.borrow_mut().take() {
+        if let Some(bundle) = payload.borrow_mut().take() {
             let _ = src_handle.update(cx, |view, window, cx| {
                 if let Ok(root) = view.downcast::<Root>() {
                     root.update(cx, |r, cx| {
-                        r.adopt_detached_tab(d, qs, asks, None, window, cx);
+                        let _ = r.adopt_detached_tab(bundle, None, None, window, cx);
                     });
                 }
             });
@@ -2713,12 +2734,12 @@ pub fn run_quick_in_panes(
     }
 }
 
-/// Transfer `DetachedTab` back into `Root` helper for rollback if window creation failed.
-pub type DetachedPayload = (
-    DetachedTab<crate::root::PaneState>,
-    Vec<(PaneId, crate::quick_save::TakenEntry)>,
-    crate::root::MovedAsks,
-);
+/// All state migrated alongside a tab when transferring or tearing off between windows.
+pub(crate) struct TabTransferBundle {
+    pub(crate) detached: DetachedTab<crate::root::PaneState>,
+    pub(crate) quick_saves: Vec<(PaneId, crate::quick_save::TakenEntry)>,
+    pub(crate) asks: crate::root::MovedAsks,
+}
 
 // ---------------------------------------------------------------- watch-folder auto-sync
 
@@ -4719,6 +4740,429 @@ mod gpui_tests {
             let w2_tabs = r2.tab_ids_for_test();
             assert_eq!(w2_tabs.len(), 1, "transferred tab must dock into w2's tab");
             assert_eq!(r2.tab_pane_ids_for_test(w2_tabs[0]).len(), 2);
+        });
+    }
+
+    #[gpui::test]
+    fn cross_window_scope_all_broadcast_updates_toolbar_status_fleet_and_send_text(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::session::{EventSource, Session, SessionEvent};
+        use std::sync::{
+            Mutex,
+            mpsc::{Receiver, channel},
+        };
+
+        struct RecordingSession(Arc<Mutex<Vec<u8>>>);
+        impl Session for RecordingSession {
+            fn write(&self, data: &[u8]) {
+                self.0.lock().unwrap().extend_from_slice(data);
+            }
+            fn resize(&self, _cols: u16, _rows: u16) {}
+            fn close(&self) {}
+        }
+        struct MockEvents(Receiver<SessionEvent>);
+        impl EventSource for MockEvents {
+            fn recv(&mut self) -> Option<SessionEvent> {
+                self.0.recv().ok()
+            }
+        }
+
+        let _store = setup_runtime(cx);
+        let w1 = open_win(cx);
+        let w2 = open_win(cx);
+
+        // Add connected SSH panes to both windows so we can assert actual bytes delivered by SendText.
+        let w1_written = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let w2_written = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let (_tx1, rx1) = channel();
+        let (_tx2, rx2) = channel();
+        let _ = w1.update(cx, |root, window, cx| {
+            root.add_ssh_tab_for_test(
+                crate::session::Connected {
+                    session: Arc::new(RecordingSession(w1_written.clone())),
+                    events: Box::new(MockEvents(rx1)),
+                },
+                "w1-ssh".into(),
+                window,
+                cx,
+            );
+            root.enable_status_bar_for_test(true, cx);
+            root.run_action_for_test(Action::ToggleBroadcast { scope: Scope::All }, window, cx);
+        });
+        let _ = w2.update(cx, |root, window, cx| {
+            root.add_ssh_tab_for_test(
+                crate::session::Connected {
+                    session: Arc::new(RecordingSession(w2_written.clone())),
+                    events: Box::new(MockEvents(rx2)),
+                },
+                "w2-ssh".into(),
+                window,
+                cx,
+            );
+            root.enable_status_bar_for_test(true, cx);
+        });
+        // Re-toggle Scope::All now that both SSH tabs exist so both are broadcast targets.
+        let _ = w1.update(cx, |root, window, cx| {
+            root.run_action_for_test(Action::ToggleBroadcast { scope: Scope::All }, window, cx);
+            root.run_action_for_test(Action::ToggleBroadcast { scope: Scope::All }, window, cx);
+        });
+        cx.run_until_parked();
+
+        // D1: Window 2's toolbar, status bar, and fleet summary reflect Scope::All.
+        cx.read(|app| {
+            let r2 = cx_root(&w2, app);
+            let live = r2.toolbar_live_state_for_test(app);
+            assert_eq!(live.broadcast_scope, Some(Scope::All));
+            assert!(live.broadcast_panes >= 2);
+            let status = r2.status_bar_model_for_test(app).expect("status bar");
+            assert_eq!(status.broadcast, Some("BROADCAST ALL"));
+            let fleet = r2.fleet_summary_for_test(app);
+            assert_eq!(fleet.broadcast_label, "All tabs");
+        });
+
+        // D1: Action::SendText from Window 1 delivers through finish_send_text + deliver_send_text
+        // to Window 2's SSH pane as well as Window 1's pane.
+        let _ = w1.update(cx, |root, window, cx| {
+            root.run_send_text_for_test("echo hi".into(), false, true, false, window, cx);
+        });
+        cx.run_until_parked();
+        // Multi-pane SendText opens a confirm dialog (starts_on_confirm: true); Enter confirms it
+        // so finish_send_text -> deliver_send_text runs across windows!
+        {
+            let mut vcx1 = gpui::VisualTestContext::from_window(w1.into(), cx);
+            vcx1.simulate_keystrokes("enter");
+            vcx1.run_until_parked();
+        }
+        assert!(
+            String::from_utf8_lossy(&w1_written.lock().unwrap()).contains("echo hi"),
+            "SendText must deliver to local window pane"
+        );
+        assert!(
+            String::from_utf8_lossy(&w2_written.lock().unwrap()).contains("echo hi"),
+            "D1: SendText must deliver across windows during Scope::All broadcast"
+        );
+
+        // Clicking BroadcastIndicator widget on Window 2 stops the global Scope::All broadcast.
+        let _ = w2.update(cx, |root, window, cx| {
+            root.run_toolbar_widget_for_test(
+                nekoterm_store::toolbar::ToolbarWidgetKind::BroadcastIndicator,
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.read(|app| {
+            assert!(!global_broadcast(app).is_on());
+            let r2 = cx_root(&w2, app);
+            assert_eq!(r2.toolbar_live_state_for_test(app).broadcast_scope, None);
+        });
+    }
+
+    #[gpui::test]
+    fn transfer_tab_to_window_accepts_floating_only_tab_and_rolls_back_on_dock_failure(
+        cx: &mut TestAppContext,
+    ) {
+        let _store = setup_runtime(cx);
+        let w1 = open_win(cx);
+        let w2 = open_win(cx);
+        let w1_id = w1.window_id();
+        let w2_id = w2.window_id();
+
+        // Make Tab 2 in Window 1 a floating-only tab.
+        let _ = w1.update(cx, |root, window, cx| {
+            root.run_action_for_test(Action::NewTab, window, cx);
+            root.toggle_float_active_for_test(window, cx);
+        });
+        cx.run_until_parked();
+
+        let (tab2_id, w2_pane) = cx.read(|app| {
+            let r1 = cx_root(&w1, app);
+            let r2 = cx_root(&w2, app);
+            let w2_tab = r2.tab_ids_for_test()[0];
+            (
+                r1.tab_ids_for_test()[1],
+                r2.tab_pane_ids_for_test(w2_tab)[0],
+            )
+        });
+
+        // D3: Docking a floating-only tab into Window 2 must succeed!
+        assert!(cx.update(|app| transfer_tab_to_window(
+            w1_id,
+            tab2_id,
+            w2_id,
+            None,
+            Some((w2_pane, Dir::Right)),
+            app,
+        )));
+        cx.run_until_parked();
+        cx.read(|app| {
+            let r2 = cx_root(&w2, app);
+            let w2_tabs = r2.tab_ids_for_test();
+            assert_eq!(w2_tabs.len(), 1);
+            assert_eq!(r2.tab_pane_ids_for_test(w2_tabs[0]).len(), 2);
+        });
+
+        // D3 rollback: docking into a non-existent pane in Window 1 must fail and keep source intact.
+        let bogus_pane = PaneId::alloc();
+        let (w2_tab_id, w2_tabs_before) = cx.read(|app| {
+            let r2 = cx_root(&w2, app);
+            (r2.tab_ids_for_test()[0], r2.tab_ids_for_test())
+        });
+        assert!(!cx.update(|app| transfer_tab_to_window(
+            w2_id,
+            w2_tab_id,
+            w1_id,
+            None,
+            Some((bogus_pane, Dir::Right)),
+            app,
+        )));
+        cx.read(|app| {
+            assert_eq!(cx_root(&w2, app).tab_ids_for_test(), w2_tabs_before);
+        });
+    }
+
+    #[gpui::test]
+    fn prune_closed_windows_resyncs_fallback_window_and_quick_commands_broadcasts(
+        cx: &mut TestAppContext,
+    ) {
+        let store = setup_runtime(cx);
+        let w1 = open_win(cx);
+        let w2 = open_win(cx);
+        let w1_id = w1.window_id();
+
+        // D7e: creating a quick command + broadcasting QuickCommandsChanged updates sibling w2.
+        let created = store
+            .create_quick_command(&nekoterm_store::quick_commands::QuickCommandInput {
+                name: "uname".into(),
+                text: "uname -a".into(),
+                enter: true,
+                description: String::new(),
+                folder: String::new(),
+                bookmark_id: None,
+            })
+            .unwrap();
+        cx.update(|app| broadcast_quick_commands_changed(Some(w1_id), app));
+        cx.run_until_parked();
+        cx.read(|app| {
+            assert!(
+                cx_root(&w2, app)
+                    .known_quick_commands_for_test()
+                    .contains(&created.id)
+            );
+        });
+
+        // D7f: Closing w2 while w2 owns ToastHostGlobal must resync globals onto fallback w1.
+        let (w1_toast_id, w2_toast_id) = cx.read(|app| {
+            (
+                cx_root(&w1, app).toasts_entity_id_for_test(),
+                cx_root(&w2, app).toasts_entity_id_for_test(),
+            )
+        });
+        assert_ne!(w1_toast_id, w2_toast_id);
+        let _ = w2.update(cx, |root, window, cx| {
+            note_window_activated(window, cx);
+            root.sync_window_globals(window, cx);
+        });
+        cx.run_until_parked();
+        cx.read(|app| {
+            assert_eq!(
+                app.global::<crate::app::ToastHostGlobal>().0.entity_id(),
+                w2_toast_id
+            );
+        });
+
+        let _ = w2.update(cx, |root, window, cx| {
+            root.close_window_preserving_app(window, cx);
+        });
+        cx.update(prune_closed_windows);
+        cx.run_until_parked();
+        cx.read(|app| {
+            assert_eq!(
+                app.global::<crate::app::ToastHostGlobal>().0.entity_id(),
+                w1_toast_id,
+                "closing active window must resync ToastHostGlobal onto fallback window"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn transfer_tab_dock_failure_with_queued_asks_rolls_back_without_stranding_or_zero_tab_window(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::session::{EventSource, Session, SessionEvent};
+        use std::sync::mpsc::{Receiver, channel};
+
+        struct MockSession;
+        impl Session for MockSession {
+            fn write(&self, _data: &[u8]) {}
+            fn resize(&self, _cols: u16, _rows: u16) {}
+            fn close(&self) {}
+        }
+        struct MockEvents(Receiver<SessionEvent>);
+        impl EventSource for MockEvents {
+            fn recv(&mut self) -> Option<SessionEvent> {
+                self.0.recv().ok()
+            }
+        }
+
+        let _store = setup_runtime(cx);
+        let w1 = open_win(cx);
+        let w2 = open_win(cx);
+        let w1_id = w1.window_id();
+        let w2_id = w2.window_id();
+
+        // Give w2 a second tab (so prev_active vs slot restoration is also exercised) and shrink w2
+        // so docking into w2 fails with Docked::NoRoom.
+        let _ = w2.update(cx, |root, window, cx| {
+            root.run_action_for_test(Action::NewTab, window, cx);
+            window.resize(size(px(140.0), px(120.0)));
+        });
+        cx.run_until_parked();
+        {
+            let mut vcx2 = gpui::VisualTestContext::from_window(w2.into(), cx);
+            vcx2.refresh().expect("draw narrow w2");
+        }
+
+        let (w2_tabs_before, w2_active_before, w2_target_pane) = cx.read(|app| {
+            let r2 = cx_root(&w2, app);
+            let tabs = r2.tab_ids_for_test();
+            let active = r2.active_tab_id_for_test();
+            let target = r2.tab_pane_ids_for_test(tabs[1])[0];
+            (tabs, active, target)
+        });
+
+        // Create an SSH tab on w1, tear it off into w3 so w3 is a 1-tab source window.
+        let (_tx, rx) = channel();
+        let connected = crate::session::Connected {
+            session: Arc::new(MockSession),
+            events: Box::new(MockEvents(rx)),
+        };
+        let (ssh_tab_id, ssh_entity) = w1
+            .update(cx, |root, window, cx| {
+                root.add_ssh_tab_for_test(connected, "ssh-asks".into(), window, cx)
+            })
+            .expect("add ssh tab");
+        cx.run_until_parked();
+        assert!(cx.update(|app| tear_off_tab_to_new_window(w1_id, ssh_tab_id, app)));
+        cx.run_until_parked();
+
+        let w3_id = cx.read(|app| {
+            other_windows(w1_id, app)
+                .into_iter()
+                .map(|w| w.id)
+                .find(|id| *id != w2_id)
+                .expect("w3 id")
+        });
+        let w3 = cx.read(|app| app.global::<AppRuntime>().windows[&w3_id].handle);
+
+        // Queue pending x11 and agent-forwarding asks onto w3 for ssh_entity.
+        let (tx_x11, mut rx_x11) = futures::channel::oneshot::channel();
+        let (tx_agent, mut rx_agent) = futures::channel::oneshot::channel();
+        let _ = w3.update(cx, |view, _, cx| {
+            if let Ok(root) = view.downcast::<Root>() {
+                root.update(cx, |r, _| {
+                    r.queue_x11_ask_for_test(
+                        crate::x11::AskRequest {
+                            key: "k-x11".into(),
+                            title: "ssh-asks".into(),
+                            label: "host:22".into(),
+                            reply: crate::x11::AskReply::new(tx_x11),
+                        },
+                        ssh_entity.downgrade(),
+                    );
+                    r.queue_agent_fwd_ask_for_test(
+                        crate::agent_fwd::AskRequest {
+                            key: "k-agent".into(),
+                            title: "ssh-asks".into(),
+                            label: "host:22".into(),
+                            endpoint: "/tmp/agent.sock".into(),
+                            reply: crate::agent_fwd::AskReply::new(tx_agent),
+                        },
+                        ssh_entity.downgrade(),
+                    );
+                });
+            }
+        });
+
+        // 1) High-level transfer_tab_to_window fails dock cleanly and keeps 1-tab w3 intact.
+        assert!(!cx.update(|app| transfer_tab_to_window(
+            w3_id,
+            ssh_tab_id,
+            w2_id,
+            None,
+            Some((w2_target_pane, Dir::Right)),
+            app,
+        )));
+        cx.run_until_parked();
+        cx.read(|app| {
+            assert_eq!(window_count(app), 3);
+            let r3 = cx_root(&w3, app);
+            assert_eq!(r3.tab_ids_for_test(), vec![ssh_tab_id]);
+            assert_eq!(r3.x11_ask_count_for_test(), 1);
+            assert_eq!(r3.agent_fwd_ask_count_for_test(), 1);
+            let r2 = cx_root(&w2, app);
+            assert_eq!(r2.tab_ids_for_test(), w2_tabs_before);
+            assert_eq!(r2.modal_count_for_test(), 0);
+        });
+
+        // 2) Directly exercise post-detach adopt_detached_tab dock failure (NoRoom on narrow w2):
+        //    must NOT open X11/agent trust modals on w2 or migrate asks, must restore w2's active tab,
+        //    and must return Err(bundle) for clean rollback into w3 (no 0-tab source window).
+        let (bundle, _) = w3
+            .update(cx, |view, window, cx| {
+                view.downcast::<Root>().expect("root").update(cx, |r, cx| {
+                    r.detach_tab_for_transfer(ssh_tab_id, window, cx)
+                })
+            })
+            .expect("update w3")
+            .expect("detached bundle");
+        let moved_panes = bundle.detached.tab.all_panes();
+
+        let rollback_bundle = w2
+            .update(cx, |r, window, cx| {
+                r.adopt_detached_tab(
+                    bundle,
+                    Some(0),
+                    Some((w2_target_pane, Dir::Right)),
+                    window,
+                    cx,
+                )
+            })
+            .expect("update w2")
+            .expect_err("narrow w2 dock must fail and return rollback bundle");
+
+        assert_eq!(rollback_bundle.asks.x11.len(), 1);
+        assert_eq!(rollback_bundle.asks.agent_fwd.len(), 1);
+        assert!(matches!(rx_x11.try_recv(), Ok(None)));
+        assert!(matches!(rx_agent.try_recv(), Ok(None)));
+
+        cx.read(|app| {
+            let r2 = cx_root(&w2, app);
+            assert_eq!(r2.tab_ids_for_test(), w2_tabs_before);
+            assert_eq!(r2.active_tab_id_for_test(), w2_active_before);
+            assert_eq!(r2.modal_count_for_test(), 0);
+            assert_eq!(r2.x11_ask_count_for_test(), 0);
+            assert_eq!(r2.agent_fwd_ask_count_for_test(), 0);
+        });
+
+        // Re-adopt into w3 with dock: None -> w3 stays open with its tab and subscribed pane.
+        let _ = w3.update(cx, |view, window, cx| {
+            view.downcast::<Root>().expect("root").update(cx, |r, cx| {
+                assert!(
+                    r.adopt_detached_tab(*rollback_bundle, None, None, window, cx)
+                        .is_ok()
+                );
+            });
+        });
+        cx.update(|app| broadcast_transfer_end(&moved_panes, app));
+        cx.run_until_parked();
+        cx.read(|app| {
+            assert_eq!(window_count(app), 3);
+            let r3 = cx_root(&w3, app);
+            assert_eq!(r3.tab_ids_for_test(), vec![ssh_tab_id]);
+            assert!(r3.all_panes_subscribed_for_test());
+            assert!(!r3.is_workspace_empty());
         });
     }
 

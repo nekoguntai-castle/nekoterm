@@ -75,11 +75,18 @@ struct UiChatMessage {
     commands: Vec<SuggestedCommand>,
 }
 
+#[derive(Clone, Debug)]
+struct PendingTurn {
+    ui_message: UiChatMessage,
+    restore_prompt: String,
+}
+
 pub struct AiPanel {
     focus: FocusHandle,
     prompt: Entity<TextField>,
     mcp_args: Entity<TextField>,
     messages: Vec<UiChatMessage>,
+    pending_user: Option<PendingTurn>,
     attach_context: bool,
     pane_is_private: bool,
     in_flight: Option<(u64, Arc<AtomicBool>)>,
@@ -90,6 +97,7 @@ pub struct AiPanel {
     mcp_tools: HashMap<String, Vec<McpToolInfo>>,
     mcp_loading: HashSet<String>,
     mcp_output: Option<(String, bool, bool)>,
+    mcp_output_gen: u64,
     _subs: Vec<Subscription>,
 }
 
@@ -157,6 +165,7 @@ impl AiPanel {
             prompt,
             mcp_args,
             messages: Vec::new(),
+            pending_user: None,
             attach_context: false,
             pane_is_private: false,
             in_flight: None,
@@ -167,6 +176,7 @@ impl AiPanel {
             mcp_tools: HashMap::new(),
             mcp_loading: HashSet::new(),
             mcp_output: None,
+            mcp_output_gen: 1,
             _subs: subs,
         }
     }
@@ -268,19 +278,11 @@ impl AiPanel {
             None => user_text.clone(),
         };
 
-        let restore_prompt = user_text.clone();
-        self.error = None;
-        self.prompt.update(cx, |f, cx| f.clear(cx));
-        self.messages.push(UiChatMessage {
-            role: "user",
-            text: if attached.is_some() {
-                format!("{user_text} (with terminal context)")
-            } else {
-                user_text
-            },
-            commands: Vec::new(),
-        });
-        trim_chat_history(&mut self.messages, MAX_CHAT_HISTORY);
+        let display_user_text = if attached.is_some() {
+            format!("{user_text} (with terminal context)")
+        } else {
+            user_text.clone()
+        };
 
         let mut wire_messages = vec![ChatMessage::system(
             "You are a concise terminal assistant inside NekoTerm. Put runnable shell commands in fenced ```sh or ```bash code blocks. Never ask for passwords or secrets.",
@@ -292,10 +294,18 @@ impl AiPanel {
                 wire_messages.push(ChatMessage::assistant(m.text.clone()));
             }
         }
-        // Replace the last user message with the context-enriched wire text.
-        if let Some(last) = wire_messages.last_mut() {
-            last.content = wire_user;
-        }
+        wire_messages.push(ChatMessage::user(wire_user));
+
+        self.error = None;
+        self.prompt.update(cx, |f, cx| f.clear(cx));
+        self.pending_user = Some(PendingTurn {
+            ui_message: UiChatMessage {
+                role: "user",
+                text: display_user_text,
+                commands: Vec::new(),
+            },
+            restore_prompt: user_text,
+        });
 
         let req_id = self.next_req_id;
         self.next_req_id += 1;
@@ -381,59 +391,76 @@ impl AiPanel {
                 send_chat(&cfg, &wire_messages, Some(&cancel_bg)).map_err(SendFailure::Ai)
             },
             move |this, res, cx| {
-                let active = this.in_flight.as_ref().is_some_and(|(id, _)| *id == req_id);
-                if !active {
-                    return;
-                }
-                this.in_flight = None;
-                match res {
-                    Ok(reply) => {
-                        let commands = extract_suggested_commands(&reply);
-                        this.messages.push(UiChatMessage {
-                            role: "assistant",
-                            text: reply,
-                            commands,
-                        });
-                        this.error = None;
-                    }
-                    Err(SendFailure::Ai(AiError::Cancelled)) => {
-                        this.error = Some("Request cancelled.".into());
-                    }
-                    Err(SendFailure::Ai(e)) => {
-                        this.error = Some(e.to_string());
-                    }
-                    Err(SendFailure::NeedsUnlock(msg)) => {
-                        this.restore_failed_turn(&restore_prompt, cx);
-                        this.error = Some(msg.clone());
-                        cx.emit(AiPanelEvent::OpenDialog(DialogKind::Unlock {
-                            reason: "Unlock to read your saved AI API key.".into(),
-                        }));
-                    }
-                    Err(SendFailure::MissingKey(msg)) => {
-                        this.restore_failed_turn(&restore_prompt, cx);
-                        this.error = Some(msg);
-                    }
-                    Err(SendFailure::Message(msg)) => {
-                        this.error = Some(msg);
-                    }
-                }
-                cx.notify();
+                this.finish_send(req_id, res, cx);
             },
         );
     }
 
-    fn restore_failed_turn(&mut self, prompt_text: &str, cx: &mut Context<Self>) {
-        if self.messages.last().is_some_and(|m| m.role == "user") {
-            self.messages.pop();
+    fn finish_send(
+        &mut self,
+        req_id: u64,
+        res: Result<String, SendFailure>,
+        cx: &mut Context<Self>,
+    ) {
+        let active = self.in_flight.as_ref().is_some_and(|(id, _)| *id == req_id);
+        if !active {
+            return;
         }
-        if self.prompt.read(cx).text().trim().is_empty() {
-            self.prompt.update(cx, |f, cx| f.set_text(prompt_text, cx));
+        self.in_flight = None;
+        match res {
+            Ok(reply) => {
+                if let Some(pending) = self.pending_user.take() {
+                    self.messages.push(pending.ui_message);
+                }
+                let commands = extract_suggested_commands(&reply);
+                self.messages.push(UiChatMessage {
+                    role: "assistant",
+                    text: reply,
+                    commands,
+                });
+                trim_chat_history(&mut self.messages, MAX_CHAT_HISTORY);
+                self.error = None;
+            }
+            Err(SendFailure::Ai(AiError::Cancelled)) => {
+                self.restore_pending_turn(cx);
+                self.error = Some("Request cancelled.".into());
+            }
+            Err(SendFailure::Ai(e)) => {
+                self.restore_pending_turn(cx);
+                self.error = Some(e.to_string());
+            }
+            Err(SendFailure::NeedsUnlock(msg)) => {
+                self.restore_pending_turn(cx);
+                self.error = Some(msg);
+                cx.emit(AiPanelEvent::OpenDialog(DialogKind::Unlock {
+                    reason: "Unlock to read your saved AI API key.".into(),
+                }));
+            }
+            Err(SendFailure::MissingKey(msg)) => {
+                self.restore_pending_turn(cx);
+                self.error = Some(msg);
+            }
+            Err(SendFailure::Message(msg)) => {
+                self.restore_pending_turn(cx);
+                self.error = Some(msg);
+            }
+        }
+        cx.notify();
+    }
+
+    fn restore_pending_turn(&mut self, cx: &mut Context<Self>) {
+        if let Some(pending) = self.pending_user.take()
+            && self.prompt.read(cx).text().trim().is_empty()
+        {
+            self.prompt
+                .update(cx, |f, cx| f.set_text(&pending.restore_prompt, cx));
         }
     }
 
     fn cancel_in_flight(&mut self, cx: &mut Context<Self>) {
         if let Some((_, flag)) = self.in_flight.take() {
             flag.store(true, Ordering::SeqCst);
+            self.restore_pending_turn(cx);
             self.error = Some("Request cancelled.".into());
             cx.notify();
         }
@@ -443,9 +470,11 @@ impl AiPanel {
         if let Some((_, cancel)) = self.in_flight.take() {
             cancel.store(true, Ordering::Relaxed);
         }
+        self.pending_user = None;
         self.messages.clear();
         self.error = None;
         self.mcp_output = None;
+        self.mcp_output_gen = self.mcp_output_gen.wrapping_add(1);
         cx.notify();
     }
 
@@ -461,6 +490,8 @@ impl AiPanel {
         }
         let id = cfg.id.clone();
         let id_done = id.clone();
+        let expected_cmd = cfg.command.clone();
+        let expected_args = cfg.args.clone();
         self.mcp_loading.insert(id.clone());
         self.error = None;
         cx.notify();
@@ -473,18 +504,38 @@ impl AiPanel {
                 client.list_tools().map_err(|e| e.to_string())
             },
             move |this, res, cx| {
-                this.mcp_loading.remove(&id_done);
-                match res {
-                    Ok(tools) => {
-                        this.mcp_tools.insert(id, tools);
-                    }
-                    Err(err) => {
-                        this.error = Some(format!("MCP tools error: {err}"));
-                    }
-                }
-                cx.notify();
+                this.finish_load_mcp_tools(&id_done, &expected_cmd, &expected_args, res, cx);
             },
         );
+    }
+
+    fn finish_load_mcp_tools(
+        &mut self,
+        id: &str,
+        expected_cmd: &str,
+        expected_args: &[String],
+        res: Result<Vec<McpToolInfo>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.mcp_loading.remove(id);
+        let settings = crate::app::settings(cx);
+        let still_valid = load_servers(&settings).into_iter().any(|s| {
+            s.id == id && s.may_spawn() && s.command == expected_cmd && s.args == expected_args
+        });
+        if !still_valid {
+            self.mcp_tools.remove(id);
+            cx.notify();
+            return;
+        }
+        match res {
+            Ok(tools) => {
+                self.mcp_tools.insert(id.to_string(), tools);
+            }
+            Err(err) => {
+                self.error = Some(format!("MCP tools error: {err}"));
+            }
+        }
+        cx.notify();
     }
 
     fn confirm_mcp_tool_call(
@@ -598,6 +649,8 @@ impl AiPanel {
         }
         let id_done = current.id.clone();
         self.mcp_loading.insert(current.id.clone());
+        self.mcp_output_gen = self.mcp_output_gen.wrapping_add(1);
+        let output_gen = self.mcp_output_gen;
         self.error = None;
         cx.notify();
 
@@ -611,18 +664,32 @@ impl AiPanel {
                     .map_err(|e| e.to_string())
             },
             move |this, res, cx| {
-                this.mcp_loading.remove(&id_done);
-                match res {
-                    Ok(out) => {
-                        this.mcp_output = Some((out.text, out.is_error, out.truncated));
-                    }
-                    Err(err) => {
-                        this.error = Some(format!("MCP tool failed: {err}"));
-                    }
-                }
-                cx.notify();
+                this.finish_invoke_mcp_tool(&id_done, output_gen, res, cx);
             },
         );
+    }
+
+    fn finish_invoke_mcp_tool(
+        &mut self,
+        id: &str,
+        output_gen: u64,
+        res: Result<nekoterm_core::mcp::McpToolResult, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.mcp_loading.remove(id);
+        if output_gen != self.mcp_output_gen {
+            cx.notify();
+            return;
+        }
+        match res {
+            Ok(out) => {
+                self.mcp_output = Some((out.text, out.is_error, out.truncated));
+            }
+            Err(err) => {
+                self.error = Some(format!("MCP tool failed: {err}"));
+            }
+        }
+        cx.notify();
     }
 
     fn on_capture_key(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -777,7 +844,9 @@ impl Render for AiPanel {
                         "ai-clear",
                         "Clear",
                         ButtonKind::Ghost,
-                        !self.messages.is_empty() || self.mcp_output.is_some(),
+                        !self.messages.is_empty()
+                            || self.pending_user.is_some()
+                            || self.mcp_output.is_some(),
                         &p,
                         cx.listener(|this, _e, _w, cx| this.clear_history(cx)),
                     ))
@@ -827,14 +896,22 @@ impl Render for AiPanel {
             );
         }
 
-        if self.messages.is_empty() && provider != AiProvider::Disabled {
+        if self.messages.is_empty()
+            && self.pending_user.is_none()
+            && provider != AiProvider::Disabled
+        {
             history = history.child(message(
                 "Ask a shell or operations question. Suggested commands never run without your confirmation.",
                 p.text_dim,
             ));
         }
 
-        for (mi, msg) in self.messages.iter().enumerate() {
+        for (mi, msg) in self
+            .messages
+            .iter()
+            .chain(self.pending_user.as_ref().map(|p| &p.ui_message))
+            .enumerate()
+        {
             let is_user = msg.role == "user";
             let mut card = div()
                 .flex()
@@ -1274,5 +1351,207 @@ mod ui_tests {
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
         assert_eq!(closed.get(), 1, "plain Esc closes AiPanel");
+    }
+
+    #[gpui::test]
+    fn failed_and_cancelled_turns_restore_prompt_without_committing_or_trimming_history(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, cx): (Entity<AiPanel>, &mut VisualTestContext) =
+            cx.add_window_view(AiPanel::new);
+
+        let full_history: Vec<UiChatMessage> = (0..MAX_CHAT_HISTORY)
+            .map(|i| UiChatMessage {
+                role: if i % 2 == 0 { "user" } else { "assistant" },
+                text: format!("msg-{i}"),
+                commands: Vec::new(),
+            })
+            .collect();
+
+        panel.update(cx, |p, cx| {
+            p.messages = full_history.clone();
+
+            let arm_pending = |p: &mut AiPanel, cx: &mut Context<AiPanel>, id: u64| {
+                p.prompt.update(cx, |f, cx| f.clear(cx));
+                p.pending_user = Some(PendingTurn {
+                    ui_message: UiChatMessage {
+                        role: "user",
+                        text: "pending question".into(),
+                        commands: Vec::new(),
+                    },
+                    restore_prompt: "pending question".into(),
+                });
+                p.in_flight = Some((id, Arc::new(AtomicBool::new(false))));
+            };
+
+            // 1. Cancel while in flight restores prompt and leaves history untrimmed & alternating.
+            arm_pending(p, cx, 10);
+            p.cancel_in_flight(cx);
+            assert!(p.pending_user.is_none());
+            assert_eq!(p.prompt.read(cx).text(), "pending question");
+            assert_eq!(p.messages.len(), MAX_CHAT_HISTORY);
+            assert_eq!(p.messages.first().map(|m| m.text.as_str()), Some("msg-0"));
+            assert_eq!(p.messages.last().map(|m| m.role), Some("assistant"));
+
+            // 2. All SendFailure variants restore prompt without committing or trimming.
+            let failures = vec![
+                SendFailure::Ai(AiError::Cancelled),
+                SendFailure::Ai(AiError::Network("timeout".into())),
+                SendFailure::NeedsUnlock("locked".into()),
+                SendFailure::MissingKey("missing".into()),
+                SendFailure::Message("store err".into()),
+            ];
+            for (idx, err) in failures.into_iter().enumerate() {
+                arm_pending(p, cx, 20 + idx as u64);
+                p.finish_send(20 + idx as u64, Err(err), cx);
+                assert!(p.pending_user.is_none());
+                assert_eq!(p.prompt.read(cx).text(), "pending question");
+                assert_eq!(p.messages.len(), MAX_CHAT_HISTORY);
+                assert_eq!(p.messages.first().map(|m| m.text.as_str()), Some("msg-0"));
+                assert_eq!(p.messages.last().map(|m| m.role), Some("assistant"));
+            }
+
+            // 3. Successful turn commits user + assistant and trims to MAX_CHAT_HISTORY starting with "user".
+            arm_pending(p, cx, 99);
+            p.finish_send(99, Ok("assistant reply".into()), cx);
+            assert!(p.pending_user.is_none());
+            assert!(p.prompt.read(cx).text().is_empty());
+            assert_eq!(p.messages.len(), MAX_CHAT_HISTORY);
+            assert_eq!(p.messages.first().map(|m| m.role), Some("user"));
+            assert_eq!(p.messages.first().map(|m| m.text.as_str()), Some("msg-2"));
+            assert_eq!(
+                p.messages
+                    .get(MAX_CHAT_HISTORY - 2)
+                    .map(|m| m.text.as_str()),
+                Some("pending question")
+            );
+            assert_eq!(
+                p.messages.last().map(|m| (m.role, m.text.as_str())),
+                Some(("assistant", "assistant reply"))
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn load_mcp_tools_revalidates_server_before_inserting_tools_or_error(cx: &mut TestAppContext) {
+        let make_settings = |servers: Vec<McpServerConfig>| {
+            let mut settings = nekoterm_store::AppSettings::default();
+            settings.extra.insert(
+                crate::mcp_modal::MCP_SERVERS_KEY.into(),
+                serde_json::Value::String(serde_json::to_string(&servers).unwrap()),
+            );
+            Arc::new(settings)
+        };
+        let srv = |enabled: bool, cmd: &str| McpServerConfig {
+            id: "s1".into(),
+            name: "Local".into(),
+            command: cmd.into(),
+            args: vec!["--mcp".into()],
+            enabled,
+            confirmed: true,
+        };
+        let sample_tools = || {
+            vec![McpToolInfo {
+                name: "ping".into(),
+                description: String::new(),
+                input_schema: serde_json::json!({}),
+            }]
+        };
+
+        let init = make_settings(vec![srv(true, "cmd1")]);
+        cx.update(|app| {
+            app.set_global(crate::app::SettingsGlobal(init));
+        });
+        let (panel, visual_cx): (Entity<AiPanel>, &mut VisualTestContext) =
+            cx.add_window_view(AiPanel::new);
+
+        // Disabled before completion -> tools and error ignored.
+        let disabled = make_settings(vec![srv(false, "cmd1")]);
+        visual_cx.update(|_, app| {
+            app.set_global(crate::app::SettingsGlobal(disabled));
+        });
+        panel.update(visual_cx, |p, cx| {
+            p.mcp_loading.insert("s1".into());
+            p.finish_load_mcp_tools("s1", "cmd1", &["--mcp".into()], Ok(sample_tools()), cx);
+            assert!(!p.mcp_loading.contains("s1"));
+            assert!(!p.mcp_tools.contains_key("s1"));
+            assert!(p.error.is_none());
+        });
+
+        // Command changed before completion -> error ignored too.
+        let changed = make_settings(vec![srv(true, "cmd2")]);
+        visual_cx.update(|_, app| {
+            app.set_global(crate::app::SettingsGlobal(changed));
+        });
+        panel.update(visual_cx, |p, cx| {
+            p.mcp_loading.insert("s1".into());
+            p.finish_load_mcp_tools("s1", "cmd1", &["--mcp".into()], Err("boom".into()), cx);
+            assert!(!p.mcp_loading.contains("s1"));
+            assert!(!p.mcp_tools.contains_key("s1"));
+            assert!(p.error.is_none());
+        });
+
+        // Matching server -> tools inserted.
+        let matching = make_settings(vec![srv(true, "cmd1")]);
+        visual_cx.update(|_, app| {
+            app.set_global(crate::app::SettingsGlobal(matching));
+        });
+        panel.update(visual_cx, |p, cx| {
+            p.mcp_loading.insert("s1".into());
+            p.finish_load_mcp_tools("s1", "cmd1", &["--mcp".into()], Ok(sample_tools()), cx);
+            assert_eq!(p.mcp_tools.get("s1").map(|v| v.len()), Some(1));
+        });
+    }
+
+    #[gpui::test]
+    fn invoke_mcp_tool_ignores_stale_output_gen_after_clear_history(cx: &mut TestAppContext) {
+        let (panel, cx): (Entity<AiPanel>, &mut VisualTestContext) =
+            cx.add_window_view(AiPanel::new);
+
+        panel.update(cx, |p, cx| {
+            let stale_gen = p.mcp_output_gen;
+            p.mcp_loading.insert("s1".into());
+            p.clear_history(cx);
+            assert_ne!(p.mcp_output_gen, stale_gen);
+
+            // Stale completion after clear_history must not write mcp_output or error.
+            p.finish_invoke_mcp_tool(
+                "s1",
+                stale_gen,
+                Ok(nekoterm_core::mcp::McpToolResult {
+                    text: "stale output".into(),
+                    is_error: false,
+                    truncated: false,
+                }),
+                cx,
+            );
+            assert!(!p.mcp_loading.contains("s1"));
+            assert!(p.mcp_output.is_none());
+            assert!(p.error.is_none());
+
+            // Current generation updates mcp_output; older generation after bump does not overwrite.
+            let gen_now = p.mcp_output_gen;
+            p.finish_invoke_mcp_tool(
+                "s1",
+                gen_now,
+                Ok(nekoterm_core::mcp::McpToolResult {
+                    text: "fresh output".into(),
+                    is_error: false,
+                    truncated: false,
+                }),
+                cx,
+            );
+            assert_eq!(
+                p.mcp_output.as_ref().map(|(t, _, _)| t.as_str()),
+                Some("fresh output")
+            );
+            p.mcp_output_gen += 1;
+            p.finish_invoke_mcp_tool("s1", gen_now, Err("stale err".into()), cx);
+            assert!(p.error.is_none());
+            assert_eq!(
+                p.mcp_output.as_ref().map(|(t, _, _)| t.as_str()),
+                Some("fresh output")
+            );
+        });
     }
 }

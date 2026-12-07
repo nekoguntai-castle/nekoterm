@@ -383,7 +383,6 @@ enum Msg {
     /// A failed row's partial files were removed (or could not be): what is left, if anything.
     Swept {
         id: TransferId,
-        helper: Option<TransferId>,
         result: Result<Vec<String>, String>,
     },
     LinkTarget {
@@ -553,6 +552,7 @@ pub struct FilesView {
     chmod_dialog: Option<(Entity<chmod::ChmodDialog>, Subscription)>,
     compare_dialog: Option<(Entity<compare::CompareDialog>, Subscription)>,
     edit_conflict_dialogs: HashMap<u64, (Entity<edit::EditConflictDialog>, Subscription)>,
+    edit_conflict_seq: HashMap<u64, u64>,
     conflict_retry: bool,
     /// The window this view was last drawn in: a conflict question waits for that window's dialogs,
     /// not for another window's. Identity only; set when the view is drawn.
@@ -754,6 +754,7 @@ impl FilesView {
             chmod_dialog: None,
             compare_dialog: None,
             edit_conflict_dialogs: HashMap::new(),
+            edit_conflict_seq: HashMap::new(),
             conflict_retry: false,
             host_window: None,
             private,
@@ -1616,11 +1617,9 @@ impl FilesView {
             s.handle.take()
         });
         let stop = self.edits.stop_all();
-        // A failed transfer's partial files belong to its ledger: continuing it and cancelling
-        // that (as the shutdown does with everything unfinished) is how the engine removes them.
-        for id in self.board.to_sweep() {
-            let _ = self.queue.requeue(id);
-        }
+        // Collect failed transfers to sweep AFTER `q.shutdown` finishes cancelling and cleaning
+        // active transfers, then clean them sequentially so overlapping destinations never conflict.
+        let failed_to_sweep = self.board.to_sweep();
         let (tx, rx) = oneshot::channel();
         let q = self.queue.clone();
         let slot = self.slot.clone();
@@ -1659,7 +1658,16 @@ impl FilesView {
             }
             slot.close();
             let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let queue_ok = q.shutdown(rem).await;
+            let mut queue_ok = q.shutdown(rem).await;
+            for id in failed_to_sweep {
+                if q.clean_failed(id).is_ok()
+                    && tokio::time::timeout_at(deadline, q.wait_cleaned(id))
+                        .await
+                        .is_err()
+                {
+                    queue_ok = false;
+                }
+            }
             let _ = tx.send(edit_ok && queue_ok);
         });
         if spawned.is_err() {
@@ -1732,10 +1740,11 @@ impl FilesView {
                 if !self.listing.batch(gn, entries) {
                     return;
                 }
-                // The first rows of a navigation replace the old folder's rows; from here the
-                // listing streams into the view.
+                // The first rows of a navigation (or initial unbuffered listing) replace the old
+                // folder's rows and establish `self.cwd` immediately so interactive rows never
+                // operate against an empty `cwd`.
                 if self.pending_cwd.as_ref().is_some_and(|p| *p != self.cwd)
-                    && self.listing.promote(gn)
+                    && (!self.listing.is_buffered() || self.listing.promote(gn))
                 {
                     self.enter_pending(cx);
                 }
@@ -1760,6 +1769,10 @@ impl FilesView {
                 let target = self.pending_cwd.clone();
                 if !self.listing.fail(gn, plain_error(&e)) {
                     return;
+                }
+                if self.cwd.is_empty() {
+                    self.listing.clear_entries();
+                    self.sel.clear();
                 }
                 self.pending_cwd = None;
                 self.list_task = None;
@@ -1840,7 +1853,7 @@ impl FilesView {
                     cx.notify();
                 }
             }
-            Msg::Swept { id, helper, result } => {
+            Msg::Swept { id, result } => {
                 let info = self.dests.get(&id).cloned();
                 let left = info.as_ref().and_then(|i| ops::leftover_text(i, &result));
                 // Unknown destination: nothing can be said about it, so nothing is claimed.
@@ -1859,9 +1872,6 @@ impl FilesView {
                     self.batch_of.remove(&id);
                 } else if let Some(t) = left {
                     self.toast(ToastLevel::Warning, t, cx);
-                }
-                if let Some(h) = helper {
-                    self.queue.forget(h);
                 }
                 self.sync_transfers_event(cx);
                 cx.notify();
@@ -2075,10 +2085,14 @@ impl FilesView {
                     }
                     Err(e) => {
                         let _ = std::fs::remove_file(&snapshot_path);
+                        if let Some(old_c) = session.conflict.take() {
+                            let _ = std::fs::remove_file(&old_c.snapshot_path);
+                        }
                         // Mark this stamp handled so a failed upload does not auto-retry every
                         // 2 seconds in an infinite toast loop; saving again in the editor retries.
                         session.local_handled = Some(stamp);
                         session.local_seen = None;
+                        self.close_edit_conflict_dialog(id, cx);
                         self.toast(
                             ToastLevel::Warning,
                             format!("Upload of {display_name} failed: {}", plain_error(&e)),
@@ -2626,7 +2640,7 @@ impl FilesView {
                 true
             }
             "enter" if !m.control && !m.alt => {
-                if let Some(c) = cur {
+                if let Some(c) = self.sel.target_row(&self.listing, None) {
                     self.open_row(c, cx);
                 }
                 true
@@ -3034,7 +3048,10 @@ impl FilesView {
         };
         if !self.sel.is_selected(name) {
             self.sel.click(row, Mods::None, &self.listing);
+        } else {
+            self.sel.set_cursor(name);
         }
+        let target = name.to_vec();
         let kind = self.listing.at(row).map_or(FileType::Unknown, |e| e.kind);
         let picked = self.sel.visible_count(&self.listing);
         let items = menu::remote_items(kind, picked, self.link == Link::Up, !self.private);
@@ -3044,39 +3061,45 @@ impl FilesView {
             at,
             choose: Rc::new(move |id, cx| {
                 let id = id.to_string();
-                let _ = me.update(cx, |v, cx| v.menu_chosen(&id, cx));
+                let target = target.clone();
+                let _ = me.update(cx, |v, cx| v.menu_chosen(&id, Some(target), cx));
             }),
         }));
         cx.notify();
     }
 
-    fn menu_chosen(&mut self, id: &str, cx: &mut Context<Self>) {
+    fn menu_chosen(&mut self, id: &str, target: Option<Vec<u8>>, cx: &mut Context<Self>) {
         use menu::Choice;
         match Choice::parse(id) {
             Some(Choice::Open) => {
-                if let Some(row) = self.sel.cursor_row(&self.listing) {
+                if let Some(row) = self.sel.target_row(&self.listing, target.as_deref()) {
                     self.open_row(row, cx);
                 }
             }
-            Some(Choice::Edit) => self.start_edit_selected(cx),
+            Some(Choice::Edit) => self.start_edit_target(target.as_deref(), cx),
             Some(Choice::Download) => self.download_selected(cx),
-            Some(Choice::Permissions) => self.show_chmod(cx),
+            Some(Choice::Permissions) => self.show_chmod_target(target.as_deref(), cx),
             Some(Choice::Rename) => self.rename_prompt(cx),
             Some(Choice::Delete) => self.delete_prompt(cx),
             Some(Choice::CopyPath) => self.copy_path(cx),
-            Some(Choice::Properties) => self.show_properties(cx),
+            Some(Choice::Properties) => self.show_properties_target(target.as_deref(), cx),
             None => {}
         }
         // Back to the list: the keyboard goes on from there.
         self.focus_list_soon(cx);
     }
 
+    #[cfg(all(test, not(windows)))]
     fn show_properties(&mut self, cx: &mut Context<Self>) {
+        self.show_properties_target(None, cx);
+    }
+
+    fn show_properties_target(&mut self, target: Option<&[u8]>, cx: &mut Context<Self>) {
         self.properties_seq = self.properties_seq.wrapping_add(1);
         let seq = self.properties_seq;
         let Some(e) = self
             .sel
-            .cursor_row(&self.listing)
+            .target_row(&self.listing, target)
             .and_then(|r| self.listing.at(r))
             .cloned()
         else {
@@ -3129,7 +3152,12 @@ impl FilesView {
         ))));
     }
 
+    #[cfg(all(test, not(windows)))]
     fn show_chmod(&mut self, cx: &mut Context<Self>) {
+        self.show_chmod_target(None, cx);
+    }
+
+    fn show_chmod_target(&mut self, target: Option<&[u8]>, cx: &mut Context<Self>) {
         self.properties_seq = self.properties_seq.wrapping_add(1);
         if self.link != Link::Up {
             self.toast(ToastLevel::Warning, "Not connected.".into(), cx);
@@ -3137,7 +3165,7 @@ impl FilesView {
         }
         let Some(e) = self
             .sel
-            .cursor_row(&self.listing)
+            .target_row(&self.listing, target)
             .and_then(|r| self.listing.at(r))
             .cloned()
         else {
@@ -3601,7 +3629,12 @@ impl FilesView {
 
     // ------------------------------------------------------------ local editor
 
+    #[cfg(all(test, not(windows)))]
     fn start_edit_selected(&mut self, cx: &mut Context<Self>) {
+        self.start_edit_target(None, cx);
+    }
+
+    fn start_edit_target(&mut self, target: Option<&[u8]>, cx: &mut Context<Self>) {
         if self.private {
             self.toast(
                 ToastLevel::Warning,
@@ -3620,7 +3653,7 @@ impl FilesView {
         };
         let Some(e) = self
             .sel
-            .cursor_row(&self.listing)
+            .target_row(&self.listing, target)
             .and_then(|r| self.listing.at(r))
             .cloned()
         else {
@@ -3735,7 +3768,11 @@ impl FilesView {
             .edits
             .sessions()
             .iter()
-            .filter(|s| !s.in_flight)
+            .filter(|s| {
+                !s.in_flight
+                    && s.conflict.is_none()
+                    && !self.edit_conflict_dialogs.contains_key(&s.id)
+            })
             .map(|s| (s.id, s.epoch, s.local_path.clone()))
             .collect();
         if to_check.is_empty() {
@@ -3771,10 +3808,11 @@ impl FilesView {
         self.edit_poll_busy = false;
         let mut reads = Vec::new();
         for (id, epoch, now) in stamps {
+            let dialog_open = self.edit_conflict_dialogs.contains_key(&id);
             let Some(s) = self.edits.find_by_id_mut(id) else {
                 continue;
             };
-            if s.epoch != epoch || s.in_flight {
+            if s.epoch != epoch || s.in_flight || s.conflict.is_some() || dialog_open {
                 continue;
             }
             let (step, seen) = edit::poll_step(s.local_handled, s.local_seen, now);
@@ -3819,6 +3857,7 @@ impl FilesView {
             }
             return;
         };
+        let dialog_open = self.edit_conflict_dialogs.contains_key(&id);
         let (remote_path, baseline, hash, display_name) = {
             let Some(s) = self.edits.find_by_id_mut(id) else {
                 let _ = std::fs::remove_file(&snapshot_path);
@@ -3826,6 +3865,11 @@ impl FilesView {
             };
             if s.epoch != epoch {
                 let _ = std::fs::remove_file(&snapshot_path);
+                return;
+            }
+            if s.conflict.is_some() || dialog_open {
+                let _ = std::fs::remove_file(&snapshot_path);
+                s.in_flight = false;
                 return;
             }
             let hash = match read {
@@ -3918,6 +3962,17 @@ impl FilesView {
         }
     }
 
+    fn bump_edit_conflict_seq(&mut self, id: u64) -> u64 {
+        let next = self
+            .edit_conflict_seq
+            .get(&id)
+            .copied()
+            .unwrap_or(0)
+            .wrapping_add(1);
+        self.edit_conflict_seq.insert(id, next);
+        next
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn open_edit_conflict_dialog(
         &mut self,
@@ -3934,6 +3989,7 @@ impl FilesView {
         cx: &mut Context<Self>,
     ) {
         self.close_edit_conflict_dialog(id, cx);
+        let seq = self.bump_edit_conflict_seq(id);
         let dialog = cx.new(|cx| edit::EditConflictDialog::new(message, cx));
         let sub = cx.subscribe(
             &dialog,
@@ -3941,10 +3997,15 @@ impl FilesView {
                 let eid = d.entity_id();
                 this.edit_conflict_dialogs.remove(&id);
                 cx.emit(FilesEvent::App(AppRequest::CloseDialogOf(eid)));
+                if this.edit_conflict_seq.get(&id).copied() != Some(seq) {
+                    this.focus_list_soon(cx);
+                    return;
+                }
                 if *choice == edit::EditConflictChoice::Overwrite {
                     this.force_upload_edit(
                         id,
                         epoch,
+                        seq,
                         remote_path.clone(),
                         local_path.clone(),
                         snapshot_path.clone(),
@@ -3954,6 +4015,14 @@ impl FilesView {
                         hash,
                         cx,
                     );
+                } else {
+                    this.bump_edit_conflict_seq(id);
+                    if let Some(s) = this.edits.find_by_id_mut(id)
+                        && s.epoch == epoch
+                        && let Some(old_c) = s.conflict.take()
+                    {
+                        let _ = std::fs::remove_file(&old_c.snapshot_path);
+                    }
                 }
                 this.focus_list_soon(cx);
             },
@@ -3968,13 +4037,15 @@ impl FilesView {
 
     fn close_edit_conflict_dialog(&mut self, id: u64, cx: &mut Context<Self>) {
         if let Some((d, _)) = self.edit_conflict_dialogs.remove(&id) {
+            self.bump_edit_conflict_seq(id);
             cx.emit(FilesEvent::App(AppRequest::CloseDialogOf(d.entity_id())));
         }
     }
 
     fn close_all_edit_conflict_dialogs(&mut self, cx: &mut Context<Self>) {
-        let dialogs: Vec<_> = self.edit_conflict_dialogs.drain().map(|(_, v)| v).collect();
-        for (d, _) in dialogs {
+        let dialogs: Vec<_> = self.edit_conflict_dialogs.drain().collect();
+        for (id, (d, _)) in dialogs {
+            self.bump_edit_conflict_seq(id);
             cx.emit(FilesEvent::App(AppRequest::CloseDialogOf(d.entity_id())));
         }
     }
@@ -3984,6 +4055,7 @@ impl FilesView {
         &mut self,
         id: u64,
         epoch: u64,
+        seq: u64,
         remote_path: RemotePath,
         local_path: PathBuf,
         snapshot_path: PathBuf,
@@ -3993,7 +4065,17 @@ impl FilesView {
         hash: [u8; 32],
         cx: &mut Context<Self>,
     ) {
+        if self.edit_conflict_seq.get(&id).copied() != Some(seq) {
+            return;
+        }
         let Some(client) = self.slot.get() else {
+            if let Some(s) = self.edits.find_by_id_mut(id)
+                && s.epoch == epoch
+                && let Some(old_c) = s.conflict.take()
+            {
+                let _ = std::fs::remove_file(&old_c.snapshot_path);
+            }
+            let _ = std::fs::remove_file(&snapshot_path);
             self.toast(ToastLevel::Warning, "Not connected.".into(), cx);
             return;
         };
@@ -4004,21 +4086,50 @@ impl FilesView {
             return;
         }
         s.in_flight = true;
-        let upload_path = if snapshot_path.exists() {
-            snapshot_path.clone()
-        } else {
-            local_path
-        };
+        let resnap_path = self.edits.next_snapshot_path(id);
         let tx = self.tx.clone();
         let resume_key = self.resume_key.clone();
         let ctl = nekoterm_core::ssh::sftp::ControlToken::new();
         let ctl_task = ctl.clone();
+        let snap_task = snapshot_path.clone();
         match runtime::spawn(async move {
+            let (upload_path, use_stamp, use_hash) = if snap_task.exists() {
+                (snap_task, stamp, hash)
+            } else {
+                let lp = local_path.clone();
+                let sp = resnap_path.clone();
+                let snap_res = tokio::task::spawn_blocking(move || {
+                    let st = edit::stamp_of(&lp).ok_or_else(|| {
+                        edit::EditReadError::Io("local edit file is no longer present".into())
+                    })?;
+                    let h = edit::read_edit_snapshot(&lp, st, &sp)?;
+                    Ok::<_, edit::EditReadError>((sp, st, h))
+                })
+                .await;
+                match snap_res {
+                    Ok(Ok((sp, st, h))) => (sp, st, h),
+                    _ => {
+                        let _ = std::fs::remove_file(&resnap_path);
+                        let _ = tx.unbounded_send(Msg::EditUploaded {
+                            id,
+                            epoch,
+                            stamp,
+                            hash,
+                            snapshot_path: resnap_path,
+                            result: Err(SftpError::Protocol(
+                                "The edit snapshot is no longer available; please save the file again."
+                                    .into(),
+                            )),
+                        });
+                        return;
+                    }
+                }
+            };
             let result = edit::upload_from_edit(
                 &client,
                 &remote_path,
                 &upload_path,
-                hash,
+                use_hash,
                 baseline,
                 Some(expected_remote_snapshot),
                 resume_key,
@@ -4028,18 +4139,28 @@ impl FilesView {
             let _ = tx.unbounded_send(Msg::EditUploaded {
                 id,
                 epoch,
-                stamp,
-                hash,
-                snapshot_path,
+                stamp: use_stamp,
+                hash: use_hash,
+                snapshot_path: upload_path,
                 result,
             });
         }) {
             Ok(handle) => self.edits.register_upload(id, epoch, ctl, handle),
             Err(_) => {
+                let _ = std::fs::remove_file(&snapshot_path);
                 if let Some(s) = self.edits.find_by_id_mut(id)
                     && s.epoch == epoch
                 {
                     s.in_flight = false;
+                    if let Some(old_c) = s.conflict.take() {
+                        let _ = std::fs::remove_file(&old_c.snapshot_path);
+                    }
+                    let name = s.display_name.clone();
+                    self.toast(
+                        ToastLevel::Error,
+                        format!("Could not start upload for {name}."),
+                        cx,
+                    );
                 }
             }
         }
@@ -4823,9 +4944,8 @@ impl FilesView {
     }
 
     fn clear_finished(&mut self, cx: &mut Context<Self>) {
-        for id in self.board.to_sweep() {
-            self.start_sweep(id, cx);
-        }
+        let to_sweep = self.board.to_sweep();
+        self.start_sweeps(to_sweep, cx);
         for id in self.board.clear_finished() {
             self.queue.forget(id);
             self.batch_of.remove(&id);
@@ -4837,40 +4957,50 @@ impl FilesView {
         cx.notify();
     }
 
-    /// Remove the partial files of a failed transfer: the engine removes what a ledger owns when a
-    /// transfer that continues it is cancelled, so the failed one is continued and cancelled at
-    /// once; then the destination is looked at for what is still there.
+    /// Remove the partial files of a failed transfer directly from its ledger without requeuing
+    /// or re-running the transfer, then inspect the destination for anything left over.
     fn start_sweep(&mut self, id: TransferId, cx: &mut Context<Self>) {
-        self.board.sweeping(id);
+        self.start_sweeps(vec![id], cx);
+    }
+
+    /// Serialize `clean_failed` + `wait_cleaned` across `ids` in one task so overlapping failed
+    /// transfers do not conflict with each other on `other.cleaning` (while still refusing with
+    /// `Conflict` against genuinely active transfers), then inspect destinations for leftovers.
+    fn start_sweeps(&mut self, ids: Vec<TransferId>, cx: &mut Context<Self>) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut items = Vec::with_capacity(ids.len());
+        for &id in &ids {
+            self.board.sweeping(id);
+            items.push((id, self.dests.get(&id).cloned()));
+        }
         let (q, tx) = (self.queue.clone(), self.tx.clone());
-        let info = self.dests.get(&id).cloned();
         let client = self.slot.get();
         let spawned = runtime::spawn(async move {
-            let helper = match q.requeue(id) {
-                Ok(h) => {
-                    q.cancel(h);
-                    let _ = tokio::time::timeout(SWEEP_BOUND, async {
-                        q.wait(h).await;
-                        q.wait_cleaned(h).await;
-                    })
-                    .await;
-                    Some(h)
+            for (id, _) in &items {
+                if q.clean_failed(*id).is_ok() {
+                    let _ = tokio::time::timeout(SWEEP_BOUND, q.wait_cleaned(*id)).await;
                 }
-                Err(_) => None,
-            };
-            let result = match &info {
-                Some(i) => ops::find_leftovers(i, client).await,
-                None => Ok(Vec::new()),
-            };
-            let _ = tx.unbounded_send(Msg::Swept { id, helper, result });
+            }
+            for (id, info) in items {
+                let result = match &info {
+                    Some(i) => ops::find_leftovers(i, client.clone()).await,
+                    None => Ok(Vec::new()),
+                };
+                let _ = tx.unbounded_send(Msg::Swept { id, result });
+            }
         });
         if spawned.is_err() {
-            self.board.swept(
-                id,
-                Some(
-                    "Partly copied files may still be left (the clean-up could not start).".into(),
-                ),
-            );
+            for id in ids {
+                self.board.swept(
+                    id,
+                    Some(
+                        "Partly copied files may still be left (the clean-up could not start)."
+                            .into(),
+                    ),
+                );
+            }
         }
         cx.notify();
     }
@@ -4936,24 +5066,39 @@ impl FilesView {
             _ => {}
         }
         let applied = self.board.apply(&ev);
-        // An attempt that ended takes the answers given in it along; a batch with nothing left
-        // running takes all of them.
-        let ended = match &ev {
-            QueueEvent::State { id, state, attempt }
-                if !matches!(state, TransferState::Queued | TransferState::Running) =>
-            {
-                Some((*id, *attempt))
+        // Interrupted attempts (waiting for answer, paused, cancelled, failed, retrying) drop the
+        // attempt's batch answer; completed transfers keep it alive for sibling files until the
+        // whole batch ends.
+        match &ev {
+            QueueEvent::State {
+                id,
+                state:
+                    TransferState::WaitingForAnswer { .. }
+                    | TransferState::Paused
+                    | TransferState::Cancelled
+                    | TransferState::Failed { .. },
+                attempt,
             }
-            QueueEvent::Retrying { id, attempt, .. } => Some((*id, *attempt)),
-            _ => None,
-        };
-        if let Some((id, attempt)) = ended
-            && let Some(b) = self.batch_of.get(&id).copied()
-        {
-            self.answers.end_attempt(b, attempt);
-            if !self.board.batch_live(b) {
-                self.answers.end_batch(b);
+            | QueueEvent::Retrying { id, attempt, .. } => {
+                if let Some(b) = self.batch_of.get(id).copied() {
+                    self.answers.end_attempt(b, *attempt);
+                    if !self.board.batch_live(b) {
+                        self.answers.end_batch(b);
+                    }
+                }
             }
+            QueueEvent::State {
+                id,
+                state: TransferState::Completed,
+                ..
+            } => {
+                if let Some(b) = self.batch_of.get(id).copied()
+                    && !self.board.batch_live(b)
+                {
+                    self.answers.end_batch(b);
+                }
+            }
+            _ => {}
         }
         if applied.changed {
             if let QueueEvent::State {
@@ -5065,6 +5210,11 @@ impl FilesView {
         }
         let mut local_changed_dirs: Vec<PathBuf> = Vec::new();
         for id in outcome.newly_terminal {
+            if let Some(b) = self.batch_of.get(&id).copied()
+                && !self.board.batch_live(b)
+            {
+                self.answers.end_batch(b);
+            }
             if let Some(r) = self.queue.result(id) {
                 self.board.add_report(id, &r);
             }
@@ -6434,18 +6584,15 @@ impl Drop for FilesView {
         let stop = self.edits.stop_all();
         // The pane is gone. Transfers and edit uploads that are still running are cancelled and
         // cleaned up with a bound; nothing blocks the UI thread here.
-        let failed = self.board.to_sweep();
+        let failed_to_sweep = self.board.to_sweep();
         let need_async = !self.shutting_down
             && (self.board.unfinished() > 0
-                || !failed.is_empty()
+                || !failed_to_sweep.is_empty()
                 || self.board.rows.iter().any(|r| r.cleaning)
                 || !stop.upload_handles.is_empty()
                 || stop.old_session_dir.is_some()
                 || (!cancelled_ledger.is_empty() && ledger_store.is_some()));
         if need_async {
-            for id in failed {
-                let _ = self.queue.requeue(id);
-            }
             let q = self.queue.clone();
             let slot = self.slot.clone();
             let old_dir = stop.old_session_dir.clone();
@@ -6477,7 +6624,14 @@ impl Drop for FilesView {
                     .await;
                 }
                 slot.close();
-                let _ = q.shutdown(Duration::from_secs(10)).await;
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let _ = q.shutdown(rem).await;
+                for id in failed_to_sweep {
+                    if q.clean_failed(id).is_ok() {
+                        let _ = tokio::time::timeout_at(deadline, q.wait_cleaned(id)).await;
+                    }
+                }
             })
             .is_err()
             {
@@ -7570,5 +7724,625 @@ mod focus_tests {
                 StripRoute::Server(Some(term))
             );
         });
+    }
+
+    #[gpui::test]
+    fn batch_answer_survives_first_file_completing_and_applies_to_siblings(
+        cx: &mut TestAppContext,
+    ) {
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                let mut r1 = Row::new(TransferId(1), 7, "f1".into(), Direction::Download);
+                r1.batch = 7;
+                let mut r2 = Row::new(TransferId(2), 7, "f2".into(), Direction::Download);
+                r2.batch = 7;
+                v.board.add(r1);
+                v.board.add(r2);
+                v.batch_of.insert(TransferId(1), 7);
+                v.batch_of.insert(TransferId(2), 7);
+                v.answers.remember(
+                    7,
+                    1,
+                    nekoterm_core::ssh::sftp::ConflictDecision {
+                        action: nekoterm_core::ssh::sftp::ConflictAction::Overwrite,
+                        apply_to_all: true,
+                    },
+                );
+                v.on_queue_event(
+                    QueueEvent::State {
+                        id: TransferId(1),
+                        state: TransferState::Completed,
+                        attempt: 1,
+                    },
+                    cx,
+                );
+                assert_eq!(
+                    v.answers.get(7, 1).map(|d| d.action),
+                    Some(nekoterm_core::ssh::sftp::ConflictAction::Overwrite),
+                    "file 1 completing must NOT erase the batch answer while file 2 is still live"
+                );
+                v.on_queue_event(
+                    QueueEvent::State {
+                        id: TransferId(2),
+                        state: TransferState::Completed,
+                        attempt: 1,
+                    },
+                    cx,
+                );
+                assert!(
+                    v.answers.get(7, 1).is_none(),
+                    "batch answer clears once the last file in the batch finishes"
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn initial_unbuffered_listing_sets_cwd_on_first_batch_and_clears_on_failure(
+        cx: &mut TestAppContext,
+    ) {
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                // Case 1: unbuffered initial listing enters pending_cwd on first Msg::Batch.
+                let gn = v.listing.begin(false);
+                assert!(!v.listing.is_buffered());
+                v.pending_cwd = Some(RemotePath::from("/home/user"));
+                v.on_msg(
+                    Msg::Batch(
+                        gn,
+                        vec![FileEntry::new(
+                            b"a.txt".to_vec(),
+                            FileType::File,
+                            Some(1),
+                            None,
+                            None,
+                        )],
+                    ),
+                    cx,
+                );
+                assert_eq!(v.cwd, RemotePath::from("/home/user"));
+                assert_eq!(v.listing.len(), 1);
+            });
+
+            // Case 2: if initial listing fails while cwd is empty, phantom rows are cleared.
+            view.update(cx, |v, cx| {
+                v.cwd = RemotePath::from("");
+                let gn = v.listing.begin(false);
+                v.listing.batch(
+                    gn,
+                    vec![FileEntry::new(
+                        b"phantom.txt".to_vec(),
+                        FileType::File,
+                        Some(1),
+                        None,
+                        None,
+                    )],
+                );
+                assert_eq!(v.listing.len(), 1);
+                v.pending_cwd = Some(RemotePath::from("/broken"));
+                v.on_msg(Msg::ListFailed(gn, SftpError::SessionClosed), cx);
+                assert!(v.cwd.is_empty());
+                assert_eq!(v.listing.len(), 0);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn row_menu_moves_cursor_and_targets_right_clicked_entry(cx: &mut TestAppContext) {
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
+        let opened: Rc<RefCell<Vec<Vec<String>>>> = Rc::new(Default::default());
+        let opened_sub = opened.clone();
+        let menus: Rc<RefCell<Vec<menu::MenuRequest>>> = Rc::new(Default::default());
+        let menus_sub = menus.clone();
+
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, ev, _| match ev {
+                FilesEvent::Menu(req) => menus_sub.borrow_mut().push(req.clone()),
+                FilesEvent::App(AppRequest::Open(DialogKind::Confirm(spec))) => {
+                    opened_sub
+                        .borrow_mut()
+                        .push(spec.details.iter().map(|d| d.text.clone()).collect());
+                }
+                _ => {}
+            })
+            .detach();
+            view.update(cx, |v, cx| {
+                v.link = Link::Up;
+                v.cwd = RemotePath::from("/srv");
+                let gn = v.listing.begin(false);
+                v.listing.batch(
+                    gn,
+                    vec![
+                        FileEntry::new(b"alpha.txt".to_vec(), FileType::File, Some(1), None, None),
+                        FileEntry::new(b"beta.txt".to_vec(), FileType::File, Some(2), None, None),
+                    ],
+                );
+                v.listing.finish(gn, 0);
+                v.sel.click(0, Mods::None, &v.listing);
+                v.sel.click(1, Mods::Ctrl, &v.listing);
+                assert_eq!(v.sel.cursor_name(), Some(b"beta.txt".as_slice()));
+
+                v.row_menu(b"alpha.txt", gpui::point(px(10.0), px(10.0)), cx);
+                assert_eq!(v.sel.cursor_name(), Some(b"alpha.txt".as_slice()));
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let req = menus.borrow_mut().pop().expect("menu request");
+            (req.choose)(menu::Choice::Properties.id(), cx);
+        });
+        cx.run_until_parked();
+        let got = opened.borrow();
+        assert_eq!(got.len(), 1);
+        assert!(
+            got[0].iter().any(|t| t.contains("alpha.txt")),
+            "expected alpha.txt in properties: {:?}",
+            got[0]
+        );
+    }
+
+    #[gpui::test]
+    fn edit_conflict_dialog_pauses_polling_and_rejects_stale_overwrite(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
+        let toasts: Rc<RefCell<Vec<(ToastLevel, String)>>> = Rc::new(Default::default());
+        let toasts_sub = toasts.clone();
+
+        let edit_id = cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, ev, _| {
+                if let FilesEvent::App(AppRequest::Toast(lvl, text)) = ev {
+                    toasts_sub.borrow_mut().push((*lvl, text.clone()));
+                }
+            })
+            .detach();
+            view.update(cx, |v, cx| {
+                v.edits = edit::EditManager::new(dir.path());
+                let remote = RemotePath::from("/srv/app.conf");
+                let (id, epoch, lp, _) = v.edits.begin_download(&remote, b"app.conf").unwrap();
+                edit::create_owner_only_dir(v.edits.edit_tmp_root()).unwrap();
+                edit::create_owner_only_dir(v.edits.session_dir()).unwrap();
+                edit::write_owner_only_atomic(&lp, b"v1").unwrap();
+                let init_stamp = edit::stamp_of(&lp);
+                assert!(v.edits.activate(
+                    id,
+                    epoch,
+                    remote.clone(),
+                    "app.conf".into(),
+                    lp.clone(),
+                    edit::RemoteBaseline {
+                        size: Some(2),
+                        mtime: Some(100),
+                        mode: Some(0o644),
+                        remote_hash: edit::sha256_bytes(b"v1"),
+                        observed_at: std::time::SystemTime::now(),
+                    },
+                    init_stamp,
+                    edit::sha256_bytes(b"v1"),
+                ));
+
+                // Save v2 locally and simulate a remote conflict response opening a conflict dialog.
+                let stamp2 = (std::time::UNIX_EPOCH + Duration::from_secs(200), 2u64);
+                let snap2 = v.edits.next_snapshot_path(id);
+                edit::write_owner_only_atomic(&snap2, b"v2").unwrap();
+                let hash2 = edit::sha256_bytes(b"v2");
+                v.on_msg(
+                    Msg::EditUploaded {
+                        id,
+                        epoch,
+                        stamp: stamp2,
+                        hash: hash2,
+                        snapshot_path: snap2.clone(),
+                        result: Ok(edit::EditUploadOutcome::Conflict(
+                            edit::RemoteConflict::Changed {
+                                size: Some(3),
+                                mtime: Some(150),
+                            },
+                        )),
+                    },
+                    cx,
+                );
+                assert!(v.edit_conflict_dialogs.contains_key(&id));
+                let cur_seq = v.edit_conflict_seq[&id];
+
+                // While the conflict dialog is open, poll_edits & on_edit_polled must NOT start an upload.
+                let pe = v.edit_poll_epoch;
+                let stamp3 = (std::time::UNIX_EPOCH + Duration::from_secs(300), 3u64);
+                v.on_edit_polled(pe, vec![(id, epoch, Some(stamp3))], cx);
+                assert!(!v.edits.find_by_id_mut(id).unwrap().in_flight);
+
+                // Calling force_upload_edit with a stale sequence must be rejected without starting upload.
+                v.force_upload_edit(
+                    id,
+                    epoch,
+                    cur_seq.wrapping_sub(1),
+                    remote,
+                    lp,
+                    snap2,
+                    edit::RemoteBaseline {
+                        size: Some(2),
+                        mtime: Some(100),
+                        mode: Some(0o644),
+                        remote_hash: edit::sha256_bytes(b"v1"),
+                        observed_at: std::time::SystemTime::now(),
+                    },
+                    Some((Some(3), Some(150))),
+                    stamp2,
+                    hash2,
+                    cx,
+                );
+                assert!(!v.edits.find_by_id_mut(id).unwrap().in_flight);
+
+                // Dismissing the dialog clears s.conflict and bumps conflict_seq.
+                let dialog = v.edit_conflict_dialogs[&id].0.clone();
+                dialog.update(cx, |_, cx| cx.emit(edit::EditConflictChoice::Cancel));
+                id
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            view.update(cx, |v, _| {
+                assert!(v.edits.find_by_id_mut(edit_id).unwrap().conflict.is_none());
+                assert!(!v.edit_conflict_dialogs.contains_key(&edit_id));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn replacing_conflict_dialog_and_disconnected_overwrite_do_not_wedge_edits(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
+        let toasts: Rc<RefCell<Vec<(ToastLevel, String)>>> = Rc::new(Default::default());
+        let toasts_sub = toasts.clone();
+
+        let (edit_id, snap2_path, snap3_path) = cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, ev, _| {
+                if let FilesEvent::App(AppRequest::Toast(lvl, text)) = ev {
+                    toasts_sub.borrow_mut().push((*lvl, text.clone()));
+                }
+            })
+            .detach();
+            view.update(cx, |v, cx| {
+                v.edits = edit::EditManager::new(dir.path());
+                let remote = RemotePath::from("/srv/app.conf");
+                let (id, epoch, lp, _) = v.edits.begin_download(&remote, b"app.conf").unwrap();
+                edit::create_owner_only_dir(v.edits.edit_tmp_root()).unwrap();
+                edit::create_owner_only_dir(v.edits.session_dir()).unwrap();
+                edit::write_owner_only_atomic(&lp, b"v1").unwrap();
+                let init_stamp = edit::stamp_of(&lp);
+                assert!(v.edits.activate(
+                    id,
+                    epoch,
+                    remote,
+                    "app.conf".into(),
+                    lp,
+                    edit::RemoteBaseline {
+                        size: Some(2),
+                        mtime: Some(100),
+                        mode: Some(0o644),
+                        remote_hash: edit::sha256_bytes(b"v1"),
+                        observed_at: std::time::SystemTime::now(),
+                    },
+                    init_stamp,
+                    edit::sha256_bytes(b"v1"),
+                ));
+
+                // First conflict opens dialog 1.
+                let stamp2 = (std::time::UNIX_EPOCH + Duration::from_secs(200), 2u64);
+                let snap2 = v.edits.next_snapshot_path(id);
+                edit::write_owner_only_atomic(&snap2, b"v2").unwrap();
+                v.on_msg(
+                    Msg::EditUploaded {
+                        id,
+                        epoch,
+                        stamp: stamp2,
+                        hash: edit::sha256_bytes(b"v2"),
+                        snapshot_path: snap2.clone(),
+                        result: Ok(edit::EditUploadOutcome::Conflict(
+                            edit::RemoteConflict::Changed {
+                                size: Some(3),
+                                mtime: Some(150),
+                            },
+                        )),
+                    },
+                    cx,
+                );
+                assert!(v.edit_conflict_dialogs.contains_key(&id));
+                let seq1 = v.edit_conflict_seq[&id];
+
+                // Second conflict replaces dialog 1 with dialog 2; seq must match the new dialog
+                // (not double-bumped).
+                let stamp3 = (std::time::UNIX_EPOCH + Duration::from_secs(300), 3u64);
+                let snap3 = v.edits.next_snapshot_path(id);
+                edit::write_owner_only_atomic(&snap3, b"v3").unwrap();
+                v.on_msg(
+                    Msg::EditUploaded {
+                        id,
+                        epoch,
+                        stamp: stamp3,
+                        hash: edit::sha256_bytes(b"v3"),
+                        snapshot_path: snap3.clone(),
+                        result: Ok(edit::EditUploadOutcome::Conflict(
+                            edit::RemoteConflict::Changed {
+                                size: Some(4),
+                                mtime: Some(160),
+                            },
+                        )),
+                    },
+                    cx,
+                );
+                assert!(
+                    !snap2.exists(),
+                    "replaced conflict snapshot must be removed"
+                );
+                let seq2 = v.edit_conflict_seq[&id];
+                assert!(seq2 > seq1);
+
+                // Click Overwrite on the replacement dialog while disconnected (slot is None).
+                // Must NOT be rejected as stale, must clear s.conflict, and must remove snap3.
+                let dialog2 = v.edit_conflict_dialogs[&id].0.clone();
+                dialog2.update(cx, |_, cx| cx.emit(edit::EditConflictChoice::Overwrite));
+                (id, snap2, snap3)
+            })
+        });
+        cx.run_until_parked();
+
+        assert!(!snap2_path.exists());
+        assert!(
+            !snap3_path.exists(),
+            "stale conflict snapshot must be removed when disconnected force_upload_edit returns early"
+        );
+        assert!(
+            toasts
+                .borrow()
+                .iter()
+                .any(|(lvl, msg)| *lvl == ToastLevel::Warning && msg == "Not connected."),
+            "replacement dialog Overwrite must reach force_upload_edit (not be dropped by double-bump seq): {:?}",
+            toasts.borrow()
+        );
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                let s = v.edits.find_by_id_mut(edit_id).unwrap();
+                assert!(
+                    s.conflict.is_none(),
+                    "s.conflict must be cleared so poll_edits is not permanently stuck"
+                );
+                assert!(!v.edit_conflict_dialogs.contains_key(&edit_id));
+                let epoch = s.epoch;
+
+                // Subsequent save must be observed by on_edit_polled (not skipped due to stuck conflict).
+                let pe = v.edit_poll_epoch;
+                let stamp4 = (std::time::UNIX_EPOCH + Duration::from_secs(400), 4u64);
+                v.on_edit_polled(pe, vec![(edit_id, epoch, Some(stamp4))], cx);
+                assert_eq!(
+                    v.edits.find_by_id_mut(edit_id).unwrap().local_seen,
+                    Some(stamp4),
+                    "poll_edits/on_edit_polled must resume observing saves after conflict clears"
+                );
+            });
+        });
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn shutdown_and_clear_finished_clean_overlapping_failed_transfers_without_conflict(
+        cx: &mut TestAppContext,
+    ) {
+        fn list_partials(dir: &std::path::Path) -> Vec<PathBuf> {
+            let mut out = Vec::new();
+            let Ok(rd) = std::fs::read_dir(dir) else {
+                return out;
+            };
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    out.extend(list_partials(&p));
+                } else if p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.contains(".nekopart"))
+                {
+                    out.push(p);
+                }
+            }
+            out
+        }
+
+        fn enqueue_failed_with_partial(
+            rt: &tokio::runtime::Runtime,
+            q: &TransferQueue,
+            src_dir: &std::path::Path,
+            dst_dir: &std::path::Path,
+        ) -> TransferId {
+            std::fs::create_dir_all(src_dir).unwrap();
+            std::fs::create_dir_all(dst_dir).unwrap();
+            std::fs::write(src_dir.join("1.bin"), vec![1u8; 5_000]).unwrap();
+            std::fs::write(src_dir.join("2.bin"), vec![2u8; 5_000]).unwrap();
+            let opts = TransferOptions {
+                max_total_bytes: Some(7_000),
+                keep_partial_on_failure: true,
+                tree_concurrency: 1,
+                ..Default::default()
+            };
+            let spec = TransferSpec {
+                source: Location::Local(src_dir.to_path_buf()),
+                destination: Location::Local(dst_dir.to_path_buf()),
+                options: opts,
+                priority: 0,
+            };
+            let id = q.enqueue(spec).unwrap();
+            let state = rt
+                .block_on(async { tokio::time::timeout(Duration::from_secs(5), q.wait(id)).await })
+                .expect("timed out waiting for failed transfer")
+                .expect("transfer state");
+            assert!(matches!(state, TransferState::Failed { .. }), "{state:?}");
+            id
+        }
+
+        let rt = runtime::runtime().expect("tokio runtime");
+
+        // Part 1: FilesView::shutdown with two overlapping failed transfers AND an active paused
+        // transfer on the same destination directory must cancel/clean the active transfer first
+        // and then clean both failed transfers sequentially without Conflict leaks.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let dst_dir = tmp.path().join("dst");
+            let q = TransferQueue::new(Default::default()).unwrap();
+            let f1 = enqueue_failed_with_partial(rt, &q, &tmp.path().join("src1"), &dst_dir);
+            let f2 = enqueue_failed_with_partial(rt, &q, &tmp.path().join("src2"), &dst_dir);
+            assert!(
+                list_partials(&dst_dir).len() >= 2,
+                "expected partial files from both failed transfers: {:?}",
+                list_partials(&dst_dir)
+            );
+
+            // Start an overlapping paused transfer inside dst_dir so any clean_failed before
+            // q.shutdown() hits SftpError::Conflict.
+            let active_src = tmp.path().join("active.bin");
+            std::fs::write(&active_src, vec![3u8; 2_000_000]).unwrap();
+            let active_opts = TransferOptions {
+                rate_limit: Some(500_000),
+                ..Default::default()
+            };
+            let ev = q.events();
+            let active_id = q
+                .enqueue(TransferSpec {
+                    source: Location::Local(active_src),
+                    destination: Location::Local(dst_dir.join("active.bin")),
+                    options: active_opts,
+                    priority: 0,
+                })
+                .unwrap();
+            rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        if let QueueEvent::Progress { id, progress, .. } = ev.recv().await
+                            && id == active_id
+                            && progress.bytes_done > 0
+                        {
+                            break;
+                        }
+                    }
+                })
+                .await
+            })
+            .expect("timed out waiting for active transfer progress");
+            assert!(q.pause(active_id));
+            rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        if let QueueEvent::State {
+                            id,
+                            state: TransferState::Paused,
+                            ..
+                        } = ev.recv().await
+                            && id == active_id
+                        {
+                            break;
+                        }
+                    }
+                })
+                .await
+            })
+            .expect("timed out waiting for active transfer pause");
+
+            let (view, vcx) =
+                cx.add_window_view(|_, cx| FilesView::new("host".into(), q, false, None, cx));
+            let done_rx = view.update(vcx, |v, _| {
+                for id in [f1, f2] {
+                    let mut r = Row::new(id, 1, format!("f{}", id.0), Direction::Download);
+                    r.state = RowState::Failed;
+                    v.board.add(r);
+                }
+                let mut active_row = Row::new(active_id, 1, "active".into(), Direction::Download);
+                active_row.state = RowState::Paused;
+                v.board.add(active_row);
+                v.shutdown(Duration::from_secs(5))
+            });
+            let ok = rt
+                .block_on(async { tokio::time::timeout(Duration::from_secs(10), done_rx).await })
+                .expect("shutdown timed out")
+                .expect("shutdown channel dropped");
+            assert!(ok, "shutdown should finish within bound");
+            assert!(
+                list_partials(&dst_dir).is_empty(),
+                "shutdown leaked .nekopart partials: {:?}",
+                list_partials(&dst_dir)
+            );
+        }
+
+        // Part 2: FilesView::clear_finished with two overlapping failed transfers must serialize
+        // clean_failed + wait_cleaned before find_leftovers so both clean without Conflict.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let dst_dir = tmp.path().join("dst");
+            let q = TransferQueue::new(Default::default()).unwrap();
+            let g1 = enqueue_failed_with_partial(rt, &q, &tmp.path().join("src1"), &dst_dir);
+            let g2 = enqueue_failed_with_partial(rt, &q, &tmp.path().join("src2"), &dst_dir);
+            assert!(
+                list_partials(&dst_dir).len() >= 2,
+                "expected partial files from both failed transfers: {:?}",
+                list_partials(&dst_dir)
+            );
+
+            let (view, vcx) =
+                cx.add_window_view(|_, cx| FilesView::new("host".into(), q, false, None, cx));
+            view.update(vcx, |v, cx| {
+                for id in [g1, g2] {
+                    let mut r = Row::new(id, 1, format!("g{}", id.0), Direction::Download);
+                    r.state = RowState::Failed;
+                    v.board.add(r);
+                    v.dests.insert(
+                        id,
+                        ops::DestInfo {
+                            at: ops::Where::Local(dst_dir.clone()),
+                            is_dir: true,
+                        },
+                    );
+                }
+                v.clear_finished(cx);
+            });
+
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(10) {
+                vcx.run_until_parked();
+                let still_cleaning =
+                    view.read_with(vcx, |v, _| v.board.rows.iter().any(|r| r.cleaning));
+                if !still_cleaning {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+
+            assert!(
+                list_partials(&dst_dir).is_empty(),
+                "clear_finished leaked .nekopart partials: {:?}",
+                list_partials(&dst_dir)
+            );
+            view.read_with(vcx, |v, _| {
+                assert!(
+                    v.board.rows.is_empty(),
+                    "both swept rows should be cleared without leftover warnings: {:?}",
+                    v.board
+                        .rows
+                        .iter()
+                        .map(|r| (r.id, &r.leftover, r.cleaning))
+                        .collect::<Vec<_>>()
+                );
+            });
+        }
     }
 }

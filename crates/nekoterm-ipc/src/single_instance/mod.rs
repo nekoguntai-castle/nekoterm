@@ -120,11 +120,23 @@ fn wire_version_for(request: &Request) -> u32 {
 /// open: only an older version answers a plain "not accepted" to a well-formed version 2 request.
 const OLDER_INSTANCE: &str = "The NekoTerm that is already running for this profile is an older version and cannot take links, --bookmark, --connect, --dir or --new-window requests. Close it and start NekoTerm again. Nothing was opened.";
 
-/// The answer to a request, as far as retrying is concerned: `Some(message)` when it will never
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refusal<'a> {
+    OlderInstance,
+    Permanent(&'a str),
+}
+
+/// The answer to a request, as far as retrying is concerned: `Some(...)` when it will never
 /// be accepted (so waiting longer is pointless).
-fn final_refusal(answer: &str, request: &Request) -> Option<&'static str> {
-    (answer.trim() == "not accepted" && (!request.open.is_empty() || request.new_window))
-        .then_some(OLDER_INSTANCE)
+fn final_refusal<'a>(answer: &'a str, request: &Request) -> Option<Refusal<'a>> {
+    let trimmed = answer.trim();
+    if trimmed == "not accepted" && (!request.open.is_empty() || request.new_window) {
+        Some(Refusal::OlderInstance)
+    } else if trimmed.starts_with("not accepted:") || trimmed == "bad request" {
+        Some(Refusal::Permanent(trimmed))
+    } else {
+        None
+    }
 }
 /// At most this many links, bookmarks and `--connect` targets in one request; more is a dropped request.
 pub const MAX_OPEN_PER_REQUEST: usize = 4;
@@ -454,10 +466,17 @@ fn hand_over(
                         );
                     }
                     Ok(a) => {
-                        if let Some(why) = final_refusal(&a, request) {
-                            return Outcome::Refused(why.to_string());
+                        let trimmed = a.trim();
+                        match final_refusal(trimmed, request) {
+                            Some(Refusal::OlderInstance) => {
+                                return Outcome::Refused(OLDER_INSTANCE.to_string());
+                            }
+                            Some(Refusal::Permanent(why)) => {
+                                last = why.to_string();
+                                break;
+                            }
+                            None => last = trimmed.to_string(),
                         }
-                        last = a.trim().to_string()
                     }
                     Err(e) => last = e,
                 }
@@ -864,19 +883,63 @@ mod tests {
             new_window: true,
             ..Default::default()
         };
-        assert!(final_refusal("not accepted\n", &open).is_some());
-        assert!(final_refusal("not accepted\n", &open_dir).is_some());
-        assert!(final_refusal("not accepted\n", &new_win).is_some());
-        assert!(final_refusal("not accepted", &plain).is_none());
-        // Other refusals keep their own text and the ordinary retry.
-        assert!(final_refusal("not accepted: the request is over its limits", &open).is_none());
-        assert!(final_refusal("bad request", &open).is_none());
-        let why = final_refusal("not accepted", &open).expect("refused");
+        assert_eq!(
+            final_refusal("not accepted\n", &open),
+            Some(Refusal::OlderInstance)
+        );
+        assert_eq!(
+            final_refusal("not accepted\n", &open_dir),
+            Some(Refusal::OlderInstance)
+        );
+        assert_eq!(
+            final_refusal("not accepted\n", &new_win),
+            Some(Refusal::OlderInstance)
+        );
+        assert_eq!(final_refusal("not accepted", &plain), None);
+        // Permanent rejections stop retries immediately while keeping their own reason text.
+        assert_eq!(
+            final_refusal("not accepted: the request is over its limits", &open),
+            Some(Refusal::Permanent(
+                "not accepted: the request is over its limits"
+            ))
+        );
+        assert_eq!(
+            final_refusal("bad request\n", &open),
+            Some(Refusal::Permanent("bad request"))
+        );
+        assert_eq!(final_refusal("the window is closing", &open), None);
         assert!(
-            why.contains("older version")
-                && why.contains("Close it and start")
-                && why.contains("--dir")
-                && why.contains("--new-window")
+            OLDER_INSTANCE.contains("older version")
+                && OLDER_INSTANCE.contains("Close it and start")
+                && OLDER_INSTANCE.contains("--dir")
+                && OLDER_INSTANCE.contains("--new-window")
+        );
+    }
+
+    #[test]
+    fn over_limit_hand_over_is_refused_immediately_without_spinning() {
+        let dir = tempfile::tempdir().expect("dir");
+        let Outcome::Primary(_first) = acquire(dir.path(), &Request::default()) else {
+            panic!("primary")
+        };
+        let over_limit = Request {
+            open: (0..=MAX_OPEN_PER_REQUEST)
+                .map(|i| crate::deep_link::Open::Url(format!("ssh://h{i}")))
+                .collect(),
+            ..Default::default()
+        };
+        let started = Instant::now();
+        let Outcome::Refused(msg) = acquire(dir.path(), &over_limit) else {
+            panic!("over-limit request must be refused")
+        };
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "hand_over spun instead of stopping on permanent refusal: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            msg.contains("not accepted: the request is over its limits"),
+            "{msg}"
         );
     }
 

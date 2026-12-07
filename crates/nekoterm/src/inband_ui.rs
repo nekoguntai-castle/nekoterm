@@ -385,10 +385,22 @@ pub struct DoneState {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct StartingState {
+    pub id: TransferId,
+    pub direction: Direction,
+    pub protocol: Protocol,
+    pub dest_dir: Option<PathBuf>,
+    pub cancelling: bool,
+    pub cancelled_for_dirs: bool,
+    pub stashed_offer: Option<OfferState>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum InbandPhase {
     Idle,
     Offered(OfferState),
     ManualPicker(ManualState),
+    Starting(Box<StartingState>),
     Transferring(Box<TransferState>),
     Done(DoneState),
 }
@@ -421,14 +433,17 @@ impl InbandPaneState {
     }
 
     pub fn is_transfer_active(&self) -> bool {
-        matches!(self.phase, InbandPhase::Transferring(_))
+        matches!(
+            self.phase,
+            InbandPhase::Starting(_) | InbandPhase::Transferring(_)
+        )
     }
 
     /// True while terminal keyboard/IME/paste/mouse bytes must be gated from reaching the session.
     pub fn blocks_terminal_input(&self) -> bool {
         matches!(
             self.phase,
-            InbandPhase::Transferring(_) | InbandPhase::ManualPicker(_)
+            InbandPhase::Starting(_) | InbandPhase::Transferring(_) | InbandPhase::ManualPicker(_)
         )
     }
 
@@ -436,7 +451,10 @@ impl InbandPaneState {
     pub fn blocks_batch_input(&self) -> bool {
         matches!(
             self.phase,
-            InbandPhase::Transferring(_) | InbandPhase::ManualPicker(_) | InbandPhase::Offered(_)
+            InbandPhase::Starting(_)
+                | InbandPhase::Transferring(_)
+                | InbandPhase::ManualPicker(_)
+                | InbandPhase::Offered(_)
         )
     }
 
@@ -460,7 +478,7 @@ impl InbandPaneState {
 
     pub fn open_manual_picker(&mut self, direction: Direction) -> Result<(), &'static str> {
         match self.phase {
-            InbandPhase::Transferring(_) => {
+            InbandPhase::Starting(_) | InbandPhase::Transferring(_) => {
                 Err("An in-band transfer is already running in this pane.")
             }
             InbandPhase::Offered(_) => Err("Answer or decline the pending transfer offer first."),
@@ -571,9 +589,15 @@ impl InbandPaneState {
         protocol: Protocol,
         dest_dir: Option<PathBuf>,
     ) {
-        self.phase = InbandPhase::Transferring(Box::new(TransferState::new(
-            id, direction, protocol, dest_dir,
-        )));
+        self.phase = InbandPhase::Starting(Box::new(StartingState {
+            id,
+            direction,
+            protocol,
+            dest_dir,
+            cancelling: false,
+            cancelled_for_dirs: false,
+            stashed_offer: None,
+        }));
     }
 
     pub fn decline_offer(&mut self) -> Option<TransferId> {
@@ -586,18 +610,27 @@ impl InbandPaneState {
     }
 
     pub fn begin_cancel(&mut self) -> Option<TransferId> {
-        let InbandPhase::Transferring(t) = &mut self.phase else {
-            return None;
-        };
-        if let Some(mut ask) = t.ask.take() {
-            ask.answer(AskAnswer::Skip);
+        match &mut self.phase {
+            InbandPhase::Starting(s) => {
+                s.cancelling = true;
+                Some(s.id)
+            }
+            InbandPhase::Transferring(t) => {
+                if let Some(mut ask) = t.ask.take() {
+                    ask.answer(AskAnswer::Skip);
+                }
+                t.cancelling = true;
+                Some(t.id)
+            }
+            _ => None,
         }
-        t.cancelling = true;
-        Some(t.id)
     }
 
     pub fn finish_cancel_if_driver_gone(&mut self) {
-        if let InbandPhase::Transferring(_) = &self.phase {
+        if matches!(
+            self.phase,
+            InbandPhase::Starting(_) | InbandPhase::Transferring(_)
+        ) {
             self.phase = InbandPhase::Done(DoneState {
                 tone: DoneTone::Info,
                 message: "Transfer cancelled".to_string(),
@@ -606,7 +639,17 @@ impl InbandPaneState {
     }
 
     pub fn set_ask(&mut self, req: AskRequest) {
-        if let InbandPhase::Transferring(t) = &mut self.phase {
+        if let InbandPhase::Starting(s) = &self.phase
+            && s.direction == Direction::Download
+            && !s.cancelling
+        {
+            let id = s.id;
+            self.promote_starting(id);
+        }
+        if let InbandPhase::Transferring(t) = &mut self.phase
+            && t.direction == Direction::Download
+            && !t.cancelling
+        {
             t.ask = Some(AskPrompt::from_request(req));
         } else {
             req.answer(AskAnswer::Skip);
@@ -633,6 +676,12 @@ impl InbandPaneState {
             InbandPhase::Offered(_) | InbandPhase::ManualPicker(_) => {
                 self.phase = InbandPhase::Idle;
             }
+            InbandPhase::Starting(_) => {
+                self.phase = InbandPhase::Done(DoneState {
+                    tone: DoneTone::Error,
+                    message: "Transfer failed: the session ended during the transfer".to_string(),
+                });
+            }
             InbandPhase::Transferring(t) => {
                 if let Some(mut ask) = t.ask.take() {
                     ask.answer(AskAnswer::Skip);
@@ -645,11 +694,50 @@ impl InbandPaneState {
         }
     }
 
+    fn promote_starting(&mut self, id: TransferId) {
+        if matches!(&self.phase, InbandPhase::Starting(s) if s.id == id)
+            && let InbandPhase::Starting(s) = std::mem::replace(&mut self.phase, InbandPhase::Idle)
+        {
+            let mut t = TransferState::new(s.id, s.direction, s.protocol, s.dest_dir);
+            t.cancelling = s.cancelling;
+            t.cancelled_for_dirs = s.cancelled_for_dirs;
+            self.phase = InbandPhase::Transferring(Box::new(t));
+        }
+    }
+
     /// Apply one driver event. Returns an optional control effect to send back to the driver.
     pub fn apply_msg(&mut self, msg: InbandMsg) -> Option<InbandEffect> {
         match msg {
             InbandMsg::Transfer { id, event } => self.apply_transfer_event(id, event),
             InbandMsg::ControlIgnored(ignored) => {
+                if let InbandPhase::Starting(s) = &self.phase
+                    && ignored.id == Some(s.id)
+                {
+                    match ignored.control {
+                        ControlKind::Start => {
+                            if let InbandPhase::Starting(mut s) =
+                                std::mem::replace(&mut self.phase, InbandPhase::Idle)
+                            {
+                                if let Some(offer) = s.stashed_offer.take() {
+                                    self.phase = InbandPhase::Offered(offer);
+                                } else {
+                                    self.phase = InbandPhase::Done(DoneState {
+                                        tone: DoneTone::Warning,
+                                        message: "Transfer could not start: another transfer or offer is active".to_string(),
+                                    });
+                                }
+                            }
+                        }
+                        ControlKind::Cancel => {
+                            self.phase = InbandPhase::Done(DoneState {
+                                tone: DoneTone::Info,
+                                message: "Transfer cancelled".to_string(),
+                            });
+                        }
+                        ControlKind::Accept | ControlKind::Decline | ControlKind::Skip => {}
+                    }
+                    return None;
+                }
                 if let InbandPhase::Transferring(t) = &self.phase
                     && ignored.id == Some(t.id)
                 {
@@ -692,26 +780,29 @@ impl InbandPaneState {
     ) -> Option<InbandEffect> {
         match event {
             TransferEvent::Offered(offer) => {
-                if !matches!(self.phase, InbandPhase::Transferring(_)) {
-                    let files = offer
-                        .files
-                        .into_iter()
-                        .map(|mut f| {
-                            f.name = sanitize_filename(&f.name);
-                            f
-                        })
-                        .collect();
-                    let dest_dir = (offer.direction == Direction::Download)
-                        .then(|| self.default_dir.clone())
-                        .flatten();
-                    self.phase = InbandPhase::Offered(OfferState {
-                        id,
-                        direction: offer.direction,
-                        protocol: offer.protocol,
-                        files,
-                        dest_dir,
-                        error: None,
-                    });
+                let files = offer
+                    .files
+                    .into_iter()
+                    .map(|mut f| {
+                        f.name = sanitize_filename(&f.name);
+                        f
+                    })
+                    .collect();
+                let dest_dir = (offer.direction == Direction::Download)
+                    .then(|| self.default_dir.clone())
+                    .flatten();
+                let offer_state = OfferState {
+                    id,
+                    direction: offer.direction,
+                    protocol: offer.protocol,
+                    files,
+                    dest_dir,
+                    error: None,
+                };
+                match &mut self.phase {
+                    InbandPhase::Starting(s) => s.stashed_offer = Some(offer_state),
+                    InbandPhase::Transferring(_) => {}
+                    _ => self.phase = InbandPhase::Offered(offer_state),
                 }
                 None
             }
@@ -721,6 +812,7 @@ impl InbandPaneState {
                 size,
                 resumed_from,
             } => {
+                self.promote_starting(id);
                 if let InbandPhase::Transferring(t) = &mut self.phase
                     && t.id == id
                 {
@@ -741,6 +833,7 @@ impl InbandPaneState {
                 total,
                 rate_bps,
             } => {
+                self.promote_starting(id);
                 if let InbandPhase::Transferring(t) = &mut self.phase
                     && t.id == id
                 {
@@ -752,6 +845,7 @@ impl InbandPaneState {
                 None
             }
             TransferEvent::FileDone { name, result, .. } => {
+                self.promote_starting(id);
                 if let InbandPhase::Transferring(t) = &mut self.phase
                     && t.id == id
                 {
@@ -777,6 +871,7 @@ impl InbandPaneState {
                 None
             }
             TransferEvent::CarriesDirectories => {
+                self.promote_starting(id);
                 if let InbandPhase::Transferring(t) = &mut self.phase
                     && t.id == id
                 {
@@ -793,6 +888,7 @@ impl InbandPaneState {
                 confirmed,
                 ..
             } => {
+                self.promote_starting(id);
                 let InbandPhase::Transferring(mut t) =
                     std::mem::replace(&mut self.phase, InbandPhase::Idle)
                 else {
@@ -829,6 +925,27 @@ impl InbandPaneState {
                             })
                         };
                     }
+                    InbandPhase::Starting(s) if s.id == id => {
+                        let tone = if s.cancelled_for_dirs {
+                            DoneTone::Warning
+                        } else {
+                            DoneTone::Info
+                        };
+                        let msg = if s.cancelled_for_dirs {
+                            "Transfer cancelled: remote batch contains folders (not enabled)"
+                                .to_string()
+                        } else if by_user {
+                            "Transfer cancelled".to_string()
+                        } else {
+                            "Transfer cancelled by remote".to_string()
+                        };
+                        self.phase = InbandPhase::Done(DoneState { tone, message: msg });
+                    }
+                    InbandPhase::Starting(s)
+                        if s.stashed_offer.as_ref().is_some_and(|o| o.id == id) =>
+                    {
+                        s.stashed_offer = None;
+                    }
                     InbandPhase::Transferring(t) if t.id == id => {
                         if let Some(mut ask) = t.ask.take() {
                             ask.answer(AskAnswer::Skip);
@@ -853,10 +970,18 @@ impl InbandPaneState {
                 None
             }
             TransferEvent::Failed(reason) => {
+                if let InbandPhase::Starting(s) = &mut self.phase
+                    && s.stashed_offer.as_ref().is_some_and(|o| o.id == id)
+                {
+                    s.stashed_offer = None;
+                    return None;
+                }
                 let matches_offered = matches!(&self.phase, InbandPhase::Offered(o) if o.id == id);
+                let matches_starting =
+                    matches!(&self.phase, InbandPhase::Starting(s) if s.id == id);
                 let matches_transfer =
                     matches!(&self.phase, InbandPhase::Transferring(t) if t.id == id);
-                if matches_offered || matches_transfer {
+                if matches_offered || matches_starting || matches_transfer {
                     if let InbandPhase::Transferring(mut t) =
                         std::mem::replace(&mut self.phase, InbandPhase::Idle)
                         && let Some(mut ask) = t.ask.take()
@@ -874,7 +999,14 @@ impl InbandPaneState {
                 None
             }
             TransferEvent::OfferExpired => {
+                if let InbandPhase::Starting(s) = &mut self.phase
+                    && s.stashed_offer.as_ref().is_some_and(|o| o.id == id)
+                {
+                    s.stashed_offer = None;
+                    return None;
+                }
                 let matches = matches!(&self.phase, InbandPhase::Offered(o) if o.id == id)
+                    || matches!(&self.phase, InbandPhase::Starting(s) if s.id == id)
                     || matches!(&self.phase, InbandPhase::Transferring(t) if t.id == id);
                 if matches {
                     if let InbandPhase::Transferring(mut t) =
@@ -1026,6 +1158,7 @@ fn picker_target(phase: &InbandPhase) -> Option<PickerTarget> {
 fn phase_tag(phase: &InbandPhase) -> (std::mem::Discriminant<InbandPhase>, Option<TransferId>) {
     let id = match phase {
         InbandPhase::Offered(o) => Some(o.id),
+        InbandPhase::Starting(s) => Some(s.id),
         InbandPhase::Transferring(t) => Some(t.id),
         _ => None,
     };
@@ -1086,6 +1219,7 @@ impl InbandUi {
         let id = self.active_ledger_id.take()?;
         let store = self.ledger_store.clone()?;
         let (protocol, direction, done_bytes, total_bytes) = match &self.state.phase {
+            InbandPhase::Starting(s) => (s.protocol, s.direction, 0, None),
             InbandPhase::Transferring(t) => (t.protocol, t.direction, t.file_bytes, t.file_total),
             _ => (
                 self.active_protocol.unwrap_or(Protocol::Zmodem),
@@ -1186,24 +1320,55 @@ impl TerminalView {
     }
 
     pub fn active_inband_snapshot(&self) -> Option<LiveInbandSnapshot> {
-        let InbandPhase::Transferring(t) = &self.inband.state.phase else {
-            return None;
+        let (
+            id,
+            protocol,
+            direction,
+            dest_dir,
+            current_file,
+            bytes_done,
+            bytes_total,
+            rate_bps,
+            cancelling,
+        ) = match &self.inband.state.phase {
+            InbandPhase::Starting(s) => (
+                s.id,
+                s.protocol,
+                s.direction,
+                s.dest_dir.as_ref(),
+                None,
+                0,
+                None,
+                0.0,
+                s.cancelling,
+            ),
+            InbandPhase::Transferring(t) => (
+                t.id,
+                t.protocol,
+                t.direction,
+                t.dest_dir.as_ref(),
+                t.current_file.as_deref(),
+                t.file_bytes,
+                t.file_total,
+                t.rate_bps,
+                t.cancelling,
+            ),
+            _ => return None,
         };
         let ledger_id = self
             .inband
             .active_ledger_id
             .clone()
-            .unwrap_or_else(|| format!("inband-live:{}", t.id));
-        let name = t
-            .current_file
-            .clone()
+            .unwrap_or_else(|| format!("inband-live:{id}"));
+        let name = current_file
+            .map(ToString::to_string)
             .or_else(|| self.inband.last_file_name.clone())
-            .unwrap_or_else(|| format!("{} transfer", t.protocol));
+            .unwrap_or_else(|| format!("{protocol} transfer"));
         let local_path = self
             .inband
             .last_local_path
             .clone()
-            .or_else(|| t.dest_dir.as_ref().map(|d| d.display().to_string()))
+            .or_else(|| dest_dir.map(|d| d.display().to_string()))
             .unwrap_or_default();
         let host_label = if self.inband.host_label.is_empty() {
             if self.title.is_empty() {
@@ -1216,16 +1381,16 @@ impl TerminalView {
         };
         Some(LiveInbandSnapshot {
             ledger_id,
-            protocol: ledger_protocol(t.protocol),
-            direction: ledger_direction(t.direction),
+            protocol: ledger_protocol(protocol),
+            direction: ledger_direction(direction),
             host_key: self.inband.host_key.clone(),
             host_label,
             name,
             local_path,
-            bytes_done: t.file_bytes,
-            bytes_total: t.file_total,
-            rate_bps: t.rate_bps,
-            cancelling: t.cancelling,
+            bytes_done,
+            bytes_total,
+            rate_bps,
+            cancelling,
             created_at: self.inband.active_created_at,
         })
     }
@@ -1459,6 +1624,15 @@ impl TerminalView {
         let prev_tag = phase_tag(&self.inband.state.phase);
         let was_done = matches!(self.inband.state.phase, InbandPhase::Done(_));
         let prev_transfer = match &self.inband.state.phase {
+            InbandPhase::Starting(s) => Some((
+                s.id,
+                s.protocol,
+                s.direction,
+                s.dest_dir.clone(),
+                0u64,
+                None,
+                None,
+            )),
             InbandPhase::Transferring(t) => Some((
                 t.id,
                 t.protocol,
@@ -1516,7 +1690,9 @@ impl TerminalView {
             }
         }
         let mut emit_transfer_changed = false;
-        if let InbandPhase::Transferring(t) = &self.inband.state.phase {
+        if let InbandPhase::Starting(_) = &self.inband.state.phase {
+            // Still waiting for the manual start to be confirmed (e.g. a raced Offer was stashed).
+        } else if let InbandPhase::Transferring(t) = &self.inband.state.phase {
             if let Some(name) = &t.current_file {
                 self.inband.last_file_name = Some(name.clone());
                 if let Some(dir) = &t.dest_dir {
@@ -1547,56 +1723,84 @@ impl TerminalView {
             prev_transfer
         {
             emit_transfer_changed = true;
-            let (status, done_bytes, err_text) = match msg_summary {
-                Some((id, (3, _, err_opt, fin_bytes))) if id == prev_id => {
-                    let bytes = fin_bytes.max(prev_bytes);
-                    if err_opt.is_some() || prev_err.is_some() {
-                        (
-                            nekoterm_store::TransferStatus::Failed,
-                            bytes,
-                            prev_err.or(err_opt).unwrap_or_default(),
-                        )
-                    } else {
-                        (
-                            nekoterm_store::TransferStatus::Completed,
-                            bytes,
-                            String::new(),
-                        )
-                    }
-                }
-                Some((id, (4, _, _, _))) if id == prev_id => (
+            if matches!(self.inband.state.phase, InbandPhase::Offered(_)) {
+                // ControlIgnored(Start) promoted a stashed offer: finalize the rejected manual
+                // start and clear active_ledger_id so it never leaks onto the promoted offer.
+                self.persist_inband_ledger(
+                    proto,
+                    dir,
+                    prev_bytes,
+                    prev_total,
                     nekoterm_store::TransferStatus::Cancelled,
-                    prev_bytes,
                     String::new(),
-                ),
-                Some((id, (5, _, err_opt, _))) if id == prev_id => (
-                    nekoterm_store::TransferStatus::Failed,
-                    prev_bytes,
-                    err_opt.or(prev_err).unwrap_or_default(),
-                ),
-                _ => {
-                    let msg_err = match &self.inband.state.phase {
-                        InbandPhase::Done(d) if d.tone == DoneTone::Error => d.message.clone(),
-                        _ => String::new(),
-                    };
-                    let st = match &self.inband.state.phase {
-                        InbandPhase::Done(d) if d.tone == DoneTone::Error => {
-                            nekoterm_store::TransferStatus::Failed
-                        }
-                        InbandPhase::Done(d) if d.tone == DoneTone::Info => {
-                            nekoterm_store::TransferStatus::Cancelled
-                        }
-                        _ => nekoterm_store::TransferStatus::Completed,
-                    };
-                    (st, prev_bytes, msg_err)
-                }
-            };
-            let total = if status == nekoterm_store::TransferStatus::Completed {
-                prev_total.or(Some(done_bytes))
+                    true,
+                    cx,
+                );
+                self.inband.active_ledger_id = None;
+                self.inband.active_protocol = None;
+                self.inband.active_direction = None;
+                self.inband.active_bytes = 0;
+                self.inband.active_total = None;
             } else {
-                prev_total
-            };
-            self.persist_inband_ledger(proto, dir, done_bytes, total, status, err_text, true, cx);
+                let (status, done_bytes, err_text) = match msg_summary {
+                    Some((id, (3, _, err_opt, fin_bytes))) if id == prev_id => {
+                        let bytes = fin_bytes.max(prev_bytes);
+                        if err_opt.is_some() || prev_err.is_some() {
+                            (
+                                nekoterm_store::TransferStatus::Failed,
+                                bytes,
+                                prev_err.or(err_opt).unwrap_or_default(),
+                            )
+                        } else {
+                            (
+                                nekoterm_store::TransferStatus::Completed,
+                                bytes,
+                                String::new(),
+                            )
+                        }
+                    }
+                    Some((id, (4, _, _, _))) if id == prev_id => (
+                        nekoterm_store::TransferStatus::Cancelled,
+                        prev_bytes,
+                        String::new(),
+                    ),
+                    Some((id, (5, _, err_opt, _))) if id == prev_id => (
+                        nekoterm_store::TransferStatus::Failed,
+                        prev_bytes,
+                        err_opt.or(prev_err).unwrap_or_else(|| {
+                            if let InbandPhase::Done(d) = &self.inband.state.phase {
+                                d.message.clone()
+                            } else {
+                                String::new()
+                            }
+                        }),
+                    ),
+                    _ => {
+                        let msg_err = match &self.inband.state.phase {
+                            InbandPhase::Done(d) if d.tone == DoneTone::Error => d.message.clone(),
+                            _ => String::new(),
+                        };
+                        let st = match &self.inband.state.phase {
+                            InbandPhase::Done(d) if d.tone == DoneTone::Error => {
+                                nekoterm_store::TransferStatus::Failed
+                            }
+                            InbandPhase::Done(d) if d.tone == DoneTone::Info => {
+                                nekoterm_store::TransferStatus::Cancelled
+                            }
+                            _ => nekoterm_store::TransferStatus::Completed,
+                        };
+                        (st, prev_bytes, msg_err)
+                    }
+                };
+                let total = if status == nekoterm_store::TransferStatus::Completed {
+                    prev_total.or(Some(done_bytes))
+                } else {
+                    prev_total
+                };
+                self.persist_inband_ledger(
+                    proto, dir, done_bytes, total, status, err_text, true, cx,
+                );
+            }
         }
         if phase_tag(&self.inband.state.phase) != prev_tag {
             self.inband.path_entry = None;
@@ -1617,6 +1821,7 @@ impl TerminalView {
     pub(super) fn on_inband_session_ended(&mut self, cx: &mut Context<Self>) {
         let was_done = matches!(self.inband.state.phase, InbandPhase::Done(_));
         let prev = match &self.inband.state.phase {
+            InbandPhase::Starting(s) => Some((s.protocol, s.direction, 0, None)),
             InbandPhase::Transferring(t) => {
                 Some((t.protocol, t.direction, t.file_bytes, t.file_total))
             }
@@ -1858,6 +2063,7 @@ impl TerminalView {
             t.shared.skip_pending_inband_asks();
         }
         let prev = match &self.inband.state.phase {
+            InbandPhase::Starting(s) => Some((s.protocol, s.direction, 0, None)),
             InbandPhase::Transferring(t) => {
                 Some((t.protocol, t.direction, t.file_bytes, t.file_total))
             }
@@ -1912,7 +2118,10 @@ impl TerminalView {
         let phase_matches = match &self.inband.state.phase {
             InbandPhase::Offered(o) => o.direction == expected_dir,
             InbandPhase::ManualPicker(m) => m.direction == expected_dir,
-            InbandPhase::Idle | InbandPhase::Transferring(_) | InbandPhase::Done(_) => false,
+            InbandPhase::Idle
+            | InbandPhase::Starting(_)
+            | InbandPhase::Transferring(_)
+            | InbandPhase::Done(_) => false,
         };
         if !phase_matches {
             return;
@@ -2314,168 +2523,26 @@ impl TerminalView {
                 }
                 banner_frame(p.accent, &p, col)
             }
-            InbandPhase::Transferring(t) => {
-                let dir_label = match t.direction {
-                    Direction::Download => "Receiving",
-                    Direction::Upload => "Sending",
+            InbandPhase::Starting(s) => {
+                let tmp = TransferState {
+                    id: s.id,
+                    direction: s.direction,
+                    protocol: s.protocol,
+                    dest_dir: s.dest_dir.clone(),
+                    current_file: None,
+                    file_index: 0,
+                    file_bytes: 0,
+                    file_total: None,
+                    rate_bps: 0.0,
+                    last_stored_as: None,
+                    last_file_error: None,
+                    cancelling: s.cancelling,
+                    cancelled_for_dirs: s.cancelled_for_dirs,
+                    ask: None,
                 };
-                let name = t
-                    .current_file
-                    .as_deref()
-                    .unwrap_or("Waiting for remote\u{2026}");
-                let (prog_text, pct) = format_progress(t.file_bytes, t.file_total, t.rate_bps);
-                let fill_pct = pct.unwrap_or(0.35);
-                let mut col = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .min_w_0()
-                                    .child(badge_pill(
-                                        t.protocol.to_string(),
-                                        p.accent,
-                                        p.accent_text,
-                                    ))
-                                    .child(
-                                        div()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(hsla(p.text))
-                                            .child(format!("{dir_label}: {name}")),
-                                    ),
-                            )
-                            .child(
-                                button(
-                                    "inband-cancel",
-                                    if t.cancelling {
-                                        "Cancelling\u{2026}"
-                                    } else {
-                                        "Cancel"
-                                    },
-                                    ButtonKind::Danger,
-                                    !t.cancelling,
-                                    &p,
-                                    cx.listener(|this, _e, window, cx| {
-                                        this.cancel_inband(cx);
-                                        this.focus_terminal_pane(window, cx);
-                                    }),
-                                )
-                                .debug_selector(|| "inband-cancel".to_string()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(4.0))
-                            .rounded(px(2.0))
-                            .bg(hsla(p.border))
-                            .overflow_hidden()
-                            .debug_selector(|| "inband-progress-bar".to_string())
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(gpui::relative(fill_pct))
-                                    .bg(hsla(p.accent)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .text_size(px(12.0))
-                            .text_color(hsla(p.text_dim))
-                            .child(prog_text)
-                            .child("Terminal input paused during transfer (Esc to cancel)"),
-                    );
-                if let Some(ask) = &t.ask {
-                    let size_note = ask
-                        .size
-                        .map(|s| format!(" ({})", format_bytes(s)))
-                        .unwrap_or_default();
-                    col = col.child(
-                        div()
-                            .mt(px(2.0))
-                            .p(px(6.0))
-                            .rounded(px(4.0))
-                            .border_1()
-                            .border_color(hsla(p.warn))
-                            .bg(hsla(p.input_bg))
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(div().text_size(px(12.0)).text_color(hsla(p.text)).child(
-                                format!("File already exists: {}{size_note}", ask.display_name()),
-                            ))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .gap(px(6.0))
-                                    .child(
-                                        button(
-                                            "inband-ask-rename",
-                                            "Keep both",
-                                            ButtonKind::Primary,
-                                            true,
-                                            &p,
-                                            cx.listener(|this, _e, window, cx| {
-                                                this.answer_inband_ask(AskAnswer::Rename, cx);
-                                                this.focus_terminal_pane(window, cx);
-                                            }),
-                                        )
-                                        .debug_selector(|| "inband-ask-rename".to_string()),
-                                    )
-                                    .child(
-                                        button(
-                                            "inband-ask-overwrite",
-                                            "Overwrite",
-                                            ButtonKind::Danger,
-                                            true,
-                                            &p,
-                                            cx.listener(|this, _e, window, cx| {
-                                                this.answer_inband_ask(AskAnswer::Overwrite, cx);
-                                                this.focus_terminal_pane(window, cx);
-                                            }),
-                                        )
-                                        .debug_selector(|| "inband-ask-overwrite".to_string()),
-                                    )
-                                    .child(
-                                        button(
-                                            "inband-ask-skip",
-                                            "Skip",
-                                            ButtonKind::Secondary,
-                                            true,
-                                            &p,
-                                            cx.listener(|this, _e, window, cx| {
-                                                this.answer_inband_ask(AskAnswer::Skip, cx);
-                                                this.focus_terminal_pane(window, cx);
-                                            }),
-                                        )
-                                        .debug_selector(|| "inband-ask-skip".to_string()),
-                                    ),
-                            ),
-                    );
-                }
-                banner_frame(p.accent, &p, col)
+                self.render_transfer_banner(&tmp, &p, cx)
             }
+            InbandPhase::Transferring(t) => self.render_transfer_banner(t, &p, cx),
             InbandPhase::Done(done) => {
                 let border = match done.tone {
                     DoneTone::Success => p.ok,
@@ -2530,6 +2597,176 @@ impl TerminalView {
                 .child(card)
                 .into_any_element(),
         )
+    }
+
+    fn render_transfer_banner(
+        &self,
+        t: &TransferState,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let dir_label = match t.direction {
+            Direction::Download => "Receiving",
+            Direction::Upload => "Sending",
+        };
+        let name = t
+            .current_file
+            .as_deref()
+            .unwrap_or("Waiting for remote\u{2026}");
+        let (prog_text, pct) = format_progress(t.file_bytes, t.file_total, t.rate_bps);
+        let fill_pct = pct.unwrap_or(0.35);
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .min_w_0()
+                            .child(badge_pill(t.protocol.to_string(), p.accent, p.accent_text))
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(hsla(p.text))
+                                    .child(format!("{dir_label}: {name}")),
+                            ),
+                    )
+                    .child(
+                        button(
+                            "inband-cancel",
+                            if t.cancelling {
+                                "Cancelling\u{2026}"
+                            } else {
+                                "Cancel"
+                            },
+                            ButtonKind::Danger,
+                            !t.cancelling,
+                            p,
+                            cx.listener(|this, _e, window, cx| {
+                                this.cancel_inband(cx);
+                                this.focus_terminal_pane(window, cx);
+                            }),
+                        )
+                        .debug_selector(|| "inband-cancel".to_string()),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(4.0))
+                    .rounded(px(2.0))
+                    .bg(hsla(p.border))
+                    .overflow_hidden()
+                    .debug_selector(|| "inband-progress-bar".to_string())
+                    .child(
+                        div()
+                            .h_full()
+                            .w(gpui::relative(fill_pct))
+                            .bg(hsla(p.accent)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .text_size(px(12.0))
+                    .text_color(hsla(p.text_dim))
+                    .child(prog_text)
+                    .child("Terminal input paused during transfer (Esc to cancel)"),
+            );
+        if let Some(ask) = &t.ask {
+            let size_note = ask
+                .size
+                .map(|s| format!(" ({})", format_bytes(s)))
+                .unwrap_or_default();
+            col = col.child(
+                div()
+                    .mt(px(2.0))
+                    .p(px(6.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(hsla(p.warn))
+                    .bg(hsla(p.input_bg))
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(hsla(p.text))
+                            .child(format!(
+                                "File already exists: {}{size_note}",
+                                ask.display_name()
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(6.0))
+                            .child(
+                                button(
+                                    "inband-ask-rename",
+                                    "Keep both",
+                                    ButtonKind::Primary,
+                                    true,
+                                    p,
+                                    cx.listener(|this, _e, window, cx| {
+                                        this.answer_inband_ask(AskAnswer::Rename, cx);
+                                        this.focus_terminal_pane(window, cx);
+                                    }),
+                                )
+                                .debug_selector(|| "inband-ask-rename".to_string()),
+                            )
+                            .child(
+                                button(
+                                    "inband-ask-overwrite",
+                                    "Overwrite",
+                                    ButtonKind::Danger,
+                                    true,
+                                    p,
+                                    cx.listener(|this, _e, window, cx| {
+                                        this.answer_inband_ask(AskAnswer::Overwrite, cx);
+                                        this.focus_terminal_pane(window, cx);
+                                    }),
+                                )
+                                .debug_selector(|| "inband-ask-overwrite".to_string()),
+                            )
+                            .child(
+                                button(
+                                    "inband-ask-skip",
+                                    "Skip",
+                                    ButtonKind::Secondary,
+                                    true,
+                                    p,
+                                    cx.listener(|this, _e, window, cx| {
+                                        this.answer_inband_ask(AskAnswer::Skip, cx);
+                                        this.focus_terminal_pane(window, cx);
+                                    }),
+                                )
+                                .debug_selector(|| "inband-ask-skip".to_string()),
+                            ),
+                    ),
+            );
+        }
+        banner_frame(p.accent, p, col)
     }
 }
 
@@ -3357,6 +3594,242 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].status, nekoterm_store::TransferStatus::Cancelled);
         assert_eq!(rows[0].write_seq, 5);
+    }
+
+    #[test]
+    fn starting_stashes_raced_offer_and_promotes_on_control_ignored_start() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut st = InbandPaneState::new(Some(dir.path().to_path_buf()));
+        st.open_manual_picker(Direction::Download).expect("picker");
+        st.start_manual(
+            99,
+            Direction::Download,
+            Protocol::Ymodem { g: false },
+            Some(dir.path().to_path_buf()),
+        );
+        assert!(matches!(st.phase, InbandPhase::Starting(_)));
+
+        // Concurrent incoming Offered from driver arrives while Start is in flight: must be stashed.
+        st.apply_msg(InbandMsg::Transfer {
+            id: 42,
+            event: TransferEvent::Offered(Offer {
+                direction: Direction::Download,
+                protocol: Protocol::Zmodem,
+                files: vec![],
+                source: OfferSource::Detected,
+            }),
+        });
+        assert!(matches!(
+            &st.phase,
+            InbandPhase::Starting(s) if s.stashed_offer.as_ref().is_some_and(|o| o.id == 42)
+        ));
+
+        // Driver rejects Start with Busy -> stashed offer promotes to Offered immediately.
+        st.apply_msg(InbandMsg::ControlIgnored(ControlIgnored {
+            control: ControlKind::Start,
+            id: Some(99),
+            reason: IgnoreReason::Busy,
+        }));
+        match &st.phase {
+            InbandPhase::Offered(o) => {
+                assert_eq!(o.id, 42);
+                assert_eq!(o.protocol, Protocol::Zmodem);
+            }
+            other => panic!("expected Offered after ControlIgnored(Start), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn starting_promotes_to_transferring_on_file_started_and_progress() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut st = InbandPaneState::new(Some(dir.path().to_path_buf()));
+        st.start_manual(77, Direction::Upload, Protocol::Zmodem, None);
+        st.apply_msg(InbandMsg::Transfer {
+            id: 77,
+            event: TransferEvent::FileStarted {
+                index: 0,
+                name: "send.bin".into(),
+                size: Some(1024),
+                resumed_from: 0,
+            },
+        });
+        match &st.phase {
+            InbandPhase::Transferring(t) => {
+                assert_eq!(t.id, 77);
+                assert_eq!(t.current_file.as_deref(), Some("send.bin"));
+                assert_eq!(t.file_total, Some(1024));
+            }
+            other => panic!("expected Transferring, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn set_ask_while_cancelling_immediately_skips_instead_of_stalling() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut st = InbandPaneState::new(Some(dir.path().to_path_buf()));
+        st.apply_msg(InbandMsg::Transfer {
+            id: 5,
+            event: TransferEvent::Offered(Offer {
+                direction: Direction::Download,
+                protocol: Protocol::Zmodem,
+                files: vec![],
+                source: OfferSource::Detected,
+            }),
+        });
+        st.accept_receive().expect("accept");
+        assert_eq!(st.begin_cancel(), Some(5));
+
+        let (ask_tx, ask_rx) = std::sync::mpsc::channel();
+        let existing = dir.path().join("dup.txt");
+        std::fs::write(&existing, b"old").expect("write");
+        let mut sink = DirSink::new(dir.path(), nekoterm_core::inband::Collision::Ask).on_ask(
+            move |req| {
+                let _ = ask_tx.send(req);
+            },
+            DEFAULT_ASK_TIMEOUT,
+        );
+        let jh = std::thread::spawn(move || {
+            let meta = nekoterm_core::inband::FileMeta::file("dup.txt", Some(10));
+            sink.open(&meta).expect("open")
+        });
+        let req = ask_rx.recv().expect("ask request");
+        st.set_ask(req);
+        assert_eq!(
+            jh.join().expect("sink thread"),
+            nekoterm_core::inband::SinkOpen::Skip
+        );
+        match &st.phase {
+            InbandPhase::Transferring(t) => {
+                assert!(t.cancelling);
+                assert!(t.ask.is_none(), "ask must not be stored while cancelling");
+            }
+            other => panic!("unexpected phase: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn set_ask_during_manual_receive_starting_promotes_and_prompts_instead_of_skipping() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let existing = dir.path().join("dup.txt");
+        std::fs::write(&existing, b"old").expect("write");
+
+        let mut st = InbandPaneState::new(Some(dir.path().to_path_buf()));
+        st.start_manual(
+            42,
+            Direction::Download,
+            Protocol::Ymodem { g: false },
+            Some(dir.path().to_path_buf()),
+        );
+        assert!(matches!(st.phase, InbandPhase::Starting(_)));
+
+        // Ask arrives BEFORE FileStarted while still in Starting(Download).
+        let (ask_tx, ask_rx) = std::sync::mpsc::channel();
+        let mut sink = DirSink::new(dir.path(), nekoterm_core::inband::Collision::Ask).on_ask(
+            move |req| {
+                let _ = ask_tx.send(req);
+            },
+            DEFAULT_ASK_TIMEOUT,
+        );
+        let jh = std::thread::spawn(move || {
+            let meta = nekoterm_core::inband::FileMeta::file("dup.txt", Some(10));
+            sink.open(&meta).expect("open")
+        });
+        let req = ask_rx.recv().expect("ask request");
+        st.set_ask(req);
+
+        match &st.phase {
+            InbandPhase::Transferring(t) => {
+                assert_eq!(t.id, 42);
+                assert_eq!(t.direction, Direction::Download);
+                assert_eq!(t.protocol, Protocol::Ymodem { g: false });
+                assert_eq!(t.dest_dir.as_deref(), Some(dir.path()));
+                assert!(
+                    t.ask.is_some(),
+                    "ask prompt must be stored on promoted state"
+                );
+            }
+            other => panic!("expected promoted Transferring phase, got {other:?}"),
+        }
+
+        // Answering Overwrite unblocks the sink with Fresh (not auto-Skip).
+        st.answer_ask(AskAnswer::Overwrite);
+        assert_eq!(
+            jh.join().expect("sink thread"),
+            nekoterm_core::inband::SinkOpen::Fresh
+        );
+
+        // Cancelling Starting(Download) or Starting(Upload) must still auto-skip.
+        let mut st_cancel = InbandPaneState::new(Some(dir.path().to_path_buf()));
+        st_cancel.start_manual(
+            43,
+            Direction::Download,
+            Protocol::Ymodem { g: false },
+            Some(dir.path().to_path_buf()),
+        );
+        assert_eq!(st_cancel.begin_cancel(), Some(43));
+
+        let (ask_tx2, ask_rx2) = std::sync::mpsc::channel();
+        let mut sink2 = DirSink::new(dir.path(), nekoterm_core::inband::Collision::Ask).on_ask(
+            move |req| {
+                let _ = ask_tx2.send(req);
+            },
+            DEFAULT_ASK_TIMEOUT,
+        );
+        let jh2 = std::thread::spawn(move || {
+            let meta = nekoterm_core::inband::FileMeta::file("dup.txt", Some(10));
+            sink2.open(&meta).expect("open")
+        });
+        st_cancel.set_ask(ask_rx2.recv().expect("ask2"));
+        assert_eq!(
+            jh2.join().expect("sink2 thread"),
+            nekoterm_core::inband::SinkOpen::Skip
+        );
+        assert!(matches!(st_cancel.phase, InbandPhase::Starting(_)));
+
+        let mut st_up = InbandPaneState::new(Some(dir.path().to_path_buf()));
+        st_up.start_manual(44, Direction::Upload, Protocol::Ymodem { g: false }, None);
+        let (ask_tx3, ask_rx3) = std::sync::mpsc::channel();
+        let mut sink3 = DirSink::new(dir.path(), nekoterm_core::inband::Collision::Ask).on_ask(
+            move |req| {
+                let _ = ask_tx3.send(req);
+            },
+            DEFAULT_ASK_TIMEOUT,
+        );
+        let jh3 = std::thread::spawn(move || {
+            let meta = nekoterm_core::inband::FileMeta::file("dup.txt", Some(10));
+            sink3.open(&meta).expect("open")
+        });
+        st_up.set_ask(ask_rx3.recv().expect("ask3"));
+        assert_eq!(
+            jh3.join().expect("sink3 thread"),
+            nekoterm_core::inband::SinkOpen::Skip
+        );
+        assert!(matches!(st_up.phase, InbandPhase::Starting(_)));
+    }
+
+    #[test]
+    fn take_cancelled_ledger_entry_handles_starting_phase() {
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let mut ui = InbandUi {
+            private: false,
+            host_key: "host:alice@box:22".into(),
+            host_label: "box".into(),
+            active_ledger_id: Some("inband:start-1".into()),
+            active_created_at: 200,
+            active_write_seq: 1,
+            ledger_store: Some(store.clone()),
+            ..InbandUi::default()
+        };
+        ui.state
+            .start_manual(88, Direction::Download, Protocol::Ymodem { g: false }, None);
+        let (_, entry) = ui
+            .take_cancelled_ledger_entry("Local")
+            .expect("cancelled entry from Starting");
+        assert_eq!(entry.protocol, nekoterm_store::TransferProtocol::Ymodem);
+        assert_eq!(entry.direction, nekoterm_store::TransferDirection::Download);
+        assert_eq!(entry.status, nekoterm_store::TransferStatus::Cancelled);
+        assert_eq!(entry.done_bytes, 0);
+        assert_eq!(entry.total_bytes, None);
     }
 }
 

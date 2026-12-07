@@ -259,12 +259,17 @@ impl Source for TcpSource {
             side.append(&mut self.initial);
             return Ok(Read::Timeout);
         }
-        // Wake in time for: the login limit (at least every second), an answer being written
-        // (so its state change is reported), an unanswered negotiation timing out.
+        // Flush any writer-driven login state changes (e.g. `Sending -> Done`, or a buffered prompt
+        // ready after `Sending -> Waiting`) and elapsed timers before setting a blocking socket timeout.
         let now = Instant::now();
         let mut timeout = timeout;
         {
-            let m = lock(&self.machine);
+            let mut m = lock(&self.machine);
+            m.tick(now);
+            self.after_step(&mut m, side);
+            if !side.is_empty() || !self.shared.life.is_running() {
+                return Ok(Read::Timeout);
+            }
             let mut cap = |d: Duration| timeout = Some(timeout.map_or(d, |t| t.min(d)));
             if let Some(l) = m.core.login.as_ref() {
                 if let Some(rem) = l.remaining(now) {
@@ -567,5 +572,196 @@ impl ByteSession for TelnetSession {
     }
     fn as_any(&self) -> &dyn Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stream::StateChange;
+    use std::io::Write as _;
+    use std::net::TcpListener;
+
+    fn silent_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (client, server)
+    }
+
+    #[test]
+    fn silent_server_emits_login_done_when_writer_finishes_before_read_into() {
+        let (client, mut server) = silent_pair();
+        let mut opts = TelnetOptions::new(80, 24);
+        let script = LoginScript {
+            steps: vec![LoginStep {
+                expect: vec!["login:".into()],
+                field: LoginField::Username,
+            }],
+            timeout: Duration::from_secs(30),
+            require_remote_echo: true,
+        };
+        opts.login = Some((
+            script,
+            Box::new(|f| match f {
+                LoginField::Username => Some(Secret::new("alice")),
+                _ => None,
+            }),
+        ));
+
+        let (_session, mut launch, _rx) = TelnetSession::build(opts);
+        let mut src = launch.attach(client).unwrap();
+
+        let mut pending = BytesMut::new();
+        let mut side = Vec::new();
+        // Drain initial state changes.
+        assert!(matches!(
+            src.read_into(&mut pending, &mut side, None),
+            Ok(Read::Timeout)
+        ));
+        side.clear();
+
+        // Server sends prompt and then stays silent.
+        server.write_all(b"login: ").unwrap();
+        server.flush().unwrap();
+        assert!(matches!(
+            src.read_into(&mut pending, &mut side, Some(Duration::from_secs(2))),
+            Ok(Read::Progress)
+        ));
+        assert!(
+            side.iter()
+                .any(|s| matches!(s, Side::State(StateChange::Login(LoginState::Sending))))
+        );
+        side.clear();
+
+        // Drain what the client writer sends on the server socket so the writer finishes and
+        // marks the final step `Done` BEFORE the reader enters the next `read_into`.
+        let mut received = Vec::new();
+        server
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let t0 = Instant::now();
+        while lock(&src.machine).core.login_state() != Some(LoginState::Done)
+            || !received.windows(b"alice\r".len()).any(|w| w == b"alice\r")
+        {
+            assert!(
+                t0.elapsed() < Duration::from_secs(5),
+                "writer never finished login step"
+            );
+            let mut tmp = [0u8; 256];
+            match server.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => received.extend_from_slice(&tmp[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                Err(e) => panic!("unexpected server read error: {e}"),
+            }
+        }
+        assert!(received.windows(b"alice\r".len()).any(|w| w == b"alice\r"));
+
+        // Enter `read_into` with `timeout = None` against a completely silent server.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let mut pending = BytesMut::new();
+            let mut side = Vec::new();
+            let r = src.read_into(&mut pending, &mut side, None);
+            let _ = tx.send((r, side));
+        });
+
+        let (res, side) = rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("read_into blocked indefinitely instead of emitting Login(Done)");
+        assert!(matches!(res, Ok(Read::Timeout)));
+        assert!(
+            side.iter()
+                .any(|s| matches!(s, Side::State(StateChange::Login(LoginState::Done)))),
+            "expected Login(Done) state change"
+        );
+        drop(server);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn silent_server_answers_buffered_prompt_when_writer_finishes_before_read_into() {
+        let (client, server) = silent_pair();
+        let mut opts = TelnetOptions::new(80, 24);
+        let mut script = LoginScript::user_password();
+        script.require_remote_echo = false;
+        opts.login = Some((
+            script,
+            Box::new(|f| match f {
+                LoginField::Username => Some(Secret::new("alice")),
+                LoginField::Password => Some(Secret::new("secret")),
+                LoginField::Other(_) => None,
+            }),
+        ));
+
+        let (_session, launch, _rx) = TelnetSession::build(opts);
+        // Build `TcpSource` without spawning the writer so we can deterministically step
+        // `Sending -> Waiting` with a buffered `Password: ` prompt before `read_into`.
+        assert!(launch.shared.life.opened());
+        let now = Instant::now();
+        {
+            let mut m = lock(&launch.machine);
+            m.core.start_at(now);
+            let mut out = BytesMut::new();
+            m.feed(b"login: ", &mut out, now);
+        }
+        let mut src = TcpSource {
+            sock: client,
+            machine: launch.machine.clone(),
+            shared: launch.shared.clone(),
+            buf: vec![0u8; 4096].into_boxed_slice(),
+            cur_timeout: None,
+            initial: Vec::new(),
+        };
+        let mut side = Vec::new();
+        {
+            let mut m = lock(&src.machine);
+            src.after_step(&mut m, &mut side);
+            assert_eq!(m.core.login_state(), Some(LoginState::Sending));
+            // Next prompt arrives while step 1 is still `Sending`.
+            let mut out = BytesMut::new();
+            m.feed(b"Password: ", &mut out, now);
+            src.after_step(&mut m, &mut side);
+            // Writer finishes step 1 (`Sending -> Waiting`) before `read_into`.
+            m.core.login.as_mut().unwrap().mark_written(1);
+            assert_eq!(m.core.login_state(), Some(LoginState::Waiting));
+        }
+        side.clear();
+
+        // Enter `read_into` against a silent server: must immediately resolve the buffered
+        // password prompt and queue the password without waiting for the 1s login timer.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let machine = src.machine.clone();
+        let shared = src.shared.clone();
+        let handle = std::thread::spawn(move || {
+            let mut pending = BytesMut::new();
+            let mut side = Vec::new();
+            let r = src.read_into(&mut pending, &mut side, None);
+            let _ = tx.send((r, side));
+        });
+
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_millis(300);
+        while lock(&machine).core.login_state() != Some(LoginState::Sending)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            lock(&machine).core.login_state(),
+            Some(LoginState::Sending),
+            "buffered password prompt was not resolved promptly"
+        );
+        // Unblock `sock.read` by shutting down server socket so the spawned thread exits cleanly.
+        drop(server);
+        shared.close();
+        let _ = rx.recv_timeout(Duration::from_secs(2));
+        handle.join().unwrap();
     }
 }

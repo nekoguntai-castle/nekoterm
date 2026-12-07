@@ -305,7 +305,8 @@ pub struct ResyncOutcome {
     pub completed_uploads: bool,
     /// Cancelled transfers that still have partial-file clean-up running (caller should `ask_cleaned`).
     pub still_cleaning: Vec<TransferId>,
-    /// Attempts that ended (paused, failed, cancelled, completed) so batch answers can be pruned.
+    /// Attempts that were interrupted (paused, failed, cancelled, or superseded by a retry) so
+    /// batch answers can be pruned.
     pub ended_attempts: Vec<(TransferId, u32)>,
 }
 
@@ -671,7 +672,6 @@ impl Board {
                             r.bytes_done = t;
                         }
                         out.newly_terminal.push(r.id);
-                        out.ended_attempts.push((r.id, r.attempt));
                         if r.direction == Direction::Upload {
                             out.completed_uploads = true;
                         }
@@ -1866,6 +1866,45 @@ mod tests {
         assert!(b.batch_live(5));
         b.apply(&state(2, TransferState::Completed, 1));
         assert!(!b.batch_live(5));
+    }
+
+    #[test]
+    fn resync_completed_does_not_end_attempt_while_batch_stays_live() {
+        let mut b = Board::default();
+        let mut r1 = row(1);
+        r1.batch = 5;
+        let mut r2 = row(2);
+        r2.batch = 5;
+        b.add(r1);
+        b.add(r2);
+        let infos = vec![
+            TransferInfo {
+                id: TransferId(1),
+                state: TransferState::Completed,
+                attempt: 1,
+                priority: 0,
+                source: Untrusted::line("a", 10),
+                destination: Untrusted::line("b", 10),
+                progress: None,
+            },
+            TransferInfo {
+                id: TransferId(2),
+                state: TransferState::Running,
+                attempt: 1,
+                priority: 0,
+                source: Untrusted::line("c", 10),
+                destination: Untrusted::line("d", 10),
+                progress: None,
+            },
+        ];
+        let out = b.resync(&infos, |_| false);
+        assert!(
+            out.ended_attempts.is_empty(),
+            "Completed must not end batch attempt: {:?}",
+            out.ended_attempts
+        );
+        assert_eq!(out.newly_terminal, vec![TransferId(1)]);
+        assert!(b.batch_live(5));
     }
 
     #[test]
