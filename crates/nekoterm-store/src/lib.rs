@@ -20,6 +20,7 @@ pub mod env_label;
 pub mod error;
 pub mod exchange;
 pub mod history;
+pub mod importers;
 pub mod itermcolors;
 pub mod keychain;
 pub(crate) mod keychain_live;

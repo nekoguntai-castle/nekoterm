@@ -543,6 +543,43 @@ impl Store {
     }
 
     pub fn import(&self, doc: &ExportDoc, opts: &ImportOptions<'_>) -> Result<ImportReport> {
+        self.import_inner(doc, &[], opts)
+    }
+
+    /// Import a parsed third-party export (PuTTY, MobaXterm, Tabby, Electerm, Windows Terminal).
+    ///
+    /// Forces `include_settings: false` and `passphrase: None`, rejects any document carrying a
+    /// `secrets` section, preserves `opts.secrets` solely so `Overwrite` destination changes unbind
+    /// and drop existing NekoTerm secrets, and seeds `parsed.warnings` before `apply()` and
+    /// `opts.expect.same_effect(&report)` so preview and apply reports match identically.
+    pub fn import_parsed(
+        &self,
+        parsed: &crate::importers::ParsedImport,
+        opts: &ImportOptions<'_>,
+    ) -> Result<ImportReport> {
+        if parsed.doc.secrets.is_some() {
+            return Err(Error::BadExport(
+                "third-party imports must not contain secrets".into(),
+            ));
+        }
+        let safe_opts = ImportOptions {
+            strategy: opts.strategy,
+            dry_run: opts.dry_run,
+            passphrase: None,
+            secrets: opts.secrets,
+            include_settings: false,
+            expect: opts.expect,
+            profile_name_clash: opts.profile_name_clash,
+        };
+        self.import_inner(&parsed.doc, &parsed.warnings, &safe_opts)
+    }
+
+    fn import_inner(
+        &self,
+        doc: &ExportDoc,
+        seed_warnings: &[String],
+        opts: &ImportOptions<'_>,
+    ) -> Result<ImportReport> {
         crate::secrets::warm_resolver();
         if doc.format != FORMAT {
             return Err(Error::BadExport(format!(
@@ -556,7 +593,7 @@ impl Store {
                 doc.version
             )));
         }
-        let mut warnings = Vec::new();
+        let mut warnings = seed_warnings.to_vec();
         let secrets = match (&doc.secrets, opts.passphrase) {
             (Some(enc), Some(p)) => decrypt_secrets(enc, p)?,
             (Some(_), None) => {
