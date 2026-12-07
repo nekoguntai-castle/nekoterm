@@ -15,8 +15,8 @@ use crate::remote_desktop::framebuffer::{MAX_FB_HEIGHT, MAX_FB_PIXELS, MAX_FB_WI
 
 /// Static Virtual Channel name registered in `CS_NET`.
 pub const DRDYNVC_CHANNEL_NAME: [u8; 8] = *b"drdynvc\0";
-/// `CS_NET` channel options (`INITIALIZED | ENCRYPT_RDP | COMPRESS_RDP`).
-pub const DRDYNVC_CHANNEL_OPTIONS: u32 = 0xC080_0000;
+/// `CS_NET` channel options (`INITIALIZED | ENCRYPT_RDP`, uncompressed).
+pub const DRDYNVC_CHANNEL_OPTIONS: u32 = 0xC000_0000;
 
 /// Target DVC name for MS-RDPEDISP.
 pub const DISPLAY_CONTROL_DVC_NAME: &str = "Microsoft::Windows::RDS::DisplayControl";
@@ -89,6 +89,7 @@ pub struct DisplayControlState {
     dvc_reassembly: Vec<u8>,
     dvc_expected_len: usize,
     dvc_reassembling: bool,
+    dvc_discard_remaining: usize,
     supported: bool,
     max_area: usize,
     current_size: (u16, u16),
@@ -104,6 +105,7 @@ impl DisplayControlState {
             dvc_reassembly: Vec::new(),
             dvc_expected_len: 0,
             dvc_reassembling: false,
+            dvc_discard_remaining: 0,
             supported: false,
             max_area: MAX_FB_PIXELS,
             current_size: (initial_w, initial_h),
@@ -144,7 +146,11 @@ impl DisplayControlState {
             return Vec::new();
         };
         let aligned = align_display_dimensions(w, h, self.max_area);
-        if aligned == self.current_size || Some(aligned) == self.in_flight_size {
+        if aligned == self.current_size {
+            self.in_flight_size = None;
+            return Vec::new();
+        }
+        if Some(aligned) == self.in_flight_size {
             return Vec::new();
         }
         self.in_flight_size = Some(aligned);
@@ -216,6 +222,13 @@ impl DisplayControlState {
                     self.display_channel_id = Some(chan_id);
                     self.dvc_reassembly.clear();
                     self.dvc_reassembling = false;
+                    self.dvc_discard_remaining = 0;
+                    self.in_flight_size = None;
+                    self.pending_resize = None;
+                    if self.supported {
+                        self.supported = false;
+                        actions.support_changed = Some(false);
+                    }
                     STATUS_SUCCESS
                 } else {
                     STATUS_UNSUCCESSFUL
@@ -236,9 +249,11 @@ impl DisplayControlState {
                 };
                 let total_len = total_len as usize;
                 let chunk = &dvc[pos..];
+                self.dvc_discard_remaining = 0;
                 if total_len > MAX_DVC_PDU || chunk.len() > MAX_DVC_PDU {
                     self.dvc_reassembly.clear();
                     self.dvc_reassembling = false;
+                    self.dvc_discard_remaining = total_len.saturating_sub(chunk.len());
                     return actions;
                 }
                 self.dvc_reassembly.clear();
@@ -261,8 +276,15 @@ impl DisplayControlState {
                     return actions;
                 }
                 let chunk = &dvc[pos..];
+                if self.dvc_discard_remaining > 0 {
+                    self.dvc_discard_remaining =
+                        self.dvc_discard_remaining.saturating_sub(chunk.len());
+                    return actions;
+                }
                 if self.dvc_reassembling {
-                    if self.dvc_reassembly.len().saturating_add(chunk.len()) > MAX_DVC_PDU {
+                    let next_len = self.dvc_reassembly.len().saturating_add(chunk.len());
+                    if next_len > MAX_DVC_PDU {
+                        self.dvc_discard_remaining = self.dvc_expected_len.saturating_sub(next_len);
                         self.dvc_reassembly.clear();
                         self.dvc_reassembling = false;
                         return actions;
@@ -286,7 +308,9 @@ impl DisplayControlState {
                     self.display_channel_id = None;
                     self.dvc_reassembly.clear();
                     self.dvc_reassembling = false;
+                    self.dvc_discard_remaining = 0;
                     self.in_flight_size = None;
+                    self.pending_resize = None;
                     let was_supported = self.supported;
                     self.supported = false;
                     // Echo DYNVC_CLOSE back per MS-RDPEDYC §2.2.4.
@@ -514,5 +538,56 @@ mod tests {
         assert_eq!(act_close.support_changed, Some(false));
         assert!(!st.is_supported());
         assert!(st.request_resize(1400, 800, false).is_empty());
+    }
+
+    #[test]
+    fn oversized_dvc_continuation_is_discarded_and_recreate_resets_state() {
+        let mut st = DisplayControlState::new(1280, 720);
+
+        // Open DisplayControl on channel 4 (not yet supported — no caps sent yet)
+        let mut ok_create = vec![DYNVC_CMD_CREATE << 4, 4];
+        ok_create.extend_from_slice(DISPLAY_CONTROL_DVC_NAME.as_bytes());
+        ok_create.push(0);
+        let _ = st.on_svc_pdu(&wrap_svc(&ok_create));
+        assert!(!st.is_supported());
+
+        // Oversized DYNVC_CMD_DATA_FIRST (sp=2 -> 4-byte length = MAX_DVC_PDU + 20)
+        let mut oversized_first = vec![(DYNVC_CMD_DATA_FIRST << 4) | (2 << 2), 4];
+        oversized_first.extend_from_slice(&((MAX_DVC_PDU as u32) + 20).to_le_bytes());
+        oversized_first.extend_from_slice(&[0xAA; 10]);
+        let _ = st.on_svc_pdu(&wrap_svc(&oversized_first));
+
+        // Follow-up DYNVC_CMD_DATA carrying a valid DISPLAYCONTROL_CAPS_PDU MUST be discarded!
+        let mut disp_caps = Vec::new();
+        disp_caps.extend_from_slice(&DISPLAYCONTROL_PDU_TYPE_CAPS.to_le_bytes());
+        disp_caps.extend_from_slice(&20u32.to_le_bytes());
+        disp_caps.extend_from_slice(&1u32.to_le_bytes());
+        disp_caps.extend_from_slice(&2000u32.to_le_bytes());
+        disp_caps.extend_from_slice(&2000u32.to_le_bytes());
+        let cont = encode_dvc_data(4, &disp_caps);
+        let act_cont = st.on_svc_pdu(&wrap_svc(&cont));
+        assert_eq!(act_cont.support_changed, None);
+        assert!(!st.is_supported());
+
+        // Recreating DisplayControl resets discard state, in_flight, pending, and supported.
+        let mut recreate = vec![DYNVC_CMD_CREATE << 4, 9];
+        recreate.extend_from_slice(DISPLAY_CONTROL_DVC_NAME.as_bytes());
+        recreate.push(0);
+        let _ = st.on_svc_pdu(&wrap_svc(&recreate));
+        let act_caps = st.on_svc_pdu(&wrap_svc(&encode_dvc_data(9, &disp_caps)));
+        assert_eq!(act_caps.support_changed, Some(true));
+        assert!(st.is_supported());
+
+        // Request 1600x900, then request current_size (1280x720) -> clears in_flight_size so
+        // requesting 1600x900 again is NOT erroneously deduplicated!
+        assert!(!st.request_resize(1600, 900, false).is_empty());
+        assert!(st.request_resize(1280, 720, false).is_empty());
+        assert!(!st.request_resize(1600, 900, false).is_empty());
+
+        // Queue pending resize, then close -> pending_resize is cleared.
+        st.queue_pending_resize(1400, 800);
+        let close = [DYNVC_CMD_CLOSE << 4, 9];
+        let _ = st.on_svc_pdu(&wrap_svc(&close));
+        assert!(st.on_resized(1280, 720, false).is_empty());
     }
 }

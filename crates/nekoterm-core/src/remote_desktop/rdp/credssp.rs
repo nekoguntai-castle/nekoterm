@@ -222,6 +222,30 @@ fn der_read_tlv<'a>(
     Ok((tag, val))
 }
 
+fn der_parse_unsigned_u32(val: &[u8]) -> Result<u32, RemoteDesktopError> {
+    if val.is_empty() || val.len() > 5 {
+        return Err(RemoteDesktopError::Protocol(
+            "invalid unsigned ASN.1 INTEGER length".into(),
+        ));
+    }
+    if (val[0] & 0x80) != 0 {
+        return Err(RemoteDesktopError::Protocol(
+            "negative ASN.1 INTEGER not allowed for unsigned field".into(),
+        ));
+    }
+    if val.len() == 5 {
+        if val[0] != 0x00 {
+            return Err(RemoteDesktopError::Protocol(
+                "ASN.1 INTEGER exceeds 32 bits".into(),
+            ));
+        }
+        return Ok(u32::from_be_bytes([val[1], val[2], val[3], val[4]]));
+    }
+    let mut be = [0u8; 4];
+    be[4 - val.len()..].copy_from_slice(val);
+    Ok(u32::from_be_bytes(be))
+}
+
 fn der_parse_u32_bits(val: &[u8]) -> Result<u32, RemoteDesktopError> {
     if val.is_empty() || val.len() > 5 {
         return Err(RemoteDesktopError::Protocol(
@@ -477,7 +501,7 @@ fn decode_ts_request(der: &[u8]) -> Result<TsRequest, RemoteDesktopError> {
                         "TSRequest.version is not an INTEGER".into(),
                     ));
                 }
-                out.version = der_parse_u32_bits(ibody)?;
+                out.version = der_parse_unsigned_u32(ibody)?;
                 saw_version = true;
             }
             0xA1 => {
@@ -921,6 +945,12 @@ mod tests {
             der_parse_u32_bits(&[0x00, 0xC0, 0x00, 0x00, 0x6D]).unwrap(),
             STATUS_LOGON_FAILURE
         );
+
+        // TSRequest.version MUST reject negative ASN.1 INTEGER values (e.g. -1 = 0xFF).
+        let neg_ver = der_sequence(&[&der_ctx(0, &der_tlv(0x02, &[0xFF]))]);
+        assert!(decode_ts_request(&neg_ver).is_err());
+        let neg_ver2 = der_sequence(&[&der_ctx(0, &der_tlv(0x02, &[0x80, 0x00]))]);
+        assert!(decode_ts_request(&neg_ver2).is_err());
     }
 
     fn build_synthetic_x509(v3: bool, unused_bits: u8, raw_key: &[u8]) -> Vec<u8> {

@@ -15,8 +15,8 @@ use crate::remote_desktop::{MAX_CLIPBOARD_BYTES, sanitize_clipboard};
 
 /// Static Virtual Channel name registered in `CS_NET`.
 pub const CLIPRDR_CHANNEL_NAME: [u8; 8] = *b"cliprdr\0";
-/// `CS_NET` channel options (`INITIALIZED | ENCRYPT_RDP | COMPRESS_RDP | SHOW_PROTOCOL`).
-pub const CLIPRDR_CHANNEL_OPTIONS: u32 = 0xC0A0_0000;
+/// `CS_NET` channel options (`INITIALIZED | ENCRYPT_RDP | SHOW_PROTOCOL`, uncompressed).
+pub const CLIPRDR_CHANNEL_OPTIONS: u32 = 0xC020_0000;
 
 /// Maximum payload bytes per Static Virtual Channel chunk (`CHANNEL_CHUNK_LENGTH`).
 pub const SVC_CHUNK_SIZE: usize = 1600;
@@ -24,6 +24,7 @@ pub const SVC_CHUNK_SIZE: usize = 1600;
 pub const CHANNEL_FLAG_FIRST: u32 = 0x0000_0001;
 pub const CHANNEL_FLAG_LAST: u32 = 0x0000_0002;
 pub const CHANNEL_FLAG_SHOW_PROTOCOL: u32 = 0x0000_0010;
+pub const CHANNEL_FLAG_COMPRESSED: u32 = 0x0020_0000;
 
 /// Maximum reassembled CLIPRDR PDU size (`2 * MAX_CLIPBOARD_BYTES + 64`).
 pub const MAX_CLIPRDR_PDU: usize = 2 * MAX_CLIPBOARD_BYTES + 64;
@@ -115,9 +116,19 @@ impl SvcReassembler {
         let is_first = (flags & CHANNEL_FLAG_FIRST) != 0;
         let is_last = (flags & CHANNEL_FLAG_LAST) != 0;
 
+        // MPPC virtual-channel compression is not requested or supported; discard compressed PDUs.
+        if (flags & CHANNEL_FLAG_COMPRESSED) != 0 {
+            self.buf.clear();
+            self.expected_len = 0;
+            self.active = false;
+            self.discarding = !is_last;
+            return None;
+        }
+
         if is_first {
             self.buf.clear();
-            if total_len > self.max_len || data.len() > self.max_len {
+            if total_len > self.max_len || data.len() > self.max_len || data.len() > total_len {
+                self.expected_len = 0;
                 self.active = false;
                 self.discarding = !is_last;
                 return None;
@@ -145,8 +156,10 @@ impl SvcReassembler {
             return None;
         }
 
-        if self.buf.len().saturating_add(data.len()) > self.max_len {
+        let limit = self.expected_len.min(self.max_len);
+        if self.buf.len().saturating_add(data.len()) > limit {
             self.buf.clear();
+            self.expected_len = 0;
             self.active = false;
             self.discarding = !is_last;
             return None;
@@ -155,6 +168,7 @@ impl SvcReassembler {
 
         if is_last {
             self.active = false;
+            self.expected_len = 0;
             let done = std::mem::take(&mut self.buf);
             return Some(done);
         }
@@ -353,6 +367,9 @@ impl CliprdrState {
                 }
             }
             CB_MONITOR_READY => {
+                // Reset any in-flight/pending format state across rdpclip.exe restarts / UAC.
+                self.in_flight_format = None;
+                self.pending_format = None;
                 let caps = self.encode_caps();
                 self.push_outbound(&mut actions, CB_CLIP_CAPS, 0, &caps);
                 // Complete initialization with an empty Format List.
@@ -614,6 +631,55 @@ mod tests {
         bad.extend_from_slice(&(CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST).to_le_bytes());
         bad.extend_from_slice(&[0xAA; 16]);
         assert!(r.push_chunk(&bad).is_none());
+
+        // Compressed SVC chunk (CHANNEL_FLAG_COMPRESSED) must be discarded cleanly.
+        let mut comp = Vec::new();
+        comp.extend_from_slice(&8u32.to_le_bytes());
+        comp.extend_from_slice(
+            &(CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST | CHANNEL_FLAG_COMPRESSED).to_le_bytes(),
+        );
+        comp.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(r.push_chunk(&comp).is_none());
+
+        // Continuation chunk exceeding declared expected_len must be rejected.
+        let mut first = Vec::new();
+        first.extend_from_slice(&4u32.to_le_bytes());
+        first.extend_from_slice(&CHANNEL_FLAG_FIRST.to_le_bytes());
+        first.extend_from_slice(&[1, 2, 3]);
+        assert!(r.push_chunk(&first).is_none());
+        let mut second = Vec::new();
+        second.extend_from_slice(&4u32.to_le_bytes());
+        second.extend_from_slice(&CHANNEL_FLAG_LAST.to_le_bytes());
+        second.extend_from_slice(&[4, 5, 6]); // total 6 > expected 4
+        assert!(r.push_chunk(&second).is_none());
+    }
+
+    #[test]
+    fn monitor_ready_resets_inflight_and_pending_format_requests() {
+        let mut state = CliprdrState::new(true);
+        let _ = state.on_svc_pdu(&single_svc_pdu(CB_MONITOR_READY, 0, &[]), false);
+
+        let mut uni_fmt = Vec::new();
+        uni_fmt.extend_from_slice(&CF_UNICODETEXT.to_le_bytes());
+        uni_fmt.extend_from_slice(&[0u8; 32]);
+        let act1 = state.on_svc_pdu(&single_svc_pdu(CB_FORMAT_LIST, 0, &uni_fmt), false);
+        assert_eq!(act1.outbound_chunks.len(), 2); // ACK + DATA_REQUEST
+
+        // Queue a pending format too without receiving a response.
+        let mut ansi_fmt = Vec::new();
+        ansi_fmt.extend_from_slice(&CF_TEXT.to_le_bytes());
+        ansi_fmt.extend_from_slice(&[0u8; 32]);
+        let act2 = state.on_svc_pdu(&single_svc_pdu(CB_FORMAT_LIST, 0, &ansi_fmt), false);
+        assert_eq!(act2.outbound_chunks.len(), 1); // coalesced while in-flight
+
+        // rdpclip.exe restarts and sends CB_MONITOR_READY without answering the old request.
+        let _ = state.on_svc_pdu(&single_svc_pdu(CB_MONITOR_READY, 0, &[]), false);
+
+        // Next CB_FORMAT_LIST must NOT stay wedged: must immediately issue CB_FORMAT_DATA_REQUEST.
+        let act3 = state.on_svc_pdu(&single_svc_pdu(CB_FORMAT_LIST, 0, &uni_fmt), false);
+        assert_eq!(act3.outbound_chunks.len(), 2);
+        let (req_type, _, _) = unwrap_single_pdu(&act3.outbound_chunks[1..2]);
+        assert_eq!(req_type, CB_FORMAT_DATA_REQUEST);
     }
 
     #[test]

@@ -74,7 +74,7 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     for (&x, &y) in a.iter().zip(b.iter()) {
         diff |= x ^ y;
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 // ---------------------------------------------------------------------------
@@ -483,6 +483,11 @@ pub fn parse_challenge_message(msg: &[u8]) -> Result<ChallengeMessage, RemoteDes
     if (negotiate_flags & NTLMSSP_NEGOTIATE_128) == 0 {
         return Err(RemoteDesktopError::NegotiationFailed(
             "NTLM server refused 128-bit session encryption".into(),
+        ));
+    }
+    if (negotiate_flags & NTLMSSP_NEGOTIATE_SEAL) == 0 {
+        return Err(RemoteDesktopError::NegotiationFailed(
+            "NTLM server refused session sealing (encryption)".into(),
         ));
     }
     if (negotiate_flags & NTLMSSP_NEGOTIATE_UNICODE) == 0 {
@@ -1146,6 +1151,10 @@ mod tests {
         let no_128 = build_mock_challenge(CLIENT_NEGOTIATE_FLAGS & !NTLMSSP_NEGOTIATE_128, &[]);
         let err2 = parse_challenge_message(&no_128).unwrap_err();
         assert!(err2.to_string().contains("128-bit"), "{err2}");
+
+        let no_seal = build_mock_challenge(CLIENT_NEGOTIATE_FLAGS & !NTLMSSP_NEGOTIATE_SEAL, &[]);
+        let err3 = parse_challenge_message(&no_seal).unwrap_err();
+        assert!(err3.to_string().contains("sealing"), "{err3}");
     }
 
     #[test]
