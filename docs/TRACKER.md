@@ -49,7 +49,7 @@ Rules the code enforces, each written at the top of the file named:
 
 | Item | Session | Branch | State | Notes |
 |---|---|---|---|---|
-| `v0.1.0` final polish: main window bounds persistence | Windows | `feat/main-window-bounds` | in progress | Persist and restore main terminal window position/size across launches (`v0.1.0` polish) |
+| `v0.1.0` final polish: main window bounds persistence | Windows | `feat/main-window-bounds` | merged (PR 250) | Persist and restore main terminal window geometry and maximized state (`ui.main_window_bounds`, display-checked with `display_id` for multi-monitor restore) |
 | `v0.1.0` final polish: RDP label and polish | Windows | `fix/v010-rdp-label-and-polish` | in progress | Clear TLS-only RDP labelling and pre-`v0.1.0` UI polish |
 | `v0.1.0` final polish: public docs, roadmap, release notes & dependency licences | Windows | `docs/v010-roadmap-and-docs` | merged | Create `docs/ROADMAP.md`, overhaul `README.md`, update `docs/status.md` & `docs/TRACKER.md`, draft `## 0.1.0` in `CHANGES.md`, regenerate `docs/licences.md` |
 | PR 1: Store startup, schema v8 columns/indexes, and query optimizations | macOS | `perf/store-startup-and-queries` | merged (PR 138) | Startup snapshot in one read tx (`load_startup_snapshot`), WAL/foreign_keys/migration fast-paths, `temp_store=MEMORY` + `cache_size` + statement cache, schema v8 denormalised `env_label`/`profile_id` + query indexes (dropping redundant v1 indexes), `search_bookmark_ids`, single-pass `update_raw_with_stored`, `prepare_cached` across store modules, `close_gracefully` on app quit |
