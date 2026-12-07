@@ -226,6 +226,7 @@ pub struct AppRuntime {
     pub update: Option<Entity<crate::update::UpdateController>>,
     /// The one broadcast of the app and the window that started it (`ui/broadcast.rs`).
     pub broadcast: broadcast::Owner<WindowId>,
+    window_prod_panes: HashMap<WindowId, std::collections::HashSet<PaneId>>,
     last_activity: Instant,
     idle_locked: bool,
     lock_task: Option<Task<()>>,
@@ -272,6 +273,7 @@ impl Default for AppRuntime {
             initial_restore_taken: false,
             update: None,
             broadcast: broadcast::Owner::default(),
+            window_prod_panes: HashMap::new(),
             last_activity: Instant::now(),
             idle_locked: false,
             lock_task: None,
@@ -617,6 +619,7 @@ pub fn prune_closed_windows(cx: &mut App) {
         let mut removed_entries = Vec::with_capacity(gone.len());
         for id in &gone {
             rt.registry.unregister(*id);
+            rt.window_prod_panes.remove(id);
             if let Some(removed) = rt.windows.remove(id) {
                 removed_entries.push((*id, removed));
             }
@@ -2401,20 +2404,35 @@ pub fn broadcast_for(window: WindowId, cx: &App) -> Broadcast {
     o.current().clone()
 }
 
-/// The toggle actions from `window` (`Owner::toggle`). Scope `All` reaches the panes of every
-/// window; scope `Tab` those of the shown tab. A broadcast of another window that this replaces is
-/// told so in its own window.
-pub fn toggle_broadcast(
+/// The window that owns the running broadcast, if any.
+pub fn broadcast_origin(cx: &App) -> Option<WindowId> {
+    cx.try_global::<AppRuntime>()
+        .and_then(|rt| rt.broadcast.origin())
+}
+
+/// Whether the currently active broadcast was explicitly confirmed to mix Production and
+/// non-Production panes.
+pub fn broadcast_mixed_prod_approved(cx: &App) -> bool {
+    cx.try_global::<AppRuntime>()
+        .is_some_and(|rt| rt.broadcast.mixed_prod_approved())
+}
+
+/// The toggle actions from `window` (`Owner::toggle`), optionally filtering `exclude` panes out of
+/// the eligible set (used by the cross-environment broadcast guard's "Exclude PROD panes" choice).
+#[allow(clippy::too_many_arguments)]
+pub fn toggle_broadcast_with_exclusions(
     window: WindowId,
     scope: broadcast::Scope,
     tab_id: u64,
     shown_tab: &[PaneId],
     local_all: &[PaneId],
     local_eligible: &[PaneId],
+    exclude: &[PaneId],
+    mixed_prod_approved: bool,
     cx: &mut App,
 ) -> (broadcast::Toggled, Option<Ended>) {
     ensure_runtime(cx);
-    let (all, eligible) = if scope == broadcast::Scope::All {
+    let (all, mut eligible) = if scope == broadcast::Scope::All {
         (
             all_panes_across_windows_with_local(Some((window, local_all)), cx),
             eligible_panes_across_windows_with_local(Some((window, local_eligible)), cx),
@@ -2422,9 +2440,17 @@ pub fn toggle_broadcast(
     } else {
         (local_all.to_vec(), local_eligible.to_vec())
     };
+    if !exclude.is_empty() {
+        eligible.retain(|p| !exclude.contains(p));
+    }
     let (res, replaced) = cx.update_global::<AppRuntime, _>(|rt, _| {
-        rt.broadcast
-            .toggle(scope, window, tab_id, shown_tab, &all, &eligible)
+        let r = rt
+            .broadcast
+            .toggle(scope, window, tab_id, shown_tab, &all, &eligible);
+        if matches!(r.0, broadcast::Toggled::Started(_)) && mixed_prod_approved {
+            rt.broadcast.set_mixed_prod_approved(true);
+        }
+        r
     });
     let ended = announce_stop(replaced, Some(window), cx);
     sync_all_broadcast_views(Some(window), cx);
@@ -2541,12 +2567,86 @@ pub fn sync_all_broadcast_views(excluding: Option<WindowId>, cx: &mut App) {
         let _ = handle.update(cx, |view, _, cx| {
             if let Ok(root) = view.downcast::<Root>() {
                 root.update(cx, |r, cx| {
-                    r.derive_broadcast_flags(cx);
+                    r.derive_broadcast_flags_excluding(excluding, cx);
                     cx.notify();
                 });
             }
         });
     }
+}
+
+/// Publish the calling window's Production pane IDs into `AppRuntime` so other windows can
+/// check cross-window broadcast Production status during `sync_all_broadcast_views` without
+/// re-entrantly reading the calling window's `Root` entity while it is being updated.
+pub fn set_window_prod_panes(
+    window: WindowId,
+    prod: std::collections::HashSet<PaneId>,
+    cx: &mut App,
+) {
+    if cx.has_global::<AppRuntime>() {
+        cx.update_global::<AppRuntime, _>(|rt, _| {
+            if prod.is_empty() {
+                rt.window_prod_panes.remove(&window);
+            } else {
+                rt.window_prod_panes.insert(window, prod);
+            }
+        });
+    }
+}
+
+/// Return true if any pane in `panes` is Production across all open windows, without
+/// re-entrantly reading `local`'s `Root` or `busy_window`'s `Root` (when `busy_window` is
+/// currently being updated by `sync_all_broadcast_views`, its published `window_prod_panes`
+/// snapshot is consulted instead).
+pub fn any_pane_is_prod_excluding(
+    local: Option<(WindowId, &HashMap<PaneId, crate::prod_shield::PaneEnv>)>,
+    busy_window: Option<WindowId>,
+    panes: &[PaneId],
+    cx: &App,
+) -> bool {
+    if panes.is_empty() {
+        return false;
+    }
+    let local_id = local.map(|(w, _)| w);
+    let mut resolved = 0usize;
+    if let Some((_, map)) = local {
+        for &p in panes {
+            if let Some(env) = map.get(&p) {
+                if env.is_production {
+                    return true;
+                }
+                resolved += 1;
+            }
+        }
+        if resolved == panes.len() {
+            return false;
+        }
+    }
+    if let Some(bw) = busy_window
+        && local_id != Some(bw)
+        && let Some(rt) = cx.try_global::<AppRuntime>()
+        && let Some(prod_set) = rt.window_prod_panes.get(&bw)
+        && panes.iter().any(|p| prod_set.contains(p))
+    {
+        return true;
+    }
+    for (id, _, root) in live_windows(cx) {
+        if local_id == Some(id) || busy_window == Some(id) {
+            continue;
+        }
+        let Some(r) = root.upgrade() else {
+            continue;
+        };
+        let root_ref = r.read(cx);
+        for &p in panes {
+            if let Some(env) = root_ref.pane_env_public(p, cx)
+                && env.is_production
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// All live panes across all open windows in window -> tab -> layout order.
@@ -2584,6 +2684,75 @@ pub fn eligible_panes_across_windows_with_local(
         }
     }
     out
+}
+
+/// Resolve [`crate::prod_shield::PaneEnv`] for `panes` across all open windows without re-reading
+/// the calling window's `Root` (pass `local` with the caller's already-resolved envs).
+pub fn pane_env_for_panes_with_local(
+    local: Option<(WindowId, &HashMap<PaneId, crate::prod_shield::PaneEnv>)>,
+    panes: &[PaneId],
+    cx: &App,
+) -> HashMap<PaneId, crate::prod_shield::PaneEnv> {
+    let mut out = HashMap::with_capacity(panes.len());
+    let local_id = local.map(|(w, _)| w);
+    if let Some((_, map)) = local {
+        for &p in panes {
+            if let Some(env) = map.get(&p) {
+                out.insert(p, env.clone());
+            }
+        }
+    }
+    if out.len() == panes.len() {
+        return out;
+    }
+    for (id, _, root) in live_windows(cx) {
+        if local_id == Some(id) {
+            continue;
+        }
+        let Some(r) = root.upgrade() else {
+            continue;
+        };
+        let root_ref = r.read(cx);
+        for &p in panes {
+            if !out.contains_key(&p)
+                && let Some(env) = root_ref.pane_env_public(p, cx)
+            {
+                out.insert(p, env);
+            }
+        }
+        if out.len() == panes.len() {
+            break;
+        }
+    }
+    out
+}
+
+/// Inspect the current prompt line of every Production broadcast receiver in other windows
+/// (each receiver enforces its own `!observe && !input_hidden() && !ALT_SCREEN` safety invariant).
+pub fn inspect_other_window_prod_receivers(
+    excluding: WindowId,
+    prod_receivers: &[PaneId],
+    custom_rules: &[String],
+    cx: &App,
+) -> Option<(PaneId, String, crate::prod_shield::FirewallHit)> {
+    if prod_receivers.is_empty() {
+        return None;
+    }
+    for (id, _, root) in live_windows(cx) {
+        if id == excluding {
+            continue;
+        }
+        let Some(r) = root.upgrade() else {
+            continue;
+        };
+        if let Some(hit) = r
+            .read(cx)
+            .inspect_local_prod_receivers(prod_receivers, custom_rules, cx)
+        {
+            return Some(hit);
+        }
+    }
+    None
 }
 
 /// Total unfinished SFTP + in-band transfers across all open windows.

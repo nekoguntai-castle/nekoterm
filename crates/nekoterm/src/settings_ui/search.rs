@@ -268,6 +268,7 @@ impl SettingsDialog {
             self.locale_select.read(cx).focus_handle(cx),
             self.shell.read(cx).focus_handle(cx),
             self.shell_args.read(cx).focus_handle(cx),
+            self.prod_custom_rules.read(cx).focus_handle(cx),
             self.import_path.read(cx).focus_handle(cx),
             self.export_path.read(cx).focus_handle(cx),
             self.sync_path.read(cx).focus_handle(cx),
@@ -611,6 +612,14 @@ impl SettingsDialog {
                     let t = super::join_shell_args(&self.s.default_shell_args);
                     self.shell_args.update(cx, |f, cx| f.set_text(&t, cx));
                     self.args_err = None;
+                }
+                crate::prod_shield::CUSTOM_RULES_KEY => {
+                    let t = crate::prod_shield::format_custom_rules_input(
+                        &crate::prod_shield::custom_rules(&self.s),
+                    );
+                    self.prod_custom_rules
+                        .update(cx, |f, cx| f.set_text(&t, cx));
+                    self.prod_custom_rules_err = None;
                 }
                 "session_log.directory" => {
                     let t = self.s.session_log.directory.clone();

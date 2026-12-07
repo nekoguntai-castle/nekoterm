@@ -318,6 +318,8 @@ pub enum Action {
     CyclePanelTab {
         direction: TabDirection,
     },
+    /// Toggle Observe mode (read-only pane lock) on the active pane.
+    ToggleObserveMode,
 }
 
 /// What an argument may hold.
@@ -1187,6 +1189,11 @@ pub const KINDS: &[KindInfo] = &[
             },
         ],
     },
+    plain(
+        "toggle_observe_mode",
+        "Toggle observe mode (read-only)",
+        &["ctrl-shift-f9"],
+    ),
 ];
 
 /// Why a stored or typed action text was not accepted.
@@ -1623,6 +1630,7 @@ impl Action {
                 "cycle_panel_tab",
                 vec![("direction", word_of(DIRECTIONS, *direction))],
             ),
+            Action::ToggleObserveMode => ("toggle_observe_mode", vec![]),
         }
     }
 
@@ -2062,6 +2070,7 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         "cycle_panel_tab" => Action::CyclePanelTab {
             direction: value_of(DIRECTIONS, "direction", get("direction")?)?,
         },
+        "toggle_observe_mode" => Action::ToggleObserveMode,
         other => return Err(ParseError::UnknownAction(other.into())),
     };
     Ok(action)
@@ -4277,9 +4286,10 @@ mod tests {
                 Action::FilesGoTerminalFolder => 84,
                 Action::FocusPanel { .. } => 85,
                 Action::CyclePanelTab { .. } => 86,
+                Action::ToggleObserveMode => 87,
             }
         }
-        const VARIANTS: usize = 87;
+        const VARIANTS: usize = 88;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -4660,7 +4670,8 @@ mod tests {
                 | Action::FilesGoTerminalFolder
                 | Action::ToggleTransfers
                 | Action::FocusPanel { .. }
-                | Action::CyclePanelTab { .. } => false,
+                | Action::CyclePanelTab { .. }
+                | Action::ToggleObserveMode => false,
                 Action::OpenBookmark { .. }
                 | Action::ToggleBroadcast { .. }
                 | Action::RunQuickCommand { .. }

@@ -211,6 +211,7 @@ impl KnownHostsDialog {
             quiet_period: false,
             alt: None,
             details: Vec::new(),
+            require_phrase: None,
             then: Rc::new(move |_window, cx| {
                 if let Some(d) = me.upgrade() {
                     let target = entry_for_cb.clone();

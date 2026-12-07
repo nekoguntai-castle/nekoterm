@@ -446,6 +446,15 @@ impl Typed {
     }
 }
 
+/// A submit keystroke (`Enter`, `NumpadEnter`, `Ctrl+M`, `Ctrl+J`) held while Prod Shield asks
+/// the user to confirm a destructive command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubmitKey {
+    pub key: String,
+    pub key_char: Option<String>,
+    pub mods: Mods,
+}
+
 pub enum ViewEvent {
     TitleChanged,
     /// The user typed this into the view and the view sent it on. Nothing acts on it unless
@@ -497,6 +506,22 @@ pub enum ViewEvent {
     RemoteDrop {
         origin: Option<gpui::WeakEntity<crate::files::FilesView>>,
         text: String,
+    },
+    /// Prod Shield pre-Enter command firewall intercepted a destructive command on a Production
+    /// pane (or while broadcasting to a Production receiver).
+    FirewallBlocked {
+        line: String,
+        hit: crate::prod_shield::FirewallHit,
+        submit: SubmitKey,
+        session_token: u64,
+    },
+    /// A submit key was pressed while broadcasting with at least one Production member and the
+    /// active pane itself did not match (or was on alt-screen). `Root` inspects every participating
+    /// Production receiver's prompt line before sending the submit key to any pane.
+    BroadcastSubmit {
+        submit: SubmitKey,
+        hidden: bool,
+        session_token: u64,
     },
 }
 
@@ -853,6 +878,15 @@ pub struct TerminalView {
     restartable: bool,
     /// Broadcast typing is active on this window, so `on_key_down` reads `tcgetattr` and emits `ViewEvent::Typed`.
     broadcast_active: bool,
+    /// Observe mode (read-only pane lock): blocks all input/paste/drop/mouse-report write paths.
+    observe: bool,
+    /// Rate-limiter for the "Observe mode is on" notice on blocked input.
+    last_observe_notice: Option<Instant>,
+    /// Prod Shield pre-Enter firewall is active for this pane (either it is a Production pane, or
+    /// broadcast typing currently targets a Production receiver).
+    prod_firewall: bool,
+    /// User-defined case-insensitive command substrings for the Prod Shield firewall.
+    prod_custom_rules: Arc<Vec<String>>,
     /// Whether this pane is currently on screen (not on a background tab or behind a zoom).
     visible: bool,
     /// How to start the local shell (default shell when `None`); used again on restart.
@@ -962,6 +996,10 @@ impl TerminalView {
             title,
             restartable,
             broadcast_active: false,
+            observe: false,
+            last_observe_notice: None,
+            prod_firewall: false,
+            prod_custom_rules: Arc::new(Vec::new()),
             visible: true,
             local_launch: None,
             drop_kind: DropTargetKind::StreamPaste,
@@ -1177,6 +1215,10 @@ impl TerminalView {
         }
         // The user pointed at this pane: the host makes it the active one, as for a click.
         cx.emit(ViewEvent::Pointed);
+        if self.observe {
+            self.emit_observe_blocked_notice(cx);
+            return;
+        }
         self.drop_local_paths(paths.paths().to_vec(), cx);
     }
 
@@ -1196,6 +1238,10 @@ impl TerminalView {
         }
         // As for a desktop drop: the keyboard leaves the Files view for this pane.
         cx.emit(ViewEvent::Pointed);
+        if self.observe {
+            self.emit_observe_blocked_notice(cx);
+            return;
+        }
         let resolved = data.resolve(cx).clone();
         if resolved.items.is_empty() {
             return;
@@ -1239,6 +1285,10 @@ impl TerminalView {
     /// Dropped local paths (from the desktop or the local file browser).
     fn drop_local_paths(&mut self, dropped: Vec<PathBuf>, cx: &mut Context<Self>) {
         if dropped.is_empty() {
+            return;
+        }
+        if self.observe {
+            self.emit_observe_blocked_notice(cx);
             return;
         }
         match self.drop_kind {
@@ -1372,6 +1422,86 @@ impl TerminalView {
     /// Set by `Root::derive_broadcast_flags` only.
     pub fn set_broadcast_active(&mut self, active: bool) {
         self.broadcast_active = active;
+    }
+
+    /// Whether Observe mode (read-only pane lock) is active.
+    pub fn is_observe(&self) -> bool {
+        self.observe
+    }
+
+    /// Turn Observe mode (read-only pane lock) on or off.
+    pub fn set_observe(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.observe != on {
+            self.observe = on;
+            if !on {
+                self.last_observe_notice = None;
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn emit_observe_blocked_notice(&mut self, cx: &mut Context<Self>) {
+        const COOLDOWN: std::time::Duration = std::time::Duration::from_secs(2);
+        let now = Instant::now();
+        if self
+            .last_observe_notice
+            .is_some_and(|t| now.saturating_duration_since(t) < COOLDOWN)
+        {
+            return;
+        }
+        self.last_observe_notice = Some(now);
+        cx.emit(ViewEvent::Notice(
+            "Observe mode is on (read-only). Turn off Observe mode to send input.".into(),
+        ));
+    }
+
+    /// Set by `Root::sync_prod_firewalls` only.
+    pub fn set_prod_firewall(&mut self, active: bool, custom_rules: Arc<Vec<String>>) {
+        self.prod_firewall = active;
+        self.prod_custom_rules = custom_rules;
+    }
+
+    /// Read the current command line on the primary screen for Prod Shield pre-Enter inspection.
+    ///
+    /// Security invariant: NEVER reads the terminal grid when Observe mode is active, when
+    /// `input_hidden()` is true (no-echo / password prompt), or when the alternate screen is active.
+    pub fn current_input_line(&self) -> Option<String> {
+        if self.observe || self.input_hidden() || self.mode().contains(TermMode::ALT_SCREEN) {
+            return None;
+        }
+        let t = self.lifecycle.terminal()?;
+        let term = t.term.lock();
+        let line = t
+            .shared
+            .shell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .current_input_line(&term, 4096);
+        drop(term);
+        line
+    }
+
+    /// Send a submit keystroke that was held by Prod Shield and explicitly confirmed by the user.
+    /// Re-verifies liveness, Observe mode, and `input_hidden()` right before writing.
+    pub fn send_approved_submit(&mut self, submit: &SubmitKey, cx: &mut Context<Self>) -> bool {
+        if !self.session_live() || self.inband_blocks_input() || self.observe || self.input_hidden()
+        {
+            return false;
+        }
+        self.send_key(&submit.key, submit.key_char.as_deref(), submit.mods, cx)
+    }
+
+    /// Send a submit keystroke immediately after `Root::on_broadcast_submit` verified that no
+    /// participating Production receiver had a destructive command on its prompt line.
+    pub fn send_checked_broadcast_submit(
+        &mut self,
+        submit: &SubmitKey,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.session_live() || self.inband_blocks_input() || self.observe {
+            return false;
+        }
+        self.send_key(&submit.key, submit.key_char.as_deref(), submit.mods, cx)
     }
 
     /// Update whether this pane is visible on screen; flushes missed output notifications once
@@ -2485,6 +2615,10 @@ impl TerminalView {
         {
             return;
         }
+        if self.observe {
+            self.emit_observe_blocked_notice(cx);
+            return;
+        }
         if self.broadcast_active {
             let hidden = self.input_echo_off();
             self.send_text(text, cx);
@@ -2584,7 +2718,7 @@ impl TerminalView {
     /// Typing another pane received under broadcast. Encoded with this terminal's own modes; a
     /// pane that ended or has no session ignores it. Never re-emitted (no echo between panes).
     pub fn receive_typed(&mut self, typed: &Typed, cx: &mut Context<Self>) {
-        if !self.session_live() || self.inband_blocks_batch() {
+        if self.observe || !self.session_live() || self.inband_blocks_batch() {
             return;
         }
         match typed {
@@ -2603,7 +2737,7 @@ impl TerminalView {
 
     /// Paste `text` into this session with this terminal's bracketed-paste mode.
     pub fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
-        if !self.session_live() || self.inband_blocks_input() {
+        if self.observe || !self.session_live() || self.inband_blocks_input() {
             return false;
         }
         let Some(s) = self.lifecycle.running() else {
@@ -2617,7 +2751,7 @@ impl TerminalView {
     /// Send a quick command: the text as a paste (this terminal's bracketed-paste mode), then
     /// Enter when asked. An ended pane ignores it; the host checked the pane was ready.
     pub fn run_text(&mut self, text: &str, enter: bool, cx: &mut Context<Self>) {
-        if !self.session_live() || self.inband_blocks_batch() {
+        if self.observe || !self.session_live() || self.inband_blocks_batch() {
             return;
         }
         self.paste_text(&quick_text_bytes(text), cx);
@@ -2698,7 +2832,13 @@ impl TerminalView {
             return;
         }
         if self.lifecycle.is_ended() {
-            if self.restartable && ks.key == "enter" && !m.ctrl && !m.alt && !m.shift {
+            if !self.observe
+                && self.restartable
+                && ks.key == "enter"
+                && !m.ctrl
+                && !m.alt
+                && !m.shift
+            {
                 self.restart(cx);
                 cx.stop_propagation();
             }
@@ -2726,6 +2866,59 @@ impl TerminalView {
                 drop(term);
                 self.sync_scroll_event(cx);
                 cx.notify();
+                return;
+            }
+        }
+        if self.observe {
+            if key_to_bytes_with_mode(&ks.key, ks.key_char.as_deref(), m, self.mode()).is_some() {
+                self.emit_observe_blocked_notice(cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if self.prod_firewall
+            && crate::prod_shield::is_submit_key(
+                &ks.key,
+                m.ctrl,
+                m.alt,
+                m.shift,
+                ks.modifiers.platform,
+            )
+        {
+            if !self.input_hidden()
+                && !self.mode().contains(TermMode::ALT_SCREEN)
+                && let Some(line) = self.current_input_line()
+                && let Some(hit) =
+                    crate::prod_shield::inspect_command(&line, &self.prod_custom_rules)
+            {
+                cx.stop_propagation();
+                cx.emit(ViewEvent::FirewallBlocked {
+                    line,
+                    hit,
+                    submit: SubmitKey {
+                        key: ks.key.clone(),
+                        key_char: ks.key_char.clone(),
+                        mods: m,
+                    },
+                    session_token: self.session_token(),
+                });
+                return;
+            }
+            // While broadcasting to at least one Production receiver, let Root inspect each
+            // participating Production receiver's prompt line before sending Enter to any pane
+            // (even when the active pane is non-Production or on the alternate screen). When echo
+            // is off here, only echo-off receivers receive Enter (no prompt lines are ever read).
+            if self.broadcast_active && !self.input_echo_off() {
+                cx.stop_propagation();
+                cx.emit(ViewEvent::BroadcastSubmit {
+                    submit: SubmitKey {
+                        key: ks.key.clone(),
+                        key_char: ks.key_char.clone(),
+                        mods: m,
+                    },
+                    hidden: false,
+                    session_token: self.session_token(),
+                });
                 return;
             }
         }
@@ -2994,6 +3187,10 @@ impl TerminalView {
     }
 
     fn paste(&mut self, cx: &mut Context<Self>) {
+        if self.observe {
+            self.emit_observe_blocked_notice(cx);
+            return;
+        }
         if !self.session_live() || self.inband_blocks_input() {
             return;
         }
@@ -3011,7 +3208,7 @@ impl TerminalView {
 
     /// Send one mouse report to the application. Returns whether anything was sent.
     fn send_report(&mut self, kind: Kind, pos: Point<Pixels>, m: &gpui::Modifiers) -> bool {
-        if self.inband_blocks_input() {
+        if self.observe || self.inband_blocks_input() {
             return false;
         }
         let Some(l) = self.layout() else {
@@ -3069,7 +3266,8 @@ impl TerminalView {
                 }
             }
             Wheel::Arrows { app_cursor } => {
-                if !self.inband_blocks_input()
+                if !self.observe
+                    && !self.inband_blocks_input()
                     && let Some(s) = self.lifecycle.running()
                 {
                     let seq = mouse::wheel_arrow(up, app_cursor);
@@ -3573,6 +3771,12 @@ impl EntityInputHandler for TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.observe {
+            if let Some(s) = self.lifecycle.running_mut() {
+                s.marked = None;
+            }
+            return;
+        }
         let marked = (!new_text.is_empty()
             && !self.inband_blocks_input()
             && crate::ui::focus::terminal_accepts_input(window, cx))

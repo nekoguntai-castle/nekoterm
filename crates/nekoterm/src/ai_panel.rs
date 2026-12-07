@@ -609,6 +609,7 @@ impl AiPanel {
                     danger: false,
                 },
             ],
+            require_phrase: None,
             then: Rc::new(move |_w, cx| {
                 let cfg = cfg.clone();
                 let tool_name = tool_name.clone();

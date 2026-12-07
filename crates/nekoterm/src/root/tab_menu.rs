@@ -1317,6 +1317,7 @@ impl Root {
                 quiet_period: false,
                 alt: None,
                 details: Vec::new(),
+                require_phrase: None,
                 then: std::rc::Rc::new(move |window, cx| {
                     this.update(cx, |r, cx| r.connect_pane_again(pane, false, window, cx))
                 }),
@@ -1394,6 +1395,7 @@ impl Root {
                         danger: false,
                     })
                     .collect(),
+                require_phrase: None,
                 then: std::rc::Rc::new(move |window, cx| {
                     this.update(cx, |r, cx| {
                         r.close_tabs_by_id(keep_tab_id, &tab_ids, window, cx)

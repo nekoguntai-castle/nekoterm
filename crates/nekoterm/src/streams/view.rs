@@ -100,6 +100,19 @@ pub enum StreamEvent {
     ScrollChanged,
     /// Active in-band transfer state changed in the embedded terminal.
     TransfersChanged,
+    /// Prod Shield pre-Enter firewall intercepted a destructive command in the embedded terminal.
+    FirewallBlocked {
+        line: String,
+        hit: crate::prod_shield::FirewallHit,
+        submit: crate::view::SubmitKey,
+        session_token: u64,
+    },
+    /// Broadcast submit key held so `Root` can inspect Production broadcast receivers first.
+    BroadcastSubmit {
+        submit: crate::view::SubmitKey,
+        hidden: bool,
+        session_token: u64,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -183,6 +196,11 @@ pub struct StreamView {
     _auto_reconnect_task: Option<gpui::Task<()>>,
     /// The OS window whose focus-in subscription is currently registered.
     bound_window: Option<gpui::WindowId>,
+    /// Observe mode (read-only pane lock), persisted across auto-reconnects.
+    observe: bool,
+    /// Prod Shield pre-Enter command firewall state, persisted across auto-reconnects.
+    prod_firewall: bool,
+    prod_custom_rules: Arc<Vec<String>>,
 }
 
 impl EventEmitter<StreamEvent> for StreamView {}
@@ -232,6 +250,9 @@ impl StreamView {
             settings,
             theme,
             term: None,
+            observe: false,
+            prod_firewall: false,
+            prod_custom_rules: Arc::new(Vec::new()),
             _sub: None,
             _obs: None,
             focus: cx.focus_handle(),
@@ -294,6 +315,9 @@ impl StreamView {
             settings,
             theme,
             term: None,
+            observe: false,
+            prod_firewall: false,
+            prod_custom_rules: Arc::new(Vec::new()),
             kept: None,
             _sub: None,
             _obs: None,
@@ -320,6 +344,31 @@ impl StreamView {
 
     pub fn terminal_view(&self) -> Option<Entity<TerminalView>> {
         self.term.clone()
+    }
+
+    pub fn is_observe(&self) -> bool {
+        self.observe
+    }
+
+    pub fn set_observe(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.observe = on;
+        if let Some(tv) = &self.term {
+            tv.update(cx, |v, cx| v.set_observe(on, cx));
+        }
+        cx.notify();
+    }
+
+    pub fn set_prod_firewall(
+        &mut self,
+        active: bool,
+        custom_rules: Arc<Vec<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.prod_firewall = active;
+        self.prod_custom_rules = custom_rules.clone();
+        if let Some(tv) = &self.term {
+            tv.update(cx, |v, _| v.set_prod_firewall(active, custom_rules));
+        }
     }
 
     /// This tab was retargeted by "Edit and retry" (see `SshView::is_edited`).
@@ -614,6 +663,8 @@ impl StreamView {
             let private = self.plan.private;
             let host_label = self.plan.label.clone();
             tv.set_inband_ledger_context(private, String::new(), host_label);
+            tv.set_observe(self.observe, cx);
+            tv.set_prod_firewall(self.prod_firewall, self.prod_custom_rules.clone());
             tv
         });
         self._sub = Some(
@@ -644,6 +695,26 @@ impl StreamView {
                 ViewEvent::InbandTransferChanged => cx.emit(StreamEvent::TransfersChanged),
                 ViewEvent::Pointed => cx.emit(StreamEvent::Pointed),
                 ViewEvent::ExternalDrop(_) | ViewEvent::RemoteDrop { .. } => {}
+                ViewEvent::FirewallBlocked {
+                    line,
+                    hit,
+                    submit,
+                    session_token,
+                } => cx.emit(StreamEvent::FirewallBlocked {
+                    line: line.clone(),
+                    hit: hit.clone(),
+                    submit: submit.clone(),
+                    session_token: *session_token,
+                }),
+                ViewEvent::BroadcastSubmit {
+                    submit,
+                    hidden,
+                    session_token,
+                } => cx.emit(StreamEvent::BroadcastSubmit {
+                    submit: submit.clone(),
+                    hidden: *hidden,
+                    session_token: *session_token,
+                }),
             }),
         );
         self._obs = Some(cx.observe(&view, |this, term, cx| this.on_term_changed(&term, cx)));
@@ -995,24 +1066,47 @@ impl StreamView {
         (dtr.unwrap_or(true), rts.unwrap_or(true), baud)
     }
 
+    fn observe_blocks_serial_control(&self, cx: &mut Context<Self>) -> bool {
+        if self.observe {
+            cx.emit(StreamEvent::Notice(
+                "Observe mode is on (read-only). Turn off Observe mode to change serial controls."
+                    .into(),
+            ));
+            return true;
+        }
+        false
+    }
+
     pub fn toggle_dtr(&mut self, cx: &mut Context<Self>) {
+        if self.observe_blocks_serial_control(cx) {
+            return;
+        }
         let level = !self.serial_lines(cx).0;
         self.serial_op(cx, |s| s.set_dtr(level));
         cx.notify();
     }
 
     pub fn toggle_rts(&mut self, cx: &mut Context<Self>) {
+        if self.observe_blocks_serial_control(cx) {
+            return;
+        }
         let level = !self.serial_lines(cx).1;
         self.serial_op(cx, |s| s.set_rts(level));
         cx.notify();
     }
 
     pub fn send_break(&mut self, cx: &mut Context<Self>) {
+        if self.observe_blocks_serial_control(cx) {
+            return;
+        }
         self.serial_op(cx, |s| s.send_break(Duration::from_millis(250)));
         cx.notify();
     }
 
     pub fn set_baud(&mut self, baud: u32, cx: &mut Context<Self>) {
+        if self.observe_blocks_serial_control(cx) {
+            return;
+        }
         self.serial_op(cx, |s| s.set_baud_rate(baud));
         self.popover = None;
         cx.notify();

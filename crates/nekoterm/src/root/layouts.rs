@@ -300,6 +300,7 @@ impl Root {
                 quiet_period: false,
                 alt: None,
                 details,
+                require_phrase: None,
                 then: std::rc::Rc::new(move |window, cx| {
                     let layout_id = layout_id.clone();
                     let fp_mark = fp_mark.clone();
@@ -970,6 +971,7 @@ impl Root {
                     quiet_period: false,
                     alt: None,
                     details,
+                    require_phrase: None,
                     then: std::rc::Rc::new(move |window, cx| {
                         let (rec, layout_id, content, shown_name) = (
                             rec.clone(),

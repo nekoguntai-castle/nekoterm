@@ -494,6 +494,12 @@ struct Restoring {
     note: Option<String>,
 }
 
+/// Metadata when SFTP Prod-Lock is active for this Files view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProdLockInfo {
+    pub label: String,
+}
+
 pub struct FilesView {
     host: String,
     link: Link,
@@ -604,6 +610,8 @@ pub struct FilesView {
         nekoterm_store::settings::SubscriptionId,
     )>,
     _pins_events_task: Option<Task<()>>,
+    /// SFTP Prod-Lock state synced from `Root::sync_files_prod_locks`.
+    prod_lock: Option<ProdLockInfo>,
 }
 
 impl EventEmitter<FilesEvent> for FilesView {}
@@ -786,6 +794,7 @@ impl FilesView {
             pin_state: pins::PinState::new(private, pin_host_key),
             pins_sub: None,
             _pins_events_task: None,
+            prod_lock: None,
         };
         view.ensure_pins_subscription(cx);
         view.reload_pinned_paths(cx);
@@ -2858,6 +2867,14 @@ impl FilesView {
         });
     }
 
+    /// Update SFTP Prod-Lock state (synced by `Root::sync_files_prod_locks`).
+    pub fn set_prod_lock(&mut self, lock: Option<ProdLockInfo>, cx: &mut Context<Self>) {
+        if self.prod_lock != lock {
+            self.prod_lock = lock;
+            cx.notify();
+        }
+    }
+
     fn delete_prompt(&mut self, cx: &mut Context<Self>) {
         self.properties_seq = self.properties_seq.wrapping_add(1);
         // What the user is shown is what is deleted: the names with the kind they have now.
@@ -2894,14 +2911,33 @@ impl FilesView {
         }
         let this = cx.weak_entity();
         let folder = self.here();
-        let spec = ConfirmSpec {
-            title: format!("Delete {n} item{}?", plural(n as u64)),
-            message: format!(
-                "Delete {n} item{} from {} on {}? This cannot be undone. Folders are deleted with everything inside them.",
+        let prod_locked = self.prod_lock.is_some();
+        let title = if prod_locked {
+            format!("PROD LOCK: Delete {n} item{}?", plural(n as u64))
+        } else {
+            format!("Delete {n} item{}?", plural(n as u64))
+        };
+        let host = crate::ui::display::display_text(&self.host, 80);
+        let message = if prod_locked {
+            format!(
+                "Production host — delete {n} item{} from {} on {host}? This cannot be undone. Folders are deleted with everything inside them.",
                 plural(n as u64),
                 path_text(folder.dir.as_bytes()),
-                crate::ui::display::display_text(&self.host, 80)
-            ),
+            )
+        } else {
+            format!(
+                "Delete {n} item{} from {} on {host}? This cannot be undone. Folders are deleted with everything inside them.",
+                plural(n as u64),
+                path_text(folder.dir.as_bytes()),
+            )
+        };
+        let require_phrase = prod_locked.then(|| crate::app::ConfirmPhrase {
+            prompt: "Type DELETE to confirm deleting from Production:".into(),
+            expected: "DELETE".into(),
+        });
+        let spec = ConfirmSpec {
+            title,
+            message,
             confirm_label: format!("Delete {n}"),
             danger: true,
             starts_on_confirm: false,
@@ -2909,9 +2945,10 @@ impl FilesView {
             quiet_period: false,
             alt: None,
             details,
+            require_phrase,
             then: Rc::new(move |_w, cx| {
                 let (items, folder) = (items.clone(), folder.clone());
-                let _ = this.update(cx, |v, cx| v.start_delete(folder, items, cx));
+                let _ = this.update(cx, |v, cx| v.start_delete(folder, items, prod_locked, cx));
             }),
         };
         cx.emit(FilesEvent::App(AppRequest::Open(DialogKind::Confirm(spec))));
@@ -2922,8 +2959,17 @@ impl FilesView {
         &mut self,
         folder: OpFolder,
         items: Vec<(Vec<u8>, FileType)>,
+        confirmed_for_prod: bool,
         cx: &mut Context<Self>,
     ) {
+        if dialogs::prod_lock_mid_dialog_aborted(confirmed_for_prod, self.prod_lock.is_some()) {
+            self.toast(
+                ToastLevel::Warning,
+                "Production lock became active; retry the action.".into(),
+                cx,
+            );
+            return;
+        }
         let Some(client) = self.slot.get() else {
             self.toast(ToastLevel::Warning, "Not connected.".into(), cx);
             return;
@@ -3147,6 +3193,7 @@ impl FilesView {
                 quiet_period: false,
                 alt: None,
                 details: menu::detail_lines(details),
+                require_phrase: None,
                 then: Rc::new(|_w, _cx| {}),
             },
         ))));
@@ -3260,7 +3307,9 @@ impl FilesView {
         }
         self.last_dir = Some(local_root.clone());
         self.close_compare_dialog(cx);
-        let dialog = cx.new(|cx| compare::CompareDialog::new(local_root, remote_root, client, cx));
+        let prod_lock = self.prod_lock.is_some();
+        let dialog = cx
+            .new(|cx| compare::CompareDialog::new(local_root, remote_root, client, prod_lock, cx));
         let sub = cx.subscribe(&dialog, move |this, d, ev: &compare::CompareEvent, cx| {
             let eid = d.entity_id();
             this.compare_dialog = None;
@@ -3269,12 +3318,14 @@ impl FilesView {
                 local_root,
                 remote_root,
                 actions,
+                remote_overwrites,
             } = ev
             {
                 this.apply_compare_sync(
                     local_root.clone(),
                     remote_root.clone(),
                     actions.clone(),
+                    *remote_overwrites,
                     cx,
                 );
             }
@@ -3344,6 +3395,112 @@ impl FilesView {
     }
 
     fn apply_compare_sync(
+        &mut self,
+        local_root: PathBuf,
+        remote_root: RemotePath,
+        actions: Vec<PlannedAction>,
+        remote_overwrites: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if actions.is_empty() {
+            return;
+        }
+        if self.link != Link::Up {
+            self.toast(
+                ToastLevel::Warning,
+                "The connection is down, so sync was not started.".into(),
+                cx,
+            );
+            return;
+        }
+        if self.sync_ops.is_some() {
+            self.toast(
+                ToastLevel::Warning,
+                "A directory sync is already finishing its folder or delete operations. Wait for it to finish before starting another.".into(),
+                cx,
+            );
+            return;
+        }
+        let remote_uploads = actions.iter().filter(|a| a.op == SyncOp::Upload).count();
+        let remote_deletes = actions
+            .iter()
+            .filter(|a| a.op == SyncOp::DeleteRemote)
+            .count();
+        if self.prod_lock.is_some() && (remote_uploads > 0 || remote_deletes > 0) {
+            let mut summary_parts = Vec::new();
+            if remote_uploads > 0 {
+                summary_parts.push(format!(
+                    "{remote_uploads} upload{}",
+                    plural(remote_uploads as u64)
+                ));
+            }
+            if remote_overwrites > 0 {
+                summary_parts.push(format!(
+                    "{remote_overwrites} overwrite{}",
+                    plural(remote_overwrites as u64)
+                ));
+            }
+            if remote_deletes > 0 {
+                summary_parts.push(format!(
+                    "{remote_deletes} remote delete{}",
+                    plural(remote_deletes as u64)
+                ));
+            }
+            let mut details: Vec<crate::binding_trust::DetailLine> = actions
+                .iter()
+                .filter(|a| matches!(a.op, SyncOp::Upload | SyncOp::DeleteRemote))
+                .take(8)
+                .map(|a| crate::binding_trust::DetailLine {
+                    label: match a.op {
+                        SyncOp::DeleteRemote => "Delete remote".into(),
+                        SyncOp::Upload => "Upload".into(),
+                        _ => String::new(),
+                    },
+                    text: safe_text(a.rel_path.as_bytes()),
+                    danger: a.op == SyncOp::DeleteRemote,
+                })
+                .collect();
+            let total_remote = remote_uploads + remote_deletes;
+            if total_remote > 8 {
+                details.push(crate::binding_trust::DetailLine {
+                    label: String::new(),
+                    text: format!("and {} more remote item(s)", total_remote - 8),
+                    danger: false,
+                });
+            }
+            let require_phrase = (remote_deletes > 0).then(|| crate::app::ConfirmPhrase {
+                prompt: "Type DELETE to confirm deleting from Production:".into(),
+                expected: "DELETE".into(),
+            });
+            let host = crate::ui::display::display_text(&self.host, 80);
+            let this = cx.weak_entity();
+            let spec = ConfirmSpec {
+                title: "PROD LOCK: Apply remote sync changes?".into(),
+                message: format!(
+                    "Production host {host} — this sync will apply {} under {}.",
+                    summary_parts.join(", "),
+                    path_text(remote_root.as_bytes()),
+                ),
+                confirm_label: "Apply sync".into(),
+                danger: true,
+                starts_on_confirm: false,
+                unattended: false,
+                quiet_period: false,
+                alt: None,
+                details,
+                require_phrase,
+                then: Rc::new(move |_w, cx| {
+                    let (lr, rr, acts) = (local_root.clone(), remote_root.clone(), actions.clone());
+                    let _ = this.update(cx, |v, cx| v.execute_compare_sync(lr, rr, acts, cx));
+                }),
+            };
+            cx.emit(FilesEvent::App(AppRequest::Open(DialogKind::Confirm(spec))));
+            return;
+        }
+        self.execute_compare_sync(local_root, remote_root, actions, cx);
+    }
+
+    fn execute_compare_sync(
         &mut self,
         local_root: PathBuf,
         remote_root: RemotePath,
@@ -3647,10 +3804,10 @@ impl FilesView {
             self.toast(ToastLevel::Warning, "Not connected.".into(), cx);
             return;
         }
-        let Some(client) = self.slot.get() else {
+        if self.slot.get().is_none() {
             self.toast(ToastLevel::Warning, "Not connected.".into(), cx);
             return;
-        };
+        }
         let Some(e) = self
             .sel
             .target_row(&self.listing, target)
@@ -3700,8 +3857,75 @@ impl FilesView {
             );
             return;
         }
-        let (id, epoch, local_path, cancel) = match self.edits.begin_download(&remote_path, &e.raw)
-        {
+        if self.prod_lock.is_some() {
+            let this = cx.weak_entity();
+            let raw = e.raw.to_vec();
+            let host = crate::ui::display::display_text(&self.host, 80);
+            let spec = ConfirmSpec {
+                title: "PROD LOCK: Edit remote Production file?".into(),
+                message: format!(
+                    "Saving changes to \"{display_name}\" in your local editor will overwrite the remote file on Production host {host}."
+                ),
+                confirm_label: "Edit on Production".into(),
+                danger: true,
+                starts_on_confirm: false,
+                unattended: false,
+                quiet_period: false,
+                alt: None,
+                details: vec![crate::binding_trust::DetailLine {
+                    label: "Remote file".into(),
+                    text: path_text(remote_path.as_bytes()),
+                    danger: true,
+                }],
+                require_phrase: None,
+                then: Rc::new(move |_w, cx| {
+                    let (rp, raw, dn) = (remote_path.clone(), raw.clone(), display_name.clone());
+                    let _ = this.update(cx, |v, cx| v.begin_edit_download(rp, raw, dn, true, cx));
+                }),
+            };
+            cx.emit(FilesEvent::App(AppRequest::Open(DialogKind::Confirm(spec))));
+            return;
+        }
+        let raw = e.raw.to_vec();
+        self.begin_edit_download(remote_path, raw, display_name, false, cx);
+    }
+
+    fn begin_edit_download(
+        &mut self,
+        remote_path: RemotePath,
+        raw: Vec<u8>,
+        display_name: String,
+        confirmed_for_prod: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if dialogs::prod_lock_mid_dialog_aborted(confirmed_for_prod, self.prod_lock.is_some()) {
+            self.toast(
+                ToastLevel::Warning,
+                "Production lock became active; retry the action.".into(),
+                cx,
+            );
+            return;
+        }
+        if self.private {
+            self.toast(
+                ToastLevel::Warning,
+                "Editing writes a temporary copy to disk and is disabled in Private tabs.".into(),
+                cx,
+            );
+            return;
+        }
+        if self.link != Link::Up {
+            self.toast(ToastLevel::Warning, "Not connected.".into(), cx);
+            return;
+        }
+        let Some(client) = self.slot.get() else {
+            self.toast(ToastLevel::Warning, "Not connected.".into(), cx);
+            return;
+        };
+        if self.edits.is_pending(&remote_path) || self.edits.find_by_path(&remote_path).is_some() {
+            return;
+        }
+        let (id, epoch, local_path, cancel) = match self.edits.begin_download(&remote_path, &raw) {
             Ok(v) => v,
             Err(why) => {
                 self.toast(ToastLevel::Warning, why.into(), cx);
@@ -4613,6 +4837,7 @@ impl FilesView {
                 quiet_period: false,
                 alt: None,
                 details: Vec::new(),
+                require_phrase: None,
                 then: Rc::new(move |_w, cx| {
                     let (from, merge) = (from.clone(), merge.clone());
                     let _ =
@@ -5039,7 +5264,18 @@ impl FilesView {
                     return;
                 }
                 let batch = self.batch_of.get(id).copied();
-                if let Some(d) = batch.and_then(|b| self.answers.get(b, *attempt)) {
+                let is_upload = self
+                    .board
+                    .row(*id)
+                    .is_some_and(|r| r.direction == Direction::Upload);
+                let cached = batch
+                    .and_then(|b| self.answers.get(b, *attempt))
+                    .filter(|d| {
+                        !(self.prod_lock.is_some()
+                            && is_upload
+                            && d.action == nekoterm_core::ssh::sftp::ConflictAction::Overwrite)
+                    });
+                if let Some(d) = cached {
                     request.answer(d);
                 } else {
                     self.conflicts.push(Pending {
@@ -5246,7 +5482,18 @@ impl FilesView {
         let mut live = Vec::new();
         for (id, attempt, request) in self.queue.pending_conflicts() {
             let batch = self.batch_of.get(&id).copied();
-            if let Some(d) = batch.and_then(|b| self.answers.get(b, attempt)) {
+            let is_upload = self
+                .board
+                .row(id)
+                .is_some_and(|r| r.direction == Direction::Upload);
+            let cached = batch
+                .and_then(|b| self.answers.get(b, attempt))
+                .filter(|d| {
+                    !(self.prod_lock.is_some()
+                        && is_upload
+                        && d.action == nekoterm_core::ssh::sftp::ConflictAction::Overwrite)
+                });
+            if let Some(d) = cached {
                 request.answer(d);
             } else {
                 live.push(Pending {
@@ -5311,7 +5558,12 @@ impl FilesView {
             .row(p.transfer)
             .map(|r| format!("{} {}", r.direction.arrow(), r.name))
             .unwrap_or_default();
-        let dialog = cx.new(|cx| ConflictDialog::new(conflict, of, more, cx));
+        let is_upload = self
+            .board
+            .row(p.transfer)
+            .is_some_and(|r| r.direction == Direction::Upload);
+        let prod_lock = self.prod_lock.is_some() && is_upload;
+        let dialog = cx.new(|cx| ConflictDialog::new(conflict, of, more, prod_lock, cx));
         let sub = cx.subscribe(&dialog, |this, _d, choice: &ConflictChoice, cx| {
             this.conflict_chosen(*choice, cx)
         });
@@ -5350,20 +5602,51 @@ impl FilesView {
         let Some(request_id) = self.conflicts.shown() else {
             return;
         };
-        let decision = ConflictDecision {
-            action: choice.action,
-            apply_to_all: choice.for_batch,
-        };
+        let dialog_prod_locked = self
+            .conflict_dialog
+            .as_ref()
+            .is_some_and(|(d, _)| d.read(cx).is_prod_locked());
         if let Some(p) = self
             .conflicts
             .clone_shown()
             .filter(|p| p.request_id == request_id)
         {
-            p.request.answer(decision);
-            if choice.for_batch
-                && choice.action != nekoterm_core::ssh::sftp::ConflictAction::Cancel
-                && let Some(b) = self.batch_of.get(&p.transfer).copied()
+            let is_upload = self
+                .board
+                .row(p.transfer)
+                .is_some_and(|r| r.direction == Direction::Upload);
+            if is_upload
+                && choice.action == nekoterm_core::ssh::sftp::ConflictAction::Overwrite
+                && dialogs::prod_lock_mid_dialog_aborted(
+                    dialog_prod_locked,
+                    self.prod_lock.is_some(),
+                )
             {
+                p.request.answer(ConflictDecision {
+                    action: nekoterm_core::ssh::sftp::ConflictAction::Skip,
+                    apply_to_all: false,
+                });
+                self.toast(
+                    ToastLevel::Warning,
+                    "Production lock became active; retry the action.".into(),
+                    cx,
+                );
+                self.conflicts.closed(request_id);
+                self.close_conflict_dialog(cx);
+                self.show_next_conflict(cx);
+                return;
+            }
+            let decision = ConflictDecision {
+                action: choice.action,
+                apply_to_all: choice.for_batch,
+            };
+            p.request.answer(decision);
+            let allow_batch_remember = choice.for_batch
+                && choice.action != nekoterm_core::ssh::sftp::ConflictAction::Cancel
+                && !(self.prod_lock.is_some()
+                    && is_upload
+                    && choice.action == nekoterm_core::ssh::sftp::ConflictAction::Overwrite);
+            if allow_batch_remember && let Some(b) = self.batch_of.get(&p.transfer).copied() {
                 // Kept for this attempt only: see `BatchAnswers`.
                 let attempt = p.attempt;
                 self.answers.remember(b, attempt, decision);
@@ -6150,7 +6433,7 @@ impl Render for FilesView {
             bar.into_any_element()
         };
 
-        let nav = div()
+        let mut nav = div()
             .flex()
             .flex_wrap()
             .flex_row()
@@ -6158,7 +6441,23 @@ impl Render for FilesView {
             .gap(px(4.0))
             .px(px(6.0))
             .py(px(4.0))
-            .flex_none()
+            .flex_none();
+        if self.prod_lock.is_some() {
+            nav = nav.child(
+                div()
+                    .id("files-prod-lock-badge")
+                    .tooltip(crate::ui::tooltip::tooltip(
+                        "Prod Shield SFTP lock is active on this Production host",
+                        p,
+                    ))
+                    .child(crate::ui::widgets::badge(
+                        "PROD LOCK",
+                        p.danger,
+                        p.accent_text,
+                    )),
+            );
+        }
+        let nav = nav
             .child(self.small_button(
                 "files-up",
                 "Up",
@@ -6495,6 +6794,33 @@ impl Render for FilesView {
             // Docked: one path line; the buttons are the panel's shared toolbar.
             Some(head) => {
                 let mut v = view.overflow_hidden().child(head);
+                if self.prod_lock.is_some() {
+                    v = v.child(
+                        div()
+                            .id("files-dock-prod-lock")
+                            .flex_none()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .border_b_1()
+                            .border_color(hsla(p.danger))
+                            .bg(hsla(p.panel))
+                            .child(crate::ui::widgets::badge(
+                                "PROD LOCK",
+                                p.danger,
+                                p.accent_text,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(hsla(p.danger))
+                                    .child("Production host"),
+                            ),
+                    );
+                }
                 if let Some(strip) = pin_strip {
                     v = v.child(strip);
                 }

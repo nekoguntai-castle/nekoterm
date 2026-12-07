@@ -50,6 +50,7 @@ impl CompareRow {
 pub struct SyncSummary {
     pub uploads: usize,
     pub upload_bytes: u64,
+    pub remote_overwrites: usize,
     pub downloads: usize,
     pub download_bytes: u64,
     pub deletes_remote: usize,
@@ -281,6 +282,9 @@ impl CompareState {
                 SyncOp::Upload => {
                     s.uploads += 1;
                     s.upload_bytes = s.upload_bytes.saturating_add(row.action.bytes);
+                    if !row.action.is_dir && row.entry.remote.is_some() {
+                        s.remote_overwrites += 1;
+                    }
                 }
                 SyncOp::Download => {
                     s.downloads += 1;
@@ -417,6 +421,7 @@ pub enum CompareEvent {
         local_root: PathBuf,
         remote_root: RemotePath,
         actions: Vec<PlannedAction>,
+        remote_overwrites: usize,
     },
     Close,
 }
@@ -427,6 +432,7 @@ pub struct CompareDialog {
     local_root: PathBuf,
     remote_root: RemotePath,
     client: SftpClient,
+    prod_lock: bool,
     state: CompareState,
     cancel: Option<CancellationToken>,
     scan_task: Option<tokio::task::JoinHandle<()>>,
@@ -458,6 +464,7 @@ impl CompareDialog {
         local_root: PathBuf,
         remote_root: RemotePath,
         client: SftpClient,
+        prod_lock: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let (tx, mut rx) = mpsc::unbounded::<ScanMsg>();
@@ -482,6 +489,7 @@ impl CompareDialog {
             local_root,
             remote_root,
             client,
+            prod_lock,
             state: CompareState::new(),
             cancel: None,
             scan_task: None,
@@ -552,12 +560,14 @@ impl CompareDialog {
         if actions.is_empty() {
             return;
         }
+        let remote_overwrites = self.state.summary().remote_overwrites;
         self.submitted = true;
         self.cancel_scan();
         cx.emit(CompareEvent::Apply {
             local_root: self.local_root.clone(),
             remote_root: self.remote_root.clone(),
             actions,
+            remote_overwrites,
         });
     }
 
@@ -1011,7 +1021,23 @@ impl Render for CompareDialog {
             .gap(px(6.0))
             .min_h_0()
             .flex_shrink()
-            .text_color(hsla(p.text))
+            .text_color(hsla(p.text));
+        if self.prod_lock {
+            body = body.child(
+                div()
+                    .flex_none()
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(hsla(p.danger))
+                    .bg(hsla(p.panel))
+                    .text_size(px(12.0))
+                    .text_color(hsla(p.danger))
+                    .child("PROD LOCK: This server is marked Production. Applying remote uploads, overwrites, or deletes will ask for extra confirmation."),
+            );
+        }
+        body = body
             .child(header_paths)
             .child(controls_top)
             .child(controls_opts);
@@ -1401,5 +1427,27 @@ mod tests {
         assert!(st.finish_scan(g2, Ok(make_result())));
         assert!(!st.allow_deletes);
         assert_eq!(st.summary().deletes_remote, 0);
+    }
+
+    #[test]
+    fn summary_counts_remote_overwrites_distinct_from_new_uploads_and_downloads() {
+        let mut st = CompareState::new();
+        let g = st.begin_scan();
+        assert!(st.finish_scan(g, Ok(make_result())));
+
+        // MirrorToRemote: `only_local.txt` is a new upload (remote=None), while `newer_local.txt`
+        // overwrites an existing remote file (remote=Some).
+        st.set_direction(SyncDirection::MirrorToRemote);
+        let s = st.summary();
+        assert_eq!(s.uploads, 2);
+        assert_eq!(s.remote_overwrites, 1);
+        assert_eq!(s.downloads, 0);
+
+        // MirrorToLocal: downloads only, never counts as remote overwrites.
+        st.set_direction(SyncDirection::MirrorToLocal);
+        let s = st.summary();
+        assert_eq!(s.uploads, 0);
+        assert_eq!(s.remote_overwrites, 0);
+        assert!(s.downloads > 0);
     }
 }

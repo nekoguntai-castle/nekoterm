@@ -654,6 +654,7 @@ impl UnlockDialog {
             quiet_period: false,
             alt: None,
             details: Vec::new(),
+            require_phrase: None,
             then,
         })));
     }
@@ -1432,6 +1433,7 @@ impl SecretsManagerDialog {
             quiet_period: false,
             alt: None,
             details: Vec::new(),
+            require_phrase: None,
             then,
         })));
     }

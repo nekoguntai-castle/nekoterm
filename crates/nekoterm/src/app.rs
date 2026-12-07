@@ -341,8 +341,18 @@ pub struct ConfirmSpec {
     /// What will run, one item per line (already neutralised, see `binding_trust::quote`); the
     /// dialog scrolls when they do not fit, nothing is dropped. Empty for a plain question.
     pub details: Vec<crate::binding_trust::DetailLine>,
+    /// Optional confirmation phrase the user must type before the Confirm button enables (used by
+    /// SFTP Prod-Lock for destructive remote deletes).
+    pub require_phrase: Option<ConfirmPhrase>,
     /// Run when the user confirms.
     pub then: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+}
+
+/// An exact confirmation phrase required before a dangerous `ConfirmDialog` can be confirmed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfirmPhrase {
+    pub prompt: String,
+    pub expected: String,
 }
 
 /// The second choice of a [`ConfirmSpec`].
@@ -764,6 +774,10 @@ mod tests {
             crate::osc52::KEY,
             crate::notifications::KEY,
             crate::ligatures::KEY,
+            crate::prod_shield::FIREWALL_KEY,
+            crate::prod_shield::CUSTOM_RULES_KEY,
+            crate::prod_shield::BROADCAST_GUARD_KEY,
+            crate::prod_shield::SFTP_LOCK_KEY,
         ] {
             assert!(found.contains(key), "{key}");
         }

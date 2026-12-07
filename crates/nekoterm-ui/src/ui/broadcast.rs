@@ -351,6 +351,9 @@ pub struct Owner<W> {
     /// Panes of a tab that is being moved between windows: in no window for a moment, so
     /// [`Owner::reconcile`] must not take them for closed.
     in_flight: Vec<PaneId>,
+    /// The user explicitly confirmed mixing Production and non-Production panes in this broadcast
+    /// session. Cleared whenever the broadcast stops or a new broadcast starts.
+    mixed_prod_approved: bool,
 }
 
 impl<W> Default for Owner<W> {
@@ -359,6 +362,7 @@ impl<W> Default for Owner<W> {
             bc: Broadcast::default(),
             origin: None,
             in_flight: Vec::new(),
+            mixed_prod_approved: false,
         }
     }
 }
@@ -372,6 +376,17 @@ impl<W: Copy + PartialEq> Owner<W> {
     /// The window that started it, while it is open.
     pub fn origin(&self) -> Option<W> {
         self.origin
+    }
+
+    /// Whether the current broadcast was explicitly confirmed to mix Production and non-Production
+    /// panes. Always `false` when broadcast is off.
+    pub fn mixed_prod_approved(&self) -> bool {
+        self.bc.is_on() && self.mixed_prod_approved
+    }
+
+    /// Record whether the current broadcast was confirmed as a mixed Production broadcast.
+    pub fn set_mixed_prod_approved(&mut self, approved: bool) {
+        self.mixed_prod_approved = self.bc.is_on() && approved;
     }
 
     /// Name the stop of the running broadcast and clear it. Call only when `bc` is on.
@@ -427,6 +442,7 @@ impl<W: Copy + PartialEq> Owner<W> {
         self.bc = next;
         self.origin = Some(window);
         self.in_flight.clear();
+        self.mixed_prod_approved = false;
         (res, replaced)
     }
 
@@ -434,6 +450,7 @@ impl<W: Copy + PartialEq> Owner<W> {
     pub fn stop(&mut self) -> bool {
         self.origin = None;
         self.in_flight.clear();
+        self.mixed_prod_approved = false;
         self.bc.stop()
     }
 
@@ -1493,5 +1510,34 @@ mod tests {
         // The marks are gone: panes that exist nowhere are closed.
         let s = o.reconcile(Some(B), &p[2..], &p[2..], None).expect("ends");
         assert_eq!(s.why, Ended::TooFew);
+    }
+
+    #[test]
+    fn mixed_prod_approval_clears_on_stop_reconcile_end_and_restart() {
+        let p = ids(3);
+        let mut o = Owner::default();
+        // Cannot arm approval while broadcast is off.
+        o.set_mixed_prod_approved(true);
+        assert!(!o.mixed_prod_approved());
+
+        o.toggle(Scope::Tab, A, 1, &p[..2], &p, &p);
+        o.set_mixed_prod_approved(true);
+        assert!(o.mixed_prod_approved());
+
+        // Switching scope resets approval so the new broadcast must re-confirm if mixed.
+        o.toggle(Scope::All, A, 1, &p[..2], &p, &p);
+        assert!(!o.mixed_prod_approved());
+
+        // Stopping clears approval.
+        o.set_mixed_prod_approved(true);
+        assert!(o.mixed_prod_approved());
+        assert!(o.stop());
+        assert!(!o.mixed_prod_approved());
+
+        // Ending via reconcile clears approval.
+        o.toggle(Scope::Tab, A, 1, &p[..2], &p, &p);
+        o.set_mixed_prod_approved(true);
+        assert!(o.reconcile(Some(A), &p[..1], &p[..1], Some(1)).is_some());
+        assert!(!o.mixed_prod_approved());
     }
 }

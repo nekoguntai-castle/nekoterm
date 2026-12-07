@@ -473,6 +473,7 @@ impl Root {
                 }),
             }),
             details: Vec::new(),
+            require_phrase: None,
             then: Rc::new(move |window, cx| {
                 let j = job.clone();
                 this.update(cx, |root, cx| {
@@ -835,6 +836,7 @@ impl Root {
                     quiet_period: false,
                     alt: None,
                     details: Vec::new(),
+                    require_phrase: None,
                     then: Rc::new(move |window, cx| {
                         let rec = rec.clone();
                         this.update(cx, |r, cx| {
@@ -927,6 +929,7 @@ impl Root {
             quiet_period: false,
             alt: None,
             details: quick_review::detail_rows(&text, enter),
+            require_phrase: None,
             then: Rc::new(move |window, cx| {
                 let (record, text) = (record.clone(), text.clone());
                 this.update(cx, |r, cx| {
@@ -1014,6 +1017,7 @@ impl Root {
                     quiet_period: false,
                     alt: None,
                     details: trust.lines.clone(),
+                    require_phrase: None,
                     then: Rc::new(move |window, cx| {
                         let (rec, id, fp) = (rec.clone(), id.clone(), fp.clone());
                         this.update(cx, |r, cx| {
@@ -1089,6 +1093,7 @@ impl Root {
                     quiet_period: false,
                     alt: None,
                     details: quick_run::detail_lines(&q.text, q.enter),
+                    require_phrase: None,
                     then: Rc::new(move |window, cx| {
                         let (rec, id, content) = (rec.clone(), id.clone(), content.clone());
                         this.update(cx, |r, cx| {
@@ -1170,6 +1175,15 @@ impl Root {
             shown,
             damaged: action.validate().is_err(),
         };
+        let fw_hit = if (enter || facts.has_break)
+            && crate::prod_shield::firewall_enabled(&self.settings)
+            && self.any_pane_is_prod(&go, cx)
+        {
+            let custom = crate::prod_shield::custom_rules(&self.settings);
+            crate::prod_shield::inspect_multiline(&text, &custom)
+        } else {
+            None
+        };
         match quick_run::decide(&facts) {
             Decision::Refuse(r) => {
                 let msg = match r {
@@ -1182,17 +1196,54 @@ impl Root {
                     quick_run::Refusal::AppPrompt => {
                         "Text was not sent: this pane is showing a prompt that needs an answer first."
                     }
+                    quick_run::Refusal::ObserveMode => {
+                        "Text was not sent: this pane is in Observe mode (read-only)."
+                    }
                     quick_run::Refusal::NotAtTerminal => {
                         "Text was not sent: this pane has ended or is not at its terminal yet."
                     }
                 };
                 self.toast(ToastLevel::Info, msg.into(), cx);
             }
-            Decision::Send => self.deliver_send_text(&text, enter, &go, skipped, cx),
+            Decision::Send => match fw_hit {
+                None => self.deliver_send_text(&text, enter, &go, skipped, cx),
+                Some(hit) => {
+                    let fp = content_fingerprint(&text, enter);
+                    let this = cx.entity();
+                    let mut details = vec![binding_trust::DetailLine {
+                        label: "Prod Shield rule".into(),
+                        text: crate::ui::display::display_text(&hit.detail, 200),
+                        danger: true,
+                    }];
+                    details.extend(quick_review::detail_rows(&text, enter));
+                    let spec = app::ConfirmSpec {
+                        title: "PROD SHIELD: Send destructive command to Production?".into(),
+                        message: format!(
+                            "This toolbar action targets a Production pane and matched a destructive command rule ({}). Review the text below before sending.",
+                            crate::ui::display::display_text(&hit.detail, 160)
+                        ),
+                        confirm_label: "Send anyway".into(),
+                        danger: true,
+                        starts_on_confirm: false,
+                        unattended,
+                        quiet_period: false,
+                        alt: None,
+                        details,
+                        require_phrase: None,
+                        then: Rc::new(move |_window, cx| {
+                            let (text, fp, go) = (text.clone(), fp.clone(), go.clone());
+                            this.update(cx, |r, cx| {
+                                r.finish_send_text(text, enter, fp, src, session, go, skipped, cx);
+                            });
+                        }),
+                    };
+                    self.open_dialog(DialogKind::Confirm(spec), window, cx);
+                }
+            },
             Decision::Ask(question) => {
                 let fp = content_fingerprint(&text, enter);
                 let this = cx.entity();
-                let title = if question.panes > 1 {
+                let base_title = if question.panes > 1 {
                     format!("Send text to {} panes?", question.panes)
                 } else {
                     format!(
@@ -1201,18 +1252,45 @@ impl Root {
                         if question.lines == 1 { "" } else { "s" }
                     )
                 };
+                let mut details = Vec::new();
+                let (title, message, confirm_label, starts_on_confirm) = if let Some(hit) = fw_hit {
+                    details.push(binding_trust::DetailLine {
+                        label: "Prod Shield rule".into(),
+                        text: crate::ui::display::display_text(&hit.detail, 200),
+                        danger: true,
+                    });
+                    (
+                        format!("PROD SHIELD: {base_title}"),
+                        format!(
+                            "Destructive command detected on a Production pane ({}). {}",
+                            crate::ui::display::display_text(&hit.detail, 160),
+                            quick_run::question_message(&question)
+                        ),
+                        "Send anyway".into(),
+                        false,
+                    )
+                } else {
+                    (
+                        base_title,
+                        quick_run::question_message(&question),
+                        "Send".into(),
+                        // The user's own text: Enter sends, unless the question came up without them
+                        // (a shortcut run), where typing underneath could reach it.
+                        !unattended,
+                    )
+                };
+                details.extend(quick_review::detail_rows(&text, enter));
                 let spec = app::ConfirmSpec {
                     title,
-                    message: quick_run::question_message(&question),
-                    confirm_label: "Send".into(),
+                    message,
+                    confirm_label,
                     danger: true,
-                    // The user's own text: Enter sends, unless the question came up without them
-                    // (a shortcut run), where typing underneath could reach it.
-                    starts_on_confirm: !unattended,
+                    starts_on_confirm,
                     unattended,
                     quiet_period: false,
                     alt: None,
-                    details: quick_review::detail_rows(&text, enter),
+                    details,
+                    require_phrase: None,
                     then: Rc::new(move |_window, cx| {
                         let (text, fp, go) = (text.clone(), fp.clone(), go.clone());
                         this.update(cx, |r, cx| {

@@ -67,7 +67,8 @@ pub fn group_of(a: &Action) -> Group {
         | Action::Arrange { .. }
         | Action::SnapPane { .. }
         | Action::ToggleBroadcast { .. }
-        | Action::StopBroadcast => Group::Panes,
+        | Action::StopBroadcast
+        | Action::ToggleObserveMode => Group::Panes,
         Action::ChangeFontSize { .. }
         | Action::PreviousPrompt
         | Action::NextPrompt

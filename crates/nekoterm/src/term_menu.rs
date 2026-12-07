@@ -103,6 +103,10 @@ pub struct MenuState {
     pub has_block: bool,
     /// Asciinema `.cast` recording is active in this pane.
     pub recording: bool,
+    /// Observe mode (read-only pane lock) is active on this pane.
+    pub observe: bool,
+    /// This pane is opted out of broadcast typing.
+    pub broadcast_opt_out: bool,
     /// The chords shown next to the pane entries (the user's own bindings).
     pub keys: PaneKeys,
 }
@@ -120,6 +124,7 @@ pub struct PaneKeys {
     pub last_output: Option<String>,
     pub previous_prompt: Option<String>,
     pub next_prompt: Option<String>,
+    pub observe: Option<String>,
 }
 
 impl PaneKeys {
@@ -137,6 +142,7 @@ impl PaneKeys {
             last_output: keymap.label(&Action::CopyLastOutput),
             previous_prompt: keymap.label(&Action::PreviousPrompt),
             next_prompt: keymap.label(&Action::NextPrompt),
+            observe: keymap.label(&Action::ToggleObserveMode),
         }
     }
 }
@@ -166,6 +172,8 @@ pub enum Cmd {
     NextPrompt,
     ToggleAsciinemaRecord,
     ExportAsciinema,
+    ToggleObserve,
+    ToggleBroadcastOptOut,
 }
 
 const IDS: &[(&str, Cmd)] = &[
@@ -191,6 +199,8 @@ const IDS: &[(&str, Cmd)] = &[
     ("next_prompt", Cmd::NextPrompt),
     ("toggle_asciinema_record", Cmd::ToggleAsciinemaRecord),
     ("export_asciinema", Cmd::ExportAsciinema),
+    ("toggle_observe", Cmd::ToggleObserve),
+    ("toggle_broadcast_opt_out", Cmd::ToggleBroadcastOptOut),
 ];
 
 pub fn cmd_of(id: &str) -> Option<Cmd> {
@@ -327,6 +337,22 @@ pub fn items(st: &MenuState) -> Vec<MenuItem> {
             "export_asciinema",
             "Export recording (.cast)...",
         ));
+        let obs_label = if st.observe {
+            "Turn off observe mode (read-only)"
+        } else {
+            "Observe mode (read-only)"
+        };
+        let mut obs = MenuItem::new("toggle_observe", obs_label).separator();
+        if let Some(k) = &st.keys.observe {
+            obs = obs.shortcut(k.clone());
+        }
+        v.push(obs);
+        let bcast_label = if st.broadcast_opt_out {
+            "Include in broadcast"
+        } else {
+            "Exclude from broadcast"
+        };
+        v.push(MenuItem::new("toggle_broadcast_opt_out", bcast_label));
         let (label, key) = if several {
             ("Close pane", st.keys.close_pane.as_ref())
         } else {
@@ -758,6 +784,8 @@ mod tests {
             floating: false,
             has_block: false,
             recording: false,
+            observe: false,
+            broadcast_opt_out: false,
             keys: PaneKeys::default(),
         }
     }
@@ -842,6 +870,8 @@ mod tests {
                 "next_prompt",
                 "toggle_asciinema_record",
                 "export_asciinema",
+                "toggle_observe",
+                "toggle_broadcast_opt_out",
                 "close_pane"
             ]
         );
@@ -861,6 +891,8 @@ mod tests {
                 "next_prompt",
                 "toggle_asciinema_record",
                 "export_asciinema",
+                "toggle_observe",
+                "toggle_broadcast_opt_out",
                 "close_pane"
             ]
         );
@@ -1451,5 +1483,34 @@ mod tests {
             let bad_rows = [MockRow::osc8("click", 0..=4, bad, false)];
             assert_eq!(link_at(&bad_rows, 0, 1), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn observe_and_broadcast_opt_out_menu_entries_reflect_pane_state() {
+        let mut s = st(None, None, false);
+        assert_eq!(
+            entry(&s, "toggle_observe").map(|i| i.label),
+            Some("Observe mode (read-only)".into())
+        );
+        assert_eq!(
+            entry(&s, "toggle_broadcast_opt_out").map(|i| i.label),
+            Some("Exclude from broadcast".into())
+        );
+        assert_eq!(cmd_of("toggle_observe"), Some(Cmd::ToggleObserve));
+        assert_eq!(
+            cmd_of("toggle_broadcast_opt_out"),
+            Some(Cmd::ToggleBroadcastOptOut)
+        );
+
+        s.observe = true;
+        s.broadcast_opt_out = true;
+        assert_eq!(
+            entry(&s, "toggle_observe").map(|i| i.label),
+            Some("Turn off observe mode (read-only)".into())
+        );
+        assert_eq!(
+            entry(&s, "toggle_broadcast_opt_out").map(|i| i.label),
+            Some("Include in broadcast".into())
+        );
     }
 }
