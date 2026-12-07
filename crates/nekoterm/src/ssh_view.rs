@@ -1008,6 +1008,9 @@ pub struct SshView {
     /// The road the browser's current session took; a reconnect over another road does not
     /// carry the browser (and its queue) over. See `route_identity`.
     files_route: Option<crate::route_identity::RouteIdentity>,
+    /// GPU preview textures retired from a dropped `FilesView` when no `Window` was available,
+    /// drained via `window.drop_image` on the next `SshView::render`.
+    retired_files_images: Vec<Arc<gpui::RenderImage>>,
     /// The window hosting this pane, as told by the root (see `set_host_window`).
     host_window: Option<gpui::WindowId>,
     /// Confirmed terminal-drop uploads waiting for this Files-mode view's SFTP session to attach.
@@ -1658,6 +1661,7 @@ impl SshView {
             files_mode: false,
             files: None,
             files_route: None,
+            retired_files_images: Vec::new(),
             host_window: None,
             pending_drop_uploads: Vec::new(),
             _files_sub: None,
@@ -1745,6 +1749,7 @@ impl SshView {
             files_mode,
             files: None,
             files_route: None,
+            retired_files_images: Vec::new(),
             host_window: None,
             pending_drop_uploads: Vec::new(),
             _files_sub: None,
@@ -1824,6 +1829,7 @@ impl SshView {
             files_mode: false,
             files: None,
             files_route: None,
+            retired_files_images: Vec::new(),
             host_window: None,
             pending_drop_uploads: Vec::new(),
             _files_sub: None,
@@ -1951,6 +1957,7 @@ impl SshView {
             files_mode: true,
             files: Some((dest, files_view)),
             files_route: None,
+            retired_files_images: Vec::new(),
             host_window: None,
             pending_drop_uploads: Vec::new(),
             _files_sub: None,
@@ -2076,6 +2083,7 @@ impl SshView {
             files_mode: false,
             files: None,
             files_route: None,
+            retired_files_images: Vec::new(),
             host_window: None,
             pending_drop_uploads: Vec::new(),
             _files_sub: None,
@@ -2939,6 +2947,13 @@ impl SshView {
         }
     }
 
+    /// Drain any GPU preview textures collected from a previously dropped `FilesView`.
+    pub fn drop_retired_files_images(&mut self, window: &mut Window) {
+        for img in self.retired_files_images.drain(..) {
+            let _ = window.drop_image(img);
+        }
+    }
+
     pub fn files_view(&self) -> Option<Entity<crate::files::FilesView>> {
         self.files.as_ref().map(|(_, f)| f.clone())
     }
@@ -3152,6 +3167,7 @@ impl SshView {
                 // Target changed (e.g. "Edit and retry" or bookmark retarget): drop the old
                 // browser so its Slot and TransferQueue can never upload to or delete on the new host.
                 dropped_files_pending = f.read(cx).has_pending_uploads();
+                f.update(cx, |f, _| f.drop_gpu_images(window));
                 self.files = None;
                 self._files_sub = None;
             } else {
@@ -4383,7 +4399,10 @@ impl SshView {
     ) -> bool {
         let target = self.current_target();
         if self.files.as_ref().is_some_and(|(dest, _)| *dest != target) {
-            self.files = None;
+            if let Some((_, f)) = self.files.take() {
+                let imgs = f.update(cx, |f, _| f.take_gpu_images());
+                self.retired_files_images.extend(imgs);
+            }
             self._files_sub = None;
         }
         // The same target over another road (a different jump chain, proxy or host key) is not
@@ -4408,6 +4427,8 @@ impl SshView {
             if change.any() {
                 let had_work =
                     f.read(cx).has_unfinished_work() || !self.pending_drop_uploads.is_empty();
+                let imgs = f.update(cx, |f, _| f.take_gpu_images());
+                self.retired_files_images.extend(imgs);
                 self.files = None;
                 self._files_sub = None;
                 self.pending_drop_uploads.clear();
@@ -5791,6 +5812,9 @@ fn shared_id(i: usize) -> gpui::SharedString {
 
 impl Render for SshView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        for img in self.retired_files_images.drain(..) {
+            let _ = window.drop_image(img);
+        }
         // The status of the keychain may have changed since the question was asked: it drops or
         // gains its line here, and the fit rule and the box read the same value.
         if let Some(p) = self.prompt.as_mut() {

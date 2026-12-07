@@ -544,29 +544,34 @@ fn sanitize_line(raw: &str) -> (String, usize, Vec<Range<usize>>) {
     let mut out_chars = 0usize;
     let mut extra_chars = 0usize;
     let mut replaced = 0usize;
+    let mut capped = false;
     let mut sanitized_ranges = Vec::new();
 
     for ch in raw.chars() {
+        if capped {
+            extra_chars += 1;
+            continue;
+        }
         if ch == '\t' {
-            for _ in 0..4 {
-                if out_chars < MAX_LINE_CHARS {
-                    out.push(' ');
-                    out_chars += 1;
-                } else {
-                    extra_chars += 1;
-                }
+            if out_chars + 4 <= MAX_LINE_CHARS {
+                out.push_str("    ");
+                out_chars += 4;
+            } else {
+                capped = true;
+                extra_chars += 1;
             }
             continue;
         }
         if let Some(tok) = invisible_or_control_token(ch) {
-            replaced += 1;
             let tok_len = tok.chars().count();
             if out_chars + tok_len <= MAX_LINE_CHARS {
+                replaced += 1;
                 let start = out.len();
                 out.push_str(&tok);
                 sanitized_ranges.push(start..out.len());
                 out_chars += tok_len;
             } else {
+                capped = true;
                 extra_chars += 1;
             }
             continue;
@@ -575,6 +580,7 @@ fn sanitize_line(raw: &str) -> (String, usize, Vec<Range<usize>>) {
             out.push(ch);
             out_chars += 1;
         } else {
+            capped = true;
             extra_chars += 1;
         }
     }
@@ -627,45 +633,57 @@ fn merge_sanitized_spans(spans: &mut Vec<TokenSpan>, sanitized: &[Range<usize>])
     }
     let mut out = Vec::with_capacity(spans.len() + sanitized.len());
     let mut si = 0usize;
-    for sp in spans.drain(..) {
-        let mut cur_start = sp.range.start;
-        let cur_end = sp.range.end;
-        while si < sanitized.len() && sanitized[si].end <= cur_start {
+    let mut emitted_end = 0usize;
+
+    let push_checked = |out: &mut Vec<TokenSpan>,
+                        emitted_end: &mut usize,
+                        range: Range<usize>,
+                        kind: TokenKind| {
+        let start = range.start.max(*emitted_end);
+        if start < range.end {
             out.push(TokenSpan {
-                range: sanitized[si].clone(),
-                kind: TokenKind::Sanitized,
+                range: start..range.end,
+                kind,
             });
+            *emitted_end = range.end;
+        }
+    };
+
+    for sp in spans.drain(..) {
+        let mut cur_start = sp.range.start.max(emitted_end);
+        let cur_end = sp.range.end;
+        if cur_start >= cur_end {
+            continue;
+        }
+        while si < sanitized.len() && sanitized[si].end <= cur_start {
+            push_checked(
+                &mut out,
+                &mut emitted_end,
+                sanitized[si].clone(),
+                TokenKind::Sanitized,
+            );
             si += 1;
         }
-        let mut j = si;
-        while j < sanitized.len() && sanitized[j].start < cur_end {
-            let sr = &sanitized[j];
+        while si < sanitized.len() && sanitized[si].start < cur_end {
+            let sr = &sanitized[si];
             if sr.start > cur_start {
-                out.push(TokenSpan {
-                    range: cur_start..sr.start,
-                    kind: sp.kind,
-                });
+                push_checked(&mut out, &mut emitted_end, cur_start..sr.start, sp.kind);
             }
-            out.push(TokenSpan {
-                range: sr.clone(),
-                kind: TokenKind::Sanitized,
-            });
-            cur_start = sr.end.max(cur_start);
-            j += 1;
-            si = j;
+            push_checked(&mut out, &mut emitted_end, sr.clone(), TokenKind::Sanitized);
+            cur_start = emitted_end;
+            si += 1;
         }
         if cur_start < cur_end {
-            out.push(TokenSpan {
-                range: cur_start..cur_end,
-                kind: sp.kind,
-            });
+            push_checked(&mut out, &mut emitted_end, cur_start..cur_end, sp.kind);
         }
     }
     while si < sanitized.len() {
-        out.push(TokenSpan {
-            range: sanitized[si].clone(),
-            kind: TokenKind::Sanitized,
-        });
+        push_checked(
+            &mut out,
+            &mut emitted_end,
+            sanitized[si].clone(),
+            TokenKind::Sanitized,
+        );
         si += 1;
     }
     *spans = out;
@@ -1536,5 +1554,63 @@ mod tests {
                 "expected at least one highlight span for {name}"
             );
         }
+    }
+
+    #[test]
+    fn sanitized_tokens_never_produce_overlapping_spans_in_any_language() {
+        let all_langs = [
+            SyntaxLang::Plain,
+            SyntaxLang::Json,
+            SyntaxLang::Toml,
+            SyntaxLang::Yaml,
+            SyntaxLang::Shell,
+            SyntaxLang::Ini,
+            SyntaxLang::Rust,
+            SyntaxLang::Python,
+            SyntaxLang::JsTs,
+            SyntaxLang::Go,
+            SyntaxLang::C,
+            SyntaxLang::Markdown,
+            SyntaxLang::Log,
+            SyntaxLang::Dockerfile,
+            SyntaxLang::Makefile,
+        ];
+        let inputs = [
+            "\u{202E}\u{200B}\u{0085}\x1b",
+            "x = \"\u{202E}123\u{200B}456\u{0085}\x1b\" # \u{202E}end",
+            "2026-12-07T00:00:00Z \u{202E}ERROR\u{200B} \x1b[31m",
+            "{\"k\u{202E}\": \u{200B}123, \"v\": \"\x1b\"}",
+        ];
+        for lang in all_langs {
+            for input in inputs {
+                let doc = build_text_document(input, lang);
+                assert_valid_spans(&doc);
+            }
+        }
+    }
+
+    #[test]
+    fn sanitize_line_caps_at_first_overflowing_control_char_without_emitting_trailing_chars() {
+        let mut raw = "a".repeat(MAX_LINE_CHARS - 2);
+        raw.push('\x1b');
+        raw.push_str("XY");
+        let doc = build_text_document(&raw, SyntaxLang::Plain);
+        assert_eq!(doc.lines.len(), 1);
+        assert_eq!(
+            doc.sanitized_chars, 0,
+            "capped control char must not increment sanitized_chars"
+        );
+        let text = &doc.lines[0].text;
+        assert!(
+            text.ends_with("… (+3 chars)"),
+            "expected +3 chars suffix, got: {:?}",
+            &text[text.len().saturating_sub(32)..]
+        );
+        assert!(
+            !text.contains("XY"),
+            "trailing chars after capped control char must not be emitted"
+        );
+        assert!(!text.contains("⟦ESC⟧"));
+        assert!(!text.contains('\x1b'));
     }
 }

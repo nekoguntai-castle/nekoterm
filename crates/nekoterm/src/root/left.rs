@@ -2478,8 +2478,10 @@ impl Root {
         }
         let preview_shown = crate::files::preview::show_docked_preview_button(remote, panel_w);
         if preview_shown {
-            let preview_tip = if s.preview_open {
+            let preview_tip = if s.preview_will_close {
                 "Close Quick Preview (Space)"
+            } else if s.preview_open {
+                "Preview selected file (Space)"
             } else {
                 "Quick Preview (Space)"
             };
@@ -2576,8 +2578,10 @@ impl Root {
             items.push(
                 MenuItem::new(
                     "bar-preview",
-                    if s.preview_open {
-                        "\u{2713} Quick Preview"
+                    if s.preview_will_close {
+                        "\u{2713} Close Quick Preview"
+                    } else if s.preview_open {
+                        "Preview selected file"
                     } else {
                         "Quick Preview"
                     },
