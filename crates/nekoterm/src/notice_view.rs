@@ -18,8 +18,19 @@ use gpui::{
     ParentElement, Render, ScrollHandle, Styled, Window, div, px,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WelcomeAction {
+    QuickConnect,
+    ImportBookmarks,
+    SettingsAppearance,
+    ShellIntegration,
+    NewLocalTerminal,
+}
+
 pub enum NoticeKind {
     WhatsNew(WhatsNew),
+    /// First-run onboarding tab shown once on a brand-new profile (`welcome.rs`).
+    Welcome,
     /// A session from before the update; Reconnect opens it and closes this tab.
     Reconnect(TabRecord),
     /// A remote session restored from `session-restore.json` or a startup layout; Reconnect
@@ -38,6 +49,7 @@ pub enum NoticeKind {
 pub enum NoticeEvent {
     Reconnect,
     Close,
+    WelcomeAction(WelcomeAction),
 }
 
 pub struct NoticeView {
@@ -59,6 +71,7 @@ impl Focusable for NoticeView {
 pub fn title_of(kind: &NoticeKind) -> String {
     match kind {
         NoticeKind::WhatsNew(w) => format!("What's new in {}", w.version),
+        NoticeKind::Welcome => "Welcome".to_string(),
         NoticeKind::Reconnect(r) | NoticeKind::SessionReconnect { record: r, .. } => {
             if let Some(n) = &r.name {
                 n.clone()
@@ -183,7 +196,7 @@ impl NoticeView {
     pub fn record(&self) -> Option<&TabRecord> {
         match &self.kind {
             NoticeKind::Reconnect(r) | NoticeKind::SessionReconnect { record: r, .. } => Some(r),
-            NoticeKind::WhatsNew(_) | NoticeKind::Unavailable { .. } => None,
+            NoticeKind::WhatsNew(_) | NoticeKind::Welcome | NoticeKind::Unavailable { .. } => None,
         }
     }
 
@@ -269,6 +282,124 @@ impl Render for NoticeView {
                 col = col.child(div().text_color(hsla(p.text_dim)).child(
                     "Close this tab with Ctrl+Shift+W when you are done. It is not shown again.",
                 ));
+            }
+            NoticeKind::Welcome => {
+                col = col.child(div().text_size(px(22.0)).child("Welcome to NekoTerm"));
+                col = col.child(div().text_color(hsla(p.text_dim)).child(
+                    "Fast, native terminal and remote-access client for local shells, SSH, SFTP, telnet, serial, RDP, and VNC.",
+                ));
+                let card = |id: &'static str,
+                            label: &'static str,
+                            desc: &'static str,
+                            kind: ButtonKind,
+                            action: WelcomeAction,
+                            cx: &mut Context<Self>| {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .px(px(12.0))
+                        .py(px(10.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(hsla(p.border))
+                        .bg(hsla(p.panel))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(div().text_size(px(13.0)).child(label))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(hsla(p.text_dim))
+                                        .child(desc),
+                                ),
+                        )
+                        .child(button(
+                            id,
+                            label,
+                            kind,
+                            true,
+                            &p,
+                            cx.listener(move |_this, _e: &gpui::ClickEvent, _w, cx| {
+                                cx.emit(NoticeEvent::WelcomeAction(action));
+                            }),
+                        ))
+                };
+                col = col.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .pt(px(6.0))
+                        .child(card(
+                            "welcome-quick-connect",
+                            "Quick Connect",
+                            "Connect right away to an SSH, telnet, serial, RDP, or VNC host.",
+                            ButtonKind::Primary,
+                            WelcomeAction::QuickConnect,
+                            cx,
+                        ))
+                        .child(card(
+                            "welcome-new-local",
+                            "New Local Terminal",
+                            "Open a local shell tab in your default shell.",
+                            ButtonKind::Secondary,
+                            WelcomeAction::NewLocalTerminal,
+                            cx,
+                        ))
+                        .child(card(
+                            "welcome-import-bookmarks",
+                            "Import Bookmarks",
+                            "Import saved hosts from backups or other terminal clients.",
+                            ButtonKind::Secondary,
+                            WelcomeAction::ImportBookmarks,
+                            cx,
+                        ))
+                        .child(card(
+                            "welcome-settings-appearance",
+                            "Appearance & Themes",
+                            "Pick a theme, font, window opacity, or background.",
+                            ButtonKind::Secondary,
+                            WelcomeAction::SettingsAppearance,
+                            cx,
+                        ))
+                        .child(card(
+                            "welcome-shell-integration",
+                            "Shell Integration",
+                            "Set up prompt jumps, working-directory titles, and copy-last-output.",
+                            ButtonKind::Secondary,
+                            WelcomeAction::ShellIntegration,
+                            cx,
+                        )),
+                );
+                col = col.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .pt(px(6.0))
+                        .child(
+                            div().text_size(px(12.0)).text_color(hsla(p.text_dim)).child(
+                                "Tip: press Ctrl+Shift+P anytime for the Command Palette, or Ctrl+Shift+W to close this tab.",
+                            ),
+                        )
+                        .child(button(
+                            "welcome-close",
+                            "Close tab",
+                            ButtonKind::Secondary,
+                            true,
+                            &p,
+                            cx.listener(|_this, _e: &gpui::ClickEvent, _w, cx| {
+                                cx.emit(NoticeEvent::Close);
+                            }),
+                        )),
+                );
             }
             NoticeKind::Reconnect(r) => {
                 col = col.child(div().text_size(px(20.0)).child(title_of(&self.kind)));
@@ -447,6 +578,7 @@ mod tests {
             message: "deleted".into(),
         };
         assert_eq!(title_of(&unavail), "missing");
+        assert_eq!(title_of(&NoticeKind::Welcome), "Welcome");
     }
 
     #[test]

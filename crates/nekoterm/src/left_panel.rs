@@ -4548,6 +4548,159 @@ impl<T: Clone + PartialEq> Nav<T> {
     }
 }
 
+/// One focusable stop along the window's dock keyboard-navigation ring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DockTarget {
+    /// The active terminal / content pane in the center of the window.
+    Terminal,
+    /// A drawn, non-floated docked view on one of the three dock sides.
+    View(Side, View),
+    /// The right-side AI assistant drawer.
+    AiPanel,
+    /// The right-side Widgets drawer.
+    WidgetsPanel,
+}
+
+/// Snapshot of docked panel visibility and focusability used to compute keyboard navigation order.
+#[derive(Clone, Copy, Debug)]
+pub struct DockNavInput {
+    pub sides: Sides,
+    pub floats: Floats,
+    pub sidebar_visible: bool,
+    pub bottom_drawn: bool,
+    pub left_plan: Option<DockPlan>,
+    pub bottom_plan: Option<DockPlan>,
+    pub right_plan: Option<DockPlan>,
+    pub local_focusable: bool,
+    pub remote_focusable: bool,
+    pub transfers_focusable: bool,
+    pub ai_panel_visible: bool,
+    pub widgets_panel_visible: bool,
+}
+
+impl DockNavInput {
+    fn plan_for(&self, side: Side) -> Option<DockPlan> {
+        match side {
+            Side::Left => self.left_plan,
+            Side::Bottom => self.bottom_plan,
+            Side::Right => self.right_plan,
+        }
+    }
+
+    fn view_focusable(&self, v: View) -> bool {
+        match v {
+            View::Bookmarks | View::Recent | View::QuickCommands => true,
+            View::LocalFiles => self.local_focusable,
+            View::Files => self.remote_focusable,
+            View::Transfers => self.transfers_focusable,
+        }
+    }
+}
+
+/// Drawn, non-floated, focusable views on `side` in visual order.
+/// When `Bookmarks` and `Recent` are both drawn on the same side they render as a single
+/// `Sidebar` widget, so the pair yields one stop (`View::Bookmarks`).
+pub fn dock_views_on_side(inp: &DockNavInput, side: Side) -> Vec<View> {
+    if !inp.sidebar_visible {
+        return Vec::new();
+    }
+    if side == Side::Bottom && !inp.bottom_drawn {
+        return Vec::new();
+    }
+    let Some(mode) = inp.sides.get(side) else {
+        return Vec::new();
+    };
+    let plan = inp.plan_for(side);
+    let mut out = Vec::new();
+    let mut saw_sidebar = false;
+    for v in mode.views() {
+        if inp.floats.holds(v) {
+            continue;
+        }
+        if plan.is_some_and(|p| !drawn_in(&p, mode, v)) {
+            continue;
+        }
+        if !inp.view_focusable(v) {
+            continue;
+        }
+        if matches!(v, View::Bookmarks | View::Recent) {
+            if saw_sidebar {
+                continue;
+            }
+            saw_sidebar = true;
+        }
+        out.push(v);
+    }
+    out
+}
+
+/// Ordered keyboard-focus stops across the window: `Terminal`, then drawn non-floated docked
+/// views walking `Side::Left` -> `Side::Bottom` -> `Side::Right`, then right-side drawers
+/// (`AiPanel`, `WidgetsPanel`).
+pub fn dock_focus_order(inp: &DockNavInput) -> Vec<DockTarget> {
+    let mut out = vec![DockTarget::Terminal];
+    for side in [Side::Left, Side::Bottom, Side::Right] {
+        for v in dock_views_on_side(inp, side) {
+            out.push(DockTarget::View(side, v));
+        }
+    }
+    if inp.ai_panel_visible {
+        out.push(DockTarget::AiPanel);
+    }
+    if inp.widgets_panel_visible {
+        out.push(DockTarget::WidgetsPanel);
+    }
+    out
+}
+
+/// Step forward or backward around `order` from `current` (wrapping at both ends).
+pub fn next_dock_target(
+    order: &[DockTarget],
+    current: Option<DockTarget>,
+    forward: bool,
+) -> Option<DockTarget> {
+    if order.is_empty() {
+        return None;
+    }
+    if order.len() == 1 {
+        return Some(order[0]);
+    }
+    match current.and_then(|cur| order.iter().position(|t| *t == cur)) {
+        Some(i) => {
+            let next = if forward {
+                (i + 1) % order.len()
+            } else {
+                (i + order.len() - 1) % order.len()
+            };
+            Some(order[next])
+        }
+        None => Some(if forward {
+            order[0]
+        } else {
+            order[order.len() - 1]
+        }),
+    }
+}
+
+/// Switch to the next or previous tab inside the docked place whose drawn view is `active_view`.
+/// Returns `None` when `active_view` is not drawn or its place holds fewer than two tabs.
+pub fn cycle_place_tab(sides: Sides, active_view: View, forward: bool) -> Option<(Sides, View)> {
+    let side = sides.side_of(active_view)?;
+    let mode = sides.get(side)?;
+    let tabs = mode.tabs(active_view);
+    if tabs.len() < 2 {
+        return None;
+    }
+    let idx = tabs.iter().position(|&v| v == active_view)?;
+    let next_idx = if forward {
+        (idx + 1) % tabs.len()
+    } else {
+        (idx + tabs.len() - 1) % tabs.len()
+    };
+    let next_view = tabs[next_idx];
+    Some((sides.activate(next_view), next_view))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10197,6 +10350,156 @@ mod tests {
         // This computer the same way.
         let l = file_view_show(s, View::LocalFiles);
         assert!(l.is_shown(View::LocalFiles), "{l:?}");
+    }
+
+    #[test]
+    fn dock_focus_order_walks_left_bottom_right_and_skips_floated_folded_and_unfocusable() {
+        let sides = Sides {
+            left: Some(PanelMode::pair(View::Bookmarks, View::LocalFiles)),
+            bottom: Some(PanelMode::alone(View::Transfers)),
+            right: Some(PanelMode::pair(View::QuickCommands, View::Files)),
+        };
+        let mut inp = DockNavInput {
+            sides,
+            floats: Floats::NONE,
+            sidebar_visible: true,
+            bottom_drawn: true,
+            left_plan: None,
+            bottom_plan: None,
+            right_plan: None,
+            local_focusable: true,
+            remote_focusable: true,
+            transfers_focusable: true,
+            ai_panel_visible: true,
+            widgets_panel_visible: false,
+        };
+        let order = dock_focus_order(&inp);
+        assert_eq!(
+            order,
+            vec![
+                DockTarget::Terminal,
+                DockTarget::View(Side::Left, View::Bookmarks),
+                DockTarget::View(Side::Left, View::LocalFiles),
+                DockTarget::View(Side::Bottom, View::Transfers),
+                DockTarget::View(Side::Right, View::QuickCommands),
+                DockTarget::View(Side::Right, View::Files),
+                DockTarget::AiPanel,
+            ]
+        );
+
+        // Next / prev wrap cleanly around the ring.
+        assert_eq!(
+            next_dock_target(&order, Some(DockTarget::Terminal), true),
+            Some(DockTarget::View(Side::Left, View::Bookmarks))
+        );
+        assert_eq!(
+            next_dock_target(&order, Some(DockTarget::AiPanel), true),
+            Some(DockTarget::Terminal)
+        );
+        assert_eq!(
+            next_dock_target(&order, Some(DockTarget::Terminal), false),
+            Some(DockTarget::AiPanel)
+        );
+        assert_eq!(
+            next_dock_target(&order, None, true),
+            Some(DockTarget::Terminal)
+        );
+        assert_eq!(
+            next_dock_target(&order, None, false),
+            Some(DockTarget::AiPanel)
+        );
+
+        // Floated view, hidden bottom dock, and unfocusable remote browser are all skipped.
+        inp.floats = Floats::NONE.with(View::QuickCommands);
+        inp.bottom_drawn = false;
+        inp.remote_focusable = false;
+        assert_eq!(
+            dock_focus_order(&inp),
+            vec![
+                DockTarget::Terminal,
+                DockTarget::View(Side::Left, View::Bookmarks),
+                DockTarget::View(Side::Left, View::LocalFiles),
+                DockTarget::AiPanel,
+            ]
+        );
+
+        // A folded Part::Bar half is excluded from focus order.
+        let folded_left = DockPlan {
+            bookmarks: Part::Bar,
+            files: Part::Shown(300.0),
+            local: Part::Shown(260.0),
+            remote: Part::Hidden,
+            local_first: true,
+            side_by_side: false,
+            side_by_side_refused: false,
+            files_body: 260.0,
+            columns: None,
+            column_heights: None,
+        };
+        inp.left_plan = Some(folded_left);
+        assert_eq!(
+            dock_focus_order(&inp),
+            vec![
+                DockTarget::Terminal,
+                DockTarget::View(Side::Left, View::LocalFiles),
+                DockTarget::AiPanel,
+            ]
+        );
+
+        // Bookmarks + Recent drawn together deduplicate to one sidebar stop.
+        let both_bm = DockNavInput {
+            sides: Sides::left_only(PanelMode::pair(View::Bookmarks, View::Recent)),
+            floats: Floats::NONE,
+            sidebar_visible: true,
+            bottom_drawn: false,
+            left_plan: None,
+            bottom_plan: None,
+            right_plan: None,
+            local_focusable: false,
+            remote_focusable: false,
+            transfers_focusable: false,
+            ai_panel_visible: false,
+            widgets_panel_visible: false,
+        };
+        assert_eq!(
+            dock_focus_order(&both_bm),
+            vec![
+                DockTarget::Terminal,
+                DockTarget::View(Side::Left, View::Bookmarks),
+            ]
+        );
+    }
+
+    #[test]
+    fn cycle_place_tab_rotates_tabs_within_a_place_and_ignores_singletons() {
+        let tabbed_files = PanelMode::alone(View::LocalFiles)
+            .with_tab(View::LocalFiles, View::Files)
+            .with_tab(View::LocalFiles, View::Transfers)
+            .activate(View::LocalFiles);
+        let sides = Sides {
+            left: Some(PanelMode::alone(View::Bookmarks)),
+            right: Some(tabbed_files),
+            bottom: None,
+        };
+
+        // Singleton place cannot cycle.
+        assert_eq!(cycle_place_tab(sides, View::Bookmarks, true), None);
+
+        // Forward cycle: LocalFiles -> Files -> Transfers -> LocalFiles.
+        let (s1, v1) = cycle_place_tab(sides, View::LocalFiles, true).expect("to Files");
+        assert_eq!(v1, View::Files);
+        assert!(s1.shows(View::Files));
+        let (s2, v2) = cycle_place_tab(s1, View::Files, true).expect("to Transfers");
+        assert_eq!(v2, View::Transfers);
+        assert!(s2.shows(View::Transfers));
+        let (s3, v3) = cycle_place_tab(s2, View::Transfers, true).expect("wrap to LocalFiles");
+        assert_eq!(v3, View::LocalFiles);
+        assert!(s3.shows(View::LocalFiles));
+
+        // Backward cycle wraps in reverse.
+        let (sb, vb) = cycle_place_tab(sides, View::LocalFiles, false).expect("back to Transfers");
+        assert_eq!(vb, View::Transfers);
+        assert!(sb.shows(View::Transfers));
     }
 }
 

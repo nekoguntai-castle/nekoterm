@@ -1,6 +1,6 @@
-//! What the window does with requests that arrive from outside: a link (`ssh://`, `telnet://`,
-//! `rdp://`, `vnc://`), `--bookmark`, `--connect` and `--dir`, whether from this process's own
-//! command line or handed over by a later launch.
+//! What the window does with requests that arrive from outside: a link (`ssh://`, `sftp://`,
+//! `telnet://`, `rdp://`, `vnc://`), `--bookmark`, `--connect` and `--dir`, whether from this
+//! process's own command line or handed over by a later launch.
 //!
 //! * A **link never connects by itself.** It asks first, showing the exact destination in ASCII,
 //!   with Cancel as the default; yes goes through the ordinary quick-connect path (host-key
@@ -238,6 +238,7 @@ impl Dialled {
 #[derive(Clone)]
 pub enum Resolved {
     Ssh(Box<crate::ssh_view::SshStart>),
+    Sftp(Box<crate::ssh_view::SshStart>),
     Telnet {
         host: String,
         port: u16,
@@ -256,7 +257,7 @@ pub enum Resolved {
 impl Resolved {
     pub fn dialled(&self) -> Dialled {
         match self {
-            Resolved::Ssh(s) => Dialled {
+            Resolved::Ssh(s) | Resolved::Sftp(s) => Dialled {
                 user: Some(s.opts.target.user.clone()),
                 host: s.opts.target.host.clone(),
                 port: s.opts.target.port,
@@ -308,6 +309,15 @@ pub fn resolve_target_with(
             settings,
             load,
         )?)),
+        Scheme::Sftp => {
+            let mut start =
+                crate::ssh_view::SshStart::from_args_in_with(&ssh_args(t), settings, load)?;
+            start.files = true;
+            start.post_login = None;
+            start.x11 = crate::x11::Plan::QUICK;
+            start.agent_forwarding = crate::agent_fwd::Plan::QUICK;
+            Resolved::Sftp(Box::new(start))
+        }
         Scheme::Telnet => Resolved::Telnet {
             host: t.host.clone(),
             port: t.port_or_default(),
@@ -332,15 +342,21 @@ pub fn resolve_target_with(
 /// name in the link is sent elsewhere by ssh_config, a line of its own says so (it is not part
 /// of the sentence, so the 500-character limit of the message cannot cut it).
 pub fn question(t: &Target, d: &Dialled) -> (String, Vec<DetailLine>) {
-    let mut m = format!(
-        "Open a connection to {}? This link came from outside NekoTerm.",
-        d.text()
-    );
+    let mut m = match t.scheme {
+        Scheme::Sftp => format!(
+            "Open SFTP files on {}? This link came from outside NekoTerm.",
+            d.text()
+        ),
+        _ => format!(
+            "Open a connection to {}? This link came from outside NekoTerm.",
+            d.text()
+        ),
+    };
     match t.scheme {
         Scheme::Telnet => m.push_str(" Telnet is not encrypted."),
         Scheme::Vnc => m.push_str(" Standard VNC sessions are not encrypted."),
         Scheme::Rdp => m.push_str(" Remote Desktop (RDP)."),
-        Scheme::Ssh => {}
+        Scheme::Ssh | Scheme::Sftp => {}
     }
     let mut lines = Vec::new();
     if d.host != t.host || d.port != t.port_or_default() {
@@ -356,7 +372,7 @@ pub fn question(t: &Target, d: &Dialled) -> (String, Vec<DetailLine>) {
 /// Extra warning lines for `ssh_config` actions that a link confirmation must disclose
 /// (`ProxyCommand` executes a local program; `ProxyJump` and port forwards change routing).
 pub fn ssh_config_details(resolved: &Resolved) -> Vec<DetailLine> {
-    let Resolved::Ssh(start) = resolved else {
+    let (Resolved::Ssh(start) | Resolved::Sftp(start)) = resolved else {
         return Vec::new();
     };
     let mut lines = Vec::new();
@@ -489,6 +505,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let this = cx.entity();
+        let is_sftp = matches!(resolved, Resolved::Sftp(_));
         let alt = bookmark.map(|(id, title)| {
             let this = cx.entity();
             app::ConfirmAlt {
@@ -498,7 +515,14 @@ impl Root {
                 ),
                 then: Rc::new(move |window, cx| {
                     let id = id.clone();
-                    this.update(cx, |r, cx| r.connect_bookmark(id, Dest::NewTab, window, cx))
+                    let bookmark_dest = if is_sftp {
+                        Dest::Files(Placement::NewTab)
+                    } else {
+                        Dest::NewTab
+                    };
+                    this.update(cx, |r, cx| {
+                        r.connect_bookmark(id, bookmark_dest, window, cx)
+                    })
                 }),
             }
         });
@@ -508,7 +532,7 @@ impl Root {
         let spec = app::ConfirmSpec {
             title: "Open a link?".into(),
             message,
-            confirm_label: "Connect".into(),
+            confirm_label: if is_sftp { "Open files" } else { "Connect" }.into(),
             // Danger: focus starts on Cancel, Enter alone never confirms, and keys typed in the
             // first moments are ignored (the window may have been busy with something else).
             danger: true,
@@ -594,18 +618,22 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let history = t.quick_text();
-        app::with_store(
-            cx,
-            move |s| {
-                let _ = s.store().record_quick_connect(&history);
-            },
-            // The Recent connections list shows it now across all open windows.
-            |root: &mut Root, _, cx| {
-                root.sidebar.update(cx, |s, cx| s.reload(cx));
-                crate::window_hub::broadcast_recent_changed(Some(root.window_id_hint(cx)), cx);
-            },
-        );
+        // `quick_form` does not parse `sftp://` entries; skip recording SFTP deep links in
+        // quick-connect history rather than leaving broken Recent entries.
+        if !matches!(r, Resolved::Sftp(_)) {
+            let history = t.quick_text();
+            app::with_store(
+                cx,
+                move |s| {
+                    let _ = s.store().record_quick_connect(&history);
+                },
+                // The Recent connections list shows it now across all open windows.
+                |root: &mut Root, _, cx| {
+                    root.sidebar.update(cx, |s, cx| s.reload(cx));
+                    crate::window_hub::broadcast_recent_changed(Some(root.window_id_hint(cx)), cx);
+                },
+            );
+        }
         match r {
             Resolved::Ssh(start) => self.open_ssh(
                 *start,
@@ -615,6 +643,17 @@ impl Root {
                 window,
                 cx,
             ),
+            Resolved::Sftp(start) => {
+                let _ = self.open_ssh_at(
+                    *start,
+                    SavedSecrets::default(),
+                    Layers::default(),
+                    None,
+                    Placement::NewTab,
+                    window,
+                    cx,
+                );
+            }
             Resolved::Telnet { host, port } => {
                 match crate::streams::quick::telnet_plan(host, port) {
                     Ok(plan) => self.open_stream(plan, window, cx),
@@ -1007,6 +1046,61 @@ mod tests {
         let (m, _) = question(&t, &r.dialled());
         assert!(m.contains("[::1]:23? This link came from outside NekoTerm."));
         assert!(m.contains("not encrypted"));
+    }
+
+    #[test]
+    fn sftp_link_resolves_files_mode_clears_shell_features_and_discloses_ssh_config() {
+        let cfg = "\
+Host cmdvault\n\
+  HostName 10.0.0.9\n\
+  Port 2222\n\
+  User files\n\
+  ProxyCommand nc -X 5 -x 127.0.0.1:1080 %h %p\n\
+\n\
+Host jumpvault\n\
+  HostName 10.0.0.10\n\
+  Port 2223\n\
+  User sync\n\
+  ProxyJump jump@bastion.example:2200\n\
+  LocalForward 8080 127.0.0.1:80\n";
+        let (t, r) = resolved("sftp://cmdvault", cfg);
+        let d = r.dialled();
+        assert_eq!(d.text(), "files@10.0.0.9:2222");
+        let Resolved::Sftp(start) = &r else {
+            panic!("expected Resolved::Sftp");
+        };
+        assert!(start.files, "sftp:// must open in SFTP files mode");
+        assert!(start.post_login.is_none());
+        assert_eq!(start.x11, crate::x11::Plan::QUICK);
+        assert_eq!(start.agent_forwarding, crate::agent_fwd::Plan::QUICK);
+
+        let (m, lines) = question(&t, &d);
+        assert!(
+            m.starts_with("Open SFTP files on files@10.0.0.9:2222?"),
+            "{m}"
+        );
+        assert_eq!(lines.len(), 1, "ssh_config redirect must be disclosed");
+
+        let cmd_details = ssh_config_details(&r);
+        assert!(
+            cmd_details
+                .iter()
+                .any(|l| l.danger && l.label.contains("ProxyCommand")),
+            "ProxyCommand must be disclosed for sftp:// links: {cmd_details:?}"
+        );
+
+        let (_, r_jump) = resolved("sftp://jumpvault", cfg);
+        let jump_details = ssh_config_details(&r_jump);
+        assert!(
+            jump_details.iter().any(|l| l.label.contains("jump host")),
+            "ProxyJump must be disclosed for sftp:// links: {jump_details:?}"
+        );
+        assert!(
+            jump_details
+                .iter()
+                .any(|l| l.label.contains("port forward")),
+            "forwards must be disclosed for sftp:// links: {jump_details:?}"
+        );
     }
 
     #[test]

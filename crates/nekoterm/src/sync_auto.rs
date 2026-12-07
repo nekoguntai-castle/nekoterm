@@ -708,6 +708,7 @@ mod tests {
             "ui.sync_path".into(),
             "ui.sync_auto_check".into(),
             "last_run_version".into(),
+            "ui.welcome_shown".into(),
         ])));
         assert!(store_event_triggers_sync(&StoreEvent::Settings(vec![
             "ui.sync_auto_sync".into(),

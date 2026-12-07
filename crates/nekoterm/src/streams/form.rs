@@ -42,6 +42,8 @@ pub struct StreamForm {
     pub lf_to_crlf: bool,
     pub login: bool,
     pub need_echo: bool,
+    pub connect_timeout: String,
+    pub keepalive: String,
     // Serial
     pub serial_port: String,
     pub baud: String,
@@ -70,6 +72,8 @@ impl Default for StreamForm {
             lf_to_crlf: false,
             login: false,
             need_echo: true,
+            connect_timeout: String::new(),
+            keepalive: String::new(),
             serial_port: String::new(),
             baud: "115200".into(),
             data_bits: 8,
@@ -97,6 +101,11 @@ impl StreamForm {
         self.lf_to_crlf = t.lf_to_crlf;
         self.login = t.login.is_some();
         self.need_echo = t.login.as_ref().is_none_or(|l| l.require_remote_echo);
+        self.connect_timeout = t
+            .connect_timeout_secs
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        self.keepalive = t.keepalive_secs.map(|v| v.to_string()).unwrap_or_default();
     }
 
     pub fn load_serial(&mut self, s: &SerialSession) {
@@ -141,6 +150,8 @@ impl StreamForm {
         t.binary = self.binary;
         t.enter = self.enter;
         t.lf_to_crlf = self.lf_to_crlf;
+        t.connect_timeout_secs = self.connect_timeout.trim().parse().ok();
+        t.keepalive_secs = self.keepalive.trim().parse().ok();
         t.env = env;
         t.login = if self.login {
             let mut l = t.login.take().unwrap_or(TelnetLogin {
@@ -183,6 +194,8 @@ impl StreamForm {
 
     pub fn get_text(&self, id: &str) -> Option<String> {
         match id {
+            "t_connect_timeout" => Some(self.connect_timeout.clone()),
+            "t_keepalive" => Some(self.keepalive.clone()),
             "s_port" => Some(self.serial_port.clone()),
             "s_baud" => Some(self.baud.clone()),
             _ => None,
@@ -191,6 +204,8 @@ impl StreamForm {
 
     pub fn set_text(&mut self, id: &str, v: &str) -> bool {
         match id {
+            "t_connect_timeout" => self.connect_timeout = v.to_string(),
+            "t_keepalive" => self.keepalive = v.to_string(),
             "s_port" => self.serial_port = v.to_string(),
             "s_baud" => self.baud = v.to_string(),
             _ => return false,
@@ -198,7 +213,8 @@ impl StreamForm {
         true
     }
 
-    pub const TEXT_IDS: [&'static str; 2] = ["s_port", "s_baud"];
+    pub const TEXT_IDS: [&'static str; 4] =
+        ["t_connect_timeout", "t_keepalive", "s_port", "s_baud"];
 }
 
 /// What is wrong with the telnet part of a form: `(field id, message)`.
@@ -208,7 +224,7 @@ pub fn telnet_problems(
     term: &str,
     user: &str,
     env: &[(String, String)],
-    login: bool,
+    st: &StreamForm,
 ) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let h = host.trim();
@@ -239,7 +255,7 @@ pub fn telnet_problems(
             "user".into(),
             "The login name must be one line of plain text (no control characters).".into(),
         ));
-    } else if login && user.trim().is_empty() {
+    } else if st.login && user.trim().is_empty() {
         out.push((
             "user".into(),
             "Name the user to log in as, or turn off automatic login.".into(),
@@ -271,6 +287,21 @@ pub fn telnet_problems(
                 "A variable name is printable ASCII characters only.".into(),
             ));
         }
+    }
+    let ct = st.connect_timeout.trim();
+    if !ct.is_empty() && !ct.parse::<u32>().is_ok_and(|n| (1..=600).contains(&n)) {
+        out.push((
+            "t_connect_timeout".into(),
+            "Connect timeout must be 1 to 600 seconds, or empty for the default.".into(),
+        ));
+    }
+    let ka = st.keepalive.trim();
+    if !ka.is_empty() && !ka.parse::<u32>().is_ok_and(|n| n <= 86_400) {
+        out.push((
+            "t_keepalive".into(),
+            "Keepalive interval must be 0 to 86400 seconds (0 = off), or empty for the default."
+                .into(),
+        ));
     }
     out
 }
@@ -324,11 +355,15 @@ mod tests {
                     .into_iter()
                     .collect(),
             }),
+            connect_timeout_secs: Some(45),
+            keepalive_secs: Some(0),
             ..Default::default()
         };
         let mut f = StreamForm::default();
         f.load_telnet(&t);
         assert!(f.login && !f.need_echo);
+        assert_eq!(f.connect_timeout, "45");
+        assert_eq!(f.keepalive, "0");
         let mut back = t.clone();
         f.apply_telnet(
             &mut back,
@@ -338,10 +373,17 @@ mod tests {
             "admin",
             Default::default(),
         );
-        assert_eq!(back, t, "unknown login fields survive");
+        assert_eq!(
+            back, t,
+            "unknown login fields and Some(0) keepalive survive"
+        );
         f.login = false;
+        f.connect_timeout.clear();
+        f.keepalive.clear();
         f.apply_telnet(&mut back, "r", "2323", "vt220", "", Default::default());
         assert!(back.login.is_none());
+        assert_eq!(back.connect_timeout_secs, None);
+        assert_eq!(back.keepalive_secs, None);
     }
 
     #[test]
@@ -387,7 +429,29 @@ mod tests {
 
     #[test]
     fn typed_in_text_is_checked() {
-        assert!(telnet_problems("h", "23", "", "", &[], false).is_empty());
+        let mk = |login: bool, ct: &str, ka: &str| StreamForm {
+            login,
+            connect_timeout: ct.into(),
+            keepalive: ka.into(),
+            ..Default::default()
+        };
+        assert!(telnet_problems("h", "23", "", "", &[], &mk(false, "", "")).is_empty());
+        assert!(telnet_problems("h", "23", "", "", &[], &mk(false, "1", "0")).is_empty());
+        assert!(telnet_problems("h", "23", "", "", &[], &mk(false, "600", "86400")).is_empty());
+        for (ct, ka, bad_id) in [
+            ("0", "", "t_connect_timeout"),
+            ("601", "", "t_connect_timeout"),
+            ("abc", "", "t_connect_timeout"),
+            ("", "86401", "t_keepalive"),
+            ("", "-1", "t_keepalive"),
+            ("", "abc", "t_keepalive"),
+        ] {
+            let errs = telnet_problems("h", "23", "", "", &[], &mk(false, ct, ka));
+            assert!(
+                errs.iter().any(|(id, _)| id == bad_id),
+                "{ct:?} {ka:?} -> {errs:?}"
+            );
+        }
         for (h, p, t, u, login) in [
             ("", "23", "", "", false),
             ("a b", "23", "", "", false),
@@ -397,12 +461,20 @@ mod tests {
             ("h", "23", "", "", true),
         ] {
             assert!(
-                !telnet_problems(h, p, t, u, &[], login).is_empty(),
+                !telnet_problems(h, p, t, u, &[], &mk(login, "", "")).is_empty(),
                 "{h:?} {p:?} {t:?} {u:?}"
             );
         }
         assert!(
-            !telnet_problems("h", "23", "", "", &[("A".into(), "x\ny".into())], false).is_empty()
+            !telnet_problems(
+                "h",
+                "23",
+                "",
+                "",
+                &[("A".into(), "x\ny".into())],
+                &mk(false, "", "")
+            )
+            .is_empty()
         );
         let mut f = StreamForm {
             serial_port: "/dev/ttyUSB0".into(),

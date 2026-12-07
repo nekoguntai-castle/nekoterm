@@ -10,8 +10,9 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
-    Render, StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, div, px,
+    AnyElement, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
+    StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, div, px,
 };
 use nekoterm_store::TransferStatus;
 
@@ -25,12 +26,47 @@ use crate::transfers_view::{
 use crate::ui::palette::{self, Palette, hsla, text_on};
 use crate::ui::tooltip::chrome_tooltip;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransfersEvent {
+    Escape,
+}
+
+/// Pure selection step over `len` drawn history rows (`delta`: `-1` for Up, `+1` for Down).
+pub fn move_selection(current: Option<usize>, len: usize, delta: isize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    match current {
+        None => Some(if delta >= 0 { 0 } else { len - 1 }),
+        Some(i) => Some((i as isize + delta).clamp(0, (len - 1) as isize) as usize),
+    }
+}
+
+/// Pure clamp keeping `current` inside `0..len`, or `None` when the list is empty.
+pub fn clamp_selection(current: Option<usize>, len: usize) -> Option<usize> {
+    if len == 0 {
+        None
+    } else {
+        current.map(|i| i.min(len - 1))
+    }
+}
+
 pub struct TransfersPanel {
     data: Entity<TransfersData>,
     /// The chip and the rows drawn, shared with the window's root so they survive this panel
     /// being dropped while History is not drawn (`Root::history_view`).
     view: Rc<Cell<HistoryView>>,
+    focus: FocusHandle,
+    selected: Option<usize>,
     _data_sub: Subscription,
+}
+
+impl EventEmitter<TransfersEvent> for TransfersPanel {}
+
+impl Focusable for TransfersPanel {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus.clone()
+    }
 }
 
 impl TransfersPanel {
@@ -48,20 +84,87 @@ impl TransfersPanel {
         let mut panel = Self {
             data,
             view,
+            focus: cx.focus_handle(),
+            selected: None,
             _data_sub: sub,
         };
         panel.clamp_view(cx);
         panel
     }
 
+    pub fn has_focus(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.focus.contains_focused(window, cx)
+    }
+
+    pub fn owns_handle(&self, h: &FocusHandle, window: &Window) -> bool {
+        *h == self.focus || self.focus.contains(h, window)
+    }
+
+    fn drawn_rows(&self, cx: &gpui::App) -> (Vec<(usize, UnifiedTransferRow)>, usize, bool) {
+        let d = self.data.read(cx);
+        let v = self.view.get();
+        let (idx, more) = history_list(&d.merged, v.filter, v.limit);
+        let rows: Vec<(usize, UnifiedTransferRow)> = idx
+            .into_iter()
+            .filter_map(|i| d.merged.get(i).map(|r| (i, r.clone())))
+            .collect();
+        (rows, more, d.loading)
+    }
+
     /// The list changed: a page limit past what is listed now shrinks (`HistoryView::clamped`).
     fn clamp_view(&mut self, cx: &mut Context<Self>) {
         let v = self.view.get();
-        let n = {
+        let (n, drawn_len) = {
             let d = self.data.read(cx);
-            history_counts(&d.merged).of(v.filter)
+            let total = history_counts(&d.merged).of(v.filter);
+            let clamped = v.clamped(total);
+            let (idx, _) = history_list(&d.merged, clamped.filter, clamped.limit);
+            (total, idx.len())
         };
         self.view.set(v.clamped(n));
+        self.selected = clamp_selection(self.selected, drawn_len);
+    }
+
+    fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let m = ev.keystroke.modifiers;
+        if m.control || m.alt || m.platform {
+            return;
+        }
+        match ev.keystroke.key.as_str() {
+            "up" if !m.shift => {
+                let (rows, _, _) = self.drawn_rows(cx);
+                self.selected = move_selection(self.selected, rows.len(), -1);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "down" if !m.shift => {
+                let (rows, _, _) = self.drawn_rows(cx);
+                self.selected = move_selection(self.selected, rows.len(), 1);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "enter" if !m.shift && !ev.is_held => {
+                let (rows, _, _) = self.drawn_rows(cx);
+                if let Some((_, row)) = self.selected.and_then(|pos| rows.get(pos)).cloned() {
+                    let offered = self.data.read(cx).actions_of(&row);
+                    if let Some(action) = offered
+                        .iter()
+                        .copied()
+                        .find(|a| a.is_primary())
+                        .or_else(|| offered.first().copied())
+                    {
+                        self.data
+                            .update(cx, |d, cx| d.perform(action, &row, window, cx));
+                    }
+                    cx.stop_propagation();
+                }
+            }
+            "escape" if !m.shift => {
+                cx.stop_propagation();
+                cx.emit(TransfersEvent::Escape);
+            }
+            _ => {}
+        }
     }
 
     #[cfg(all(test, not(windows)))]
@@ -78,6 +181,7 @@ impl TransfersPanel {
         let v = self.view.get();
         if v.filter != filter {
             self.view.set(v.with_filter(filter));
+            self.clamp_view(cx);
             cx.notify();
         }
     }
@@ -188,8 +292,10 @@ impl TransfersPanel {
 
     fn render_row(
         &self,
+        pos: usize,
         idx: usize,
         row: &UnifiedTransferRow,
+        selected: bool,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -282,7 +388,7 @@ impl TransfersPanel {
         }
         tip.push('\n');
         tip.push_str(&detail_line(row));
-        div()
+        let mut el = div()
             .id(("tp-row", idx))
             .w_full()
             .px(px(8.0))
@@ -290,24 +396,24 @@ impl TransfersPanel {
             .border_b_1()
             .border_color(hsla(p.border))
             .tooltip(chrome_tooltip(tip, *p))
-            .child(col)
-            .into_any_element()
+            .on_click(cx.listener(move |this, _e, _w, cx| {
+                this.selected = Some(pos);
+                cx.notify();
+            }))
+            .child(col);
+        if selected {
+            el = el.bg(hsla(p.selected));
+        }
+        el.into_any_element()
     }
 }
 
 impl Render for TransfersPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
-        let (rows, more, loading) = {
-            let d = self.data.read(cx);
-            let (idx, more) =
-                history_list(&d.merged, self.view.get().filter, self.view.get().limit);
-            let rows: Vec<(usize, UnifiedTransferRow)> = idx
-                .into_iter()
-                .filter_map(|i| d.merged.get(i).map(|r| (i, r.clone())))
-                .collect();
-            (rows, more, d.loading)
-        };
+        let focused = self.has_focus(window, cx);
+        let (rows, more, loading) = self.drawn_rows(cx);
+        self.selected = clamp_selection(self.selected, rows.len());
         let mut list = div()
             .id("transfers-panel-list")
             .flex_1()
@@ -329,8 +435,9 @@ impl Render for TransfersPanel {
                     }),
             );
         }
-        for (i, row) in &rows {
-            list = list.child(self.render_row(*i, row, &p, cx));
+        for (pos, (i, row)) in rows.iter().enumerate() {
+            let selected = self.selected == Some(pos);
+            list = list.child(self.render_row(pos, *i, row, selected, &p, cx));
         }
         if more > 0 {
             let hover = p.hover;
@@ -349,14 +456,39 @@ impl Render for TransfersPanel {
                     .child(more_text(more)),
             );
         }
-        div()
+        let mut root = div()
             .id("transfers-panel")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key_down))
             .size_full()
             .flex()
             .flex_col()
             .bg(hsla(p.panel))
             .child(self.header(&p, cx))
-            .child(list)
+            .child(list);
+        if focused {
+            root = root.border_1().border_color(hsla(p.accent));
+        }
+        root
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    #[test]
+    fn selection_movement_and_clamping_stay_in_bounds() {
+        assert_eq!(move_selection(None, 0, 1), None);
+        assert_eq!(move_selection(None, 0, -1), None);
+        assert_eq!(move_selection(None, 3, 1), Some(0));
+        assert_eq!(move_selection(None, 3, -1), Some(2));
+        assert_eq!(move_selection(Some(0), 3, -1), Some(0));
+        assert_eq!(move_selection(Some(0), 3, 1), Some(1));
+        assert_eq!(move_selection(Some(2), 3, 1), Some(2));
+        assert_eq!(clamp_selection(Some(5), 3), Some(2));
+        assert_eq!(clamp_selection(Some(0), 0), None);
+        assert_eq!(clamp_selection(None, 3), None);
     }
 }
 

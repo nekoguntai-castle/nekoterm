@@ -117,6 +117,7 @@ mod triggers_ui;
 mod update;
 mod view;
 mod view_window;
+mod welcome;
 mod whats_new;
 mod widgets_panel;
 mod window_hub;

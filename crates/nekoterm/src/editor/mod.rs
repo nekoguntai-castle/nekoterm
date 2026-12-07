@@ -1091,6 +1091,8 @@ impl BookmarkEditor {
             "startup_input" => "one line, typed into the shell after login",
             "s_port" => "/dev/ttyUSB0 or COM3",
             "s_baud" => "115200",
+            "t_connect_timeout" => "empty = 15 s default",
+            "t_keepalive" => "empty = 60 s default (0 = off)",
             "rdp_domain" => "optional (e.g. CORP)",
             "rdp_width" => "1280",
             "rdp_height" => "720",
@@ -1117,6 +1119,8 @@ impl BookmarkEditor {
                 | "proxy_port"
                 | "keepalive_interval"
                 | "keepalive_max"
+                | "t_connect_timeout"
+                | "t_keepalive"
                 | "s_baud"
                 | "rdp_width"
                 | "rdp_height"

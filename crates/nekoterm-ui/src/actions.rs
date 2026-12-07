@@ -116,6 +116,17 @@ pub enum FontChange {
     Reset,
 }
 
+/// Which panel `focus_panel` moves the keyboard to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PanelTarget {
+    Next,
+    Prev,
+    Left,
+    Right,
+    Bottom,
+    Terminal,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Action {
     NewTab,
@@ -299,6 +310,14 @@ pub enum Action {
     /// Show the file views with History (the old Transfers view: SFTP + in-band transfers and the
     /// ledger) drawn, or hide the file views of its place (`left_panel::history_toggle`).
     ToggleTransfers,
+    /// Move the keyboard across docked panels (left, bottom, right, right drawers) and the terminal.
+    FocusPanel {
+        target: PanelTarget,
+    },
+    /// Switch to the next or previous tab within the focused docked panel place.
+    CyclePanelTab {
+        direction: TabDirection,
+    },
 }
 
 /// What an argument may hold.
@@ -1094,6 +1113,80 @@ pub const KINDS: &[KindInfo] = &[
         &[],
     ),
     plain("toggle_transfers", "History", &[]),
+    KindInfo {
+        id: "focus_panel",
+        title: "Focus panel ({target})",
+        args: &[ArgSpec {
+            name: "target",
+            ty: ArgType::Choice(&["next", "prev", "left", "right", "bottom", "terminal"]),
+            default: None,
+        }],
+        defaults: &[],
+        external: false,
+        presets: &[
+            Preset {
+                id: "focus_next_panel",
+                title: "Focus next panel",
+                args: &[("target", "next")],
+                defaults: &["alt-f6"],
+            },
+            Preset {
+                id: "focus_prev_panel",
+                title: "Focus previous panel",
+                args: &[("target", "prev")],
+                defaults: &["alt-shift-f6"],
+            },
+            Preset {
+                id: "focus_left_panel",
+                title: "Focus left panel",
+                args: &[("target", "left")],
+                defaults: &[],
+            },
+            Preset {
+                id: "focus_right_panel",
+                title: "Focus right panel",
+                args: &[("target", "right")],
+                defaults: &[],
+            },
+            Preset {
+                id: "focus_bottom_panel",
+                title: "Focus bottom panel",
+                args: &[("target", "bottom")],
+                defaults: &[],
+            },
+            Preset {
+                id: "focus_terminal",
+                title: "Focus active terminal",
+                args: &[("target", "terminal")],
+                defaults: &["ctrl-shift-f9"],
+            },
+        ],
+    },
+    KindInfo {
+        id: "cycle_panel_tab",
+        title: "Switch panel tab ({direction})",
+        args: &[ArgSpec {
+            name: "direction",
+            ty: ArgType::Choice(&["next", "prev"]),
+            default: None,
+        }],
+        defaults: &[],
+        external: false,
+        presets: &[
+            Preset {
+                id: "next_panel_tab",
+                title: "Next panel tab",
+                args: &[("direction", "next")],
+                defaults: &["alt-f7"],
+            },
+            Preset {
+                id: "prev_panel_tab",
+                title: "Previous panel tab",
+                args: &[("direction", "prev")],
+                defaults: &["alt-shift-f7"],
+            },
+        ],
+    },
 ];
 
 /// Why a stored or typed action text was not accepted.
@@ -1294,6 +1387,14 @@ fn check_value(spec: &ArgSpec, v: &str) -> Result<(), String> {
 /// (`Action::parts` and `build`) read. The schema in [`KINDS`] lists the same words (tested).
 const DIRECTIONS: &[(&str, TabDirection)] =
     &[("next", TabDirection::Next), ("prev", TabDirection::Prev)];
+const PANEL_TARGETS: &[(&str, PanelTarget)] = &[
+    ("next", PanelTarget::Next),
+    ("prev", PanelTarget::Prev),
+    ("left", PanelTarget::Left),
+    ("right", PanelTarget::Right),
+    ("bottom", PanelTarget::Bottom),
+    ("terminal", PanelTarget::Terminal),
+];
 const TAB_MOVES: &[(&str, TabMove)] = &[("left", TabMove::Left), ("right", TabMove::Right)];
 const SPLIT_DIRECTIONS: &[(&str, SplitDirection)] = &[
     ("right", SplitDirection::Right),
@@ -1514,6 +1615,14 @@ impl Action {
             Action::InbandSendFile => ("inband_send_file", vec![]),
             Action::InbandReceiveFile => ("inband_receive_file", vec![]),
             Action::ToggleTransfers => ("toggle_transfers", vec![]),
+            Action::FocusPanel { target } => (
+                "focus_panel",
+                vec![("target", word_of(PANEL_TARGETS, *target))],
+            ),
+            Action::CyclePanelTab { direction } => (
+                "cycle_panel_tab",
+                vec![("direction", word_of(DIRECTIONS, *direction))],
+            ),
         }
     }
 
@@ -1947,6 +2056,12 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         "inband_send_file" => Action::InbandSendFile,
         "inband_receive_file" => Action::InbandReceiveFile,
         "toggle_transfers" => Action::ToggleTransfers,
+        "focus_panel" => Action::FocusPanel {
+            target: value_of(PANEL_TARGETS, "target", get("target")?)?,
+        },
+        "cycle_panel_tab" => Action::CyclePanelTab {
+            direction: value_of(DIRECTIONS, "direction", get("direction")?)?,
+        },
         other => return Err(ParseError::UnknownAction(other.into())),
     };
     Ok(action)
@@ -2396,6 +2511,37 @@ const NEW_DEFAULTS: &[(Action, &str)] = &[
     (Action::NewWindow, "ctrl-shift-n"),
     (Action::QuickConnect, "ctrl-shift-g"),
     (Action::FocusSearch, "ctrl-shift-l"),
+    // Panel keyboard navigation (v0.1.1): added later so user bindings win.
+    (
+        Action::FocusPanel {
+            target: PanelTarget::Next,
+        },
+        "alt-f6",
+    ),
+    (
+        Action::FocusPanel {
+            target: PanelTarget::Prev,
+        },
+        "alt-shift-f6",
+    ),
+    (
+        Action::FocusPanel {
+            target: PanelTarget::Terminal,
+        },
+        "ctrl-shift-f9",
+    ),
+    (
+        Action::CyclePanelTab {
+            direction: TabDirection::Next,
+        },
+        "alt-f7",
+    ),
+    (
+        Action::CyclePanelTab {
+            direction: TabDirection::Prev,
+        },
+        "alt-shift-f7",
+    ),
     #[cfg(target_os = "macos")]
     (Action::SwitchToTab { index: 1 }, "cmd-1"),
     #[cfg(target_os = "macos")]
@@ -4129,9 +4275,11 @@ mod tests {
                 Action::ToggleTransfers => 82,
                 Action::FilesFollowTerminal => 83,
                 Action::FilesGoTerminalFolder => 84,
+                Action::FocusPanel { .. } => 85,
+                Action::CyclePanelTab { .. } => 86,
             }
         }
-        const VARIANTS: usize = 85;
+        const VARIANTS: usize = 87;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -4168,6 +4316,9 @@ mod tests {
         };
         let names: Vec<&str> = DIRECTIONS.iter().map(|(w, _)| *w).collect();
         assert_eq!(names, words("cycle_tab", "direction"));
+        assert_eq!(names, words("cycle_panel_tab", "direction"));
+        let names: Vec<&str> = PANEL_TARGETS.iter().map(|(w, _)| *w).collect();
+        assert_eq!(names, words("focus_panel", "target"));
         let names: Vec<&str> = FONT_CHANGES.iter().map(|(w, _)| *w).collect();
         assert_eq!(names, words("change_font_size", "change"));
         let names: Vec<&str> = SPLIT_DIRECTIONS.iter().map(|(w, _)| *w).collect();
@@ -4507,7 +4658,9 @@ mod tests {
                 | Action::InbandReceiveFile
                 | Action::FilesFollowTerminal
                 | Action::FilesGoTerminalFolder
-                | Action::ToggleTransfers => false,
+                | Action::ToggleTransfers
+                | Action::FocusPanel { .. }
+                | Action::CyclePanelTab { .. } => false,
                 Action::OpenBookmark { .. }
                 | Action::ToggleBroadcast { .. }
                 | Action::RunQuickCommand { .. }

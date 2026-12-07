@@ -237,7 +237,7 @@ $upgrade = $false
 $oldRels = @{}
 $oldOsIntegration = $false
 $oldOwnedSchemes = @()
-$validOsSchemes = @('ssh', 'telnet', 'rdp', 'vnc')
+$validOsSchemes = @('ssh', 'sftp', 'telnet', 'rdp', 'vnc')
 if (Test-Path -LiteralPath $InstallDir) {
     $dirItem = Get-Item -LiteralPath $InstallDir -Force
     if (-not $dirItem.PSIsContainer) { Fail "$InstallDir is a file." }
@@ -284,6 +284,7 @@ if ($upgrade) {
 
 $osSchemes = @(
     @{ Name = 'ssh';    ProgId = 'NekoTerm.URL.ssh';    Desc = 'URL:SSH Protocol' },
+    @{ Name = 'sftp';   ProgId = 'NekoTerm.URL.sftp';   Desc = 'URL:SFTP Protocol' },
     @{ Name = 'telnet'; ProgId = 'NekoTerm.URL.telnet'; Desc = 'URL:Telnet Protocol' },
     @{ Name = 'rdp';    ProgId = 'NekoTerm.URL.rdp';    Desc = 'URL:RDP Protocol' },
     @{ Name = 'vnc';    ProgId = 'NekoTerm.URL.vnc';    Desc = 'URL:VNC Protocol' }

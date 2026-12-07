@@ -160,6 +160,8 @@ fn catalog_group_for_action(a: &Action) -> CatalogGroup {
         | Action::ToggleWidgets => CatalogGroup::Appearance,
         Action::FocusSidebar
         | Action::FocusSearch
+        | Action::FocusPanel { .. }
+        | Action::CyclePanelTab { .. }
         | Action::NewBookmark
         | Action::NewGroup
         | Action::Settings

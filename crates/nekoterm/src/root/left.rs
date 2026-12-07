@@ -228,7 +228,7 @@ impl Root {
     /// files area in a side too short for both)?
     fn other_half_shown(&self, v: View) -> bool {
         // Drawn: a tab that is not active is on its side but not on screen.
-        if !self.sidebar_visible || !self.panel.sides.shows(v) {
+        if !self.view_on_screen(v) {
             return false;
         }
         let Some(side) = self.panel.sides.side_of(v) else {
@@ -242,9 +242,20 @@ impl Root {
         self.other_half_shown(View::QuickCommands)
     }
 
-    /// Is the bookmark list currently shown (not hidden and not collapsed to a bar)?
+    /// Is the bookmark list or Recent list (rendered by `self.sidebar`) currently shown
+    /// (not hidden and not collapsed to a bar)?
+    pub(super) fn sidebar_view_shown(&self) -> bool {
+        self.other_half_shown(View::Bookmarks) || self.other_half_shown(View::Recent)
+    }
+
+    /// Is the bookmark list (or Recent list) currently shown (not hidden and not collapsed to a bar)?
     pub(super) fn bookmarks_shown(&self) -> bool {
-        self.other_half_shown(View::Bookmarks)
+        self.sidebar_view_shown()
+    }
+
+    /// Is the docked History / Transfers panel currently shown and instantiated?
+    pub(super) fn transfers_shown(&self) -> bool {
+        self.other_half_shown(View::Transfers) && self.transfers_panel.is_some()
     }
 
     /// Which browsers are currently drawn, wherever they are docked: `(local_shown,
@@ -2906,11 +2917,26 @@ impl Root {
             let live = self.collect_all_live_transfers(cx);
             let root = cx.weak_entity();
             let view = self.history_view.clone();
-            self.transfers_panel = Some(
-                cx.new(|cx| crate::transfers_panel::TransfersPanel::new(root, live, view, cx)),
+            let panel =
+                cx.new(|cx| crate::transfers_panel::TransfersPanel::new(root, live, view, cx));
+            let sub = cx.subscribe(
+                &panel,
+                |this: &mut Root, _p, ev: &crate::transfers_panel::TransfersEvent, cx| match ev {
+                    crate::transfers_panel::TransfersEvent::Escape => {
+                        if !this.panel.floats.holds(View::Transfers) {
+                            this.in_own_window(false, cx, |r, window, cx| {
+                                r.intent = Some(Intent::ActivePane);
+                                r.sync_focus(window, cx);
+                            });
+                        }
+                    }
+                },
             );
+            self.transfers_panel = Some(panel);
+            self._transfers_panel_sub = Some(sub);
         } else if !need && self.transfers_panel.is_some() {
             self.transfers_panel = None;
+            self._transfers_panel_sub = None;
         }
     }
 
@@ -5358,21 +5384,31 @@ impl Root {
 
     // ------------------------------------------------------------ the pure facts, for tests
 
-    /// Is the keyboard's current place the bookmark list, Quick Commands drawer, or the docked
-    /// Files view (only counting views that are currently shown)? (For the focus rules in `root.rs`.)
+    /// Is the keyboard's current place the bookmark/Recent list, Quick Commands drawer, History
+    /// panel, or the docked Files view (only counting views that are currently shown)? (For the
+    /// focus rules in `root.rs`.)
     pub(super) fn left_has_focus(&self, window: &Window, cx: &gpui::App) -> bool {
-        (self.bookmarks_shown() && self.sidebar.read(cx).has_focus(window, cx))
+        (self.sidebar_view_shown() && self.sidebar.read(cx).has_focus(window, cx))
             || (self.quick_drawer_shown() && self.quick_drawer.read(cx).has_focus(window, cx))
+            || (self.transfers_shown()
+                && self
+                    .transfers_panel
+                    .as_ref()
+                    .is_some_and(|p| p.read(cx).has_focus(window, cx)))
             || self.dock_has_focus(window, cx)
     }
 
-    /// Does any handle belonging to the left panel (bookmark list, Quick Commands drawer, local
-    /// browser, or any docked remote browser, whether currently shown or hidden) hold gpui focus?
-    /// Used by `focus_place` so a hidden left-panel handle is classified as `Place::Other` rather
-    /// than `Place::Unknown`.
+    /// Does any handle belonging to the docked panels (bookmark/Recent list, Quick Commands
+    /// drawer, History panel, local browser, or any docked remote browser, whether currently shown
+    /// or hidden) hold gpui focus? Used by `focus_place` so a hidden panel handle is classified as
+    /// `Place::Other` rather than `Place::Unknown`.
     pub(super) fn any_left_has_focus(&self, window: &Window, cx: &gpui::App) -> bool {
         self.sidebar.read(cx).has_focus(window, cx)
             || self.quick_drawer.read(cx).has_focus(window, cx)
+            || self
+                .transfers_panel
+                .as_ref()
+                .is_some_and(|p| p.read(cx).has_focus(window, cx))
             || self.local.as_ref().is_some_and(|(l, _)| {
                 l.read(cx)
                     .handles(cx)
@@ -5383,6 +5419,366 @@ impl Root {
                 .docks
                 .iter()
                 .any(|d| Self::dock_entry_has_focus(d, window, cx))
+    }
+
+    /// First currently drawn, focusable docked Files browser handle (local or active remote), if any.
+    pub(super) fn first_dock_browser_handle(&self, cx: &gpui::App) -> Option<FocusHandle> {
+        let (show_local, show_remote) = self.dock_shown_sides();
+        if show_local && let Some((l, _)) = &self.local {
+            return Some(l.read(cx).focus_handle(cx));
+        }
+        if show_remote && let Some(i) = self.shown_remote_dock(cx) {
+            return Some(self.docks[i].state.view.focus_handle(cx));
+        }
+        None
+    }
+
+    /// Focus handle for a specific docked `View` ONLY when that view is currently drawn and
+    /// instantiated (never returns an unrendered handle).
+    pub(super) fn dock_view_focus_handle(&self, v: View, cx: &gpui::App) -> Option<FocusHandle> {
+        if self.panel.floats.holds(v) {
+            return None;
+        }
+        match v {
+            View::Bookmarks | View::Recent => self
+                .sidebar_view_shown()
+                .then(|| self.sidebar.read(cx).focus_handle(cx)),
+            View::QuickCommands => self
+                .quick_drawer_shown()
+                .then(|| self.quick_drawer.read(cx).focus_handle(cx)),
+            View::Transfers => self
+                .transfers_shown()
+                .then(|| {
+                    self.transfers_panel
+                        .as_ref()
+                        .map(|p| p.read(cx).focus_handle(cx))
+                })
+                .flatten(),
+            View::LocalFiles => {
+                let (show_local, _) = self.dock_shown_sides();
+                show_local
+                    .then(|| {
+                        self.local
+                            .as_ref()
+                            .map(|(l, _)| l.read(cx).focus_handle(cx))
+                    })
+                    .flatten()
+            }
+            View::Files => {
+                let (_, show_remote) = self.dock_shown_sides();
+                show_remote
+                    .then(|| {
+                        self.shown_remote_dock(cx)
+                            .map(|i| self.docks[i].state.view.focus_handle(cx))
+                    })
+                    .flatten()
+            }
+        }
+    }
+
+    /// True if `h` belongs to any currently drawn view in `Layer::Sidebar` (bookmarks/Recent,
+    /// Quick Commands, Transfers/History, or docked local/remote Files browser).
+    pub(super) fn sidebar_layer_owns_handle(
+        &self,
+        h: &FocusHandle,
+        window: &Window,
+        cx: &gpui::App,
+    ) -> bool {
+        (self.sidebar_view_shown() && *h == self.sidebar.read(cx).focus_handle(cx))
+            || (self.quick_drawer_shown() && self.quick_drawer.read(cx).owns_handle(h, window, cx))
+            || (self.transfers_shown()
+                && self
+                    .transfers_panel
+                    .as_ref()
+                    .is_some_and(|p| p.read(cx).owns_handle(h, window)))
+            || self.dock_owns_handle(h, cx)
+    }
+
+    fn dock_nav_input(&self, cx: &gpui::App) -> left_panel::DockNavInput {
+        left_panel::DockNavInput {
+            sides: self.panel.sides,
+            floats: self.panel.floats,
+            sidebar_visible: self.sidebar_visible,
+            bottom_drawn: self.bottom_drawn,
+            left_plan: self.side_plan(Side::Left),
+            bottom_plan: self.side_plan(Side::Bottom),
+            right_plan: self.side_plan(Side::Right),
+            local_focusable: self.local.is_some(),
+            remote_focusable: self.shown_remote_dock(cx).is_some(),
+            transfers_focusable: self.transfers_panel.is_some(),
+            ai_panel_visible: self.ai_panel_visible,
+            widgets_panel_visible: self.widgets_panel_visible,
+        }
+    }
+
+    fn current_dock_target(
+        &self,
+        window: &Window,
+        cx: &gpui::App,
+    ) -> Option<left_panel::DockTarget> {
+        use left_panel::DockTarget;
+        match self.focus_state(window, cx).owner() {
+            Layer::Terminal | Layer::SshPrompt => Some(DockTarget::Terminal),
+            Layer::AiPanel => Some(DockTarget::AiPanel),
+            Layer::WidgetsPanel => Some(DockTarget::WidgetsPanel),
+            Layer::Sidebar => {
+                if self.sidebar_view_shown() && self.sidebar.read(cx).has_focus(window, cx) {
+                    let v = if self.other_half_shown(View::Bookmarks) {
+                        View::Bookmarks
+                    } else {
+                        View::Recent
+                    };
+                    return self.panel.sides.side_of(v).map(|s| DockTarget::View(s, v));
+                }
+                if self.quick_drawer_shown() && self.quick_drawer.read(cx).has_focus(window, cx) {
+                    return self
+                        .panel
+                        .sides
+                        .side_of(View::QuickCommands)
+                        .map(|s| DockTarget::View(s, View::QuickCommands));
+                }
+                if self.transfers_shown()
+                    && self
+                        .transfers_panel
+                        .as_ref()
+                        .is_some_and(|p| p.read(cx).has_focus(window, cx))
+                {
+                    return self
+                        .panel
+                        .sides
+                        .side_of(View::Transfers)
+                        .map(|s| DockTarget::View(s, View::Transfers));
+                }
+                let (show_local, show_remote) = self.dock_shown_sides();
+                if show_local
+                    && self.local.as_ref().is_some_and(|(l, _)| {
+                        l.read(cx)
+                            .handles(cx)
+                            .iter()
+                            .any(|h| h.contains_focused(window, cx))
+                    })
+                {
+                    return self
+                        .panel
+                        .sides
+                        .side_of(View::LocalFiles)
+                        .map(|s| DockTarget::View(s, View::LocalFiles));
+                }
+                if show_remote
+                    && self
+                        .shown_remote_dock(cx)
+                        .is_some_and(|i| Self::dock_entry_has_focus(&self.docks[i], window, cx))
+                {
+                    return self
+                        .panel
+                        .sides
+                        .side_of(View::Files)
+                        .map(|s| DockTarget::View(s, View::Files));
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn focus_dock_target(
+        &mut self,
+        target: left_panel::DockTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use left_panel::DockTarget;
+        match target {
+            DockTarget::Terminal => {
+                self.intent = Some(Intent::ActivePane);
+                self.sync_focus(window, cx);
+            }
+            DockTarget::AiPanel if self.ai_panel_visible => {
+                self.intent = Some(Intent::AiPanel);
+                self.sync_focus(window, cx);
+            }
+            DockTarget::WidgetsPanel if self.widgets_panel_visible => {
+                self.intent = Some(Intent::WidgetsPanel);
+                self.sync_focus(window, cx);
+            }
+            DockTarget::View(_, v) => {
+                if let Some(h) = self.dock_view_focus_handle(v, cx) {
+                    self.intent = Some(Intent::Dock(h));
+                    self.sync_focus(window, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn unfold_view_on_side(&mut self, side: Side, v: View, cx: &mut Context<Self>) -> bool {
+        let Some(plan) = self.side_plan(side) else {
+            return false;
+        };
+        let mut changed = false;
+        match v {
+            View::Bookmarks | View::Recent | View::QuickCommands | View::Transfers => {
+                if plan.bookmarks == Part::Bar {
+                    self.prefer_bookmarks = true;
+                    changed = true;
+                }
+                if v == View::Transfers && self.transfers_folded {
+                    self.transfers_folded = false;
+                    changed = true;
+                }
+            }
+            View::LocalFiles => {
+                if plan.files == Part::Bar {
+                    self.prefer_bookmarks = false;
+                    changed = true;
+                }
+                if plan.local == Part::Bar {
+                    self.files_active = Which::Local;
+                    changed = true;
+                }
+            }
+            View::Files => {
+                if plan.files == Part::Bar {
+                    self.prefer_bookmarks = false;
+                    changed = true;
+                }
+                if plan.remote == Part::Bar {
+                    self.files_active = Which::Remote;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.sync_transfers_panel(cx);
+            cx.notify();
+        }
+        changed
+    }
+
+    fn focus_dock_side(&mut self, side: Side, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(mode) = self.panel.sides.get(side) {
+            if !self.sidebar_visible {
+                self.set_sidebar_visible(true, window, cx);
+            }
+            if side == Side::Bottom && !self.bottom_drawn {
+                return;
+            }
+            self.ensure_local(window, cx);
+            self.sync_transfers_panel(cx);
+            let mut views = left_panel::dock_views_on_side(&self.dock_nav_input(cx), side);
+            if views.is_empty() {
+                // If every focusable view on this side is currently folded to `Part::Bar`,
+                // unfold the first non-floated focusable candidate and re-check.
+                for v in mode.views() {
+                    if self.panel.floats.holds(v) {
+                        continue;
+                    }
+                    let can_focus = match v {
+                        View::Bookmarks | View::Recent | View::QuickCommands | View::Transfers => {
+                            true
+                        }
+                        View::LocalFiles => self.local.is_some(),
+                        View::Files => self.shown_remote_dock(cx).is_some(),
+                    };
+                    if can_focus && self.unfold_view_on_side(side, v, cx) {
+                        views = left_panel::dock_views_on_side(&self.dock_nav_input(cx), side);
+                        if !views.is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
+            if !views.is_empty() {
+                let target_view = match self.current_dock_target(window, cx) {
+                    Some(left_panel::DockTarget::View(cur_side, cur_view))
+                        if cur_side == side && views.len() > 1 =>
+                    {
+                        let idx = views.iter().position(|&v| v == cur_view).unwrap_or(0);
+                        views[(idx + 1) % views.len()]
+                    }
+                    _ => views[0],
+                };
+                self.focus_dock_target(left_panel::DockTarget::View(side, target_view), window, cx);
+                return;
+            }
+        }
+        if side == Side::Right {
+            if self.ai_panel_visible {
+                self.focus_dock_target(left_panel::DockTarget::AiPanel, window, cx);
+            } else if self.widgets_panel_visible {
+                self.focus_dock_target(left_panel::DockTarget::WidgetsPanel, window, cx);
+            }
+        }
+    }
+
+    pub(super) fn focus_panel_action(
+        &mut self,
+        target: crate::actions::PanelTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.focus_state(window, cx).blocks_content() {
+            return;
+        }
+        use crate::actions::PanelTarget;
+        match target {
+            PanelTarget::Terminal => {
+                self.intent = Some(Intent::ActivePane);
+                self.sync_focus(window, cx);
+            }
+            PanelTarget::Next | PanelTarget::Prev => {
+                let order = left_panel::dock_focus_order(&self.dock_nav_input(cx));
+                let cur = self.current_dock_target(window, cx);
+                if let Some(next) =
+                    left_panel::next_dock_target(&order, cur, target == PanelTarget::Next)
+                {
+                    self.focus_dock_target(next, window, cx);
+                }
+            }
+            PanelTarget::Left => self.focus_dock_side(Side::Left, window, cx),
+            PanelTarget::Right => self.focus_dock_side(Side::Right, window, cx),
+            PanelTarget::Bottom => self.focus_dock_side(Side::Bottom, window, cx),
+        }
+    }
+
+    pub(super) fn cycle_panel_tab_action(
+        &mut self,
+        direction: crate::actions::TabDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.focus_state(window, cx).blocks_content() {
+            return;
+        }
+        let Some(left_panel::DockTarget::View(side, mut active_view)) =
+            self.current_dock_target(window, cx)
+        else {
+            return;
+        };
+        // Bookmarks and Recent share `self.sidebar`; pick whichever tab is active in a tabbed place.
+        if matches!(active_view, View::Bookmarks | View::Recent)
+            && let Some(mode) = self.panel.sides.get(side)
+        {
+            if mode.tabs(View::Bookmarks).len() > 1 {
+                active_view = View::Bookmarks;
+            } else if mode.tabs(View::Recent).len() > 1 {
+                active_view = View::Recent;
+            }
+        }
+        let forward = direction == crate::actions::TabDirection::Next;
+        let Some((_, next_view)) =
+            left_panel::cycle_place_tab(self.panel.sides, active_view, forward)
+        else {
+            return;
+        };
+        self.tab_pick(next_view, window, cx);
+        self.sync_transfers_panel(cx);
+        if let Some(h) = self.dock_view_focus_handle(next_view, cx) {
+            self.intent = Some(Intent::Dock(h));
+        } else {
+            self.intent = Some(Intent::ActivePane);
+        }
+        self.sync_focus(window, cx);
     }
 }
 

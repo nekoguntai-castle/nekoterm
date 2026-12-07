@@ -436,7 +436,10 @@ pub fn default_icon_for_action(action: &crate::actions::Action) -> &'static str 
         Action::FindInTerminal | Action::FocusSearch => "find",
         Action::Settings | Action::OpenProfiles | Action::Themes => "settings",
         Action::CommandPalette => "palette",
-        Action::ToggleSidebar | Action::FocusSidebar => "sidebar",
+        Action::ToggleSidebar
+        | Action::FocusSidebar
+        | Action::FocusPanel { .. }
+        | Action::CyclePanelTab { .. } => "sidebar",
         Action::ToggleBroadcast { .. } | Action::StopBroadcast => "broadcast",
         Action::ToggleLogging => "record",
         Action::ToggleZoom => "zoom",

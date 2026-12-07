@@ -106,6 +106,8 @@ pub fn group_of(a: &Action) -> Group {
         | Action::ToggleQuickCommands
         | Action::FocusSidebar
         | Action::FocusSearch
+        | Action::FocusPanel { .. }
+        | Action::CyclePanelTab { .. }
         | Action::NewBookmark
         | Action::NewGroup => Group::Sidebar,
         Action::Secrets

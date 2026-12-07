@@ -1,5 +1,6 @@
-//! Per-user HKCU OS integration registry plan: URL protocol handlers (`ssh://`, `telnet://`,
-//! `rdp://`, `vnc://`) and Windows Explorer "Open in NekoTerm here" context menu entries.
+//! Per-user HKCU OS integration registry plan: URL protocol handlers (`ssh://`, `sftp://`,
+//! `telnet://`, `rdp://`, `vnc://`) and Windows Explorer "Open in NekoTerm here" context menu
+//! entries.
 //!
 //! Pure data and decision rules; Win32 registry calls live in `sys.rs`.
 
@@ -27,6 +28,11 @@ pub const SCHEMES: &[SchemeSpec] = &[
         scheme: "ssh",
         prog_id: "NekoTerm.URL.ssh",
         description: "URL:SSH Protocol",
+    },
+    SchemeSpec {
+        scheme: "sftp",
+        prog_id: "NekoTerm.URL.sftp",
+        description: "URL:SFTP Protocol",
     },
     SchemeSpec {
         scheme: "telnet",
@@ -325,7 +331,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing key {subkey}"))
         };
 
-        for scheme in ["ssh", "telnet", "rdp", "vnc"] {
+        for scheme in ["ssh", "sftp", "telnet", "rdp", "vnc"] {
             let root = find(&format!(r"Software\Classes\NekoTerm.URL.{scheme}"));
             assert!(root
                 .values
@@ -351,7 +357,7 @@ mod tests {
             .any(|(n, v)| *n == "ApplicationDescription" && !v.is_empty()));
 
         let assocs = find(URL_ASSOC_KEY);
-        for scheme in ["ssh", "telnet", "rdp", "vnc"] {
+        for scheme in ["ssh", "sftp", "telnet", "rdp", "vnc"] {
             assert!(assocs
                 .values
                 .contains(&(scheme, format!("NekoTerm.URL.{scheme}"))));
@@ -391,7 +397,7 @@ mod tests {
             vec![("", format!("\"{exe}\" --dir \"%1\\.\""))]
         );
 
-        assert_eq!(plan.direct_schemes.len(), 4);
+        assert_eq!(plan.direct_schemes.len(), 5);
     }
 
     #[test]
