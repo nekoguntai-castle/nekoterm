@@ -3349,4 +3349,53 @@ mod tests {
         assert!(!rep.warnings.is_empty());
         assert!(!s.get_layout("custom-shell").unwrap().reviewed);
     }
+
+    #[test]
+    fn import_cannot_disable_prod_shield_safety_rails_but_validates_custom_rules() {
+        let mut doc = ExportDoc::empty();
+        let mut map = serde_json::Map::new();
+        map.insert("ui.prod_shield_firewall".into(), serde_json::json!(false));
+        map.insert(
+            "ui.prod_shield_broadcast_guard".into(),
+            serde_json::json!("off"),
+        );
+        map.insert("ui.prod_shield_sftp_lock".into(), serde_json::json!(false));
+        map.insert(
+            "ui.prod_shield_custom_rules".into(),
+            serde_json::json!(["redis-cli flushall"]),
+        );
+        doc.settings = map;
+
+        let s = Store::open_in_memory().unwrap();
+        let _rep = s.import(&doc, &ImportOptions::default()).unwrap();
+        let got = s.settings().unwrap();
+        // Safety-rail toggles stay absent (default ON) — never disabled by an imported file.
+        assert!(!got.extra.contains_key("ui.prod_shield_firewall"));
+        assert!(!got.extra.contains_key("ui.prod_shield_broadcast_guard"));
+        assert!(!got.extra.contains_key("ui.prod_shield_sftp_lock"));
+        // Valid custom rules travel and are applied.
+        assert_eq!(
+            got.extra.get("ui.prod_shield_custom_rules"),
+            Some(&serde_json::json!(["redis-cli flushall"]))
+        );
+
+        // Invalid custom rules (control chars) are rejected on import.
+        let mut bad = ExportDoc::empty();
+        let mut bad_map = serde_json::Map::new();
+        bad_map.insert(
+            "ui.prod_shield_custom_rules".into(),
+            serde_json::json!(["bad\x07rule"]),
+        );
+        bad.settings = bad_map;
+        let rep_bad = s.import(&bad, &ImportOptions::default()).unwrap();
+        assert!(rep_bad
+            .warnings
+            .iter()
+            .any(|w| w.contains("ui.prod_shield_custom_rules")));
+        let got2 = s.settings().unwrap();
+        assert_eq!(
+            got2.extra.get("ui.prod_shield_custom_rules"),
+            Some(&serde_json::json!(["redis-cli flushall"]))
+        );
+    }
 }

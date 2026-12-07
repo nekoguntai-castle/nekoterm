@@ -107,6 +107,12 @@ pub enum StreamEvent {
         submit: crate::view::SubmitKey,
         session_token: u64,
     },
+    /// Broadcast submit key held so `Root` can inspect Production broadcast receivers first.
+    BroadcastSubmit {
+        submit: crate::view::SubmitKey,
+        hidden: bool,
+        session_token: u64,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -700,6 +706,15 @@ impl StreamView {
                     submit: submit.clone(),
                     session_token: *session_token,
                 }),
+                ViewEvent::BroadcastSubmit {
+                    submit,
+                    hidden,
+                    session_token,
+                } => cx.emit(StreamEvent::BroadcastSubmit {
+                    submit: submit.clone(),
+                    hidden: *hidden,
+                    session_token: *session_token,
+                }),
             }),
         );
         self._obs = Some(cx.observe(&view, |this, term, cx| this.on_term_changed(&term, cx)));
@@ -1051,24 +1066,47 @@ impl StreamView {
         (dtr.unwrap_or(true), rts.unwrap_or(true), baud)
     }
 
+    fn observe_blocks_serial_control(&self, cx: &mut Context<Self>) -> bool {
+        if self.observe {
+            cx.emit(StreamEvent::Notice(
+                "Observe mode is on (read-only). Turn off Observe mode to change serial controls."
+                    .into(),
+            ));
+            return true;
+        }
+        false
+    }
+
     pub fn toggle_dtr(&mut self, cx: &mut Context<Self>) {
+        if self.observe_blocks_serial_control(cx) {
+            return;
+        }
         let level = !self.serial_lines(cx).0;
         self.serial_op(cx, |s| s.set_dtr(level));
         cx.notify();
     }
 
     pub fn toggle_rts(&mut self, cx: &mut Context<Self>) {
+        if self.observe_blocks_serial_control(cx) {
+            return;
+        }
         let level = !self.serial_lines(cx).1;
         self.serial_op(cx, |s| s.set_rts(level));
         cx.notify();
     }
 
     pub fn send_break(&mut self, cx: &mut Context<Self>) {
+        if self.observe_blocks_serial_control(cx) {
+            return;
+        }
         self.serial_op(cx, |s| s.send_break(Duration::from_millis(250)));
         cx.notify();
     }
 
     pub fn set_baud(&mut self, baud: u32, cx: &mut Context<Self>) {
+        if self.observe_blocks_serial_control(cx) {
+            return;
+        }
         self.serial_op(cx, |s| s.set_baud_rate(baud));
         self.popover = None;
         cx.notify();

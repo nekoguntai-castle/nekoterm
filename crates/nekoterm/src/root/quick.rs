@@ -266,47 +266,47 @@ impl Root {
             Decision::Refuse(r) => {
                 self.toast(ToastLevel::Info, quick_run::refusal_message(&q.name, r), cx)
             }
-            Decision::Send if fw_hit.is_none() => {
-                self.deliver_quick(&q.name, &resolved, q.enter, &go, skipped, cx)
-            }
-            Decision::Send => {
-                let hit = fw_hit.expect("checked above");
-                let this = cx.entity();
-                let name = q.name.clone();
-                let mut details = vec![binding_trust::DetailLine {
-                    label: "Prod Shield rule".into(),
-                    text: crate::ui::display::display_text(&hit.detail, 200),
-                    danger: true,
-                }];
-                details.extend(quick_run::detail_lines(&resolved, q.enter));
-                let spec = app::ConfirmSpec {
-                    title: format!(
-                        "PROD SHIELD: Run '{}'?",
-                        crate::ui::display::display_text(&q.name, 60)
-                    ),
-                    message: format!(
-                        "This quick command targets a Production pane and matched a destructive command rule ({}). Review every line before running.",
-                        crate::ui::display::display_text(&hit.detail, 160)
-                    ),
-                    confirm_label: "Run anyway".into(),
-                    danger: true,
-                    starts_on_confirm: false,
-                    unattended,
-                    quiet_period: false,
-                    alt: None,
-                    details,
-                    require_phrase: None,
-                    then: std::rc::Rc::new(move |window, cx| {
-                        let (id, fp, name, go) = (id.clone(), fp.clone(), name.clone(), go.clone());
-                        this.update(cx, |r, cx| {
-                            r.finish_quick_command(
-                                id, fp, name, src, session, go, skipped, window, cx,
-                            )
-                        })
-                    }),
-                };
-                self.open_dialog(DialogKind::Confirm(spec), window, cx);
-            }
+            Decision::Send => match fw_hit {
+                None => self.deliver_quick(&q.name, &resolved, q.enter, &go, skipped, cx),
+                Some(hit) => {
+                    let this = cx.entity();
+                    let name = q.name.clone();
+                    let mut details = vec![binding_trust::DetailLine {
+                        label: "Prod Shield rule".into(),
+                        text: crate::ui::display::display_text(&hit.detail, 200),
+                        danger: true,
+                    }];
+                    details.extend(quick_run::detail_lines(&resolved, q.enter));
+                    let spec = app::ConfirmSpec {
+                        title: format!(
+                            "PROD SHIELD: Run '{}'?",
+                            crate::ui::display::display_text(&q.name, 60)
+                        ),
+                        message: format!(
+                            "This quick command targets a Production pane and matched a destructive command rule ({}). Review every line before running.",
+                            crate::ui::display::display_text(&hit.detail, 160)
+                        ),
+                        confirm_label: "Run anyway".into(),
+                        danger: true,
+                        starts_on_confirm: false,
+                        unattended,
+                        quiet_period: false,
+                        alt: None,
+                        details,
+                        require_phrase: None,
+                        then: std::rc::Rc::new(move |window, cx| {
+                            let (id, fp, name, go) =
+                                (id.clone(), fp.clone(), name.clone(), go.clone());
+                            this.update(cx, |r, cx| {
+                                r.finish_quick_command(
+                                    id, fp, name, src, session, go, skipped, window, cx,
+                                )
+                            })
+                        }),
+                    };
+                    self.open_dialog(DialogKind::Confirm(spec), window, cx);
+                }
+            },
             Decision::Ask(question) => {
                 let this = cx.entity();
                 let name = q.name.clone();

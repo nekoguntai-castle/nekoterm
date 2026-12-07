@@ -515,6 +515,14 @@ pub enum ViewEvent {
         submit: SubmitKey,
         session_token: u64,
     },
+    /// A submit key was pressed while broadcasting with at least one Production member and the
+    /// active pane itself did not match (or was on alt-screen). `Root` inspects every participating
+    /// Production receiver's prompt line before sending the submit key to any pane.
+    BroadcastSubmit {
+        submit: SubmitKey,
+        hidden: bool,
+        session_token: u64,
+    },
 }
 
 /// Size of one cell in the terminal font.
@@ -1430,7 +1438,7 @@ impl TerminalView {
         }
     }
 
-    fn emit_observe_blocked_notice(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn emit_observe_blocked_notice(&mut self, cx: &mut Context<Self>) {
         const COOLDOWN: std::time::Duration = std::time::Duration::from_secs(2);
         let now = Instant::now();
         if self
@@ -1453,10 +1461,10 @@ impl TerminalView {
 
     /// Read the current command line on the primary screen for Prod Shield pre-Enter inspection.
     ///
-    /// Security invariant: NEVER reads the terminal grid when `input_hidden()` is true (no-echo /
-    /// password prompt) or when the alternate screen is active.
+    /// Security invariant: NEVER reads the terminal grid when Observe mode is active, when
+    /// `input_hidden()` is true (no-echo / password prompt), or when the alternate screen is active.
     pub fn current_input_line(&self) -> Option<String> {
-        if self.input_hidden() || self.mode().contains(TermMode::ALT_SCREEN) {
+        if self.observe || self.input_hidden() || self.mode().contains(TermMode::ALT_SCREEN) {
             return None;
         }
         let t = self.lifecycle.terminal()?;
@@ -1476,6 +1484,19 @@ impl TerminalView {
     pub fn send_approved_submit(&mut self, submit: &SubmitKey, cx: &mut Context<Self>) -> bool {
         if !self.session_live() || self.inband_blocks_input() || self.observe || self.input_hidden()
         {
+            return false;
+        }
+        self.send_key(&submit.key, submit.key_char.as_deref(), submit.mods, cx)
+    }
+
+    /// Send a submit keystroke immediately after `Root::on_broadcast_submit` verified that no
+    /// participating Production receiver had a destructive command on its prompt line.
+    pub fn send_checked_broadcast_submit(
+        &mut self,
+        submit: &SubmitKey,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.session_live() || self.inband_blocks_input() || self.observe {
             return false;
         }
         self.send_key(&submit.key, submit.key_char.as_deref(), submit.mods, cx)
@@ -2828,23 +2849,43 @@ impl TerminalView {
                 m.shift,
                 ks.modifiers.platform,
             )
-            && !self.input_hidden()
-            && !self.mode().contains(TermMode::ALT_SCREEN)
-            && let Some(line) = self.current_input_line()
-            && let Some(hit) = crate::prod_shield::inspect_command(&line, &self.prod_custom_rules)
         {
-            cx.stop_propagation();
-            cx.emit(ViewEvent::FirewallBlocked {
-                line,
-                hit,
-                submit: SubmitKey {
-                    key: ks.key.clone(),
-                    key_char: ks.key_char.clone(),
-                    mods: m,
-                },
-                session_token: self.session_token(),
-            });
-            return;
+            if !self.input_hidden()
+                && !self.mode().contains(TermMode::ALT_SCREEN)
+                && let Some(line) = self.current_input_line()
+                && let Some(hit) =
+                    crate::prod_shield::inspect_command(&line, &self.prod_custom_rules)
+            {
+                cx.stop_propagation();
+                cx.emit(ViewEvent::FirewallBlocked {
+                    line,
+                    hit,
+                    submit: SubmitKey {
+                        key: ks.key.clone(),
+                        key_char: ks.key_char.clone(),
+                        mods: m,
+                    },
+                    session_token: self.session_token(),
+                });
+                return;
+            }
+            // While broadcasting to at least one Production receiver, let Root inspect each
+            // participating Production receiver's prompt line before sending Enter to any pane
+            // (even when the active pane is non-Production or on the alternate screen). When echo
+            // is off here, only echo-off receivers receive Enter (no prompt lines are ever read).
+            if self.broadcast_active && !self.input_echo_off() {
+                cx.stop_propagation();
+                cx.emit(ViewEvent::BroadcastSubmit {
+                    submit: SubmitKey {
+                        key: ks.key.clone(),
+                        key_char: ks.key_char.clone(),
+                        mods: m,
+                    },
+                    hidden: false,
+                    session_token: self.session_token(),
+                });
+                return;
+            }
         }
         if self.broadcast_active {
             // Asked before the key is sent: the key itself can change the answer (Enter ends a prompt).
@@ -3190,7 +3231,8 @@ impl TerminalView {
                 }
             }
             Wheel::Arrows { app_cursor } => {
-                if !self.inband_blocks_input()
+                if !self.observe
+                    && !self.inband_blocks_input()
                     && let Some(s) = self.lifecycle.running()
                 {
                     let seq = mouse::wheel_arrow(up, app_cursor);
@@ -3694,6 +3736,12 @@ impl EntityInputHandler for TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.observe {
+            if let Some(s) = self.lifecycle.running_mut() {
+                s.marked = None;
+            }
+            return;
+        }
         let marked = (!new_text.is_empty()
             && !self.inband_blocks_input()
             && crate::ui::focus::terminal_accepts_input(window, cx))

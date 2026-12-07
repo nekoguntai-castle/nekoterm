@@ -2897,4 +2897,17 @@ mod search_reset_tests {
         assert!(!ka.check_value(&json!(-1)));
         assert!(!ka.check_value(&json!(301)));
     }
+
+    #[test]
+    fn prod_shield_safety_rails_are_not_exchanged_while_custom_rules_are() {
+        // Safety-rail toggles stay machine-local so an untrusted import cannot silently disable
+        // Prod Shield protections.
+        assert!(!crate::settings::is_exchanged("ui.prod_shield_firewall"));
+        assert!(!crate::settings::is_exchanged(
+            "ui.prod_shield_broadcast_guard"
+        ));
+        assert!(!crate::settings::is_exchanged("ui.prod_shield_sftp_lock"));
+        // Custom rules only tighten matching and remain exchangeable (validated by registry).
+        assert!(crate::settings::is_exchanged("ui.prod_shield_custom_rules"));
+    }
 }

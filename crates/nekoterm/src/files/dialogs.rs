@@ -71,6 +71,12 @@ impl ConflictDialog {
         }
     }
 
+    /// Whether this dialog was opened with SFTP Prod-Lock active (so Overwrite required explicit
+    /// arming).
+    pub fn is_prod_locked(&self) -> bool {
+        self.prod_lock
+    }
+
     /// Whether choosing `action` is allowed given `prod_lock` and `prod_armed`.
     pub fn action_allowed(action: ConflictAction, prod_lock: bool, prod_armed: bool) -> bool {
         !(prod_lock && action == ConflictAction::Overwrite && !prod_armed)
@@ -244,6 +250,12 @@ impl Render for ConflictDialog {
     }
 }
 
+/// Returns `true` when an SFTP confirmation/conflict dialog opened without SFTP Prod-Lock active,
+/// but Prod-Lock became active before the user confirmed (TOCTOU fail-closed abort).
+pub fn prod_lock_mid_dialog_aborted(confirmed_for_prod: bool, prod_locked_now: bool) -> bool {
+    !confirmed_for_prod && prod_locked_now
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,5 +287,13 @@ mod tests {
             false,
             false
         ));
+    }
+
+    #[test]
+    fn prod_lock_mid_dialog_aborts_only_when_lock_activated_after_open() {
+        assert!(prod_lock_mid_dialog_aborted(false, true));
+        assert!(!prod_lock_mid_dialog_aborted(false, false));
+        assert!(!prod_lock_mid_dialog_aborted(true, true));
+        assert!(!prod_lock_mid_dialog_aborted(true, false));
     }
 }

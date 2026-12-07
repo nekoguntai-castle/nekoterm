@@ -168,13 +168,16 @@ pub const PORTABLE_SETTINGS: &[&str] = &[
 /// is also the JSON settings file's list): generic `ui.*` values whose meaning travels with the
 /// bookmarks. Each one is checked by its own module on import (the user's environment labels:
 /// `env_label::clean_list`).
+///
+/// Safety rails (`ui.prod_shield_firewall`, `ui.prod_shield_broadcast_guard`,
+/// `ui.prod_shield_sftp_lock`) are intentionally excluded (machine-local, like `ui.paste_confirm`,
+/// `ui.osc52`, and `ui.inband_transfers`) so importing an untrusted file can never silently
+/// disable Production protections; `ui.prod_shield_custom_rules` only adds extra rules and stays
+/// exchangeable with strict registry validation.
 pub const EXCHANGE_ONLY_SETTINGS: &[&str] = &[
     crate::env_label::SETTING_KEY,
     crate::toolbar::SETTING_KEY,
-    "ui.prod_shield_firewall",
     "ui.prod_shield_custom_rules",
-    "ui.prod_shield_broadcast_guard",
-    "ui.prod_shield_sftp_lock",
 ];
 
 /// Whether an export carries, and an import may change, this setting.
