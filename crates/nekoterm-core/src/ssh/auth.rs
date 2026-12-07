@@ -309,17 +309,25 @@ async fn connect_agent(choice: crate::platform::AgentChoice) -> Result<DynAgent,
     }
 }
 
-fn identity_filter(ep: &Endpoint) -> Option<Vec<PublicKey>> {
-    if !ep.identities_only {
+fn identity_filter_paths(
+    identities_only: bool,
+    identity_files: &[PathBuf],
+) -> Option<Vec<PublicKey>> {
+    if !identities_only {
         return None;
     }
     let mut v = Vec::new();
-    for p in &ep.identity_files {
+    for p in identity_files {
         if let Some(k) = super::key_info::extract_public_key_from_path(p) {
             v.push(k);
         }
     }
     Some(v)
+}
+
+#[cfg(test)]
+fn identity_filter(ep: &Endpoint) -> Option<Vec<PublicKey>> {
+    identity_filter_paths(ep.identities_only, &ep.identity_files)
 }
 
 /// Hashes to try for a key of this algorithm: just `None` for non-RSA keys.
@@ -533,7 +541,14 @@ async fn try_agent(
         // Not fatal (other methods still run); the reason is in the tried list.
         return Ok(Outcome::Nothing);
     };
-    let filter = identity_filter(ctx.ep);
+    let filter = if ctx.ep.identities_only {
+        let paths = ctx.ep.identity_files.clone();
+        tokio::task::spawn_blocking(move || identity_filter_paths(true, &paths))
+            .await
+            .map_err(|e| SshError::Io(e.to_string()))?
+    } else {
+        None
+    };
     let user = ctx.ep.user.clone();
     let mut tried_any = false;
     let mut partial_any = false;

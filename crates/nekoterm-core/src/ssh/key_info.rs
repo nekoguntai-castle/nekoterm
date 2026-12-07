@@ -68,7 +68,19 @@ fn expand_path(path: &Path) -> PathBuf {
 }
 
 fn read_bounded(path: &Path) -> Result<Zeroizing<Vec<u8>>, KeyInspectError> {
-    let mut file = std::fs::File::open(path).map_err(KeyInspectError::Io)?;
+    let pre_meta = std::fs::metadata(path).map_err(KeyInspectError::Io)?;
+    if !pre_meta.is_file() {
+        return Err(KeyInspectError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        )));
+    }
+    if pre_meta.len() > MAX_KEY_INSPECT_BYTES as u64 {
+        return Err(KeyInspectError::TooLarge {
+            limit: MAX_KEY_INSPECT_BYTES,
+        });
+    }
+    let mut file = crate::platform::open_regular_readonly(path).map_err(KeyInspectError::Io)?;
     if let Ok(meta) = file.metadata()
         && meta.len() > MAX_KEY_INSPECT_BYTES as u64
     {
@@ -98,7 +110,22 @@ fn sk_application_from_key_data(kd: &KeyData) -> Option<String> {
     }
 }
 
+fn info_from_certificate(cert: &Certificate) -> KeyFileInfo {
+    let alg = cert.algorithm();
+    let pk = PublicKey::new(cert.public_key().clone(), "");
+    KeyFileInfo {
+        algorithm: alg.to_certificate_type(),
+        fingerprint: pk.fingerprint(HashAlg::Sha256).to_string(),
+        is_security_key: is_security_key_algorithm(&alg),
+        sk_application: sk_application_from_key_data(cert.public_key()),
+        encrypted: false,
+    }
+}
+
 fn info_from_public_key(pk: &PublicKey, encrypted: bool) -> KeyFileInfo {
+    if let KeyData::Certificate(cert) = pk.key_data() {
+        return info_from_certificate(cert);
+    }
     let alg = pk.algorithm();
     KeyFileInfo {
         algorithm: alg.as_str().to_string(),
@@ -109,6 +136,10 @@ fn info_from_public_key(pk: &PublicKey, encrypted: bool) -> KeyFileInfo {
     }
 }
 
+fn clean_openssh_text(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text).trim()
+}
+
 /// Inspect a `.pub`, OpenSSH certificate, or OpenSSH private key file without prompting for a
 /// passphrase or decrypting private key material.
 pub fn inspect_key_file(path: &Path) -> Result<KeyFileInfo, KeyInspectError> {
@@ -116,21 +147,12 @@ pub fn inspect_key_file(path: &Path) -> Result<KeyFileInfo, KeyInspectError> {
     let buf = read_bounded(&expanded)?;
 
     if let Ok(text) = std::str::from_utf8(&buf) {
-        let trimmed = text.trim();
+        let trimmed = clean_openssh_text(text);
+        if let Ok(cert) = Certificate::from_openssh(trimmed) {
+            return Ok(info_from_certificate(&cert));
+        }
         if let Ok(pk) = PublicKey::from_openssh(trimmed) {
             return Ok(info_from_public_key(&pk, false));
-        }
-        if let Ok(cert) = Certificate::from_openssh(trimmed) {
-            let alg = cert.algorithm();
-            let algorithm = alg.to_certificate_type();
-            let pk = PublicKey::new(cert.public_key().clone(), "");
-            return Ok(KeyFileInfo {
-                algorithm,
-                fingerprint: pk.fingerprint(HashAlg::Sha256).to_string(),
-                is_security_key: is_security_key_algorithm(&alg),
-                sk_application: sk_application_from_key_data(cert.public_key()),
-                encrypted: false,
-            });
         }
     }
 
@@ -151,12 +173,15 @@ pub fn inspect_key_file(path: &Path) -> Result<KeyFileInfo, KeyInspectError> {
 }
 
 fn parse_public_key_bytes(buf: &[u8]) -> Option<PublicKey> {
-    let text = std::str::from_utf8(buf).ok()?.trim();
-    if let Ok(pk) = PublicKey::from_openssh(text) {
-        return Some(pk);
-    }
+    let text = clean_openssh_text(std::str::from_utf8(buf).ok()?);
     if let Ok(cert) = Certificate::from_openssh(text) {
         return Some(PublicKey::new(cert.public_key().clone(), cert.comment()));
+    }
+    if let Ok(pk) = PublicKey::from_openssh(text) {
+        return Some(match pk.key_data() {
+            KeyData::Certificate(cert) => PublicKey::new(cert.public_key().clone(), cert.comment()),
+            _ => pk,
+        });
     }
     None
 }
@@ -337,5 +362,104 @@ mod tests {
         .expect("write enc");
         let extracted_enc = extract_public_key_from_path(&enc_only).expect("extracted enc pubkey");
         assert_eq!(extracted_enc.key_data(), sk_priv.public_key().key_data());
+    }
+
+    #[test]
+    fn inspect_and_extract_handle_sk_certificate_and_utf8_bom() {
+        use russh::keys::ssh_key::certificate;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut rng = rand::rng();
+        let ca_key = PrivateKey::random(&mut rng, Algorithm::Ed25519).expect("ca key");
+        let sk_priv = sample_sk_ed25519_private_key();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_secs();
+        let mut builder = certificate::Builder::new_with_random_nonce(
+            &mut rng,
+            sk_priv.public_key(),
+            now.saturating_sub(60),
+            now + 3600,
+        )
+        .expect("cert builder");
+        builder.serial(7).expect("serial");
+        builder.key_id("sk-user-cert").expect("key_id");
+        builder
+            .cert_type(certificate::CertType::User)
+            .expect("type");
+        builder.valid_principal("alice").expect("principal");
+        let cert = builder.sign(&ca_key).expect("sign cert");
+        let cert_line = cert.to_openssh().expect("cert openssh");
+
+        // 1. Inspect and extract -cert.pub directly.
+        let cert_path = dir.path().join("id_ed25519_sk-cert.pub");
+        std::fs::write(&cert_path, format!("{cert_line}\n")).expect("write cert");
+
+        let info = inspect_key_file(&cert_path).expect("inspect sk cert");
+        assert_eq!(info.algorithm, "sk-ssh-ed25519-cert-v01@openssh.com");
+        assert_eq!(
+            info.fingerprint,
+            sk_priv.fingerprint(HashAlg::Sha256).to_string()
+        );
+        assert!(info.is_security_key);
+        assert_eq!(info.sk_application.as_deref(), Some("ssh:"));
+        assert!(!info.encrypted);
+
+        let extracted = extract_public_key_from_path(&cert_path).expect("extract from cert");
+        assert_eq!(extracted.key_data(), sk_priv.public_key().key_data());
+        assert_eq!(extracted.algorithm(), Algorithm::SkEd25519);
+
+        // 2. UTF-8 BOM prefixed .pub file (e.g. written by Windows editors).
+        let bom_path = dir.path().join("bom_id_ed25519_sk.pub");
+        let pub_line = sk_priv.public_key().to_openssh().expect("pub line");
+        std::fs::write(&bom_path, format!("\u{feff}{pub_line}\r\n")).expect("write bom pub");
+
+        let bom_info = inspect_key_file(&bom_path).expect("inspect bom pub");
+        assert_eq!(bom_info.algorithm, "sk-ssh-ed25519@openssh.com");
+        assert!(bom_info.is_security_key);
+        assert_eq!(bom_info.sk_application.as_deref(), Some("ssh:"));
+        let bom_extracted = extract_public_key_from_path(&bom_path).expect("extract bom pub");
+        assert_eq!(bom_extracted.key_data(), sk_priv.public_key().key_data());
+    }
+
+    #[test]
+    fn inspect_and_extract_reject_directories_promptly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let err = inspect_key_file(dir.path()).expect_err("directory must be rejected");
+        assert!(
+            matches!(&err, KeyInspectError::Io(io) if io.kind() == std::io::ErrorKind::InvalidInput),
+            "expected InvalidInput for directory, got {err:?}"
+        );
+        assert!(extract_public_key_from_path(dir.path()).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspect_and_extract_reject_fifo_without_hanging() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fifo = dir.path().join("id_ed25519_sk_fifo");
+        let c_path = CString::new(fifo.as_os_str().as_bytes()).expect("cstr");
+        // SAFETY: `c_path` is a valid NUL-terminated path for `mkfifo`.
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+
+        let t0 = Instant::now();
+        let err = inspect_key_file(&fifo).expect_err("fifo must be rejected");
+        assert!(
+            matches!(&err, KeyInspectError::Io(io) if io.kind() == std::io::ErrorKind::InvalidInput),
+            "expected InvalidInput for FIFO, got {err:?}"
+        );
+        assert!(extract_public_key_from_path(&fifo).is_none());
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "FIFO inspection took too long: {:?}",
+            t0.elapsed()
+        );
     }
 }
