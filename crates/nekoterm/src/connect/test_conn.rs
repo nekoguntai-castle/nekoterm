@@ -133,6 +133,16 @@ impl Prompter for TestPrompter {
                 format!("{} sent a login banner (not shown)", hop.describe())
             }
             Progress::Warning(w) => format!("Warning: {w}"),
+            Progress::SecurityKeyTouch {
+                hop,
+                key_type,
+                fingerprint,
+                ..
+            } => format!(
+                "Waiting for security key touch on {} ({key_type}, {fingerprint})",
+                hop.describe()
+            ),
+            Progress::SecurityKeyDone { .. } => "Security key touch finished".to_string(),
             Progress::Connected => "Authenticated".to_string(),
         };
         self.note(|n| n.steps.push(line));
@@ -314,6 +324,13 @@ mod tests {
         assert!(!futures::executor::block_on(
             p.confirm_unknown_host(unknown)
         ));
+        p.progress(Progress::SecurityKeyTouch {
+            hop: hop(),
+            key_type: "sk-ssh-ed25519@openssh.com".into(),
+            fingerprint: "SHA256:testkey".into(),
+            comment: nekoterm_core::ssh::Untrusted::line("token", 80),
+        });
+        p.progress(Progress::SecurityKeyDone { hop: hop() });
         p.progress(Progress::Connected);
         let n = notes.lock().expect("lock");
         assert_eq!(n.needs.len(), 2);
@@ -328,6 +345,13 @@ mod tests {
                 .iter()
                 .any(|s| s.contains("Connect once from a tab"))
         );
+        assert!(
+            n.steps
+                .iter()
+                .any(|s| s.contains("Waiting for security key touch")
+                    && s.contains("sk-ssh-ed25519@openssh.com"))
+        );
+        assert!(n.steps.iter().any(|s| s == "Security key touch finished"));
         assert_eq!(n.steps.last().map(String::as_str), Some("Authenticated"));
     }
 
