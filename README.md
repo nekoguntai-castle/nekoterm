@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/nekoguntai-castle/nekoterm/releases">Releases (v0.1.0)</a> &middot;
+  <a href="https://github.com/nekoguntai-castle/nekoterm/releases">Releases (v0.1.1)</a> &middot;
   <a href="#screenshots">Screenshots</a> &middot;
   <a href="#highlights">Highlights</a> &middot;
   <a href="#install">Install</a> &middot;
@@ -64,12 +64,13 @@
 
 ### Security, Sync & Automation
 - **Secrets by construction**: destination-bound credentials in the OS keychain or an auto-locking Argon2id + XChaCha20-Poly1305 vault.
-- **Safe defaults**: Private tabs (no history, session-only host keys), untrusted server text sanitization, confirmed deep links, and [minisign-verified updates](docs/features/updates.md).
+- **Safe defaults & Prod Shield**: Pre-Enter command firewall on `PROD` panes, **Observe Mode** read-only lock (`Ctrl+Shift+F9`), cross-environment broadcast guard + per-pane opt-out, SFTP Prod-Lock, Private tabs, untrusted text sanitization, confirmed deep links (`ssh://`, `sftp://`, `telnet://`, `rdp://`, `vnc://`), and [minisign-verified updates](docs/features/updates.md).
+- **Easy migration**: previewed, non-destructive bookmark & theme importers for PuTTY (`.reg` & Windows Registry), MobaXterm, Tabby, Electerm, and Windows Terminal, plus a first-run Welcome tab.
 - **Local-first sync & tools**: encrypted file sync (`nekoterm-sync-v1`, 3-way conflict preview), Quick Commands with `{{placeholder}}` variables, opt-in AI drawer, and a read-only `nekoterm --mcp` server.
 
 ---
 
-## Platform Support (`v0.1.0`)
+## Platform Support (`v0.1.1`)
 
 | Platform | Packages | Status |
 | --- | --- | --- |
@@ -79,12 +80,12 @@
 | **Linux arm64** | Source build (`.tar.gz` via release CI) | Packaging verified in release scripts; no automated E2E runner yet |
 | **macOS arm64 / x64** | Source build (`.dmg` via release CI) | Metal build, `Cmd` bindings, `libproc` CWD, and `.dmg` updater implemented; unverified on Apple hardware |
 
-**Known limits in `v0.1.0`:**
+**Known limits in `v0.1.1`:**
 - **Unsigned binaries**: Windows and macOS executables are not Authenticode/Apple-notarized yet (planned for `v0.2.0`), so SmartScreen/Gatekeeper warn on first run. Verify downloads with `.minisig` against [`packaging/minisign.pub`](packaging/minisign.pub) (key id `EA8BA53E8E3CAB99`).
 - **RDP is TLS-only**: CredSSP / NLA support is planned for `v0.2.0`, so Windows hosts requiring NLA cannot be connected to yet.
 - **Hardware coverage**: macOS Apple hardware, live Linux Secret Service / macOS Keychain, CJK IME composition, and physical serial adapters need wider real-world testing.
 
-See [docs/ROADMAP.md](docs/ROADMAP.md) for `v0.1.1` (Prod Shield, competitor importers, Welcome tab), `v0.2.0`, and `v0.3.0+`.
+See [docs/ROADMAP.md](docs/ROADMAP.md) for planned `v0.2.0` (RDP CredSSP/NLA, Live Broadcast Fleet Diff, code signing/package managers, FIDO2) and `v0.3.0+` milestones.
 
 ---
 
