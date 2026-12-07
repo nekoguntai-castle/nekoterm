@@ -199,21 +199,23 @@ try {
     foreach ($f in $files) { $want[$f.Name] = Get-FileSha256 $f.FullName }
 
     # Download an asset of a Forgejo release back and return the SHA-256 of what came back.
-    $fetchHash = {
-        param($asset, $rid)
+    # Keep this as a script-scoped function (not .GetNewClosure()) so dot-sourced helpers
+    # from publish-lib.ps1 (Get-RebasedUrl, Test-HttpNotFound, Get-FileSha256) still resolve
+    # when publish-forgejo-release.ps1 is invoked inside a child scope.
+    function Get-RemoteAssetSha256($Asset, $Rid) {
         # The path the server gives, on this script's own base (ROOT_URL may differ in case or port); on a 404 the asset endpoint.
-        $u = Get-RebasedUrl $fj.Base ([string]$asset.browser_download_url)
+        $u = Get-RebasedUrl $fj.Base ([string]$Asset.browser_download_url)
         $o = Join-Path $back ([guid]::NewGuid().ToString('N'))
         try { [void](& $http -Method GET -Url $u -OutFile $o -Accept 'application/octet-stream') }
         catch {
             if (-not (Test-HttpNotFound $_.Exception)) { throw }
-            [void](& $http -Method GET -Url "$api/releases/$rid/assets/$($asset.id)" -OutFile $o -Accept 'application/octet-stream')
+            [void](& $http -Method GET -Url "$api/releases/$Rid/assets/$($Asset.id)" -OutFile $o -Accept 'application/octet-stream')
         }
-        if (-not (Test-Path -LiteralPath $o -PathType Leaf)) { throw "$($asset.name) was not downloaded from Forgejo" }
+        if (-not (Test-Path -LiteralPath $o -PathType Leaf)) { throw "$($Asset.name) was not downloaded from Forgejo" }
         $h = Get-FileSha256 $o
         Remove-Item -LiteralPath $o -Force
         $h
-    }.GetNewClosure()
+    }
 
     # An existing release: an asset that is there must be the same file; only the missing ones are uploaded.
     $have = @{}
@@ -223,7 +225,7 @@ try {
         foreach ($a in @((& $getJson "$api/releases/$releaseId").assets)) { $have[[string]$a.name] = $a }
         foreach ($f in $files) {
             if ($have.ContainsKey($f.Name)) {
-                if ((& $fetchHash $have[$f.Name] $releaseId) -ne $want[$f.Name]) { throw "the asset $($f.Name) on Forgejo differs from the local file; it is never overwritten (delete it there first if it is wrong)" }
+                if ((Get-RemoteAssetSha256 $have[$f.Name] $releaseId) -ne $want[$f.Name]) { throw "the asset $($f.Name) on Forgejo differs from the local file; it is never overwritten (delete it there first if it is wrong)" }
                 Write-Host "$(Safe $f.Name) is already there and identical"
             }
         }
@@ -251,7 +253,7 @@ try {
         if (-not $want.ContainsKey($n)) { if ($existing) { continue }; throw "Forgejo has an unexpected asset $n" }
         if ($seen.ContainsKey($n)) { throw "Forgejo lists $n twice" }
         $seen[$n] = $true
-        if ((& $fetchHash $a $releaseId) -ne $want[$n]) { throw "$n differs from the local file after the upload (SHA-256 mismatch)" }
+        if ((Get-RemoteAssetSha256 $a $releaseId) -ne $want[$n]) { throw "$n differs from the local file after the upload (SHA-256 mismatch)" }
         Write-Host "$(Safe $n) verified (SHA-256 $($want[$n].Substring(0, 12))...)"
     }
     foreach ($n in $want.Keys) { if (-not $seen.ContainsKey($n)) { throw "Forgejo does not list $n after the upload" } }
