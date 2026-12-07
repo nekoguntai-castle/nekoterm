@@ -9,6 +9,7 @@ pub mod combo;
 pub mod display;
 pub mod dock;
 pub mod ellipsis;
+pub mod fleet_diff;
 pub mod floating;
 pub mod focus;
 pub mod icons;
