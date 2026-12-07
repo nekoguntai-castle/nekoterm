@@ -729,6 +729,7 @@ impl StreamView {
                     session_token: *session_token,
                     event: event.clone(),
                 }),
+                ViewEvent::Tmux(_) => {}
             }),
         );
         self._obs = Some(cx.observe(&view, |this, term, cx| this.on_term_changed(&term, cx)));

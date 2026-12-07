@@ -249,6 +249,8 @@ pub struct TermSettings {
     pub bell: BellMode,
     /// Detect in-band file transfer signatures (`ui.inband_transfers`).
     pub inband_transfers: bool,
+    /// Handling mode for `tmux -CC` control-mode sequences (`ui.tmux_cc_mode`).
+    pub tmux_cc_mode: crate::tmux_ui::TmuxCcMode,
     /// Session logging of a tab started with these settings (`None`: not logging).
     pub log: Option<crate::streams::logging::LogSpec>,
     /// Opacity of the default background fill (below 1 only with a window backdrop on).
@@ -282,6 +284,7 @@ impl Default for TermSettings {
             notifications: crate::notifications::NotifyMode::Background,
             bell: BellMode::Visual,
             inband_transfers: true,
+            tmux_cc_mode: crate::tmux_ui::TmuxCcMode::Ask,
             log: None,
             bg_alpha: 1.0,
             bg_image: None,
@@ -543,6 +546,8 @@ pub enum ViewEvent {
         session_token: u64,
         event: crate::ui::fleet_diff::FleetMarkEvent,
     },
+    /// A `tmux -CC` control-mode adapter event (offer, wire bytes, dismiss, or exit).
+    Tmux(crate::tmux_ui::TmuxAdapterMsg),
 }
 
 /// Size of one cell in the terminal font.
@@ -1910,16 +1915,22 @@ impl TerminalView {
 
     fn spawn_local(&self, cols: u16, rows: u16) -> Result<Connected, String> {
         let detect = self.settings.inband_transfers;
+        let tmux_mode = self.settings.tmux_cc_mode;
         match &self.local_launch {
             Some(l) => {
-                let c = LocalSession::spawn_spec_with((l.spec)(cols, rows), detect)?;
+                let c = LocalSession::spawn_spec_with((l.spec)(cols, rows), detect, tmux_mode)?;
                 if let Some(p) = &l.post_input {
                     c.session.write(p.as_bytes());
                 }
                 Ok(c)
             }
-            None => LocalSession::spawn_with(cols, rows, detect),
+            None => LocalSession::spawn_with(cols, rows, detect, tmux_mode),
         }
+    }
+
+    /// Return the attached `tmux -CC` stream adapter control handle, if any.
+    pub fn tmux_control(&self) -> Option<crate::tmux_ui::TmuxAdapterControl> {
+        self.lifecycle.terminal().and_then(|t| t.session.tmux())
     }
 
     /// A view on an already connected session (SSH), started at `cols` x `rows`.
@@ -2034,6 +2045,7 @@ impl TerminalView {
             == crate::notifications::NotifyMode::Off
             && settings.notifications != crate::notifications::NotifyMode::Off;
         let inband_changed = settings.inband_transfers != self.settings.inband_transfers;
+        let tmux_changed = settings.tmux_cc_mode != self.settings.tmux_cc_mode;
         self.font = settings.font.clone();
         self.font_size = new_effective;
         // The logging spec is replaced like the rest, whatever it is (also `None`): it only decides
@@ -2067,6 +2079,9 @@ impl TerminalView {
                     ctl.decline(id, false);
                 }
             }
+        }
+        if tmux_changed && let Some(ctl) = self.tmux_control() {
+            ctl.set_mode(settings.tmux_cc_mode);
         }
         if theme_changed {
             self.theme = theme.clone();
@@ -2265,6 +2280,9 @@ impl TerminalView {
                     blink_expired: false,
                 }));
                 self.sync_inband_detection(self.settings.inband_transfers);
+                if let Some(ctl) = self.tmux_control() {
+                    ctl.set_mode(self.settings.tmux_cc_mode);
+                }
                 if is_local {
                     self.check_shell_dir(cx);
                 }
@@ -2390,6 +2408,7 @@ impl TerminalView {
             fresh_clipboard,
             fresh_notifs,
             inband_items,
+            tmux_items,
             fresh_fleet_marks,
             fleet_token,
             exited,
@@ -2444,6 +2463,13 @@ impl TerminalView {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .drain(..)
                 .collect();
+            let tmux_items: Vec<_> = t
+                .shared
+                .tmux_queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .drain(..)
+                .collect();
             let fresh_fleet_marks = t.shared.take_fleet_marks();
             (
                 title_changed,
@@ -2456,6 +2482,7 @@ impl TerminalView {
                 fresh_clipboard,
                 fresh_notifs,
                 inband_items,
+                tmux_items,
                 fresh_fleet_marks,
                 fleet_token,
                 exited,
@@ -2537,6 +2564,10 @@ impl TerminalView {
                 crate::terminal::SharedInband::Msg(msg) => self.handle_inband_msg(msg, cx),
                 crate::terminal::SharedInband::Ask(req) => self.handle_inband_ask(req, cx),
             }
+        }
+        // Drain `tmux -CC` events BEFORE `if exited` so `%exit` or final wire bytes are never dropped.
+        for msg in tmux_items {
+            cx.emit(ViewEvent::Tmux(msg));
         }
         // Drain Fleet Diff marks BEFORE `if exited` so a final command output arriving right
         // before process exit is never dropped.

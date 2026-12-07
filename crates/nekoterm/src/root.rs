@@ -2943,6 +2943,7 @@ impl Root {
                         session_token,
                         event,
                     } => this.on_fleet_mark(id, *session_token, event.clone(), window, cx),
+                    ViewEvent::Tmux(_) => {}
                 })
             }
             Pane::Ssh(view) => {
@@ -3100,6 +3101,7 @@ impl Root {
                         session_token,
                         event,
                     } => this.on_fleet_mark(id, *session_token, event.clone(), window, cx),
+                    SshEvent::Tmux(_) => {}
                     SshEvent::Disconnected => {
                         let was_private = this.ws.pane(id).is_some_and(|p| p.private);
                         crate::window_hub::fleet_pane_ended(

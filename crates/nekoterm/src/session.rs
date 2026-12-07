@@ -83,6 +83,8 @@ pub enum SessionEvent {
     State(StateChange),
     /// An in-band transfer event or ignored control.
     Inband(InbandMsg),
+    /// A `tmux -CC` control-mode adapter event (offer, wire bytes, dismiss, exit).
+    Tmux(crate::tmux_ui::TmuxAdapterMsg),
     /// The session is over, and why. Nothing follows.
     End(SessionEnd),
 }
@@ -124,6 +126,10 @@ pub trait Session: Send + Sync {
     fn inband(&self) -> Option<nekoterm_core::inband::InbandControl> {
         None
     }
+    /// Controls for the attached `tmux -CC` stream gate, if any.
+    fn tmux(&self) -> Option<crate::tmux_ui::TmuxAdapterControl> {
+        None
+    }
 }
 
 /// The read side of a session. `recv` blocks until the next event and returns
@@ -151,19 +157,32 @@ pub struct Connected {
 pub struct LocalSession;
 
 impl LocalSession {
-    /// Start the user's default shell with initial in-band detection setting.
-    pub fn spawn_with(cols: u16, rows: u16, detect_inband: bool) -> Result<Connected, String> {
-        Self::spawn_spec_with(SpawnSpec::default_shell(cols, rows), detect_inband)
+    /// Start the user's default shell with initial in-band detection and `tmux -CC` mode settings.
+    pub fn spawn_with(
+        cols: u16,
+        rows: u16,
+        detect_inband: bool,
+        tmux_mode: crate::tmux_ui::TmuxCcMode,
+    ) -> Result<Connected, String> {
+        Self::spawn_spec_with(
+            SpawnSpec::default_shell(cols, rows),
+            detect_inband,
+            tmux_mode,
+        )
     }
 
     /// Start `spec` on a PTY. A shell that cannot start is an error here (the tab shows it), not a
     /// session that ends at once.
     pub fn spawn_spec(spec: SpawnSpec) -> Result<Connected, String> {
-        Self::spawn_spec_with(spec, true)
+        Self::spawn_spec_with(spec, true, crate::tmux_ui::TmuxCcMode::Ask)
     }
 
-    /// Start `spec` on a PTY with initial in-band detection setting.
-    pub fn spawn_spec_with(spec: SpawnSpec, detect_inband: bool) -> Result<Connected, String> {
+    /// Start `spec` on a PTY with initial in-band detection and `tmux -CC` mode settings.
+    pub fn spawn_spec_with(
+        spec: SpawnSpec,
+        detect_inband: bool,
+        tmux_mode: crate::tmux_ui::TmuxCcMode,
+    ) -> Result<Connected, String> {
         let shell = spec.exec.clone();
         let (byte, rx) = nekoterm_core::stream::spawn_pty("tab", spec);
         if let nekoterm_core::stream::SessionState::Ended(
@@ -172,11 +191,12 @@ impl LocalSession {
         {
             return Err(format!("could not start {shell}: {why}"));
         }
-        crate::streams::adapter::connected_with_detect(
+        crate::streams::adapter::connected_with_options(
             byte,
             rx,
             crate::streams::adapter::Flavour::Local,
             detect_inband,
+            tmux_mode,
         )
     }
 }
@@ -273,7 +293,8 @@ mod tests {
                     | SessionEvent::Echo(_)
                     | SessionEvent::Notice(_)
                     | SessionEvent::State(_)
-                    | SessionEvent::Inband(_),
+                    | SessionEvent::Inband(_)
+                    | SessionEvent::Tmux(_),
                 ) => {}
                 Some(SessionEvent::End(e)) => {
                     assert_eq!(e, SessionEnd::ClosedLocally);
