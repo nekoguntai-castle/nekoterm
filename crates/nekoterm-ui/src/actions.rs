@@ -5504,15 +5504,14 @@ mod tests {
             assert_eq!(terminal_use(&c), None, "{text}");
             assert_eq!(km.lookup(&c), Some(act), "{text}");
         }
-        // Reserved / WM-intercepted chords must remain unbound by panel navigation.
-        for avoided in [
-            "alt-f6",
-            "alt-shift-f6",
-            "alt-f7",
-            "alt-shift-f7",
-            "ctrl-shift-f9",
-        ] {
+        // WM-intercepted chords must remain unbound, and ctrl-shift-f9 stays bound to Observe Mode.
+        for avoided in ["alt-f6", "alt-shift-f6", "alt-f7", "alt-shift-f7"] {
             assert_eq!(km.lookup(&chord(avoided)), None, "{avoided}");
         }
+        assert_eq!(
+            km.lookup(&chord("ctrl-shift-f9")),
+            Some(Action::ToggleObserveMode),
+            "ctrl-shift-f9 must stay reserved for ToggleObserveMode"
+        );
     }
 }
