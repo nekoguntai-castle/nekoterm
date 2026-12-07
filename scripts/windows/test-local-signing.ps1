@@ -169,7 +169,7 @@ try {
     Check 'publish -DryRun refuses signatures that do not match the public key' ($r.Exit -ne 0)
     $r = Run 'publish-github-release.ps1' @('-Dir', $dir3, '-Version', $ver, '-Minisign', $Minisign, '-Arches', 'arm64', '-DryRun', '-PubKeyFile', $u.Pub, '-KeyId', $u.Id)
     Check 'publish refuses when the tag does not exist locally' ($r.Exit -ne 0 -and $r.Out -match 'does not exist in this repository')
-    $r = Run 'release.ps1' @('-ConptyDir', $work, '-Sign', '-Arch', 'arm64', '-Minisign', $Minisign, '-KeyStorePath', (Join-Path $work 'nostorek.dpapi'))
+    $r = Run 'release.ps1' @('-ConptyDir', $work, '-Sign', '-AllowFinal', '-Arch', 'arm64', '-Minisign', $Minisign, '-KeyStorePath', (Join-Path $work 'nostorek.dpapi'))
     Check 'release.ps1 -Sign stops before any build when there is no stored key' ($r.Exit -eq 2 -and $r.Out -match 'no stored signing key')
 
     # ---- 7. a caller-supplied -KeyFile is never overwritten or deleted
@@ -700,6 +700,84 @@ try {
         Check 'publish-github-release.ps1 -Forgejo refuses (even in a dry run) when the tag is not on Forgejo' ($r.Exit -ne 0 -and $r.Out -match 'does\s+not\s+exist\s+on\s+Forgejo' -and $r.Out -notmatch 'DRY RUN')
         $gp3 = $gp2.Clone(); $gp3.Remote = 'no-such-remote'; $gp3.RemoteUrl = ''; $r = & $runGh $gp3 (New-FakeForgejo $S)
         Check 'publish-github-release.ps1 passes -Remote on (an unknown remote name is reported)' ($r.Exit -ne 0 -and $r.Out -match 'no-such-remote')
+
+        # Child-scope isolation: running publish-forgejo-release.ps1 from a fresh pwsh where publish-lib.ps1 is NOT
+        # in the global scope (the way publish-github-release.ps1 -Forgejo invokes it via Invoke-ForgejoMirror).
+        # Must exercise Get-RebasedUrl, Test-HttpNotFound (404 fallback), and Get-FileSha256 inside read-back.
+        $childHarness = Join-Path $work 'child-scope-forgejo.ps1'
+        Set-Content -LiteralPath $childHarness -Encoding UTF8 -Value @'
+param([string]$Script, [string]$UploadDir, [string]$Version, [string]$Minisign, [string]$ExpectedCommit, [string]$PubKeyFile, [string]$KeyId)
+$ErrorActionPreference = 'Stop'
+$state = @{ Blobs = @{}; BlobById = @{}; Releases = [System.Collections.ArrayList]::new(); Next = 10; FallbackHits = 0 }
+$mock = {
+    param($Method, $Url, $Body = $null, $InFile = '', $OutFile = '', $Accept = '')
+    $base = 'https://forge.example.test'
+    $api = "$base/api/v1/repos/own/repo"
+    if ($Url -like "$api/tags/*") { return [pscustomobject]@{ commit = [pscustomobject]@{ sha = $ExpectedCommit } } }
+    if ($Url -like "$api/releases/tags/*" -or $Url -match '/releases\?per_page=') {
+        if ($Url -like "$api/releases/tags/*") { throw [System.Net.Http.HttpRequestException]::new('Not Found', $null, [System.Net.HttpStatusCode]::NotFound) }
+        return @()
+    }
+    if ($Method -eq 'POST' -and $Url -eq "$api/releases") {
+        $rel = [pscustomobject]@{ id = $state.Next++; tag_name = $Body.tag_name; draft = $Body.draft; prerelease = $Body.prerelease; html_url = "$base/own/repo/releases/tag/$($Body.tag_name)"; assets = [System.Collections.ArrayList]::new() }
+        [void]$state.Releases.Add($rel); return $rel
+    }
+    if ($Method -eq 'POST' -and $Url -match '/releases/(\d+)/assets\?name=(.+)$') {
+        $rel = $state.Releases | Where-Object { $_.id -eq [int]$Matches[1] }; $n = [uri]::UnescapeDataString($Matches[2])
+        $aid = $state.Next++; $bytes = [IO.File]::ReadAllBytes($InFile)
+        $state.Blobs["$base/attachments/$n"] = $bytes; $state.BlobById[$aid] = $bytes
+        [void]$rel.assets.Add([pscustomobject]@{ id = $aid; name = $n; browser_download_url = "https://FORGE.example.test:3000/attachments/$n" }); return
+    }
+    if ($Method -eq 'GET' -and $Url -match '/releases/\d+/assets/(\d+)$') { $state.FallbackHits++; [IO.File]::WriteAllBytes($OutFile, $state.BlobById[[int]$Matches[1]]); return }
+    if ($Method -eq 'GET' -and $Url -match '/releases/(\d+)$') { return ($state.Releases | Where-Object { $_.id -eq [int]$Matches[1] }) }
+    if ($Method -eq 'GET' -and $state.Blobs.ContainsKey($Url)) {
+        if ($state.FallbackHits -eq 0) { throw [System.Net.Http.HttpRequestException]::new('Not Found', $null, [System.Net.HttpStatusCode]::NotFound) }
+        [IO.File]::WriteAllBytes($OutFile, $state.Blobs[$Url]); return
+    }
+    if ($Method -eq 'PATCH' -and $Url -match '/releases/(\d+)$') { $rel = $state.Releases | Where-Object { $_.id -eq [int]$Matches[1] }; $rel.draft = $Body.draft; return $rel }
+    throw "unexpected $Method $Url"
+}.GetNewClosure()
+& {
+    & $Script -UploadDir $UploadDir -Version $Version -Minisign $Minisign -Arches @('arm64') `
+        -ExpectedCommit $ExpectedCommit -PubKeyFile $PubKeyFile -KeyId $KeyId `
+        -RemoteUrl 'https://forge.example.test/own/repo.git' -ForgejoHost 'forge.example.test' `
+        -HttpInvoker $mock
+}
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+if ($state.FallbackHits -lt 1) { Write-Host 'expected at least one 404 fallback hit'; exit 2 }
+'@
+        $childOut = & $pwsh -NoProfile -File $childHarness -Script $fjScript -UploadDir $dir3 -Version $ver -Minisign $Minisign -ExpectedCommit $c1 -PubKeyFile $u.Pub -KeyId $u.Id 2>&1 | Out-String
+        $childExit = $LASTEXITCODE
+        $script:last = $childOut
+        Check "publish-forgejo-release.ps1 works in a clean child pwsh scope without global publish-lib functions (exit $childExit)" ($childExit -eq 0 -and $childOut -match 'published on Forgejo:')
+
+        # Sibling closure-scope check: New-HttpInvoker must enforce ErrorActionPreference='Stop' even when
+        # called from a child scope while global ErrorActionPreference is the PowerShell default ('Continue').
+        $invHarness = Join-Path $work 'child-scope-invoker.ps1'
+        Set-Content -LiteralPath $invHarness -Encoding UTF8 -Value @'
+param([string]$LibPath, [string]$MissingFile)
+$global:ErrorActionPreference = 'Continue'
+$script:reachedRest = $false
+function global:Invoke-RestMethod { $script:reachedRest = $true; $null }
+$threw = $false
+& {
+    $ErrorActionPreference = 'Stop'
+    Set-StrictMode -Version 2.0
+    . $LibPath
+    $inv = New-HttpInvoker 'https://forge.example.test' 'fjtoken-TEST' ''
+    try { [void](& $inv -Method POST -Url 'https://forge.example.test/api/v1/repos/own/repo/releases/1/assets?name=a' -InFile $MissingFile) }
+    catch { $script:threw = $true }
+}
+if (-not $script:threw -or $script:reachedRest) {
+    Write-Host "threw=$($script:threw) reachedRest=$($script:reachedRest)"
+    exit 1
+}
+Write-Host 'ok: New-HttpInvoker stopped on missing InFile'
+'@
+        $invOut = & $pwsh -NoProfile -File $invHarness -LibPath (Join-Path $here 'publish-lib.ps1') -MissingFile (Join-Path $work 'does-not-exist.bin') 2>&1 | Out-String
+        $invExit = $LASTEXITCODE
+        $script:last = $invOut
+        Check "New-HttpInvoker enforces ErrorActionPreference='Stop' in a child scope when global is 'Continue' (exit $invExit)" ($invExit -eq 0 -and $invOut -match 'stopped on missing InFile')
 
         # no URL literal in the scripts except GitHub's and the fixtures of this test file
         $lits = @(Select-String -Path $fjScript, (Join-Path $here 'publish-lib.ps1'), $ghs -Pattern 'https?://(?!api\.github\.com|github\.com|jedisct1\.github\.io|\$)[A-Za-z0-9]' | ForEach-Object { $_.Line.Trim() })
