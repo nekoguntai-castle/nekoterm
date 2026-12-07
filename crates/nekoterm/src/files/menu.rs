@@ -24,6 +24,7 @@ pub struct MenuRequest {
 pub enum Choice {
     /// A folder: go into it.
     Open,
+    Preview,
     Edit,
     Download,
     Permissions,
@@ -37,6 +38,7 @@ impl Choice {
     pub fn id(self) -> &'static str {
         match self {
             Choice::Open => "open",
+            Choice::Preview => "preview",
             Choice::Edit => "edit",
             Choice::Download => "download",
             Choice::Permissions => "permissions",
@@ -50,6 +52,7 @@ impl Choice {
     pub fn parse(id: &str) -> Option<Choice> {
         [
             Choice::Open,
+            Choice::Preview,
             Choice::Edit,
             Choice::Download,
             Choice::Permissions,
@@ -77,6 +80,13 @@ pub fn remote_items(
     let mut v = Vec::new();
     if one && kind == FileType::Dir {
         v.push(MenuItem::new(Choice::Open.id(), "Open").enabled(connected));
+    }
+    if one && matches!(kind, FileType::File | FileType::Symlink) {
+        v.push(
+            MenuItem::new(Choice::Preview.id(), "Quick Preview")
+                .shortcut("Space")
+                .enabled(connected),
+        );
     }
     if one && kind == FileType::File {
         v.push(
@@ -203,11 +213,12 @@ mod tests {
     }
 
     #[test]
-    fn one_file_gets_edit_download_permissions_rename_delete_copy_and_properties() {
+    fn one_file_gets_preview_edit_download_permissions_rename_delete_copy_and_properties() {
         let v = remote_items(FileType::File, 1, true, true);
         assert_eq!(
             ids(&v),
             [
+                "preview",
                 "edit",
                 "download",
                 "permissions",
@@ -218,42 +229,57 @@ mod tests {
             ]
         );
         assert!(v.iter().all(|i| i.enabled));
+        let preview_item = v.iter().find(|i| i.id == "preview").expect("preview");
+        assert_eq!(preview_item.shortcut.as_deref(), Some("Space"));
 
+        // Private mode disables local editing (writes temp files), but keeps read-only Quick Preview enabled.
         let priv_v = remote_items(FileType::File, 1, true, false);
+        assert!(enabled(&priv_v, "preview"));
         assert!(!enabled(&priv_v, "edit"));
     }
 
     #[test]
-    fn a_folder_gets_open_and_permissions_without_edit() {
+    fn a_folder_gets_open_and_permissions_without_preview_or_edit() {
         let v = remote_items(FileType::Dir, 1, true, true);
         assert_eq!(ids(&v)[0], "open");
+        assert!(!ids(&v).contains(&"preview"));
         assert!(!ids(&v).contains(&"edit"));
         assert!(enabled(&v, "permissions"));
         assert_eq!(v.len(), 7);
     }
 
     #[test]
-    fn a_symlink_does_not_offer_edit_and_disables_permissions() {
+    fn a_symlink_offers_preview_without_edit_and_disables_permissions() {
         let v = remote_items(FileType::Symlink, 1, true, true);
+        assert!(enabled(&v, "preview"));
         assert!(!ids(&v).contains(&"edit"));
         assert!(!enabled(&v, "permissions"));
         assert!(enabled(&v, "download") && enabled(&v, "rename") && enabled(&v, "delete"));
+        // Also enabled in Private mode for symlinks.
+        let priv_v = remote_items(FileType::Symlink, 1, true, false);
+        assert!(enabled(&priv_v, "preview"));
     }
 
     #[test]
-    fn several_rows_cannot_be_renamed_edited_chmodded_or_inspected_and_do_not_offer_open() {
+    fn several_rows_cannot_be_previewed_renamed_edited_chmodded_or_inspected_and_do_not_offer_open()
+    {
         let v = remote_items(FileType::Dir, 3, true, true);
         assert!(!ids(&v).contains(&"open"));
+        assert!(!ids(&v).contains(&"preview"));
         assert!(!ids(&v).contains(&"edit"));
         assert!(!enabled(&v, "permissions"));
         assert!(!enabled(&v, "rename"));
         assert!(!enabled(&v, "props"));
         assert!(enabled(&v, "download") && enabled(&v, "delete") && enabled(&v, "copy"));
+
+        let multi_files = remote_items(FileType::File, 2, true, true);
+        assert!(!ids(&multi_files).contains(&"preview"));
     }
 
     #[test]
     fn offline_only_copy_path_and_properties_of_what_is_listed_remain() {
         let v = remote_items(FileType::File, 1, false, true);
+        assert!(!enabled(&v, "preview"));
         assert!(!enabled(&v, "edit"));
         assert!(!enabled(&v, "download"));
         assert!(!enabled(&v, "permissions"));
