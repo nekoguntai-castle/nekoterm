@@ -1888,6 +1888,14 @@ static REGISTRY: &[SettingInfo] = &[
         "Where the floating view toolbar's window was last, as x,y; a place no longer on a screen is not used",
     ),
     row(
+        "ui.main_window_bounds",
+        Kind::Text,
+        DefaultValue::Absent(&DefaultValue::Text("")),
+        None,
+        "Main window place",
+        "Where the main terminal window was last (x,y,width,height, optionally with maximized); a place no longer on a screen is not used",
+    ),
+    row(
         "ui.files_side",
         Kind::Choice(FILES_SIDES),
         DefaultValue::Absent(&DefaultValue::Text("remote")),

@@ -53,6 +53,7 @@ mod lasting_status;
 mod layouts_ui;
 mod left_panel;
 mod ligatures;
+mod main_bounds;
 mod mark_cache;
 mod mcp_modal;
 mod mcp_server;
@@ -347,9 +348,12 @@ pub fn run() -> std::process::ExitCode {
         }
     }
 
-    // Read the creation-only title bar preference before `prefetch_store()` spawns `"store-open"`
-    // so the read-only lookup avoids SQLite lock contention with startup migrations/WAL setup.
+    // Read the creation-only title bar preference and startup window bounds before `prefetch_store()`
+    // spawns `"store-open"` so read-only lookups avoid SQLite lock contention with migrations/WAL setup.
     let custom_titlebar = ui::titlebar::read_startup_custom_titlebar();
+    let startup_main_bounds = nekoterm_store::settings::peek_extra_str(main_bounds::KEY)
+        .as_deref()
+        .and_then(main_bounds::MainWindowBounds::parse);
 
     // Open the store while gpui starts and the window is created (see `root::prefetch_store`).
     root::prefetch_store();
@@ -389,7 +393,7 @@ pub fn run() -> std::process::ExitCode {
         }
     });
     gpui_app.run(move |cx| {
-        window_hub::init_with_titlebar(custom_titlebar, cx);
+        window_hub::init_with_startup(custom_titlebar, startup_main_bounds, cx);
         let Some(root) = window_hub::open_new_window(initial, cx) else {
             failed_in.store(true, std::sync::atomic::Ordering::SeqCst);
             cx.quit();

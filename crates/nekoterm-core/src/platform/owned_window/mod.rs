@@ -41,6 +41,11 @@ pub fn owner_of(window: isize) -> Option<isize> {
     os::owner_of(window)
 }
 
+/// Whether `window` is currently minimized (Windows `IsIconic`; false on non-Windows).
+pub fn is_minimized(window: isize) -> bool {
+    window != 0 && os::is_minimized(window)
+}
+
 /// The checks that need no system call.
 fn check(window: isize, owner: isize) -> io::Result<()> {
     if window == 0 || owner == 0 {

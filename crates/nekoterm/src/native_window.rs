@@ -15,3 +15,8 @@ pub fn hwnd_of(window: &gpui::Window) -> Option<isize> {
 pub fn hwnd_of(_window: &gpui::Window) -> Option<isize> {
     None
 }
+
+/// Whether the OS window is currently minimized (Windows `IsIconic`; false elsewhere).
+pub fn is_minimized(window: &gpui::Window) -> bool {
+    hwnd_of(window).is_some_and(nekoterm_core::platform::owned_window::is_minimized)
+}
