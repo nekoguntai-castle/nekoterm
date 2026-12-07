@@ -22,6 +22,10 @@ use gpui::{
 };
 use nekoterm_store::Error as StoreError;
 use nekoterm_store::exchange::{Action, ExportOptions, ImportOptions, ImportReport, MergeStrategy};
+use nekoterm_store::importers::{
+    CompetitorFormat, DetectedImport, MAX_FILE_BYTES as MAX_COMPETITOR_FILE, ParsedImport,
+    detect_import_bytes, load_live_putty_sessions, parse_competitor_bytes,
+};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use zeroize::Zeroizing;
@@ -33,10 +37,20 @@ pub enum Detected {
     NekoTerm {
         has_secrets: bool,
     },
-    /// Valid JSON that is not a NekoTerm export.
-    NotNekoTerm,
-    /// Not JSON at all (the parse error is shown).
-    NotJson(String),
+    /// A supported third-party terminal/SSH client export (PuTTY, MobaXterm, Tabby, Electerm, Windows Terminal).
+    Competitor(CompetitorFormat),
+    /// Unrecognised or malformed file (the reason is shown).
+    Unknown(String),
+}
+
+impl From<DetectedImport> for Detected {
+    fn from(d: DetectedImport) -> Self {
+        match d {
+            DetectedImport::NekoTerm { has_secrets } => Detected::NekoTerm { has_secrets },
+            DetectedImport::Competitor(fmt) => Detected::Competitor(fmt),
+            DetectedImport::Unknown(why) => Detected::Unknown(why),
+        }
+    }
 }
 
 impl Detected {
@@ -46,28 +60,25 @@ impl Detected {
                 "NekoTerm export, contains encrypted passwords".into()
             }
             Detected::NekoTerm { has_secrets: false } => "NekoTerm export".into(),
-            Detected::NotNekoTerm => "not a NekoTerm export".into(),
-            Detected::NotJson(e) => format!("not a JSON file ({e})"),
+            Detected::Competitor(fmt) => fmt.label().to_string(),
+            Detected::Unknown(reason) => reason.clone(),
         }
+    }
+
+    pub fn is_competitor(&self) -> bool {
+        matches!(self, Detected::Competitor(_))
     }
 }
 
-/// NekoTerm exports say `"format": "nekoterm-export"`; anything else is refused.
+/// Detect a native NekoTerm export or supported third-party export from raw bytes and path.
+pub fn detect_format_bytes(path: &Path, bytes: &[u8]) -> Detected {
+    detect_import_bytes(path, bytes).into()
+}
+
+/// Convenience wrapper for UTF-8 JSON text (primarily tests).
+#[cfg(test)]
 pub fn detect_format(json: &str) -> Detected {
-    match serde_json::from_str::<serde_json::Value>(json) {
-        Err(e) => Detected::NotJson(e.to_string()),
-        Ok(v) => {
-            let is_neko =
-                v.get("format").and_then(|f| f.as_str()) == Some(nekoterm_store::exchange::FORMAT);
-            if is_neko {
-                Detected::NekoTerm {
-                    has_secrets: v.get("secrets").is_some_and(|s| !s.is_null()),
-                }
-            } else {
-                Detected::NotNekoTerm
-            }
-        }
-    }
+    detect_format_bytes(Path::new("import.json"), json.as_bytes())
 }
 
 /// UTC calendar date of a unix time (days-from-civil inverse, Hinnant).
@@ -171,14 +182,21 @@ pub fn summarize(r: &ImportReport) -> Vec<String> {
 /// What the user must read and confirm before importing: bookmarks that run or type something,
 /// and bookmarks that will point somewhere else. Empty when the import needs no extra confirmation.
 pub fn confirmation_lines(r: &ImportReport) -> Vec<String> {
+    use crate::ui::display::display_text;
     let mut out = Vec::new();
     for x in &r.risky {
-        out.push(format!("\"{}\" will use a {}", x.title, x.what.label()));
+        out.push(format!(
+            "\"{}\" will use a {}",
+            display_text(&x.title, 120),
+            x.what.label()
+        ));
     }
     for h in &r.host_changes {
         out.push(format!(
             "\"{}\" will point to {} instead of {}",
-            h.title, h.new, h.old
+            display_text(&h.title, 120),
+            display_text(&h.new, 120),
+            display_text(&h.old, 120)
         ));
     }
     out
@@ -332,7 +350,7 @@ impl From<StoreError> for OpError {
 
 const MAX_FILE: u64 = 256 * 1024 * 1024;
 
-fn read_file(path: &Path) -> Result<String, OpError> {
+fn read_file_bytes(path: &Path) -> Result<Vec<u8>, OpError> {
     use std::io::Read;
     let file = std::fs::File::open(path)
         .map_err(|e| OpError::plain(format!("Cannot read {}: {e}", path.display())))?;
@@ -350,21 +368,33 @@ fn read_file(path: &Path) -> Result<String, OpError> {
             "That file is larger than 256 MB; it is not an export.",
         ));
     }
-    let mut bytes = Vec::with_capacity((md.len() as usize).min(1024 * 1024));
-    file.take(MAX_FILE + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| OpError::plain(format!("Cannot read {}: {e}", path.display())))?;
-    if bytes.len() as u64 > MAX_FILE {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let max_for_ext = if ext == "json" || ext.is_empty() {
+        MAX_FILE
+    } else {
+        MAX_COMPETITOR_FILE
+    };
+    if md.len() > max_for_ext {
         return Err(OpError::plain(
-            "That file is larger than 256 MB; it is not an export.",
+            "Third-party export files are limited to 16 MB.",
         ));
     }
-    String::from_utf8(bytes).map_err(|_| {
-        OpError::plain(format!(
-            "Cannot read {}: file is not UTF-8.",
-            path.display()
-        ))
-    })
+    let mut bytes = Vec::with_capacity((md.len() as usize).min(1024 * 1024));
+    file.take(max_for_ext + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| OpError::plain(format!("Cannot read {}: {e}", path.display())))?;
+    if bytes.len() as u64 > max_for_ext {
+        return Err(OpError::plain(if max_for_ext == MAX_COMPETITOR_FILE {
+            "Third-party export files are limited to 16 MB."
+        } else {
+            "That file is larger than 256 MB; it is not an export."
+        }));
+    }
+    Ok(bytes)
 }
 
 /// Create a new file with owner-only permissions where the platform has them.
@@ -551,10 +581,16 @@ pub struct ImportRequest {
     pub passphrase: Zeroizing<String>,
 }
 
-/// The exact bytes and options a preview ran with. The import applies this, never a re-read
-/// file or the current state of the form.
+/// Frozen payload captured at preview time and replayed identically on apply.
+pub enum ImportPayload {
+    NekoTermJson(Zeroizing<String>),
+    Competitor(Box<ParsedImport>),
+}
+
+/// The exact bytes/parsed export and options a preview ran with. The import applies this, never
+/// a re-read file or the current state of the form.
 pub struct ImportInput {
-    pub json: Zeroizing<String>,
+    pub payload: ImportPayload,
     pub strategy: MergeStrategy,
     pub include_settings: bool,
     pub include_passwords: bool,
@@ -562,23 +598,63 @@ pub struct ImportInput {
     pub detected: Detected,
 }
 
-/// BLOCKING. Read the file once and keep it with the options.
+/// BLOCKING. Read the file once and keep it (or the parsed third-party export) with the options.
 pub fn load_import(req: &ImportRequest) -> Result<ImportInput, OpError> {
-    let json = Zeroizing::new(read_file(&req.path)?);
-    let detected = detect_format(&json);
-    if !matches!(detected, Detected::NekoTerm { .. }) {
-        return Err(OpError::plain(format!(
+    let bytes = read_file_bytes(&req.path)?;
+    let detected = detect_format_bytes(&req.path, &bytes);
+    match detected {
+        Detected::NekoTerm { .. } => {
+            let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+            let json = std::str::from_utf8(body)
+                .map_err(|_| {
+                    OpError::plain(format!(
+                        "Cannot read {}: file is not UTF-8.",
+                        req.path.display()
+                    ))
+                })?
+                .to_string();
+            Ok(ImportInput {
+                payload: ImportPayload::NekoTermJson(Zeroizing::new(json)),
+                strategy: req.strategy,
+                include_settings: req.include_settings,
+                include_passwords: req.include_passwords,
+                passphrase: Zeroizing::new(req.passphrase.to_string()),
+                detected,
+            })
+        }
+        Detected::Competitor(fmt) => {
+            if bytes.len() as u64 > MAX_COMPETITOR_FILE {
+                return Err(OpError::plain(
+                    "Third-party export files are limited to 16 MB.",
+                ));
+            }
+            let parsed = parse_competitor_bytes(fmt, &bytes)?;
+            Ok(ImportInput {
+                payload: ImportPayload::Competitor(Box::new(parsed)),
+                strategy: req.strategy,
+                include_settings: false,
+                include_passwords: false,
+                passphrase: Zeroizing::new(String::new()),
+                detected,
+            })
+        }
+        Detected::Unknown(_) => Err(OpError::plain(format!(
             "This file is {}.",
             detected.describe()
-        )));
+        ))),
     }
+}
+
+/// BLOCKING. Load sessions directly from the live Windows PuTTY Registry into a frozen `ImportInput`.
+pub fn load_putty_registry_import(strategy: MergeStrategy) -> Result<ImportInput, OpError> {
+    let parsed = load_live_putty_sessions()?;
     Ok(ImportInput {
-        json,
-        strategy: req.strategy,
-        include_settings: req.include_settings,
-        include_passwords: req.include_passwords,
-        passphrase: Zeroizing::new(req.passphrase.to_string()),
-        detected,
+        payload: ImportPayload::Competitor(Box::new(parsed)),
+        strategy,
+        include_settings: false,
+        include_passwords: false,
+        passphrase: Zeroizing::new(String::new()),
+        detected: Detected::Competitor(CompetitorFormat::PuttyRegistry),
     })
 }
 
@@ -590,30 +666,51 @@ pub fn run_import(
     dry_run: bool,
     expect: Option<&ImportReport>,
 ) -> Result<ImportReport, OpError> {
-    // The store is passed even when passwords are not being imported: an Overwrite that moves a
-    // bookmark must also purge the old host's secret from an external backend (nekoterm_store::binding
-    // already makes it unusable; this removes it and reports it). Unavailable then is not an error.
-    let secrets = if input.include_passwords {
-        Some(svc.secret_store()?)
-    } else {
-        svc.secret_store().ok()
-    };
-    let pass = (!input.passphrase.is_empty()).then(|| input.passphrase.as_str());
-    let opts = ImportOptions {
-        strategy: input.strategy,
-        dry_run,
-        passphrase: if input.include_passwords { pass } else { None },
-        secrets: secrets.as_deref(),
-        include_settings: input.include_settings,
-        expect,
-        ..Default::default()
-    };
-    Ok(svc.store().import_json(&input.json, &opts)?)
+    match &input.payload {
+        ImportPayload::NekoTermJson(json) => {
+            // The store is passed even when passwords are not being imported: an Overwrite that
+            // moves a bookmark must also purge the old host's secret from an external backend
+            // (nekoterm_store::binding already makes it unusable; this removes it and reports it).
+            // Unavailable then is not an error.
+            let secrets = if input.include_passwords {
+                Some(svc.secret_store()?)
+            } else {
+                svc.secret_store().ok()
+            };
+            let pass = (!input.passphrase.is_empty()).then(|| input.passphrase.as_str());
+            let opts = ImportOptions {
+                strategy: input.strategy,
+                dry_run,
+                passphrase: if input.include_passwords { pass } else { None },
+                secrets: secrets.as_deref(),
+                include_settings: input.include_settings,
+                expect,
+                ..Default::default()
+            };
+            Ok(svc.store().import_json(json, &opts)?)
+        }
+        ImportPayload::Competitor(parsed) => {
+            // Never require the vault to be unlocked for third-party imports; pass the secret
+            // store opportunistically solely so Overwrite destination changes unbind old secrets.
+            let secrets = svc.secret_store().ok();
+            let opts = ImportOptions {
+                strategy: input.strategy,
+                dry_run,
+                passphrase: None,
+                secrets: secrets.as_deref(),
+                include_settings: false,
+                expect,
+                ..Default::default()
+            };
+            Ok(svc.store().import_parsed(parsed, &opts)?)
+        }
+    }
 }
 
 /// BLOCKING.
 pub fn run_inspect(path: &Path) -> Result<Detected, OpError> {
-    Ok(detect_format(&read_file(path)?))
+    let bytes = read_file_bytes(path)?;
+    Ok(detect_format_bytes(path, &bytes))
 }
 
 // ------------------------------------------------------------------------ dialog
@@ -632,6 +729,35 @@ enum ExportState {
     Failed(OpError),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImportSource {
+    File,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    PuttyRegistry,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PathEditAction {
+    Ignore,
+    Changed,
+    Submit { reset_source: bool },
+}
+
+/// Pure decision for `import_path` edits/submits so busy states never mutate source/detected
+/// and submitting a file path after PuTTY Registry resets the source and invalidates the preview.
+fn path_edit_action(state: &ImportState, source: ImportSource, is_submit: bool) -> PathEditAction {
+    if state.busy() {
+        return PathEditAction::Ignore;
+    }
+    if is_submit {
+        PathEditAction::Submit {
+            reset_source: source != ImportSource::File,
+        }
+    } else {
+        PathEditAction::Changed
+    }
+}
+
 pub struct ImportExportDialog {
     tab: Tab,
     export_path: Entity<TextField>,
@@ -641,6 +767,9 @@ pub struct ImportExportDialog {
     export_state: ExportState,
     import_path: Entity<TextField>,
     import_pass: Entity<TextField>,
+    import_source: ImportSource,
+    #[cfg(windows)]
+    has_putty_registry: bool,
     strategy: MergeStrategy,
     include_settings: bool,
     include_passwords: bool,
@@ -828,8 +957,10 @@ impl ImportExportDialog {
                 .masked()
                 .placeholder("Repeat the passphrase")
         });
-        let import_path = cx
-            .new(|cx| TextField::new("import-path", cx).placeholder("Path of the file to import"));
+        let import_path = cx.new(|cx| {
+            TextField::new("import-path", cx)
+                .placeholder("Path to export (.json, .reg, .mxtsessions, .yaml, .yml)")
+        });
         let import_pass = cx.new(|cx| {
             TextField::new("import-pass", cx)
                 .masked()
@@ -857,13 +988,32 @@ impl ImportExportDialog {
             window,
             |this, _f, ev: &FieldEvent, window, cx| match ev {
                 FieldEvent::Changed => {
+                    if path_edit_action(&this.state, this.import_source, false)
+                        == PathEditAction::Ignore
+                    {
+                        return;
+                    }
+                    this.import_source = ImportSource::File;
                     this.detected = None;
                     this.options_changed(cx);
                     // Look into the file once typing pauses, so the passphrase field is there (when the file
                     // holds saved passwords) before the first preview, not only after it has complained.
                     this.schedule_inspect(window, cx);
                 }
-                FieldEvent::Submit => this.inspect(window, cx, false),
+                FieldEvent::Submit => {
+                    match path_edit_action(&this.state, this.import_source, true) {
+                        PathEditAction::Ignore => return,
+                        PathEditAction::Submit { reset_source } => {
+                            if reset_source {
+                                this.import_source = ImportSource::File;
+                                this.detected = None;
+                                this.options_changed(cx);
+                            }
+                        }
+                        PathEditAction::Changed => {}
+                    }
+                    this.inspect(window, cx, false);
+                }
                 FieldEvent::Cancel => this.request_close(cx),
             },
         ));
@@ -871,7 +1021,12 @@ impl ImportExportDialog {
             &import_pass,
             window,
             |this, _f, ev: &FieldEvent, window, cx| match ev {
-                FieldEvent::Changed => this.options_changed(cx),
+                FieldEvent::Changed => {
+                    if this.state.busy() {
+                        return;
+                    }
+                    this.options_changed(cx);
+                }
                 FieldEvent::Submit => this.start_preview(window, cx),
                 FieldEvent::Cancel => this.request_close(cx),
             },
@@ -885,6 +1040,9 @@ impl ImportExportDialog {
             export_state: ExportState::Idle,
             import_path,
             import_pass,
+            import_source: ImportSource::File,
+            #[cfg(windows)]
+            has_putty_registry: nekoterm_store::importers::has_live_putty_sessions(),
             strategy: MergeStrategy::Skip,
             include_settings: true,
             include_passwords: true,
@@ -1029,7 +1187,7 @@ impl ImportExportDialog {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Import".into()),
+            prompt: Some("Import (.json, .reg, .mxtsessions, .yaml, .yml)".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             // A missing portal or a cancelled dialog leaves the path field as it was.
@@ -1041,6 +1199,7 @@ impl ImportExportDialog {
                         return;
                     }
                     let s = p.to_string_lossy().to_string();
+                    d.import_source = ImportSource::File;
                     d.import_path.update(cx, |f, cx| f.set_text(&s, cx));
                     d.detected = None;
                     d.options_changed(cx);
@@ -1049,6 +1208,19 @@ impl ImportExportDialog {
             }
         })
         .detach();
+    }
+
+    #[cfg(windows)]
+    fn start_putty_registry_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.busy() || !self.has_putty_registry {
+            return;
+        }
+        self._inspect_task = None;
+        self.inspect_gen = self.inspect_gen.wrapping_add(1);
+        self.import_source = ImportSource::PuttyRegistry;
+        self.detected = Some(Detected::Competitor(CompetitorFormat::PuttyRegistry));
+        self.options_changed(cx);
+        self.start_preview(window, cx);
     }
 
     /// Look into the file named in the path field a moment after the last edit.
@@ -1126,17 +1298,20 @@ impl ImportExportDialog {
         }
         self._inspect_task = None;
         self.inspect_gen = self.inspect_gen.wrapping_add(1);
-        if self.import_path.read(cx).text().trim().is_empty() {
-            self.error = Some(OpError::plain("Choose the file to import."));
-            cx.notify();
-            return;
-        }
-        if self.needs_passphrase() && self.import_pass.read(cx).text().is_empty() {
-            self.error = Some(OpError::plain(
-                "This file contains saved passwords: enter the passphrase it was exported with, or untick \"Import saved passwords\".",
-            ));
-            cx.notify();
-            return;
+        let source = self.import_source;
+        if source == ImportSource::File {
+            if self.import_path.read(cx).text().trim().is_empty() {
+                self.error = Some(OpError::plain("Choose the file to import."));
+                cx.notify();
+                return;
+            }
+            if self.needs_passphrase() && self.import_pass.read(cx).text().is_empty() {
+                self.error = Some(OpError::plain(
+                    "This file contains saved passwords: enter the passphrase it was exported with, or untick \"Import saved passwords\".",
+                ));
+                cx.notify();
+                return;
+            }
         }
         let Some(svc) = services(cx) else {
             self.error = Some(OpError::plain("The data store is not open."));
@@ -1148,13 +1323,17 @@ impl ImportExportDialog {
         self.preview_input = None;
         self.send(ImportEvent::PreviewStarted);
         let req = self.request(cx);
+        let strategy = self.strategy;
         let ran_with = self.options_gen;
         crate::app::bg_in(
             window,
             cx,
             move || {
                 let r = (|| {
-                    let input = load_import(&req)?;
+                    let input = match source {
+                        ImportSource::File => load_import(&req)?,
+                        ImportSource::PuttyRegistry => load_putty_registry_import(strategy)?,
+                    };
                     let report = run_import(&svc, &input, true, None)?;
                     Ok::<_, OpError>((Arc::new(input), report))
                 })();
@@ -1290,7 +1469,7 @@ impl ImportExportDialog {
                         crate::ui::display::display_text(&keybinding_line(&c.id, &c.name), 160),
                     )
                 } else {
-                    (c.kind, c.name.clone())
+                    (c.kind, crate::ui::display::display_text(&c.name, 160))
                 };
                 div()
                     .h(px(ROW_H))
@@ -1426,28 +1605,62 @@ impl ImportExportDialog {
             )
         };
         let mut col = div().flex().flex_col().w_full().gap(px(8.0));
-        col = col.child(div().child("File").text_size(px(12.0))).child(
-            div()
-                .flex()
-                .gap(px(8.0))
-                .child(div().w(px(470.0)).child(self.import_path.clone()))
-                .child(button(
-                    "browse",
-                    "Browse...",
-                    ButtonKind::Secondary,
-                    !busy,
-                    p,
-                    cx.listener(|this, _e, window, cx| this.browse(window, cx)),
-                )),
-        );
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut source_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(300.0))
+                    .child(self.import_path.clone()),
+            )
+            .child(button(
+                "browse",
+                "Browse...",
+                ButtonKind::Secondary,
+                !busy,
+                p,
+                cx.listener(|this, _e, window, cx| this.browse(window, cx)),
+            ));
+        #[cfg(windows)]
+        {
+            source_row = source_row.child(button(
+                "from-putty-reg",
+                "From PuTTY Registry",
+                ButtonKind::Secondary,
+                !busy && self.has_putty_registry,
+                p,
+                cx.listener(|this, _e, window, cx| this.start_putty_registry_preview(window, cx)),
+            ));
+        }
+        col = col
+            .child(div().child("File").text_size(px(12.0)))
+            .child(source_row);
+        #[cfg(windows)]
+        if !self.has_putty_registry {
+            col = col.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(hsla(p.text_dim))
+                    .child("No saved PuTTY sessions were found in the Windows Registry."),
+            );
+        }
         if let Some(d) = &self.detected {
             col = col.child(
                 div()
                     .text_size(px(12.0))
                     .text_color(hsla(p.text_dim))
-                    .child(format!("Detected: {}", d.describe())),
+                    .child(format!(
+                        "Detected: {}",
+                        crate::ui::display::display_text(&d.describe(), 160)
+                    )),
             );
         }
+        let is_competitor = self.detected.as_ref().is_some_and(Detected::is_competitor)
+            || self.import_source == ImportSource::PuttyRegistry;
         col = col
             .child(
                 div()
@@ -1470,35 +1683,45 @@ impl ImportExportDialog {
                     .text_size(px(12.0))
                     .text_color(hsla(p.text_dim))
                     .child(strategy_explain(self.strategy)),
-            )
-            .child(checkbox(
-                "inc-settings",
-                "Import portable settings (appearance, scrollback, keybindings, history)",
-                self.include_settings,
-                !busy,
-                p,
-                cx.listener(|this, _e, _w, cx| {
-                    this.include_settings = !this.include_settings;
-                    this.options_changed(cx);
-                }),
-            ))
-            .child(checkbox(
-                "inc-pw",
-                "Import saved passwords (needs the password vault unlocked)",
-                self.include_passwords,
-                !busy,
-                p,
-                cx.listener(|this, _e, _w, cx| {
-                    this.include_passwords = !this.include_passwords;
-                    this.options_changed(cx);
-                }),
-            ));
-        if self.needs_passphrase() {
+            );
+        if is_competitor {
+            col = col.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(hsla(p.text_dim))
+                    .child("Passwords and app settings are never imported from third-party exports. Enter any saved passwords again in NekoTerm after importing."),
+            );
+        } else {
             col = col
-                .child(div().text_size(px(12.0)).child(
-                    "This file holds saved passwords: enter the passphrase it was exported with",
+                .child(checkbox(
+                    "inc-settings",
+                    "Import portable settings (appearance, scrollback, keybindings, history)",
+                    self.include_settings,
+                    !busy,
+                    p,
+                    cx.listener(|this, _e, _w, cx| {
+                        this.include_settings = !this.include_settings;
+                        this.options_changed(cx);
+                    }),
                 ))
-                .child(div().w(px(560.0)).child(self.import_pass.clone()));
+                .child(checkbox(
+                    "inc-pw",
+                    "Import saved passwords (needs the password vault unlocked)",
+                    self.include_passwords,
+                    !busy,
+                    p,
+                    cx.listener(|this, _e, _w, cx| {
+                        this.include_passwords = !this.include_passwords;
+                        this.options_changed(cx);
+                    }),
+                ));
+            if self.needs_passphrase() {
+                col = col
+                    .child(div().text_size(px(12.0)).child(
+                        "This file holds saved passwords: enter the passphrase it was exported with",
+                    ))
+                    .child(div().w(px(560.0)).child(self.import_pass.clone()));
+            }
         }
         if let Some(e) = self.error.clone() {
             col = col.child(self.error_line(&e, p, cx));
@@ -1638,7 +1861,10 @@ impl ImportExportDialog {
                     .flex_col()
                     .gap(px(3.0));
                 for t in report.warnings.iter().take(200) {
-                    lines = lines.child(div().text_size(px(12.0)).child(format!("\u{2022} {t}")));
+                    lines = lines.child(div().text_size(px(12.0)).child(format!(
+                        "\u{2022} {}",
+                        crate::ui::display::display_text(t, 240)
+                    )));
                 }
                 if report.warnings.len() > 200 {
                     lines = lines.child(
@@ -1855,18 +2081,29 @@ mod tests {
             detect_format(r#"{"format":"nekoterm-export","secrets":null}"#),
             Detected::NekoTerm { has_secrets: false }
         );
-        // Any other JSON is "not a NekoTerm export".
-        assert_eq!(detect_format(r#"[{"host":"h"}]"#), Detected::NotNekoTerm);
+        // Recognised competitor formats are detected.
         assert_eq!(
             detect_format(r#"{"bookmarks":[],"bookmarkGroups":[]}"#),
-            Detected::NotNekoTerm
+            Detected::Competitor(CompetitorFormat::Electerm)
         );
         assert_eq!(
-            detect_format(r#"{"format":"something-else"}"#),
-            Detected::NotNekoTerm
+            detect_format(r#"{"profiles":{"list":[{"name":"pwsh","commandline":"pwsh.exe"}]}}"#),
+            Detected::Competitor(CompetitorFormat::WindowsTerminal)
         );
-        assert_eq!(Detected::NotNekoTerm.describe(), "not a NekoTerm export");
-        assert!(matches!(detect_format("not json"), Detected::NotJson(_)));
+        // Unrecognised JSON or invalid syntax is Unknown.
+        assert!(matches!(
+            detect_format(r#"[{"host":"h"}]"#),
+            Detected::Unknown(_)
+        ));
+        assert!(matches!(
+            detect_format(r#"{"format":"something-else"}"#),
+            Detected::Unknown(_)
+        ));
+        assert!(matches!(detect_format("not json"), Detected::Unknown(_)));
+        assert_eq!(
+            Detected::Competitor(CompetitorFormat::PuttyReg).describe(),
+            "PuTTY (.reg export)"
+        );
     }
 
     #[test]
@@ -1955,6 +2192,38 @@ mod tests {
         assert_eq!(
             transition(ImportState::Importing, ImportEvent::Discard),
             ImportState::Importing
+        );
+    }
+
+    #[test]
+    fn path_edit_action_blocks_busy_states_and_resets_putty_registry_on_submit() {
+        for busy in [ImportState::Previewing, ImportState::Importing] {
+            for src in [ImportSource::File, ImportSource::PuttyRegistry] {
+                assert_eq!(path_edit_action(&busy, src, false), PathEditAction::Ignore);
+                assert_eq!(path_edit_action(&busy, src, true), PathEditAction::Ignore);
+            }
+        }
+        assert_eq!(
+            path_edit_action(&ImportState::Idle, ImportSource::PuttyRegistry, true),
+            PathEditAction::Submit { reset_source: true }
+        );
+        assert_eq!(
+            path_edit_action(
+                &ImportState::Previewed(report()),
+                ImportSource::PuttyRegistry,
+                true
+            ),
+            PathEditAction::Submit { reset_source: true }
+        );
+        assert_eq!(
+            path_edit_action(&ImportState::Idle, ImportSource::File, true),
+            PathEditAction::Submit {
+                reset_source: false
+            }
+        );
+        assert_eq!(
+            path_edit_action(&ImportState::Idle, ImportSource::PuttyRegistry, false),
+            PathEditAction::Changed
         );
     }
 
@@ -2148,17 +2417,72 @@ mod tests {
     }
 
     #[test]
-    fn other_json_is_not_a_nekoterm_export() {
+    fn unknown_json_is_rejected_and_competitor_files_preview_and_apply() {
         let svc = Services::new(Store::open_in_memory().unwrap());
         let dir = tmp("foreign");
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("other.json");
-        std::fs::write(&path, r#"{"bookmarks":[{"id":"e1","title":"old box","host":"10.0.0.5","type":"ssh"}],"bookmarkGroups":[]}"#).unwrap();
-        let e = load_import(&request(&path, MergeStrategy::Skip))
+
+        // Unknown JSON object is rejected cleanly.
+        let unknown_path = dir.join("other.json");
+        std::fs::write(&unknown_path, r#"{"format":"something-else","items":[]}"#).unwrap();
+        let e = load_import(&request(&unknown_path, MergeStrategy::Skip))
             .err()
             .unwrap();
-        assert!(e.text.contains("not a NekoTerm export"), "{}", e.text);
+        assert!(e.text.contains("not a NekoTerm"), "{}", e.text);
         assert_eq!(svc.store().count_bookmarks().unwrap(), 0);
+
+        // Electerm JSON is detected, previewed, and applied with same_effect equivalence.
+        let electerm_path = dir.join("electerm.json");
+        std::fs::write(
+            &electerm_path,
+            r#"{"bookmarks":[{"id":"e1","title":"old box","host":"10.0.0.5","username":"ops","password":"supersecretpassword","type":"ssh"}],"bookmarkGroups":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            run_inspect(&electerm_path).unwrap(),
+            Detected::Competitor(CompetitorFormat::Electerm)
+        );
+        let input = load_import(&request(&electerm_path, MergeStrategy::Skip)).unwrap();
+        assert_eq!(
+            input.detected,
+            Detected::Competitor(CompetitorFormat::Electerm)
+        );
+        let dry = run_import(&svc, &input, true, None).unwrap();
+        assert_eq!(dry.bookmarks.created, 1);
+        assert!(
+            dry.warnings
+                .iter()
+                .all(|w| !w.contains("supersecretpassword")),
+            "secret must never appear in warnings: {:?}",
+            dry.warnings
+        );
+        let real = run_import(&svc, &input, false, Some(&dry)).unwrap();
+        assert!(real.same_effect(&dry));
+        assert_eq!(svc.store().count_bookmarks().unwrap(), 1);
+
+        // UTF-16LE PuTTY .reg export loads through raw byte reading.
+        let reg_text = "Windows Registry Editor Version 5.00\r\n\r\n\
+            [HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\Prod%20Box]\r\n\
+            \"HostName\"=\"prod.example.com\"\r\n\
+            \"UserName\"=\"alice\"\r\n\
+            \"PortNumber\"=dword:00000016\r\n";
+        let mut utf16_bytes = vec![0xFFu8, 0xFEu8];
+        for u in reg_text.encode_utf16() {
+            utf16_bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        let reg_path = dir.join("putty.reg");
+        std::fs::write(&reg_path, &utf16_bytes).unwrap();
+        assert_eq!(
+            run_inspect(&reg_path).unwrap(),
+            Detected::Competitor(CompetitorFormat::PuttyReg)
+        );
+        let reg_input = load_import(&request(&reg_path, MergeStrategy::Skip)).unwrap();
+        let reg_dry = run_import(&svc, &reg_input, true, None).unwrap();
+        assert_eq!(reg_dry.bookmarks.created, 1);
+        let reg_real = run_import(&svc, &reg_input, false, Some(&reg_dry)).unwrap();
+        assert!(reg_real.same_effect(&reg_dry));
+        assert_eq!(svc.store().count_bookmarks().unwrap(), 2);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2171,7 +2495,7 @@ mod tests {
         let e = load_import(&request(&path, MergeStrategy::Skip))
             .err()
             .unwrap();
-        assert!(e.text.contains("not a JSON file"), "{}", e.text);
+        assert!(e.text.contains("not a valid JSON file"), "{}", e.text);
         let e = load_import(&request(&dir.join("missing.json"), MergeStrategy::Skip))
             .err()
             .unwrap();
