@@ -5529,6 +5529,7 @@ impl Root {
             transfers_focusable: self.transfers_panel.is_some(),
             ai_panel_visible: self.ai_panel_visible,
             widgets_panel_visible: self.widgets_panel_visible,
+            fleet_diff_visible: self.fleet_diff_visible,
         }
     }
 
@@ -5542,6 +5543,7 @@ impl Root {
             Layer::Terminal | Layer::SshPrompt => Some(DockTarget::Terminal),
             Layer::AiPanel => Some(DockTarget::AiPanel),
             Layer::WidgetsPanel => Some(DockTarget::WidgetsPanel),
+            Layer::FleetDiff => Some(DockTarget::FleetDiff),
             Layer::Sidebar => {
                 if self.sidebar_view_shown() && self.sidebar.read(cx).has_focus(window, cx) {
                     let v = if self.other_half_shown(View::Bookmarks) {
@@ -5620,6 +5622,10 @@ impl Root {
             }
             DockTarget::WidgetsPanel if self.widgets_panel_visible => {
                 self.intent = Some(Intent::WidgetsPanel);
+                self.sync_focus(window, cx);
+            }
+            DockTarget::FleetDiff if self.fleet_diff_visible => {
+                self.intent = Some(Intent::FleetDiff);
                 self.sync_focus(window, cx);
             }
             DockTarget::View(_, v) => {
@@ -5730,6 +5736,10 @@ impl Root {
                 self.focus_dock_target(left_panel::DockTarget::View(side, target_view), window, cx);
                 return;
             }
+        }
+        if side == Side::Bottom && self.fleet_diff_visible {
+            self.focus_dock_target(left_panel::DockTarget::FleetDiff, window, cx);
+            return;
         }
         if side == Side::Right {
             if self.ai_panel_visible {

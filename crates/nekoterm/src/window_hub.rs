@@ -2807,7 +2807,6 @@ fn notify_all_windows_excluding(excluding: Option<WindowId>, cx: &mut App) {
 }
 
 /// Read the app-global [`crate::ui::fleet_diff::FleetDiffStore`] without cloning it.
-#[allow(dead_code)]
 pub fn with_fleet_diff<R>(
     cx: &App,
     f: impl FnOnce(&crate::ui::fleet_diff::FleetDiffStore) -> R,
@@ -2959,7 +2958,6 @@ pub fn fleet_pane_ended(
 }
 
 /// Update Fleet Diff normalization options app-wide and notify all windows.
-#[allow(dead_code)]
 pub fn fleet_set_norm_options(
     caller: Option<WindowId>,
     opts: crate::ui::fleet_diff::NormOptions,
@@ -2973,7 +2971,6 @@ pub fn fleet_set_norm_options(
 }
 
 /// Override (or clear) the baseline pane for `round_id` and notify all windows.
-#[allow(dead_code)]
 pub fn fleet_set_baseline_override(
     caller: Option<WindowId>,
     round_id: u64,
@@ -2990,7 +2987,6 @@ pub fn fleet_set_baseline_override(
 }
 
 /// Clear all recorded Fleet Diff rounds and notify all windows.
-#[allow(dead_code)]
 pub fn fleet_clear(caller: Option<WindowId>, cx: &mut App) {
     if cx.try_global::<AppRuntime>().is_none() {
         return;
@@ -2999,19 +2995,8 @@ pub fn fleet_clear(caller: Option<WindowId>, cx: &mut App) {
     notify_all_windows_excluding(caller, cx);
 }
 
-/// Freeze the currently active Fleet Diff round so subsequent non-broadcast commands do not attach.
-#[allow(dead_code)]
-pub fn fleet_freeze_active(caller: Option<WindowId>, cx: &mut App) {
-    if cx.try_global::<AppRuntime>().is_none() {
-        return;
-    }
-    cx.update_global::<AppRuntime, _>(|rt, _| rt.fleet_diff.freeze_active());
-    notify_all_windows_excluding(caller, cx);
-}
-
 /// Focus `pane_id` in another open OS window (the caller handles its own local window directly to
 /// avoid re-entrancy). Returns `true` if another window owned and focused `pane_id`.
-#[allow(dead_code)]
 pub fn focus_pane_across_windows(local_window: WindowId, pane_id: PaneId, cx: &mut App) -> bool {
     for (id, handle, _) in live_windows(cx) {
         if id == local_window {

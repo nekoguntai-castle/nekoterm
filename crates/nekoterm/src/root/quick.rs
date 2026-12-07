@@ -583,6 +583,21 @@ impl Root {
         skipped: usize,
         cx: &mut Context<Self>,
     ) {
+        let fleet_submit = if go.len() >= 2
+            && (enter || text.contains(['\r', '\n']))
+            && let Some(scope) = self.effective_broadcast(cx).scope()
+        {
+            let multiline = text.contains(['\r', '\n']);
+            let src = self
+                .ws
+                .active_pane_id()
+                .filter(|id| go.contains(id))
+                .unwrap_or(go[0]);
+            let snap = self.snapshot_fleet_panes(None, go, multiline, false, cx);
+            Some((src, scope, snap))
+        } else {
+            None
+        };
         let mut remote = Vec::new();
         for id in go {
             if let Some(t) = self.ws.pane(*id).and_then(|p| p.view.terminal(cx)) {
@@ -593,6 +608,14 @@ impl Root {
         }
         if !remote.is_empty() {
             crate::window_hub::run_quick_in_panes(Some(self.window_id), &remote, text, enter, cx);
+        }
+        if let Some((src, scope, snap)) = fleet_submit {
+            let hint = if !cmd_name.trim().is_empty() {
+                cmd_name
+            } else {
+                text
+            };
+            self.commit_fleet_round(src, scope, hint, snap, cx);
         }
         let name = crate::ui::display::display_text(cmd_name, 60);
         if go.len() > 1 || skipped > 0 {

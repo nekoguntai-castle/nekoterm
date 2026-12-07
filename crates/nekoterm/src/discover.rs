@@ -68,6 +68,7 @@ pub fn group_of(a: &Action) -> Group {
         | Action::SnapPane { .. }
         | Action::ToggleBroadcast { .. }
         | Action::StopBroadcast
+        | Action::ToggleFleetDiff
         | Action::ToggleObserveMode => Group::Panes,
         Action::ChangeFontSize { .. }
         | Action::PreviousPrompt

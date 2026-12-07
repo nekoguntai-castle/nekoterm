@@ -1173,6 +1173,9 @@ pub struct Root {
     ai_panel_visible: bool,
     widgets_panel: Entity<crate::widgets_panel::WidgetsPanel>,
     widgets_panel_visible: bool,
+    fleet_diff_panel: Entity<crate::fleet_diff_panel::FleetDiffPanel>,
+    fleet_diff_visible: bool,
+    fleet_diff_height: f32,
     /// What each side shows and how it is split (remembered in the settings).
     panel: crate::left_panel::Docking,
     /// Remote browsers docked in the left panel, one per host (`root/left.rs`).
@@ -1776,6 +1779,8 @@ impl Root {
             cx.set_global(app::ToastHostGlobal(toasts.downgrade()));
         }
         let window_id = window.window_handle().window_id();
+        let fleet_diff_panel =
+            cx.new(|cx| crate::fleet_diff_panel::FleetDiffPanel::new(window_id, cx));
         // The window's gate goes with it (ui/focus.rs `WindowGates`).
         cx.on_release(move |_, cx| crate::ui::focus::WindowGates::forget(window_id, cx))
             .detach();
@@ -1827,6 +1832,9 @@ impl Root {
             ai_panel_visible: false,
             widgets_panel: widgets_panel.clone(),
             widgets_panel_visible: false,
+            fleet_diff_panel: fleet_diff_panel.clone(),
+            fleet_diff_visible: false,
+            fleet_diff_height: crate::fleet_diff_panel::DEFAULT_HEIGHT,
             panel: Default::default(),
             docks: Vec::new(),
             dock_opening: HashMap::new(),
@@ -2006,6 +2014,13 @@ impl Root {
             window,
             |this, _p, ev: &crate::widgets_panel::WidgetsPanelEvent, window, cx| {
                 this.on_widgets_panel_event(ev.clone(), window, cx)
+            },
+        ));
+        root._subs.push(cx.subscribe_in(
+            &fleet_diff_panel,
+            window,
+            |this, _p, ev: &crate::fleet_diff_panel::FleetDiffPanelEvent, window, cx| {
+                this.on_fleet_diff_panel_event(ev.clone(), window, cx)
             },
         ));
         root._quick_drawer_sub = Some(cx.subscribe_in(
@@ -3958,6 +3973,25 @@ impl Root {
         }
     }
 
+    fn fleet_diff_drawn_height(&self, window: &Window) -> f32 {
+        if !self.fleet_diff_visible {
+            return 0.0;
+        }
+        crate::fleet_diff_panel::clamp_height(
+            self.fleet_diff_height,
+            f32::from(window.viewport_size().height),
+        )
+    }
+
+    fn fleet_diff_taken(&self, window: &Window) -> f32 {
+        let h = self.fleet_diff_drawn_height(window);
+        if h > 0.0 {
+            h + crate::ui::split::GRIP_WIDTH
+        } else {
+            0.0
+        }
+    }
+
     fn content_size(&self, window: &Window) -> gpui::Size<gpui::Pixels> {
         let r = self.tile_rect(window);
         gpui::size(px(r.w), px(r.h))
@@ -3971,7 +4005,7 @@ impl Root {
         let t = crate::rail_place::tile_rect(
             (f32::from(vp.width), f32::from(vp.height)),
             TAB_BAR_HEIGHT + self.toolbar_height(),
-            self.status_bar_height() + self.bottom_taken(window),
+            self.status_bar_height() + self.bottom_taken(window) + self.fleet_diff_taken(window),
             self.rail_insets(),
             l,
             r,
@@ -5415,7 +5449,11 @@ impl Root {
         // from a layer the user is typing in (ui/focus.rs rule 5).
         let user_elsewhere = matches!(
             self.focus_state(window, cx).owner(),
-            Layer::Sidebar | Layer::QuickConnect | Layer::AiPanel | Layer::WidgetsPanel
+            Layer::Sidebar
+                | Layer::QuickConnect
+                | Layer::AiPanel
+                | Layer::WidgetsPanel
+                | Layer::FleetDiff
         );
         if !user_elsewhere && self.ws.is_active(pane) {
             self.intent = Some(Intent::ActivePane);
@@ -7457,6 +7495,24 @@ impl Root {
             .any(|h| h.contains_focused(window, cx))
     }
 
+    fn fleet_diff_has_focus(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.fleet_diff_visible
+            && self
+                .fleet_diff_panel
+                .read(cx)
+                .focus_handles()
+                .iter()
+                .any(|h| h.contains_focused(window, cx))
+    }
+
+    fn any_fleet_diff_has_focus(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.fleet_diff_panel
+            .read(cx)
+            .focus_handles()
+            .iter()
+            .any(|h| h.contains_focused(window, cx))
+    }
+
     /// Is any docked view that can hold the keyboard drawn (bookmark/Recent list, Quick Commands
     /// drawer, History/Transfers panel, or a Files browser), on any dock side?
     fn left_target_shown(&self) -> bool {
@@ -7476,6 +7532,7 @@ impl Root {
             self.left_target_shown(),
             self.ai_panel_visible,
             self.widgets_panel_visible,
+            self.fleet_diff_visible,
         )
     }
 
@@ -7522,6 +7579,7 @@ impl Root {
             self.left_target_shown(),
             self.ai_panel_visible,
             self.widgets_panel_visible,
+            self.fleet_diff_visible,
         )
     }
 
@@ -7585,6 +7643,9 @@ impl Root {
             Home::WidgetsPanel => self
                 .widgets_panel_visible
                 .then(|| self.widgets_panel.read(cx).primary_focus_handle(cx)),
+            Home::FleetDiff => self
+                .fleet_diff_visible
+                .then(|| self.fleet_diff_panel.read(cx).primary_focus_handle()),
         }
     }
 
@@ -7604,6 +7665,10 @@ impl Root {
             && self.widgets_panel.read(cx).focus_handles(cx).contains(h)
         {
             Some(Home::WidgetsPanel)
+        } else if self.fleet_diff_visible
+            && self.fleet_diff_panel.read(cx).focus_handles().contains(h)
+        {
+            Some(Home::FleetDiff)
         } else {
             None
         }
@@ -7627,6 +7692,8 @@ impl Root {
             ai_panel_visible: self.ai_panel_visible,
             widgets_panel_active: false,
             widgets_panel_visible: self.widgets_panel_visible,
+            fleet_diff_active: false,
+            fleet_diff_visible: self.fleet_diff_visible,
         };
         st.set_home(self.shown_key_home());
         st
@@ -7659,6 +7726,7 @@ impl Root {
             Layer::Sidebar => self.home_handle(Home::Sidebar, cx),
             Layer::AiPanel => Some(self.ai_panel.read(cx).focus_handle(cx)),
             Layer::WidgetsPanel => Some(self.widgets_panel.read(cx).focus_handle(cx)),
+            Layer::FleetDiff => Some(self.fleet_diff_panel.read(cx).focus_handle(cx)),
             Layer::PaneQuestion => self
                 .ws
                 .active_pane()
@@ -7680,6 +7748,7 @@ impl Root {
         let sidebar_has = self.left_has_focus(window, cx);
         let ai_has = self.ai_panel_has_focus(window, cx);
         let widgets_has = self.widgets_panel_has_focus(window, cx);
+        let fleet_diff_has = self.fleet_diff_has_focus(window, cx);
         // The pane that holds gpui's focus, when it is one (any of its handles).
         let holder = self
             .ws
@@ -7717,6 +7786,7 @@ impl Root {
             Layer::Sidebar => sidebar_has,
             Layer::AiPanel => ai_has,
             Layer::WidgetsPanel => widgets_has,
+            Layer::FleetDiff => fleet_diff_has,
         };
         if owner_has {
             return Place::Owner;
@@ -7738,6 +7808,7 @@ impl Root {
             || self.any_left_has_focus(window, cx)
             || (owner != Layer::AiPanel && self.any_ai_panel_has_focus(window, cx))
             || (owner != Layer::WidgetsPanel && self.any_widgets_panel_has_focus(window, cx))
+            || (owner != Layer::FleetDiff && self.any_fleet_diff_has_focus(window, cx))
             || (owner != Layer::QuickConnect && quick_inside)
             || (owner != Layer::Palette && palette_inside)
             || (owner != Layer::ToolbarEditor && toolbar_editor_inside)
@@ -7763,6 +7834,7 @@ impl Root {
             }
             Layer::AiPanel => Some(self.ai_panel.read(cx).focus_handle(cx)),
             Layer::WidgetsPanel => Some(self.widgets_panel.read(cx).focus_handle(cx)),
+            Layer::FleetDiff => Some(self.fleet_diff_panel.read(cx).focus_handle(cx)),
             // Tab stays inside the question's dialog.
             Layer::PaneQuestion => self
                 .ws
@@ -7883,6 +7955,7 @@ impl Root {
                 | Layer::Sidebar
                 | Layer::AiPanel
                 | Layer::WidgetsPanel
+                | Layer::FleetDiff
         );
         // Where the keyboard lives once this request is carried out (None: it keeps its home).
         let new_home = match &intent {
@@ -7890,74 +7963,29 @@ impl Root {
             Intent::Sidebar | Intent::Dock(_) => Some(Home::Sidebar),
             Intent::AiPanel => Some(Home::AiPanel),
             Intent::WidgetsPanel => Some(Home::WidgetsPanel),
+            Intent::FleetDiff => Some(Home::FleetDiff),
             Intent::Restore(place) if content_owner => Some(self.restore_home(place)),
             Intent::Restore(_) => None,
         };
         let target = match intent {
-            Intent::ActivePane
-                if matches!(
-                    owner,
-                    Layer::Terminal
-                        | Layer::SshPrompt
-                        | Layer::Sidebar
-                        | Layer::AiPanel
-                        | Layer::WidgetsPanel
-                ) =>
-            {
+            Intent::ActivePane if content_owner => {
                 self.ws.active_pane().map(|(_, p)| p.view.focus_handle(cx))
             }
             Intent::ActivePane if owner == Layer::PaneQuestion => self
                 .ws
                 .active_pane()
                 .and_then(|(_, p)| p.view.question_focus(cx)),
-            Intent::Sidebar
-                if matches!(
-                    owner,
-                    Layer::Terminal
-                        | Layer::SshPrompt
-                        | Layer::Sidebar
-                        | Layer::AiPanel
-                        | Layer::WidgetsPanel
-                ) =>
-            {
-                self.home_handle(Home::Sidebar, cx)
-            }
-            Intent::AiPanel
-                if self.ai_panel_visible
-                    && matches!(
-                        owner,
-                        Layer::Terminal
-                            | Layer::SshPrompt
-                            | Layer::Sidebar
-                            | Layer::AiPanel
-                            | Layer::WidgetsPanel
-                    ) =>
-            {
+            Intent::Sidebar if content_owner => self.home_handle(Home::Sidebar, cx),
+            Intent::AiPanel if self.ai_panel_visible && content_owner => {
                 Some(self.ai_panel.read(cx).primary_focus_handle(cx))
             }
-            Intent::WidgetsPanel
-                if self.widgets_panel_visible
-                    && matches!(
-                        owner,
-                        Layer::Terminal
-                            | Layer::SshPrompt
-                            | Layer::Sidebar
-                            | Layer::AiPanel
-                            | Layer::WidgetsPanel
-                    ) =>
-            {
+            Intent::WidgetsPanel if self.widgets_panel_visible && content_owner => {
                 Some(self.widgets_panel.read(cx).primary_focus_handle(cx))
             }
-            Intent::Dock(h)
-                if matches!(
-                    owner,
-                    Layer::Terminal
-                        | Layer::SshPrompt
-                        | Layer::Sidebar
-                        | Layer::AiPanel
-                        | Layer::WidgetsPanel
-                ) && self.sidebar_layer_owns_handle(&h, window, cx) =>
-            {
+            Intent::FleetDiff if self.fleet_diff_visible && content_owner => {
+                Some(self.fleet_diff_panel.read(cx).primary_focus_handle())
+            }
+            Intent::Dock(h) if content_owner && self.sidebar_layer_owns_handle(&h, window, cx) => {
                 Some(h)
             }
             Intent::Restore(place) => {
@@ -9406,6 +9434,7 @@ impl Root {
             Action::Containers => self.open_dialog(DialogKind::Containers, window, cx),
             Action::ToggleAiAssistant => self.toggle_ai_panel(window, cx),
             Action::ToggleWidgets => self.toggle_widgets_panel(window, cx),
+            Action::ToggleFleetDiff => self.toggle_fleet_diff_panel(window, cx),
             Action::ManageMcpServers => self.open_dialog(DialogKind::McpServers, window, cx),
             Action::InbandSendFile => {
                 self.open_inband_picker(nekoterm_core::inband::Direction::Upload, cx)
@@ -9755,6 +9784,64 @@ impl Root {
         self.resize_all(window, cx);
         self.sync_focus(window, cx);
         cx.notify();
+    }
+
+    fn toggle_fleet_diff_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.fleet_diff_visible = !self.fleet_diff_visible;
+        if self.fleet_diff_visible {
+            self.intent = Some(Intent::FleetDiff);
+        } else if self.any_fleet_diff_has_focus(window, cx) {
+            self.intent = Some(Intent::ActivePane);
+        }
+        self.resize_all(window, cx);
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    fn open_fleet_diff_for_pane(
+        &mut self,
+        pane_id: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.fleet_diff_panel
+            .update(cx, |p, cx| p.select_latest_pane(pane_id, cx));
+        if !self.fleet_diff_visible {
+            self.fleet_diff_visible = true;
+            self.resize_all(window, cx);
+        }
+        self.intent = Some(Intent::FleetDiff);
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    fn on_fleet_diff_panel_event(
+        &mut self,
+        ev: crate::fleet_diff_panel::FleetDiffPanelEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::fleet_diff_panel::FleetDiffPanelEvent;
+        match ev {
+            FleetDiffPanelEvent::Close => {
+                self.fleet_diff_visible = false;
+                self.intent = Some(Intent::ActivePane);
+                self.resize_all(window, cx);
+                self.sync_focus(window, cx);
+                cx.notify();
+            }
+            FleetDiffPanelEvent::FocusPane(pid) => {
+                if !self.focus_pane(pid, window, cx)
+                    && !crate::window_hub::focus_pane_across_windows(self.window_id, pid, cx)
+                {
+                    self.toast(ToastLevel::Info, "That pane is no longer open.".into(), cx);
+                }
+            }
+            FleetDiffPanelEvent::OpenShellSetup => {
+                self.open_dialog(DialogKind::ShellSetup, window, cx);
+            }
+            FleetDiffPanelEvent::Toast(level, msg) => self.toast(level, msg, cx),
+        }
     }
 
     fn active_pane_is_private(&self, _cx: &gpui::App) -> bool {
@@ -11517,6 +11604,22 @@ impl Root {
 
     /// Paste into each pane that can take it (across windows if needed); how many did.
     fn paste_into(&mut self, panes: &[PaneId], text: &str, cx: &mut Context<Self>) -> usize {
+        let fleet_submit = if panes.len() >= 2
+            && text.contains(['\r', '\n'])
+            && let Some(scope) = self.effective_broadcast(cx).scope()
+        {
+            let src = self
+                .ws
+                .active_pane_id()
+                .filter(|id| panes.contains(id))
+                .unwrap_or(panes[0]);
+            let any_hidden = panes.iter().any(|id| self.pane_input_hidden(*id, cx));
+            let snap = self.snapshot_fleet_panes(None, panes, true, any_hidden, cx);
+            let hint = if any_hidden { "" } else { text };
+            Some((src, scope, hint.to_string(), snap))
+        } else {
+            None
+        };
         let mut done = 0;
         let mut remote = Vec::new();
         for id in panes {
@@ -11530,6 +11633,11 @@ impl Root {
         }
         if !remote.is_empty() {
             done += crate::window_hub::paste_into_panes(Some(self.window_id), &remote, text, cx);
+        }
+        if done >= 2
+            && let Some((src, scope, hint, snap)) = fleet_submit
+        {
+            self.commit_fleet_round(src, scope, &hint, snap, cx);
         }
         done
     }
@@ -12756,6 +12864,33 @@ impl Root {
         let top = body.y + body.h - ins.bottom - self.bottom_taken(window);
         self.set_bottom_height(top + crate::ui::split::GRIP_WIDTH / 2.0 + dy, window, cx);
         self.save_bottom_height(cx);
+    }
+
+    /// Follow a drag of the Fleet Diff bottom drawer's top grip (`y` in window coordinates).
+    fn set_fleet_diff_height(&mut self, y: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let ins = self.rail_insets();
+        let body = self.body_rect(window);
+        let bottom = body.y + body.h - ins.bottom - self.bottom_taken(window);
+        let raw = bottom - (y + crate::ui::split::GRIP_WIDTH / 2.0);
+        let h =
+            crate::fleet_diff_panel::clamp_height(raw, f32::from(window.viewport_size().height));
+        if (h - self.fleet_diff_height).abs() > 0.5 {
+            self.fleet_diff_height = h;
+            self.resize_all(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn nudge_fleet_diff_height(&mut self, dy: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let h = crate::fleet_diff_panel::clamp_height(
+            self.fleet_diff_height - dy,
+            f32::from(window.viewport_size().height),
+        );
+        if (h - self.fleet_diff_height).abs() > 0.5 {
+            self.fleet_diff_height = h;
+            self.resize_all(window, cx);
+            cx.notify();
+        }
     }
 
     /// Save the bottom dock's height as the user set it (`ui.bottom_height`), on its own.
@@ -14496,7 +14631,18 @@ impl Root {
                 let supports_obs = ps.view.supports_observe();
                 let observe = supports_obs && ps.view.is_observe(cx);
                 let opt_out = supports_obs && ps.broadcast_opt_out;
-                let (t_obs_badge, t_opt_out, t_obs_btn, t_menu, t_float, t_zoom, t_close) = (
+                let outlier = self.pane_is_fleet_outlier(id, cx);
+                let (
+                    t_obs_badge,
+                    t_opt_out,
+                    t_outlier,
+                    t_obs_btn,
+                    t_menu,
+                    t_float,
+                    t_zoom,
+                    t_close,
+                ) = (
+                    this.clone(),
                     this.clone(),
                     this.clone(),
                     this.clone(),
@@ -14576,6 +14722,33 @@ impl Root {
                                 })
                             })
                             .child(crate::ui::widgets::badge("NO BCAST", p.raised, p.text_dim)),
+                    );
+                }
+                if outlier {
+                    title_part = title_part.child(
+                        div()
+                            .id(("pane-outlier-pill", id.raw()))
+                            .cursor_pointer()
+                            .tooltip(crate::ui::tooltip::chrome_tooltip(
+                                "Broadcast Fleet Diff outlier — click to inspect diff",
+                                p,
+                            ))
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(move |_e, window, cx| {
+                                t_outlier.update(cx, |r, cx| {
+                                    if r.focus_state(window, cx).blocks_content() {
+                                        return;
+                                    }
+                                    r.open_fleet_diff_for_pane(id, window, cx);
+                                })
+                            })
+                            .child(crate::ui::widgets::badge(
+                                "OUTLIER",
+                                p.danger,
+                                crate::ui::palette::text_on(p.danger),
+                            )),
                     );
                 }
                 if casting {
@@ -14950,6 +15123,8 @@ impl Root {
             let f_supports_obs = ps.view.supports_observe();
             let f_observe = f_supports_obs && ps.view.is_observe(cx);
             let f_opt_out = f_supports_obs && ps.broadcast_opt_out;
+            let f_outlier = self.pane_is_fleet_outlier(id, cx);
+            let t_f_outlier = this.clone();
             let (
                 t_move,
                 t_esc,
@@ -15123,6 +15298,33 @@ impl Root {
                             })
                         })
                         .child(crate::ui::widgets::badge("NO BCAST", p.raised, p.text_dim)),
+                );
+            }
+            if f_outlier {
+                hdr = hdr.child(
+                    div()
+                        .id(("float-outlier-pill", id.raw()))
+                        .cursor_pointer()
+                        .tooltip(crate::ui::tooltip::chrome_tooltip(
+                            "Broadcast Fleet Diff outlier — click to inspect diff",
+                            p,
+                        ))
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |_e, window, cx| {
+                            t_f_outlier.update(cx, |r, cx| {
+                                if r.focus_state(window, cx).blocks_content() {
+                                    return;
+                                }
+                                r.open_fleet_diff_for_pane(id, window, cx);
+                            })
+                        })
+                        .child(crate::ui::widgets::badge(
+                            "OUTLIER",
+                            p.danger,
+                            crate::ui::palette::text_on(p.danger),
+                        )),
                 );
             }
             let f_obs_tip = if f_observe {
@@ -15626,8 +15828,41 @@ impl Root {
                 crate::ui::palette::text_on(p.danger),
             ));
         }
+        let fleet_summary =
+            crate::window_hub::with_fleet_diff(cx, |s| s.latest_summary()).flatten();
+        let (fleet_label, fleet_bg, fleet_fg) = match fleet_summary {
+            Some(ref s) if s.has_outliers || s.is_split => (
+                s.badge_text.clone(),
+                p.danger,
+                crate::ui::palette::text_on(p.danger),
+            ),
+            Some(ref s) => (s.badge_text.clone(), p.raised, p.text),
+            None => ("Fleet Diff".to_string(), p.raised, p.text),
+        };
+        let fleet_pill = div()
+            .id("broadcast-fleet-diff")
+            .flex_none()
+            .px(px(8.0))
+            .py(px(2.0))
+            .rounded(px(4.0))
+            .border_1()
+            .border_color(hsla(if self.fleet_diff_visible {
+                p.accent
+            } else {
+                p.border
+            }))
+            .bg(hsla(fleet_bg))
+            .text_color(hsla(fleet_fg))
+            .text_size(px(11.0))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _e, window, cx| {
+                this.toggle_fleet_diff_panel(window, cx);
+            }))
+            .child(fleet_label);
+        // Live Fleet Diff pill sits strictly to the LEFT of `Stop` so `Stop` stays at the far right.
         Some(
             bar.child(div().flex_1().child(broadcast::bar_text(scope, &sum)))
+                .child(fleet_pill)
                 .child(crate::ui::widgets::button(
                     "broadcast-stop",
                     "Stop",
@@ -15721,8 +15956,9 @@ fn tiled_pane_header_height(
     casting: bool,
     observe: bool,
     opt_out: bool,
+    outlier: bool,
 ) -> f32 {
-    if observe || casting || opt_out {
+    if observe || casting || opt_out || outlier {
         crate::ui::mark_bar::PANE_HEADER_HEIGHT
     } else if is_zoomed {
         0.0
@@ -15732,10 +15968,18 @@ fn tiled_pane_header_height(
 }
 
 impl Root {
+    fn pane_is_fleet_outlier(&self, pane: PaneId, cx: &gpui::App) -> bool {
+        if !(self.effective_broadcast(cx).is_on() || self.fleet_diff_visible) {
+            return false;
+        }
+        crate::window_hub::with_fleet_diff(cx, |s| s.latest_outliers().contains(&pane))
+            .unwrap_or(false)
+    }
+
     /// The height of the strip above `pane` that holds its header (drag handle, mark chip, actions):
-    /// floating panes always have one (unless zoomed), casting/Observe/opt-out panes always have
-    /// one (even on single-pane or zoomed tabs), multi-pane tabs reserve one for every pane, and a
-    /// plain single tiled pane or zoomed pane reserves none.
+    /// floating panes always have one (unless zoomed), casting/Observe/opt-out/outlier panes always
+    /// have one (even on single-pane or zoomed tabs), multi-pane tabs reserve one for every pane,
+    /// and a plain single tiled pane or zoomed pane reserves none.
     fn pane_header(&self, pane: PaneId, cx: &gpui::App) -> f32 {
         let Some(tab) = self.ws.tab_index_of(pane).and_then(|i| self.ws.tabs.get(i)) else {
             return 0.0;
@@ -15748,6 +15992,7 @@ impl Root {
                 supports_obs && p.broadcast_opt_out,
             )
         });
+        let outlier = self.pane_is_fleet_outlier(pane, cx);
         if tab.is_floating(pane) && tab.zoomed != Some(pane) {
             return crate::ui::floating::FLOATING_HEADER_HEIGHT;
         }
@@ -15757,6 +16002,7 @@ impl Root {
             casting,
             observe,
             opt_out,
+            outlier,
         )
     }
 
@@ -16575,6 +16821,41 @@ impl Render for Root {
                                 )),
                         )
                 });
+                let fleet_h = self.fleet_diff_drawn_height(window);
+                let fleet_drawer = (fleet_h > 0.0).then(|| {
+                    const DRAG_FLEET_DIFF_GRIP: u64 = 7010;
+                    let (fd1, fd2) = (this.clone(), this.clone());
+                    div()
+                        .id("fleet-diff-drawer")
+                        .w_full()
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .child(splitter_handle(
+                            "fleet-diff-grip",
+                            Axis::Vertical,
+                            DRAG_FLEET_DIFF_GRIP,
+                            &p,
+                            None,
+                            move |y, window, cx| {
+                                fd1.update(cx, |r, cx| r.set_fleet_diff_height(y, window, cx))
+                            },
+                            |_w, _cx| {},
+                            move |dy, window, cx| {
+                                fd2.update(cx, |r, cx| r.nudge_fleet_diff_height(dy, window, cx))
+                            },
+                        ))
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(fleet_h))
+                                .flex_none()
+                                .capture_any_mouse_down(cx.listener(|this, _e, window, cx| {
+                                    this.pointer_in(Region::FleetDiff, window, cx)
+                                }))
+                                .child(self.fleet_diff_panel.clone()),
+                        )
+                });
                 let bottom_band = self.bottom_edge_zone(window, cx);
                 if rail_left.is_some() || rail_right.is_some() {
                     // Attached left or right: the toolbar runs the body's whole height, and the
@@ -16595,6 +16876,7 @@ impl Render for Root {
                                 .min_w_0()
                                 .min_h_0()
                                 .child(row)
+                                .children(fleet_drawer)
                                 .children(bottom_dock)
                                 .children(bottom_band),
                         )
@@ -16602,6 +16884,7 @@ impl Render for Root {
                         .into_any_element()
                 } else if rail_top.is_some()
                     || rail_bottom.is_some()
+                    || fleet_drawer.is_some()
                     || bottom_dock.is_some()
                     || bottom_band.is_some()
                 {
@@ -16614,6 +16897,7 @@ impl Render for Root {
                         .w_full()
                         .children(rail_top)
                         .child(row)
+                        .children(fleet_drawer)
                         .children(bottom_dock)
                         .children(rail_bottom)
                         .children(bottom_band)
@@ -23149,17 +23433,52 @@ mod inband_root_tests {
     fn tiled_pane_header_height_matches_for_observe_opt_out_casting_and_zoom() {
         let h = crate::ui::mark_bar::PANE_HEADER_HEIGHT;
         // Single plain tiled pane has no header.
-        assert_eq!(tiled_pane_header_height(1, false, false, false, false), 0.0);
-        // Single pane with Observe, Broadcast opt-out, or Casting reserves and paints header.
-        assert_eq!(tiled_pane_header_height(1, false, false, true, false), h);
-        assert_eq!(tiled_pane_header_height(1, false, false, false, true), h);
-        assert_eq!(tiled_pane_header_height(1, false, true, false, false), h);
-        // Zoomed plain multi-pane has no header, but zoomed Observe/opt-out/Casting keeps header.
-        assert_eq!(tiled_pane_header_height(2, true, false, false, false), 0.0);
-        assert_eq!(tiled_pane_header_height(2, true, false, true, false), h);
-        assert_eq!(tiled_pane_header_height(2, true, false, false, true), h);
-        assert_eq!(tiled_pane_header_height(2, true, true, false, false), h);
+        assert_eq!(
+            tiled_pane_header_height(1, false, false, false, false, false),
+            0.0
+        );
+        // Single pane with Observe, Broadcast opt-out, Casting, or Outlier reserves and paints header.
+        assert_eq!(
+            tiled_pane_header_height(1, false, false, true, false, false),
+            h
+        );
+        assert_eq!(
+            tiled_pane_header_height(1, false, false, false, true, false),
+            h
+        );
+        assert_eq!(
+            tiled_pane_header_height(1, false, true, false, false, false),
+            h
+        );
+        assert_eq!(
+            tiled_pane_header_height(1, false, false, false, false, true),
+            h
+        );
+        // Zoomed plain multi-pane has no header, but zoomed Observe/opt-out/Casting/Outlier keeps header.
+        assert_eq!(
+            tiled_pane_header_height(2, true, false, false, false, false),
+            0.0
+        );
+        assert_eq!(
+            tiled_pane_header_height(2, true, false, true, false, false),
+            h
+        );
+        assert_eq!(
+            tiled_pane_header_height(2, true, false, false, true, false),
+            h
+        );
+        assert_eq!(
+            tiled_pane_header_height(2, true, true, false, false, false),
+            h
+        );
+        assert_eq!(
+            tiled_pane_header_height(2, true, false, false, false, true),
+            h
+        );
         // Multi-pane unzoomed always has header.
-        assert_eq!(tiled_pane_header_height(2, false, false, false, false), h);
+        assert_eq!(
+            tiled_pane_header_height(2, false, false, false, false, false),
+            h
+        );
     }
 }

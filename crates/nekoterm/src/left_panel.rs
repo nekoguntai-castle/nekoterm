@@ -4559,6 +4559,8 @@ pub enum DockTarget {
     AiPanel,
     /// The right-side Widgets drawer.
     WidgetsPanel,
+    /// The bottom broadcast Fleet Diff drawer.
+    FleetDiff,
 }
 
 /// Snapshot of docked panel visibility and focusability used to compute keyboard navigation order.
@@ -4576,6 +4578,7 @@ pub struct DockNavInput {
     pub transfers_focusable: bool,
     pub ai_panel_visible: bool,
     pub widgets_panel_visible: bool,
+    pub fleet_diff_visible: bool,
 }
 
 impl DockNavInput {
@@ -4662,6 +4665,9 @@ pub fn dock_focus_order(inp: &DockNavInput) -> Vec<DockTarget> {
     }
     if inp.widgets_panel_visible {
         out.push(DockTarget::WidgetsPanel);
+    }
+    if inp.fleet_diff_visible {
+        out.push(DockTarget::FleetDiff);
     }
     out
 }
@@ -10416,6 +10422,7 @@ mod tests {
             transfers_focusable: true,
             ai_panel_visible: true,
             widgets_panel_visible: false,
+            fleet_diff_visible: false,
         };
         let order = dock_focus_order(&inp);
         assert_eq!(
@@ -10504,6 +10511,7 @@ mod tests {
             transfers_focusable: false,
             ai_panel_visible: false,
             widgets_panel_visible: false,
+            fleet_diff_visible: false,
         };
         assert_eq!(
             dock_focus_order(&both_bm),
@@ -10568,6 +10576,7 @@ mod tests {
             transfers_focusable: false,
             ai_panel_visible: false,
             widgets_panel_visible: false,
+            fleet_diff_visible: false,
         };
         let order = dock_focus_order(&inp);
         assert_eq!(
@@ -10688,6 +10697,7 @@ mod tests {
             transfers_focusable: false,
             ai_panel_visible: false,
             widgets_panel_visible: false,
+            fleet_diff_visible: false,
         };
         assert!(dock_views_on_side(&mk(short_room), Side::Bottom).is_empty());
         assert_eq!(

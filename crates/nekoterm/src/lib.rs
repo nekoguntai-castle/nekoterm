@@ -40,6 +40,7 @@ mod files;
 mod files_follow;
 mod files_place;
 mod files_toggle;
+mod fleet_diff_panel;
 mod forwards_dialog;
 mod forwards_ui;
 mod host_question;
