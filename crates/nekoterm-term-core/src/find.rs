@@ -219,6 +219,31 @@ impl Finder {
         self.last_scrolled = None;
     }
 
+    /// Abort an in-flight multi-slice scan, preserving its compiled regex if it still matches
+    /// `(query, opts)`.
+    pub fn abort_scan(&mut self) {
+        if let Some(mut old_scan) = self.scan.take()
+            && old_scan.key.as_ref() == Some(&(self.query.clone(), self.opts))
+            && let Some(r) = old_scan.regex.take()
+        {
+            self.compiled = Some((self.query.clone(), self.opts, r));
+        }
+        self.scan_prev = None;
+        self.scan_fresh = false;
+        self.scan_anchor = None;
+    }
+
+    /// Clear cached matches and abort any running scan (e.g., when a session restarts).
+    pub fn clear_matches(&mut self) {
+        self.abort_scan();
+        self.matches.clear();
+        self.current = None;
+        self.truncated = false;
+        self.stopped_at = None;
+        self.last_scrolled = None;
+        self.fresh = true;
+    }
+
     /// Start a search. A new query (or new options) picks the match nearest above `anchor` (the
     /// bottom of what is shown; the first match when none is above), because what people look for
     /// is usually recent; a search of the same query (output arrived, a resize) keeps the current
@@ -300,15 +325,14 @@ impl Finder {
                     scan.existing_matches = hi.saturating_sub(lo);
                 }
             }
-        } else if scan.prefix_keep.is_some()
-            && (term.grid().epoch() != scan.epoch
-                || term.columns() != scan.cols
-                || term.screen_lines() != scan.screen_lines
-                || term.mode().contains(TermMode::ALT_SCREEN) != scan.alt_screen
-                || i64::try_from(term.grid().scrolled_lines()).unwrap_or(i64::MAX)
-                    < scan.started_at_scrolled.unwrap_or(0))
+        } else if term.grid().epoch() != scan.epoch
+            || term.columns() != scan.cols
+            || term.screen_lines() != scan.screen_lines
+            || term.mode().contains(TermMode::ALT_SCREEN) != scan.alt_screen
+            || i64::try_from(term.grid().scrolled_lines()).unwrap_or(i64::MAX)
+                < scan.started_at_scrolled.unwrap_or(0)
         {
-            // Grid reset, resized, or switched screens mid-scan: fall back to a clean full scan.
+            // Grid reset, resized, or switched screens mid-scan: restart as a clean full scan.
             scan.prefix_keep = None;
             scan.existing_matches = 0;
             scan.spans.clear();
@@ -316,6 +340,8 @@ impl Finder {
             scan.steps = 0;
             scan.truncated = false;
             scan.stopped_at = None;
+            scan.empty = false;
+            scan.done = scan.regex.is_none();
             scan.epoch = term.grid().epoch();
             scan.cols = term.columns();
             scan.screen_lines = term.screen_lines();
@@ -1234,5 +1260,64 @@ mod tests {
         after.set_query("needle");
         after.search(&t, viewport_anchor(&t));
         assert_eq!(after.matches, before.matches);
+    }
+
+    #[test]
+    fn full_multislice_scan_restarts_cleanly_on_midscan_resize_and_reset() {
+        // 500 lines (> CHUNK_LINES=200) so `advance(Duration::ZERO)` stops after 1 chunk.
+        let mut t = term_with(
+            40,
+            6,
+            1000,
+            &lines(500, |i| format!("hit row {i:03} extra text")),
+        );
+        let mut f = Finder::new();
+        f.set_query("hit");
+        f.begin(viewport_anchor(&t));
+        assert!(
+            !f.advance(&t, std::time::Duration::ZERO),
+            "first chunk of full scan must yield"
+        );
+        assert!(f.scan.as_ref().unwrap().prefix_keep.is_none());
+
+        // Resize mid-scan (reflows width 40 -> 20, changing cols and line numbering).
+        t.resize(Dims(20, 6));
+        while !f.advance(&t, std::time::Duration::ZERO) {}
+        let (expected_after_resize, _) =
+            find_all(&t, "hit", opts(false, false)).expect("after resize");
+        assert_eq!(f.matches, expected_after_resize);
+        assert_eq!(f.len(), 500);
+
+        // Now start another full scan and issue RIS (\x1bc) mid-scan.
+        f.set_query("fresh");
+        f.begin(viewport_anchor(&t));
+        // Ensure `fresh` is on the grid before reset, then reset and write only 2 matches.
+        let mut proc = Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new();
+        assert!(!f.advance(&t, std::time::Duration::ZERO) || !f.is_scanning());
+        // Force a 2-chunk scan with 300 lines matching `fresh`, yield after chunk 1, then RIS.
+        let mut t2 = term_with(40, 6, 1000, &lines(300, |i| format!("fresh {i:03}")));
+        let mut f2 = Finder::new();
+        f2.set_query("fresh");
+        f2.begin(viewport_anchor(&t2));
+        assert!(!f2.advance(&t2, std::time::Duration::ZERO));
+        assert!(!f2.scan.as_ref().unwrap().spans.is_empty());
+
+        proc.advance(&mut t2, b"\x1bc");
+        proc.advance(&mut t2, b"fresh only_one\r\n");
+        while !f2.advance(&t2, std::time::Duration::MAX) {}
+        assert_eq!(
+            f2.len(),
+            1,
+            "pre-RIS spans from chunk 1 must be discarded on full-scan restart"
+        );
+
+        // `abort_scan` preserves compiled regex and drops in-flight scan; `clear_matches` clears results.
+        f2.begin(viewport_anchor(&t2));
+        f2.abort_scan();
+        assert!(!f2.is_scanning());
+        assert_eq!(f2.len(), 1);
+        f2.clear_matches();
+        assert_eq!(f2.len(), 0);
+        assert!(f2.is_stale());
     }
 }

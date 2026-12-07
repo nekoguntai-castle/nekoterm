@@ -208,14 +208,18 @@ impl UpdateController {
     pub fn reset_skipped(&mut self, cx: &mut Context<Self>) {
         if let Some(v) = self.m.clear_skipped() {
             eprintln!("nekoterm: update: the skip of {v} was reset");
-            self.store_write(
-                |s| {
-                    s.extra.remove(KEY_SKIPPED);
-                },
-                cx,
-            );
+            self.clear_skipped_in_store(cx);
         }
         cx.notify();
+    }
+
+    fn clear_skipped_in_store(&mut self, cx: &mut Context<Self>) {
+        self.store_write(
+            |s| {
+                s.extra.remove(KEY_SKIPPED);
+            },
+            cx,
+        );
     }
     /// Seconds since the epoch of the last completed check, if any.
     pub fn last_check(&self) -> Option<u64> {
@@ -448,7 +452,7 @@ impl UpdateController {
                 let skipped = if manual {
                     None
                 } else {
-                    self.m.record().skipped()
+                    self.m.effective_skipped_for_check()
                 };
                 let filtered_skipped = skipped.is_some();
                 let Some(running) = self.m.running() else {
@@ -658,12 +662,16 @@ impl UpdateController {
         self.cancel = Arc::new(AtomicBool::new(false));
         let (cfg, progress, cancel) =
             (self.cfg.clone(), self.progress.clone(), self.cancel.clone());
+        let clean_stale = self.m.verified().is_none();
         let version = running.to_string();
         // A download can take minutes: its own thread, not one of the shared workers.
         let (tx, rx) = futures::channel::oneshot::channel();
         let spawned = std::thread::Builder::new()
             .name("nekoterm-update".into())
             .spawn(move || {
+                if clean_stale {
+                    update::clean_updates_dir(&dir);
+                }
                 let r =
                     update::download_and_verify(&cfg, &version, &offer, &dir, &progress, &cancel);
                 let _ = tx.send(r);
@@ -697,10 +705,14 @@ impl UpdateController {
     }
 
     fn finish_download(&mut self, r: Result<VerifiedFile, UpdateError>, cx: &mut Context<Self>) {
+        let had_skipped = self.m.record().skipped().is_some();
         match self.m.download_finished(r) {
             DownloadEnd::Verified => {
                 eprintln!("nekoterm: update: installer verified");
                 self.problem = None;
+                if had_skipped && self.m.record().skipped().is_none() {
+                    self.clear_skipped_in_store(cx);
+                }
                 // Said in the notice too: if nobody is looking, this is how the person finds out.
                 self.strip = true;
                 cx.emit(UpdateEvent::DownloadReady);

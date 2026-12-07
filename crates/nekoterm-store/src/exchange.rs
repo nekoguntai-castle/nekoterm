@@ -507,6 +507,7 @@ impl Store {
         // Only the allow-list leaves the machine.
         doc.settings.retain(|k, _| crate::settings::is_exchanged(k));
         if let Some((store, passphrase)) = opts.secrets {
+            let token = self.lock_token();
             match store.state()? {
                 BackendState::Ready => {}
                 BackendState::Locked => return Err(Error::VaultLocked),
@@ -525,7 +526,14 @@ impl Store {
                     }
                 }
             }
-            doc.secrets = Some(encrypt_secrets(&items, passphrase, opts.kdf)?);
+            let leased = self.lease(token.clone(), items);
+            let enc = leased
+                .with(|items| encrypt_secrets(items, passphrase, opts.kdf))
+                .ok_or(Error::VaultLocked)??;
+            if !token.is_current() {
+                return Err(Error::VaultLocked);
+            }
+            doc.secrets = Some(enc);
         }
         Ok((doc, skipped))
     }
@@ -622,13 +630,13 @@ impl Store {
                     Some(v) if !v.same_store(self) => {
                         return Err(Error::Invalid(
                             "the secret vault belongs to a different database handle".into(),
-                        ))
+                        ));
                     }
                     None if s.kind() == BackendKind::Vault => {
                         return Err(Error::Invalid(
                             "a vault must be the one in this database to take part in an import"
                                 .into(),
-                        ))
+                        ));
                     }
                     _ => {}
                 }
@@ -3376,5 +3384,54 @@ mod tests {
         assert_eq!(rep.layouts_unreviewed, 1);
         assert!(!rep.warnings.is_empty());
         assert!(!s.get_layout("custom-shell").unwrap().reviewed);
+    }
+
+    #[test]
+    fn export_with_report_returns_vault_locked_if_vault_locks_mid_export() {
+        #[derive(Debug)]
+        struct LockAfterRead {
+            vault: crate::vault::Vault,
+        }
+        impl SecretStore for LockAfterRead {
+            fn kind(&self) -> crate::secrets::BackendKind {
+                self.vault.kind()
+            }
+            fn state(&self) -> Result<BackendState> {
+                self.vault.state()
+            }
+            fn set(&self, key: &SecretKey, value: &SecretString) -> Result<()> {
+                self.vault.set(key, value)
+            }
+            fn get(&self, key: &SecretKey) -> Result<Option<SecretString>> {
+                let r = self.vault.get(key)?;
+                // Only lock after a bookmark secret (not the binding MAC key lookup) is read.
+                if key.slot == crate::secrets::slots::PASSWORD && r.is_some() {
+                    self.vault.lock();
+                }
+                Ok(r)
+            }
+            fn delete(&self, key: &SecretKey) -> Result<bool> {
+                self.vault.delete(key)
+            }
+        }
+
+        let s = Store::open_in_memory().unwrap();
+        let vault = s.vault().with_params(KdfParams::weak_for_tests());
+        vault.init("master").unwrap();
+        let b = s
+            .create_bookmark(Bookmark::ssh("srv", "h.example", "alice"))
+            .unwrap();
+        s.save_secret(&vault, &SecretKey::password(&b.id), &"s3cret".into(), None)
+            .unwrap();
+
+        let wrapper = LockAfterRead { vault: s.vault() };
+        let res = s.export_with_report(&ExportOptions {
+            secrets: Some((&wrapper, "export-pass")),
+            kdf: KdfParams::weak_for_tests(),
+        });
+        assert!(
+            matches!(res, Err(Error::VaultLocked)),
+            "expected VaultLocked when vault locks mid-export, got {res:?}"
+        );
     }
 }

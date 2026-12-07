@@ -1089,6 +1089,7 @@ pub struct GraphicsStore {
     use_tick: u64,
     generation: u64,
     epoch: u64,
+    alt_screen_epoch: u64,
     last_alt_screen: bool,
     total_bytes: usize,
     images: HashMap<ImageId, StoredImage>,
@@ -1112,6 +1113,7 @@ impl GraphicsStore {
             use_tick: 0,
             generation: 1,
             epoch: 0,
+            alt_screen_epoch: 0,
             last_alt_screen: false,
             total_bytes: 0,
             images: HashMap::new(),
@@ -1125,6 +1127,18 @@ impl GraphicsStore {
     /// Monotonic counter bumped whenever images or placements change.
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn alt_screen_epoch(&self) -> u64 {
+        self.alt_screen_epoch
+    }
+
+    pub fn last_alt_screen(&self) -> bool {
+        self.last_alt_screen
     }
 
     pub fn total_bytes(&self) -> usize {
@@ -1168,22 +1182,32 @@ impl GraphicsStore {
     }
 
     /// Synchronize with the terminal grid's epoch, alternate-screen state, and oldest scrollback
-    /// line. Evicts placements scrolled past history, clears alt-screen placements on exit, and
-    /// clears everything on terminal reset (`epoch` change).
-    pub fn sync(&mut self, epoch: u64, alt_screen: bool, oldest_line_id: i64) {
-        if epoch != self.epoch {
+    /// line. Evicts placements scrolled past history, clears alt-screen placements on exit or
+    /// `alt_screen_epoch` advance, and clears everything on terminal reset (`epoch` advance).
+    /// Monotonic: stale snapshots with `epoch < self.epoch` are ignored.
+    pub fn sync(
+        &mut self,
+        epoch: u64,
+        alt_screen: bool,
+        alt_screen_epoch: u64,
+        oldest_line_id: i64,
+    ) {
+        if epoch < self.epoch {
+            return;
+        }
+        if epoch > self.epoch {
             self.epoch = epoch;
             self.last_alt_screen = alt_screen;
+            self.alt_screen_epoch = self.alt_screen_epoch.max(alt_screen_epoch);
             self.clear();
             return;
         }
-        if self.last_alt_screen && !alt_screen {
-            let before = self.placements.len();
-            self.placements.retain(|p| !p.alt_screen);
-            if self.placements.len() != before {
-                self.prune_unreferenced_images(true);
-                self.generation = self.generation.wrapping_add(1);
-            }
+        let alt_swapped = alt_screen_epoch > self.alt_screen_epoch;
+        if alt_swapped {
+            self.alt_screen_epoch = alt_screen_epoch;
+        }
+        if alt_swapped || (self.last_alt_screen && !alt_screen) {
+            self.clear_alt_placements();
         }
         self.last_alt_screen = alt_screen;
         if !alt_screen {
@@ -1191,15 +1215,87 @@ impl GraphicsStore {
         }
     }
 
-    /// Evict primary-screen placements whose bottom row scrolled above `oldest_line_id`.
-    pub fn trim_before(&mut self, oldest_line_id: i64) {
-        let before = self.placements.len();
-        self.placements
-            .retain(|p| p.alt_screen || p.bottom_line() >= oldest_line_id);
-        if self.placements.len() != before {
-            self.prune_unreferenced_images(true);
+    /// Clear all alternate-screen placements and prune images that only those placements referenced.
+    pub fn clear_alt_placements(&mut self) {
+        let candidates: Vec<ImageId> = self
+            .placements
+            .iter()
+            .filter(|p| p.alt_screen)
+            .map(|p| p.image_id)
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        self.placements.retain(|p| !p.alt_screen);
+        self.prune_candidates(&candidates, true);
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Distinct `anchor_line` values currently used by primary-screen placements.
+    pub fn primary_anchor_lines(&self) -> Vec<i64> {
+        let mut lines: Vec<i64> = self
+            .placements
+            .iter()
+            .filter(|p| !p.alt_screen)
+            .map(|p| p.anchor_line)
+            .collect();
+        lines.sort_unstable();
+        lines.dedup();
+        lines
+    }
+
+    /// Remap primary-screen placement `anchor_line` values after a resize. Returning `None` drops
+    /// the placement and prunes its image if no longer referenced.
+    pub fn remap_primary_anchors(&mut self, mut map: impl FnMut(i64) -> Option<i64>) {
+        if !self.placements.iter().any(|p| !p.alt_screen) {
+            return;
+        }
+        let mut changed = false;
+        let mut candidates = Vec::new();
+        let mut kept = Vec::with_capacity(self.placements.len());
+        for mut p in self.placements.drain(..) {
+            if p.alt_screen {
+                kept.push(p);
+                continue;
+            }
+            match map(p.anchor_line) {
+                Some(new_line) => {
+                    if new_line != p.anchor_line {
+                        p.anchor_line = new_line;
+                        changed = true;
+                    }
+                    kept.push(p);
+                }
+                None => {
+                    candidates.push(p.image_id);
+                    changed = true;
+                }
+            }
+        }
+        self.placements = kept;
+        if !candidates.is_empty() {
+            self.prune_candidates(&candidates, true);
+        }
+        if changed {
             self.generation = self.generation.wrapping_add(1);
         }
+    }
+
+    /// Evict primary-screen placements whose bottom row scrolled above `oldest_line_id`.
+    pub fn trim_before(&mut self, oldest_line_id: i64) {
+        let candidates: Vec<ImageId> = self
+            .placements
+            .iter()
+            .filter(|p| !p.alt_screen && p.bottom_line() < oldest_line_id)
+            .map(|p| p.image_id)
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        self.placements
+            .retain(|p| p.alt_screen || p.bottom_line() >= oldest_line_id);
+        self.prune_candidates(&candidates, true);
+        self.generation = self.generation.wrapping_add(1);
     }
 
     /// Visible placements intersecting `[first_line_id, first_line_id + screen_rows - 1]` for the
@@ -1517,15 +1613,28 @@ impl GraphicsStore {
         let Some(del) = delete else { return };
         let before = self.placements.len();
         let mut free_images = false;
+        let mut candidates = Vec::new();
+        let mut retain_collecting = |store: &mut Self, keep: &mut dyn FnMut(&Placement) -> bool| {
+            store.placements.retain(|p| {
+                let k = keep(p);
+                if !k {
+                    candidates.push(p.image_id);
+                }
+                k
+            });
+        };
         match del {
             KittyDelete::All { free } => {
                 free_images = free;
-                self.placements.retain(|p| p.alt_screen != cur.alt_screen);
+                retain_collecting(self, &mut |p| p.alt_screen != cur.alt_screen);
+                if free {
+                    candidates.extend(self.images.keys().copied());
+                }
             }
             KittyDelete::ById { free } => {
                 free_images = free;
                 if let Some(kid) = image_id {
-                    self.placements.retain(|p| {
+                    retain_collecting(self, &mut |p| {
                         !(p.kitty_image_id == Some(kid)
                             && placement_id.is_none_or(|pid| p.kitty_placement_id == Some(pid)))
                     });
@@ -1539,7 +1648,7 @@ impl GraphicsStore {
             }
             KittyDelete::AtCursor { free } => {
                 free_images = free;
-                self.placements.retain(|p| {
+                retain_collecting(self, &mut |p| {
                     !(p.alt_screen == cur.alt_screen
                         && cur.line_id >= p.anchor_line
                         && cur.line_id <= p.bottom_line()
@@ -1557,7 +1666,7 @@ impl GraphicsStore {
                     cur.screen_top_line.saturating_add(row_offset)
                 };
                 let target_col = if x == 0 { cur.col } else { col };
-                self.placements.retain(|p| {
+                retain_collecting(self, &mut |p| {
                     !(p.alt_screen == cur.alt_screen
                         && target_line >= p.anchor_line
                         && target_line <= p.bottom_line()
@@ -1572,7 +1681,7 @@ impl GraphicsStore {
                 } else {
                     cur.screen_top_line.saturating_add(i64::from(y - 1))
                 };
-                self.placements.retain(|p| {
+                retain_collecting(self, &mut |p| {
                     !(p.alt_screen == cur.alt_screen
                         && target_line >= p.anchor_line
                         && target_line <= p.bottom_line())
@@ -1581,7 +1690,7 @@ impl GraphicsStore {
             KittyDelete::Other => {}
         }
         if free_images {
-            self.prune_unreferenced_images(true);
+            self.prune_candidates(&candidates, true);
         }
         if self.placements.len() != before || free_images {
             self.generation = self.generation.wrapping_add(1);
@@ -1628,9 +1737,15 @@ impl GraphicsStore {
     }
 
     fn insert_placement(&mut self, mut p: Placement) {
+        let mut candidates = Vec::new();
         if let (Some(kid), Some(pid)) = (p.kitty_image_id, p.kitty_placement_id) {
             self.placements.retain(|existing| {
-                !(existing.kitty_image_id == Some(kid) && existing.kitty_placement_id == Some(pid))
+                let drop = existing.kitty_image_id == Some(kid)
+                    && existing.kitty_placement_id == Some(pid);
+                if drop {
+                    candidates.push(existing.image_id);
+                }
+                !drop
             });
         }
         p.placement_id = self.next_placement_id;
@@ -1645,9 +1760,10 @@ impl GraphicsStore {
                 .min_by_key(|(_, pl)| (pl.anchor_line, pl.placement_id))
                 .map(|(i, _)| i)
                 .unwrap_or(0);
-            self.placements.remove(victim);
+            let removed = self.placements.remove(victim);
+            candidates.push(removed.image_id);
         }
-        self.prune_unreferenced_images(false);
+        self.prune_candidates(&candidates, false);
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -1678,17 +1794,26 @@ impl GraphicsStore {
         }
     }
 
-    fn prune_unreferenced_images(&mut self, free_kitty: bool) {
-        let referenced: std::collections::HashSet<ImageId> =
-            self.placements.iter().map(|p| p.image_id).collect();
-        let unreferenced: Vec<ImageId> = self
-            .images
-            .iter()
-            .filter(|(id, img)| !referenced.contains(id) && (free_kitty || img.kitty_id.is_none()))
-            .map(|(&id, _)| id)
-            .collect();
-        for id in unreferenced {
-            self.remove_image_by_id(id);
+    fn prune_candidates(&mut self, candidates: &[ImageId], free_kitty: bool) {
+        if candidates.is_empty() {
+            return;
+        }
+        let mut seen = std::collections::HashSet::with_capacity(candidates.len());
+        for &id in candidates {
+            if !seen.insert(id) {
+                continue;
+            }
+            if self.placements.iter().any(|p| p.image_id == id) {
+                continue;
+            }
+            let can_free = free_kitty
+                || self
+                    .images
+                    .get(&id)
+                    .is_some_and(|img| img.kitty_id.is_none());
+            if can_free {
+                self.remove_image_by_id(id);
+            }
         }
     }
 }
@@ -1976,7 +2101,7 @@ mod tests {
         assert_eq!(mem_store.image_count(), 5);
 
         // Alt-screen exit clears alt-screen placements only, epoch change clears all.
-        mem_store.sync(1, true, 0);
+        mem_store.sync(1, true, 1, 0);
         assert_eq!(mem_store.image_count(), 0, "epoch bump clears all");
     }
 
@@ -2091,5 +2216,115 @@ mod tests {
         store.apply(GraphicsEvent::Kitty(del_row), view_cur);
         assert_eq!(store.placements().len(), 1);
         assert_eq!(store.placements()[0].kitty_image_id, Some(10));
+    }
+
+    #[test]
+    fn sync_epoch_is_monotonic_and_ignores_stale_rewind() {
+        let mut store = GraphicsStore::new();
+        let b64 = BASE64.encode([10, 20, 30, 255]);
+
+        store.sync(2, false, 0, 0);
+        let cmd = parse_kitty(format!("a=T,f=32,s=1,v=1,i=1;{b64}").as_bytes()).unwrap();
+        store.apply(GraphicsEvent::Kitty(cmd), cur(5, 0));
+        assert_eq!(store.epoch(), 2);
+        assert_eq!(store.image_count(), 1);
+        assert_eq!(store.placements().len(), 1);
+
+        // A stale GridMeta with epoch=1 must NEVER rewind self.epoch or clear live images/placements.
+        store.sync(1, false, 0, 0);
+        assert_eq!(store.epoch(), 2);
+        assert_eq!(store.image_count(), 1);
+        assert_eq!(store.placements().len(), 1);
+    }
+
+    #[test]
+    fn prune_candidates_preserves_unrelated_pretransmitted_kitty_images() {
+        let mut store = GraphicsStore::new();
+        let b64 = BASE64.encode([10, 20, 30, 255]);
+
+        // Pre-transmit a=t Kitty image with 0 placements.
+        let pre = parse_kitty(format!("a=t,f=32,s=1,v=1,i=99;{b64}").as_bytes()).unwrap();
+        store.apply(GraphicsEvent::Kitty(pre), cur(0, 0));
+        assert_eq!(store.image_count(), 1);
+
+        // Place another image on primary screen that scrolls off, one on alt-screen, and one deleted.
+        let scrolled = parse_kitty(format!("a=T,f=32,s=1,v=1,i=10;{b64}").as_bytes()).unwrap();
+        store.apply(GraphicsEvent::Kitty(scrolled), cur(2, 0));
+
+        let deleted = parse_kitty(format!("a=T,f=32,s=1,v=1,i=11;{b64}").as_bytes()).unwrap();
+        store.apply(GraphicsEvent::Kitty(deleted), cur(10, 0));
+
+        let del_cmd = parse_kitty(b"a=d,d=C").unwrap();
+        store.apply(GraphicsEvent::Kitty(del_cmd), cur(10, 0));
+        assert_eq!(store.placements().len(), 1);
+
+        store.trim_before(5);
+        assert_eq!(store.placements().len(), 0);
+
+        store.sync(0, true, 1, 5);
+        let alt_img = parse_kitty(format!("a=T,f=32,s=1,v=1,i=12;{b64}").as_bytes()).unwrap();
+        store.apply(
+            GraphicsEvent::Kitty(alt_img),
+            PlacementCursor {
+                alt_screen: true,
+                ..cur(0, 0)
+            },
+        );
+        // Exit alt screen.
+        store.sync(0, false, 2, 5);
+
+        // Unrelated pre-transmitted image i=99 must still exist and be placeable via a=p.
+        assert_eq!(store.image_count(), 1);
+        let place_pre = parse_kitty(b"a=p,i=99").unwrap();
+        let out = store.apply(GraphicsEvent::Kitty(place_pre), cur(6, 0));
+        assert_eq!(out.ack.as_deref(), Some(b"\x1b_Gi=99;OK\x1b\\".as_slice()));
+        assert_eq!(store.placements().len(), 1);
+        assert_eq!(store.placements()[0].kitty_image_id, Some(99));
+    }
+
+    #[test]
+    fn alt_screen_epoch_advance_clears_ghost_placements_even_when_still_in_alt_screen() {
+        let mut store = GraphicsStore::new();
+        let b64 = BASE64.encode([10, 20, 30, 255]);
+
+        store.sync(0, true, 1, 0);
+        let alt_img = parse_kitty(format!("a=T,f=32,s=1,v=1,i=7;{b64}").as_bytes()).unwrap();
+        store.apply(
+            GraphicsEvent::Kitty(alt_img),
+            PlacementCursor {
+                alt_screen: true,
+                ..cur(0, 0)
+            },
+        );
+        assert_eq!(store.placements().len(), 1);
+
+        // Fast exit + re-entry within one batch: alt_screen is still true, but alt_screen_epoch jumped 1 -> 3.
+        store.sync(0, true, 3, 0);
+        assert!(store.placements().is_empty());
+        assert_eq!(store.image_count(), 0);
+    }
+
+    #[test]
+    fn remap_primary_anchors_updates_primary_and_clear_alt_drops_alt() {
+        let mut store = GraphicsStore::new();
+        let b64 = BASE64.encode([10, 20, 30, 255]);
+
+        let p_img = parse_kitty(format!("a=T,f=32,s=1,v=1,i=1;{b64}").as_bytes()).unwrap();
+        store.apply(GraphicsEvent::Kitty(p_img), cur(4, 0));
+        let a_img = parse_kitty(format!("a=T,f=32,s=1,v=1,i=2;{b64}").as_bytes()).unwrap();
+        store.apply(
+            GraphicsEvent::Kitty(a_img),
+            PlacementCursor {
+                alt_screen: true,
+                ..cur(1, 0)
+            },
+        );
+
+        store.clear_alt_placements();
+        assert_eq!(store.placements().len(), 1);
+        assert!(!store.placements()[0].alt_screen);
+
+        store.remap_primary_anchors(|line| Some(line + 3));
+        assert_eq!(store.placements()[0].anchor_line, 7);
     }
 }

@@ -89,6 +89,13 @@ impl Lifecycle {
             Life::Connecting | Life::Opened | Life::Running
         )
     }
+    /// Local close was requested (or already completed as `ClosedLocally`).
+    pub(crate) fn is_closing(&self) -> bool {
+        matches!(
+            *lock(&self.0),
+            Life::Closing | Life::Ended(SessionEnd::ClosedLocally)
+        )
+    }
     /// `Connecting` becomes `Opened` (transport up, input accepted, `Connected` not yet sent).
     /// False when a close (or failure) got there first.
     pub(crate) fn opened(&self) -> bool {
@@ -646,7 +653,7 @@ impl EventSink {
                 Poll::Ready(Err(_)) => return Err(Stop::Gone),
                 Poll::Pending => {}
             }
-            if !final_event && !self.shared.life.is_live() {
+            if !final_event && self.shared.life.is_closing() {
                 return Err(Stop::Closing);
             }
             // Unparked by capacity, by receiver drop, or by close(); the timeout is a safety net.
@@ -1155,5 +1162,101 @@ mod tests {
             assert!(!q.push_data(empty()));
             assert!(!q.push_data_async(empty()).await);
         });
+    }
+
+    #[test]
+    fn eof_drains_buffered_tail_bytes_when_out_channel_is_full() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct BackpressureEofSource {
+            ready: Arc<AtomicBool>,
+            step: usize,
+        }
+        impl Source for BackpressureEofSource {
+            fn read_into(
+                &mut self,
+                pending: &mut BytesMut,
+                _side: &mut Vec<Side>,
+                _timeout: Option<Duration>,
+            ) -> io::Result<Read> {
+                while !self.ready.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                if self.step < OUT_CHANNEL {
+                    let byte = b'a' + (self.step as u8);
+                    pending.extend_from_slice(&vec![byte; crate::pty::coalesce::FLUSH_SIZE]);
+                    self.step += 1;
+                    Ok(Read::Progress)
+                } else if self.step == OUT_CHANNEL {
+                    // Trailing incomplete UTF-8 is held in `out.pending` until `out.flush(false)` at EOF.
+                    pending.extend_from_slice(b"tail\xe2\x82");
+                    self.step += 1;
+                    Ok(Read::Progress)
+                } else {
+                    Ok(Read::Eof)
+                }
+            }
+        }
+
+        let (session, parts, mut rx) = new_session(|_| Box::new(NullBackend));
+        assert!(parts.shared.life.opened());
+        let ready = Arc::new(AtomicBool::new(false));
+        let reader_ready = ready.clone();
+        let (shared, tx) = (parts.shared.clone(), parts.out_tx.clone());
+        let reader = std::thread::spawn(move || {
+            run_reader(
+                shared,
+                tx,
+                BackpressureEofSource {
+                    ready: reader_ready,
+                    step: 0,
+                },
+            )
+        });
+
+        // Drain Connecting and Connected so all OUT_CHANNEL slots are free for data frames.
+        let t0 = Instant::now();
+        let mut got_connected = false;
+        while !got_connected {
+            assert!(t0.elapsed() < Duration::from_secs(5), "never connected");
+            match rx.try_recv() {
+                Ok(SessionEvent::StateChanged(StateChange::Connected)) => got_connected = true,
+                Ok(_) => {}
+                Err(_) => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        ready.store(true, Ordering::Release);
+
+        // Wait until the reader reaches `finish(ClosedByRemote)` and enters `out.flush(false)`
+        // with a full 8-frame channel.
+        while session.state() != SessionState::Ended(SessionEnd::ClosedByRemote) {
+            assert!(t0.elapsed() < Duration::from_secs(5), "never reached EOF");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+
+        // Now drain everything and confirm the tail bytes were not dropped before `End`.
+        drop(parts);
+        let mut data = Vec::new();
+        let mut end = None;
+        while let Some(ev) = rx.blocking_recv() {
+            match ev {
+                SessionEvent::Data(b) => data.extend_from_slice(&b),
+                SessionEvent::End(e) => {
+                    assert!(end.is_none(), "duplicate End");
+                    end = Some(e);
+                }
+                _ => {}
+            }
+        }
+        reader.join().unwrap();
+
+        assert_eq!(end, Some(SessionEnd::ClosedByRemote));
+        assert_eq!(
+            data.len(),
+            OUT_CHANNEL * crate::pty::coalesce::FLUSH_SIZE + 6,
+            "buffered tail bytes were dropped on natural EOF under backpressure"
+        );
+        assert!(data.ends_with(b"tail\xe2\x82"));
     }
 }

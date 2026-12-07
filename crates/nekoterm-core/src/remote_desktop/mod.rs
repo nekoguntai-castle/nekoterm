@@ -195,6 +195,79 @@ impl fmt::Display for RemoteDesktopError {
 
 impl std::error::Error for RemoteDesktopError {}
 
+/// Structured cause of a remote desktop session disconnect.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DisconnectReason {
+    /// Local user requested disconnect or dropped the command channel.
+    ClientRequested,
+    /// Server cleanly closed or deactivated the session.
+    ServerClosed(String),
+    /// Server requested authentication and no password was provided.
+    AuthRequired,
+    /// Server rejected the supplied credentials.
+    AuthFailed(String),
+    /// Connection or handshake timed out.
+    TimedOut,
+    /// Connection failed (e.g. refused, host unreachable).
+    Connect(String),
+    /// TLS certificate was rejected.
+    TlsRejected(String),
+    /// Protocol or security negotiation failed.
+    NegotiationFailed(String),
+    /// Protocol or framing error.
+    Protocol(String),
+    /// Underlying I/O error.
+    Io(String),
+    /// Configuration or other error.
+    Other(String),
+}
+
+impl fmt::Display for DisconnectReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DisconnectReason::ClientRequested => write!(f, "Disconnected"),
+            DisconnectReason::ServerClosed(m) => {
+                if m.is_empty() {
+                    write!(f, "Server closed the connection")
+                } else {
+                    write!(f, "{m}")
+                }
+            }
+            DisconnectReason::AuthRequired => write!(f, "password required"),
+            DisconnectReason::AuthFailed(m) => write!(f, "authentication failed: {m}"),
+            DisconnectReason::TimedOut => write!(f, "connection timed out"),
+            DisconnectReason::Connect(m) => write!(f, "connection failed: {m}"),
+            DisconnectReason::TlsRejected(m) => write!(f, "TLS certificate rejected: {m}"),
+            DisconnectReason::NegotiationFailed(m) => write!(f, "{m}"),
+            DisconnectReason::Protocol(m) => write!(f, "protocol error: {m}"),
+            DisconnectReason::Io(m) => write!(f, "I/O error: {m}"),
+            DisconnectReason::Other(m) => write!(f, "{m}"),
+        }
+    }
+}
+
+impl From<&RemoteDesktopError> for DisconnectReason {
+    fn from(err: &RemoteDesktopError) -> Self {
+        match err {
+            RemoteDesktopError::AuthRequired => DisconnectReason::AuthRequired,
+            RemoteDesktopError::AuthFailed(m) => DisconnectReason::AuthFailed(m.clone()),
+            RemoteDesktopError::TimedOut => DisconnectReason::TimedOut,
+            RemoteDesktopError::Connect(m) => DisconnectReason::Connect(m.clone()),
+            RemoteDesktopError::TlsRejected(m) => DisconnectReason::TlsRejected(m.clone()),
+            RemoteDesktopError::NegotiationFailed(m) => {
+                DisconnectReason::NegotiationFailed(m.clone())
+            }
+            RemoteDesktopError::Protocol(m) => DisconnectReason::Protocol(m.clone()),
+            RemoteDesktopError::Io(m) => DisconnectReason::Io(m.clone()),
+            RemoteDesktopError::InvalidConfig(_)
+            | RemoteDesktopError::InvalidDimensions { .. }
+            | RemoteDesktopError::RectOutOfBounds { .. } => {
+                DisconnectReason::Other(err.to_string())
+            }
+        }
+    }
+}
+
 /// Events emitted by a running remote desktop session toward the UI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RemoteDesktopEvent {
@@ -208,7 +281,7 @@ pub enum RemoteDesktopEvent {
     },
     Bell,
     ServerClipboard(String),
-    Disconnected(String),
+    Disconnected(DisconnectReason),
 }
 
 /// Commands sent from the UI to a running remote desktop session.
@@ -376,7 +449,9 @@ impl RemoteDesktopSession {
             };
             if let Err(err) = res {
                 let _ = ev_tx
-                    .send(RemoteDesktopEvent::Disconnected(err.to_string()))
+                    .send(RemoteDesktopEvent::Disconnected(DisconnectReason::from(
+                        &err,
+                    )))
                     .await;
             }
         });
@@ -422,6 +497,27 @@ impl RemoteDesktopSession {
         if let Some(handle) = &self.task {
             handle.abort();
         }
+    }
+
+    #[doc(hidden)]
+    pub fn new_loopback_for_test(
+        protocol: RemoteDesktopProtocol,
+        width: u16,
+        height: u16,
+    ) -> Result<(Self, mpsc::Receiver<RemoteDesktopCommand>), RemoteDesktopError> {
+        let init_w = width.clamp(1, MAX_FB_WIDTH);
+        let init_h = height.clamp(1, MAX_FB_HEIGHT);
+        let fb = Arc::new(Mutex::new(Framebuffer::new(init_w, init_h)?));
+        let (cmd_tx, cmd_rx) = mpsc::channel(256);
+        Ok((
+            Self {
+                protocol,
+                fb,
+                cmd_tx,
+                task: None,
+            },
+            cmd_rx,
+        ))
     }
 }
 

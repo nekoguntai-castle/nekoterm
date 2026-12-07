@@ -402,6 +402,16 @@ impl Vault {
     pub fn reset(&self) -> Result<()> {
         self.store.with_tx_then(
             |tx| {
+                if !backend_uses_keychain_on(tx)? {
+                    tx.execute(
+                        "DELETE FROM secret_bindings
+                         WHERE EXISTS (
+                             SELECT 1 FROM vault_secrets v
+                             WHERE v.owner = secret_bindings.owner AND v.slot = secret_bindings.slot
+                         )",
+                        [],
+                    )?;
+                }
                 tx.execute("DELETE FROM vault_secrets", [])?;
                 tx.execute("DELETE FROM vault_meta", [])?;
                 Ok(())
@@ -444,6 +454,25 @@ impl Vault {
             Ok(())
         })
     }
+}
+
+fn backend_uses_keychain_on(conn: &Connection) -> Result<bool> {
+    let read = |key: &str| -> Result<Option<serde_json::Value>> {
+        let raw: Option<String> = optional(conn.query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            [key],
+            |r| r.get(0),
+        ))?;
+        Ok(raw.and_then(|r| serde_json::from_str(&r).ok()))
+    };
+    let choice: crate::settings::SecretBackendChoice = read("secret_backend")?
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let resolved: Option<BackendKind> =
+        read("secret_backend_resolved")?.and_then(|v| serde_json::from_value(v).ok());
+    Ok(choice == crate::settings::SecretBackendChoice::Keychain
+        || (choice == crate::settings::SecretBackendChoice::Auto
+            && resolved == Some(BackendKind::Keychain)))
 }
 
 impl KdfParams {
@@ -801,6 +830,44 @@ mod tests {
         assert!(v.list_keys().unwrap().is_empty());
         v.init("fresh").unwrap();
         assert!(v.get(&SecretKey::password("a")).unwrap().is_none());
+    }
+
+    #[test]
+    fn reset_clears_vault_secret_bindings_but_preserves_keychain_bindings() {
+        let (s, v) = vault();
+        v.init("m").unwrap();
+        let b = s
+            .create_bookmark(crate::model::Bookmark::ssh("srv", "h.example", "alice"))
+            .unwrap();
+        let key = SecretKey::password(&b.id);
+        s.save_secret(&v, &key, &"pw".into(), None).unwrap();
+        assert!(s.secret_binding(&key).unwrap().is_some());
+
+        v.reset().unwrap();
+        assert!(
+            s.secret_binding(&key).unwrap().is_none(),
+            "vault-owned binding must be cleared on Vault::reset"
+        );
+
+        // When keychain is the active backend, resetting an old vault must not wipe
+        // keychain-owned bindings.
+        let (s2, v2) = vault();
+        v2.init("m").unwrap();
+        let b2 = s2
+            .create_bookmark(crate::model::Bookmark::ssh("srv2", "h2.example", "bob"))
+            .unwrap();
+        let key2 = SecretKey::password(&b2.id);
+        s2.save_secret(&v2, &key2, &"pw2".into(), None).unwrap();
+        s2.update_settings(|cfg| {
+            cfg.secret_backend = crate::settings::SecretBackendChoice::Keychain;
+            cfg.secret_backend_resolved = Some(BackendKind::Keychain);
+        })
+        .unwrap();
+        v2.reset().unwrap();
+        assert!(
+            s2.secret_binding(&key2).unwrap().is_some(),
+            "keychain-owned binding must survive Vault::reset"
+        );
     }
 
     #[test]

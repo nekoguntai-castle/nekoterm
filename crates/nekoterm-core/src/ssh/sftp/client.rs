@@ -285,6 +285,80 @@ impl Shared {
             a.abort();
         }
     }
+
+    /// Send one request and wait for its reply. `build` gets the request id.
+    async fn request(
+        &self,
+        op: &'static str,
+        build: impl FnOnce(u32) -> Vec<u8>,
+    ) -> Result<Reply, SftpError> {
+        self.request_inner(op, build, None::<fn()>).await
+    }
+
+    async fn request_inner(
+        &self,
+        op: &'static str,
+        build: impl FnOnce(u32) -> Vec<u8>,
+        on_sent: Option<impl FnOnce()>,
+    ) -> Result<Reply, SftpError> {
+        let class = RequestClass::of(op);
+        if let Some(e) = self.failure() {
+            return Err(e);
+        }
+        let permit = self
+            .sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| self.failure().unwrap_or(SftpError::SessionClosed))?;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        let was_empty = {
+            let mut p = lock(&self.pending);
+            if let Some(e) = self.failure() {
+                return Err(e);
+            }
+            let was_empty = p.is_empty();
+            if was_empty {
+                self.touch_rx();
+            }
+            let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+            p.insert(
+                id,
+                Slot {
+                    tx,
+                    _permit: permit,
+                    seq,
+                    sent: Instant::now(),
+                    class,
+                },
+            );
+            was_empty
+        };
+        if was_empty {
+            self.pending_notify.notify_one();
+        }
+        let mut guard = RemoveOnDrop {
+            sh: self,
+            id,
+            armed: true,
+        };
+        let frame = build(id);
+        if self.tx.send(frame).await.is_err() {
+            return Err(self
+                .failure()
+                .unwrap_or_else(|| SftpError::ConnectionLost("writer stopped".into())));
+        }
+        // From here the reply (or the session failure) removes the slot, even if we are dropped.
+        guard.armed = false;
+        if let Some(f) = on_sent {
+            f();
+        }
+        match rx.await {
+            Ok(r) => r,
+            Err(_) => Err(self.failure().unwrap_or(SftpError::SessionClosed)),
+        }
+    }
 }
 
 struct Guard {
@@ -527,7 +601,18 @@ impl SftpClient {
                 match slot {
                     Some(s) => {
                         shr.answered_seq[s.class.index()].fetch_max(s.seq, Ordering::AcqRel);
-                        let _ = s.tx.send(Ok(reply));
+                        if let Err(Ok(Reply::Handle(h))) = s.tx.send(Ok(reply)) {
+                            let sh = Arc::clone(&shr);
+                            tokio::spawn(async move {
+                                let _ = sh
+                                    .request("close", |cid| {
+                                        let mut w = Wr::new(FXP_CLOSE, h.len() + 32);
+                                        w.u32(cid).string(&h);
+                                        w.finish()
+                                    })
+                                    .await;
+                            });
+                        }
                     }
                     None => {
                         shr.fail(SftpError::Protocol(
@@ -679,7 +764,7 @@ impl SftpClient {
         op: &'static str,
         build: impl FnOnce(u32) -> Vec<u8>,
     ) -> Result<Reply, SftpError> {
-        self.request_inner(op, build, None::<fn()>).await
+        self.sh().request(op, build).await
     }
 
     async fn request_inner(
@@ -688,64 +773,7 @@ impl SftpClient {
         build: impl FnOnce(u32) -> Vec<u8>,
         on_sent: Option<impl FnOnce()>,
     ) -> Result<Reply, SftpError> {
-        let class = RequestClass::of(op);
-        let sh = self.sh();
-        if let Some(e) = sh.failure() {
-            return Err(e);
-        }
-        let permit = sh
-            .sem
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| sh.failure().unwrap_or(SftpError::SessionClosed))?;
-        let id = sh.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        let was_empty = {
-            let mut p = lock(&sh.pending);
-            if let Some(e) = sh.failure() {
-                return Err(e);
-            }
-            let was_empty = p.is_empty();
-            if was_empty {
-                sh.touch_rx();
-            }
-            let seq = sh.next_seq.fetch_add(1, Ordering::Relaxed);
-            p.insert(
-                id,
-                Slot {
-                    tx,
-                    _permit: permit,
-                    seq,
-                    sent: Instant::now(),
-                    class,
-                },
-            );
-            was_empty
-        };
-        if was_empty {
-            sh.pending_notify.notify_one();
-        }
-        let mut guard = RemoveOnDrop {
-            sh,
-            id,
-            armed: true,
-        };
-        let frame = build(id);
-        if sh.tx.send(frame).await.is_err() {
-            return Err(sh
-                .failure()
-                .unwrap_or_else(|| SftpError::ConnectionLost("writer stopped".into())));
-        }
-        // From here the reply (or the session failure) removes the slot, even if we are dropped.
-        guard.armed = false;
-        if let Some(f) = on_sent {
-            f();
-        }
-        match rx.await {
-            Ok(r) => r,
-            Err(_) => Err(sh.failure().unwrap_or(SftpError::SessionClosed)),
-        }
+        self.sh().request_inner(op, build, on_sent).await
     }
 
     async fn path_request(
@@ -2060,5 +2088,64 @@ mod tests {
         assert!(matches!(err, SftpError::Protocol(_)), "{err:?}");
         drop(client);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_open_closes_late_server_handle() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (a, mut b) = tokio::io::duplex(64 * 1024);
+            let (open_seen_tx, open_seen_rx) = tokio::sync::oneshot::channel::<()>();
+            let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel::<()>();
+            let (close_done_tx, close_done_rx) = tokio::sync::oneshot::channel::<()>();
+            let (finish_tx, finish_rx) = tokio::sync::oneshot::channel::<()>();
+            let server = tokio::spawn(async move {
+                handshake(&mut b).await;
+                let (ty, id, _rest) = read_frame(&mut b).await.unwrap();
+                assert_eq!(ty, FXP_OPEN);
+                let _ = open_seen_tx.send(());
+                let _ = dropped_rx.await;
+                let mut w = Wr::new(FXP_HANDLE, 16);
+                w.u32(id).string(b"late-h1");
+                b.write_all(&w.finish()).await.unwrap();
+
+                // Even though the caller cancelled open_read, the reader must close the handle.
+                let (ty2, id2, rest2) = read_frame(&mut b).await.unwrap();
+                assert_eq!(ty2, FXP_CLOSE);
+                let mut rd = Rd::new(&rest2);
+                assert_eq!(rd.string().unwrap(), b"late-h1");
+                let mut ok = Wr::new(FXP_STATUS, 32);
+                ok.u32(id2).u32(0).string(b"").string(b"");
+                b.write_all(&ok.finish()).await.unwrap();
+                let _ = close_done_tx.send(());
+                let _ = finish_rx.await;
+            });
+            let client = SftpClient::from_stream(a, SftpOptions::default())
+                .await
+                .unwrap();
+            let mut fut = Box::pin(client.open_read("/tmp/slow"));
+            tokio::select! {
+                _ = &mut fut => panic!("open_read should not complete before reply"),
+                _ = open_seen_rx => {}
+            }
+            // Drop the pending open_read future before the server sends FXP_HANDLE.
+            drop(fut);
+            let _ = dropped_tx.send(());
+            tokio::time::timeout(Duration::from_secs(3), close_done_rx)
+                .await
+                .expect("server timed out waiting for FXP_CLOSE")
+                .unwrap();
+            assert!(
+                !client.is_closed(),
+                "closing orphaned handle must keep session alive"
+            );
+            let _ = finish_tx.send(());
+            drop(client);
+            tokio::time::timeout(Duration::from_secs(3), server)
+                .await
+                .expect("server join timed out")
+                .unwrap();
+        })
+        .await
+        .expect("cancelled_open_closes_late_server_handle timed out");
     }
 }
