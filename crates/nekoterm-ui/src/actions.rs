@@ -252,6 +252,8 @@ pub enum Action {
     },
     /// Stop broadcast typing.
     StopBroadcast,
+    /// Show or hide the bottom broadcast Fleet Diff drawer.
+    ToggleFleetDiff,
     /// Scroll the active pane to the previous prompt (shell integration: needs a shell that sends
     /// OSC 133 marks).
     PreviousPrompt,
@@ -1008,6 +1010,7 @@ pub const KINDS: &[KindInfo] = &[
         "Stop broadcast typing",
         &["ctrl-shift-f5"],
     ),
+    plain("toggle_fleet_diff", "Toggle broadcast Fleet Diff", &[]),
     // Alt+Shift+Page Up / Down: the page keys say "back / forward", and Alt+Shift is the family
     // the pane commands use. Checked free: no other default uses them, `terminal_use` does not
     // flag them (only Alt+letter and Ctrl+navigation are), desktop environments do not take them,
@@ -1594,6 +1597,7 @@ impl Action {
                 vec![("scope", word_of(BROADCAST_SCOPES, *scope))],
             ),
             Action::StopBroadcast => ("stop_broadcast", vec![]),
+            Action::ToggleFleetDiff => ("toggle_fleet_diff", vec![]),
             Action::PreviousPrompt => ("previous_prompt", vec![]),
             Action::NextPrompt => ("next_prompt", vec![]),
             Action::CopyLastOutput => ("copy_last_output", vec![]),
@@ -2034,6 +2038,7 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
             scope: value_of(BROADCAST_SCOPES, "scope", get("scope")?)?,
         },
         "stop_broadcast" => Action::StopBroadcast,
+        "toggle_fleet_diff" => Action::ToggleFleetDiff,
         "previous_prompt" => Action::PreviousPrompt,
         "next_prompt" => Action::NextPrompt,
         "copy_last_output" => Action::CopyLastOutput,
@@ -4287,9 +4292,10 @@ mod tests {
                 Action::FocusPanel { .. } => 85,
                 Action::CyclePanelTab { .. } => 86,
                 Action::ToggleObserveMode => 87,
+                Action::ToggleFleetDiff => 88,
             }
         }
-        const VARIANTS: usize = 88;
+        const VARIANTS: usize = 89;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -4642,6 +4648,7 @@ mod tests {
                 | Action::Arrange { .. }
                 | Action::SnapPane { .. }
                 | Action::StopBroadcast
+                | Action::ToggleFleetDiff
                 | Action::PreviousPrompt
                 | Action::NextPrompt
                 | Action::CopyLastOutput

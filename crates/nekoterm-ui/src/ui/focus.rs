@@ -69,6 +69,8 @@ pub enum Layer {
     AiPanel,
     /// The right-side widgets drawer, while the user has focus there.
     WidgetsPanel,
+    /// The bottom broadcast Fleet Diff drawer, while the user has focus there.
+    FleetDiff,
     /// A password / host-key prompt inside the active pane of the active tab.
     SshPrompt,
     /// The active terminal.
@@ -98,14 +100,18 @@ pub struct FocusState {
     /// The user moved focus into the widgets drawer and has not left it.
     pub widgets_panel_active: bool,
     pub widgets_panel_visible: bool,
+    /// The user moved focus into the Fleet Diff drawer and has not left it.
+    pub fleet_diff_active: bool,
+    pub fleet_diff_visible: bool,
 }
 
 impl FocusState {
-    /// Put the stored home in the three "the user has the keyboard in this panel" flags.
+    /// Put the stored home in the "the user has the keyboard in this panel" flags.
     pub fn set_home(&mut self, home: Home) {
         self.sidebar_active = home == Home::Sidebar;
         self.ai_panel_active = home == Home::AiPanel;
         self.widgets_panel_active = home == Home::WidgetsPanel;
+        self.fleet_diff_active = home == Home::FleetDiff;
     }
     pub fn owner(&self) -> Layer {
         if self.menu_open {
@@ -124,6 +130,8 @@ impl FocusState {
             Layer::AiPanel
         } else if self.widgets_panel_active && self.widgets_panel_visible {
             Layer::WidgetsPanel
+        } else if self.fleet_diff_active && self.fleet_diff_visible {
+            Layer::FleetDiff
         } else if self.pane_question {
             // Never above the quick-connect bar or the sidebar: a question does not take typing
             // from them (the root does not even show the dialog then, `pane_question::place_with`).
@@ -301,6 +309,8 @@ pub enum Intent {
     AiPanel,
     /// Focus the right-side widgets drawer.
     WidgetsPanel,
+    /// Focus the bottom broadcast Fleet Diff drawer.
+    FleetDiff,
     /// Focus a currently shown browser in the docked Files view.
     Dock(FocusHandle),
     /// Give the keyboard back to the place saved when an overlay opened: the layer that had it
@@ -325,6 +335,7 @@ pub enum Home {
     Sidebar,
     AiPanel,
     WidgetsPanel,
+    FleetDiff,
 }
 
 /// Where a pointer act happened.
@@ -334,6 +345,7 @@ pub enum Region {
     Sidebar,
     AiPanel,
     WidgetsPanel,
+    FleetDiff,
 }
 
 impl Region {
@@ -343,6 +355,7 @@ impl Region {
             Region::Sidebar => Home::Sidebar,
             Region::AiPanel => Home::AiPanel,
             Region::WidgetsPanel => Home::WidgetsPanel,
+            Region::FleetDiff => Home::FleetDiff,
         }
     }
 }
@@ -365,7 +378,12 @@ pub fn home_after_pointer(current: Home, region: Region, overlay_blocks_content:
 pub fn is_content_layer(owner: Layer) -> bool {
     matches!(
         owner,
-        Layer::Terminal | Layer::SshPrompt | Layer::Sidebar | Layer::AiPanel | Layer::WidgetsPanel
+        Layer::Terminal
+            | Layer::SshPrompt
+            | Layer::Sidebar
+            | Layer::AiPanel
+            | Layer::WidgetsPanel
+            | Layer::FleetDiff
     )
 }
 
@@ -392,11 +410,13 @@ pub fn home_when_shown(
     docked_shown: bool,
     ai_shown: bool,
     widgets_shown: bool,
+    fleet_diff_shown: bool,
 ) -> Home {
     match home {
         Home::Sidebar if !docked_shown => Home::Panes,
         Home::AiPanel if !ai_shown => Home::Panes,
         Home::WidgetsPanel if !widgets_shown => Home::Panes,
+        Home::FleetDiff if !fleet_diff_shown => Home::Panes,
         h => h,
     }
 }
@@ -1432,12 +1452,14 @@ mod tests {
             Region::Sidebar,
             Region::AiPanel,
             Region::WidgetsPanel,
+            Region::FleetDiff,
         ];
         let homes = [
             Home::Panes,
             Home::Sidebar,
             Home::AiPanel,
             Home::WidgetsPanel,
+            Home::FleetDiff,
         ];
         for from in homes {
             for r in regions {
@@ -1445,6 +1467,7 @@ mod tests {
                     sidebar_visible: true,
                     ai_panel_visible: true,
                     widgets_panel_visible: true,
+                    fleet_diff_visible: true,
                     ..FocusState::default()
                 };
                 s.set_home(home_after_pointer(from, r, false));
@@ -1453,6 +1476,7 @@ mod tests {
                     Region::Sidebar => Layer::Sidebar,
                     Region::AiPanel => Layer::AiPanel,
                     Region::WidgetsPanel => Layer::WidgetsPanel,
+                    Region::FleetDiff => Layer::FleetDiff,
                 };
                 assert_eq!(s.owner(), expect, "{from:?} then a press in {r:?}");
             }
@@ -1462,23 +1486,31 @@ mod tests {
     #[test]
     fn a_panel_that_is_not_shown_cannot_keep_the_keyboard() {
         assert_eq!(
-            home_when_shown(Home::Sidebar, false, true, true),
+            home_when_shown(Home::Sidebar, false, true, true, true),
             Home::Panes
         );
         assert_eq!(
-            home_when_shown(Home::AiPanel, true, false, true),
+            home_when_shown(Home::AiPanel, true, false, true, true),
             Home::Panes
         );
         assert_eq!(
-            home_when_shown(Home::WidgetsPanel, true, true, false),
+            home_when_shown(Home::WidgetsPanel, true, true, false, true),
             Home::Panes
         );
         assert_eq!(
-            home_when_shown(Home::Sidebar, true, false, false),
+            home_when_shown(Home::FleetDiff, true, true, true, false),
+            Home::Panes
+        );
+        assert_eq!(
+            home_when_shown(Home::FleetDiff, false, false, false, true),
+            Home::FleetDiff
+        );
+        assert_eq!(
+            home_when_shown(Home::Sidebar, true, false, false, false),
             Home::Sidebar
         );
         assert_eq!(
-            home_when_shown(Home::Panes, false, false, false),
+            home_when_shown(Home::Panes, false, false, false, false),
             Home::Panes
         );
     }
@@ -1635,7 +1667,7 @@ mod tests {
 
     #[test]
     fn a_hidden_sidebar_cannot_own_the_keyboard_through_a_stale_home() {
-        let shown = home_when_shown(Home::Sidebar, false, true, true);
+        let shown = home_when_shown(Home::Sidebar, false, true, true, true);
         let mut s = FocusState {
             sidebar_visible: false,
             ..FocusState::default()
