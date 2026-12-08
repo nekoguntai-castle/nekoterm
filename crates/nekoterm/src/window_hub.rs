@@ -10,7 +10,7 @@ use crate::app::{
     self, KeymapGlobal, ProfilesGlobal, Services, SettingsGlobal, TemporaryProfile, ThemesGlobal,
 };
 use crate::files::board;
-use crate::main_bounds::{MainBoundsState, MainWindowBounds};
+use crate::main_bounds::{FittedRestore, MainBoundsState, MainWindowBounds};
 use crate::root::{Initial, OpenFailure, Opened, Root, open_temporary, take_prefetched_store};
 use crate::ui::broadcast::{self, Broadcast, Ended, Stopped};
 use crate::ui::palette::Palette;
@@ -50,14 +50,12 @@ pub fn min_window_size() -> gpui::Size<gpui::Pixels> {
 /// pixels, when known.
 pub fn first_window_size(screen: Option<(f32, f32)>) -> gpui::Size<gpui::Pixels> {
     const SHARE: f32 = 0.75;
-    /// Height a taskbar or dock may take at the screen edge.
-    const SCREEN_SLACK: f32 = 48.0;
     let (w, h) = match screen {
         Some((sw, sh)) if sw.is_finite() && sh.is_finite() && sw > 0.0 && sh > 0.0 => (
             (sw * SHARE).clamp(FIRST_WIDTH, 1600.0).min(sw),
             (sh * SHARE)
                 .clamp(FIRST_HEIGHT, 1000.0)
-                .min(sh - SCREEN_SLACK),
+                .min(sh - crate::main_bounds::SCREEN_SLACK),
         ),
         _ => (FIRST_WIDTH, FIRST_HEIGHT),
     };
@@ -239,6 +237,8 @@ pub struct AppRuntime {
     /// onboarding tabs such as Welcome must never open in front of the default terminal.
     pub non_interactive: bool,
     main_bounds: MainBoundsState,
+    /// Set while the restored first window still has the rectangle fitted to a small display.
+    fitted_restore: Option<FittedRestore>,
     main_bounds_commit_seq: Arc<std::sync::Mutex<u64>>,
     pub sync_auto: crate::sync_auto::AutoSyncGuard,
     sync_dialog_windows: HashMap<WindowId, usize>,
@@ -285,6 +285,7 @@ impl Default for AppRuntime {
             startup_custom_titlebar: true,
             non_interactive: false,
             main_bounds: MainBoundsState::default(),
+            fitted_restore: None,
             main_bounds_commit_seq: Arc::new(std::sync::Mutex::new(0)),
             sync_auto: crate::sync_auto::AutoSyncGuard::default(),
             sync_dialog_windows: HashMap::new(),
@@ -720,17 +721,11 @@ pub fn open_new_window(initial: Vec<Initial>, cx: &mut App) -> Option<WindowHand
     });
     let (window_bounds, display_id) = if let Some(active) = active_window_handle(cx) {
         let mut bounds = Bounds::centered(None, first_window_size(screen), cx);
-        let _ = active.update(cx, |_, window, _| {
-            let b = window.bounds();
-            bounds = Bounds::new(
-                gpui::point(
-                    b.origin.x + px(CASCADE_OFFSET),
-                    b.origin.y + px(CASCADE_OFFSET),
-                ),
-                clamp_window_size(b.size),
-            );
-        });
-        (WindowBounds::Windowed(bounds), None)
+        let mut display_id = None;
+        if let Ok(b) = active.update(cx, |_, window, _| window.bounds()) {
+            (bounds, display_id) = cascaded_bounds(b, cx);
+        }
+        (WindowBounds::Windowed(bounds), display_id)
     } else {
         opening_main_window_bounds(screen, cx)
     };
@@ -759,6 +754,31 @@ pub fn open_new_window(initial: Vec<Initial>, cx: &mut App) -> Option<WindowHand
     }
 }
 
+fn display_rects(cx: &App) -> Vec<crate::view_window::Rect> {
+    cx.displays()
+        .iter()
+        .map(|d| crate::view_window::rect_of(d.bounds()))
+        .collect()
+}
+
+/// Bounds for a window cascaded from `source`, fitted to the display that hosts it, with that
+/// display's id (so gpui does not fall back to the primary display for a secondary one).
+fn cascaded_bounds(
+    source: Bounds<gpui::Pixels>,
+    cx: &App,
+) -> (Bounds<gpui::Pixels>, Option<gpui::DisplayId>) {
+    let (r, idx) = crate::main_bounds::cascade_bounds(
+        crate::view_window::rect_of(source),
+        CASCADE_OFFSET,
+        &display_rects(cx),
+    );
+    let display_id = idx.and_then(|i| cx.displays().get(i).map(|d| d.id()));
+    (
+        Bounds::new(gpui::point(px(r.x), px(r.y)), size(px(r.w), px(r.h))),
+        display_id,
+    )
+}
+
 fn opening_main_window_bounds(
     screen: Option<(f32, f32)>,
     cx: &mut App,
@@ -767,15 +787,16 @@ fn opening_main_window_bounds(
         .try_global::<AppRuntime>()
         .and_then(|rt| rt.main_bounds.value);
     let displays = cx.displays();
-    let display_rects: Vec<crate::view_window::Rect> = displays
-        .iter()
-        .map(|d| crate::view_window::rect_of(d.bounds()))
-        .collect();
-    if let Some(restored) = crate::main_bounds::resolve_opening_bounds(stored, &display_rects) {
-        let display_id =
-            crate::main_bounds::resolve_opening_display_index(restored.rect, &display_rects)
-                .and_then(|idx| displays.get(idx).map(|d| d.id()));
-        return (restored.to_gpui(), display_id);
+    let rects = display_rects(cx);
+    if let Some(restored) = crate::main_bounds::resolve_opening_bounds(stored, &rects) {
+        let display_id = restored
+            .display
+            .and_then(|idx| displays.get(idx).map(|d| d.id()));
+        let fitted = FittedRestore::of(&restored);
+        if cx.try_global::<AppRuntime>().is_some() {
+            cx.update_global::<AppRuntime, _>(|rt, _| rt.fitted_restore = fitted);
+        }
+        return (restored.bounds.to_gpui(), display_id);
     }
     (
         WindowBounds::Windowed(Bounds::centered(None, first_window_size(screen), cx)),
@@ -822,6 +843,7 @@ pub(crate) fn save_main_bounds_debounced(bounds: MainWindowBounds, cx: &mut App)
     if !can_persist_main_bounds(cx) || cx.try_global::<AppRuntime>().is_none() {
         return;
     }
+    let bounds = unfit_for_save(bounds, cx);
     let changed = cx.update_global::<AppRuntime, _>(|rt, _| rt.main_bounds.record_change(bounds));
     if changed {
         pump_main_bounds(cx);
@@ -916,10 +938,23 @@ pub fn save_all_main_bounds_now(cx: &mut App) {
     }
 }
 
+/// What to write for `captured`: the stored rectangle while a window restored on a smaller display
+/// still has the fitted one (`FittedRestore`); the record is dropped once the window changes.
+fn unfit_for_save(captured: MainWindowBounds, cx: &mut App) -> MainWindowBounds {
+    cx.update_global::<AppRuntime, _>(|rt, _| {
+        let (save, keep) = FittedRestore::to_save(rt.fitted_restore, captured);
+        if !keep {
+            rt.fitted_restore = None;
+        }
+        save
+    })
+}
+
 fn save_main_bounds_now_sync(bounds: MainWindowBounds, cx: &mut App) {
     if !can_persist_main_bounds(cx) || cx.try_global::<AppRuntime>().is_none() {
         return;
     }
+    let bounds = unfit_for_save(bounds, cx);
     let Some(svc) = app::services(cx) else {
         return;
     };
@@ -2166,16 +2201,10 @@ pub fn tear_off_tab_to_new_window(source_win: WindowId, tab_id: u64, cx: &mut Ap
     let moved_panes: Vec<PaneId> = bundle.detached.tab.all_panes();
 
     let mut bounds = Bounds::centered(None, clamp_window_size(size(px(1000.0), px(640.0))), cx);
-    let _ = src_handle.update(cx, |_, window, _| {
-        let b = window.bounds();
-        bounds = Bounds::new(
-            gpui::point(
-                b.origin.x + px(CASCADE_OFFSET),
-                b.origin.y + px(CASCADE_OFFSET),
-            ),
-            clamp_window_size(b.size),
-        );
-    });
+    let mut display_id = None;
+    if let Ok(b) = src_handle.update(cx, |_, window, _| window.bounds()) {
+        (bounds, display_id) = cascaded_bounds(b, cx);
+    }
 
     let custom_titlebar = effective_custom_titlebar(cx);
     let os = crate::ui::titlebar::TitlebarOs::current();
@@ -2184,6 +2213,7 @@ pub fn tear_off_tab_to_new_window(source_win: WindowId, tab_id: u64, cx: &mut Ap
     let opened = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            display_id,
             window_min_size: Some(min_window_size()),
             titlebar: Some(crate::ui::titlebar::titlebar_options(os, custom_titlebar)),
             window_decorations: crate::ui::titlebar::window_decorations(os, custom_titlebar),
