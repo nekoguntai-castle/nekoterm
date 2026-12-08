@@ -21,7 +21,7 @@ pub const SHELL_PREFIX: &str = "shell:";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellMenuPlan {
     pub items: Vec<MenuItem>,
-    /// Profiles in menu order, indexed by the suffix of `shell:<index>`.
+    /// Profiles in menu order; an item id names its profile (`shell_item_id`).
     pub profiles: Vec<ShellProfile>,
 }
 
@@ -169,8 +169,7 @@ pub fn build_menu(profiles: &[ShellProfile], keys: &MenuKeys) -> ShellMenuPlan {
         } else {
             base_label
         };
-        let mut item =
-            MenuItem::new(format!("{SHELL_PREFIX}{idx}"), label).shortcut(kind_badge(p.kind));
+        let mut item = MenuItem::new(shell_item_id(p), label).shortcut(kind_badge(p.kind));
         if idx == 0 || first_wsl_idx == Some(idx) {
             item = item.separator();
         }
@@ -196,10 +195,25 @@ pub fn build_menu(profiles: &[ShellProfile], keys: &MenuKeys) -> ShellMenuPlan {
     }
 }
 
+/// The menu item id of a shell: from the profile itself, never from its place in the menu, so a
+/// refresh that adds or drops another shell while the menu is open keeps the highlight (the menu
+/// keeps it by id) on the same shell. `build_menu` keeps one profile per non-empty id and per
+/// executable with arguments, so either key is unique; the two forms cannot collide.
+fn shell_item_id(p: &ShellProfile) -> String {
+    if p.id.is_empty() {
+        format!(
+            "{SHELL_PREFIX}exec:{}\u{1f}{}",
+            p.exec.trim(),
+            p.args.join("\u{1f}")
+        )
+    } else {
+        format!("{SHELL_PREFIX}id:{}", p.id)
+    }
+}
+
 /// Resolve a chosen menu item id back to its `ShellProfile`.
 pub fn chosen_profile<'a>(plan: &'a ShellMenuPlan, menu_id: &str) -> Option<&'a ShellProfile> {
-    let idx = menu_id.strip_prefix(SHELL_PREFIX)?.parse::<usize>().ok()?;
-    plan.profiles.get(idx)
+    plan.profiles.iter().find(|p| shell_item_id(p) == menu_id)
 }
 
 /// Title for a local tab started from `profile`.
@@ -344,6 +358,42 @@ mod tests {
         assert_eq!(plan.items[2].label, "zsh (/opt/homebrew/bin/zsh)");
         assert_eq!(plan.items[3].id, QUICK_CONNECT_ID);
         assert_eq!(plan.items[3].shortcut, None);
+    }
+
+    #[test]
+    fn shell_item_ids_follow_the_profile_not_its_position() {
+        // J6: a refresh while the menu is open rebuilds the items; the menu keeps the highlight
+        // by item id, so a shell's id must not change when another shell appears before it.
+        let bash = prof("bash", "bash", "/bin/bash", &[], ShellKind::Posix);
+        let zsh = prof("zsh", "zsh", "/bin/zsh", &[], ShellKind::Posix);
+        let fish = prof("fish", "fish", "/usr/bin/fish", &[], ShellKind::Posix);
+        let no_id = prof("", "sh", "/bin/sh", &["-l"], ShellKind::Posix);
+        let before = build_menu(
+            &[bash.clone(), zsh.clone(), no_id.clone()],
+            &MenuKeys::default(),
+        );
+        let after = build_menu(&[fish, bash, zsh, no_id], &MenuKeys::default());
+        let id_of = |plan: &ShellMenuPlan, label: &str| {
+            plan.items
+                .iter()
+                .find(|i| i.label == label)
+                .map(|i| i.id.clone())
+                .expect(label)
+        };
+        for label in ["bash", "zsh", "sh"] {
+            assert_eq!(id_of(&before, label), id_of(&after, label), "{label}");
+        }
+        // An old id still resolves to the same shell in the new plan.
+        let zsh_id = id_of(&before, "zsh");
+        assert_eq!(
+            chosen_profile(&after, &zsh_id).map(|p| p.exec.as_str()),
+            Some("/bin/zsh")
+        );
+        let sh_id = id_of(&before, "sh");
+        assert_eq!(
+            chosen_profile(&after, &sh_id).map(|p| p.exec.as_str()),
+            Some("/bin/sh")
+        );
     }
 
     #[test]
