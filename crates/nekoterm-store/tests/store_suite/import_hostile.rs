@@ -803,3 +803,204 @@ fn rdp_and_vnc_bookmarks_crud_binding_and_export_import() {
         SecretRead::Value(ref x) if x.expose() == "rdp-pw-1"
     ));
 }
+
+/// A bookmark already here for `deploy@prod.example.com:22` (ssh), with a fixed id.
+fn seed_prod(s: &Store) -> Bookmark {
+    let mut b = Bookmark::ssh("Prod", "Prod.Example.com", "deploy");
+    b.id = "mine".into();
+    if let Session::Ssh(x) = &mut b.session {
+        x.port = 22;
+    }
+    s.create_bookmark(b).unwrap()
+}
+
+/// What another program's export (other ids, other titles) holds for the same machines.
+fn same_place_doc() -> String {
+    doc_of(json!([
+        {"id": "imp-a", "title": "prod (from PuTTY)", "session": {"type": "ssh", "host": "prod.example.com", "port": 22, "username": "Deploy"}},
+        {"id": "imp-b", "title": "prod other port", "session": {"type": "ssh", "host": "prod.example.com", "port": 2222, "username": "deploy"}},
+        {"id": "imp-c", "title": "prod telnet", "session": {"type": "telnet", "host": "prod.example.com", "port": 22}},
+    ]))
+}
+
+#[test]
+fn an_imported_bookmark_for_a_place_already_saved_is_flagged_with_the_bookmark_it_repeats() {
+    let s = Store::open_in_memory().unwrap();
+    seed_prod(&s);
+    let dry = s
+        .import_json(
+            &same_place_doc(),
+            &ImportOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    // Only the one that goes to the same protocol, host, port and user is flagged, and it names
+    // the bookmark already here.
+    let flagged: Vec<(&str, &str, &str, &str)> = dry
+        .same_target
+        .iter()
+        .map(|x| {
+            (
+                x.id.as_str(),
+                x.title.as_str(),
+                x.existing_id.as_str(),
+                x.existing_title.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        flagged,
+        vec![("imp-a", "prod (from PuTTY)", "mine", "Prod")],
+        "{:?}",
+        dry.same_target
+    );
+    assert_eq!(dry.same_target[0].destination, "deploy@Prod.Example.com:22");
+    assert_eq!(
+        dry.bookmarks.created, 3,
+        "flagging decides nothing by itself"
+    );
+    // The real run reports what the preview showed.
+    let real = s
+        .import_json(
+            &same_place_doc(),
+            &ImportOptions {
+                expect: Some(&dry),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(real.same_target, dry.same_target);
+    // Importing the same file again: those ids exist now and are skipped, so nothing is flagged.
+    let again = s
+        .import_json(
+            &same_place_doc(),
+            &ImportOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(again.same_target.is_empty(), "{:?}", again.same_target);
+}
+
+#[test]
+fn a_same_place_list_that_changed_since_the_preview_is_not_applied() {
+    // The bookmark it repeated was deleted after the preview: the preview's warning is stale.
+    let s = Store::open_in_memory().unwrap();
+    seed_prod(&s);
+    let dry_run = |dry_run, expect| ImportOptions {
+        dry_run,
+        expect,
+        ..Default::default()
+    };
+    let preview = s
+        .import_json(&same_place_doc(), &dry_run(true, None))
+        .unwrap();
+    assert_eq!(preview.same_target.len(), 1);
+    s.delete_bookmark("mine").unwrap();
+    let r = s.import_json(&same_place_doc(), &dry_run(false, Some(&preview)));
+    assert!(matches!(r, Err(Error::ImportChanged)), "{r:?}");
+    assert_eq!(s.count_bookmarks().unwrap(), 0, "rolled back");
+
+    // A bookmark for that place was saved after a preview that flagged nothing.
+    let t = Store::open_in_memory().unwrap();
+    let preview = t
+        .import_json(&same_place_doc(), &dry_run(true, None))
+        .unwrap();
+    assert!(preview.same_target.is_empty());
+    seed_prod(&t);
+    let r = t.import_json(&same_place_doc(), &dry_run(false, Some(&preview)));
+    assert!(matches!(r, Err(Error::ImportChanged)), "{r:?}");
+    assert_eq!(t.count_bookmarks().unwrap(), 1, "rolled back");
+}
+
+#[test]
+fn the_same_address_behind_another_bastion_or_proxy_or_rdp_domain_is_not_the_same_place() {
+    let s = Store::open_in_memory().unwrap();
+    // A private address reached through bastion A, and an RDP host in domain CORP.
+    let mut b = Bookmark::ssh("db via A", "10.0.0.5", "deploy");
+    b.id = "via-a".into();
+    if let Session::Ssh(x) = &mut b.session {
+        x.port = 22;
+        x.jump_chain = vec![JumpHost::Inline(InlineHost {
+            id: "hop-mine".into(),
+            host: "bastion-a.example".into(),
+            port: 22,
+            username: "ops".into(),
+            auth_order: vec![],
+            key_path: None,
+            use_agent: true,
+            extra: Default::default(),
+        })];
+    }
+    s.create_bookmark(b).unwrap();
+    let mut r = Bookmark::rdp("desk", "desk.example", "alice");
+    r.id = "desk-corp".into();
+    if let Session::Rdp(x) = &mut r.session {
+        x.domain = Some("CORP".into());
+    }
+    let r = s.create_bookmark(r).unwrap();
+    let rdp_port = match &r.session {
+        Session::Rdp(x) => x.port,
+        _ => unreachable!(),
+    };
+    let hop = |host: &str| json!([{"kind": "inline", "id": "hop-file", "host": host, "port": 22, "username": "OPS"}]);
+    let doc = doc_of(json!([
+        {"id": "i-same", "title": "db same bastion", "session": {"type": "ssh", "host": "10.0.0.5", "port": 22, "username": "deploy", "jump_chain": hop("Bastion-A.example")}},
+        {"id": "i-other", "title": "db other bastion", "session": {"type": "ssh", "host": "10.0.0.5", "port": 22, "username": "deploy", "jump_chain": hop("bastion-b.example")}},
+        {"id": "i-direct", "title": "db direct", "session": {"type": "ssh", "host": "10.0.0.5", "port": 22, "username": "deploy"}},
+        {"id": "i-proxy", "title": "db proxied", "session": {"type": "ssh", "host": "10.0.0.5", "port": 22, "username": "deploy", "jump_chain": hop("bastion-a.example"),
+            "proxy": {"kind": "socks5", "host": "p.example", "port": 1080}}},
+        {"id": "r-same", "title": "desk corp", "session": {"type": "rdp", "host": "desk.example", "port": rdp_port, "username": "alice", "domain": "corp"}},
+        {"id": "r-other", "title": "desk lab", "session": {"type": "rdp", "host": "desk.example", "port": rdp_port, "username": "alice", "domain": "LAB"}},
+    ]));
+    let dry = s
+        .import_json(
+            &doc,
+            &ImportOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let flagged: Vec<(&str, &str)> = dry
+        .same_target
+        .iter()
+        .map(|x| (x.id.as_str(), x.existing_id.as_str()))
+        .collect();
+    assert_eq!(
+        flagged,
+        vec![("i-same", "via-a"), ("r-same", "desk-corp")],
+        "{:?}",
+        dry.same_target
+    );
+}
+
+#[test]
+fn a_stored_bookmark_that_cannot_be_read_does_not_stop_an_import() {
+    let s = Store::open_in_memory().unwrap();
+    seed_prod(&s);
+    s.with_raw_for_tests(|c| {
+        c.execute(
+            "INSERT INTO bookmarks(id, kind, title, host, username, tags, sort_order, created_at, updated_at, use_count, search_text, data)
+             VALUES ('bad-json', 'ssh', 'bad', 'h', 'u', '', 0, 1, 1, 0, 'bad\nh\nu\n', '{broken json')",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let dry = s
+        .import_json(
+            &same_place_doc(),
+            &ImportOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    // The readable bookmark is still matched; the broken row is left out of the check only.
+    assert_eq!(dry.same_target.len(), 1, "{:?}", dry.same_target);
+    assert_eq!(dry.same_target[0].existing_id, "mine");
+}
