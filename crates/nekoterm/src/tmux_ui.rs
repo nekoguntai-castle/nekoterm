@@ -2914,14 +2914,16 @@ mod tests {
         assert!(!ctl.owns_local_pane(pane.pane_id));
 
         let lay1 = with_checksum("80x24,0,0,1");
-        let got = synced(ctl.feed_wire_bytes(
-            format!("%layout-change @1 {lay1} {lay1} *\n").as_bytes(),
-        ));
+        let got =
+            synced(ctl.feed_wire_bytes(format!("%layout-change @1 {lay1} {lay1} *\n").as_bytes()));
         assert_eq!(got.len(), 1, "window @1 must sync again");
         let (window, tab_id, leaves, added) = &got[0];
         assert_eq!(*window, TmuxWindowId(1));
         assert_ne!(*tab_id, old_tab, "a new native tab, not the closed one");
-        assert_eq!(leaves, added, "every leaf of the layout must come with a new pane");
+        assert_eq!(
+            leaves, added,
+            "every leaf of the layout must come with a new pane"
+        );
         assert!(!leaves.contains(&pane.pane_id));
     }
 
@@ -2948,13 +2950,17 @@ mod tests {
         assert!(ctl.owns_local_pane(p2.pane_id));
         assert_eq!(ctl.window_for_tab(tab), Some(TmuxWindowId(1)));
 
-        let got = synced(ctl.feed_wire_bytes(format!("%layout-change @1 {lay} {lay} *\n").as_bytes()));
+        let got =
+            synced(ctl.feed_wire_bytes(format!("%layout-change @1 {lay} {lay} *\n").as_bytes()));
         assert_eq!(got.len(), 1);
         let (_, tab_id, leaves, added) = &got[0];
         assert_eq!(*tab_id, tab, "the pane comes back in the same tab");
         assert_eq!(added.len(), 1, "tmux pane %1 gets a new local pane");
         assert_eq!(leaves, &vec![added[0], p2.pane_id]);
-        assert_eq!(ctl.tmux_pane_for(added[0]), Some((TmuxWindowId(1), TmuxPaneId(1))));
+        assert_eq!(
+            ctl.tmux_pane_for(added[0]),
+            Some((TmuxWindowId(1), TmuxPaneId(1)))
+        );
     }
 
     #[test]
@@ -2975,8 +2981,7 @@ mod tests {
         );
         let lay1 = with_checksum("80x24,0,0,1");
         let lay2 = with_checksum("80x24,0,0,2");
-        let reply =
-            format!("%begin 50 50 1\n@1 1 {lay1} one\n@2 0 {lay2} two\n%end 50 50 1\n");
+        let reply = format!("%begin 50 50 1\n@1 1 {lay1} one\n@2 0 {lay2} two\n%end 50 50 1\n");
         let got = synced(ctl.feed_wire_bytes(reply.as_bytes()));
         let w2 = got
             .iter()
@@ -3017,7 +3022,11 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(tabs.len(), 1, "{label}: window @2 must have exactly one tab");
+            assert_eq!(
+                tabs.len(),
+                1,
+                "{label}: window @2 must have exactly one tab"
+            );
             assert_eq!(added, 1, "{label}: pane %2 must get exactly one local pane");
             let tab = tabs.into_iter().next().unwrap_or_default();
             assert_eq!(ctl.window_for_tab(tab), Some(TmuxWindowId(2)), "{label}");

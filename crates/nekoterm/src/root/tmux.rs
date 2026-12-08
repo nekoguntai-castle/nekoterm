@@ -1321,10 +1321,6 @@ mod gpui_tests {
                 r.close_tab(idx, window, cx);
                 assert!(r.ws.tab_index_by_id(old_tab).is_none(), "closed here");
                 assert!(tmux_tabs(r).is_empty());
-                assert!(
-                    r.tmux_gateways[&gw].controller.window_for_tab(old_tab).is_none(),
-                    "the controller must not keep a mirror of the closed tab"
-                );
 
                 // tmux still has @1: its next layout change brings it back as a fresh tab.
                 r.on_tmux_adapter_msg(gw, layout_change(1, "80x24,0,0,1"), window, cx);
@@ -1338,6 +1334,13 @@ mod gpui_tests {
                 assert_eq!(panes.len(), 1);
                 assert!(r.ws.pane(panes[0]).is_some(), "its pane has a state");
                 assert!(r.is_tmux_pane(panes[0]));
+                assert!(
+                    r.tmux_gateways[&gw]
+                        .controller
+                        .window_for_tab(old_tab)
+                        .is_none(),
+                    "the controller must not keep a mirror of the closed tab"
+                );
             });
         });
         cx.run_until_parked();
