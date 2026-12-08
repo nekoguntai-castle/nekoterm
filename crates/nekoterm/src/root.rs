@@ -17913,8 +17913,7 @@ fn take_moved_asks<T>(
 /// `Root::take_moved_files`, `Root::adopt_moved_files`).
 pub(crate) struct MovedFiles {
     places: Vec<((PaneId, files_toggle::HostKey), crate::files::Place)>,
-    follow_hosts: Vec<(PaneId, String)>,
-    follow_seen: Vec<(PaneId, crate::files_follow::Seen<PaneId>)>,
+    follow: crate::files_follow::Followed<PaneId, crate::ssh_view::ConnectionIdentity>,
     docks: Vec<left::Dock>,
     strip: crate::transfer_strip_view::MovedStrip,
     queue: MovedQueue,

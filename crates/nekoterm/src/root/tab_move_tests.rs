@@ -84,7 +84,8 @@ fn dock_state(view: Pane, sub: Subscription) -> PaneState {
         view,
         title: "dock".into(),
         osc: String::new(),
-        bookmark_id: None,
+        opened_from: OpenedFrom::new(None),
+        origin: Default::default(),
         fingerprint: None,
         layers: Layers::default(),
         log: LogMeta::default(),
@@ -131,6 +132,7 @@ fn push_dock(
                 degraded_secrets: false,
                 force_new_connection: false,
                 reuse_lease: None,
+                retargets: Default::default(),
             };
             let ssh = cx.new(|cx| SshView::new_files_for_test(start, files.clone(), cx));
             let id = PaneId::alloc();

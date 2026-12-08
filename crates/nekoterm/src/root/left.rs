@@ -2237,14 +2237,7 @@ impl Root {
         }
         MovedFiles {
             places: self.places.take_panes(moved),
-            follow_hosts: moved
-                .iter()
-                .filter_map(|id| self.follow_hosts.remove_entry(id))
-                .collect(),
-            follow_seen: moved
-                .iter()
-                .filter_map(|id| self.follow_seen.remove_entry(id))
-                .collect(),
+            follow: self.follow.take_panes(moved),
             docks,
             strip,
             queue,
@@ -2263,8 +2256,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         self.places.absorb(files.places);
-        self.follow_hosts.extend(files.follow_hosts);
-        self.follow_seen.extend(files.follow_seen);
+        self.follow.absorb(files.follow);
         self.strips.data.update(cx, |s, _| s.absorb(files.strip));
         self.refresh_strips(cx);
         let back_home = files.queue.from == self.window_id;
