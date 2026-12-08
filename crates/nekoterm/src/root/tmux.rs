@@ -1266,3 +1266,80 @@ mod tests {
         assert_eq!(virt_layers.profile_id.as_deref(), Some("prod-prof"));
     }
 }
+
+#[cfg(all(test, not(windows)))]
+mod gpui_tests {
+    use super::*;
+    use crate::notice_view::NoticeKind;
+    use gpui::TestAppContext;
+    use nekoterm_core::tmux_cc::tmux_layout_checksum;
+
+    fn layout_change(window: u32, body: &str) -> TmuxAdapterMsg {
+        let lay = format!("{:04x},{body}", tmux_layout_checksum(body));
+        TmuxAdapterMsg::WireBytes(format!("%layout-change @{window} {lay} {lay} *\n").into())
+    }
+
+    /// The tabs of the window that mirror a tmux window, with that window.
+    fn tmux_tabs(r: &Root) -> Vec<(u64, TmuxWindowId)> {
+        r.ws.tabs
+            .iter()
+            .filter_map(|t| r.tmux_virtual_tab(t.id).map(|(_, w)| (t.id, w)))
+            .collect()
+    }
+
+    /// K5: when `kill-pane` cannot be sent, closing a tmux tab falls back to closing it here only.
+    /// The mirror has one owner, so that fallback also clears the controller's copy, and the tmux
+    /// window (still alive in tmux) gets a tab again the next time tmux reports it.
+    #[gpui::test]
+    fn a_locally_closed_tmux_tab_shows_again_on_the_next_layout_change(cx: &mut TestAppContext) {
+        let (root, cx) = super::super::gpui_tests::open_test_root(cx);
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                let gw = r
+                    .open_notice_tab(NoticeKind::Welcome, window, cx)
+                    .expect("gateway pane");
+                let mut attach = b"\x1bP1000p".to_vec();
+                if let TmuxAdapterMsg::WireBytes(b) = layout_change(1, "80x24,0,0,1") {
+                    attach.extend_from_slice(&b);
+                }
+                r.on_tmux_adapter_msg(gw, TmuxAdapterMsg::WireBytes(attach.into()), window, cx);
+                let tabs = tmux_tabs(r);
+                assert_eq!(tabs.len(), 1, "window @1 has a tab");
+                let (old_tab, w) = tabs[0];
+                assert_eq!(w, TmuxWindowId(1));
+
+                // Fill tmux's in-flight queue so `kill-pane` cannot be sent: closing the tab now
+                // takes the local fallback.
+                let gw_state = r.tmux_gateways.get_mut(&gw).expect("gateway");
+                for _ in 0..nekoterm_core::tmux_cc::MAX_INFLIGHT_COMMANDS {
+                    let _ = gw_state
+                        .controller
+                        .split_window(TmuxPaneId(1), TmuxSplitAxis::Horizontal);
+                }
+                let _ = gw_state.controller.take_notices();
+                let idx = r.ws.tab_index_by_id(old_tab).expect("tab index");
+                r.close_tab(idx, window, cx);
+                assert!(r.ws.tab_index_by_id(old_tab).is_none(), "closed here");
+                assert!(tmux_tabs(r).is_empty());
+                assert!(
+                    r.tmux_gateways[&gw].controller.window_for_tab(old_tab).is_none(),
+                    "the controller must not keep a mirror of the closed tab"
+                );
+
+                // tmux still has @1: its next layout change brings it back as a fresh tab.
+                r.on_tmux_adapter_msg(gw, layout_change(1, "80x24,0,0,1"), window, cx);
+                let tabs = tmux_tabs(r);
+                assert_eq!(tabs.len(), 1, "window @1 must show again");
+                let (new_tab, w) = tabs[0];
+                assert_eq!(w, TmuxWindowId(1));
+                assert_ne!(new_tab, old_tab);
+                let idx = r.ws.tab_index_by_id(new_tab).expect("tab index");
+                let panes = r.ws.tabs[idx].all_panes();
+                assert_eq!(panes.len(), 1);
+                assert!(r.ws.pane(panes[0]).is_some(), "its pane has a state");
+                assert!(r.is_tmux_pane(panes[0]));
+            });
+        });
+        cx.run_until_parked();
+    }
+}

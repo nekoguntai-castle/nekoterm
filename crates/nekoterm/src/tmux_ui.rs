@@ -2985,4 +2985,43 @@ mod tests {
         assert_eq!(w2.3.len(), 1, "pane %2 gets a local pane");
         assert_eq!(ctl.window_for_tab(w2.1), Some(TmuxWindowId(2)));
     }
+
+    /// Whether tmux follows `%window-add` with a `%layout-change` was not checked against tmux, so
+    /// every order of the three messages (the add, the layout change, the reply to the listing the
+    /// add asks for) must give window `@2` exactly one tab and one local pane.
+    #[test]
+    fn window_add_and_layout_change_in_any_order_give_one_tab() {
+        let lay1 = with_checksum("80x24,0,0,1");
+        let lay2 = with_checksum("80x24,0,0,2");
+        let add = "%window-add @2\n".to_string();
+        let layout = format!("%layout-change @2 {lay2} {lay2} -\n");
+        let reply = format!("%begin 9 9 1\n@1 1 {lay1} one\n@2 0 {lay2} two\n%end 9 9 1\n");
+        let orders: [(&str, [&String; 3]); 3] = [
+            ("add, layout change, reply", [&add, &layout, &reply]),
+            ("add, reply, layout change", [&add, &reply, &layout]),
+            ("layout change, add, reply", [&layout, &add, &reply]),
+        ];
+        for (label, steps) in orders {
+            let (mut ctl, _pane) = attach_one_pane();
+            let mut tabs = HashSet::new();
+            let mut added = 0;
+            for step in steps {
+                // A reply only answers a listing that was asked for.
+                if std::ptr::eq(step, &reply) && ctl.client.pending_command_count() == 0 {
+                    continue;
+                }
+                for (window, tab_id, _, new) in synced(ctl.feed_wire_bytes(step.as_bytes())) {
+                    if window == TmuxWindowId(2) {
+                        tabs.insert(tab_id);
+                        added += new.len();
+                    }
+                }
+            }
+            assert_eq!(tabs.len(), 1, "{label}: window @2 must have exactly one tab");
+            assert_eq!(added, 1, "{label}: pane %2 must get exactly one local pane");
+            let tab = tabs.into_iter().next().unwrap_or_default();
+            assert_eq!(ctl.window_for_tab(tab), Some(TmuxWindowId(2)), "{label}");
+            assert_eq!(ctl.gateway_summary().windows.len(), 2, "{label}");
+        }
+    }
 }

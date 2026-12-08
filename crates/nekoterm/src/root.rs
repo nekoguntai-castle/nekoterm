@@ -20762,7 +20762,7 @@ mod gpui_tests {
     use super::*;
     use gpui::{MouseButton, TestAppContext, VisualTestContext, point, size};
 
-    fn open_test_root(cx: &mut TestAppContext) -> (Entity<Root>, &mut VisualTestContext) {
+    pub(super) fn open_test_root(cx: &mut TestAppContext) -> (Entity<Root>, &mut VisualTestContext) {
         let (root, cx): (_, &mut VisualTestContext) =
             cx.add_window_view(|w, cx| Root::new_shell_init(w, cx, true));
         let store = Store::open_in_memory().expect("store");
