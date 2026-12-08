@@ -6010,6 +6010,7 @@ impl Root {
     /// one that was zoomed. A terminal ignores a size it already has, so this costs one resize
     /// per real change however often it runs.
     fn apply_sizes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.follow_tmux_row_height();
         let area = self.tile_box(window);
         // Each pane's size is its own (`Workspace::pane_rects`), whichever pane is active, less the
         // header strip a marked pane in a split has for its chip (`pane_header`).

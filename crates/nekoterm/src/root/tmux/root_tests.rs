@@ -308,3 +308,42 @@ fn detaching_shows_the_notices_the_gateway_had_not_shown_yet(cx: &mut TestAppCon
         );
     });
 }
+
+#[gpui::test]
+fn panes_of_a_session_are_sized_for_the_second_row_in_the_frame_it_appears(
+    cx: &mut TestAppContext,
+) {
+    let (root, cx) = test_root(cx);
+    // A plain tab was shown: the tiled area was measured with no second row.
+    root.update_in(cx, |r, window, cx| {
+        add_plain_tab(r, "plain", window, cx);
+    });
+    cx.run_until_parked();
+    let before = root
+        .read_with(cx, |r, _| r.measured_for_test())
+        .expect("measured");
+    let used = root.update_in(cx, |r, window, cx| {
+        let g = add_gateway_tab(r, "g", window, cx);
+        attach(r, &g, window, cx);
+        assert!(
+            r.tmux_row_height() > 0.0,
+            "the session's second row is drawn now"
+        );
+        r.tile_box(window).h
+    });
+    cx.run_until_parked();
+    let after = root
+        .read_with(cx, |r, _| r.measured_for_test())
+        .expect("measured");
+    assert!(
+        before.h - after.h > crate::ui::tabs::TMUX_ROW_HEIGHT - 1.0,
+        "the second row took its height from the area ({} then {})",
+        before.h,
+        after.h
+    );
+    assert!(
+        (used - after.h).abs() < 1.0,
+        "sized for {used} in the frame the row appeared, painted at {}",
+        after.h
+    );
+}
