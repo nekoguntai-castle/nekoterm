@@ -5429,7 +5429,7 @@ mod gpui_tests {
         let win = open_win(cx);
         let written = Arc::new(Mutex::new(Vec::<u8>::new()));
         let (_tx, rx) = channel();
-        let (ctl, _cmd_rx) = crate::tmux_ui::TmuxAdapterControl::new(mode, false);
+        let (ctl, _cmd_rx) = crate::tmux_ui::TmuxAdapterControl::new(true, mode, false);
         let _ = win.update(cx, |root, window, cx| {
             root.add_ssh_tab_for_test(
                 crate::session::Connected {
