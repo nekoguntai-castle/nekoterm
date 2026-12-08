@@ -169,26 +169,14 @@ fn place_in(
     })
 }
 
+/// Every toast pushed in `w` so far (pushes, not the merged queue).
 fn toasts(w: WindowHandle<Root>, cx: &mut TestAppContext) -> Vec<String> {
     cx.read(|app| {
         w.entity(app)
             .expect("root")
             .read(app)
-            .toast_texts_for_test(app)
+            .toast_texts_for_test()
     })
-}
-
-fn clear_toasts(w: WindowHandle<Root>, cx: &mut TestAppContext) {
-    w.update(cx, |r, _, cx| {
-        let host = r.toasts.clone();
-        host.update(cx, |t, cx| {
-            let ids: Vec<u64> = t.items().iter().map(|t| t.id).collect();
-            for id in ids {
-                t.dismiss(id, cx);
-            }
-        });
-    })
-    .expect("clear toasts");
 }
 
 fn move_tab(rig: &Rig, tab: u64, cx: &mut TestAppContext) -> bool {
@@ -200,7 +188,16 @@ fn move_tab(rig: &Rig, tab: u64, cx: &mut TestAppContext) -> bool {
 
 /// Attach tmux on `gateway` (one tmux window, so one tmux tab).
 fn attach_tmux(w: WindowHandle<Root>, gateway: PaneId, cx: &mut TestAppContext) {
-    let wire = "\x1bP1000p%layout-change @1 b25d,80x24,0,0,0 b25d,80x24,0,0,0 *\n";
+    feed_tmux(
+        w,
+        gateway,
+        "\x1bP1000p%layout-change @1 b25d,80x24,0,0,0 b25d,80x24,0,0,0 *\n",
+        cx,
+    );
+}
+
+/// Control-mode bytes from `gateway`'s adapter.
+fn feed_tmux(w: WindowHandle<Root>, gateway: PaneId, wire: &'static str, cx: &mut TestAppContext) {
     w.update(cx, |r, window, cx| {
         r.on_tmux_adapter_msg(
             gateway,
@@ -209,8 +206,33 @@ fn attach_tmux(w: WindowHandle<Root>, gateway: PaneId, cx: &mut TestAppContext) 
             cx,
         );
     })
-    .expect("attach");
+    .expect("wire bytes");
     cx.run_until_parked();
+}
+
+fn other_host() -> files_toggle::HostKey {
+    files_toggle::HostKey::Target {
+        user: "other".into(),
+        host: "unrelated.example".into(),
+        port: 22,
+        private: false,
+    }
+}
+
+fn running_row(files: &Entity<FilesView>, cx: &mut TestAppContext) {
+    files.update(cx, |f, _| {
+        let mut row = Row::new(TransferId(1), 1, "big.iso".into(), Direction::Upload);
+        row.state = RowState::Running;
+        f.add_row_for_test(row);
+    });
+}
+
+/// The window's first pane (the tab it opened with).
+fn first_pane(w: WindowHandle<Root>, cx: &mut TestAppContext) -> PaneId {
+    cx.read(|app| {
+        let r = w.entity(app).expect("root").read(app);
+        r.tab_pane_ids_for_test(r.tab_ids_for_test()[0])[0]
+    })
 }
 
 // ---------------------------------------------------------------- Files state (H3)
@@ -286,24 +308,50 @@ fn travel_the_browser_arrives_with_the_owners_folder(cx: &mut TestAppContext) {
     });
 }
 
+/// A browser travels with its host's last pane, but its owner is a pane that stays (its host was
+/// changed since it became owner): the owner is dropped, not carried into a window it is not in.
+#[gpui::test]
+fn a_travelling_browser_whose_owner_stays_arrives_without_owner(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let stays = first_pane(rig.w1, cx);
+    let (t1, _p1, host) = ssh_tab(&mut rig, 1, cx);
+    let files = push_dock(rig.w1, &host, "/var/log", Some(stays), cx);
+
+    assert!(move_tab(&rig, t1, cx));
+
+    cx.read(|app| {
+        let r2 = rig.w2.entity(app).expect("r2").read(app);
+        assert_eq!(r2.docks.len(), 1);
+        assert_eq!(r2.docks[0].owner, None, "its owner is not in this window");
+        assert_eq!(r2.places.get(stays, &host).map(|p| p.path.clone()), None);
+        assert_eq!(files.read(app).cwd_str(), Some("/var/log"));
+    });
+}
+
+/// The same, retired on arrival: no place is written under a pane of another window.
+#[gpui::test]
+fn a_retired_browser_whose_owner_stays_writes_no_place(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let stays = first_pane(rig.w1, cx);
+    let (t1, _p1, host) = ssh_tab(&mut rig, 1, cx);
+    push_dock(rig.w1, &host, "/var/log", Some(stays), cx);
+    let (_t3, _p3, _) = ssh_tab(&mut rig, 2, cx);
+    push_dock(rig.w2, &host, "/home", None, cx);
+
+    assert!(move_tab(&rig, t1, cx));
+
+    assert_eq!(place_in(rig.w2, stays, &host, cx), None);
+    assert_eq!(place_in(rig.w1, stays, &host, cx), None);
+}
+
 /// A move never asks: an unrelated browser with transfers running (no pane of its host left, the
 /// user answered Cancel earlier) is not asked about again because some other tab moved.
 #[gpui::test]
 fn a_move_never_asks_about_an_unrelated_busy_browser(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
     let (t1, _p1, _host) = ssh_tab(&mut rig, 1, cx);
-    let other = files_toggle::HostKey::Target {
-        user: "other".into(),
-        host: "unrelated.example".into(),
-        port: 22,
-        private: false,
-    };
-    let files = push_dock(rig.w1, &other, "/srv", None, cx);
-    files.update(cx, |f, _| {
-        let mut row = Row::new(TransferId(1), 1, "big.iso".into(), Direction::Upload);
-        row.state = RowState::Running;
-        f.add_row_for_test(row);
-    });
+    let files = push_dock(rig.w1, &other_host(), "/srv", None, cx);
+    running_row(&files, cx);
 
     assert!(move_tab(&rig, t1, cx));
 
@@ -317,12 +365,7 @@ fn a_move_never_asks_about_an_unrelated_busy_browser(cx: &mut TestAppContext) {
     });
 }
 
-/// A host's queued drop upload, waiting for its browser to open, cannot follow its terminal: it is
-/// dropped with a message that says why (not "the SSH pane closed").
-#[gpui::test]
-fn a_queued_upload_of_a_moved_terminal_says_it_moved(cx: &mut TestAppContext) {
-    let mut rig = rig(cx);
-    let (t1, p1, host) = ssh_tab(&mut rig, 1, cx);
+fn queue_upload(rig: &Rig, host: &files_toggle::HostKey, pane: PaneId, cx: &mut TestAppContext) {
     let h = host.clone();
     rig.w1
         .update(cx, move |r, _, _| {
@@ -333,27 +376,69 @@ fn a_queued_upload_of_a_moved_terminal_says_it_moved(cx: &mut TestAppContext) {
                     expected_dest: nekoterm_store::Destination::new("127.0.0.1", 22, "tester"),
                     target_dir: None,
                     paths: vec!["/tmp/a.txt".into()],
-                    route: StripRoute::Server(Some(p1)),
+                    route: StripRoute::Server(Some(pane)),
                 }],
             );
         })
         .expect("queue");
+}
+
+/// A host's queued drop upload, waiting for its browser to open, cannot follow its terminal: once
+/// the other window has the tab, it is dropped there with one message that says why.
+#[gpui::test]
+fn a_queued_upload_of_a_moved_terminal_says_it_moved(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (t1, p1, host) = ssh_tab(&mut rig, 1, cx);
+    queue_upload(&rig, &host, p1, cx);
+    let before1 = toasts(rig.w1, cx).len();
 
     assert!(move_tab(&rig, t1, cx));
 
-    let said = toasts(rig.w1, cx);
-    assert!(
-        said.iter().any(|t| t.contains("moved to another window")),
-        "{said:?}"
-    );
-    assert!(
-        !said.iter().any(|t| t.contains("SSH pane closed")),
-        "{said:?}"
+    let said2 = toasts(rig.w2, cx);
+    let moved: Vec<&String> = said2
+        .iter()
+        .filter(|t| t.as_str() == crate::tab_move::QUEUED_UPLOAD_MOVED)
+        .collect();
+    assert_eq!(moved.len(), 1, "{said2:?}");
+    let said1 = toasts(rig.w1, cx);
+    assert_eq!(
+        said1.len(),
+        before1,
+        "nothing said in the window it left: {said1:?}"
     );
     cx.read(|app| {
         let r1 = rig.w1.entity(app).expect("r1").read(app);
         assert!(!r1.pending_drop_uploads.contains_key(&host));
         assert!(!r1.dock_opening.contains_key(&host));
+        let r2 = rig.w2.entity(app).expect("r2").read(app);
+        assert!(!r2.pending_drop_uploads.contains_key(&host));
+        assert!(!r2.dock_opening.contains_key(&host));
+    });
+}
+
+/// A move rolled back (the other window could not take the tab: the bundle comes back to the
+/// window it left) restores the queued upload and its opening, and says nothing.
+#[gpui::test]
+fn a_rolled_back_move_keeps_the_queued_upload(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (t1, p1, host) = ssh_tab(&mut rig, 1, cx);
+    queue_upload(&rig, &host, p1, cx);
+    let before = toasts(rig.w1, cx).len();
+
+    rig.w1
+        .update(cx, |r, window, cx| {
+            let (bundle, _) = r.detach_tab_for_transfer(t1, window, cx).expect("detached");
+            assert!(r.adopt_detached_tab(bundle, None, None, window, cx).is_ok());
+        })
+        .expect("detach and roll back");
+    cx.run_until_parked();
+
+    let said = toasts(rig.w1, cx);
+    assert_eq!(said.len(), before, "{said:?}");
+    cx.read(|app| {
+        let r1 = rig.w1.entity(app).expect("r1").read(app);
+        assert_eq!(r1.pending_drop_uploads.get(&host).map(Vec::len), Some(1));
+        assert!(r1.dock_opening.contains_key(&host));
     });
 }
 
@@ -390,22 +475,74 @@ fn an_arriving_browser_with_a_prompt_refuses_the_move(cx: &mut TestAppContext) {
         assert_eq!(r1.docks.len(), 1, "its browser and prompt stay");
         assert!(r1.ws.pane(p1).is_some());
     });
-    let said = toasts(rig.w1, cx);
-    assert_eq!(said.len(), 1, "{said:?}");
+    assert_eq!(
+        toasts(rig.w1, cx),
+        [crate::tab_move::Refused::DockAsking.message()]
+    );
+}
+
+/// The other half of a question: one of the arriving browser's dialogs is open.
+#[gpui::test]
+fn an_arriving_browser_with_a_dialog_open_refuses_the_move(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (t1, _p1, host) = ssh_tab(&mut rig, 1, cx);
+    let files = push_dock(rig.w1, &host, "/var/log", None, cx);
+    let id = files.entity_id();
+    files.update(cx, |f, _| f.set_dialog_open_for_test(id));
+    let (_t3, _p3, _) = ssh_tab(&mut rig, 2, cx);
+    push_dock(rig.w2, &host, "/home", None, cx);
+
+    assert!(!move_tab(&rig, t1, cx), "refused");
+
+    assert_eq!(
+        toasts(rig.w1, cx),
+        [crate::tab_move::Refused::DockAsking.message()]
+    );
+    cx.read(|app| {
+        let r1 = rig.w1.entity(app).expect("r1").read(app);
+        assert!(r1.tab_ids_for_test().contains(&t1));
+        assert_eq!(r1.docks.len(), 1);
+    });
+}
+
+/// An arriving browser with transfers running is not closed either.
+#[gpui::test]
+fn an_arriving_browser_with_transfers_refuses_the_move(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (t1, _p1, host) = ssh_tab(&mut rig, 1, cx);
+    let files = push_dock(rig.w1, &host, "/var/log", None, cx);
+    running_row(&files, cx);
+    let (_t3, _p3, _) = ssh_tab(&mut rig, 2, cx);
+    push_dock(rig.w2, &host, "/home", None, cx);
+
+    assert!(!move_tab(&rig, t1, cx), "refused");
+
+    assert_eq!(
+        toasts(rig.w1, cx),
+        [crate::tab_move::Refused::DockBusy.message()]
+    );
+    cx.read(|app| {
+        let r1 = rig.w1.entity(app).expect("r1").read(app);
+        assert!(r1.tab_ids_for_test().contains(&t1));
+        assert_eq!(r1.docks.len(), 1);
+    });
 }
 
 /// A failed row dismissed from the strip stays dismissed when its browser goes along to another
-/// window (each window has its own strip state).
+/// window (each window has its own strip state); a row not dismissed shows there, and the old
+/// window holds neither.
 #[gpui::test]
 fn a_dismissed_strip_row_stays_dismissed_after_its_browser_moves(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
     let (t1, p1, host) = ssh_tab(&mut rig, 1, cx);
     let files = push_dock(rig.w1, &host, "/var/log", Some(p1), cx);
     files.update(cx, |f, _| {
-        let mut row = Row::new(TransferId(7), 1, "bad.txt".into(), Direction::Upload)
-            .with_route(StripRoute::Server(Some(p1)));
-        row.state = RowState::Failed;
-        f.add_row_for_test(row);
+        for (n, name) in [(7, "bad.txt"), (8, "kept.txt")] {
+            let mut row = Row::new(TransferId(n), 1, name.into(), Direction::Upload)
+                .with_route(StripRoute::Server(Some(p1)));
+            row.state = RowState::Failed;
+            f.add_row_for_test(row);
+        }
     });
     // The strip data reads its root when it looks: updated outside the root.
     let data_of = |w: WindowHandle<Root>,
@@ -414,31 +551,51 @@ fn a_dismissed_strip_row_stays_dismissed_after_its_browser_moves(cx: &mut TestAp
         cx.read(|app| w.entity(app).expect("root").read(app).strips.data.clone())
     };
     let d1 = data_of(rig.w1, cx);
-    let key = d1.update(cx, |d, cx| {
+    let (bad, kept) = d1.update(cx, |d, cx| {
         d.refresh(cx);
-        let key = d.state().tracked()[0].id.clone();
-        d.dismiss(&key, cx);
-        assert!(d.state().has_left(&key));
-        key
+        let id_of = |name: &str| {
+            d.state()
+                .tracked()
+                .iter()
+                .find(|t| t.row.name == name)
+                .map(|t| t.id.clone())
+                .expect("row")
+        };
+        let (bad, kept) = (id_of("bad.txt"), id_of("kept.txt"));
+        d.dismiss(&bad, cx);
+        assert!(d.state().has_left(&bad));
+        (bad, kept)
     });
     cx.run_until_parked();
 
     assert!(move_tab(&rig, t1, cx));
+    cx.run_until_parked();
 
     let d2 = data_of(rig.w2, cx);
     d2.update(cx, |d, cx| {
         d.refresh(cx);
-        assert!(
-            !d.state().tracked().iter().any(|t| t.id == key),
-            "the dismissed row came back in the new window"
+        let ids: Vec<&str> = d.state().tracked().iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [kept.as_str()],
+            "only the row not dismissed shows there"
         );
+        assert!(d.state().has_left(&bad), "the dismissal came along");
+    });
+    d1.update(cx, |d, cx| {
+        d.refresh(cx);
+        assert!(
+            d.state().tracked().is_empty(),
+            "the old window holds neither row"
+        );
+        assert!(!d.state().has_left(&bad));
     });
 }
 
 // ---------------------------------------------------------------- tmux (K6)
 
-/// A tab hosting an attached tmux gateway does not move: refused with one toast, the tab and its
-/// tmux tab stay in the source window (drag to a window and tear-off alike).
+/// A tab hosting an attached tmux gateway does not move: refused with one toast in the owner's
+/// approved words, the tab and its tmux tab stay in the source window (drag and tear-off alike).
 #[gpui::test]
 fn a_tmux_gateway_tab_move_is_refused_with_one_toast(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
@@ -449,19 +606,16 @@ fn a_tmux_gateway_tab_move_is_refused_with_one_toast(cx: &mut TestAppContext) {
         assert_eq!(r1.tmux_virtual_tabs.len(), 1, "one tmux tab");
         r1.tab_ids_for_test()
     });
-    let toasts_before = toasts(rig.w1, cx).len();
+    let n = toasts(rig.w1, cx).len();
+    let approved = "Detach tmux first: moving this tab would close its 1 tmux window".to_string();
 
     assert!(!move_tab(&rig, t1, cx), "drag to another window refused");
-    let said = toasts(rig.w1, cx);
-    assert_eq!(said.len(), toasts_before + 1, "{said:?}");
-    assert_eq!(said.last().map(String::as_str), Some("Detach tmux first"));
+    assert_eq!(toasts(rig.w1, cx)[n..].to_vec(), vec![approved.clone()]);
 
-    // Same text again is merged by the toast queue: clear it to count the tear-off's own.
-    clear_toasts(rig.w1, cx);
     let w1 = rig.w1.window_id();
     assert!(!cx.update(|app| tear_off_tab_to_new_window(w1, t1, app)));
     cx.run_until_parked();
-    assert_eq!(toasts(rig.w1, cx), vec!["Detach tmux first".to_string()]);
+    assert_eq!(toasts(rig.w1, cx)[n..], [approved.clone(), approved]);
 
     cx.read(|app| {
         let r1 = rig.w1.entity(app).expect("r1").read(app);
@@ -471,6 +625,24 @@ fn a_tmux_gateway_tab_move_is_refused_with_one_toast(cx: &mut TestAppContext) {
         let r2 = rig.w2.entity(app).expect("r2").read(app);
         assert!(!r2.tab_ids_for_test().contains(&t1));
     });
+}
+
+/// While tmux is attaching (no tmux window yet) the refusal says that, not a count.
+#[gpui::test]
+fn an_attaching_gateway_refusal_says_it_is_attaching(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (t1, p1, _) = ssh_tab(&mut rig, 1, cx);
+    rig.w1
+        .update(cx, |r, window, cx| {
+            r.on_tmux_adapter_msg(p1, TmuxAdapterMsg::Offer, window, cx);
+            r.attach_tmux_gateway(p1, window, cx);
+        })
+        .expect("attaching");
+    assert!(!move_tab(&rig, t1, cx));
+    assert_eq!(
+        toasts(rig.w1, cx).last().map(String::as_str),
+        Some("Detach tmux first: tmux is still attaching in this tab")
+    );
 }
 
 /// The cross-window drop overlay asks the same refusal as the drop: a gateway tab is not offered.
@@ -499,11 +671,9 @@ fn an_unanswered_tmux_offer_names_the_question(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     assert!(!move_tab(&rig, t1, cx));
-    let said = toasts(rig.w1, cx);
-    assert!(
-        said.last()
-            .is_some_and(|t| t.contains("tmux question") && t.contains("Keep raw")),
-        "{said:?}"
+    assert_eq!(
+        toasts(rig.w1, cx).last().map(String::as_str),
+        Some(&*crate::tab_move::Refused::TmuxQuestion.message())
     );
 }
 
@@ -522,19 +692,48 @@ fn detach_says_so_once(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let said = toasts(rig.w1, cx);
     assert_eq!(said.len(), n + 1, "{said:?}");
-    assert!(
-        said.last().is_some_and(|t| t.starts_with("tmux detached")),
-        "{said:?}"
-    );
+    assert!(said[n].starts_with("tmux detached"), "{said:?}");
     cx.read(|app| {
-        assert!(
-            rig.w1
-                .entity(app)
-                .expect("r1")
-                .read(app)
-                .tmux_virtual_tabs
-                .is_empty()
-        );
+        let r1 = rig.w1.entity(app).expect("r1").read(app);
+        assert!(r1.tmux_virtual_tabs.is_empty());
+    });
+}
+
+/// Output tmux sent before the adapter saw the Detach does not bring the gateway back: the tab may
+/// move again, and a later connection loss says nothing more. A new start of control mode is a
+/// new attach.
+#[gpui::test]
+fn late_tmux_output_after_detach_does_not_bring_the_gateway_back(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (t1, p1, _) = ssh_tab(&mut rig, 1, cx);
+    attach_tmux(rig.w1, p1, cx);
+    rig.w1
+        .update(cx, |r, window, cx| {
+            r.detach_tmux_gateway(p1, tmux::TmuxEnd::Detached, window, cx)
+        })
+        .expect("detach");
+    let n = toasts(rig.w1, cx).len();
+    feed_tmux(rig.w1, p1, "%output %0 late\\015\\012\n", cx);
+    cx.read(|app| {
+        let r1 = rig.w1.entity(app).expect("r1").read(app);
+        assert!(!r1.tmux_gateways.contains_key(&p1), "no gateway came back");
+        assert_eq!(r1.tab_move_refusal(t1), None);
+    });
+    rig.w1
+        .update(cx, |r, window, cx| {
+            r.on_tmux_gateway_disconnected(
+                p1,
+                &crate::session::SessionEnd::Lost("gone".into()),
+                window,
+                cx,
+            )
+        })
+        .expect("lost");
+    assert_eq!(toasts(rig.w1, cx).len(), n, "no second toast");
+    attach_tmux(rig.w1, p1, cx);
+    cx.read(|app| {
+        let r1 = rig.w1.entity(app).expect("r1").read(app);
+        assert!(r1.tmux_gateways.contains_key(&p1), "a new attach works");
     });
 }
 
@@ -556,6 +755,70 @@ fn closing_the_gateway_tab_says_so_once(cx: &mut TestAppContext) {
     let tmux: Vec<&String> = said[n..].iter().filter(|t| t.contains("tmux")).collect();
     assert_eq!(tmux.len(), 1, "{said:?}");
     assert!(tmux[0].contains("closed"), "{said:?}");
+    cx.read(|app| {
+        let r1 = rig.w1.entity(app).expect("r1").read(app);
+        assert!(r1.tmux_gateways.is_empty() && r1.tmux_virtual_tabs.is_empty());
+    });
+}
+
+/// Closing a gateway's tab while the tmux question is open says nothing about tmux (nothing was
+/// attached).
+#[gpui::test]
+fn closing_a_gateway_tab_with_the_question_open_says_nothing(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (t1, p1, _) = ssh_tab(&mut rig, 1, cx);
+    rig.w1
+        .update(cx, |r, window, cx| {
+            r.on_tmux_adapter_msg(p1, TmuxAdapterMsg::Offer, window, cx)
+        })
+        .expect("offer");
+    let n = toasts(rig.w1, cx).len();
+    rig.w1
+        .update(cx, |r, window, cx| {
+            let idx = r.ws.tab_index_by_id(t1).expect("tab");
+            r.close_tab(idx, window, cx);
+        })
+        .expect("close");
+    cx.run_until_parked();
+    let said = toasts(rig.w1, cx);
+    assert!(!said[n..].iter().any(|t| t.contains("tmux")), "{said:?}");
+    cx.read(|app| {
+        assert!(
+            rig.w1
+                .entity(app)
+                .expect("r1")
+                .read(app)
+                .tmux_gateways
+                .is_empty()
+        );
+    });
+}
+
+/// A window closing detaches its gateways for a reason of its own that says nothing, and a
+/// session that ends during the clean-up wait says nothing either.
+#[gpui::test]
+fn a_closing_window_says_nothing_about_tmux(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (_t1, p1, _) = ssh_tab(&mut rig, 1, cx);
+    attach_tmux(rig.w1, p1, cx);
+    let n = toasts(rig.w1, cx).len();
+    rig.w1
+        .update(cx, |r, window, cx| {
+            let _waits = r.begin_window_shutdown(cx);
+            assert!(
+                r.tmux_gateways.is_empty(),
+                "every gateway ended for the shutdown"
+            );
+            r.on_tmux_gateway_disconnected(
+                p1,
+                &crate::session::SessionEnd::Lost("gone".into()),
+                window,
+                cx,
+            );
+        })
+        .expect("shutdown");
+    let said = toasts(rig.w1, cx);
+    assert_eq!(said.len(), n, "{said:?}");
 }
 
 /// A gateway whose connection drops while it is still attaching (no tmux tab shown yet) says that
@@ -583,8 +846,5 @@ fn a_connection_lost_while_attaching_says_tmux_did_not_attach(cx: &mut TestAppCo
         .expect("lost");
     let said = toasts(rig.w1, cx);
     assert_eq!(said.len(), n + 1, "{said:?}");
-    assert!(
-        said.last().is_some_and(|t| t.contains("did not attach")),
-        "{said:?}"
-    );
+    assert!(said[n].contains("did not attach"), "{said:?}");
 }

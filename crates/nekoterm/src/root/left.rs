@@ -2165,9 +2165,14 @@ impl Root {
             let host = &self.docks[i].host;
             let on_move =
                 crate::tab_move::dock_on_move(staying.contains(host), leaving.contains(host));
-            let owner_moved = self.docks[i].owner.is_some_and(|(o, _)| moved.contains(&o));
-            match crate::tab_move::owner_on_move(owner_moved, on_move) {
+            let owner = match self.docks[i].owner {
+                None => crate::tab_move::Owner::None,
+                Some((o, _)) if moved.contains(&o) => crate::tab_move::Owner::Moved,
+                Some(_) => crate::tab_move::Owner::NotMoved,
+            };
+            match crate::tab_move::owner_on_move(owner, on_move) {
                 OwnerOnMove::Unaffected => {}
+                OwnerOnMove::LeftBehind => self.docks[i].owner = None,
                 OwnerOnMove::WithBrowser => {
                     Self::keep_owner_place(&mut self.places, &self.docks[i], cx);
                 }
@@ -2193,22 +2198,19 @@ impl Root {
         for id in owners_left {
             self.sync_dock_list_route(id, cx);
         }
-        // Drop uploads waiting for a browser of a host whose last pane left cannot follow it (the
-        // opening runs in this window): dropped, saying why.
-        let mut dropped = 0;
+        // Drop uploads waiting for a browser of a host whose last pane left, and that opening,
+        // travel with the tab: put back if the move is rolled back, dropped (saying so) once
+        // another window has the tab (`adopt_moved_files`).
+        let mut queue = MovedQueue {
+            from: self.window_id,
+            hosts: Vec::new(),
+        };
         for host in leaving.iter().filter(|h| !staying.contains(h)) {
-            self.dock_opening.remove(host);
-            dropped += self
-                .pending_drop_uploads
-                .remove(host)
-                .map_or(0, |q| q.len());
-        }
-        if dropped > 0 {
-            self.toast(
-                ToastLevel::Warning,
-                crate::tab_move::QUEUED_UPLOAD_MOVED.into(),
-                cx,
-            );
+            let opening = self.dock_opening.remove(host);
+            let uploads = self.pending_drop_uploads.remove(host);
+            if opening.is_some() || uploads.is_some() {
+                queue.hosts.push((host.clone(), uploads, opening));
+            }
         }
         // The strips' rows of the browsers and terminals that go, and what was dismissed of them.
         let mut owners: Vec<crate::transfer_strip::Owner> = moved
@@ -2244,6 +2246,7 @@ impl Root {
                 .collect(),
             docks,
             strip,
+            queue,
         }
     }
 
@@ -2263,10 +2266,43 @@ impl Root {
         self.follow_seen.extend(files.follow_seen);
         self.strips.data.update(cx, |s, _| s.absorb(files.strip));
         self.refresh_strips(cx);
+        let back_home = files.queue.from == self.window_id;
+        match crate::tab_move::queue_arrival(back_home) {
+            crate::tab_move::QueueArrival::Restore => {
+                for (host, uploads, opening) in files.queue.hosts {
+                    if let Some(u) = uploads {
+                        self.pending_drop_uploads.insert(host.clone(), u);
+                    }
+                    if let Some(t) = opening {
+                        self.dock_opening.insert(host, t);
+                    }
+                }
+            }
+            crate::tab_move::QueueArrival::Drop => {
+                let dropped: usize = files
+                    .queue
+                    .hosts
+                    .iter()
+                    .map(|(_, u, _)| u.as_ref().map_or(0, Vec::len))
+                    .sum();
+                if dropped > 0 {
+                    self.toast(
+                        ToastLevel::Warning,
+                        crate::tab_move::QUEUED_UPLOAD_MOVED.into(),
+                        cx,
+                    );
+                }
+            }
+        }
         if files.docks.is_empty() {
             return;
         }
         for mut d in files.docks {
+            // Only a moved pane, now in this window, may own a browser here (the source dropped
+            // an owner that stayed; this holds it).
+            if d.owner.is_some_and(|(o, _)| self.ws.pane(o).is_none()) {
+                d.owner = None;
+            }
             match crate::tab_move::dock_arrival(self.dock_at(&d.host).is_some()) {
                 crate::tab_move::DockArrival::Install => {
                     d.state._sub = Some(self.subscribe_pane(d.id, &d.state.view, None, window, cx));
