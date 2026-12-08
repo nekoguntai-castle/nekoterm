@@ -202,6 +202,23 @@ pub fn confirmation_lines(r: &ImportReport) -> Vec<String> {
     out
 }
 
+/// The new bookmarks that go to the same place as a bookmark already here, each naming that
+/// bookmark, so the user can decide before importing (cancel, or edit the file or their bookmarks).
+pub fn same_target_lines(r: &ImportReport) -> Vec<String> {
+    use crate::ui::display::display_text;
+    r.same_target
+        .iter()
+        .map(|x| {
+            format!(
+                "\"{}\" goes to {}, like your bookmark \"{}\"",
+                display_text(&x.title, 120),
+                display_text(&x.destination, 120),
+                display_text(&x.existing_title, 120)
+            )
+        })
+        .collect()
+}
+
 /// One-line totals for the toast after a real import.
 pub fn toast_text(r: &ImportReport) -> String {
     // Only the ones that really ask before their first run.
@@ -1829,6 +1846,34 @@ impl ImportExportDialog {
                 ));
                 col = col.child(w);
             }
+            let same = same_target_lines(&report);
+            if !same.is_empty() && !done {
+                let mut w =
+                    div()
+                        .flex_shrink_0()
+                        .p(px(8.0))
+                        .border_1()
+                        .border_color(hsla(p.warn))
+                        .rounded(px(4.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(div().text_color(hsla(p.warn)).child(
+                            "Already saved: importing adds a second bookmark for these places",
+                        ));
+                for t in same.iter().take(50) {
+                    w = w.child(div().text_size(px(12.0)).child(format!("\u{2022} {t}")));
+                }
+                if same.len() > 50 {
+                    w = w.child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(hsla(p.text_dim))
+                            .child(format!("... and {} more", same.len() - 50)),
+                    );
+                }
+                col = col.child(w);
+            }
             if !self.key_notes.is_empty() {
                 let mut lines = div().flex().flex_col().gap(px(3.0));
                 for t in &self.key_notes {
@@ -2414,6 +2459,28 @@ mod tests {
             vec!["\"prod\" will point to u@b:22 instead of u@a:22".to_string()]
         );
         assert!(confirmation_lines(&ImportReport::default()).is_empty());
+    }
+
+    #[test]
+    fn same_place_lines_name_the_bookmark_already_saved() {
+        let mut r = ImportReport::default();
+        assert!(same_target_lines(&r).is_empty());
+        r.same_target.push(nekoterm_store::exchange::SameTarget {
+            id: "imp-a".into(),
+            title: "prod (from PuTTY)".into(),
+            existing_id: "mine".into(),
+            existing_title: "Prod".into(),
+            destination: "deploy@prod.example.com:22".into(),
+        });
+        assert_eq!(
+            same_target_lines(&r),
+            vec![
+                "\"prod (from PuTTY)\" goes to deploy@prod.example.com:22, like your bookmark \"Prod\""
+                    .to_string()
+            ]
+        );
+        // Information, not one of the confirmations that hold the Import button.
+        assert!(confirmation_lines(&r).is_empty());
     }
 
     #[test]
