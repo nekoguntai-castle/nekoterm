@@ -338,6 +338,55 @@ pub fn format_hex_dump(bytes: &[u8]) -> (Vec<String>, bool) {
     (lines, truncated)
 }
 
+/// Size and modification time of a previewed file, as the fetch saw them and as a directory
+/// listing row reports them. `mtime` has the one-second resolution of SFTP v3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStamp {
+    pub size: Option<u64>,
+    pub mtime: Option<u32>,
+}
+
+impl FileStamp {
+    /// True when `row` shows the file changed after this stamp was taken. A field missing on
+    /// either side never counts as a change, so a server that omits attributes cannot cause a
+    /// false alarm. When both mtimes are known only a later one counts, and an equal one falls
+    /// back to the size: a listing that started before a reload shows an older mtime and size,
+    /// which must not mark the freshly loaded content stale.
+    pub fn changed_by(&self, row: &FileStamp) -> bool {
+        let size_differs = matches!((self.size, row.size), (Some(a), Some(b)) if a != b);
+        match (self.mtime, row.mtime) {
+            (Some(seen), Some(listed)) => listed > seen || (listed == seen && size_differs),
+            _ => size_differs,
+        }
+    }
+}
+
+/// The stamp a fetch observed, for comparing with later listing rows. `None` for a symlink
+/// (the fetch sees the target, a listing row sees the link) and for results without a stamp.
+pub fn fetch_stamp(fetch: &PreviewFetch) -> Option<FileStamp> {
+    match fetch {
+        PreviewFetch::Bytes {
+            stat_size,
+            mtime,
+            is_symlink: false,
+            ..
+        } => Some(FileStamp {
+            size: *stat_size,
+            mtime: *mtime,
+        }),
+        PreviewFetch::Image {
+            stat_size,
+            mtime,
+            is_symlink: false,
+            ..
+        } => Some(FileStamp {
+            size: *stat_size,
+            mtime: *mtime,
+        }),
+        _ => None,
+    }
+}
+
 /// Classify a [`PreviewFetch`] into a text, binary, image, or refusal preview model.
 pub fn classify_fetch(filename: &str, fetch: PreviewFetch) -> ClassifiedPreview {
     match fetch {
@@ -1480,6 +1529,7 @@ mod tests {
             bytes: raw.to_vec(),
             truncated: false,
             total_size: Some(raw.len() as u64),
+            stat_size: Some(raw.len() as u64),
             mtime: None,
             is_symlink: false,
         };
@@ -1499,6 +1549,7 @@ mod tests {
             bytes: raw.to_vec(),
             truncated: true,
             total_size: Some(999),
+            stat_size: Some(999),
             mtime: None,
             is_symlink: false,
         };

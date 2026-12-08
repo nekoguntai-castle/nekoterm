@@ -692,6 +692,12 @@ impl Listing {
         self.entries.iter().map(|e| e.raw.as_ref()).collect()
     }
 
+    /// The entry with exact raw bytes `raw`, whether or not a filter or the hidden-file setting
+    /// shows it (unlike [`at`](Self::at), which indexes the drawn rows).
+    pub fn entry_by_raw(&self, raw: &[u8]) -> Option<&FileEntry> {
+        self.entries.iter().find(|e| e.raw.as_ref() == raw)
+    }
+
     /// True when the unfiltered listing contains an entry with exact raw bytes `raw`.
     pub fn contains_raw(&self, raw: &[u8]) -> bool {
         self.entries.iter().any(|e| e.raw.as_ref() == raw)
@@ -1268,6 +1274,17 @@ mod tests {
         l.batch(gn, names.iter().map(|n| entry(n)).collect());
         l.finish(gn, 0);
         l
+    }
+
+    #[test]
+    fn entry_by_raw_finds_rows_a_filter_or_hidden_setting_leaves_out() {
+        let mut l = listing_of(&["a.txt", ".hidden", "b.log"]);
+        l.set_filter("b.");
+        assert!(l.at(0).is_some_and(|e| e.raw.as_ref() == b"b.log"));
+        assert_eq!(l.row_of(b"a.txt"), None, "filtered out of the drawn rows");
+        assert!(l.entry_by_raw(b"a.txt").is_some());
+        assert!(l.entry_by_raw(b".hidden").is_some());
+        assert!(l.entry_by_raw(b"missing").is_none());
     }
 
     #[test]
