@@ -541,9 +541,10 @@ async fn handle_vnc_command<W: AsyncWrite + Unpin>(
             }
         }
         // VNC has no desktop resize; every request still gets its outcome.
-        RemoteDesktopCommand::RequestResize { width, height } => {
+        RemoteDesktopCommand::RequestResize { width, height, id } => {
             let _ = ev_tx
                 .send(RemoteDesktopEvent::ResizeOutcome(ResizeOutcome {
+                    id,
                     asked: (width, height),
                     result: ResizeResult::Unsupported,
                 }))
