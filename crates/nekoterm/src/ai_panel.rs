@@ -79,11 +79,19 @@ struct ProviderFingerprint {
     model: String,
 }
 
+/// The endpoint as the validator normalises it (scheme case, trailing slash), so `/v1` and `/v1/`
+/// are one provider. An invalid URL is compared as trimmed text (sending refuses it anyway).
+fn normalized_endpoint(raw: &str) -> String {
+    validate_endpoint_url(raw)
+        .map(|v| v.base_url)
+        .unwrap_or_else(|_| raw.trim().to_string())
+}
+
 impl ProviderFingerprint {
     fn new(provider: AiProvider, endpoint: &str, model: &str) -> Self {
         Self {
             provider,
-            endpoint: endpoint.trim().to_string(),
+            endpoint: normalized_endpoint(endpoint),
             model: model.trim().to_string(),
         }
     }
@@ -159,15 +167,16 @@ struct UiChatMessage {
     text: String,
     /// The user's own words (user turns) or the reply (assistant turns): the source of the wire text.
     user_text: String,
-    /// Terminal context attached to a user turn when it was sent.
-    context: Option<String>,
+    /// Whether terminal context was attached when the turn was sent. The screen text itself is
+    /// not kept: later requests only carry a marker.
+    had_context: bool,
     fingerprint: ProviderFingerprint,
     commands: Vec<SuggestedCommand>,
 }
 
 impl UiChatMessage {
-    fn user(user_text: String, context: Option<String>, fingerprint: ProviderFingerprint) -> Self {
-        let text = if context.is_some() {
+    fn user(user_text: String, had_context: bool, fingerprint: ProviderFingerprint) -> Self {
+        let text = if had_context {
             format!("{user_text} (with terminal context)")
         } else {
             user_text.clone()
@@ -176,7 +185,7 @@ impl UiChatMessage {
             role: "user",
             text,
             user_text,
-            context,
+            had_context,
             fingerprint,
             commands: Vec::new(),
         }
@@ -191,7 +200,7 @@ impl UiChatMessage {
             role: "assistant",
             text: reply.clone(),
             user_text: reply,
-            context: None,
+            had_context: false,
             fingerprint,
             commands,
         }
@@ -204,11 +213,22 @@ const CONTEXT_OMITTED_MARKER: &str = "[terminal context omitted]";
 /// Wire text of one user turn. The current turn carries its context in full; an earlier turn
 /// carries only a short marker instead of the old screen text (bounded size, and old screen
 /// content is not repeated to the provider on every later request). The UI suffix is never used.
-fn wire_user_text(user_text: &str, context: Option<&str>, current: bool) -> String {
-    match context {
-        Some(c) if current => format!("{user_text}\n\n[Terminal context]\n```\n{c}\n```"),
-        Some(_) => format!("{user_text}\n\n{CONTEXT_OMITTED_MARKER}"),
-        None => user_text.to_string(),
+fn wire_user_text(user_text: &str, context: Option<&str>, had_context: bool) -> String {
+    match (context, had_context) {
+        (Some(c), _) => format!(
+            "{user_text}
+
+[Terminal context]
+```
+{c}
+```"
+        ),
+        (None, true) => format!(
+            "{user_text}
+
+{CONTEXT_OMITTED_MARKER}"
+        ),
+        (None, false) => user_text.to_string(),
     }
 }
 
@@ -225,15 +245,45 @@ fn build_wire_messages(
         if m.role == "user" {
             out.push(ChatMessage::user(wire_user_text(
                 &m.user_text,
-                m.context.as_deref(),
-                false,
+                None,
+                m.had_context,
             )));
         } else {
             out.push(ChatMessage::assistant(m.user_text.clone()));
         }
     }
-    out.push(ChatMessage::user(wire_user_text(user_text, context, true)));
+    out.push(ChatMessage::user(wire_user_text(
+        user_text,
+        context,
+        context.is_some(),
+    )));
     out
+}
+
+/// Everything `execute_send` needs to start a turn: the request messages and the turn to show
+/// (stamped with the fingerprint it is sent to).
+fn begin_turn(
+    history: &[UiChatMessage],
+    fingerprint: &ProviderFingerprint,
+    user_text: &str,
+    context: Option<&str>,
+) -> (Vec<ChatMessage>, UiChatMessage) {
+    let wire = build_wire_messages(history, fingerprint, user_text, context);
+    let turn = UiChatMessage::user(
+        user_text.to_string(),
+        context.is_some(),
+        fingerprint.clone(),
+    );
+    (wire, turn)
+}
+
+/// Commit an answered turn: the reply is stamped with the fingerprint of the turn it answers,
+/// not with whatever the settings say when the reply arrives.
+fn commit_turn(messages: &mut Vec<UiChatMessage>, turn: UiChatMessage, reply: String) {
+    let fingerprint = turn.fingerprint.clone();
+    messages.push(turn);
+    let commands = extract_suggested_commands(&reply);
+    messages.push(UiChatMessage::assistant(reply, commands, fingerprint));
 }
 
 #[derive(Clone, Debug)]
@@ -372,6 +422,12 @@ impl AiPanel {
         self.attach.set_private(is_private);
     }
 
+    /// The user's choice (checkbox), whatever the active pane is. Privacy is decided by the live
+    /// state at send time, not by this.
+    pub fn attach_wanted(&self) -> bool {
+        self.attach.wanted
+    }
+
     pub fn wants_context(&self) -> bool {
         self.attach.effective()
     }
@@ -432,7 +488,7 @@ impl AiPanel {
         };
 
         let fingerprint = ProviderFingerprint::new(provider, &endpoint, &model);
-        let wire_messages = build_wire_messages(
+        let (wire_messages, ui_message) = begin_turn(
             &self.messages,
             &fingerprint,
             &user_text,
@@ -442,7 +498,7 @@ impl AiPanel {
         self.error = None;
         self.prompt.update(cx, |f, cx| f.clear(cx));
         self.pending_user = Some(PendingTurn {
-            ui_message: UiChatMessage::user(user_text.clone(), attached, fingerprint),
+            ui_message,
             restore_prompt: user_text,
         });
 
@@ -549,11 +605,7 @@ impl AiPanel {
         match res {
             Ok(reply) => {
                 if let Some(pending) = self.pending_user.take() {
-                    let fingerprint = pending.ui_message.fingerprint.clone();
-                    self.messages.push(pending.ui_message);
-                    let commands = extract_suggested_commands(&reply);
-                    self.messages
-                        .push(UiChatMessage::assistant(reply, commands, fingerprint));
+                    commit_turn(&mut self.messages, pending.ui_message, reply);
                 }
                 trim_chat_history(&mut self.messages, MAX_CHAT_HISTORY);
                 self.error = None;
@@ -1387,13 +1439,11 @@ mod tests {
     fn test_msg(role: &'static str, text: impl Into<String>) -> UiChatMessage {
         let text: String = text.into();
         let f = ProviderFingerprint::new(AiProvider::OpenAiCompat, "https://e.example", "m");
-        let mut m = if role == "user" {
-            UiChatMessage::user(text, None, f)
+        if role == "user" {
+            UiChatMessage::user(text, false, f)
         } else {
             UiChatMessage::assistant(text, Vec::new(), f)
-        };
-        m.role = role;
-        m
+        }
     }
 
     fn fp(provider: AiProvider, endpoint: &str, model: &str) -> ProviderFingerprint {
@@ -1409,7 +1459,7 @@ mod tests {
         let old = fp(AiProvider::OpenAiCompat, "https://old.example/v1", "m1");
         let new = fp(AiProvider::OpenAiCompat, "https://new.example/v1", "m1");
         let history = vec![
-            UiChatMessage::user("secret question".into(), None, old.clone()),
+            UiChatMessage::user("secret question".into(), false, old.clone()),
             UiChatMessage::assistant("old answer".into(), Vec::new(), old.clone()),
         ];
         let to_new = build_wire_messages(&history, &new, "next", None);
@@ -1440,13 +1490,13 @@ mod tests {
     #[test]
     fn ai_panel_history_does_not_send_display_suffix() {
         let f = fp(AiProvider::Anthropic, "https://api.example", "m");
-        let turn = UiChatMessage::user("why".into(), Some("SCREEN-TEXT".into()), f.clone());
+        let (first_wire, turn) = begin_turn(&[], &f, "why", Some("SCREEN-TEXT"));
+        assert!(wire_text(&first_wire[1]).contains("SCREEN-TEXT"));
         assert!(turn.text.contains("(with terminal context)"));
-        let history = vec![
-            turn,
-            UiChatMessage::assistant("because".into(), Vec::new(), f.clone()),
-        ];
-        let wire = build_wire_messages(&history, &f, "again", Some("NEW-SCREEN"));
+        assert!(turn.had_context);
+        let mut history = Vec::new();
+        commit_turn(&mut history, turn, "because".into());
+        let (wire, _) = begin_turn(&history, &f, "again", Some("NEW-SCREEN"));
         let dump: String = wire.iter().map(wire_text).collect();
         assert!(!dump.contains("(with terminal context)"), "{dump}");
         assert!(
@@ -1460,6 +1510,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ai_panel_fingerprint_ignores_trailing_slash_and_scheme_case() {
+        let a = fp(AiProvider::OpenAiCompat, "https://api.example/v1", "m");
+        assert_eq!(
+            a,
+            fp(AiProvider::OpenAiCompat, " https://api.example/v1/ ", " m ")
+        );
+        assert_eq!(
+            a,
+            fp(AiProvider::OpenAiCompat, "HTTPS://api.example/v1", "m")
+        );
+        assert_ne!(
+            a,
+            fp(AiProvider::OpenAiCompat, "https://api.example/v2", "m")
+        );
+    }
+
+    #[test]
+    fn ai_panel_reply_is_stamped_with_the_fingerprint_of_its_turn() {
+        let sent_to = fp(AiProvider::OpenAiCompat, "https://old.example", "m1");
+        let (_, turn) = begin_turn(&[], &sent_to, "q", None);
+        // Settings changed while the request was in flight; the reply still belongs to `sent_to`.
+        let mut history = Vec::new();
+        commit_turn(&mut history, turn, "a".into());
+        assert_eq!(history.len(), 2);
+        assert!(history.iter().all(|m| m.fingerprint == sent_to));
+        // The request for the new provider sees none of it.
+        let now = fp(AiProvider::OpenAiCompat, "https://new.example", "m1");
+        let (wire, _) = begin_turn(&history, &now, "q2", None);
+        assert_eq!(wire.len(), 2);
+    }
     #[test]
     fn ai_panel_attach_choice_survives_private_pane() {
         let mut a = AttachChoice::default();
