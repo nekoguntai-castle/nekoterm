@@ -22381,6 +22381,10 @@ mod gpui_tests {
                 .to_string();
             PanelMemory::parse(&word, sides)
         };
+        // The settings are read first, as the app does when its store opens: the panel's one
+        // writer never writes before a read (it would drop what the settings hold).
+        let first = stored(cx);
+        cx.update(|window, app| root.update(app, |r, cx| r.load_panel(&first, None, window, cx)));
         let pair = PanelMode::alone(View::LocalFiles).next_to(
             View::LocalFiles,
             View::Files,
