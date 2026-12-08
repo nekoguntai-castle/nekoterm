@@ -501,7 +501,8 @@ mod tests {
                 .mode()
                 & 0o777;
             assert_eq!(priv_mode, 0o600);
-            assert_eq!(pub_mode, 0o644);
+            // Created as 0644, so under the developer's umask (not changed here: process-wide).
+            assert_eq!(pub_mode, 0o644 & !crate::platform::umask());
         }
 
         // Refuses overwrite when overwrite == false.

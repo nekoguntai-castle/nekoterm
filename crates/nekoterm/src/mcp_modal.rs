@@ -40,6 +40,118 @@ pub fn load_servers(s: &nekoterm_store::AppSettings) -> Vec<McpServerConfig> {
     parse_mcp_servers_json(raw).unwrap_or_default()
 }
 
+/// One change the dialog makes to the stored server list. A server is named by its id, never by
+/// its place in a list, and the change is applied to the list as stored when it is written.
+#[derive(Clone, Debug, PartialEq)]
+pub enum McpEdit {
+    Add(McpServerConfig),
+    /// Turn a confirmed server on or off.
+    SetEnabled {
+        id: String,
+        enabled: bool,
+    },
+    /// The person confirmed this exact command line for the server: mark it confirmed and on.
+    ConfirmAndEnable {
+        id: String,
+        command: String,
+        args: Vec<String>,
+    },
+    Remove {
+        id: String,
+    },
+}
+
+/// The notice for an Add whose id is already in the stored list.
+pub const MCP_DUPLICATE_ID: &str =
+    "A server with this id is already saved. Nothing was added; try again.";
+
+/// The notice for an edit to a server that is no longer in the stored list.
+pub const MCP_GONE: &str = "That MCP server was removed or changed elsewhere while this dialog was open. Nothing was changed; the list now shows what is saved.";
+
+/// `edit` applied to `current` (the stored list). An edit for an id that is not there, or whose
+/// stored state no longer matches what the edit assumes, is refused with a notice.
+pub fn apply_edit(
+    current: &[McpServerConfig],
+    edit: &McpEdit,
+) -> Result<Vec<McpServerConfig>, String> {
+    let gone = || MCP_GONE.to_string();
+    let mut next = current.to_vec();
+    match edit {
+        McpEdit::Add(cfg) => {
+            if next.iter().any(|s| s.id == cfg.id) {
+                return Err(MCP_DUPLICATE_ID.to_string());
+            }
+            if next.len() >= MAX_MCP_SERVERS {
+                return Err(format!(
+                    "At most {MAX_MCP_SERVERS} MCP servers may be configured."
+                ));
+            }
+            // A new server always starts unconfirmed and off: only ConfirmAndEnable turns it on.
+            next.push(McpServerConfig {
+                enabled: false,
+                confirmed: false,
+                ..cfg.clone()
+            });
+        }
+        McpEdit::SetEnabled { id, enabled } => {
+            let s = next.iter_mut().find(|s| s.id == *id).ok_or_else(gone)?;
+            // Only a confirmed server is switched without the confirm question.
+            if !s.confirmed {
+                return Err(gone());
+            }
+            s.enabled = *enabled;
+        }
+        McpEdit::ConfirmAndEnable { id, command, args } => {
+            let s = next.iter_mut().find(|s| s.id == *id).ok_or_else(gone)?;
+            // What is stored must be the command line the person was shown.
+            if s.command != *command || s.args != *args {
+                return Err(gone());
+            }
+            s.confirmed = true;
+            s.enabled = true;
+        }
+        McpEdit::Remove { id } => {
+            let before = next.len();
+            next.retain(|s| s.id != *id);
+            if next.len() == before {
+                return Err(gone());
+            }
+        }
+    }
+    Ok(next)
+}
+
+/// Apply `edit` to the stored list inside one settings write (so a change made elsewhere since
+/// the dialog opened is kept), and return the list now stored. `Err` is a refusal or a store
+/// error; nothing is written then.
+pub fn store_edit(
+    store: &nekoterm_store::Store,
+    edit: &McpEdit,
+) -> Result<Vec<McpServerConfig>, String> {
+    let mut out = Err(MCP_GONE.to_string());
+    store
+        .update_settings(|s| {
+            let current = load_servers(s);
+            out = apply_edit(&current, edit);
+            if let Ok(next) = &out {
+                let json = serde_json::to_string(next).unwrap_or_else(|_| "[]".into());
+                if next.is_empty() {
+                    s.extra.remove(MCP_SERVERS_KEY);
+                } else {
+                    s.extra.insert(MCP_SERVERS_KEY.into(), json.into());
+                }
+            }
+        })
+        .map_err(|e| crate::app::describe_store_error(&e))?;
+    out
+}
+
+/// What a write hands back: the edit's result, and the list read after it (shown on a refusal).
+type PersistResult = (
+    Result<Vec<McpServerConfig>, String>,
+    Option<Vec<McpServerConfig>>,
+);
+
 fn next_server_id() -> String {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let nanos = std::time::SystemTime::now()
@@ -56,6 +168,8 @@ pub struct McpServersDialog {
     args: Entity<TextField>,
     error: Option<String>,
     saving: bool,
+    /// A settings change arrived while saving; the store is read again when the write ends.
+    resync_skipped: bool,
     testing: HashSet<String>,
     test_gen: HashMap<String, u64>,
     test_status: HashMap<String, (bool, String)>,
@@ -96,6 +210,9 @@ impl McpServersDialog {
                 }),
             );
         }
+        subs.push(cx.observe_global::<crate::app::SettingsGlobal>(|this, cx| {
+            this.resync_from_settings(cx)
+        }));
 
         let focus_first = name.read(cx).focus_handle(cx);
         window.focus(&focus_first);
@@ -107,6 +224,7 @@ impl McpServersDialog {
             args,
             error: None,
             saving: false,
+            resync_skipped: false,
             testing: HashSet::new(),
             test_gen: HashMap::new(),
             test_status: HashMap::new(),
@@ -116,28 +234,30 @@ impl McpServersDialog {
         }
     }
 
-    fn persist_servers(&mut self, next: Vec<McpServerConfig>, cx: &mut Context<Self>) {
+    /// Show `edit` at once, then write it to the stored list ([`store_edit`]); the list shown
+    /// afterwards is the one stored. An edit the shown list already refuses is not sent.
+    fn persist_edit(&mut self, edit: McpEdit, cx: &mut Context<Self>) {
         if self.saving {
             return;
         }
-        let prev = std::mem::replace(&mut self.servers, next.clone());
-        let json = serde_json::to_string(&next).unwrap_or_else(|_| "[]".into());
+        let next = match apply_edit(&self.servers, &edit) {
+            Ok(next) => next,
+            Err(why) => {
+                self.error = Some(why);
+                cx.notify();
+                return;
+            }
+        };
+        let prev = std::mem::replace(&mut self.servers, next);
         self.saving = true;
         self.error = None;
         cx.notify();
         with_store(
             cx,
             move |svc| {
-                svc.store()
-                    .update_settings(|s| {
-                        if json == "[]" {
-                            s.extra.remove(MCP_SERVERS_KEY);
-                        } else {
-                            s.extra.insert(MCP_SERVERS_KEY.into(), json.into());
-                        }
-                    })
-                    .map(|_| ())
-                    .map_err(|e| crate::app::describe_store_error(&e))
+                let res = store_edit(svc.store(), &edit);
+                let saved = svc.store().settings().ok().map(|s| load_servers(&s));
+                (res, saved)
             },
             move |this, res, cx| this.finish_persist(prev, res, cx),
         );
@@ -146,21 +266,77 @@ impl McpServersDialog {
     fn finish_persist(
         &mut self,
         prev: Vec<McpServerConfig>,
-        res: Option<Result<(), String>>,
+        res: Option<PersistResult>,
         cx: &mut Context<Self>,
     ) {
         self.saving = false;
         match res {
-            Some(Ok(())) => {}
-            Some(Err(why)) => {
-                self.servers = prev;
+            Some((Ok(stored), _)) => self.servers = stored,
+            Some((Err(why), saved)) => {
+                self.servers = saved.unwrap_or(prev);
                 self.error = Some(why);
             }
             None => {
                 self.servers = prev;
             }
         }
+        self.forget_tests_of_missing_servers();
         cx.notify();
+        if std::mem::take(&mut self.resync_skipped) {
+            self.reread_store(cx);
+        }
+    }
+
+    /// Show the list as stored now (after a settings change skipped during a write).
+    fn reread_store(&mut self, cx: &mut Context<Self>) {
+        with_store(
+            cx,
+            |svc| svc.store().settings().ok().map(|s| load_servers(&s)),
+            |this, res, cx| {
+                if this.saving {
+                    // A newer write is in flight; it ends with its own read if needed.
+                    this.resync_skipped = true;
+                    return;
+                }
+                match res {
+                    Some(Some(stored)) if stored != this.servers => {
+                        this.servers = stored;
+                        this.forget_tests_of_missing_servers();
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            },
+        );
+    }
+
+    /// The stored list changed (this dialog's write or another window's): show it.
+    fn resync_from_settings(&mut self, cx: &mut Context<Self>) {
+        if self.saving {
+            // The write in flight returns the list as it stood at that write, which may be older
+            // than this change: `finish_persist` reads the store again.
+            self.resync_skipped = true;
+            return;
+        }
+        let stored = load_servers(&crate::app::settings(cx));
+        if stored != self.servers {
+            self.servers = stored;
+            self.forget_tests_of_missing_servers();
+            cx.notify();
+        }
+    }
+
+    fn forget_tests_of_missing_servers(&mut self) {
+        let gone: Vec<String> = self
+            .test_status
+            .keys()
+            .chain(self.testing.iter())
+            .filter(|id| !self.servers.iter().any(|s| s.id == **id))
+            .cloned()
+            .collect();
+        for id in gone {
+            self.invalidate_test(&id);
+        }
     }
 
     fn add_server(&mut self, cx: &mut Context<Self>) {
@@ -198,12 +374,10 @@ impl McpServersDialog {
             cx.notify();
             return;
         }
-        let mut next = self.servers.clone();
-        next.push(cfg);
         self.name.update(cx, |f, cx| f.clear(cx));
         self.command.update(cx, |f, cx| f.clear(cx));
         self.args.update(cx, |f, cx| f.clear(cx));
-        self.persist_servers(next, cx);
+        self.persist_edit(McpEdit::Add(cfg), cx);
     }
 
     fn invalidate_test(&mut self, id: &str) {
@@ -221,14 +395,11 @@ impl McpServersDialog {
             return;
         };
         if cfg.confirmed {
-            let mut next = self.servers.clone();
-            if let Some(s) = next.iter_mut().find(|s| s.id == id) {
-                s.enabled = !s.enabled;
-                if !s.enabled {
-                    self.invalidate_test(&id);
-                }
-                self.persist_servers(next, cx);
+            let enabled = !cfg.enabled;
+            if !enabled {
+                self.invalidate_test(&id);
             }
+            self.persist_edit(McpEdit::SetEnabled { id, enabled }, cx);
             return;
         }
         let this = cx.entity();
@@ -264,12 +435,16 @@ impl McpServersDialog {
                     if d.saving {
                         return;
                     }
-                    let mut next = d.servers.clone();
-                    if let Some(s) = next.iter_mut().find(|s| s.id == id) {
-                        s.confirmed = true;
-                        s.enabled = true;
-                        d.persist_servers(next, cx);
-                    }
+                    // Names the server by id and carries the command line shown above, so a
+                    // server removed or changed meanwhile is refused, not enabled.
+                    d.persist_edit(
+                        McpEdit::ConfirmAndEnable {
+                            id: id.clone(),
+                            command: cfg.command.clone(),
+                            args: cfg.args.clone(),
+                        },
+                        cx,
+                    );
                 });
             }),
         };
@@ -280,13 +455,8 @@ impl McpServersDialog {
         if self.saving {
             return;
         }
-        let mut next = self.servers.clone();
-        let before = next.len();
-        next.retain(|s| s.id != id);
-        if next.len() != before {
-            self.invalidate_test(id);
-            self.persist_servers(next, cx);
-        }
+        self.invalidate_test(id);
+        self.persist_edit(McpEdit::Remove { id: id.to_string() }, cx);
     }
 
     fn test_server(&mut self, id: String, cx: &mut Context<Self>) {
@@ -386,7 +556,7 @@ impl Render for McpServersDialog {
                 p.text_dim,
             ));
         } else {
-            for (i, s) in self.servers.iter().enumerate() {
+            for s in self.servers.iter() {
                 let id_toggle = s.id.clone();
                 let id_test = s.id.clone();
                 let id_del = s.id.clone();
@@ -449,7 +619,7 @@ impl Render for McpServersDialog {
                             .flex_row()
                             .gap(px(6.0))
                             .child(button(
-                                gpui::ElementId::Name(format!("mcp-toggle-{i}").into()),
+                                gpui::ElementId::Name(format!("mcp-toggle-{}", s.id).into()),
                                 if !s.confirmed {
                                     "Confirm & Enable"
                                 } else if s.enabled {
@@ -472,7 +642,7 @@ impl Render for McpServersDialog {
                                 let can_test =
                                     !self.saving && s.may_spawn() && !self.testing.contains(&s.id);
                                 button(
-                                    gpui::ElementId::Name(format!("mcp-test-{i}").into()),
+                                    gpui::ElementId::Name(format!("mcp-test-{}", s.id).into()),
                                     if self.testing.contains(&s.id) {
                                         "Testing..."
                                     } else {
@@ -489,7 +659,7 @@ impl Render for McpServersDialog {
                                 )
                             })
                             .child(button(
-                                gpui::ElementId::Name(format!("mcp-del-{i}").into()),
+                                gpui::ElementId::Name(format!("mcp-del-{}", s.id).into()),
                                 "Remove",
                                 ButtonKind::Danger,
                                 !self.saving,
@@ -590,6 +760,110 @@ impl Render for McpServersDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn srv(id: &str, confirmed: bool, enabled: bool) -> McpServerConfig {
+        McpServerConfig {
+            id: id.into(),
+            name: format!("Server {id}"),
+            command: "nekoterm".into(),
+            args: vec!["--mcp".into()],
+            enabled,
+            confirmed,
+        }
+    }
+
+    #[test]
+    fn mcp_edits_for_a_server_that_is_gone_or_changed_are_refused() {
+        let stored = vec![srv("s1", true, true), srv("s3", false, false)];
+        for edit in [
+            McpEdit::Remove { id: "s2".into() },
+            McpEdit::SetEnabled {
+                id: "s2".into(),
+                enabled: false,
+            },
+            McpEdit::ConfirmAndEnable {
+                id: "s2".into(),
+                command: "nekoterm".into(),
+                args: vec!["--mcp".into()],
+            },
+            // Not confirmed in the stored list: an on/off switch must not enable it.
+            McpEdit::SetEnabled {
+                id: "s3".into(),
+                enabled: true,
+            },
+            // The stored command is not the one the person confirmed.
+            McpEdit::ConfirmAndEnable {
+                id: "s3".into(),
+                command: "evil".into(),
+                args: vec![],
+            },
+        ] {
+            assert_eq!(
+                apply_edit(&stored, &edit),
+                Err(MCP_GONE.to_string()),
+                "{edit:?}"
+            );
+        }
+        // An edit to a server that is there touches only that server.
+        assert_eq!(
+            apply_edit(&stored, &McpEdit::Remove { id: "s3".into() }),
+            Ok(vec![srv("s1", true, true)])
+        );
+        assert_eq!(
+            apply_edit(
+                &stored,
+                &McpEdit::ConfirmAndEnable {
+                    id: "s3".into(),
+                    command: "nekoterm".into(),
+                    args: vec!["--mcp".into()],
+                }
+            ),
+            Ok(vec![srv("s1", true, true), srv("s3", true, true)])
+        );
+    }
+
+    #[test]
+    fn mcp_add_stores_a_new_server_unconfirmed_and_off_and_names_a_duplicate_id() {
+        // A config that arrives already confirmed and on is still stored unconfirmed and off.
+        assert_eq!(
+            apply_edit(&[], &McpEdit::Add(srv("s1", true, true))),
+            Ok(vec![srv("s1", false, false)])
+        );
+        // A duplicate id has its own message, not "removed or changed elsewhere".
+        let dup = apply_edit(
+            &[srv("s1", false, false)],
+            &McpEdit::Add(srv("s1", false, false)),
+        );
+        assert_eq!(dup, Err(MCP_DUPLICATE_ID.to_string()));
+        assert_ne!(MCP_DUPLICATE_ID, MCP_GONE);
+    }
+
+    #[test]
+    fn mcp_store_edit_keeps_changes_made_elsewhere_and_refuses_gone_ids() {
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        // This dialog opened when the list was s1, s2; another window then removed s2 and added s3.
+        store_edit(&store, &McpEdit::Add(srv("s1", true, true))).unwrap();
+        store_edit(&store, &McpEdit::Add(srv("s3", false, false))).unwrap();
+        let read = || load_servers(&store.settings().unwrap());
+
+        // Removing s1 keeps s3 (the old dialog wrote back its own snapshot: s2 again, s3 lost).
+        let now = store_edit(&store, &McpEdit::Remove { id: "s1".into() }).unwrap();
+        assert_eq!(now, vec![srv("s3", false, false)]);
+        assert_eq!(read(), now);
+
+        // Turning off s2, which is gone, is refused and writes nothing.
+        assert_eq!(
+            store_edit(
+                &store,
+                &McpEdit::SetEnabled {
+                    id: "s2".into(),
+                    enabled: false
+                }
+            ),
+            Err(MCP_GONE.to_string())
+        );
+        assert_eq!(read(), vec![srv("s3", false, false)]);
+    }
 
     #[test]
     fn next_server_ids_are_unique_across_rapid_calls() {
@@ -741,7 +1015,11 @@ mod layout_tests {
             // Simulate Err persist: rolls back and sets error.
             let optimistic = vec![];
             d.servers = optimistic;
-            d.finish_persist(initial.clone(), Some(Err("vault locked".into())), cx);
+            d.finish_persist(
+                initial.clone(),
+                Some((Err("vault locked".into()), None)),
+                cx,
+            );
             assert!(!d.saving);
             assert_eq!(d.servers, initial);
             assert_eq!(d.error.as_deref(), Some("vault locked"));
@@ -754,6 +1032,89 @@ mod layout_tests {
             assert!(!d.saving);
             assert_eq!(d.servers, initial);
             assert!(d.error.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn dialog_follows_the_stored_list_and_refuses_edits_to_gone_servers(cx: &mut TestAppContext) {
+        let list = |ids: &[&str]| -> nekoterm_store::AppSettings {
+            let servers: Vec<McpServerConfig> = ids
+                .iter()
+                .map(|id| McpServerConfig {
+                    id: (*id).into(),
+                    name: format!("Server {id}"),
+                    command: "nekoterm".into(),
+                    args: vec!["--mcp".into()],
+                    enabled: true,
+                    confirmed: true,
+                })
+                .collect();
+            let mut s = nekoterm_store::AppSettings::default();
+            s.extra.insert(
+                MCP_SERVERS_KEY.into(),
+                serde_json::Value::String(serde_json::to_string(&servers).unwrap()),
+            );
+            s
+        };
+        cx.update(|app| app.set_global(crate::app::SettingsGlobal(Arc::new(list(&["s1"])))));
+        let (dialog, cx): (_, &mut VisualTestContext) = cx.add_window_view(McpServersDialog::new);
+        // Another window removed s1 and added s2: the open dialog shows that.
+        cx.update(|_, app| app.set_global(crate::app::SettingsGlobal(Arc::new(list(&["s2"])))));
+        cx.run_until_parked();
+        dialog.update(cx, |d, cx| {
+            assert_eq!(
+                d.servers.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+                ["s2"]
+            );
+            // A click that still names s1 changes nothing and says why.
+            d.confirm_and_enable("s1".into(), cx);
+            d.remove_server("s1", cx);
+            assert_eq!(d.error.as_deref(), Some(MCP_GONE));
+            assert!(!d.saving);
+            assert_eq!(d.servers.len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    fn a_settings_change_during_a_write_is_read_from_the_store_after_it(cx: &mut TestAppContext) {
+        let cfg = |id: &str| McpServerConfig {
+            id: id.into(),
+            name: format!("Server {id}"),
+            command: "nekoterm".into(),
+            args: vec!["--mcp".into()],
+            enabled: false,
+            confirmed: false,
+        };
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        store_edit(&store, &McpEdit::Add(cfg("s1"))).unwrap();
+        store_edit(&store, &McpEdit::Add(cfg("s2"))).unwrap();
+        let svc = crate::app::Services::new(store);
+        let settings = svc.store().settings().unwrap();
+        cx.update(|app| {
+            app.set_global(svc.clone());
+            app.set_global(crate::app::SettingsGlobal(Arc::new(settings)));
+        });
+        let (dialog, cx): (_, &mut VisualTestContext) = cx.add_window_view(McpServersDialog::new);
+
+        // This dialog's write is in flight; another window removes s2 meanwhile.
+        dialog.update(cx, |d, _| d.saving = true);
+        store_edit(svc.store(), &McpEdit::Remove { id: "s2".into() }).unwrap();
+        let after = svc.store().settings().unwrap();
+        cx.update(|_, app| app.set_global(crate::app::SettingsGlobal(Arc::new(after))));
+        cx.run_until_parked();
+
+        // Our write returns the list as it stood at our write (s2 still there).
+        dialog.update(cx, |d, cx| {
+            let prev = d.servers.clone();
+            d.finish_persist(prev, Some((Ok(vec![cfg("s1"), cfg("s2")]), None)), cx);
+        });
+        cx.run_until_parked();
+        dialog.update(cx, |d, _| {
+            assert_eq!(
+                d.servers.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+                ["s1"],
+                "the change skipped while saving must be read back"
+            );
         });
     }
 
