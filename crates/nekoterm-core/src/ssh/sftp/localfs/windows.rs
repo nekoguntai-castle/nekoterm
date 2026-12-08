@@ -231,10 +231,6 @@ pub(super) fn set_file_mode(_file: &File, _mode: u32) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn umask() -> u32 {
-    0
-}
-
 pub(super) fn name_bytes(name: &OsStr) -> Vec<u8> {
     name.to_string_lossy().as_bytes().to_vec()
 }

@@ -270,6 +270,28 @@ pub(super) fn home_fallback() -> Option<std::path::PathBuf> {
     None
 }
 
+/// The process umask: read without a race where the OS tells us (Linux), otherwise by the
+/// classic set-and-restore under a lock.
+pub(super) fn umask() -> u32 {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Ok(s) = std::fs::read_to_string("/proc/self/status")
+        && let Some(v) = s.lines().find_map(|l| l.strip_prefix("Umask:"))
+        && let Ok(m) = u32::from_str_radix(v.trim(), 8)
+    {
+        return m & 0o777;
+    }
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _g = LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // SAFETY: umask(2) cannot fail; the previous value is restored at once.
+    let old = unsafe { libc::umask(0o077) };
+    unsafe { libc::umask(old) };
+    #[allow(clippy::useless_conversion)] // `mode_t` is 16 bits on macOS
+    let old = u32::from(old);
+    old & 0o777
+}
+
 pub(super) fn private_file(opts: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
     opts.mode(0o600)
 }

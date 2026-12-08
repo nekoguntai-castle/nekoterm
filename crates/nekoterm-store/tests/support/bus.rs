@@ -293,3 +293,50 @@ impl Fake {
         }
     }
 }
+
+/// Set in the child process [`in_own_process`] starts; holds the private bus's address.
+const OWN_PROCESS_BUS: &str = "NEKOTERM_TEST_PRIVATE_BUS";
+
+/// Run the calling test, `test` (its exact name), alone in a child process of this test binary
+/// whose session bus is the private one `start` makes, given at spawn. A test file with several
+/// cases uses this instead of setting `DBUS_SESSION_BUS_ADDRESS` in its own process: there other
+/// test threads read the environment while it changes, the `keyring` crate keeps the first
+/// case's bus connection for the whole process, and the keychain's process-wide state (breaker,
+/// probe outcome, activation timeout) would carry from one case to the next.
+///
+/// `true` in the child: the caller goes on with the test body. `false` in the parent, after the
+/// child passed (or when the bus cannot be started, after the skip message): the caller returns.
+pub fn in_own_process(test: &str, start: impl FnOnce() -> Option<Fake>) -> bool {
+    if let Ok(address) = std::env::var(OWN_PROCESS_BUS) {
+        assert_eq!(
+            std::env::var("DBUS_SESSION_BUS_ADDRESS").ok().as_deref(),
+            Some(address.as_str()),
+            "the child must be on the private bus"
+        );
+        return true;
+    }
+    let Some(fake) = start() else {
+        return false;
+    };
+    let out = Command::new(std::env::current_exe().expect("test binary"))
+        .args([test, "--exact", "--nocapture", "--test-threads=1"])
+        .env("DBUS_SESSION_BUS_ADDRESS", &fake.address)
+        .env(OWN_PROCESS_BUS, &fake.address)
+        .output()
+        .expect("start the test in its own process");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.status.success(),
+        "{test} failed in its own process:\n{text}"
+    );
+    assert!(
+        text.contains("1 passed"),
+        "{test} did not run in its own process:\n{text}"
+    );
+    drop(fake);
+    false
+}
