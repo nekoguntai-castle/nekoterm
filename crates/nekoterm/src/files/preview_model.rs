@@ -347,13 +347,17 @@ pub struct FileStamp {
 }
 
 impl FileStamp {
-    /// True when a field known on both sides differs. A field missing on either side never
-    /// counts as a change, so a server that omits attributes cannot cause a false alarm.
-    pub fn differs_from(&self, other: &FileStamp) -> bool {
-        fn differs<T: PartialEq>(a: Option<T>, b: Option<T>) -> bool {
-            matches!((a, b), (Some(a), Some(b)) if a != b)
+    /// True when `row` shows the file changed after this stamp was taken. A field missing on
+    /// either side never counts as a change, so a server that omits attributes cannot cause a
+    /// false alarm. When both mtimes are known only a later one counts, and an equal one falls
+    /// back to the size: a listing that started before a reload shows an older mtime and size,
+    /// which must not mark the freshly loaded content stale.
+    pub fn changed_by(&self, row: &FileStamp) -> bool {
+        let size_differs = matches!((self.size, row.size), (Some(a), Some(b)) if a != b);
+        match (self.mtime, row.mtime) {
+            (Some(seen), Some(listed)) => listed > seen || (listed == seen && size_differs),
+            _ => size_differs,
         }
-        differs(self.size, other.size) || differs(self.mtime, other.mtime)
     }
 }
 
@@ -362,21 +366,21 @@ impl FileStamp {
 pub fn fetch_stamp(fetch: &PreviewFetch) -> Option<FileStamp> {
     match fetch {
         PreviewFetch::Bytes {
-            total_size,
+            stat_size,
             mtime,
             is_symlink: false,
             ..
         } => Some(FileStamp {
-            size: *total_size,
+            size: *stat_size,
             mtime: *mtime,
         }),
         PreviewFetch::Image {
-            total_size,
+            stat_size,
             mtime,
             is_symlink: false,
             ..
         } => Some(FileStamp {
-            size: Some(*total_size),
+            size: *stat_size,
             mtime: *mtime,
         }),
         _ => None,
@@ -1525,6 +1529,7 @@ mod tests {
             bytes: raw.to_vec(),
             truncated: false,
             total_size: Some(raw.len() as u64),
+            stat_size: Some(raw.len() as u64),
             mtime: None,
             is_symlink: false,
         };
@@ -1544,6 +1549,7 @@ mod tests {
             bytes: raw.to_vec(),
             truncated: true,
             total_size: Some(999),
+            stat_size: Some(999),
             mtime: None,
             is_symlink: false,
         };

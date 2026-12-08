@@ -445,7 +445,6 @@ impl PreviewState {
     }
 
     /// True when a completed listing showed the previewed file changed after it was fetched.
-    #[cfg(test)]
     pub fn is_stale(&self) -> bool {
         self.active.as_ref().is_some_and(ActivePreview::is_stale)
     }
@@ -467,7 +466,7 @@ impl PreviewState {
         let (Some(fetched), Some(row)) = (active.stamp, lookup(&active.raw_name)) else {
             return false;
         };
-        if !fetched.differs_from(&row) || active.freshness == Freshness::Stale(row) {
+        if !fetched.changed_by(&row) || active.freshness == Freshness::Stale(row) {
             return false;
         }
         active.freshness = Freshness::Stale(row);
@@ -756,7 +755,9 @@ pub fn render_preview_pane(
             cb.on_toggle_hex,
         ));
     }
-    let copy_tip = if copyable {
+    let copy_tip = if copyable && active.is_stale() {
+        "Copy the text shown, which is older than the file on the server"
+    } else if copyable {
         "Copy bounded preview text to clipboard"
     } else {
         "Copy is only available for text previews"
@@ -776,7 +777,11 @@ pub fn render_preview_pane(
             "Download",
             connected,
             false,
-            "Download this file...",
+            if active.is_stale() {
+                "Download the current version of this file (not the older text shown)..."
+            } else {
+                "Download this file..."
+            },
             p,
             cb.on_download,
         ));
@@ -1658,11 +1663,57 @@ mod tests {
     }
 
     #[test]
+    fn procfs_style_zero_stat_size_with_content_stays_current() {
+        let (mut st, dir) = (PreviewState::new(), RemotePath::from("/proc"));
+        let seq = st.begin_load(
+            dir.clone(),
+            RemotePath::from("/proc/v"),
+            b"v".to_vec(),
+            FileType::File,
+            "v".into(),
+            1,
+            1,
+        );
+        let fetch = PreviewFetch::Bytes {
+            bytes: b"hello".to_vec(),
+            truncated: false,
+            total_size: Some(5),
+            stat_size: Some(0),
+            mtime: Some(9),
+            is_symlink: false,
+        };
+        assert!(st.accept_result_stamped(
+            seq,
+            1,
+            1,
+            1,
+            1,
+            PreviewContent::Error("x".into()),
+            fetch_stamp(&fetch),
+        ));
+        assert!(!st.note_listing_row(&dir, |_| row(0, 9)));
+        assert!(!st.is_stale());
+    }
+
+    #[test]
+    fn an_older_listing_finishing_after_a_reload_does_not_mark_stale() {
+        // Reloaded content is at mtime 5 / size 20; a listing started earlier still shows 3 / 10.
+        let (mut st, dir) = stamped_state(20, 5);
+        assert!(!st.note_listing_row(&dir, |_| row(10, 3)));
+        assert!(!st.is_stale());
+        // A genuinely newer row, or the same mtime with another size, still counts.
+        assert!(st.note_listing_row(&dir, |_| row(20, 6)));
+        let (mut st, dir) = stamped_state(20, 5);
+        assert!(st.note_listing_row(&dir, |_| row(21, 5)));
+    }
+
+    #[test]
     fn fetch_stamp_skips_symlinks() {
         let f = |is_symlink| PreviewFetch::Bytes {
             bytes: vec![],
             truncated: false,
             total_size: Some(3),
+            stat_size: Some(3),
             mtime: Some(7),
             is_symlink,
         };
