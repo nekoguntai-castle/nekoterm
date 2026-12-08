@@ -2284,6 +2284,18 @@ impl SshView {
         self.auto_reconnect.is_counting_down()
     }
 
+    /// Test hook: retarget this tab as "Edit and retry" does, without starting the new attempt.
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn retarget_for_test(&mut self, user: &str, host: &str, port: u16) {
+        self.cancel_connect_for_test();
+        self.down_state.retarget(Some(&mut self.auto_reconnect));
+        self.start.retarget(&disconnect::Target {
+            host: host.into(),
+            port,
+            user: user.into(),
+        });
+    }
+
     #[cfg(all(test, not(windows)))]
     pub(crate) fn cancel_connect_for_test(&mut self) {
         self.touch_waiting = None;

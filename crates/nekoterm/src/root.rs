@@ -1233,10 +1233,10 @@ pub struct Root {
     follow_terminal: bool,
     follow_pending_writes: u32,
     follow_written_gen: Option<u64>,
-    /// The host each pane first reported, kept with the connection it was learned on
-    /// (`files_follow::Homes`; the connection is `SshView::connection_identity`).
-    follow_hosts: crate::files_follow::Homes<PaneId, crate::ssh_view::ConnectionIdentity>,
-    follow_seen: HashMap<PaneId, crate::files_follow::Seen<PaneId>>,
+    /// Per pane: the host it first reported and the last look acted on, both kept with the
+    /// connection they were learned on (`files_follow::Followed`; the connection is
+    /// `SshView::connection_identity`).
+    follow: crate::files_follow::Followed<PaneId, crate::ssh_view::ConnectionIdentity>,
     /// Where the docked Server view was for each SSH terminal (`files_place`; session only).
     places: crate::files_place::Places<PaneId, files_toggle::HostKey, crate::files::Place>,
     /// The local browser of the docked Files view.
@@ -1874,8 +1874,7 @@ impl Root {
             follow_terminal: false,
             follow_pending_writes: 0,
             follow_written_gen: None,
-            follow_hosts: Default::default(),
-            follow_seen: HashMap::new(),
+            follow: Default::default(),
             places: Default::default(),
             local: None,
             left_stack: Rc::new(Cell::new(None)),
@@ -13789,11 +13788,16 @@ impl Root {
         );
     }
 
+    /// The "Save as bookmark" offer for `pane`, if one is up.
+    fn quick_offer(&self, pane: PaneId, _cx: &gpui::App) -> Option<&str> {
+        self.quick_saves.offer(pane)
+    }
+
     /// The small bar under the tab strip for the active pane's quick connect: save what was typed
     /// as a bookmark, or not now. It never takes the keyboard.
     fn quick_save_bar(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let pane = self.ws.active_pane_id()?;
-        let text = self.quick_saves.offer(pane)?.to_string();
+        let text = self.quick_offer(pane, cx)?.to_string();
         let p = self.palette;
         let (_, target) = quick_form::describe(&text);
         let label = format!(
@@ -19122,6 +19126,338 @@ mod tests {
                 // restores after an update may read them for an edited tab.
                 assert_eq!(ps.live_bookmark_id(cx), None);
                 assert_eq!(ps.live_quick_text(cx), None);
+            });
+        });
+    }
+
+    /// The SSH pane of a test: the view behind `id`.
+    #[cfg(not(windows))]
+    fn ssh_of(r: &Root, id: PaneId) -> Entity<SshView> {
+        match r.ws.pane(id).map(|ps| &ps.view) {
+            Some(Pane::Ssh(v)) => v.clone(),
+            _ => panic!("not an ssh pane"),
+        }
+    }
+
+    /// The stream pane of a test: the view behind `id`.
+    #[cfg(not(windows))]
+    fn stream_of(r: &Root, id: PaneId) -> Entity<crate::streams::StreamView> {
+        match r.ws.pane(id).map(|ps| &ps.view) {
+            Some(Pane::Stream(v)) => v.clone(),
+            _ => panic!("not a stream pane"),
+        }
+    }
+
+    /// Saving a quick connect as a bookmark does not move the session anywhere: the Follow
+    /// identity stays, so a home learned before the save is kept. "Edit and retry" changes it.
+    #[cfg(not(windows))]
+    #[gpui::test]
+    async fn saving_a_quick_connect_keeps_its_follow_identity(cx: &mut gpui::TestAppContext) {
+        let store = Store::open_in_memory().expect("mem");
+        let (root, cx) = cx.add_window_view(|w, cx| Root::new_in_memory_for_test(store, w, cx));
+        cx.update(|w, app| {
+            root.update(app, |r, cx| {
+                let id = r
+                    .open_ssh_at(
+                        test_ssh_start("alice@one.example", None),
+                        SavedSecrets::default(),
+                        Layers::default(),
+                        None,
+                        Placement::NewTab,
+                        w,
+                        cx,
+                    )
+                    .expect("ssh pane");
+                let v = ssh_of(r, id);
+                v.update(cx, |v, _| v.cancel_connect_for_test());
+                let before = v.read(cx).connection_identity();
+                v.update(cx, |v, cx| {
+                    v.adopt_bookmark(
+                        "bm-1".into(),
+                        nekoterm_store::Destination::new("one.example", 22, "alice"),
+                        cx,
+                    )
+                });
+                assert_eq!(
+                    v.read(cx).host_key(),
+                    files_toggle::HostKey::Bookmark("bm-1".into())
+                );
+                assert_eq!(
+                    v.read(cx).connection_identity(),
+                    before,
+                    "adoption is no retarget"
+                );
+                v.update(cx, |v, _| v.retarget_for_test("alice", "two.example", 22));
+                assert_ne!(
+                    v.read(cx).connection_identity(),
+                    before,
+                    "Edit and retry is one"
+                );
+            });
+        });
+    }
+
+    /// A quick tab sent elsewhere by "Edit and retry" is not offered to save its old address.
+    #[cfg(not(windows))]
+    #[gpui::test]
+    async fn an_edited_quick_tab_is_not_offered_to_save_its_old_address(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = Store::open_in_memory().expect("mem");
+        let (root, cx) = cx.add_window_view(|w, cx| Root::new_in_memory_for_test(store, w, cx));
+        let id = cx.update(|w, app| {
+            root.update(app, |r, cx| {
+                let id = r
+                    .open_ssh_at(
+                        test_ssh_start("alice@one.example", None),
+                        SavedSecrets::default(),
+                        Layers::default(),
+                        None,
+                        Placement::NewTab,
+                        w,
+                        cx,
+                    )
+                    .expect("ssh pane");
+                if let Some(ps) = r.ws.pane_mut(id) {
+                    ps.quick_text = Some("alice@one.example".into());
+                }
+                assert!(r.quick_saves.track(id, "alice@one.example", false));
+                ssh_of(r, id).update(cx, |v, _| v.retarget_for_test("alice", "two.example", 22));
+                r.quick_established(id, cx);
+                id
+            })
+        });
+        cx.run_until_parked();
+        root.read_with(cx, |r, app| {
+            assert_eq!(r.quick_offer(id, app), None, "no offer for the old address");
+        });
+    }
+
+    /// The bookmark saved from a quick tab's old address does not become the edited tab's: no
+    /// colour or profile from it (the view refuses it too).
+    #[cfg(not(windows))]
+    #[gpui::test]
+    async fn an_edited_quick_tab_does_not_take_the_saved_bookmark(cx: &mut gpui::TestAppContext) {
+        let store = Store::open_in_memory().expect("mem");
+        let (root, cx) = cx.add_window_view(|w, cx| Root::new_in_memory_for_test(store, w, cx));
+        let id = cx.update(|w, app| {
+            root.update(app, |r, cx| {
+                let id = r
+                    .open_ssh_at(
+                        test_ssh_start("alice@one.example", None),
+                        SavedSecrets::default(),
+                        Layers::default(),
+                        None,
+                        Placement::NewTab,
+                        w,
+                        cx,
+                    )
+                    .expect("ssh pane");
+                if let Some(ps) = r.ws.pane_mut(id) {
+                    ps.quick_text = Some("alice@one.example".into());
+                }
+                // The offer was up before the edit; the user pressed Save, then edited the tab.
+                assert!(r.quick_saves.track(id, "alice@one.example", false));
+                assert!(r.quick_saves.established(id).is_some());
+                r.quick_saves.checked(id, false);
+                assert!(r.quick_saves.accept(id, 0).is_some());
+                r.quick_saves.editing(id, Some(9_999));
+                ssh_of(r, id).update(cx, |v, _| v.retarget_for_test("alice", "two.example", 22));
+                id
+            })
+        });
+        let profile = cx.update(|_, app| {
+            let svc = crate::app::services(app).expect("services");
+            let profile = svc
+                .store()
+                .create_profile("p", Default::default())
+                .expect("profile");
+            let mut b = nekoterm_store::Bookmark::ssh("one", "one.example", "alice");
+            b.color = Some("#bookmark".into());
+            b.profile_id = Some(profile.id.clone());
+            svc.store().create_bookmark(b).expect("bookmark");
+            profile
+        });
+        cx.update(|w, app| root.update(app, |r, cx| r.quick_editor_closed(9_999, w, cx)));
+        cx.run_until_parked();
+        root.read_with(cx, |r, app| {
+            let ps = r.ws.pane(id).expect("pane");
+            assert_eq!(ps.layers.tint, None, "no colour from the saved bookmark");
+            assert_ne!(ps.layers.profile_id, Some(profile.id.clone()));
+            assert_eq!(ps.fingerprint, None);
+            assert!(matches!(
+                ssh_of(r, id).read(app).host_key(),
+                files_toggle::HostKey::Target { .. }
+            ));
+        });
+    }
+
+    /// A profile delete re-reads the bookmark of a tab; if the tab is edited before the read lands,
+    /// the bookmark's profile and colour are not applied to it.
+    #[cfg(not(windows))]
+    #[gpui::test]
+    async fn a_profile_reread_does_not_land_on_a_tab_edited_meanwhile(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use nekoterm_store::profiles::{ProfileChange, ProfileChangeKind};
+        let store = Store::open_in_memory().expect("mem");
+        let used = store
+            .create_profile("used", Default::default())
+            .expect("profile");
+        let later = store
+            .create_profile("later", Default::default())
+            .expect("profile");
+        let mut b = nekoterm_store::Bookmark::ssh("one", "one.example", "u");
+        b.color = Some("#bookmark".into());
+        b.profile_id = Some(later.id.clone());
+        let b = store.create_bookmark(b).expect("bookmark");
+        let (root, cx) = cx.add_window_view(|w, cx| Root::new_in_memory_for_test(store, w, cx));
+        let id = cx.update(|w, app| {
+            root.update(app, |r, cx| {
+                let id = r
+                    .open_stream_at(
+                        test_telnet_plan("one.example", Some(&b.id)),
+                        Placement::NewTab,
+                        w,
+                        cx,
+                    )
+                    .expect("stream pane");
+                if let Some(ps) = r.ws.pane_mut(id) {
+                    ps.layers.profile_id = Some(used.id.clone());
+                    ps.layers.set_tint(Some("#opened".into()));
+                }
+                id
+            })
+        });
+        let report = cx.update(|_, app| {
+            crate::app::services(app)
+                .expect("services")
+                .store()
+                .delete_profile(&used.id)
+                .expect("delete")
+        });
+        cx.update(|w, app| {
+            root.update(app, |r, cx| {
+                r.on_profile_change(
+                    ProfileChange {
+                        kind: ProfileChangeKind::Deleted,
+                        ids: vec![used.id.clone()],
+                        default_cleared: report.default_cleared,
+                        bookmarks_cleared: report.bookmarks_cleared,
+                    },
+                    w,
+                    cx,
+                );
+                // Edit and retry before the read comes back.
+                let v = stream_of(r, id);
+                v.update(cx, |v, cx| v.edit_target_for_test("two.example", 23, w, cx));
+            })
+        });
+        cx.run_until_parked();
+        root.read_with(cx, |r, _| {
+            let ps = r.ws.pane(id).expect("pane");
+            assert_eq!(
+                ps.layers.profile_id, None,
+                "the deleted id is gone, nothing else"
+            );
+            assert_eq!(ps.layers.tint.as_deref(), Some("#opened"));
+        });
+    }
+
+    /// A tint refresh read for a tab's bookmark does not land on the tab once it is edited.
+    #[cfg(not(windows))]
+    #[gpui::test]
+    async fn a_tint_reread_does_not_land_on_a_tab_edited_meanwhile(cx: &mut gpui::TestAppContext) {
+        let store = Store::open_in_memory().expect("mem");
+        let mut b = nekoterm_store::Bookmark::ssh("one", "one.example", "u");
+        b.color = Some("#bookmark".into());
+        let b = store.create_bookmark(b).expect("bookmark");
+        let (root, cx) = cx.add_window_view(|w, cx| Root::new_in_memory_for_test(store, w, cx));
+        let id = cx.update(|w, app| {
+            root.update(app, |r, cx| {
+                let id = r
+                    .open_stream_at(
+                        test_telnet_plan("one.example", Some(&b.id)),
+                        Placement::NewTab,
+                        w,
+                        cx,
+                    )
+                    .expect("stream pane");
+                if let Some(ps) = r.ws.pane_mut(id) {
+                    ps.layers.set_tint(Some("#opened".into()));
+                }
+                r.refresh_tints(w, cx);
+                let v = stream_of(r, id);
+                v.update(cx, |v, cx| v.edit_target_for_test("two.example", 23, w, cx));
+                id
+            })
+        });
+        cx.run_until_parked();
+        root.read_with(cx, |r, _| {
+            let ps = r.ws.pane(id).expect("pane");
+            assert_eq!(ps.layers.tint.as_deref(), Some("#opened"));
+        });
+    }
+
+    /// Opening a bookmark "into the active tab if it is dead" reuses a dead tab of that bookmark,
+    /// but not one that "Edit and retry" sent elsewhere: that one is no longer the bookmark.
+    #[cfg(not(windows))]
+    #[gpui::test]
+    async fn a_dead_edited_tab_is_not_reused_for_its_old_bookmark(cx: &mut gpui::TestAppContext) {
+        let store = Store::open_in_memory().expect("mem");
+        let (root, cx) = cx.add_window_view(|w, cx| Root::new_in_memory_for_test(store, w, cx));
+        cx.update(|w, app| {
+            root.update(app, |r, cx| {
+                // A dead tab of bm-a, not edited: reused.
+                let a = r
+                    .open_stream_at(
+                        test_telnet_plan("one.example", Some("bm-a")),
+                        Placement::NewTab,
+                        w,
+                        cx,
+                    )
+                    .expect("stream pane");
+                stream_of(r, a).update(cx, |v, _| v.end_for_test());
+                let n = r.ws.panes().count();
+                r.on_prepared(
+                    "bm-a".into(),
+                    Dest::ActiveIfDead,
+                    None,
+                    false,
+                    Prepared::Stream(Box::new(test_telnet_plan("one.example", Some("bm-a")))),
+                    w,
+                    cx,
+                );
+                assert_eq!(r.ws.panes().count(), n, "the dead tab was reused");
+                assert_eq!(r.ws.active_pane_id(), Some(a));
+
+                // A dead tab of bm-b that was edited to another host: a new tab opens.
+                let b = r
+                    .open_stream_at(
+                        test_telnet_plan("three.example", Some("bm-b")),
+                        Placement::NewTab,
+                        w,
+                        cx,
+                    )
+                    .expect("stream pane");
+                let v = stream_of(r, b);
+                v.update(cx, |v, cx| {
+                    v.edit_target_for_test("four.example", 23, w, cx)
+                });
+                v.update(cx, |v, _| v.end_for_test());
+                assert_eq!(r.ws.active_pane_id(), Some(b));
+                let n = r.ws.panes().count();
+                r.on_prepared(
+                    "bm-b".into(),
+                    Dest::ActiveIfDead,
+                    None,
+                    false,
+                    Prepared::Stream(Box::new(test_telnet_plan("three.example", Some("bm-b")))),
+                    w,
+                    cx,
+                );
+                assert_eq!(r.ws.panes().count(), n + 1, "a new tab, not the edited one");
+                assert_ne!(r.ws.active_pane_id(), Some(b));
             });
         });
     }
