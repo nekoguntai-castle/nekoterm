@@ -751,6 +751,22 @@ pub fn new_bookmark_place<'a>(
     }
 }
 
+/// Does `place` still say what is there: its folder exists, under the name the menu shows (the
+/// top level always does)? A menu naming a place that does not is closed on reload, and the
+/// action drops a folder that is gone (audit 2 J8 review).
+pub fn place_still_holds<'a>(
+    place: &NewBookmarkPlace,
+    info: impl Fn(&str) -> Option<&'a NodeInfo>,
+) -> bool {
+    match place.group_id.as_deref() {
+        None => true,
+        Some(g) => matches!(
+            info(g),
+            Some(NodeInfo::Group { name, .. }) if Some(name) == place.group_name.as_ref()
+        ),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Dragged {
     Bookmark(String),
@@ -1179,6 +1195,14 @@ impl Sidebar {
                             ssh_hosts,
                         });
                         this.rebuild(cx);
+                        // An open "+" menu naming a folder that is gone or renamed is closed:
+                        // its label and its action must still agree with the folders there are.
+                        if let Some((_, MenuTarget::Add(place), _)) = &this.menu
+                            && !place_still_holds(place, |k| this.info(k))
+                        {
+                            this.menu = None;
+                            cx.notify();
+                        }
                         this.schedule_recent_tick(cx);
                         if !this.query.is_empty() {
                             this.run_search(cx);
@@ -1828,8 +1852,12 @@ impl Sidebar {
     }
 
     fn new_bookmark_in(&mut self, place: NewBookmarkPlace, cx: &mut Context<Self>) {
+        // A folder deleted since the place was fixed is not offered to the editor.
+        let group_id = place
+            .group_id
+            .filter(|g| matches!(self.info(g), Some(NodeInfo::Group { .. })));
         cx.emit(AppRequest::Open(DialogKind::Editor(EditTarget::New {
-            group_id: place.group_id,
+            group_id,
             prefill: None,
         })));
     }
@@ -5169,6 +5197,87 @@ mod tests {
                 "redundant sb-sort-mode button should be removed"
             );
         }
+    }
+
+    /// Audit 2 J8 review: the "+" menu names the folder it fixed when it opened. When that
+    /// folder is deleted (or renamed) while the menu is open (sync, another window, an import),
+    /// the reload closes the menu, so no label names a folder that is not there; and a place
+    /// whose folder is gone makes a bookmark at the top level, never in a deleted folder.
+    #[cfg(all(test, not(windows)))]
+    #[gpui::test]
+    fn gpui_sidebar_plus_menu_does_not_outlive_its_folder(cx: &mut gpui::TestAppContext) {
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let prod = store.create_group("Prod", None).unwrap();
+        let services = crate::app::Services::new(store.clone());
+        let themes = Arc::new(nekoterm_store::theme::builtin_themes());
+        let palette = Palette::from_theme(&themes[0]);
+        cx.update(|cx| {
+            cx.set_global(services);
+            cx.set_global(crate::app::SettingsGlobal(Arc::new(
+                nekoterm_store::settings::AppSettings::default(),
+            )));
+            cx.set_global(crate::app::ThemesGlobal(themes));
+            cx.set_global(palette);
+            cx.set_global(crate::app::ProfilesGlobal(Arc::new(Vec::new())));
+            cx.set_global(crate::app::KeymapGlobal(Default::default()));
+        });
+        let (sb, vcx): (Entity<Sidebar>, &mut gpui::VisualTestContext) =
+            cx.add_window_view(Sidebar::new);
+        vcx.simulate_resize(gpui::size(px(260.0), px(480.0)));
+        vcx.run_until_parked();
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+        let made: std::rc::Rc<std::cell::RefCell<Vec<Option<String>>>> = Default::default();
+        let sink = made.clone();
+        vcx.update(|_, cx| {
+            cx.subscribe(&sb, move |_, ev: &AppRequest, _| {
+                if let AppRequest::Open(DialogKind::Editor(EditTarget::New { group_id, .. })) = ev {
+                    sink.borrow_mut().push(group_id.clone());
+                }
+            })
+            .detach()
+        });
+        let gid = prod.id.clone();
+        vcx.update(|w, cx| {
+            sb.update(cx, |s, cx| {
+                s.selected_key = Some(gid.clone());
+                s.open_add_menu(gpui::point(px(10.0), px(10.0)), w, cx);
+            })
+        });
+        vcx.run_until_parked();
+        let place = sb.read_with(vcx, |s, _| match &s.menu {
+            Some((_, MenuTarget::Add(p), _)) => Some(p.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            place.and_then(|p| p.group_name).as_deref(),
+            Some("Prod"),
+            "the menu names Prod"
+        );
+        // Prod is deleted elsewhere while the menu is open; the sidebar reloads.
+        store
+            .delete_group(&prod.id, nekoterm_store::model::DeleteMode::Reparent)
+            .unwrap();
+        vcx.update(|_, cx| sb.update(cx, |s, cx| s.reload(cx)));
+        vcx.run_until_parked();
+        assert!(
+            sb.read_with(vcx, |s, _| s.menu.is_none()),
+            "a menu naming a folder that is gone is closed"
+        );
+        // The action itself checks the place against the folders there are now.
+        vcx.update(|_, cx| {
+            sb.update(cx, |s, cx| {
+                s.new_bookmark_in(
+                    NewBookmarkPlace {
+                        group_id: Some(gid.clone()),
+                        group_name: Some("Prod".into()),
+                    },
+                    cx,
+                )
+            })
+        });
+        vcx.run_until_parked();
+        assert_eq!(made.borrow().as_slice(), [None], "made at the top level");
     }
 
     #[cfg(all(test, not(windows)))]
