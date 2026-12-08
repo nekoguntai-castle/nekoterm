@@ -1104,14 +1104,28 @@ mod tests {
             0o640,
             "an existing file keeps its mode"
         );
-        // New files are 0600 regardless of umask.
+        // New files are 0600 whatever the umask: the mode is asked for, not left to the umask
+        // (which a default create would show as 0644 under the usual 022). The umask is
+        // process-wide and other tests read it, so it is not changed here.
         let fresh = d.path().join("fresh");
-        // SAFETY: umask is process-wide; tests in this module do not depend on it.
-        let old = unsafe { libc::umask(0o000) };
         append(&fresh, "x", 22, &key(K1), false).expect("a");
         replace(&fresh, "x", 22, &key(K2), false).expect("r");
-        unsafe { libc::umask(old) };
-        assert_eq!(std::fs::metadata(&fresh).expect("m").mode() & 0o777, 0o600);
+        // Under a umask that already takes group and other read (077, for example) a default
+        // 0644 create also ends up 0600, so the check would prove nothing there.
+        let um = crate::platform::umask();
+        if um & 0o044 == 0o044 {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "umask {um:03o} would give a default create 0600 too; CI must run this check \
+                 under a umask that leaves group or other read (such as 022)"
+            );
+            eprintln!(
+                "skip: umask {um:03o} would give a default create 0600 too; the new-file mode \
+                 check needs a umask that leaves group or other read (such as 022)"
+            );
+        } else {
+            assert_eq!(std::fs::metadata(&fresh).expect("m").mode() & 0o777, 0o600);
+        }
         let leftovers: Vec<String> = std::fs::read_dir(d.path())
             .expect("dir")
             .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().to_string()))

@@ -1,7 +1,9 @@
 //! A keyring that the bus starts on demand (D-Bus activation), as most desktops have it. The
 //! private test bus has ONE service directory, inside the test's temp dir, whose activation file
 //! runs the FAKE service (see `tests/support/bus.rs`; the real keyring can never be started).
-//! The cases share process state (the environment, the probe outcome), so they take a lock.
+//! Each case runs in a process of its own on its own bus (`bus::in_own_process`): the bus address,
+//! the keyring's connection and the probe outcome are process-wide. They still take a lock, one
+//! case at a time, so the timing checks do not compete.
 
 #![cfg(target_os = "linux")]
 
@@ -29,10 +31,11 @@ fn auto_store() -> Store {
 #[test]
 fn an_activatable_keyring_that_starts_is_used_by_auto() {
     let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(fake) = bus::Fake::start_activatable(0.5) else {
+    if !bus::in_own_process("an_activatable_keyring_that_starts_is_used_by_auto", || {
+        bus::Fake::start_activatable(0.5)
+    }) {
         return;
-    };
-    std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &fake.address);
+    }
     keychain::set_activation_timeout_for_tests(Duration::from_secs(8));
 
     let r = Keychain::probe();
@@ -52,10 +55,12 @@ fn an_activatable_keyring_that_starts_is_used_by_auto() {
 #[test]
 fn an_activatable_keyring_that_is_too_slow_pins_nothing_until_the_vault_exists() {
     let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(fake) = bus::Fake::start_activatable(30.0) else {
+    if !bus::in_own_process(
+        "an_activatable_keyring_that_is_too_slow_pins_nothing_until_the_vault_exists",
+        || bus::Fake::start_activatable(30.0),
+    ) {
         return;
-    };
-    std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &fake.address);
+    }
     keychain::set_activation_timeout_for_tests(Duration::from_secs(2));
 
     let t = Instant::now();
@@ -97,10 +102,12 @@ fn an_activatable_keyring_that_is_too_slow_pins_nothing_until_the_vault_exists()
 #[test]
 fn a_keyring_the_bus_cannot_start_is_not_running_at_once_and_the_vault_pins_as_before() {
     let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(fake) = bus::Fake::start("none", None) else {
+    if !bus::in_own_process(
+        "a_keyring_the_bus_cannot_start_is_not_running_at_once_and_the_vault_pins_as_before",
+        || bus::Fake::start("none", None),
+    ) {
         return;
-    };
-    std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &fake.address);
+    }
     keychain::set_activation_timeout_for_tests(Duration::from_secs(10));
 
     let t = Instant::now();

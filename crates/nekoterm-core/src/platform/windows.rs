@@ -166,6 +166,11 @@ pub(super) fn hostname() -> Option<String> {
     std::env::var("COMPUTERNAME").ok()
 }
 
+/// No umask on Windows.
+pub(super) fn umask() -> u32 {
+    0
+}
+
 /// No mode bits on Windows: the file is created with the parent's inherited ACL, and callers that
 /// create a secret file then call [`restrict_file`] to replace it with the protected DACL.
 pub(super) fn private_file(opts: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
