@@ -584,6 +584,21 @@ pub fn recents_for<E>(
     Ok((fetch_quick(n)?, fetch_bookmarks(recent::LIMIT)?, true))
 }
 
+/// Write folder changes onto the set the settings hold, in one settings update.
+fn write_folder_ops(svc: &crate::app::Services, ops: &[(String, bool)]) -> Result<(), String> {
+    svc.store()
+        .update_settings(|st| {
+            let now = extra_strings(st, ui_keys::EXPANDED_GROUPS);
+            let next = crate::folder_open::apply_ops(now, ops);
+            st.extra.insert(
+                ui_keys::EXPANDED_GROUPS.to_string(),
+                serde_json::json!(next),
+            );
+        })
+        .map(|_| ())
+        .map_err(|e| describe_store_error(&e))
+}
+
 /// The open folders the settings hold (None: the key is absent, none open).
 fn stored_folders(s: &nekoterm_store::settings::AppSettings) -> Option<Vec<String>> {
     s.extra
@@ -1349,27 +1364,57 @@ impl Sidebar {
                 }
                 with_store(
                     cx,
-                    move |svc| {
-                        svc.store()
-                            .update_settings(|st| {
-                                let now = extra_strings(st, ui_keys::EXPANDED_GROUPS);
-                                let next = crate::folder_open::apply_ops(now, &ops);
-                                st.extra.insert(
-                                    ui_keys::EXPANDED_GROUPS.to_string(),
-                                    serde_json::json!(next),
-                                );
-                            })
-                            .map(|_| ())
-                    },
+                    move |svc| write_folder_ops(svc, &ops),
                     move |this: &mut Sidebar, r, cx| {
-                        let ok = matches!(r, Some(Ok(())));
-                        let read_gen = crate::window_hub::current_read_gen(cx);
-                        this.folders.landed(batch, ok, read_gen);
+                        let res = r.unwrap_or_else(|| Err("no store".to_string()));
+                        // The first read that carries the write: the one asked for now.
+                        let fresh = if res.is_ok() {
+                            crate::window_hub::reload_after_write(cx)
+                        } else {
+                            0
+                        };
+                        let failures = this.folders.landed(batch, res.is_ok(), fresh);
+                        if let Err(why) = res {
+                            eprintln!("nekoterm: could not save the open folders: {why}");
+                            if failures == crate::folder_open::WRITE_TRIES {
+                                this.toast(
+                                    cx,
+                                    ToastLevel::Warning,
+                                    format!(
+                                        "Which folders are open could not be saved: {why} It is tried again."
+                                    ),
+                                );
+                            }
+                        }
+                        // A failed write is sent again by itself (and at quit).
+                        if let Some(wait) = this.folders.retry_delay() {
+                            cx.spawn(async move |this, cx| {
+                                cx.background_executor().timer(wait).await;
+                                let _ = this.update(cx, |this, cx| this.save_expanded_later(cx));
+                            })
+                            .detach();
+                        }
                     },
                 );
             });
         })
         .detach();
+    }
+
+    /// At quit: this window's folder changes not on disk yet are written now (one settings
+    /// update, the changes applied to what the settings hold).
+    pub fn flush_folders_now(&mut self, cx: &gpui::App) {
+        let Some(svc) = crate::app::services(cx) else {
+            return;
+        };
+        self.folders_batch += 1;
+        let ops = self.folders.take_batch(self.folders_batch);
+        if ops.is_empty() {
+            return;
+        }
+        if let Err(why) = write_folder_ops(&svc, &ops) {
+            eprintln!("nekoterm: could not save the open folders at quit: {why}");
+        }
     }
 
     // ------------------------------------------------------------- helpers

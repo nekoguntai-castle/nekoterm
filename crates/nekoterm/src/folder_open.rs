@@ -18,8 +18,8 @@ enum OpState {
     Waiting,
     /// In the write numbered so.
     Writing(u64),
-    /// Written; the settings generation current when the write landed. A read that started
-    /// after it (a higher generation) carries it.
+    /// Written; the generation of the settings reload asked for after the write landed: a read
+    /// of that generation or later carries it.
     Landed(u64),
 }
 
@@ -38,7 +38,13 @@ pub struct FolderOpen {
     stored: BTreeSet<String>,
     /// This window's changes that no read taken has carried yet, oldest first.
     ops: Vec<Op>,
+    /// Writes that failed in a row (0: none failed): the changes wait and are sent again
+    /// ([`FolderOpen::retry_delay`]), and at quit.
+    failures: u8,
 }
+
+/// Writes that fail in a row before the user is told (the changes are still tried, slower).
+pub const WRITE_TRIES: u8 = 3;
 
 /// The stored set after `ops` (each a folder and whether it is open), sorted as written.
 pub fn apply_ops(stored: Vec<String>, ops: &[(String, bool)]) -> Vec<String> {
@@ -91,18 +97,34 @@ impl FolderOpen {
             .collect()
     }
 
-    /// Write `batch` landed (`ok`) when the settings generation was `read_gen`, or failed: its
-    /// changes then wait for the next save.
-    pub fn landed(&mut self, batch: u64, ok: bool, read_gen: u64) {
+    /// Write `batch` landed (`ok`; `fresh_from`: the generation of the reload asked for after
+    /// it), or failed: its changes then wait and are sent again. Returns the writes failed in a
+    /// row.
+    pub fn landed(&mut self, batch: u64, ok: bool, fresh_from: u64) -> u8 {
+        self.failures = if ok {
+            0
+        } else {
+            self.failures.saturating_add(1)
+        };
         for o in &mut self.ops {
             if o.state == OpState::Writing(batch) {
                 o.state = if ok {
-                    OpState::Landed(read_gen)
+                    OpState::Landed(fresh_from)
                 } else {
                     OpState::Waiting
                 };
             }
         }
+        self.failures
+    }
+
+    /// After a failed write: when to send the waiting changes again (2 s, then every 30 s once
+    /// the user was told). None when no write failed or nothing waits.
+    pub fn retry_delay(&self) -> Option<std::time::Duration> {
+        let waiting = self.ops.iter().any(|o| o.state == OpState::Waiting);
+        (self.failures > 0 && waiting).then(|| {
+            std::time::Duration::from_secs(if self.failures < WRITE_TRIES { 2 } else { 30 })
+        })
     }
 
     /// A settings read: `stored` is the set it holds (None: the key is absent, no folder open),
@@ -115,7 +137,7 @@ impl FolderOpen {
         self.stored = stored.unwrap_or_default().into_iter().collect();
         if let Some(g) = read_gen {
             self.ops
-                .retain(|o| !matches!(o.state, OpState::Landed(at) if g > at));
+                .retain(|o| !matches!(o.state, OpState::Landed(at) if g >= at));
         }
         self.shown() != before
     }
@@ -153,10 +175,10 @@ mod tests {
         // Both saves, one after the other, each applied to the value on disk.
         let ops = a.take_batch(1);
         disk = apply_ops(disk, &ops);
-        a.landed(1, true, 1);
+        a.landed(1, true, 2);
         let ops = b.take_batch(1);
         disk = apply_ops(disk, &ops);
-        b.landed(1, true, 1);
+        b.landed(1, true, 2);
         assert_eq!(disk, vec!["x", "y"]);
         // A read that started after both writes: both windows show both.
         assert!(a.on_read(Some(disk.clone()), Some(2)));
@@ -185,7 +207,7 @@ mod tests {
         let ops = a.take_batch(7);
         assert_eq!(ops, vec![("x".to_string(), false)]);
         assert!(!a.on_read(list(&["x"]), Some(2)), "write not landed yet");
-        a.landed(7, true, 3);
+        a.landed(7, true, 4);
         assert!(
             !a.on_read(list(&["x"]), Some(3)),
             "started before it landed"
@@ -196,6 +218,45 @@ mod tests {
         // Another window opens x again later: followed.
         assert!(a.on_read(list(&["x"]), Some(5)));
         assert_eq!(a.shown(), set(&["x"]));
+    }
+
+    /// Review finding 4: the read the window asked for after its write landed (generation 5
+    /// here) carries the write, so the change is no longer kept apart.
+    #[test]
+    fn the_read_asked_for_after_the_write_carries_it() {
+        let mut a = FolderOpen::default();
+        a.on_read(None, None);
+        a.set("x", true);
+        let _ = a.take_batch(1);
+        a.landed(1, true, 5);
+        a.on_read(list(&[]), Some(4));
+        assert_eq!(a.pending(), 1, "older than the write: kept on top");
+        a.on_read(list(&["x"]), Some(5));
+        assert_eq!(a.pending(), 0);
+        // Another window closes x later: followed.
+        assert!(a.on_read(list(&[]), Some(6)));
+        assert_eq!(a.shown(), set(&[]));
+    }
+
+    /// Review finding 7: a failed write is sent again by itself (2 s, then every 30 s after
+    /// the user was told), not only with the next toggle.
+    #[test]
+    fn a_failed_write_is_tried_again() {
+        let mut a = FolderOpen::default();
+        a.on_read(None, None);
+        a.set("x", true);
+        assert_eq!(a.retry_delay(), None, "nothing failed");
+        for n in 1..=WRITE_TRIES {
+            let _ = a.take_batch(u64::from(n));
+            assert_eq!(a.landed(u64::from(n), false, 0), n);
+            let want = if n < WRITE_TRIES { 2 } else { 30 };
+            assert_eq!(a.retry_delay(), Some(std::time::Duration::from_secs(want)));
+        }
+        assert_eq!(a.shown(), set(&["x"]), "still shown");
+        let ops = a.take_batch(9);
+        assert_eq!(ops, vec![("x".to_string(), true)]);
+        assert_eq!(a.landed(9, true, 3), 0);
+        assert_eq!(a.retry_delay(), None);
     }
 
     /// A failed write keeps its changes; they go with the next save. A later change of the same

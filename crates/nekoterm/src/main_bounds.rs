@@ -234,6 +234,13 @@ impl FittedRestore {
         })
     }
 
+    /// The record after the window was seen at `captured`: kept while the window is still at
+    /// the fitted rectangle, gone for good from its first move or resize (also when it is sized
+    /// back to the fitted rectangle later).
+    pub fn after_capture(restore: Option<Self>, captured: MainWindowBounds) -> Option<Self> {
+        restore.filter(|f| f.fitted == captured.rect)
+    }
+
     /// What to save for `captured`: the stored rectangle while the window is still at the fitted
     /// one (the maximized flag is the captured one), else `captured`. The second value is false
     /// once the person moved or resized the window, when the restore record should be dropped.

@@ -450,7 +450,9 @@ impl Root {
         self.panel_saved = saved;
         self.panel_loaded = true;
         self.panel_seen = version;
-        self.panel_base = v;
+        // What this window would send with nothing changed (its views shown for now included):
+        // only what changes from here on is sent.
+        self.panel_base = self.app_panel();
         // Read, not chosen: a narrow window is not announced.
         self.sync_widths(false, window, cx);
         self.ensure_local(window, cx);
@@ -478,12 +480,23 @@ impl Root {
     pub(crate) fn send_panel(&mut self, widths: [Option<f32>; 2], cx: &mut Context<Self>) {
         let after = self.app_panel();
         crate::window_hub::panel_change(self.panel_base, after, widths, cx);
+        // Sent: nothing of it is sent again.
+        self.panel_base = after;
         if let Some((v, version)) = crate::window_hub::panel(cx)
             && v == after
         {
-            self.panel_base = v;
             self.panel_seen = version;
         }
+    }
+
+    /// A change this window makes only for now (a view shown for a drop or a shortcut): its
+    /// effect on the memory (`f`) is this window's and is never sent; the base takes the same
+    /// change, part by part, so a later send carries only what the user chose.
+    fn for_now(&mut self, f: impl FnOnce(&mut Self)) {
+        let before = self.app_panel();
+        f(self);
+        let after = self.app_panel();
+        self.panel_base = self.panel_base.rebase(before, after);
     }
 
     /// Save the panel state: this window's change goes to the app's one value
@@ -744,9 +757,9 @@ impl Root {
             // place that gives way to the list is remembered for the Files icon.
             let before = self.panel.sides;
             self.panel.sides = self.panel.sides.put(side, mode);
-            self.view_last = self
-                .view_last
-                .moved(before, self.panel.sides, self.panel.floats);
+            self.for_now(|r| {
+                r.view_last = r.view_last.moved(before, r.panel.sides, r.panel.floats);
+            });
             self.sync_widths(true, window, cx);
             if !self.sidebar_visible {
                 self.set_sidebar_visible(true, window, cx);
@@ -958,12 +971,12 @@ impl Root {
             self.sidebar_visible,
             self.files_reveal_opened_sidebar,
         );
-        self.panel = next_panel;
         // Recorded like any other change of the sides, so Server is never remembered hidden while
-        // it is docked.
-        self.view_last = self
-            .view_last
-            .moved(before, self.panel.sides, self.panel.floats);
+        // it is docked (in this window only: it is shown for now).
+        self.for_now(|r| {
+            r.panel = next_panel;
+            r.view_last = r.view_last.moved(before, r.panel.sides, r.panel.floats);
+        });
         self.sync_widths(true, window, cx);
         self.prefer_bookmarks = prefer_bookmarks;
         if opened_sidebar != self.files_reveal_opened_sidebar {

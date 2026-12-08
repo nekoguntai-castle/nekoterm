@@ -2208,7 +2208,7 @@ impl Root {
                 {
                     return;
                 }
-                crate::window_hub::save_main_bounds_debounced(captured, cx);
+                crate::window_hub::save_main_bounds_debounced(root.window_id, captured, cx);
                 // The window's place is in the session snapshot too (J1).
                 root.schedule_session_save(cx);
             });
@@ -2489,6 +2489,10 @@ impl Root {
             if changed {
                 self.apply_settings(settings, themes, profiles, generation, window, cx);
             } else {
+                // The settings are as held: a read this window asked for after its folder write
+                // still tells it the write is on disk.
+                self.sidebar
+                    .update(cx, |s, cx| s.on_settings(&settings, generation, cx));
                 crate::mark_cache::assign_profiles(
                     &mut self.profiles,
                     &mut self.look_gen,
@@ -2500,6 +2504,11 @@ impl Root {
         if let Some(change) = profile_change {
             self.on_profile_change(change, window, cx);
         }
+    }
+
+    /// At quit: this window's folder changes not on disk yet are written now.
+    pub(crate) fn flush_folders_now(&mut self, cx: &mut Context<Self>) {
+        self.sidebar.update(cx, |s, cx| s.flush_folders_now(cx));
     }
 
     pub(crate) fn on_bookmarks_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -22271,6 +22280,84 @@ mod gpui_tests {
             assert!(r.view_on_screen(View::LocalFiles));
             assert_eq!(r.local_strip_at(), LocalStripAt::Local);
         });
+    }
+
+    /// Review finding 5 of item 14: a window showing a view only for now (Server revealed for
+    /// a drop) never puts it in the app's memory, and a send of anything else (a width drag)
+    /// never rolls back what another window changed in the memory. (A gpui test: runs on
+    /// Linux, not on Windows.)
+    #[gpui::test]
+    fn a_view_shown_for_now_never_reaches_the_apps_memory(cx: &mut TestAppContext) {
+        use crate::left_panel::{Arrange, PanelMode, Side, Sides, View};
+        let w1 = cx.add_window(|w, cx| Root::new_shell_init(w, cx, true));
+        cx.update(|app| app.set_global(Services::new(Store::open_in_memory().expect("store"))));
+        let w2 = cx.add_window(|w, cx| Root::new_shell_init(w, cx, true));
+        for w in [w1, w2] {
+            let _ = w.update(cx, |r, window, cx| {
+                r.phase = Phase::Ready;
+                r.sync_focus(window, cx);
+            });
+        }
+        cx.run_until_parked();
+        let settle = |cx: &mut TestAppContext| {
+            cx.run_until_parked();
+            cx.update(|app| crate::window_hub::reload_all(false, None, app));
+            cx.run_until_parked();
+        };
+        let app_memory = |cx: &mut TestAppContext| {
+            cx.update(|app| crate::window_hub::panel(app).expect("read").0)
+                .memory
+        };
+        let pair = PanelMode::alone(View::LocalFiles).next_to(
+            View::LocalFiles,
+            View::Files,
+            false,
+            Arrange::SideBySide,
+        );
+        let _ = w1.update(cx, |r, window, cx| {
+            r.set_sides(
+                Sides {
+                    left: Some(pair),
+                    right: None,
+                    bottom: None,
+                },
+                window,
+                cx,
+            )
+        });
+        settle(cx);
+        assert_ne!(
+            app_memory(cx).widened,
+            Default::default(),
+            "the pair widened"
+        );
+        // Window 2 shows the bookmarks for now (a bookmark shortcut).
+        let _ = w2.update(cx, |r, window, cx| r.ensure_bookmarks_visible(window, cx));
+        settle(cx);
+        let _ = w2.update(cx, |r, _, _| {
+            assert!(r.panel.sides.holds(View::Bookmarks), "{:?}", r.panel.sides);
+            assert!(!r.panel_saved.holds(View::Bookmarks));
+        });
+        // In one turn: window 1 drags the left edge (the width to give back is forgotten), and
+        // window 2, which has not followed yet, drags its right edge.
+        let _ = w1.update(cx, |r, window, cx| {
+            r.set_side_width(Side::Left, 520.0, window, cx);
+            r.save_side_widths(cx);
+        });
+        let _ = w2.update(cx, |r, window, cx| {
+            r.set_side_width(Side::Right, 300.0, window, cx);
+            r.save_side_widths(cx);
+        });
+        settle(cx);
+        let mine = w1
+            .update(cx, |r, _, _| (r.view_last, r.widened))
+            .expect("window");
+        let m = app_memory(cx);
+        assert_eq!(m.widened, mine.1, "window 1's change survives");
+        assert_eq!(
+            m.last, mine.0,
+            "window 2's view for now is not in the app's memory"
+        );
     }
 
     /// H2 (decision 1, option a): the panel layout and the Files icon's memory are one value
