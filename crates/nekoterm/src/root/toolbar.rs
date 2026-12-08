@@ -1384,7 +1384,7 @@ impl Root {
         }
     }
 
-    fn deliver_send_text(
+    pub(super) fn deliver_send_text(
         &mut self,
         text: &str,
         enter: bool,
