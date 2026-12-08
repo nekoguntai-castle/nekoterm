@@ -253,6 +253,105 @@ pub fn bookmark_for_host(host: &DiscoveredHost) -> Option<Bookmark> {
     Some(bm)
 }
 
+/// What a saved bookmark connects to, in the terms a discovered host is matched by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SavedTarget {
+    Ssh {
+        /// Lowercased host name or address.
+        host: String,
+        port: u16,
+        username: String,
+    },
+    Local {
+        program: String,
+        args: Vec<String>,
+    },
+}
+
+/// A saved bookmark reduced to its connection identity, for the dialog's "Saved as" mark.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedBookmark {
+    pub id: String,
+    pub title: String,
+    target: SavedTarget,
+}
+
+/// The connection identities of the current bookmarks (SSH and local-command ones only).
+pub fn saved_bookmarks(bookmarks: &[Bookmark]) -> Vec<SavedBookmark> {
+    bookmarks
+        .iter()
+        .filter_map(|b| {
+            let target = match &b.session {
+                Session::Ssh(s) => SavedTarget::Ssh {
+                    host: s.host.trim().to_ascii_lowercase(),
+                    port: s.port,
+                    username: s.username.trim().to_string(),
+                },
+                Session::Local(l) => SavedTarget::Local {
+                    program: l.shell.clone()?,
+                    args: l.args.clone(),
+                },
+                _ => return None,
+            };
+            Some(SavedBookmark {
+                id: b.id.clone(),
+                title: b.title.clone(),
+                target,
+            })
+        })
+        .collect()
+}
+
+/// The bookmark a discovered host is already saved as, matched by what it connects to (host and
+/// port, or the exact local command including any AWS `--profile` / `--region`), never by name
+/// or by the listing it came from. Derived on every draw from the dialog's current bookmarks.
+pub fn saved_match<'a>(
+    host: &DiscoveredHost,
+    saved: &'a [SavedBookmark],
+) -> Option<&'a SavedBookmark> {
+    saved.iter().find(|s| match (&host.connect, &s.target) {
+        (
+            HostConnect::Ssh {
+                host: h,
+                port,
+                user,
+            },
+            SavedTarget::Ssh {
+                host: sh,
+                port: sp,
+                username,
+            },
+        ) => {
+            h.trim().eq_ignore_ascii_case(sh)
+                && port == sp
+                && user
+                    .as_deref()
+                    .is_none_or(|u| username.is_empty() || u == username)
+        }
+        (
+            HostConnect::LocalPty { program, args },
+            SavedTarget::Local {
+                program: sp,
+                args: sa,
+            },
+        ) => program == sp && args == sa,
+        _ => false,
+    })
+}
+
+/// How the dialog names the AWS context a listing ran in.
+pub fn aws_context_label(ctx: &host_discovery::aws::AwsContext) -> String {
+    let profile = match &ctx.profile {
+        Some(p) => format!("profile {}", display_text(p, 64)),
+        None => "default profile".to_string(),
+    };
+    let region = match &ctx.region {
+        Some(r) => format!("region {}", display_text(r, 64)),
+        None => "region from the AWS config".to_string(),
+    };
+    format!("{profile}, {region}")
+}
+
 pub struct HostDiscoveryDialog {
     filter: Entity<TextField>,
     source_filter: SourceFilter,
@@ -261,6 +360,11 @@ pub struct HostDiscoveryDialog {
     refresh_gen: u64,
     in_flight: crate::ui::in_flight::InFlight,
     snapshot: Option<DiscoverySnapshot>,
+    /// The current bookmarks' connection identities, the only input of the "Saved as" mark.
+    /// Written only by [`Self::reload_saved`] (on open and on every bookmarks change), never
+    /// by a discovery refresh.
+    saved: Vec<SavedBookmark>,
+    saved_gen: u64,
     scroll: ScrollHandle,
     focus: FocusHandle,
     _sub: Subscription,
@@ -294,12 +398,39 @@ impl HostDiscoveryDialog {
             refresh_gen: 0,
             in_flight: Default::default(),
             snapshot: None,
+            saved: Vec::new(),
+            saved_gen: 0,
             scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             _sub: sub,
         };
         d.refresh(cx);
+        d.reload_saved(cx);
         d
+    }
+
+    /// Reload the bookmarks the "Saved as" mark is derived from. Root calls it on every
+    /// bookmarks change; a slower earlier load never overwrites a newer one.
+    pub fn reload_saved(&mut self, cx: &mut Context<Self>) {
+        self.saved_gen = self.saved_gen.wrapping_add(1);
+        let generation = self.saved_gen;
+        crate::app::with_store(
+            cx,
+            |svc| svc.store().list_bookmarks().ok(),
+            move |this, list, cx| {
+                if let Some(Some(list)) = list {
+                    this.apply_saved(generation, &list, cx);
+                }
+            },
+        );
+    }
+
+    fn apply_saved(&mut self, generation: u64, bookmarks: &[Bookmark], cx: &mut Context<Self>) {
+        if self.saved_gen != generation {
+            return;
+        }
+        self.saved = saved_bookmarks(bookmarks);
+        cx.notify();
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -520,10 +651,15 @@ impl Render for HostDiscoveryDialog {
                     let (summary, color, show_settings) = match status {
                         SourceStatus::Ok => (
                             format!(
-                                "{}: {} {}",
+                                "{}: {} {}{}",
                                 source.label(),
                                 count,
-                                if count == 1 { "host" } else { "hosts" }
+                                if count == 1 { "host" } else { "hosts" },
+                                match (&snap.aws, source) {
+                                    (Some(ctx), HostSource::AwsEc2 | HostSource::AwsSsm) =>
+                                        format!(" ({})", aws_context_label(ctx)),
+                                    _ => String::new(),
+                                }
                             ),
                             p.text_dim,
                             false,
@@ -666,9 +802,20 @@ impl Render for HostDiscoveryDialog {
                                 .child(tags),
                         );
                     }
+                    let saved_as = saved_match(host, &self.saved);
+                    if let Some(saved) = saved_as {
+                        info_col = info_col.child(
+                            div()
+                                .id(("hd-saved-as", i))
+                                .truncate()
+                                .text_size(px(11.0))
+                                .text_color(hsla(p.ok))
+                                .child(format!("Saved as {}", display_text(&saved.title, 64))),
+                        );
+                    }
 
                     let mut actions = div().flex().flex_row().items_center().gap(px(6.0));
-                    if services_ready {
+                    if services_ready && saved_as.is_none() {
                         actions = actions.child(button(
                             ElementId::Name(format!("hd-save-{i}").into()),
                             "Save",
@@ -926,6 +1073,70 @@ mod tests {
     }
 
     #[test]
+    fn saved_mark_follows_the_current_bookmarks_by_connection_identity() {
+        let hosts = sample_hosts();
+        let (web, ssm) = (&hosts[0], &hosts[2]);
+        assert!(saved_match(web, &saved_bookmarks(&[])).is_none());
+
+        // Saved under another title, host in another case, with a username: still the same host.
+        let mut bm = Bookmark::new(
+            "My web",
+            Session::Ssh(SshSession {
+                host: "WEB-01.tailnet.ts.net".into(),
+                port: 22,
+                username: "deploy".into(),
+                ..Default::default()
+            }),
+        );
+        let saved = saved_bookmarks(std::slice::from_ref(&bm));
+        assert_eq!(
+            saved_match(web, &saved).map(|s| s.title.as_str()),
+            Some("My web")
+        );
+
+        // The bookmarks change (renamed, then moved to another port): the mark follows them.
+        bm.title = "Web (renamed)".into();
+        let saved = saved_bookmarks(std::slice::from_ref(&bm));
+        assert_eq!(
+            saved_match(web, &saved).map(|s| s.title.as_str()),
+            Some("Web (renamed)")
+        );
+        if let Session::Ssh(s) = &mut bm.session {
+            s.port = 2222;
+        }
+        bm.title = "web-01".into(); // same name as the discovered host, other target
+        assert!(saved_match(web, &saved_bookmarks(std::slice::from_ref(&bm))).is_none());
+
+        // SSM: the saved command must be the same, AWS profile and region included.
+        let ssm_bm = bookmark_for_host(ssm).expect("ssm bookmark");
+        assert!(saved_match(ssm, &saved_bookmarks(std::slice::from_ref(&ssm_bm))).is_some());
+        let mut other_account = ssm_bm.clone();
+        if let Session::Local(l) = &mut other_account.session {
+            l.args
+                .extend(["--profile".to_string(), "other".to_string()]);
+        }
+        assert!(saved_match(ssm, &saved_bookmarks(&[other_account])).is_none());
+        // An SSH bookmark never matches a local command and the other way round.
+        assert!(saved_match(web, &saved_bookmarks(&[ssm_bm])).is_none());
+    }
+
+    #[test]
+    fn aws_context_label_names_the_profile_and_region_used() {
+        use nekoterm_core::host_discovery::aws::AwsContext;
+        assert_eq!(
+            aws_context_label(&AwsContext {
+                profile: Some("team-a".into()),
+                region: Some("eu-west-1".into()),
+            }),
+            "profile team-a, region eu-west-1"
+        );
+        assert_eq!(
+            aws_context_label(&AwsContext::default()),
+            "default profile, region from the AWS config"
+        );
+    }
+
+    #[test]
     fn config_from_settings_reads_defaults_and_overrides() {
         let mut s = AppSettings::default();
         let def = config_from_settings(&s);
@@ -1014,6 +1225,7 @@ mod ui_tests {
                 DiscoverySnapshot {
                     statuses: vec![],
                     hosts: vec![host.clone()],
+                    aws: None,
                 },
                 cx,
             );
@@ -1025,6 +1237,37 @@ mod ui_tests {
         cx.run_until_parked();
         assert_eq!(connects.get(), 1);
         assert_eq!(closes.get(), 1);
+    }
+
+    #[gpui::test]
+    fn saved_marks_take_the_newest_bookmark_load_only(cx: &mut TestAppContext) {
+        let (dialog, cx): (_, &mut VisualTestContext) =
+            cx.add_window_view(HostDiscoveryDialog::new);
+        let bm = |port: u16| {
+            Bookmark::new(
+                "box",
+                Session::Ssh(SshSession {
+                    host: "100.64.0.5".into(),
+                    port,
+                    ..Default::default()
+                }),
+            )
+        };
+        dialog.update(cx, |d, cx| {
+            d.reload_saved(cx);
+            let stale = d.saved_gen.wrapping_sub(1);
+            let current = d.saved_gen;
+            d.apply_saved(current, &[bm(22)], cx);
+            assert_eq!(d.saved.len(), 1);
+            // An older load finishing late must not bring back what it saw.
+            d.apply_saved(stale, &[], cx);
+            assert_eq!(d.saved.len(), 1, "stale bookmark load must be discarded");
+            d.apply_saved(current, &[bm(2222)], cx);
+            assert!(matches!(
+                d.saved[0].target,
+                SavedTarget::Ssh { port: 2222, .. }
+            ));
+        });
     }
 
     #[gpui::test]
@@ -1192,6 +1435,7 @@ mod ui_tests {
                             },
                         })
                         .collect(),
+                    aws: None,
                 });
                 d
             });
