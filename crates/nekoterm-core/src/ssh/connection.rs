@@ -305,6 +305,7 @@ impl SshConnection {
                 net_timeout: timeout,
                 hop,
                 legacy: opts.legacy_algorithms,
+                loss: loss_rx.clone(),
             };
             auth::authenticate(&mut handle, &ctx).await.map_err(wrap)?;
             if is_last {

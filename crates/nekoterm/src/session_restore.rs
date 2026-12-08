@@ -13,6 +13,7 @@
 //!   ignored cleanly without breaking startup.
 
 use crate::layouts_ui::StartupRestoreMode;
+use crate::pane_origin::RestoreTarget;
 use crate::ui::panes::{Axis, Layout, PaneId};
 use crate::update::restore::{TabKind, TabRecord};
 use nekoterm_core::update::text;
@@ -55,6 +56,17 @@ pub enum RestoredPaneKind {
         #[serde(default)]
         label: String,
     },
+    /// A container shell, discovered host or listed shell, as structured names and ids. It comes
+    /// back as a placeholder whose Reconnect rebuilds it through the usual validators.
+    Target {
+        target: RestoreTarget,
+        #[serde(default)]
+        label: String,
+    },
+    /// A pane type this build does not know (a file from a newer build): that pane is left out
+    /// instead of the whole file being ignored.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -109,9 +121,21 @@ pub enum SessionLeafSource {
     Private,
     Files,
     WhatsNew,
-    Local { cwd: Option<String> },
-    Bookmark { id: String, label: String },
-    Quick { text: String, label: String },
+    Local {
+        cwd: Option<String>,
+    },
+    Bookmark {
+        id: String,
+        label: String,
+    },
+    Quick {
+        text: String,
+        label: String,
+    },
+    Target {
+        target: RestoreTarget,
+        label: String,
+    },
     Reconnect(TabRecord),
 }
 
@@ -150,6 +174,7 @@ fn clean_pane_kind(kind: RestoredPaneKind) -> Option<RestoredPaneKind> {
                 label: text::title(&label, TITLE_MAX),
             })
         }
+        RestoredPaneKind::Unknown => None,
         RestoredPaneKind::Quick { text: q, label } => {
             let text = clean_quick_text(&q)?;
             Some(RestoredPaneKind::Quick {
@@ -157,6 +182,10 @@ fn clean_pane_kind(kind: RestoredPaneKind) -> Option<RestoredPaneKind> {
                 label: text::title(&label, TITLE_MAX),
             })
         }
+        RestoredPaneKind::Target { target, label } => Some(RestoredPaneKind::Target {
+            target,
+            label: text::title(&label, TITLE_MAX),
+        }),
     }
 }
 
@@ -240,6 +269,7 @@ fn first_kept_pane_title(node: &RestoredNode) -> String {
                     label.clone()
                 }
             }
+            RestoredPaneKind::Unknown => "Local".to_string(),
             RestoredPaneKind::Quick { label, text } => {
                 if !label.trim().is_empty() {
                     label.clone()
@@ -247,6 +277,13 @@ fn first_kept_pane_title(node: &RestoredNode) -> String {
                     text.clone()
                 } else {
                     "Quick connect".to_string()
+                }
+            }
+            RestoredPaneKind::Target { label, .. } => {
+                if label.trim().is_empty() {
+                    "Restored session".to_string()
+                } else {
+                    label.clone()
                 }
             }
         },
@@ -294,6 +331,12 @@ pub fn capture_tab(
                         label: text::title(&label, TITLE_MAX),
                     })
                 }),
+                SessionLeafSource::Target { target, label } => {
+                    Some(RestoredNode::Leaf(RestoredPaneKind::Target {
+                        target,
+                        label: text::title(&label, TITLE_MAX),
+                    }))
+                }
                 SessionLeafSource::Reconnect(rec) => match rec.kind {
                     TabKind::Local => {
                         Some(RestoredNode::Leaf(RestoredPaneKind::Local { cwd: None }))
@@ -304,6 +347,13 @@ pub fn capture_tab(
                             label: text::title(&rec.title, TITLE_MAX),
                         })
                     }),
+                    TabKind::Unknown => None,
+                    TabKind::Target { target } => {
+                        Some(RestoredNode::Leaf(RestoredPaneKind::Target {
+                            target,
+                            label: text::title(&rec.title, TITLE_MAX),
+                        }))
+                    }
                     TabKind::Quick { text: q } => clean_quick_text(&q).map(|text| {
                         RestoredNode::Leaf(RestoredPaneKind::Quick {
                             text,
@@ -1043,6 +1093,69 @@ mod tests {
         // One window writes no `more_windows` key (older builds read it unchanged).
         let one = SessionSnapshot::build_windows(vec![win(&["a"], 0)]).to_bytes();
         assert!(!String::from_utf8(one).unwrap().contains("more_windows"));
+    }
+
+    #[test]
+    fn an_old_format_session_file_still_loads() {
+        let old = br#"{"format":1,"active":1,"tabs":[
+            {"title":"a","tree":{"node":"leaf","type":"local","cwd":"/tmp"}},
+            {"title":"b","tree":{"node":"leaf","type":"bookmark","id":"bm-1","label":"db"}},
+            {"title":"c","tree":{"node":"leaf","type":"quick","text":"user@host"}}]}"#;
+        let snap = parse(old).expect("old file parses");
+        assert_eq!(snap.tabs.len(), 3);
+        assert_eq!(snap.active, 1);
+    }
+
+    #[test]
+    fn a_target_kind_from_a_newer_build_does_not_fail_the_file() {
+        let newer = br#"{"format":1,"active":0,"tabs":[
+            {"title":"a","tree":{"node":"leaf","type":"local","cwd":"/tmp"}},
+            {"title":"b","tree":{"node":"leaf","type":"target","label":"x","target":{"kind":"podman","name":"web"}}}]}"#;
+        let snap = parse(newer).expect("the file still loads");
+        assert_eq!(snap.tabs.len(), 2);
+        assert_eq!(
+            snap.tabs[1].tree,
+            RestoredNode::Leaf(RestoredPaneKind::Target {
+                target: RestoreTarget::Unknown,
+                label: "x".into()
+            })
+        );
+    }
+
+    #[test]
+    fn a_pane_type_from_a_newer_build_is_left_out_not_the_whole_file() {
+        let newer = br#"{"format":1,"active":0,"tabs":[
+            {"title":"a","tree":{"node":"leaf","type":"local","cwd":"/tmp"}},
+            {"title":"b","tree":{"node":"leaf","type":"hologram","what":1}}]}"#;
+        let snap = parse(newer).expect("the file still loads");
+        assert_eq!(snap.tabs.len(), 1);
+        assert_eq!(snap.tabs[0].title, "a");
+    }
+
+    #[test]
+    fn a_target_pane_round_trips_as_a_target() {
+        let tree = capture_tab(&Layout::Leaf(PaneId::alloc()), "t", None, &|_| {
+            SessionLeafSource::Target {
+                target: RestoreTarget::Docker {
+                    name: "web".into(),
+                    shell: "/bin/sh".into(),
+                },
+                label: "docker: web".into(),
+            }
+        })
+        .expect("kept");
+        let snap = SessionSnapshot::build(vec![tree], 0);
+        let back = parse(&snap.to_bytes()).expect("parses");
+        assert_eq!(
+            back.tabs[0].tree,
+            RestoredNode::Leaf(RestoredPaneKind::Target {
+                target: RestoreTarget::Docker {
+                    name: "web".into(),
+                    shell: "/bin/sh".into(),
+                },
+                label: "docker: web".into()
+            })
+        );
     }
 
     #[test]
