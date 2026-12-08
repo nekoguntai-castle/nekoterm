@@ -224,8 +224,8 @@ fn explorer_arg(dir: &Path) -> std::io::Result<String> {
 fn file_manager_command(dir: &Path) -> std::io::Result<std::process::Command> {
     use std::os::windows::process::CommandExt;
     let arg = explorer_arg(dir)?;
-    let mut cmd = std::process::Command::new("explorer");
-    cmd.raw_arg(arg).env_remove(crate::spec::AI_API_KEY_ENV);
+    let mut cmd = crate::platform::child_command("explorer");
+    cmd.raw_arg(arg);
     Ok(cmd)
 }
 
@@ -240,8 +240,8 @@ pub(super) fn open_in_file_manager(dir: &Path) -> std::io::Result<()> {
 
 /// Open a local file strictly in Notepad (never ShellExecute / Explorer).
 fn editor_command(path: &Path) -> std::process::Command {
-    let mut cmd = std::process::Command::new("notepad.exe");
-    cmd.arg(path).env_remove(crate::spec::AI_API_KEY_ENV);
+    let mut cmd = crate::platform::child_command("notepad.exe");
+    cmd.arg(path);
     cmd
 }
 
@@ -366,7 +366,7 @@ pub(super) fn shell_command(line: &str) -> Result<tokio::process::Command, Strin
     let comspec = std::env::var_os("ComSpec")
         .filter(|c| !c.is_empty())
         .unwrap_or_else(|| "cmd.exe".into());
-    let mut c = tokio::process::Command::new(comspec);
+    let mut c = tokio::process::Command::from(crate::platform::child_command(comspec));
     c.raw_arg(raw);
     // Do not flash a console window for the helper.
     c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
