@@ -579,7 +579,7 @@ mod tests {
                 bytes: data.clone(),
                 truncated: false,
                 total_size: Some(data.len() as u64),
-                stat_size: Some(data.len() as u64),
+                stat_size: Some(0),
                 mtime: Some(1_700_000_000),
                 is_symlink: false,
             }
