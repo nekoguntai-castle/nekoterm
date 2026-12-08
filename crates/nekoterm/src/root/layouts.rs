@@ -869,9 +869,11 @@ impl Root {
             }
             tabs.push(restored);
         }
+        // Its place is added by the hub, which keeps every window's (`window_hub::session_place`).
         Some(SessionWindow {
             active: active_out,
             tabs,
+            bounds: None,
         })
     }
 

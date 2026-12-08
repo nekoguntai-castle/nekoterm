@@ -5,7 +5,10 @@ use crate::view_window::{Rect, rect_of};
 use crate::window_hub::{MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH};
 use gpui::{Bounds, Window, WindowBounds, point, px, size};
 
-/// Settings key (in `AppSettings::extra`, machine-local and page-less).
+/// Settings key (in `AppSettings::extra`, machine-local and page-less). One app-wide value that
+/// means only "where a brand-new first window opens" (the active window's place at quit). The
+/// windows of a restored session open at their own places, kept in the session snapshot
+/// (`session_restore::SessionWindow::bounds`).
 pub const KEY: &str = "ui.main_window_bounds";
 
 /// Maximum accepted width or height in logical pixels.
@@ -229,6 +232,13 @@ impl FittedRestore {
             stored: opening.stored,
             fitted: opening.bounds.rect,
         })
+    }
+
+    /// The record after the window was seen at `captured`: kept while the window is still at
+    /// the fitted rectangle, gone for good from its first move or resize (also when it is sized
+    /// back to the fitted rectangle later).
+    pub fn after_capture(restore: Option<Self>, captured: MainWindowBounds) -> Option<Self> {
+        restore.filter(|f| f.fitted == captured.rect)
     }
 
     /// What to save for `captured`: the stored rectangle while the window is still at the fitted
