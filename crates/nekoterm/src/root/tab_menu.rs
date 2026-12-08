@@ -481,7 +481,7 @@ impl Root {
         window: &Window,
         cx: &gpui::App,
     ) -> bool {
-        if src == dst || self.is_tmux_pane(src) || self.is_tmux_pane(dst) {
+        if src == dst || self.tmux_refuses_move(&[src, dst], &[]) {
             return false;
         }
         match zone {
@@ -508,8 +508,7 @@ impl Root {
         self.snap_preview = None;
         if self.focus_state(window, cx).blocks_content()
             || !self.modals.is_empty()
-            || self.is_tmux_pane(pane)
-            || self.is_tmux_tab(tab_id)
+            || self.tmux_refuses_move(&[pane], &[tab_id])
         {
             cx.notify();
             return;
@@ -531,7 +530,7 @@ impl Root {
         self.snap_preview = None;
         if self.focus_state(window, cx).blocks_content()
             || !self.modals.is_empty()
-            || self.is_tmux_pane(pane)
+            || self.tmux_refuses_move(&[pane], &[])
         {
             cx.notify();
             return;
@@ -555,8 +554,7 @@ impl Root {
         };
         if self.focus_state(window, cx).blocks_content()
             || !self.modals.is_empty()
-            || self.is_tmux_pane(src)
-            || self.is_tmux_pane(dst)
+            || self.tmux_refuses_move(&[src, dst], &[])
         {
             cx.notify();
             return;
@@ -627,11 +625,11 @@ impl Root {
         window: &Window,
         cx: &gpui::App,
     ) -> bool {
-        if self.is_tmux_pane(pane) {
+        if self.tmux_refuses_move(&[pane], &[]) {
             return false;
         }
         if drag.source_window == window.window_handle().window_id() {
-            if self.is_tmux_tab(drag.tab_id) {
+            if self.tmux_refuses_move(&[], &[drag.tab_id]) {
                 return false;
             }
             let heads = self.dock_headers(cx);
@@ -670,7 +668,7 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.is_tmux_tab(id) || self.is_tmux_pane(pane) {
+        if self.tmux_refuses_move(&[pane], &[id]) {
             return false;
         }
         let area = self.tile_box(window);
@@ -810,12 +808,12 @@ impl Root {
         let can_duplicate = match &ps.view {
             Pane::Local(_) => true,
             Pane::Ssh(v) if v.read(cx).is_files_pane() => {
-                !ps.private && !ps.is_edited(cx) && ps.bookmark_id.is_some()
+                !ps.private && !ps.is_edited(cx) && ps.live_bookmark_id(cx).is_some()
             }
             Pane::Ssh(_) | Pane::Stream(_) => {
                 !ps.private
                     && !ps.is_edited(cx)
-                    && (ps.bookmark_id.is_some() || ps.quick_text.is_some())
+                    && (ps.live_bookmark_id(cx).is_some() || ps.quick_text.is_some())
             }
             Pane::RemoteDesktop(_) | Pane::Notice(_) => false,
         };
@@ -1253,7 +1251,7 @@ impl Root {
         let Some(ps) = self.ws.pane(t.active) else {
             return;
         };
-        let bookmark_id = ps.bookmark_id.clone();
+        let bookmark_id = ps.live_bookmark_id(cx).map(str::to_string);
         let quick_text = ps.quick_text.clone();
         let private = ps.private;
         let edited = ps.is_edited(cx);

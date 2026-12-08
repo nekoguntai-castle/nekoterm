@@ -22,10 +22,18 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RestoreTarget {
-    /// `docker exec` into a container, by name.
-    Docker { name: String, shell: String },
-    /// `kubectl exec` into a pod (and container).
+    /// `docker exec` into a container, by name. `context`: the docker context it was listed
+    /// under (absent in files from before contexts were recorded: then it is said to be unknown).
+    Docker {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<String>,
+        name: String,
+        shell: String,
+    },
+    /// `kubectl exec` into a pod (and container), under `context` (absent in older files).
     Kubernetes {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<String>,
         namespace: String,
         pod: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -93,23 +101,12 @@ impl RestoreTarget {
     /// What a restored placeholder says it names, written from the target itself (never from a
     /// label in a file): the tool, the name and everything that picks the session.
     pub fn describe(&self) -> String {
+        if let Some(a) = self.attach_target() {
+            // The same text the attach target gives everywhere (context, container, shell).
+            return a.describe();
+        }
         match self {
-            RestoreTarget::Docker { name, shell } => {
-                format!("docker container {name}, shell {shell}")
-            }
-            RestoreTarget::Kubernetes {
-                namespace,
-                pod,
-                container,
-                shell,
-            } => {
-                let c = container
-                    .as_deref()
-                    .map(|c| format!(", container {c}"))
-                    .unwrap_or_default();
-                // The kubectl context is not pinned: the current one applies.
-                format!("kubectl pod {namespace}/{pod}{c}, shell {shell}, current kubectl context")
-            }
+            RestoreTarget::Docker { .. } | RestoreTarget::Kubernetes { .. } => String::new(),
             RestoreTarget::Wsl { name } => format!("WSL distribution {name}"),
             RestoreTarget::Multipass { name } => format!("Multipass instance {name}"),
             RestoreTarget::Lima { name } => format!("Lima instance {name}"),
@@ -135,9 +132,13 @@ impl RestoreTarget {
 
     /// The host a session log and its file name carry, from the target.
     pub fn log_host(&self) -> String {
+        if let Some(a) = self.attach_target() {
+            // Written from the whole attach target (context and container included), like the
+            // title and the description.
+            return a.log_host();
+        }
         match self {
-            RestoreTarget::Docker { name, .. } => format!("docker:{name}"),
-            RestoreTarget::Kubernetes { namespace, pod, .. } => format!("k8s:{namespace}/{pod}"),
+            RestoreTarget::Docker { .. } | RestoreTarget::Kubernetes { .. } => String::new(),
             RestoreTarget::Wsl { name } => format!("wsl:{name}"),
             RestoreTarget::Multipass { name } => format!("multipass:{name}"),
             RestoreTarget::Lima { name } => format!("lima:{name}"),
@@ -146,24 +147,28 @@ impl RestoreTarget {
         }
     }
 
-    /// The target a live container attach had. A Docker container is kept by name (a short id
-    /// is not stable across a recreated container); the id stands in only when it has no name.
+    /// The target a live container attach had: exactly the attach target, field for field
+    /// (context, name, namespace, container, shell), so [`RestoreTarget::attach_target`] gives
+    /// it back unchanged.
     pub fn from_attach(t: &AttachTarget) -> RestoreTarget {
         match t {
-            AttachTarget::Docker { id, name, shell } => RestoreTarget::Docker {
-                name: if name.is_empty() {
-                    id.clone()
-                } else {
-                    name.clone()
-                },
+            AttachTarget::Docker {
+                context,
+                name,
+                shell,
+            } => RestoreTarget::Docker {
+                context: context.clone(),
+                name: name.clone(),
                 shell: shell.clone(),
             },
             AttachTarget::Kubernetes {
+                context,
                 namespace,
                 pod,
                 container,
                 shell,
             } => RestoreTarget::Kubernetes {
+                context: context.clone(),
                 namespace: namespace.clone(),
                 pod: pod.clone(),
                 container: container.clone(),
@@ -175,17 +180,23 @@ impl RestoreTarget {
     /// The attach target for a container target (`containers::attach_spawn_spec` validates it).
     pub fn attach_target(&self) -> Option<AttachTarget> {
         match self {
-            RestoreTarget::Docker { name, shell } => Some(AttachTarget::Docker {
-                id: name.clone(),
+            RestoreTarget::Docker {
+                context,
+                name,
+                shell,
+            } => Some(AttachTarget::Docker {
+                context: context.clone(),
                 name: name.clone(),
                 shell: shell.clone(),
             }),
             RestoreTarget::Kubernetes {
+                context,
                 namespace,
                 pod,
                 container,
                 shell,
             } => Some(AttachTarget::Kubernetes {
+                context: context.clone(),
                 namespace: namespace.clone(),
                 pod: pod.clone(),
                 container: container.clone(),
@@ -373,6 +384,7 @@ mod tests {
 
     fn docker() -> RestoreTarget {
         RestoreTarget::Docker {
+            context: None,
             name: "web".into(),
             shell: "/bin/sh".into(),
         }
@@ -482,6 +494,37 @@ mod tests {
     }
 
     #[test]
+    fn the_log_host_names_the_context_and_container_and_stays_a_valid_file_name() {
+        let k = RestoreTarget::Kubernetes {
+            context: Some("arn:aws:eks:eu-west-1:123456789012:cluster/prod".into()),
+            namespace: "shop".into(),
+            pod: "api-0".into(),
+            container: Some("sidecar".into()),
+            shell: "/bin/sh".into(),
+        };
+        let h = k.log_host();
+        assert!(
+            h.contains("shop/api-0/sidecar") && h.contains("cluster/prod"),
+            "{h}"
+        );
+        // As a file name it keeps the pod and container, and has no separator.
+        let stem = crate::streams::logging::clean_part(&h);
+        assert!(stem.contains("api-0_sidecar"), "{stem}");
+        assert!(
+            !stem.contains('/') && !stem.contains(':') && !stem.contains('\\'),
+            "{stem}"
+        );
+        let d = RestoreTarget::Docker {
+            context: Some("desktop-linux".into()),
+            name: "web".into(),
+            shell: "/bin/sh".into(),
+        };
+        assert!(d.log_host().contains("desktop-linux"), "{}", d.log_host());
+        // Without a context the log host is what it was.
+        assert_eq!(docker().log_host(), "docker:web");
+    }
+
+    #[test]
     fn the_log_host_comes_from_the_target_not_the_display_title() {
         // The discovery dialog titles an EC2 host by its Name tag.
         let o = LocalOrigin::Discovered {
@@ -491,6 +534,7 @@ mod tests {
         assert_eq!(o.log_host(), "ssm:i-0abc12345");
         let k = LocalOrigin::Container {
             target: RestoreTarget::Kubernetes {
+                context: None,
                 namespace: "prod".into(),
                 pod: "api-0".into(),
                 container: None,
@@ -506,6 +550,7 @@ mod tests {
         let d = ssm().describe();
         assert!(d.contains("i-0abc12345") && d.contains("prod") && d.contains("eu-west-1"));
         let k = RestoreTarget::Kubernetes {
+            context: None,
             namespace: "prod".into(),
             pod: "api-0".into(),
             container: Some("app".into()),
@@ -519,41 +564,88 @@ mod tests {
 
     #[test]
     fn a_restored_container_target_rebuilds_the_live_argv() {
-        // Docker: live attach by name (the live path may use the short id; the name is kept).
-        let live = AttachTarget::Docker {
-            id: "web".into(),
-            name: "web".into(),
-            shell: "/bin/sh".into(),
-        };
-        let t = RestoreTarget::from_attach(&live);
-        assert_eq!(t, docker());
-        let back = t.attach_target().expect("container");
-        assert_eq!(
-            attach_spawn_spec(&back, 80, 24).map(|(s, _)| (s.exec, s.args)),
-            attach_spawn_spec(&live, 80, 24).map(|(s, _)| (s.exec, s.args))
-        );
-        // A container with a short id and a name: kept by name.
-        let live = AttachTarget::Docker {
-            id: "3f2a9c".into(),
-            name: "web".into(),
-            shell: "/bin/sh".into(),
-        };
-        assert_eq!(RestoreTarget::from_attach(&live), docker());
-        // Kubernetes round trips exactly.
-        let live = AttachTarget::Kubernetes {
-            namespace: "prod".into(),
+        // The restore target is the attach target field for field, with and without a context:
+        // the argv and the title come back the same.
+        for context in [None, Some("prod-cluster".to_string())] {
+            let docker_ctx = context.as_ref().map(|_| "desktop-linux".to_string());
+            for live in [
+                AttachTarget::Docker {
+                    context: docker_ctx.clone(),
+                    name: "web".into(),
+                    shell: "/bin/sh".into(),
+                },
+                AttachTarget::Kubernetes {
+                    context: context.clone(),
+                    namespace: "prod".into(),
+                    pod: "api-0".into(),
+                    container: Some("app".into()),
+                    shell: "/bin/bash".into(),
+                },
+            ] {
+                let t = RestoreTarget::from_attach(&live);
+                let back = t.attach_target().expect("container");
+                assert_eq!(back, live);
+                assert_eq!(
+                    attach_spawn_spec(&back, 80, 24).map(|(s, t)| (s.exec, s.args, t)),
+                    attach_spawn_spec(&live, 80, 24).map(|(s, t)| (s.exec, s.args, t))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_container_origin_record_keeps_its_context_through_the_file() {
+        let pinned = RestoreTarget::Kubernetes {
+            context: Some("arn:aws:eks:eu-west-1:123456789012:cluster/prod".into()),
+            namespace: "shop".into(),
             pod: "api-0".into(),
-            container: Some("app".into()),
-            shell: "/bin/bash".into(),
+            container: Some("sidecar".into()),
+            shell: "/bin/sh".into(),
         };
-        let back = RestoreTarget::from_attach(&live)
-            .attach_target()
-            .expect("container");
-        assert_eq!(back, live);
-        assert_eq!(
-            attach_spawn_spec(&back, 80, 24).map(|(s, t)| (s.exec, s.args, t)),
-            attach_spawn_spec(&live, 80, 24).map(|(s, t)| (s.exec, s.args, t))
-        );
+        let origin = LocalOrigin::Container {
+            target: pinned.clone(),
+            title: "k8s: shop/api-0/sidecar @ prod".into(),
+        };
+        let OriginRecord::Target { target, .. } = origin_record(&origin, None, "x", None) else {
+            panic!("a container pane is a target record");
+        };
+        let s = serde_json::to_string(&target).expect("json");
+        assert!(s.contains("cluster/prod"), "{s}");
+        let back = serde_json::from_str::<RestoreTarget>(&s).expect("parse");
+        assert_eq!(back, pinned);
+        // The Reconnect command names the same context, container and namespace.
+        let (spec, title) =
+            attach_spawn_spec(&back.attach_target().expect("container"), 80, 24).expect("valid");
+        assert!(spec.args.windows(2).any(|w| w
+            == [
+                "--context",
+                "arn:aws:eks:eu-west-1:123456789012:cluster/prod"
+            ]));
+        assert!(spec.args.windows(2).any(|w| w == ["-c", "sidecar"]));
+        assert!(title.contains("cluster/prod"), "{title}");
+        assert!(back.describe().contains("cluster/prod"));
+    }
+
+    #[test]
+    fn an_old_container_record_without_a_context_loads_and_says_it_is_unknown() {
+        // Written by the build before contexts were recorded.
+        for old in [
+            r#"{"kind":"docker","name":"web","shell":"/bin/sh"}"#,
+            r#"{"kind":"kubernetes","namespace":"shop","pod":"api-0","container":"app","shell":"/bin/sh"}"#,
+            r#"{"kind":"kubernetes","namespace":"shop","pod":"api-0","shell":"/bin/sh"}"#,
+        ] {
+            let t = serde_json::from_str::<RestoreTarget>(old).expect(old);
+            let a = t.attach_target().expect("container");
+            assert_eq!(a.context(), None);
+            assert!(check_target(&t).is_ok(), "{old}");
+            let d = t.describe();
+            assert!(d.contains("context not recorded"), "{d}");
+            let (spec, title) = attach_spawn_spec(&a, 80, 24).expect("valid");
+            assert!(!spec.args.iter().any(|x| x == "--context"), "{old}");
+            assert!(title.contains("current context"), "{title}");
+            // Written back, it stays without a context (nothing is guessed).
+            assert!(!serde_json::to_string(&t).expect("json").contains("context"));
+        }
     }
 
     #[test]
@@ -603,12 +695,14 @@ mod tests {
     fn a_tampered_target_with_an_option_name_is_refused() {
         for bad in ["--privileged", "-it", "-v/:/host"] {
             let d = RestoreTarget::Docker {
+                context: None,
                 name: bad.into(),
                 shell: "/bin/sh".into(),
             };
             let a = d.attach_target().expect("container");
             assert!(attach_spawn_spec(&a, 80, 24).is_err(), "{bad}");
             let k = RestoreTarget::Kubernetes {
+                context: None,
                 namespace: "prod".into(),
                 pod: bad.into(),
                 container: None,
@@ -627,6 +721,7 @@ mod tests {
         }
         // A shell that is an option, and an AWS option smuggled in as a profile or instance.
         let d = RestoreTarget::Docker {
+            context: None,
             name: "web".into(),
             shell: "-x".into(),
         };
@@ -647,6 +742,7 @@ mod tests {
         }
         for t in [
             RestoreTarget::Docker {
+                context: None,
                 name: "--privileged".into(),
                 shell: "/bin/sh".into(),
             },
@@ -677,6 +773,7 @@ mod tests {
             ssm(),
             RestoreTarget::ShellProfile { id: "pwsh".into() },
             RestoreTarget::Kubernetes {
+                context: None,
                 namespace: "a".into(),
                 pod: "b".into(),
                 container: None,
