@@ -5,7 +5,6 @@ use std::fs::OpenOptions;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 pub(super) fn configure_download_file(_opts: &mut OpenOptions) {}
 
@@ -59,7 +58,7 @@ pub(super) fn start_installer(dmg_path: &Path) -> io::Result<()> {
     })?;
     let args = macos_updater_args(dmg_path, &app_bundle, std::process::id(), &log_path())
         .map_err(invalid)?;
-    let mut cmd = Command::new("/bin/sh");
+    let mut cmd = crate::platform::child_command("/bin/sh");
     cmd.args(args);
     super::spawn_detached_updater(&mut cmd)
 }
