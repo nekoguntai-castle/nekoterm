@@ -1110,7 +1110,22 @@ mod tests {
         let fresh = d.path().join("fresh");
         append(&fresh, "x", 22, &key(K1), false).expect("a");
         replace(&fresh, "x", 22, &key(K2), false).expect("r");
-        assert_eq!(std::fs::metadata(&fresh).expect("m").mode() & 0o777, 0o600);
+        // Under a umask that already takes group and other read (077, for example) a default
+        // 0644 create also ends up 0600, so the check would prove nothing there.
+        let um = crate::platform::umask();
+        if um & 0o044 == 0o044 {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "umask {um:03o} would give a default create 0600 too; CI must run this check \
+                 under a umask that leaves group or other read (such as 022)"
+            );
+            eprintln!(
+                "skip: umask {um:03o} would give a default create 0600 too; the new-file mode \
+                 check needs a umask that leaves group or other read (such as 022)"
+            );
+        } else {
+            assert_eq!(std::fs::metadata(&fresh).expect("m").mode() & 0o777, 0o600);
+        }
         let leftovers: Vec<String> = std::fs::read_dir(d.path())
             .expect("dir")
             .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().to_string()))
