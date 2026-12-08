@@ -42,7 +42,7 @@ pub enum NoticeKind {
     },
     /// A container shell, discovered host or listed shell from a restored workspace. Reconnect
     /// rebuilds it from the structured target through the usual validators; a target that fails
-    /// them (`error`) offers only Close.
+    /// them (`invalid`) offers only Close.
     RestoredTarget {
         target: RestoreTarget,
         /// The tab title only; what the notice says comes from `target`.
@@ -125,6 +125,7 @@ pub fn describe(r: &TabRecord) -> &'static str {
         TabKind::Bookmark { .. } => "A saved connection",
         TabKind::Quick { .. } => "A quick connect",
         TabKind::Target { target } => target.kind().noun(),
+        TabKind::Unknown => "A saved session",
     }
 }
 
@@ -134,7 +135,9 @@ pub fn describe(r: &TabRecord) -> &'static str {
 pub fn address_of(r: &TabRecord) -> Option<String> {
     match &r.kind {
         TabKind::Quick { text } => Some(nekoterm_core::update::text::title(text, ADDRESS_MAX)),
-        TabKind::Local | TabKind::Bookmark { .. } | TabKind::Target { .. } => None,
+        TabKind::Local | TabKind::Bookmark { .. } | TabKind::Target { .. } | TabKind::Unknown => {
+            None
+        }
     }
 }
 
@@ -185,7 +188,7 @@ pub fn restored_target_text(target: &RestoreTarget, connecting: bool) -> String 
     format!(
         "{} ({}) was open here. Nothing starts again by itself.",
         target.kind().noun(),
-        crate::ui::display::title_text(&target.describe(), "unnamed"),
+        crate::ui::display::message_text(&target.describe()),
     )
 }
 
@@ -700,6 +703,19 @@ mod tests {
         };
         assert_eq!(title_of(&unavail), "missing");
         assert_eq!(title_of(&NoticeKind::Welcome), "Welcome");
+    }
+
+    #[test]
+    fn a_long_pod_name_does_not_cut_off_the_shell_and_the_context_note() {
+        let target = RestoreTarget::Kubernetes {
+            namespace: "production-payments".into(),
+            pod: "checkout-service-7d9f8b6c5d-x2x9z-with-a-long-generated-suffix".into(),
+            container: Some("app".into()),
+            shell: "/bin/bash".into(),
+        };
+        let text = restored_target_text(&target, false);
+        assert!(text.contains("/bin/bash"), "{text}");
+        assert!(text.contains("context"), "{text}");
     }
 
     #[test]

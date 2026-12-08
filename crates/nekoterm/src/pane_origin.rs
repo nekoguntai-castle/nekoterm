@@ -48,6 +48,10 @@ pub enum RestoreTarget {
     },
     /// A shell from the shell list, by its stable id (`pwsh`, `wsl:Ubuntu`, ...).
     ShellProfile { id: String },
+    /// A kind this build does not know (a file from a newer build): kept as a placeholder that
+    /// cannot be reconnected, instead of the whole file being refused.
+    #[serde(other)]
+    Unknown,
 }
 
 /// What a restored placeholder says the pane was.
@@ -56,6 +60,7 @@ pub enum TargetKind {
     ShellProfile,
     Container,
     Discovered,
+    Unknown,
 }
 
 impl TargetKind {
@@ -65,6 +70,7 @@ impl TargetKind {
             TargetKind::ShellProfile => "A shell from the shell list",
             TargetKind::Container => "A container shell",
             TargetKind::Discovered => "A discovered host",
+            TargetKind::Unknown => "A session this version does not know",
         }
     }
 }
@@ -80,6 +86,7 @@ impl RestoreTarget {
             | RestoreTarget::Lima { .. }
             | RestoreTarget::Ssm { .. } => TargetKind::Discovered,
             RestoreTarget::ShellProfile { .. } => TargetKind::ShellProfile,
+            RestoreTarget::Unknown => TargetKind::Unknown,
         }
     }
 
@@ -122,6 +129,7 @@ impl RestoreTarget {
                 format!("AWS SSM instance {instance}{p}{r}")
             }
             RestoreTarget::ShellProfile { id } => format!("shell {id}"),
+            RestoreTarget::Unknown => "an unknown kind of target".to_string(),
         }
     }
 
@@ -134,7 +142,7 @@ impl RestoreTarget {
             RestoreTarget::Multipass { name } => format!("multipass:{name}"),
             RestoreTarget::Lima { name } => format!("lima:{name}"),
             RestoreTarget::Ssm { instance, .. } => format!("ssm:{instance}"),
-            RestoreTarget::ShellProfile { .. } => "local".to_string(),
+            RestoreTarget::ShellProfile { .. } | RestoreTarget::Unknown => "local".to_string(),
         }
     }
 
@@ -329,6 +337,9 @@ impl LocalOrigin {
 /// Whether a restored target may be rebuilt: the same validators the live paths use. The
 /// `Err` text is what the placeholder says; a target that fails offers only Close.
 pub fn check_target(t: &RestoreTarget) -> Result<(), String> {
+    if matches!(t, RestoreTarget::Unknown) {
+        return Err("This kind of session is not known to this version of NekoTerm.".to_string());
+    }
     if let Some(a) = t.attach_target() {
         return nekoterm_core::containers::attach_spawn_spec(&a, 80, 24)
             .map(|_| ())
@@ -675,6 +686,12 @@ mod tests {
             let s = serde_json::to_string(&t).expect("json");
             assert_eq!(serde_json::from_str::<RestoreTarget>(&s).expect("parse"), t);
         }
-        assert!(serde_json::from_str::<RestoreTarget>(r#"{"kind":"exec","argv":["sh"]}"#).is_err());
+        // A kind from a newer build is kept as Unknown (nothing from it is ever run).
+        let u = serde_json::from_str::<RestoreTarget>(r#"{"kind":"exec","argv":["sh"]}"#)
+            .expect("parses");
+        assert_eq!(u, RestoreTarget::Unknown);
+        assert!(check_target(&u).is_err());
+        assert_eq!(u.attach_target(), None);
+        assert_eq!(u.host_connect(), None);
     }
 }
