@@ -3,8 +3,8 @@
 
 use super::model::{format_size, kind_label};
 use super::preview_model::{
-    BinaryPreview, ClassifiedPreview, PreviewLine, TextDocument, TextPreview, TokenKind,
-    classify_fetch,
+    BinaryPreview, ClassifiedPreview, FileStamp, PreviewLine, TextDocument, TextPreview, TokenKind,
+    classify_fetch, fetch_stamp,
 };
 use crate::ui::icons;
 use crate::ui::list::virtual_list;
@@ -145,6 +145,15 @@ impl PreviewContent {
     }
 }
 
+/// Whether the shown content still matches the remote file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Freshness {
+    /// No listing has reported a change since the content was fetched.
+    Current,
+    /// A completed listing reported this size/mtime, which differs from what was fetched.
+    Stale(FileStamp),
+}
+
 /// The currently open preview item and its display toggles.
 pub struct ActivePreview {
     pub seq: u64,
@@ -158,9 +167,16 @@ pub struct ActivePreview {
     pub pretty_json: bool,
     pub hex_mode: bool,
     pub content: PreviewContent,
+    /// Size and mtime the fetch observed; `None` while loading, on errors and for symlinks.
+    pub stamp: Option<FileStamp>,
+    pub freshness: Freshness,
 }
 
 impl ActivePreview {
+    pub fn is_stale(&self) -> bool {
+        matches!(self.freshness, Freshness::Stale(_))
+    }
+
     /// Active sanitized text document (Pretty JSON when toggled on, otherwise raw text).
     pub fn active_text_doc(&self) -> Option<&TextDocument> {
         let PreviewContent::Text(tp) = &self.content else {
@@ -278,6 +294,8 @@ impl PreviewState {
             pretty_json: false,
             hex_mode: false,
             content: PreviewContent::Loading,
+            stamp: None,
+            freshness: Freshness::Current,
         });
         self.seq
     }
@@ -298,6 +316,30 @@ impl PreviewState {
         cur_nav_epoch: u64,
         content: PreviewContent,
     ) -> bool {
+        self.accept_result_stamped(
+            seq,
+            attach_epoch,
+            nav_epoch,
+            cur_attach_epoch,
+            cur_nav_epoch,
+            content,
+            None,
+        )
+    }
+
+    /// [`accept_result`](Self::accept_result) that also records the size/mtime the fetch saw,
+    /// so later listings can mark the preview stale.
+    #[allow(clippy::too_many_arguments)]
+    pub fn accept_result_stamped(
+        &mut self,
+        seq: u64,
+        attach_epoch: u64,
+        nav_epoch: u64,
+        cur_attach_epoch: u64,
+        cur_nav_epoch: u64,
+        content: PreviewContent,
+        stamp: Option<FileStamp>,
+    ) -> bool {
         let matches = self.seq == seq
             && attach_epoch == cur_attach_epoch
             && nav_epoch == cur_nav_epoch
@@ -312,6 +354,8 @@ impl PreviewState {
         }
         self.task = None;
         if let Some(active) = self.active.as_mut() {
+            active.stamp = stamp;
+            active.freshness = Freshness::Current;
             let old = std::mem::replace(&mut active.content, content);
             if let Some(img) = old.take_image() {
                 self.retired_images.push(img);
@@ -400,6 +444,35 @@ impl PreviewState {
         if missing { self.close() } else { false }
     }
 
+    /// True when a completed listing showed the previewed file changed after it was fetched.
+    pub fn is_stale(&self) -> bool {
+        self.active.as_ref().is_some_and(ActivePreview::is_stale)
+    }
+
+    /// After a completed listing of `cwd`: compare the previewed file's row (`lookup` by raw
+    /// name) with the stamp the fetch saw and mark the preview stale on a difference. Returns
+    /// true when the freshness changed. Only a new load clears the mark.
+    pub fn note_listing_row(
+        &mut self,
+        cwd: &RemotePath,
+        lookup: impl FnOnce(&[u8]) -> Option<FileStamp>,
+    ) -> bool {
+        let Some(active) = self.active.as_mut() else {
+            return false;
+        };
+        if active.dir != *cwd {
+            return false;
+        }
+        let (Some(fetched), Some(row)) = (active.stamp, lookup(&active.raw_name)) else {
+            return false;
+        };
+        if !fetched.changed_by(&row) || active.freshness == Freshness::Stale(row) {
+            return false;
+        }
+        active.freshness = Freshness::Stale(row);
+        true
+    }
+
     /// Drain retired GPU textures on the UI thread during `render`.
     pub fn drain_retired_images(&mut self, window: &mut Window) {
         for img in self.retired_images.drain(..) {
@@ -428,14 +501,18 @@ pub async fn fetch_and_prepare(
     client: SftpClient,
     path: RemotePath,
     display_name: String,
-) -> PreviewContent {
+) -> (PreviewContent, Option<FileStamp>) {
     let fetch = match read_preview(&client, &path, PreviewReadOptions::default()).await {
         Ok(f) => f,
-        Err(e) => return PreviewContent::Error(preview_error_message(&e)),
+        Err(e) => return (PreviewContent::Error(preview_error_message(&e)), None),
     };
+    let stamp = fetch_stamp(&fetch);
     match tokio::task::spawn_blocking(move || prepare_classified(&display_name, fetch)).await {
-        Ok(content) => content,
-        Err(_) => PreviewContent::Error("Preview preparation was cancelled.".to_string()),
+        Ok(content) => (content, stamp),
+        Err(_) => (
+            PreviewContent::Error("Preview preparation was cancelled.".to_string()),
+            None,
+        ),
     }
 }
 
@@ -498,6 +575,7 @@ pub struct PreviewCallbacks {
     pub on_toggle_hex: PreviewClickCb,
     pub on_copy: PreviewClickCb,
     pub on_download: PreviewClickCb,
+    pub on_reload: PreviewClickCb,
     pub on_close: PreviewClickCb,
 }
 
@@ -616,12 +694,39 @@ pub fn render_preview_pane(
         );
     }
 
+    if active.is_stale() {
+        title_row = title_row.child(
+            div()
+                .id("files-preview-changed")
+                .tooltip(tooltip(
+                    "The file changed on the server after this preview was loaded",
+                    *p,
+                ))
+                .child(crate::ui::widgets::badge(
+                    "Changed since opened",
+                    p.panel,
+                    p.warn,
+                )),
+        );
+    }
+
     let mut controls = div()
         .flex()
         .flex_row()
         .items_center()
         .gap(px(4.0))
         .flex_none();
+    if active.is_stale() {
+        controls = controls.child(header_button(
+            "files-preview-reload",
+            "Reload",
+            connected,
+            false,
+            "Load the current version of this file",
+            p,
+            cb.on_reload,
+        ));
+    }
     if has_pretty {
         controls = controls.child(header_button(
             "files-preview-pretty",
@@ -650,7 +755,9 @@ pub fn render_preview_pane(
             cb.on_toggle_hex,
         ));
     }
-    let copy_tip = if copyable {
+    let copy_tip = if copyable && active.is_stale() {
+        "Copy the text shown, which is older than the file on the server"
+    } else if copyable {
         "Copy bounded preview text to clipboard"
     } else {
         "Copy is only available for text previews"
@@ -670,7 +777,11 @@ pub fn render_preview_pane(
             "Download",
             connected,
             false,
-            "Download this file...",
+            if active.is_stale() {
+                "Download the current version of this file (not the older text shown)..."
+            } else {
+                "Download this file..."
+            },
             p,
             cb.on_download,
         ));
@@ -1114,6 +1225,7 @@ fn describe_active(active: &ActivePreview) -> (String, bool, bool, bool, bool, V
 mod tests {
     use super::*;
     use crate::files::preview_model::{SyntaxLang, build_text_document};
+    use nekoterm_core::ssh::sftp::PreviewFetch;
 
     fn dummy_image() -> Arc<RenderImage> {
         let rgba = image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 0, 0, 255]));
@@ -1452,5 +1564,166 @@ mod tests {
         );
         let other = preview_error_message(&SftpError::Timeout { op: "read" });
         assert_ne!(other, "Preview timed out after 10 seconds.");
+    }
+
+    fn stamped_state(size: u64, mtime: u32) -> (PreviewState, RemotePath) {
+        let dir = RemotePath::from("/srv");
+        let mut st = PreviewState::new();
+        let seq = st.begin_load(
+            dir.clone(),
+            RemotePath::from("/srv/a.txt"),
+            b"a.txt".to_vec(),
+            FileType::File,
+            "a.txt".into(),
+            1,
+            1,
+        );
+        assert!(st.accept_result_stamped(
+            seq,
+            1,
+            1,
+            1,
+            1,
+            PreviewContent::Error("x".into()),
+            Some(FileStamp {
+                size: Some(size),
+                mtime: Some(mtime),
+            }),
+        ));
+        (st, dir)
+    }
+
+    fn row(size: u64, mtime: u32) -> Option<FileStamp> {
+        Some(FileStamp {
+            size: Some(size),
+            mtime: Some(mtime),
+        })
+    }
+
+    #[test]
+    fn listing_row_with_new_mtime_marks_preview_stale() {
+        let (mut st, dir) = stamped_state(10, 1);
+        assert!(!st.is_stale());
+        assert!(st.note_listing_row(&dir, |n| (n == b"a.txt").then(|| row(10, 2)).flatten()));
+        assert!(st.is_stale());
+        // The same observation again is not a change.
+        assert!(!st.note_listing_row(&dir, |_| row(10, 2)));
+        assert!(st.is_stale());
+    }
+
+    #[test]
+    fn listing_row_with_new_size_marks_preview_stale() {
+        let (mut st, dir) = stamped_state(10, 1);
+        assert!(st.note_listing_row(&dir, |_| row(11, 1)));
+        assert!(st.is_stale());
+    }
+
+    #[test]
+    fn unchanged_or_unrelated_listing_rows_leave_preview_current() {
+        let (mut st, dir) = stamped_state(10, 1);
+        assert!(!st.note_listing_row(&dir, |_| row(10, 1)));
+        assert!(!st.note_listing_row(&dir, |_| None));
+        // Missing attributes on the row are not a change.
+        assert!(!st.note_listing_row(&dir, |_| Some(FileStamp {
+            size: None,
+            mtime: None,
+        })));
+        // Another directory is not this file.
+        assert!(!st.note_listing_row(&RemotePath::from("/other"), |_| row(99, 99)));
+        assert!(!st.is_stale());
+    }
+
+    #[test]
+    fn reload_clears_stale_and_loading_never_marks() {
+        let (mut st, dir) = stamped_state(10, 1);
+        assert!(st.note_listing_row(&dir, |_| row(10, 2)));
+        let seq = st.begin_load(
+            dir.clone(),
+            RemotePath::from("/srv/a.txt"),
+            b"a.txt".to_vec(),
+            FileType::File,
+            "a.txt".into(),
+            1,
+            1,
+        );
+        assert!(!st.is_stale());
+        // No stamp while loading: nothing to compare.
+        assert!(!st.note_listing_row(&dir, |_| row(10, 2)));
+        assert!(st.accept_result_stamped(
+            seq,
+            1,
+            1,
+            1,
+            1,
+            PreviewContent::Error("x".into()),
+            row(10, 2),
+        ));
+        assert!(!st.is_stale());
+        assert!(!st.note_listing_row(&dir, |_| row(10, 2)));
+    }
+
+    #[test]
+    fn procfs_style_zero_stat_size_with_content_stays_current() {
+        let (mut st, dir) = (PreviewState::new(), RemotePath::from("/proc"));
+        let seq = st.begin_load(
+            dir.clone(),
+            RemotePath::from("/proc/v"),
+            b"v".to_vec(),
+            FileType::File,
+            "v".into(),
+            1,
+            1,
+        );
+        let fetch = PreviewFetch::Bytes {
+            bytes: b"hello".to_vec(),
+            truncated: false,
+            total_size: Some(5),
+            stat_size: Some(0),
+            mtime: Some(9),
+            is_symlink: false,
+        };
+        assert!(st.accept_result_stamped(
+            seq,
+            1,
+            1,
+            1,
+            1,
+            PreviewContent::Error("x".into()),
+            fetch_stamp(&fetch),
+        ));
+        assert!(!st.note_listing_row(&dir, |_| row(0, 9)));
+        assert!(!st.is_stale());
+    }
+
+    #[test]
+    fn an_older_listing_finishing_after_a_reload_does_not_mark_stale() {
+        // Reloaded content is at mtime 5 / size 20; a listing started earlier still shows 3 / 10.
+        let (mut st, dir) = stamped_state(20, 5);
+        assert!(!st.note_listing_row(&dir, |_| row(10, 3)));
+        assert!(!st.is_stale());
+        // A genuinely newer row, or the same mtime with another size, still counts.
+        assert!(st.note_listing_row(&dir, |_| row(20, 6)));
+        let (mut st, dir) = stamped_state(20, 5);
+        assert!(st.note_listing_row(&dir, |_| row(21, 5)));
+    }
+
+    #[test]
+    fn fetch_stamp_skips_symlinks() {
+        let f = |is_symlink| PreviewFetch::Bytes {
+            bytes: vec![],
+            truncated: false,
+            total_size: Some(3),
+            stat_size: Some(3),
+            mtime: Some(7),
+            is_symlink,
+        };
+        assert_eq!(
+            fetch_stamp(&f(false)),
+            Some(FileStamp {
+                size: Some(3),
+                mtime: Some(7)
+            })
+        );
+        assert_eq!(fetch_stamp(&f(true)), None);
     }
 }
