@@ -698,6 +698,10 @@ enum Dest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Placement {
     NewTab,
+    /// A new tab after the others that is not shown and takes no keyboard: start-up work that
+    /// arrives late (the store opened after the window), while the user may be typing in a tab
+    /// that is already there.
+    NewTabBehind,
     Split {
         target: PaneId,
         axis: Axis,
@@ -2566,8 +2570,8 @@ impl Root {
         self.apply_runtime_store_ready(window, cx);
         self.open_initial(window, cx);
         // The start-up work of a window that opened before the store did (`StartWork`).
-        if let Some(kind) = self.run_start_work(window, cx) {
-            self.open_notice_tab(kind, window, cx);
+        if let Some((kind, at)) = self.run_start_work(true, window, cx) {
+            self.open_notice_tab_at(kind, at, window, cx);
         }
         self.pump_external(window, cx);
         self.finish_deferred_only_dir_fallback(window, cx);
@@ -2721,7 +2725,7 @@ impl Root {
         self.only_dir_initial = only_dirs && !self.services_ready();
         self.open_requests(initial, window, cx);
         self.start_work = StartWork::Waiting { asked };
-        let notice = self.run_start_work(window, cx);
+        let notice = self.run_start_work(false, window, cx).map(|(kind, _)| kind);
         // Always taken, so a prefetched shell the settings do not allow is killed right away.
         let prefetched = take_prefetched_shell();
         if Self::should_open_default_after_initial(
@@ -2754,15 +2758,24 @@ impl Root {
     /// (What's new, else Welcome). Nothing while the store is not open: it stays waiting.
     fn run_start_work(
         &mut self,
+        late: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<NoticeKind> {
+    ) -> Option<(NoticeKind, Placement)> {
         let asked = self.start_work.take_when_ready(self.services_ready())?;
-        // Only the very first startup window restores update-restart tabs / startup restore and
-        // opens "What's new".
-        let restore = crate::window_hub::take_startup_restore(cx)?;
+        // Only one window does it: the oldest live window still waiting for it
+        // (`window_hub::gets_start_work`).
+        let restore = crate::window_hub::take_startup_restore_for(self.window_id, cx)?;
         self.pending_restore = restore;
-        let reopened_update = self.reopen_after_update(window, cx);
+        // Work that comes `late` (the store opened after the window) into a window that already
+        // has a tab goes in behind it: the user may be typing there (audit 2 G8 review). At the
+        // window's opening nobody is typing yet, and the notice is the tab in front.
+        let at = if late && !self.ws.is_empty() {
+            Placement::NewTabBehind
+        } else {
+            Placement::NewTab
+        };
+        let reopened_update = self.reopen_after_update(at, window, cx);
         // Opt-in startup restore (D3): runs only on the first startup window when no CLI target
         // and no update-restore tabs opened (and no default tab yet: a store that opened late
         // finds the window's default tab already there, and adds nothing to it).
@@ -2770,10 +2783,15 @@ impl Root {
             self.restore_on_startup(window, cx);
         }
         if let Some(w) = self.whats_new_for_start(cx) {
-            return Some(NoticeKind::WhatsNew(w));
+            return Some((NoticeKind::WhatsNew(w), at));
         }
         self.welcome_for_start(asked, reopened_update, cx)
-            .then_some(NoticeKind::Welcome)
+            .then_some((NoticeKind::Welcome, at))
+    }
+
+    /// Is this window's start-up work still waiting for the store (`StartWork`)?
+    pub(crate) fn start_work_waiting(&self) -> bool {
+        matches!(self.start_work, StartWork::Waiting { .. })
     }
 
     /// Whether `open_initial` should open a fallback default local tab after processing `initial`.
@@ -2832,7 +2850,12 @@ impl Root {
     /// creation fails. Nothing connects: a saved or quick connection becomes a Reconnect tab; a
     /// plain local shell starts fresh (it is no connection, holds no secret and asks nothing).
     /// Returns `true` if `update-restore.json` restored tabs.
-    fn reopen_after_update(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn reopen_after_update(
+        &mut self,
+        at: Placement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         use crate::update::restore::{self, TabKind, Taken};
         let (dir, taken) = std::mem::replace(&mut self.pending_restore, (None, Taken::NoFile));
         // A temporary profile writes nothing and reads nothing; a store that did not open leaves
@@ -2869,13 +2892,14 @@ impl Root {
             match rec.kind {
                 TabKind::Local => {
                     let before = self.ws.tabs.len();
-                    self.new_local_with(
+                    self.new_local_at(
                         None,
                         None,
                         Layers::default(),
                         None,
                         None,
                         None,
+                        at,
                         window,
                         cx,
                     );
@@ -2888,7 +2912,7 @@ impl Root {
                 TabKind::Target { target } => {
                     let name = rec.name.clone();
                     let kind = NoticeKind::restored_target(target, rec.title.clone());
-                    let pane = self.open_notice_tab(kind, window, cx);
+                    let pane = self.open_notice_tab_at(kind, at, window, cx);
                     if let (Some(n), Some(pane)) = (name, pane) {
                         self.name_tab_of_pane(pane, &n, window, cx);
                     }
@@ -2896,7 +2920,7 @@ impl Root {
                 _ => {
                     // The Reconnect tab carries the name; it moves to the tab that replaces it.
                     let name = rec.name.clone();
-                    let pane = self.open_notice_tab(NoticeKind::Reconnect(rec), window, cx);
+                    let pane = self.open_notice_tab_at(NoticeKind::Reconnect(rec), at, window, cx);
                     if let (Some(n), Some(pane)) = (name, pane) {
                         self.name_tab_of_pane(pane, &n, window, cx);
                     }
@@ -3478,10 +3502,19 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<PaneId> {
+        self.open_notice_tab_at(kind, Placement::NewTab, window, cx)
+    }
+
+    fn open_notice_tab_at(
+        &mut self,
+        kind: NoticeKind,
+        at: Placement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PaneId> {
         let id = PaneId::alloc();
         let state = self.build_notice_entry(id, kind, window, cx);
-        self.push_state_tab(id, state, Placement::NewTab, window, cx)
-            .then_some(id)
+        self.push_state_tab(id, state, at, window, cx).then_some(id)
     }
 
     /// Enter (or the button) on a Reconnect tab or SessionReconnect pane: open that session the
@@ -4646,7 +4679,7 @@ impl Root {
         }
         let title = state.title.clone();
         let idx = match at {
-            Placement::NewTab => {
+            Placement::NewTab | Placement::NewTabBehind => {
                 let tab_id = panes::alloc_tab_id();
                 self.ws.push_tab(tab_id, title, id, state)
             }
@@ -4669,6 +4702,19 @@ impl Root {
         };
         match at {
             Placement::NewTab => self.select(idx, window, cx),
+            Placement::NewTabBehind => {
+                if self.ws.tabs.len() == 1 {
+                    // Nothing was there to stay in front of.
+                    self.select(idx, window, cx);
+                } else {
+                    // The tab in front and the keyboard stay where they are.
+                    self.sync_pane_visibility(cx);
+                    self.sync_prod_firewalls(cx);
+                    self.sync_files_prod_locks(cx);
+                    self.refresh_titles(window, cx);
+                    self.apply_sizes(window, cx);
+                }
+            }
             Placement::Dock => {}
             Placement::Split { .. } => {
                 if panes::split_shows_tab(self.ws.active, idx) {
@@ -13970,7 +14016,10 @@ impl Root {
         // the history (the source pane's entry stands).
         let split_source = match at {
             Placement::Split { target, .. } => Some(target),
-            Placement::NewTab | Placement::Dock | Placement::ReplaceInPlace(_) => None,
+            Placement::NewTab
+            | Placement::NewTabBehind
+            | Placement::Dock
+            | Placement::ReplaceInPlace(_) => None,
         };
         if split_source.is_some() {
             write = None;
@@ -25047,6 +25096,9 @@ mod start_notice_tests {
             notice_titles(&root, vcx).is_empty(),
             "no Welcome while the store is not open"
         );
+        // The window got its default shell meanwhile: the user may be typing in it.
+        let front = root.read_with(vcx, |r, _| r.ws.tabs.get(r.ws.active).map(|t| t.id));
+        assert!(front.is_some(), "the window has its default tab");
 
         // The store opens (a fresh profile): the window hears it as the hub tells every window.
         let store = Store::open_in_memory().expect("store");
@@ -25075,6 +25127,15 @@ mod start_notice_tests {
         });
         vcx.run_until_parked();
         assert_eq!(notice_titles(&root, vcx), ["Welcome"]);
+        // Added behind: the tab in front and the keyboard stay with the shell (audit 2 G8 review).
+        root.read_with(vcx, |r, _| {
+            assert_eq!(
+                r.ws.tabs.get(r.ws.active).map(|t| t.id),
+                front,
+                "the late Welcome tab does not take the front"
+            );
+            assert_eq!(r.ws.tabs.len(), 2);
+        });
 
         // Decided once: the store saying it is ready again opens nothing more.
         vcx.update(|window, app| {
