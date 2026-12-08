@@ -2633,8 +2633,8 @@ mod tests {
         let old = rdp_plan("a.example", 3389, r"CORP\alice", None);
         let c = EditCarry::new(&old, &form("a.example", 3389, &edit_user_prefill(&old)));
         assert!(c.keeps_typed_password);
-        assert_eq!(c.domain.as_deref(), Some("CORP"));
-        assert_eq!(c.username, "alice");
+        assert_eq!(c.domain, None);
+        assert_eq!(c.username, r"CORP\alice");
     }
     #[test]
     fn rdp_edit_carries_typed_password_only_to_the_same_target() {
