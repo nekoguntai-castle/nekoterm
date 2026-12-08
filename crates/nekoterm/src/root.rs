@@ -13187,6 +13187,8 @@ impl Root {
         if values.is_empty() {
             return;
         }
+        // The widths before a pair widened a side go with the widths (`PanelMemory`).
+        let memory = self.memory_setting();
         app::with_store(
             cx,
             move |s| {
@@ -13194,6 +13196,8 @@ impl Root {
                     for (k, w) in values {
                         st.extra.insert(k.to_string(), serde_json::json!(w));
                     }
+                    st.extra
+                        .insert(crate::left_panel::keys::MEMORY.to_string(), memory);
                 });
             },
             |_, _, _| {},

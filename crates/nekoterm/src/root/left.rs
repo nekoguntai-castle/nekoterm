@@ -377,11 +377,26 @@ impl Root {
             self.quick_drawer_prev_mode = self
                 .quick_drawer_prev_mode
                 .after_load(self.panel_saved, saved);
-            // Where the Files icon hid the file views is kept only for the panel's own write.
-            self.view_last = self
-                .view_last
-                .after_load(self.panel_saved, saved)
-                .record(state.sides);
+            // What the Files icon hid, the views the user closed and the widths before a pair
+            // widened a side are saved with the sides (`ui.panel_memory`): a fresh window starts
+            // with them; a layout another window or an import wrote brings its own; the panel's
+            // own write read back keeps what is known here.
+            let stored = s(left_panel::keys::MEMORY)
+                .as_deref()
+                .and_then(left_panel::PanelMemory::parse);
+            if self.panel_loaded {
+                let changed = self.panel_saved != saved;
+                self.view_last =
+                    self.view_last
+                        .after_load(self.panel_saved, saved, stored.map(|m| m.last));
+                if changed && let Some(m) = stored {
+                    self.widened = m.widened;
+                }
+            } else if let Some(m) = stored {
+                self.view_last = m.last;
+                self.widened = m.widened;
+            }
+            self.view_last = self.view_last.record(state.sides);
             self.panel = state;
             self.panel_saved = saved;
             self.panel_loaded = true;
@@ -434,6 +449,16 @@ impl Root {
         self.ensure_local(window, cx);
     }
 
+    /// The panel's memory as the settings hold it ([`left_panel::PanelMemory`]).
+    pub(super) fn memory_setting(&self) -> serde_json::Value {
+        left_panel::PanelMemory {
+            last: self.view_last,
+            widened: self.widened,
+        }
+        .to_setting()
+        .into()
+    }
+
     /// Write the panel state. The views are the ones the user chose (`panel_saved`): transient
     /// reveals never become the saved choice. One atomic transaction for all keys of both sides
     /// (the retired ones are removed in it); while writes are in flight, reloads cannot overwrite
@@ -448,6 +473,7 @@ impl Root {
         // ago is never written back on a side here.
         kept.floats = crate::view_window::floats(cx);
         let values = kept.to_settings();
+        let memory = self.memory_setting();
         self.panel_pending_writes = self.panel_pending_writes.saturating_add(1);
         app::with_store(
             cx,
@@ -463,6 +489,8 @@ impl Root {
                             }
                         }
                     }
+                    st.extra
+                        .insert(left_panel::keys::MEMORY.to_string(), memory);
                     for k in left_panel::keys_retired() {
                         st.extra.remove(k);
                     }

@@ -83,6 +83,9 @@ pub mod keys {
     /// The docked remote browser follows the active SSH terminal's folder (a plain bool, off by
     /// default; kept apart from `PanelState` so a settings reload cannot disturb the panel).
     pub const FOLLOW: &str = "ui.files_follow_terminal";
+    /// What the panel remembers besides the sides ([`super::PanelMemory`]): a compact versioned
+    /// word, machine-local like the other panel keys. Written in the same update as the sides.
+    pub const MEMORY: &str = "ui.panel_memory";
 }
 
 /// How the two places of a side are laid out (part of [`PanelMode`], so it always speaks of the
@@ -1694,8 +1697,8 @@ impl Sides {
     }
 }
 
-/// Where each view was docked last: a hidden view comes back there (first time: the left). Kept
-/// for the session only.
+/// Where each view was docked last: a hidden view comes back there (first time: the left). Saved
+/// with the panel ([`PanelMemory`], `ui.panel_memory`).
 ///
 /// It also keeps where file views were when they were taken off the sides ([`FilesBack`]): the
 /// places that held them and how they sat, so the Files icon (and the History shortcut) brings
@@ -1717,12 +1720,16 @@ impl LastSides {
     }
 
     /// The value after the settings were read again: `old` and `new` are the saved sides before
-    /// and after. The panel's own write read back keeps where the file views were hidden from;
-    /// another layout (an import, an edit of the settings file) forgets it, as it is not the
-    /// layout they were hidden from (as [`QuickBack::after_load`]).
-    pub fn after_load(self, old: Sides, new: Sides) -> LastSides {
+    /// and after, `stored` the memory the settings hold (None: none that reads). The panel's own
+    /// write read back keeps what it knows; another layout (another window's choice, an import,
+    /// an edit of the settings file) takes the memory saved with it, or forgets where the file
+    /// views were hidden from when there is none (as [`QuickBack::after_load`]); a memory that
+    /// does not fit the layout is dropped by [`LastSides::record`]. Compared as data.
+    pub fn after_load(self, old: Sides, new: Sides, stored: Option<LastSides>) -> LastSides {
         if old == new {
             self
+        } else if let Some(stored) = stored {
+            stored
         } else {
             LastSides {
                 files: FilesBack::default(),
@@ -3519,6 +3526,159 @@ impl Widened {
             }
         }
         (out, back)
+    }
+}
+
+/// What the panel remembers beyond the sides themselves, saved with them under
+/// [`keys::MEMORY`] so a restart or a new window starts with it: where the Files icon hid the
+/// file views and which ones the user closed, the last side of every view ([`LastSides`]), and
+/// the widths the sides had before they were widened for two places side by side ([`Widened`]).
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct PanelMemory {
+    pub last: LastSides,
+    pub widened: Widened,
+}
+
+const MEMORY_VERSION: &str = "v1";
+
+/// The bits of the file views (the only views a remembered place may hold).
+fn files_mask() -> u8 {
+    View::FILES.into_iter().fold(0, |b, v| b | v.bit())
+}
+
+impl PanelMemory {
+    /// The stored word: `v1;s=<last side per view: L, R or B>;c=<closed bits>;h=<hidden bits>;
+    /// a=<arrangement per side: s stacked, b side by side>;k=<six places, `-` or
+    /// active:members>;w=<per side `old:wide` width or `-`>`.
+    pub fn to_setting(self) -> String {
+        let files = self.last.files;
+        let sides: String = self
+            .last
+            .sides
+            .iter()
+            .map(|s| match s {
+                Side::Left => 'L',
+                Side::Right => 'R',
+                Side::Bottom => 'B',
+            })
+            .collect();
+        let arrange: String = files
+            .arrange
+            .iter()
+            .map(|a| match a {
+                Arrange::Stacked => 's',
+                Arrange::SideBySide => 'b',
+            })
+            .collect();
+        let cells: Vec<String> = files
+            .cells
+            .iter()
+            .flatten()
+            .map(|c| {
+                c.map_or_else(
+                    || "-".to_string(),
+                    |c| format!("{}:{}", c.active.index(), c.members),
+                )
+            })
+            .collect();
+        let widths: Vec<String> = self
+            .widened
+            .0
+            .iter()
+            .map(|w| w.map_or_else(|| "-".to_string(), |(a, b)| format!("{a}:{b}")))
+            .collect();
+        format!(
+            "{MEMORY_VERSION};s={sides};c={};h={};a={arrange};k={};w={}",
+            self.last.closed,
+            files.hidden,
+            cells.join(","),
+            widths.join(",")
+        )
+    }
+
+    /// The memory a stored word holds; None for anything that is not one of this version's
+    /// (another version, a cut or edited word, bits that are not file views).
+    pub fn parse(s: &str) -> Option<PanelMemory> {
+        let mut parts = s.split(';');
+        if parts.next()? != MEMORY_VERSION {
+            return None;
+        }
+        let mut field =
+            |name: &str| -> Option<&str> { parts.next()?.strip_prefix(name)?.strip_prefix('=') };
+        let sides = field("s")?;
+        let closed: u8 = field("c")?.parse().ok()?;
+        let hidden: u8 = field("h")?.parse().ok()?;
+        let arrange = field("a")?;
+        let cells = field("k")?;
+        let widths = field("w")?;
+        if parts.next().is_some() {
+            return None;
+        }
+        let mask = files_mask();
+        if closed & !mask != 0 || hidden & !mask != 0 {
+            return None;
+        }
+        let mut out = PanelMemory::default();
+        if sides.chars().count() != View::RAIL.len() {
+            return None;
+        }
+        for (i, c) in sides.chars().enumerate() {
+            out.last.sides[i] = match c {
+                'L' => Side::Left,
+                'R' => Side::Right,
+                'B' => Side::Bottom,
+                _ => return None,
+            };
+        }
+        if arrange.chars().count() != 3 {
+            return None;
+        }
+        for (i, c) in arrange.chars().enumerate() {
+            out.last.files.arrange[i] = match c {
+                's' => Arrange::Stacked,
+                'b' => Arrange::SideBySide,
+                _ => return None,
+            };
+        }
+        let cells: Vec<&str> = cells.split(',').collect();
+        if cells.len() != 6 {
+            return None;
+        }
+        let mut placed = 0u8;
+        for (n, c) in cells.into_iter().enumerate() {
+            if c == "-" {
+                continue;
+            }
+            let (active, members) = c.split_once(':')?;
+            let active = View::RAIL.get(active.parse::<usize>().ok()?).copied()?;
+            let members: u8 = members.parse().ok()?;
+            if members == 0 || members & !mask != 0 || members & active.bit() == 0 {
+                return None;
+            }
+            placed |= members;
+            out.last.files.cells[n / 2][n % 2] = Some(Cell { active, members });
+        }
+        if hidden & !placed != 0 {
+            return None;
+        }
+        out.last.files.hidden = hidden;
+        out.last.closed = closed;
+        let widths: Vec<&str> = widths.split(',').collect();
+        if widths.len() != 2 {
+            return None;
+        }
+        for (i, w) in widths.into_iter().enumerate() {
+            if w == "-" {
+                continue;
+            }
+            let (a, b) = w.split_once(':')?;
+            let (a, b): (f32, f32) = (a.parse().ok()?, b.parse().ok()?);
+            if !(a.is_finite() && b.is_finite() && a > 0.0 && b > 0.0) {
+                return None;
+            }
+            out.widened.0[i] = Some((a, b));
+        }
+        Some(out)
     }
 }
 
@@ -8804,6 +8964,90 @@ mod tests {
         assert!(even_columns(None).is_empty());
     }
 
+    fn right_pair_beside_bookmarks() -> RailState {
+        let pair = PanelMode::pair(Files, View::LocalFiles).arranged(Arrange::SideBySide);
+        two(Some(PanelMode::BOOKMARKS), Some(pair))
+    }
+
+    #[test]
+    fn files_back_survives_settings_round_trip() {
+        let shown = right_pair_beside_bookmarks();
+        let hidden = files_click(shown);
+        assert!(!files_docked(hidden), "hidden: {hidden:?}");
+        // Through the stored word into a fresh LastSides (a restart, or a new window).
+        let word = PanelMemory {
+            last: hidden.last,
+            widened: Widened::default(),
+        }
+        .to_setting();
+        let fresh = PanelMemory::parse(&word).expect("its own word reads back");
+        assert_eq!(fresh.last, hidden.last);
+        let back = files_click(RailState {
+            last: fresh.last,
+            ..hidden
+        });
+        assert_eq!(back.sides, shown.sides, "the pair returns as it was");
+        assert_eq!(back.sides.side_of(Bookmarks), Some(Side::Left));
+        assert_eq!(
+            back.sides.get(Side::Right).map(PanelMode::arrange),
+            Some(Arrange::SideBySide)
+        );
+        // Closed views are remembered too.
+        let closed = View::FILES.into_iter().fold(hidden, close_tab);
+        let kept = PanelMemory::parse(
+            &PanelMemory {
+                last: closed.last,
+                widened: Widened::default(),
+            }
+            .to_setting(),
+        )
+        .unwrap();
+        assert_eq!(kept.last, closed.last);
+    }
+
+    #[test]
+    fn a_widened_width_survives_settings_round_trip() {
+        let (w, _) = Widened::default().widen(Side::Right, 260.0);
+        let (w, _) = w.widen(Side::Left, 300.0);
+        let m = PanelMemory {
+            last: LastSides::default(),
+            widened: w,
+        };
+        let got = PanelMemory::parse(&m.to_setting()).expect("reads back");
+        assert_eq!(got.widened, w);
+        // After a restart the pair breaks: the width before comes back.
+        let need = side_by_side_width();
+        let (_, back) = got
+            .widened
+            .after(Sides::left_only(PanelMode::BOOKMARKS), [need, need]);
+        assert_eq!(back, [Some(300.0), Some(260.0)]);
+    }
+
+    #[test]
+    fn garbage_in_the_panel_memory_loads_as_default() {
+        let good = PanelMemory {
+            last: right_pair_beside_bookmarks().last,
+            widened: Widened::default(),
+        }
+        .to_setting();
+        assert!(PanelMemory::parse(&good).is_some());
+        for bad in [
+            "",
+            "garbage",
+            "v2;s=LLLLLL",
+            "v1;s=LLL;c=0;h=0;a=sss;k=-,-,-,-,-,-;w=-,-",
+            "v1;s=LLLLLL;c=99;h=0;a=sss;k=-,-,-,-,-,-;w=-,-",
+            "v1;s=LLLLLL;c=0;h=1;a=sss;k=-,-,-,-,-,-;w=-,-",
+            "v1;s=LLLLLL;c=0;h=0;a=sss;k=0:1,-,-,-,-,-;w=-,-",
+            "v1;s=LLLLLL;c=0;h=0;a=sss;k=-,-,-,-,-,-;w=NaN:9,-",
+            "v1;s=LLLLLL;c=0;h=0;a=sss;k=-,-,-,-,-,-;w=-1:9,-",
+        ] {
+            assert_eq!(PanelMemory::parse(bad), None, "{bad}");
+        }
+        // A word cut short never reads.
+        assert_eq!(PanelMemory::parse(&good[..good.len() / 2]), None);
+    }
+
     #[test]
     fn a_side_widened_for_two_gets_its_width_back_when_the_pair_breaks() {
         let need = side_by_side_width();
@@ -9493,12 +9737,12 @@ mod tests {
         let hidden = files_click(s);
         assert_ne!(hidden.last.files, FilesBack::default());
         assert_eq!(
-            hidden.last.after_load(hidden.sides, hidden.sides),
+            hidden.last.after_load(hidden.sides, hidden.sides, None),
             hidden.last,
             "its own write read back keeps it"
         );
         let other = Sides::left_only(PanelMode::BOOKMARKS);
-        let fresh = hidden.last.after_load(hidden.sides, other);
+        let fresh = hidden.last.after_load(hidden.sides, other, None);
         assert_eq!(fresh.files, FilesBack::default());
         assert_eq!(fresh.get(LocalFiles), hidden.last.get(LocalFiles));
     }
@@ -10890,7 +11134,10 @@ mod side_by_side_kept_tests {
         );
         RailState {
             sides: back.sides,
-            last: s.last.after_load(s.sides, back.sides).record(back.sides),
+            last: s
+                .last
+                .after_load(s.sides, back.sides, None)
+                .record(back.sides),
             ..s
         }
     }
