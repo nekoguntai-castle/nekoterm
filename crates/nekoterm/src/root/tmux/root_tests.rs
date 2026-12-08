@@ -233,3 +233,23 @@ fn closing_a_plain_tab_between_windows_shows_its_main_row_neighbour(cx: &mut Tes
         );
     });
 }
+
+#[gpui::test]
+fn close_others_on_a_session_entry_keeps_the_window_shown(cx: &mut TestAppContext) {
+    let (root, cx) = test_root(cx);
+    root.update_in(cx, |r, window, cx| {
+        Arc::make_mut(&mut r.settings).confirm_on_close = false;
+        let (_, a) = add_plain_tab(r, "a", window, cx);
+        let g = add_gateway_tab(r, "g", window, cx);
+        attach(r, &g, window, cx);
+        add_tmux_window(r, &g, 2, window, cx);
+        // Window @2's tab is shown (the person picked it).
+        let w2 = r.tmux_sessions(&[])[0].windows[1].tab_id;
+        r.select_tmux_tab(w2, window, cx);
+        assert_eq!(active_id(r), w2);
+        r.request_close_tabs(g.tab_id, vec![a], "Close other tabs", window, cx);
+        assert!(r.ws.tab_index_by_id(a).is_none(), "the other tab closed");
+        assert_eq!(active_id(r), w2, "the session's shown window stays shown");
+        assert_eq!(r.tmux_last_window.get(&g.tab_id), Some(&w2));
+    });
+}

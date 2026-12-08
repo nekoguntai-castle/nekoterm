@@ -1502,8 +1502,19 @@ impl Root {
             );
             return;
         }
+        // Showing the kept entry is not needed when it is already shown: a tmux session's entry
+        // is shown while any of its windows is, and selecting its gateway tab would replace the
+        // window with the Overview.
+        let kept_is_shown = {
+            let rows = self.tmux_rows();
+            rows.active_main
+                .and_then(|p| rows.main.get(p))
+                .and_then(|e| self.ws.tabs.get(e.tab_index))
+                .is_some_and(|t| t.id == keep_tab_id)
+        };
         if let Some(keep_idx) = self.ws.tab_index_by_id(keep_tab_id)
             && self.ws.active != keep_idx
+            && !kept_is_shown
         {
             self.select(keep_idx, window, cx);
         }
