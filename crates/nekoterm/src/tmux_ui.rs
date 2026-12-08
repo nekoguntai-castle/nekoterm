@@ -994,15 +994,19 @@ impl TmuxController {
         self.client.state().active_window.or(self.listed_active)
     }
 
-    /// Snapshot of gateway health and active windows for rendering the gateway status view.
-    pub fn gateway_summary(&self) -> GatewaySummary {
-        let active_win = self.active_window();
-        let session_name = self
-            .client
+    /// The attached session's name (as shown), once tmux has said it.
+    pub fn session_name(&self) -> Option<String> {
+        self.client
             .state()
             .session
             .as_ref()
-            .map(|(_, name)| tab_title_text(name, "tmux"));
+            .map(|(_, name)| tab_title_text(name, "tmux"))
+    }
+
+    /// Snapshot of gateway health and active windows for rendering the gateway status view.
+    pub fn gateway_summary(&self) -> GatewaySummary {
+        let active_win = self.active_window();
+        let session_name = self.session_name();
         let mut windows: Vec<GatewayWindowInfo> = self
             .window_to_tab
             .iter()

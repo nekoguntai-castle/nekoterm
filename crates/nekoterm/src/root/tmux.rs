@@ -35,6 +35,8 @@ pub(super) struct TmuxGatewayState {
     /// The session's palette entry (`ui::tmux_rows`), fixed when the gateway is first seen so a
     /// rename or a late session name never changes the colour.
     pub color_index: usize,
+    /// `color_index` is final (derived from host and session name; `tmux_rows::settle_color`).
+    pub color_fixed: bool,
     /// Order the gateways reached Attached in (0 until then): when several share a tab, the first attached owns its entry.
     pub attach_seq: u64,
     _cmd_task: Option<Task<()>>,
@@ -447,6 +449,23 @@ impl Root {
         }
     }
 
+    /// Fix the session's colour the first time its name is known (`tmux_rows::settle_color`).
+    pub(super) fn settle_tmux_color(&mut self, gateway_id: PaneId) {
+        let gateway_tab = self
+            .ws
+            .tab_index_of(gateway_id)
+            .map_or(0, |i| self.ws.tabs[i].id);
+        if let Some(gw) = self.tmux_gateways.get_mut(&gateway_id) {
+            let name = gw.controller.session_name();
+            (gw.color_index, gw.color_fixed) = tmux_rows::settle_color(
+                &gw.host_label,
+                name.as_deref(),
+                gateway_tab,
+                Some((gw.color_index, gw.color_fixed)),
+            );
+        }
+    }
+
     /// Toast everything the controller of `gateway_id` queued outside `feed_wire_bytes`.
     fn show_tmux_notices(&mut self, gateway_id: PaneId, cx: &mut Context<Self>) {
         let notices = self
@@ -518,11 +537,8 @@ impl Root {
             .ws
             .tab_index_of(gateway_id)
             .map_or(0, |i| self.ws.tabs[i].id);
-        let color_index = tmux_rows::session_palette_index(&tmux_rows::session_identity(
-            &host_label,
-            None,
-            gateway_tab,
-        ));
+        let (color_index, color_fixed) =
+            tmux_rows::settle_color(&host_label, None, gateway_tab, None);
         let attach_seq = if phase == TmuxGatewayPhase::Attached {
             self.tmux_attach_counter += 1;
             self.tmux_attach_counter
@@ -536,6 +552,7 @@ impl Root {
                 host_label,
                 controller,
                 color_index,
+                color_fixed,
                 attach_seq,
                 _cmd_task: Some(cmd_task),
                 _resize_task: None,
@@ -581,6 +598,7 @@ impl Root {
                     .get_mut(&gateway_id)
                     .map(|gw| gw.controller.feed_wire_bytes(&bytes))
                     .unwrap_or_default();
+                self.settle_tmux_color(gateway_id);
                 self.apply_tmux_actions(gateway_id, actions, window, cx);
             }
             TmuxAdapterMsg::ControlEnded => {

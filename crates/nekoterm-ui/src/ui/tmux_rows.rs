@@ -56,6 +56,35 @@ pub fn session_identity(host: &str, name: Option<&str>, gateway_tab: u64) -> Str
     }
 }
 
+/// The palette entry of a gateway's session, and whether it is final. `current` is what the
+/// gateway had before (`None` the first time). The colour is the session's own: host plus session
+/// name, so the same session attached again from another tab looks the same. It is derived the
+/// first time the name is known and never changes after (a rename keeps it); until then the
+/// gateway tab stands in and the entry is not final.
+pub fn settle_color(
+    host: &str,
+    name: Option<&str>,
+    gateway_tab: u64,
+    current: Option<(usize, bool)>,
+) -> (usize, bool) {
+    if let Some((index, true)) = current {
+        return (index, true);
+    }
+    if name.is_some_and(|n| !n.is_empty()) {
+        return (
+            session_palette_index(&session_identity(host, name, gateway_tab)),
+            true,
+        );
+    }
+    match current {
+        Some(unsettled) => unsettled,
+        None => (
+            session_palette_index(&session_identity(host, None, gateway_tab)),
+            false,
+        ),
+    }
+}
+
 /// The main-row title of a session: "<session> \u{b7} <host>", else the gateway's own title.
 pub fn session_title(host: &str, name: Option<&str>, fallback: &str) -> String {
     match name {
@@ -712,6 +741,37 @@ mod tests {
             .map(|i| session_palette_index(&format!("host{i}\u{1f}s{}", i * 7 + 1)))
             .collect();
         assert_eq!(used.len(), SESSION_PALETTE.len(), "every entry gets used");
+    }
+
+    #[test]
+    fn a_session_colour_follows_host_and_name_and_a_rename_never_changes_it() {
+        // Same host and session name from two different gateway tabs: the same colour.
+        let (a, a_fixed) = settle_color("web-01", Some("main"), 2, None);
+        let (b, b_fixed) = settle_color("web-01", Some("main"), 40, None);
+        assert_eq!(a, b);
+        assert!(a_fixed && b_fixed);
+        // Name unknown at first: the tab-based fallback, not fixed; learning the name fixes it.
+        let (early, early_fixed) = settle_color("web-01", None, 2, None);
+        assert!(!early_fixed);
+        let (learned, learned_fixed) =
+            settle_color("web-01", Some("main"), 2, Some((early, early_fixed)));
+        assert!(learned_fixed);
+        assert_eq!(
+            learned, a,
+            "the same session as one that knew its name at attach"
+        );
+        // A rename afterwards leaves it alone, whatever the new name hashes to.
+        for new_name in ["work", "build", "x", "y"] {
+            assert_eq!(
+                settle_color("web-01", Some(new_name), 2, Some((learned, true))),
+                (learned, true)
+            );
+        }
+        // An empty name is not a name.
+        assert_eq!(
+            settle_color("web-01", Some(""), 2, Some((early, false))),
+            (early, false)
+        );
     }
 
     #[test]
