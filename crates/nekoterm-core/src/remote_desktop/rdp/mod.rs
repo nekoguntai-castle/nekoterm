@@ -2250,6 +2250,33 @@ fn validate_svc_channel_id(
     Ok(channel_id)
 }
 
+/// The static virtual channels the client asks for in CS_NET, and where each one sits.
+#[derive(Debug, PartialEq, Eq)]
+struct RequestedChannels {
+    svcs: Vec<([u8; 8], u32)>,
+    cliprdr_idx: Option<usize>,
+    drdynvc_idx: Option<usize>,
+}
+
+fn requested_channels(config: &RemoteDesktopConfig) -> RequestedChannels {
+    let mut svcs: Vec<([u8; 8], u32)> = Vec::new();
+    let mut cliprdr_idx = None;
+    if config.clipboard_mode != RdpClipboardMode::Off {
+        cliprdr_idx = Some(svcs.len());
+        svcs.push((CLIPRDR_CHANNEL_NAME, CLIPRDR_CHANNEL_OPTIONS));
+    }
+    // Always asked for: whether the desktop follows the pane is the tab's Auto-resize toggle, decided
+    // at run time (`RemoteDesktopCommand::RequestResize`), so a session opened with it off can still
+    // turn it on.
+    let drdynvc_idx = Some(svcs.len());
+    svcs.push((DRDYNVC_CHANNEL_NAME, DRDYNVC_CHANNEL_OPTIONS));
+    RequestedChannels {
+        svcs,
+        cliprdr_idx,
+        drdynvc_idx,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn rdp_handshake<R, W>(
     config: &mut RemoteDesktopConfig,
@@ -2266,17 +2293,11 @@ where
     W: AsyncWrite + Unpin,
 {
     // Build requested Static Virtual Channels (CS_NET)
-    let mut requested_svcs: Vec<([u8; 8], u32)> = Vec::new();
-    let mut cliprdr_idx = None;
-    let mut drdynvc_idx = None;
-    if config.clipboard_mode != RdpClipboardMode::Off {
-        cliprdr_idx = Some(requested_svcs.len());
-        requested_svcs.push((CLIPRDR_CHANNEL_NAME, CLIPRDR_CHANNEL_OPTIONS));
-    }
-    if config.dynamic_resize {
-        drdynvc_idx = Some(requested_svcs.len());
-        requested_svcs.push((DRDYNVC_CHANNEL_NAME, DRDYNVC_CHANNEL_OPTIONS));
-    }
+    let RequestedChannels {
+        svcs: requested_svcs,
+        cliprdr_idx,
+        drdynvc_idx,
+    } = requested_channels(config);
 
     // 2. MCS Connect-Initial / Connect-Response
     let mcs_init = encode_mcs_connect_initial_with_channels(
@@ -2335,15 +2356,14 @@ where
         )?),
         None => None,
     };
-    let drdynvc_channel = match drdynvc_idx.and_then(|i| mcs_info.channel_ids.get(i).copied()) {
-        Some(id) => Some(validate_svc_channel_id(
-            id,
-            mcs_info.io_channel,
-            user_id,
-            cliprdr_channel,
-        )?),
-        None => None,
-    };
+    // `drdynvc` is always asked for but only serves Display Control: an unusable id from the
+    // server means "no dynamic resize" (the UI never hears `DynamicResizeSupported(true)`), never a
+    // refused connection.
+    let drdynvc_channel = drdynvc_idx
+        .and_then(|i| mcs_info.channel_ids.get(i).copied())
+        .and_then(|id| {
+            validate_svc_channel_id(id, mcs_info.io_channel, user_id, cliprdr_channel).ok()
+        });
 
     let mut channels_to_join = Vec::with_capacity(2 + mcs_info.channel_ids.len());
     channels_to_join.push(user_id);
@@ -2458,6 +2478,21 @@ where
     })
 }
 
+/// Forward what the Display Control state machine reports to the UI.
+async fn send_display_control_events(
+    ev_tx: &mpsc::Sender<RemoteDesktopEvent>,
+    act: &display_control::DisplayControlActions,
+) {
+    if let Some(o) = act.resize_outcome {
+        let _ = ev_tx.send(RemoteDesktopEvent::ResizeOutcome(o)).await;
+    }
+    if let Some(sup) = act.support_changed {
+        let _ = ev_tx
+            .send(RemoteDesktopEvent::DynamicResizeSupported(sup))
+            .await;
+    }
+}
+
 enum ReactivateOutcome {
     Active { width: u16, height: u16 },
     Exit,
@@ -2506,8 +2541,17 @@ where
                                 .await;
                             return Ok(ReactivateOutcome::Exit);
                         }
-                        Some(RemoteDesktopCommand::RequestResize { width, height }) => {
-                            display_control.queue_pending_resize(width, height);
+                        Some(RemoteDesktopCommand::RequestResize { width, height, id }) => {
+                            if let Some(o) =
+                                display_control.queue_pending_resize(width, height, id)
+                            {
+                                let _ = ev_tx.send(RemoteDesktopEvent::ResizeOutcome(o)).await;
+                            }
+                        }
+                        Some(RemoteDesktopCommand::CancelResize) => {
+                            if let Some(o) = display_control.cancel_resize() {
+                                let _ = ev_tx.send(RemoteDesktopEvent::ResizeOutcome(o)).await;
+                            }
                         }
                         Some(RemoteDesktopCommand::SetViewOnly(v)) => {
                             *view_only = v;
@@ -2554,11 +2598,7 @@ where
                         other_seen += 1;
                         let act = display_control.on_svc_pdu(body);
                         write_svc_chunks(writer, user_id, chan, &act.outbound_chunks).await?;
-                        if let Some(sup) = act.support_changed {
-                            let _ = ev_tx
-                                .send(RemoteDesktopEvent::DynamicResizeSupported(sup))
-                                .await;
-                        }
+                        send_display_control_events(ev_tx, &act).await;
                         continue;
                     }
                     if chan != io_channel {
@@ -2608,12 +2648,17 @@ where
                                 height: new_h,
                             })
                             .await;
+                        let (follow_chunks, follow) = display_control.on_resized(
+                            new_w,
+                            new_h,
+                            *view_only,
+                            std::time::Instant::now(),
+                        );
                         if let Some(dvc_chan) = drdynvc_channel {
-                            let follow_chunks =
-                                display_control.on_resized(new_w, new_h, *view_only);
                             write_svc_chunks(writer, user_id, dvc_chan, &follow_chunks).await?;
-                        } else {
-                            let _ = display_control.on_resized(new_w, new_h, *view_only);
+                        }
+                        if let Some(o) = follow {
+                            let _ = ev_tx.send(RemoteDesktopEvent::ResizeOutcome(o)).await;
                         }
                         return Ok(ReactivateOutcome::Active {
                             width: new_w,
@@ -2719,7 +2764,19 @@ where
     let mut display_control = DisplayControlState::new(cur_w, cur_h);
 
     loop {
+        // A layout the server has not answered stops being waited for (`ResizeResult::NoAnswer`).
+        let answer_deadline = display_control.answer_deadline();
         tokio::select! {
+            () = async {
+                match answer_deadline {
+                    Some(d) => tokio::time::sleep_until(tokio::time::Instant::from_std(d)).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(o) = display_control.expire_in_flight(std::time::Instant::now()) {
+                    let _ = ev_tx.send(RemoteDesktopEvent::ResizeOutcome(o)).await;
+                }
+            }
             cmd_opt = cmd_rx.recv() => {
                 let Some(cmd) = cmd_opt else {
                     break;
@@ -2799,10 +2856,24 @@ where
                     RemoteDesktopCommand::SetClipboardEnabled(en) => {
                         cliprdr.set_enabled(en);
                     }
-                    RemoteDesktopCommand::RequestResize { width, height } => {
+                    RemoteDesktopCommand::RequestResize { width, height, id } => {
+                        // Without the channel `display_control` is never supported, so the
+                        // outcome is `Unsupported`.
+                        let (chunks, outcome) = display_control.request_resize(
+                            width,
+                            height,
+                            id,
+                            view_only,
+                            std::time::Instant::now(),
+                        );
                         if let Some(chan) = hs.drdynvc_channel {
-                            let chunks = display_control.request_resize(width, height, view_only);
                             write_svc_chunks(&mut writer, hs.user_id, chan, &chunks).await?;
+                        }
+                        let _ = ev_tx.send(RemoteDesktopEvent::ResizeOutcome(outcome)).await;
+                    }
+                    RemoteDesktopCommand::CancelResize => {
+                        if let Some(o) = display_control.cancel_resize() {
+                            let _ = ev_tx.send(RemoteDesktopEvent::ResizeOutcome(o)).await;
                         }
                     }
                 }
@@ -2830,11 +2901,7 @@ where
                             let act = display_control.on_svc_pdu(body);
                             write_svc_chunks(&mut writer, hs.user_id, chan, &act.outbound_chunks)
                                 .await?;
-                            if let Some(sup) = act.support_changed {
-                                let _ = ev_tx
-                                    .send(RemoteDesktopEvent::DynamicResizeSupported(sup))
-                                    .await;
-                            }
+                            send_display_control_events(&ev_tx, &act).await;
                             continue;
                         }
                         if chan != hs.io_channel || body.len() < 6 {
@@ -2925,9 +2992,35 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote_desktop::{RemoteDesktopProtocol, RemoteDesktopSession};
+    use crate::remote_desktop::{
+        RemoteDesktopProtocol, RemoteDesktopSession, ResizeOutcome, ResizeResult,
+    };
     use std::time::Duration;
     use tokio::net::TcpListener;
+
+    /// The client always asks for `drdynvc`, so whether the desktop follows the pane is decided at
+    /// run time by the tab's Auto-resize toggle, never by what the session was opened with.
+    #[test]
+    fn drdynvc_is_requested_whatever_the_auto_resize_toggle_was() {
+        for clipboard_mode in [
+            RdpClipboardMode::Off,
+            RdpClipboardMode::Manual,
+            RdpClipboardMode::Bidirectional,
+        ] {
+            let cfg = RemoteDesktopConfig {
+                protocol: RemoteDesktopProtocol::Rdp,
+                clipboard_mode,
+                ..Default::default()
+            };
+            let ch = requested_channels(&cfg);
+            let idx = ch.drdynvc_idx.expect("drdynvc requested");
+            assert_eq!(ch.svcs[idx].0, DRDYNVC_CHANNEL_NAME);
+            assert_eq!(
+                ch.cliprdr_idx.is_some(),
+                clipboard_mode != RdpClipboardMode::Off
+            );
+        }
+    }
 
     #[test]
     fn tpkt_and_x224_negotiation_encoding_and_failures() {
@@ -3344,7 +3437,6 @@ mod tests {
             password: Some(Zeroizing::new("secret".into())),
             width: 8,
             height: 8,
-            dynamic_resize: false,
             ..Default::default()
         };
         let fb = Arc::new(Mutex::new(Framebuffer::new(8, 8).unwrap()));
@@ -3660,7 +3752,6 @@ mod tests {
             RemoteDesktopConfig {
                 width: 8,
                 height: 8,
-                dynamic_resize: false,
                 ..Default::default()
             },
             true,
@@ -3795,7 +3886,6 @@ mod tests {
                         RemoteDesktopConfig {
                             width: 8,
                             height: 8,
-                            dynamic_resize: false,
                             ..Default::default()
                         },
                         true,
@@ -3882,7 +3972,6 @@ mod tests {
                     RemoteDesktopConfig {
                         width: 64,
                         height: 64,
-                        dynamic_resize: false,
                         ..Default::default()
                     },
                     true,
@@ -4145,7 +4234,6 @@ mod tests {
                 width: 800,
                 height: 600,
                 clipboard_mode: RdpClipboardMode::Bidirectional,
-                dynamic_resize: true,
                 ..Default::default()
             };
             let fb = Arc::new(Mutex::new(Framebuffer::new(800, 600).unwrap()));
@@ -4182,6 +4270,7 @@ mod tests {
                             .send(RemoteDesktopCommand::RequestResize {
                                 width: 1441,
                                 height: 900,
+                                id: 0,
                             })
                             .await
                             .unwrap();
@@ -4267,7 +4356,6 @@ mod tests {
                 RemoteDesktopConfig {
                     width: 64,
                     height: 64,
-                    dynamic_resize: false,
                     ..Default::default()
                 },
                 true,
@@ -4344,9 +4432,10 @@ mod tests {
         let srv = tokio::spawn(async move {
             let mut srv_r = BufReader::new(srv_r);
             let _ = read_pdu(&mut srv_r).await.unwrap();
-            // Assign cliprdr == drdynvc == 1004 (collision!)
+            // Assign cliprdr == the I/O channel 1003 (collision!). A bad drdynvc id alone is not
+            // fatal (`an_unusable_drdynvc_channel_id_does_not_refuse_the_connection`).
             srv_w
-                .write_all(&build_mcs_connect_response(1003, &[1004, 1004]))
+                .write_all(&build_mcs_connect_response(1003, &[1003, 1004]))
                 .await
                 .unwrap();
             let _ = read_pdu(&mut srv_r).await.unwrap();
@@ -4365,7 +4454,6 @@ mod tests {
                 width: 64,
                 height: 64,
                 clipboard_mode: RdpClipboardMode::Manual,
-                dynamic_resize: true,
                 ..Default::default()
             },
             true,
@@ -4379,6 +4467,166 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("colliding SVC channel"), "{err}");
         let _ = srv.await;
+    }
+
+    /// Handshake against a mock server that assigns `svc_ids` in SC_NET. After activation, when
+    /// `clip_chan` is given, the server runs the CLIPRDR handshake on it (the client must answer
+    /// there), then sends `drdynvc` capabilities and a Display Control channel on that same id;
+    /// on id 0 it sends nothing more. Returns every event the client emits in that time, or the
+    /// error the connection failed with.
+    async fn connect_with_svc_ids(
+        svc_ids: &'static [u16],
+        clipboard_mode: RdpClipboardMode,
+        clip_chan: Option<u16>,
+    ) -> Result<Vec<RemoteDesktopEvent>, RemoteDesktopError> {
+        let (srv_stream, cli_stream) = tokio::io::duplex(64 * 1024);
+        let (srv_r, mut srv_w) = tokio::io::split(srv_stream);
+        let (cli_r, cli_w) = tokio::io::split(cli_stream);
+        let srv = tokio::spawn(async move {
+            let mut srv_r = BufReader::new(srv_r);
+            let _ = read_pdu(&mut srv_r).await.ok()?;
+            srv_w
+                .write_all(&build_mcs_connect_response(1003, svc_ids))
+                .await
+                .ok()?;
+            let _ = read_pdu(&mut srv_r).await.ok()?;
+            let _ = read_pdu(&mut srv_r).await.ok()?;
+            srv_w
+                .write_all(&wrap_x224_data(&[MCS_ATTACH_USER_CFM, 0x00, 0x00, 0x05]).unwrap())
+                .await
+                .ok()?;
+            let mut joins = vec![1006u16, 1003u16];
+            for &id in svc_ids {
+                if id != 0 && !joins.contains(&id) {
+                    joins.push(id);
+                }
+            }
+            for chan in joins {
+                let _ = read_pdu(&mut srv_r).await.ok()?;
+                let mut cfm = vec![MCS_CHANNEL_JOIN_CFM, 0x00, 0x00, 0x05];
+                cfm.extend_from_slice(&chan.to_be_bytes());
+                cfm.extend_from_slice(&chan.to_be_bytes());
+                srv_w.write_all(&wrap_x224_data(&cfm).unwrap()).await.ok()?;
+            }
+            let _ = read_pdu(&mut srv_r).await.ok()?;
+            let da = build_demand_active_pdu(26, 0x0001_0001);
+            srv_w.write_all(&wrap_mcs_send_data_ind(&da)).await.ok()?;
+            for _ in 0..5 {
+                let _ = read_pdu(&mut srv_r).await.ok()?;
+            }
+            let mut clip_answers = 0;
+            if let Some(chan) = clip_chan {
+                // CB_MONITOR_READY: the client answers CB_CLIP_CAPS + CB_FORMAT_LIST on `chan`.
+                let mon_ready = cliprdr::chunk_svc_pdu(&[1, 0, 0, 0, 0, 0, 0, 0], 0)
+                    .pop()
+                    .unwrap();
+                srv_w
+                    .write_all(&wrap_mcs_send_data_ind_on(chan, &mon_ready))
+                    .await
+                    .ok()?;
+                for _ in 0..2 {
+                    let IncomingPdu::Tpkt(t) = read_pdu(&mut srv_r).await.ok()? else {
+                        return None;
+                    };
+                    if decode_client_mcs_send_data_req(&t).0 == chan {
+                        clip_answers += 1;
+                    }
+                }
+                // drdynvc caps, a Display Control channel and its caps, all on `chan`.
+                let caps = [0x50u8, 0x00, 0x02, 0x00];
+                let mut create = vec![0x10u8, 1]; // DYNVC_CREATE, channel 1
+                create.extend_from_slice(b"Microsoft::Windows::RDS::DisplayControl\0");
+                let mut disp_caps = vec![0x30u8, 1];
+                disp_caps.extend_from_slice(&5u32.to_le_bytes());
+                disp_caps.extend_from_slice(&20u32.to_le_bytes());
+                disp_caps.extend_from_slice(&1u32.to_le_bytes());
+                disp_caps.extend_from_slice(&3840u32.to_le_bytes());
+                disp_caps.extend_from_slice(&2160u32.to_le_bytes());
+                for pdu in [&caps[..], &create, &disp_caps] {
+                    let svc = cliprdr::chunk_svc_pdu(pdu, 0).pop().unwrap();
+                    srv_w
+                        .write_all(&wrap_mcs_send_data_ind_on(chan, &svc))
+                        .await
+                        .ok()?;
+                }
+            }
+            // Keep the connection open until the client goes away.
+            let _ = read_pdu(&mut srv_r).await;
+            Some(clip_answers)
+        });
+        let fb = Arc::new(Mutex::new(Framebuffer::new(64, 64).unwrap()));
+        let (cmd_tx, cmd_rx) = mpsc::channel(8);
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+        let mut cli = tokio::spawn(run_after_transport(
+            RemoteDesktopConfig {
+                width: 64,
+                height: 64,
+                clipboard_mode,
+                ..Default::default()
+            },
+            true,
+            BufReader::new(cli_r),
+            cli_w,
+            fb,
+            cmd_rx,
+            ev_tx,
+        ));
+        let mut events = Vec::new();
+        loop {
+            tokio::select! {
+                ev = tokio::time::timeout(Duration::from_millis(300), ev_rx.recv()) => match ev {
+                    Ok(Some(e)) => events.push(e),
+                    _ => break,
+                },
+                res = &mut cli => {
+                    return match res {
+                        Ok(Err(e)) => Err(e),
+                        _ => Err(RemoteDesktopError::Protocol("session ended".into())),
+                    };
+                }
+            }
+        }
+        let _ = cmd_tx.send(RemoteDesktopCommand::Disconnect).await;
+        let clip_answers = tokio::time::timeout(Duration::from_secs(2), srv).await;
+        if clip_chan.is_some() {
+            assert!(
+                matches!(clip_answers, Ok(Ok(Some(2)))),
+                "the clipboard channel answered on its id: {clip_answers:?}"
+            );
+        }
+        Ok(events)
+    }
+
+    /// Review item 2: `drdynvc` is always asked for, so a server that gives it an unusable channel
+    /// id means "no Display Control", never a refused connection; the clipboard channel still
+    /// works on its own id, and Display Control traffic on a colliding id is not taken as support.
+    #[tokio::test]
+    async fn an_unusable_drdynvc_channel_id_does_not_refuse_the_connection() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for (ids, mode, clip) in [
+                // Channel id 0 for drdynvc (no clipboard requested).
+                (&[0u16][..], RdpClipboardMode::Off, None),
+                // drdynvc colliding with cliprdr.
+                (&[1004, 1004][..], RdpClipboardMode::Manual, Some(1004)),
+                // drdynvc colliding with the I/O channel.
+                (&[1003][..], RdpClipboardMode::Off, None),
+            ] {
+                let ev = connect_with_svc_ids(ids, mode, clip).await;
+                let Ok(events) = ev else {
+                    panic!("{ids:?}: {ev:?}");
+                };
+                assert!(
+                    matches!(events.first(), Some(RemoteDesktopEvent::Connected { .. })),
+                    "{ids:?}: {events:?}"
+                );
+                assert!(
+                    !events.contains(&RemoteDesktopEvent::DynamicResizeSupported(true)),
+                    "{ids:?}: {events:?}"
+                );
+            }
+        })
+        .await
+        .expect("timed out");
     }
 
     #[tokio::test]
@@ -4501,7 +4749,6 @@ mod tests {
                     RemoteDesktopConfig {
                         width: 800,
                         height: 600,
-                        dynamic_resize: true,
                         ..Default::default()
                     },
                     true,
@@ -4516,6 +4763,8 @@ mod tests {
 
             // Wait for DynamicResizeSupported(true), then fire interleaved RequestResize commands
             // right while the server splits DemandActivePDU across two writes!
+            let mut outcomes = Vec::new();
+            let mut resized = false;
             while let Ok(Some(ev)) =
                 tokio::time::timeout(Duration::from_secs(3), ev_rx.recv()).await
             {
@@ -4526,6 +4775,7 @@ mod tests {
                             .send(RemoteDesktopCommand::RequestResize {
                                 width: 1360,
                                 height: 768,
+                                id: 1,
                             })
                             .await
                             .unwrap();
@@ -4534,18 +4784,46 @@ mod tests {
                             .send(RemoteDesktopCommand::RequestResize {
                                 width: 1600,
                                 height: 900,
+                                id: 2,
                             })
                             .await
                             .unwrap();
                     }
+                    RemoteDesktopEvent::ResizeOutcome(o) => outcomes.push((resized, o)),
                     RemoteDesktopEvent::Resized { width, height } => {
                         assert_eq!((width, height), (1280, 720));
-                        break;
+                        resized = true;
                     }
                     RemoteDesktopEvent::Disconnected(r) => panic!("unexpected disconnect: {r:?}"),
                     _ => {}
                 }
+                if outcomes.iter().any(|(_, o)| o.id == 2) {
+                    break;
+                }
             }
+            // The outcome wiring through the reactivation loop: the first request was replaced
+            // while queued, the second is sent after the reactivation ends.
+            assert_eq!(
+                outcomes,
+                vec![
+                    (
+                        false,
+                        ResizeOutcome {
+                            id: 1,
+                            asked: (1360, 768),
+                            result: ResizeResult::Superseded
+                        }
+                    ),
+                    (
+                        true,
+                        ResizeOutcome {
+                            id: 2,
+                            asked: (1600, 900),
+                            result: ResizeResult::Sent { size: (1600, 900) }
+                        }
+                    ),
+                ]
+            );
 
             tokio::time::timeout(Duration::from_secs(2), srv)
                 .await

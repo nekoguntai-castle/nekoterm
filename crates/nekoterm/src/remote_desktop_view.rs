@@ -21,7 +21,8 @@ use gpui::{
 };
 use nekoterm_core::remote_desktop::{
     DisconnectReason, RdpClipboardMode, RdpSecurityMode, RemoteDesktopCommand, RemoteDesktopConfig,
-    RemoteDesktopEvent as CoreEvent, RemoteDesktopProtocol, RemoteDesktopSession,
+    RemoteDesktopEvent as CoreEvent, RemoteDesktopProtocol, RemoteDesktopSession, ResizeOutcome,
+    ResizeResult,
 };
 use nekoterm_store::lease::Leased;
 use nekoterm_store::model::{
@@ -52,12 +53,12 @@ pub struct RemoteDesktopPlan {
     pub password: Option<SavedRdPassword>,
     pub width: u16,
     pub height: u16,
-    pub view_only: bool,
-    pub scale_to_fit: bool,
     pub tls_accept_self_signed: bool,
     pub security_mode: RdpSecurityMode,
     pub clipboard_mode: RdpClipboardMode,
-    pub dynamic_resize: bool,
+    /// What the control strip shows when a tab opens with this plan (the bookmark's settings).
+    /// Read once, by `RemoteDesktopView::new`; a running tab keeps its own (`SessionToggles`).
+    pub start_toggles: SessionToggles,
     pub label: String,
     pub bookmark_id: Option<String>,
     pub trust: Option<Box<crate::binding_trust::Trust>>,
@@ -76,7 +77,7 @@ impl std::fmt::Debug for RemoteDesktopPlan {
             .field("has_password", &self.password.is_some())
             .field("security_mode", &self.security_mode)
             .field("clipboard_mode", &self.clipboard_mode)
-            .field("dynamic_resize", &self.dynamic_resize)
+            .field("start_toggles", &self.start_toggles)
             .field("private", &self.private)
             .finish()
     }
@@ -98,8 +99,6 @@ impl RemoteDesktopPlan {
             password,
             width: r.width,
             height: r.height,
-            view_only: r.view_only,
-            scale_to_fit: r.scale_to_fit,
             tls_accept_self_signed: r.tls_accept_self_signed,
             security_mode: match r.security_mode {
                 StoreSecurityMode::Auto => RdpSecurityMode::Auto,
@@ -111,7 +110,11 @@ impl RemoteDesktopPlan {
                 StoreClipboardMode::Manual => RdpClipboardMode::Manual,
                 StoreClipboardMode::Bidirectional => RdpClipboardMode::Bidirectional,
             },
-            dynamic_resize: r.dynamic_resize,
+            start_toggles: SessionToggles {
+                auto_resize: r.dynamic_resize,
+                view_only: r.view_only,
+                scale_to_fit: r.scale_to_fit,
+            },
             label,
             bookmark_id,
             trust: None,
@@ -136,12 +139,15 @@ impl RemoteDesktopPlan {
             password,
             width: 1280,
             height: 720,
-            view_only: v.view_only,
-            scale_to_fit: v.scale_to_fit,
             tls_accept_self_signed: false,
             security_mode: RdpSecurityMode::Auto,
             clipboard_mode: RdpClipboardMode::Off,
-            dynamic_resize: false,
+            // VNC has no desktop resize: Auto-resize is RDP-only and never shown for VNC.
+            start_toggles: SessionToggles {
+                auto_resize: false,
+                view_only: v.view_only,
+                scale_to_fit: v.scale_to_fit,
+            },
             label,
             bookmark_id,
             trust: None,
@@ -410,7 +416,6 @@ fn rdp_target_changed(
         || prev.tls_accept_self_signed != next.tls_accept_self_signed
         || prev.security_mode != next.security_mode
         || prev.clipboard_mode != next.clipboard_mode
-        || prev.dynamic_resize != next.dynamic_resize
 }
 
 /// Where the password for the next start comes from. One value per tab, so Reconnect and Edit and
@@ -471,7 +476,9 @@ fn edit_user_prefill(plan: &RemoteDesktopPlan) -> String {
 }
 
 /// What an edited retry carries over from the old plan, decided in one place. The saved password,
-/// a typed password and the bookmark link are never carried (the caller drops them).
+/// a typed password and the bookmark link are never carried (the caller drops them). The control
+/// strip's toggles are not part of the plan and not in this list: the tab keeps them on every
+/// start (`SessionToggles`).
 #[derive(Debug, PartialEq, Eq)]
 struct EditCarry {
     keeps_typed_password: bool,
@@ -516,6 +523,282 @@ impl EditCarry {
             tls_accept_self_signed: old.tls_accept_self_signed && !target_changed,
             clipboard_mode,
         }
+    }
+}
+
+/// The control strip's toggles. They are session state, not part of the connection plan: a tab
+/// starts with the plan's `start_toggles` (the bookmark's settings) and from then on owns them.
+/// The rule for later starts in the same tab is one rule: every start keeps them, whether it is
+/// Reconnect through the bookmark (`restart` with a fresh plan), Reconnect without one
+/// (`restart_same`), Edit and retry, or a password retry. A new tab starts from the bookmark again.
+/// Auto-resize only decides at run time whether to ask the server for the pane's size; the client
+/// always negotiates the resize channel. It is RDP-only (VNC tabs start with it off and never
+/// show the chip); view-only and scale apply to both protocols.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionToggles {
+    pub auto_resize: bool,
+    pub view_only: bool,
+    pub scale_to_fit: bool,
+}
+
+/// Where a desktop resize the client asked for stands (`ResizeState::phase`). The size the
+/// desktop has reached is the view's `fb_size`; this holds only what was asked, so "asked for"
+/// and "reached" are no longer one field. Every request ends: the session answers each
+/// `RequestResize` with a `ResizeOutcome` carrying the request's id, and a layout it sent ends
+/// with the server's resize to the sent size or with `ResizeResult::NoAnswer`.
+///
+/// Transitions (`want`, `fire`, `outcome`, `resized`, `cancel`, `set_supported`):
+/// - `Idle` -> `Scheduled` when the pane wants a size the desktop is not at and that was not
+///   declined; `Scheduled` -> `Asked { id }` when the debounce ends (`fire` picks a new id).
+/// - Only an outcome with the current request's id counts; any other (an earlier request, even
+///   of the same size) is ignored.
+/// - `Asked` -> `Requested { sent }` on `Sent`/`InFlight` (the size the session really asked the
+///   server for); -> `Idle` on every "not sent" outcome (`AlreadyAtSize` declines the pane size
+///   when the session's aligned size differs from it); -> `Unsupported` on `Unsupported`.
+/// - `Requested` -> `Idle` on a resize to the sent size (a sent size other than the pane's is
+///   declined) or on `NoAnswer` (declined). A resize to any other size (the answer to an earlier
+///   layout, or the server's own) keeps it waiting, so a server that clamps is declined after
+///   `RESIZE_ANSWER_WAIT`, not at once.
+/// - A resize outside `Requested` is the server's own: in `Idle` it clears the decline only when
+///   the size really changed (a same-size reactivation changes nothing); `Scheduled` and `Asked`
+///   keep going.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResizePhase {
+    /// No live session, or the server has no Display Control channel: nothing is asked.
+    Unsupported,
+    /// Nothing waiting. `declined` is a pane size the server (or the session's alignment) could
+    /// not reach; it is not asked for again until the server changes size on its own, the pane
+    /// wants another size, or resizing is switched off and on (`cancel`).
+    Idle { declined: Option<(u16, u16)> },
+    /// The pane wants `target`; the request goes to the session when the debounce ends (`fire`).
+    Scheduled { target: (u16, u16) },
+    /// `RequestResize { id }` for `target` was given to the session; its outcome has not come.
+    Asked { target: (u16, u16), id: u64 },
+    /// The session sent the server a layout for `sent` (its aligned size for `target`); the
+    /// server's resize to `sent` is the answer.
+    Requested {
+        target: (u16, u16),
+        sent: (u16, u16),
+        id: u64,
+    },
+}
+
+/// Whether the session has been told about the last `cancel` (`RemoteDesktopCommand::CancelResize`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CancelDelivery {
+    /// Nothing owed.
+    Delivered,
+    /// The command channel was full: send `CancelResize` before anything else resize-related.
+    Owed,
+}
+
+/// The view's resize bookkeeping: the phase, the request-id counter and an owed cancel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ResizeState {
+    phase: ResizePhase,
+    /// The id of the last request given to the session (ids start at 1).
+    last_id: u64,
+    cancel: CancelDelivery,
+}
+
+impl PartialEq<ResizePhase> for ResizeState {
+    fn eq(&self, other: &ResizePhase) -> bool {
+        self.phase == *other
+    }
+}
+
+impl ResizeState {
+    pub(crate) fn new() -> Self {
+        Self {
+            phase: ResizePhase::Unsupported,
+            last_id: 0,
+            cancel: CancelDelivery::Delivered,
+        }
+    }
+
+    pub(crate) fn phase(self) -> ResizePhase {
+        self.phase
+    }
+
+    pub(crate) fn is_supported(self) -> bool {
+        self.phase != ResizePhase::Unsupported
+    }
+
+    /// The session ended: nothing is asked and nothing is owed to it. The id counter goes on, so
+    /// an outcome from the old session can never match a request in the next one.
+    pub(crate) fn reset(&mut self) {
+        self.phase = ResizePhase::Unsupported;
+        self.cancel = CancelDelivery::Delivered;
+    }
+
+    /// The session says whether the server has Display Control.
+    pub(crate) fn set_supported(&mut self, yes: bool) {
+        self.phase = match (self.phase, yes) {
+            (_, false) => ResizePhase::Unsupported,
+            (ResizePhase::Unsupported, true) => ResizePhase::Idle { declined: None },
+            (s, true) => s,
+        };
+    }
+
+    /// Auto-resize or view-only was switched: stop waiting and forget any declined size, so
+    /// turning resizing back on asks again. The view sends `CancelResize` with it
+    /// (`RemoteDesktopView::cancel_resize`); `cancel_not_delivered` records a refused send.
+    pub(crate) fn cancel(&mut self) {
+        if self.is_supported() {
+            self.phase = ResizePhase::Idle { declined: None };
+        }
+    }
+
+    /// `CancelResize` could not be given to the session: it is owed.
+    pub(crate) fn cancel_not_delivered(&mut self) {
+        self.cancel = CancelDelivery::Owed;
+    }
+
+    pub(crate) fn cancel_owed(self) -> bool {
+        self.cancel == CancelDelivery::Owed
+    }
+
+    /// The owed `CancelResize` was given to the session.
+    pub(crate) fn cancel_delivered(&mut self) {
+        self.cancel = CancelDelivery::Delivered;
+    }
+
+    /// The pane wants `target` while the desktop is at `fb`; `allowed` is whether resizing is on
+    /// now (Auto-resize on, not view-only, connected). Returns the size to start a debounce for.
+    pub(crate) fn want(
+        &mut self,
+        target: Option<(u16, u16)>,
+        fb: (u16, u16),
+        allowed: bool,
+    ) -> Option<(u16, u16)> {
+        use ResizePhase as P;
+        if !allowed {
+            if matches!(self.phase, P::Scheduled { .. }) {
+                self.phase = P::Idle { declined: None };
+            }
+            return None;
+        }
+        let t = target?;
+        match self.phase {
+            P::Unsupported => None,
+            P::Idle { declined } => {
+                if t == fb || declined == Some(t) {
+                    None
+                } else {
+                    self.phase = P::Scheduled { target: t };
+                    Some(t)
+                }
+            }
+            P::Scheduled { target } if target == t => None,
+            P::Scheduled { .. } if t == fb => {
+                self.phase = P::Idle { declined: None };
+                None
+            }
+            // Under way: its outcome or answer comes first; a pane back at the current size waits.
+            P::Asked { target, .. } | P::Requested { target, .. } if target == t || t == fb => None,
+            P::Scheduled { .. } | P::Asked { .. } | P::Requested { .. } => {
+                self.phase = P::Scheduled { target: t };
+                Some(t)
+            }
+        }
+    }
+
+    /// The debounce for `target` ended with the desktop at `fb`. Returns the id to send the
+    /// request with, or `None` when nothing is to be sent.
+    pub(crate) fn fire(&mut self, target: (u16, u16), fb: (u16, u16)) -> Option<u64> {
+        match self.phase {
+            ResizePhase::Scheduled { target: t } if t == target => {
+                if fb == t {
+                    self.phase = ResizePhase::Idle { declined: None };
+                    None
+                } else {
+                    self.last_id += 1;
+                    self.phase = ResizePhase::Asked {
+                        target: t,
+                        id: self.last_id,
+                    };
+                    Some(self.last_id)
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The session reports what it did with a request (or that a sent layout got no answer).
+    /// Only the outcome of the current request (same id) counts.
+    pub(crate) fn outcome(&mut self, o: ResizeOutcome) {
+        use ResizePhase as P;
+        self.phase = match (self.phase, o.result) {
+            (P::Asked { target, id }, r) if o.id == id => match r {
+                ResizeResult::Sent { size } | ResizeResult::InFlight { size } => P::Requested {
+                    target,
+                    sent: size,
+                    id,
+                },
+                ResizeResult::AlreadyAtSize { size } => P::Idle {
+                    declined: (size != target).then_some(target),
+                },
+                ResizeResult::NoAnswer { .. } => P::Idle {
+                    declined: Some(target),
+                },
+                ResizeResult::Unsupported => P::Unsupported,
+                ResizeResult::ViewOnly | ResizeResult::Superseded | ResizeResult::Cancelled => {
+                    P::Idle { declined: None }
+                }
+            },
+            (P::Requested { target, id, .. }, ResizeResult::NoAnswer { .. }) if o.id == id => {
+                P::Idle {
+                    declined: Some(target),
+                }
+            }
+            (s, _) => s,
+        };
+    }
+
+    /// The server changed the desktop from `old` to `new` (`new` may equal `old`).
+    pub(crate) fn resized(&mut self, old: (u16, u16), new: (u16, u16)) {
+        use ResizePhase as P;
+        self.phase = match self.phase {
+            P::Unsupported => P::Unsupported,
+            // The answer to our layout; a sent size other than the pane's is declined.
+            P::Requested { target, sent, .. } if new == sent => P::Idle {
+                declined: (new != target).then_some(target),
+            },
+            // Another size: an earlier layout's answer or the server's own; ours keeps waiting.
+            s @ P::Requested { .. } => s,
+            // The server resized on its own: an earlier decline no longer stands, unless nothing
+            // changed (a same-size reactivation).
+            P::Idle { declined } => P::Idle {
+                declined: if old == new { declined } else { None },
+            },
+            // On its own, while ours is still waiting or with the session: ours goes on.
+            s @ (P::Scheduled { .. } | P::Asked { .. }) => s,
+        };
+    }
+
+    #[cfg(test)]
+    pub(crate) fn at(phase: ResizePhase) -> Self {
+        Self {
+            phase,
+            ..Self::new()
+        }
+    }
+}
+
+/// Why the Auto-resize chip cannot be used now, for its tooltip (`None`: it can).
+fn auto_resize_unavailable_reason(
+    connected: bool,
+    supported: bool,
+    view_only: bool,
+) -> Option<&'static str> {
+    if !connected {
+        Some("Auto-resize: available once connected")
+    } else if view_only {
+        Some("Auto-resize: off while view-only")
+    } else if !supported {
+        Some("Auto-resize: this server does not offer dynamic resize")
+    } else {
+        None
     }
 }
 
@@ -594,9 +877,13 @@ pub struct RemoteDesktopView {
     fb_dirty: bool,
     remote_clipboard: Option<String>,
     last_synced_clip_hash: Option<[u8; 32]>,
-    dynamic_resize_supported: bool,
-    resize_gen: u64,
-    last_resize_target: Option<(u16, u16)>,
+    /// The control strip's toggles; owned by the tab, kept across restarts (`SessionToggles`).
+    toggles: SessionToggles,
+    resize: ResizeState,
+    /// The desktop size the server last reported (`Connected`, `Resized`). Kept apart from
+    /// `fb_size`, which a render can update from the framebuffer before `Resized` is handled, so
+    /// `ResizeState::resized` sees the real old size.
+    desktop_size: (u16, u16),
     pending_save: Option<(String, nekoterm_store::Destination, Zeroizing<String>)>,
     buttons_held: u8,
     last_fb_pos: Option<(u16, u16)>,
@@ -652,6 +939,7 @@ impl RemoteDesktopView {
     ) -> Self {
         let desktop_name = crate::ui::display::title_text(&plan.label, plan.protocol.label());
         let fb_size = (plan.width.max(1), plan.height.max(1));
+        let toggles = plan.start_toggles;
         let mut view = Self {
             focus: cx.focus_handle(),
             dialog_focus: cx.focus_handle(),
@@ -670,9 +958,9 @@ impl RemoteDesktopView {
             fb_dirty: false,
             remote_clipboard: None,
             last_synced_clip_hash: None,
-            dynamic_resize_supported: false,
-            resize_gen: 0,
-            last_resize_target: None,
+            toggles,
+            resize: ResizeState::new(),
+            desktop_size: fb_size,
             pending_save: None,
             buttons_held: 0,
             last_fb_pos: None,
@@ -809,17 +1097,23 @@ impl RemoteDesktopView {
     }
 
     fn reset_resize_state(&mut self) {
-        self.resize_gen = self.resize_gen.wrapping_add(1);
         self._resize_task = None;
-        self.last_resize_target = None;
-        self.dynamic_resize_supported = false;
+        self.resize.reset();
+    }
+
+    /// Resizing is on now: an RDP tab, connected, Auto-resize on and not view-only.
+    fn resize_allowed(&self) -> bool {
+        self.plan.protocol == RemoteDesktopProtocol::Rdp
+            && self.toggles.auto_resize
+            && !self.toggles.view_only
+            && self.is_connected()
     }
 
     fn on_pane_focus_in(&mut self, cx: &App) {
         if self.plan.protocol == RemoteDesktopProtocol::Rdp
             && self.effective_clipboard_mode() == RdpClipboardMode::Bidirectional
             && !self.plan.private
-            && !self.plan.view_only
+            && !self.toggles.view_only
             && self.is_connected()
         {
             self.send_os_clipboard_to_remote(cx, false);
@@ -827,7 +1121,7 @@ impl RemoteDesktopView {
     }
 
     fn send_os_clipboard_to_remote(&mut self, cx: &App, force: bool) {
-        if !self.is_connected() || self.plan.view_only {
+        if !self.is_connected() || self.toggles.view_only {
             return;
         }
         if self.plan.protocol == RemoteDesktopProtocol::Rdp
@@ -865,40 +1159,46 @@ impl RemoteDesktopView {
     }
 
     fn schedule_dynamic_resize(&mut self, vw: f32, vh: f32, cx: &mut Context<Self>) {
-        if self.plan.protocol != RemoteDesktopProtocol::Rdp
-            || !self.plan.dynamic_resize
-            || !self.dynamic_resize_supported
-            || !self.is_connected()
-            || self.plan.view_only
-        {
-            return;
-        }
-        let Some((w, h)) = aligned_resize_target(vw, vh) else {
+        // Called on every render: the tick on which an owed cancel goes out.
+        self.deliver_owed_cancel();
+        let allowed = self.resize_allowed();
+        let Some((w, h)) = self
+            .resize
+            .want(aligned_resize_target(vw, vh), self.fb_size, allowed)
+        else {
+            if !matches!(self.resize.phase(), ResizePhase::Scheduled { .. }) {
+                self._resize_task = None;
+            }
             return;
         };
-        if (w, h) == self.fb_size || self.last_resize_target == Some((w, h)) {
-            return;
-        }
-        self.last_resize_target = Some((w, h));
-        self.resize_gen = self.resize_gen.wrapping_add(1);
-        let generation = self.resize_gen;
+        // Replacing the task drops (cancels) an earlier debounce.
         self._resize_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(250))
                 .await;
             let _ = this.update(cx, |view, _cx| {
-                if view.resize_gen != generation
-                    || !view.is_connected()
-                    || !view.plan.dynamic_resize
-                    || !view.dynamic_resize_supported
-                    || view.plan.view_only
-                {
+                // A cancel still owed goes before any new request.
+                view.deliver_owed_cancel();
+                // (Still owed means the channel is full: the request below fails too and ends.)
+                if !view.resize_allowed() {
                     return;
                 }
-                if let Some(sess) = &view.session {
+                let Some(id) = view.resize.fire((w, h), view.fb_size) else {
+                    return;
+                };
+                let given = view.session.as_ref().is_some_and(|sess| {
                     sess.try_send(RemoteDesktopCommand::RequestResize {
                         width: w,
                         height: h,
+                        id,
+                    })
+                });
+                if !given {
+                    // The session never saw it, so no outcome will come: end the request here.
+                    view.resize.outcome(ResizeOutcome {
+                        id,
+                        asked: (w, h),
+                        result: ResizeResult::Cancelled,
                     });
                 }
             });
@@ -1136,13 +1436,12 @@ impl RemoteDesktopView {
             password,
             width: self.plan.width,
             height: self.plan.height,
-            view_only: self.plan.view_only,
+            view_only: self.toggles.view_only,
             connect_timeout: Duration::from_secs(15),
             tls_accept_self_signed: self.plan.tls_accept_self_signed,
             cert_verifier: None,
             security_mode: self.plan.security_mode,
             clipboard_mode: self.effective_clipboard_mode(),
-            dynamic_resize: self.plan.dynamic_resize,
         };
 
         let (session, mut ev_rx) = match RemoteDesktopSession::connect(cfg) {
@@ -1183,6 +1482,7 @@ impl RemoteDesktopView {
             } => {
                 self.down_state.forgive();
                 self.fb_size = (width.max(1), height.max(1));
+                self.desktop_size = self.fb_size;
                 if !desktop_name.is_empty() {
                     self.desktop_name =
                         crate::ui::display::title_text(&desktop_name, self.plan.protocol.label());
@@ -1230,16 +1530,22 @@ impl RemoteDesktopView {
                 self.pressed_keys.clear();
                 self.last_fb_pos = None;
                 self.scroll_offset = (0.0, 0.0);
-                // Preserve `last_resize_target` as the requested viewport size so server-clamped
-                // dimensions do not trigger an infinite 250 ms resize loop.
+                // An answer to our request, or a resize the server started (`ResizeState`).
+                let old = std::mem::replace(&mut self.desktop_size, self.fb_size);
+                self.resize.resized(old, self.desktop_size);
                 cx.notify();
                 (true, false)
             }
             CoreEvent::DynamicResizeSupported(supported) => {
-                self.dynamic_resize_supported = supported;
+                self.resize.set_supported(supported);
                 if supported && let Some((vw, vh)) = self.viewport_pixels() {
                     self.schedule_dynamic_resize(vw, vh, cx);
                 }
+                cx.notify();
+                (true, false)
+            }
+            CoreEvent::ResizeOutcome(o) => {
+                self.resize.outcome(o);
                 cx.notify();
                 (true, false)
             }
@@ -1707,7 +2013,7 @@ impl RemoteDesktopView {
     // -----------------------------------------------------------------------
 
     fn can_forward_input(&self, window: &Window, cx: &App) -> bool {
-        !self.plan.view_only
+        !self.toggles.view_only
             && self.is_connected()
             && self.focus.is_focused(window)
             && crate::ui::focus::terminal_accepts_input(window, cx)
@@ -1723,7 +2029,7 @@ impl RemoteDesktopView {
             (mx, my),
             (vw, vh),
             self.fb_size,
-            self.plan.scale_to_fit,
+            self.toggles.scale_to_fit,
             self.scroll_offset,
         )
     }
@@ -1742,7 +2048,7 @@ impl RemoteDesktopView {
     }
 
     fn release_held_inputs(&mut self) {
-        if !self.plan.view_only && self.is_connected() {
+        if !self.toggles.view_only && self.is_connected() {
             if self.buttons_held != 0 {
                 let (x, y) = self.release_pointer_pos(None);
                 if let Some(sess) = &self.session {
@@ -1766,19 +2072,63 @@ impl RemoteDesktopView {
     }
 
     fn set_view_only(&mut self, view_only: bool, cx: &mut Context<Self>) {
-        if view_only && !self.plan.view_only {
+        if view_only && !self.toggles.view_only {
             self.release_held_inputs();
         }
-        self.plan.view_only = view_only;
-        if view_only {
-            self.resize_gen = self.resize_gen.wrapping_add(1);
-            self._resize_task = None;
-            self.last_resize_target = None;
-        } else if let Some((vw, vh)) = self.viewport_pixels() {
+        self.toggles.view_only = view_only;
+        self.cancel_resize();
+        if !view_only && let Some((vw, vh)) = self.viewport_pixels() {
             self.schedule_dynamic_resize(vw, vh, cx);
         }
         if let Some(s) = &self.session {
             s.try_send(RemoteDesktopCommand::SetViewOnly(view_only));
+        }
+        cx.notify();
+    }
+
+    fn auto_resize_chip_enabled(&self) -> bool {
+        auto_resize_unavailable_reason(
+            self.is_connected(),
+            self.resize.is_supported(),
+            self.toggles.view_only,
+        )
+        .is_none()
+    }
+
+    fn toggle_scale(&mut self, cx: &mut Context<Self>) {
+        self.toggles.scale_to_fit = !self.toggles.scale_to_fit;
+        cx.notify();
+    }
+
+    /// Stop resizing on both sides at once: the view's state and the session's queued or in-flight
+    /// request (`RemoteDesktopCommand::CancelResize`). The only caller of `ResizeState::cancel`.
+    fn cancel_resize(&mut self) {
+        self.resize.cancel();
+        self._resize_task = None;
+        if let Some(s) = &self.session
+            && !s.try_send(RemoteDesktopCommand::CancelResize)
+        {
+            self.resize.cancel_not_delivered();
+        }
+    }
+
+    /// Send a `CancelResize` the full command channel refused earlier (`CancelDelivery::Owed`).
+    fn deliver_owed_cancel(&mut self) {
+        if self.resize.cancel_owed()
+            && let Some(s) = &self.session
+            && s.try_send(RemoteDesktopCommand::CancelResize)
+        {
+            self.resize.cancel_delivered();
+        }
+    }
+
+    fn toggle_auto_resize(&mut self, cx: &mut Context<Self>) {
+        self.toggles.auto_resize = !self.toggles.auto_resize;
+        self.cancel_resize();
+        if self.toggles.auto_resize
+            && let Some((vw, vh)) = self.viewport_pixels()
+        {
+            self.schedule_dynamic_resize(vw, vh, cx);
         }
         cx.notify();
     }
@@ -1856,7 +2206,7 @@ impl RemoteDesktopView {
             && self.plan.protocol == RemoteDesktopProtocol::Rdp
             && self.effective_clipboard_mode() == RdpClipboardMode::Bidirectional
             && !self.plan.private
-            && !self.plan.view_only
+            && !self.toggles.view_only
         {
             self.send_os_clipboard_to_remote(cx, false);
         }
@@ -1892,7 +2242,7 @@ impl RemoteDesktopView {
         let recorded = self.pressed_keys.remove(&ks.key);
         if !self.can_forward_input(window, cx) || ev.keystroke.modifiers.platform {
             if let Some((keysym, scancode)) = recorded
-                && !self.plan.view_only
+                && !self.toggles.view_only
                 && self.is_connected()
                 && let Some(sess) = &self.session
             {
@@ -1953,7 +2303,7 @@ impl RemoteDesktopView {
         let bit = button_bit(ev.button);
         let had_held = (self.buttons_held & bit) != 0;
         self.buttons_held &= !bit;
-        if !had_held || self.plan.view_only || !self.is_connected() {
+        if !had_held || self.toggles.view_only || !self.is_connected() {
             return;
         }
         let (x, y) = if let Some((x, y)) = self.pointer_coords(ev.position) {
@@ -2029,12 +2379,12 @@ impl RemoteDesktopView {
         let proto = self.plan.protocol.label();
         let name = crate::ui::display::display_text(&self.desktop_name, 48);
         let res = format!("{}x{}", self.fb_size.0, self.fb_size.1);
-        let scale_label = if self.plan.scale_to_fit {
+        let scale_label = if self.toggles.scale_to_fit {
             "Scale: Fit"
         } else {
             "Scale: 1:1"
         };
-        let vo_label = if self.plan.view_only {
+        let vo_label = if self.toggles.view_only {
             "View-only: On"
         } else {
             "View-only: Off"
@@ -2047,9 +2397,13 @@ impl RemoteDesktopView {
             RdpClipboardMode::Manual => Some("Clip: Manual"),
             RdpClipboardMode::Bidirectional => Some("Clip: Auto"),
         };
-        let auto_resize_active = self.plan.dynamic_resize && self.dynamic_resize_supported;
-        let auto_resize_enabled =
-            connected && self.dynamic_resize_supported && !self.plan.view_only;
+        let auto_resize_active = self.toggles.auto_resize && self.resize.is_supported();
+        let auto_resize_enabled = self.auto_resize_chip_enabled();
+        let auto_resize_reason = auto_resize_unavailable_reason(
+            connected,
+            self.resize.is_supported(),
+            self.toggles.view_only,
+        );
 
         type ChipClick =
             Box<dyn Fn(&mut RemoteDesktopView, &mut Window, &mut Context<RemoteDesktopView>)>;
@@ -2136,7 +2490,7 @@ impl RemoteDesktopView {
                     "rd-send-clip",
                     "Send clipboard".into(),
                     false,
-                    connected && !self.plan.view_only,
+                    connected && !self.toggles.view_only,
                     Box::new(|this, _w, cx| {
                         this.send_os_clipboard_to_remote(cx, true);
                     }),
@@ -2161,53 +2515,42 @@ impl RemoteDesktopView {
                 ))
             })
             .when(is_rdp, |d| {
-                d.child(chip(
-                    "rd-auto-resize",
-                    "Auto-resize".into(),
-                    auto_resize_active,
-                    auto_resize_enabled,
-                    Box::new(|this, _w, cx| {
-                        this.plan.dynamic_resize = !this.plan.dynamic_resize;
-                        if this.plan.dynamic_resize {
-                            this.last_resize_target = None;
-                            if let Some((vw, vh)) = this.viewport_pixels() {
-                                this.schedule_dynamic_resize(vw, vh, cx);
-                            }
-                        } else {
-                            this.resize_gen = this.resize_gen.wrapping_add(1);
-                            this._resize_task = None;
-                            this.last_resize_target = None;
-                        }
-                        cx.notify();
+                d.child(
+                    chip(
+                        "rd-auto-resize",
+                        "Auto-resize".into(),
+                        auto_resize_active,
+                        auto_resize_enabled,
+                        Box::new(|this, _w, cx| this.toggle_auto_resize(cx)),
+                    )
+                    .when_some(auto_resize_reason, |d, r| {
+                        d.tooltip(crate::ui::tooltip::tooltip(r, *p))
                     }),
-                ))
+                )
             })
             .child(chip(
                 "rd-scale",
                 scale_label.into(),
-                self.plan.scale_to_fit,
+                self.toggles.scale_to_fit,
                 true,
-                Box::new(|this, _w, cx| {
-                    this.plan.scale_to_fit = !this.plan.scale_to_fit;
-                    cx.notify();
-                }),
+                Box::new(|this, _w, cx| this.toggle_scale(cx)),
             ))
             .child(chip(
                 "rd-viewonly",
                 vo_label.into(),
-                self.plan.view_only,
+                self.toggles.view_only,
                 true,
                 Box::new(|this, _w, cx| {
-                    this.set_view_only(!this.plan.view_only, cx);
+                    this.set_view_only(!this.toggles.view_only, cx);
                 }),
             ))
             .child(chip(
                 "rd-cad",
                 "Ctrl+Alt+Del".into(),
                 false,
-                connected && !self.plan.view_only,
+                connected && !self.toggles.view_only,
                 Box::new(|this, _w, cx| {
-                    if !this.plan.view_only
+                    if !this.toggles.view_only
                         && let Some(s) = &this.session
                     {
                         s.try_send(RemoteDesktopCommand::SendCtrlAltDel);
@@ -2381,7 +2724,7 @@ impl Render for RemoteDesktopView {
             Phase::Connected | Phase::Down(_) => {
                 let img = self.current_image.clone();
                 let (fb_w, fb_h) = self.fb_size;
-                let scale_to_fit = self.plan.scale_to_fit;
+                let scale_to_fit = self.toggles.scale_to_fit;
                 let (sx, sy) = self.scroll_offset;
                 let bounds_cell = self.canvas_bounds.clone();
                 let view_weak = cx.entity().downgrade();
@@ -2819,12 +3162,446 @@ mod tests {
         let p1 = RemoteDesktopPlan::from_rdp("Win".into(), None, &s, None);
         assert_eq!(p1.security_mode, RdpSecurityMode::NlaOnly);
         assert_eq!(p1.clipboard_mode, RdpClipboardMode::Bidirectional);
-        assert!(!p1.dynamic_resize);
+        assert!(!p1.start_toggles.auto_resize);
 
         let mut p2 = p1.clone();
         assert!(!rdp_target_changed(&p1, false, &p2));
         p2.security_mode = RdpSecurityMode::Auto;
         assert!(rdp_target_changed(&p1, false, &p2));
+    }
+
+    /// L4: flipping a control-strip toggle is not a new target (it used to forgive the failures).
+    #[test]
+    fn a_session_toggle_change_is_not_a_target_change() {
+        let p1 = rdp_plan("a.example", 3389, "alice", None);
+        let mut p2 = p1.clone();
+        p2.start_toggles = SessionToggles {
+            auto_resize: !p1.start_toggles.auto_resize,
+            view_only: !p1.start_toggles.view_only,
+            scale_to_fit: !p1.start_toggles.scale_to_fit,
+        };
+        assert!(!rdp_target_changed(&p1, false, &p2));
+    }
+
+    use ResizePhase as P;
+
+    fn supported() -> ResizeState {
+        let mut r = ResizeState::new();
+        r.set_supported(true);
+        r
+    }
+
+    fn out(id: u64, asked: (u16, u16), result: ResizeResult) -> ResizeOutcome {
+        ResizeOutcome { id, asked, result }
+    }
+
+    /// Schedule and fire `target`; returns the request id.
+    fn ask(r: &mut ResizeState, target: (u16, u16), fb: (u16, u16)) -> u64 {
+        assert_eq!(r.want(Some(target), fb, true), Some(target));
+        let id = r.fire(target, fb).expect("fired");
+        assert_eq!(*r, P::Asked { target, id });
+        id
+    }
+
+    /// Schedule, fire and have the session send `target` as `sent`; returns the request id.
+    fn request(r: &mut ResizeState, target: (u16, u16), fb: (u16, u16), sent: (u16, u16)) -> u64 {
+        let id = ask(r, target, fb);
+        r.outcome(out(id, target, ResizeResult::Sent { size: sent }));
+        assert_eq!(*r, P::Requested { target, sent, id });
+        id
+    }
+
+    #[test]
+    fn resize_state_asks_once_and_declines_a_clamped_size_after_no_answer() {
+        let mut r = ResizeState::new();
+        assert_eq!(r.want(Some((1600, 1000)), (800, 600), true), None);
+        r = supported();
+        assert_eq!(r, P::Idle { declined: None });
+        // Already the size, or no usable pane size: nothing.
+        assert_eq!(r.want(Some((800, 600)), (800, 600), true), None);
+        assert_eq!(r.want(None, (800, 600), true), None);
+        // Debounce, then give it to the session.
+        let p = (1600, 1000);
+        assert_eq!(r.want(Some(p), (800, 600), true), Some(p));
+        assert_eq!(r.want(Some(p), (800, 600), true), None);
+        assert_eq!(r.fire((1500, 1000), (800, 600)), None, "a stale debounce");
+        let id = r.fire(p, (800, 600)).expect("fired");
+        assert_eq!(r.want(Some(p), (800, 600), true), None);
+        r.outcome(out(id, p, ResizeResult::Sent { size: p }));
+        assert_eq!(r.want(Some(p), (800, 600), true), None);
+        // Clamped resize: not the sent size, so the layout is still waited for.
+        r.resized((800, 600), (1280, 800));
+        assert_eq!(
+            r,
+            P::Requested {
+                target: p,
+                sent: p,
+                id
+            }
+        );
+        assert_eq!(r.want(Some(p), (1280, 800), true), None);
+        // The session stops waiting: the pane size is declined, not asked again.
+        r.outcome(out(id, p, ResizeResult::NoAnswer { size: p }));
+        assert_eq!(r, P::Idle { declined: Some(p) });
+        assert_eq!(r.want(Some(p), (1280, 800), true), None);
+        // A different pane size is asked for.
+        assert_eq!(
+            r.want(Some((1400, 900)), (1280, 800), true),
+            Some((1400, 900))
+        );
+    }
+
+    #[test]
+    fn resize_state_ids_are_new_for_every_request() {
+        let mut r = supported();
+        let a = ask(&mut r, (1600, 1000), (800, 600));
+        r.outcome(out(a, (1600, 1000), ResizeResult::Cancelled));
+        let b = ask(&mut r, (1600, 1000), (800, 600));
+        assert!(b > a);
+        // A reset (new session) keeps counting, so the old session's outcomes never match.
+        r.reset();
+        r.set_supported(true);
+        let c = ask(&mut r, (1600, 1000), (800, 600));
+        assert!(c > b);
+        r.outcome(out(b, (1600, 1000), ResizeResult::Superseded));
+        assert_eq!(
+            r,
+            P::Asked {
+                target: (1600, 1000),
+                id: c
+            }
+        );
+    }
+
+    #[test]
+    fn resize_state_follows_the_pane_after_a_server_initiated_resize() {
+        let p = (1600, 1000);
+        let mut r = supported();
+        request(&mut r, p, (800, 600), p);
+        r.resized((800, 600), p);
+        assert_eq!(r, P::Idle { declined: None });
+        assert_eq!(r.want(Some(p), p, true), None);
+        // The server goes to 1024x768 on its own: the pane size is asked for again.
+        r.resized(p, (1024, 768));
+        assert_eq!(r.want(Some(p), (1024, 768), true), Some(p));
+        // Also after a declined answer: a later server-initiated resize forgets the decline.
+        let mut r = ResizeState::at(P::Idle { declined: Some(p) });
+        r.resized((1280, 800), (1024, 768));
+        assert_eq!(r.want(Some(p), (1024, 768), true), Some(p));
+    }
+
+    #[test]
+    fn resize_state_server_resize_while_a_request_is_pending() {
+        let p = (1600, 1000);
+        // During the debounce (nothing given yet): the server's resize is its own, ours still goes.
+        let mut r = supported();
+        assert_eq!(r.want(Some(p), (800, 600), true), Some(p));
+        r.resized((800, 600), (1024, 768));
+        assert_eq!(r, P::Scheduled { target: p });
+        let id = r.fire(p, (1024, 768)).expect("fired");
+        // Given to the session, outcome not back yet: a server resize does not end it.
+        r.resized((1024, 768), (1100, 768));
+        assert_eq!(r, P::Asked { target: p, id });
+        // The server went to exactly the pane size on its own: nothing is sent.
+        let mut r = supported();
+        assert_eq!(r.want(Some(p), (800, 600), true), Some(p));
+        r.resized((800, 600), p);
+        assert_eq!(r.fire(p, p), None);
+        assert_eq!(r, P::Idle { declined: None });
+        // Sent, then a server-initiated resize to another size arrives before our answer: we
+        // keep waiting; our answer then ends the request.
+        let mut r = supported();
+        let id = request(&mut r, p, (800, 600), p);
+        r.resized((800, 600), (1024, 768));
+        assert_eq!(
+            r,
+            P::Requested {
+                target: p,
+                sent: p,
+                id
+            }
+        );
+        r.resized((1024, 768), p);
+        assert_eq!(r, P::Idle { declined: None });
+        assert_eq!(r.want(Some(p), p, true), None);
+    }
+
+    #[test]
+    fn resize_state_off_cancels_and_unsupported_ends_everything() {
+        let p = (1600, 1000);
+        let mut r = supported();
+        assert_eq!(r.want(Some(p), (800, 600), true), Some(p));
+        // Auto-resize off or view-only: a waiting request is dropped and never sent.
+        assert_eq!(r.want(Some(p), (800, 600), false), None);
+        assert_eq!(r, P::Idle { declined: None });
+        assert_eq!(r.fire(p, (800, 600)), None);
+        // cancel forgets a declined size, so turning resizing on again asks once more.
+        let mut r = ResizeState::at(P::Idle { declined: Some(p) });
+        r.cancel();
+        assert_eq!(r.want(Some(p), (1280, 800), true), Some(p));
+        // Unsupported stays unsupported through every event until the session says otherwise.
+        let mut r = ResizeState::at(P::Requested {
+            target: p,
+            sent: p,
+            id: 1,
+        });
+        r.set_supported(false);
+        r.cancel();
+        r.resized((800, 600), p);
+        r.outcome(out(1, p, ResizeResult::Sent { size: p }));
+        assert_eq!(r, P::Unsupported);
+        assert_eq!(r.want(Some(p), (800, 600), true), None);
+        // A repeated "supported" does not lose a request under way.
+        let mut r = ResizeState::at(P::Asked { target: p, id: 1 });
+        r.set_supported(true);
+        assert_eq!(r, P::Asked { target: p, id: 1 });
+    }
+
+    #[test]
+    fn resize_state_a_cancel_not_delivered_is_owed_until_delivered() {
+        let mut r = supported();
+        assert!(!r.cancel_owed());
+        r.cancel();
+        r.cancel_not_delivered();
+        assert!(r.cancel_owed());
+        r.cancel_delivered();
+        assert!(!r.cancel_owed());
+        // A new session owes nothing.
+        r.cancel_not_delivered();
+        r.reset();
+        assert!(!r.cancel_owed());
+    }
+
+    /// Every outcome the session can give ends `Asked`; only `Sent`/`InFlight` wait for the
+    /// server, and `NoAnswer` ends that wait. Outcomes for another request id change nothing.
+    #[test]
+    fn resize_state_every_outcome_ends_the_request() {
+        let p = (1600, 1000);
+        let asked = || ResizeState::at(P::Asked { target: p, id: 5 });
+        let cases = [
+            (
+                ResizeResult::Sent { size: (1598, 1000) },
+                P::Requested {
+                    target: p,
+                    sent: (1598, 1000),
+                    id: 5,
+                },
+            ),
+            (
+                ResizeResult::InFlight { size: p },
+                P::Requested {
+                    target: p,
+                    sent: p,
+                    id: 5,
+                },
+            ),
+            (
+                ResizeResult::AlreadyAtSize { size: p },
+                P::Idle { declined: None },
+            ),
+            (
+                ResizeResult::AlreadyAtSize { size: (1500, 900) },
+                P::Idle { declined: Some(p) },
+            ),
+            (ResizeResult::Unsupported, P::Unsupported),
+            (ResizeResult::ViewOnly, P::Idle { declined: None }),
+            (ResizeResult::Superseded, P::Idle { declined: None }),
+            (ResizeResult::Cancelled, P::Idle { declined: None }),
+            (
+                ResizeResult::NoAnswer { size: p },
+                P::Idle { declined: Some(p) },
+            ),
+        ];
+        for (result, want) in cases {
+            let mut r = asked();
+            // Another request id, even with the same size, changes nothing.
+            r.outcome(out(4, p, result));
+            assert_eq!(r, asked(), "an outcome for another request: {result:?}");
+            r.outcome(out(5, p, result));
+            assert_eq!(r, want, "{result:?}");
+        }
+        // A sent layout the server ignores ends with NoAnswer for that request.
+        let mut r = ResizeState::at(P::Requested {
+            target: p,
+            sent: (1598, 1000),
+            id: 5,
+        });
+        r.outcome(out(4, p, ResizeResult::NoAnswer { size: (1598, 1000) }));
+        assert!(matches!(r.phase(), P::Requested { .. }), "another request");
+        r.outcome(out(5, p, ResizeResult::NoAnswer { size: (1598, 1000) }));
+        assert_eq!(r, P::Idle { declined: Some(p) });
+    }
+
+    /// Review item 1: a request the core never sends must not leave the state waiting for an
+    /// answer, or the next server-initiated resize is read as that answer.
+    #[test]
+    fn resize_state_a_request_the_core_never_sends_does_not_strand_the_state() {
+        // The pane is larger than the server's area limit: the core scales P down to A.
+        let (p, a, x) = ((4096, 2400), (3000, 1758), (1024, 768));
+        let mut r = supported();
+        request(&mut r, p, (800, 600), a);
+        r.resized((800, 600), a);
+        assert_eq!(r, P::Idle { declined: Some(p) });
+        // The user flips View-only on and off: the decline is forgotten and P asked again.
+        r.cancel();
+        let id = ask(&mut r, p, a);
+        // The core aligns P to A, which is the current size, and says so: the request ends.
+        r.outcome(out(id, p, ResizeResult::AlreadyAtSize { size: a }));
+        assert_eq!(r, P::Idle { declined: Some(p) });
+        // Later the server resizes on its own to X.
+        r.resized(a, x);
+        assert_eq!(
+            r.want(Some(p), x, true),
+            Some(p),
+            "the pane size is asked for after the server moved away"
+        );
+    }
+
+    /// Review 2 item 1: an outcome for an earlier request of the same size must not end the
+    /// current one (pane A -> B -> A while the session had A queued: it reports `Superseded`
+    /// for the first A).
+    #[test]
+    fn resize_state_an_outcome_for_an_earlier_same_size_request_is_ignored() {
+        let (a, b) = ((1600, 1000), (1400, 900));
+        let mut r = supported();
+        let first = ask(&mut r, a, (800, 600));
+        assert_eq!(r.want(Some(b), (800, 600), true), Some(b));
+        assert_eq!(r.want(Some(a), (800, 600), true), Some(a));
+        let second = r.fire(a, (800, 600)).expect("fired");
+        let current = r;
+        // The session replaced its queued first A with the second A.
+        r.outcome(out(first, a, ResizeResult::Superseded));
+        assert_eq!(r, current, "the second request is still waiting");
+        r.outcome(out(second, a, ResizeResult::Sent { size: a }));
+        assert_eq!(
+            r,
+            P::Requested {
+                target: a,
+                sent: a,
+                id: second
+            }
+        );
+    }
+
+    /// Review 2 item 2: the server's answer to an earlier layout does not end the wait for a
+    /// newer one, nor decline the newer pane size.
+    #[test]
+    fn resize_state_an_answer_to_an_earlier_layout_does_not_end_a_newer_one() {
+        let (a, b) = ((1600, 1000), (1400, 900));
+        let mut r = supported();
+        request(&mut r, a, (800, 600), a);
+        assert_eq!(r.want(Some(b), (800, 600), true), Some(b));
+        let id = r.fire(b, (800, 600)).expect("fired");
+        r.outcome(out(id, b, ResizeResult::Sent { size: b }));
+        let waiting = r;
+        // The server's resize to A (the answer to the first layout) arrives.
+        r.resized((800, 600), a);
+        assert_eq!(r, waiting, "still waiting for B");
+        r.resized(a, b);
+        assert_eq!(r, P::Idle { declined: None });
+    }
+
+    /// Review item 3: a reactivation to the same size is not a server-initiated resize.
+    #[test]
+    fn resize_state_a_same_size_reactivation_keeps_the_decline() {
+        let (p, c) = ((1600, 1000), (1280, 800));
+        let mut r = supported();
+        let id = request(&mut r, p, (800, 600), p);
+        r.resized((800, 600), c);
+        r.outcome(out(id, p, ResizeResult::NoAnswer { size: p }));
+        assert_eq!(r, P::Idle { declined: Some(p) });
+        // The server reactivates a second time at the same clamped size.
+        r.resized(c, c);
+        assert_eq!(r.want(Some(p), c, true), None, "no new request");
+    }
+
+    /// Review items 3 and review 2 item 2, proof style. A server that clamps every layout and
+    /// answers each with two reactivations: the layout is waited for until `NoAnswer`, then the
+    /// pane size is declined, so it gets one request per pane size however long it runs. A server
+    /// that also changes size on its own now and then gets at most one more request per real
+    /// change.
+    #[test]
+    fn resize_state_a_clamping_double_reactivating_server_gets_a_bounded_number_of_requests() {
+        let (p, c) = ((1600, 1000), (1280, 800));
+        for own_change_every in [None, Some(97usize)] {
+            let mut r = supported();
+            let mut fb = (800, 600);
+            let mut sent = 0;
+            let mut own_changes = 0;
+            for tick in 0..1000usize {
+                if let Some(t) = r.want(Some(p), fb, true)
+                    && let Some(id) = r.fire(t, fb)
+                {
+                    sent += 1;
+                    r.outcome(out(id, t, ResizeResult::Sent { size: t }));
+                    let old = fb;
+                    fb = c;
+                    r.resized(old, c);
+                    r.resized(c, c);
+                    // The session's wait ends.
+                    r.outcome(out(id, t, ResizeResult::NoAnswer { size: t }));
+                }
+                if let Some(n) = own_change_every
+                    && tick % n == n - 1
+                {
+                    let old = fb;
+                    fb = if fb == c { (1024, 768) } else { c };
+                    r.resized(old, fb);
+                    own_changes += 1;
+                }
+            }
+            assert!(
+                sent <= 1 + own_changes,
+                "{sent} requests, {own_changes} own changes"
+            );
+            if own_change_every.is_none() {
+                assert_eq!(sent, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn auto_resize_chip_says_why_it_cannot_be_used() {
+        assert!(auto_resize_unavailable_reason(false, true, false).is_some());
+        assert!(auto_resize_unavailable_reason(true, true, true).is_some());
+        assert_eq!(
+            auto_resize_unavailable_reason(true, false, false),
+            Some("Auto-resize: this server does not offer dynamic resize")
+        );
+        assert_eq!(auto_resize_unavailable_reason(true, true, false), None);
+    }
+
+    #[test]
+    fn start_toggles_come_from_the_bookmark_and_auto_resize_is_rdp_only() {
+        let r = RdpSession {
+            dynamic_resize: false,
+            view_only: true,
+            scale_to_fit: false,
+            ..Default::default()
+        };
+        let p = RemoteDesktopPlan::from_rdp("w".into(), None, &r, None);
+        assert_eq!(
+            p.start_toggles,
+            SessionToggles {
+                auto_resize: false,
+                view_only: true,
+                scale_to_fit: false
+            }
+        );
+        let v = VncSession {
+            view_only: true,
+            scale_to_fit: true,
+            ..Default::default()
+        };
+        let p = RemoteDesktopPlan::from_vnc("v".into(), None, &v, None);
+        assert_eq!(
+            p.start_toggles,
+            SessionToggles {
+                auto_resize: false,
+                view_only: true,
+                scale_to_fit: true
+            }
+        );
     }
 
     #[test]
@@ -2880,12 +3657,14 @@ mod gpui_tests {
             password: None,
             width: 64,
             height: 64,
-            view_only: false,
-            scale_to_fit: true,
             tls_accept_self_signed: false,
             security_mode: RdpSecurityMode::Auto,
             clipboard_mode: RdpClipboardMode::Off,
-            dynamic_resize: true,
+            start_toggles: SessionToggles {
+                auto_resize: true,
+                view_only: false,
+                scale_to_fit: true,
+            },
             label: "Test Host".into(),
             bookmark_id: bookmark_id.map(str::to_string),
             trust: None,
@@ -3345,7 +4124,7 @@ mod gpui_tests {
         cx: &mut gpui::TestAppContext,
     ) {
         let mut plan = test_plan(RemoteDesktopProtocol::Vnc, None);
-        plan.scale_to_fit = false;
+        plan.start_toggles.scale_to_fit = false;
         let (view, win) = cx.update(|cx| {
             let mut created = None;
             let win = cx
@@ -3450,6 +4229,11 @@ mod gpui_tests {
                         y: 30,
                         buttons: 0x00,
                     }
+                );
+                // View-only also cancels a resize on the session side (`cancel_resize`).
+                assert_eq!(
+                    cmd_rx.try_recv().unwrap(),
+                    RemoteDesktopCommand::CancelResize
                 );
                 assert_eq!(
                     cmd_rx.try_recv().unwrap(),
@@ -3724,10 +4508,15 @@ mod gpui_tests {
                 v.pressed_keys.insert("a".into(), (0x61, 0x1E));
                 v.last_fb_pos = Some((10, 20));
                 v.scroll_offset = (30.0, 40.0);
-                v.last_resize_target = Some((1600, 1000));
+                v.resize = ResizeState::at(ResizePhase::Requested {
+                    target: (1600, 1000),
+                    sent: (1600, 1000),
+                    id: 1,
+                });
 
-                // CoreEvent::Resized updates fb_size, marks dirty, clears held input/pointer/scroll,
-                // and preserves last_resize_target so server-clamped dimensions don't loop!
+                // CoreEvent::Resized updates fb_size, marks dirty, clears held input/pointer/scroll.
+                // A clamped size keeps the layout waited for; the session's NoAnswer then declines
+                // the pane size so server-clamped dimensions don't loop.
                 let _ = v.handle_core_event(
                     CoreEvent::Resized {
                         width: 1440,
@@ -3741,18 +4530,30 @@ mod gpui_tests {
                 assert!(v.pressed_keys.is_empty());
                 assert_eq!(v.last_fb_pos, None);
                 assert_eq!(v.scroll_offset, (0.0, 0.0));
-                assert_eq!(v.last_resize_target, Some((1600, 1000)));
+                assert!(matches!(v.resize.phase(), ResizePhase::Requested { .. }));
+                let _ = v.handle_core_event(
+                    CoreEvent::ResizeOutcome(ResizeOutcome {
+                        id: 1,
+                        asked: (1600, 1000),
+                        result: ResizeResult::NoAnswer { size: (1600, 1000) },
+                    }),
+                    cx,
+                );
+                assert_eq!(
+                    v.resize,
+                    ResizePhase::Idle {
+                        declined: Some((1600, 1000))
+                    }
+                );
 
                 // DynamicResizeSupported updates support state.
                 let _ = v.handle_core_event(CoreEvent::DynamicResizeSupported(true), cx);
-                assert!(v.dynamic_resize_supported);
+                assert!(v.resize.is_supported());
 
-                // set_view_only(true) cancels pending resize and clears last_resize_target.
-                let gen_before = v.resize_gen;
+                // set_view_only(true) cancels a pending resize and forgets the declined size.
                 v.set_view_only(true, cx);
-                assert_ne!(v.resize_gen, gen_before);
                 assert!(v._resize_task.is_none());
-                assert!(v.last_resize_target.is_none());
+                assert_eq!(v.resize, ResizePhase::Idle { declined: None });
                 v.set_view_only(false, cx);
                 // Drain SetViewOnly commands from loopback queue.
                 while cmd_rx.try_recv().is_ok() {}
@@ -3773,11 +4574,11 @@ mod gpui_tests {
 
                 // A -> B -> A round-trip: send B ("fresh-local"), then copy A ("from-rdp!") again -> MUST sync!
                 cx.write_to_clipboard(ClipboardItem::new_string("fresh-local\r\nline2".into()));
-                v.plan.view_only = true;
+                v.toggles.view_only = true;
                 v.on_pane_focus_in(cx);
                 assert!(cmd_rx.try_recv().is_err());
 
-                v.plan.view_only = false;
+                v.toggles.view_only = false;
                 v.on_pane_focus_in(cx);
                 assert_eq!(
                     cmd_rx.try_recv().unwrap(),
@@ -3812,5 +4613,309 @@ mod gpui_tests {
             });
         })
         .unwrap();
+    }
+
+    /// A connected RDP view on a loopback session (commands land in the returned receiver).
+    fn connect_loopback(
+        v: &mut RemoteDesktopView,
+        fb: (u16, u16),
+    ) -> tokio::sync::mpsc::Receiver<RemoteDesktopCommand> {
+        let (sess, rx) =
+            RemoteDesktopSession::new_loopback_for_test(RemoteDesktopProtocol::Rdp, fb.0, fb.1)
+                .unwrap();
+        // Detach the event stream of the real connection attempt `new` started.
+        v._poll_task = None;
+        v.session = Some(sess);
+        v.phase = Phase::Connected;
+        v.fb_size = fb;
+        rx
+    }
+
+    fn resize_requests(
+        rx: &mut tokio::sync::mpsc::Receiver<RemoteDesktopCommand>,
+    ) -> Vec<(u16, u16)> {
+        let mut out = Vec::new();
+        while let Ok(c) = rx.try_recv() {
+            if let RemoteDesktopCommand::RequestResize { width, height, .. } = c {
+                out.push((width, height));
+            }
+        }
+        out
+    }
+
+    /// L4: the toggles belong to the tab. A Reconnect that brings a fresh plan from the bookmark
+    /// keeps what the strip shows, and so does Edit and retry.
+    #[gpui::test]
+    fn session_toggles_survive_reconnect_and_edit_and_retry(cx: &mut gpui::TestAppContext) {
+        let plan = test_plan(RemoteDesktopProtocol::Rdp, Some("bm-1"));
+        let (view, win) = open_test_view(cx, plan);
+        cx.update_window(win, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.toggle_auto_resize(cx);
+                v.set_view_only(true, cx);
+                v.toggle_scale(cx);
+                let shown = (
+                    v.toggles.auto_resize,
+                    v.toggles.view_only,
+                    v.toggles.scale_to_fit,
+                );
+                assert_eq!(shown, (false, true, false));
+
+                // Reconnect through the bookmark: a fresh plan with the bookmark's values.
+                v.phase = Phase::Down(Reason::Refused);
+                v.mark_reconnect();
+                v.restart(
+                    test_plan(RemoteDesktopProtocol::Rdp, Some("bm-1")),
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    (
+                        v.toggles.auto_resize,
+                        v.toggles.view_only,
+                        v.toggles.scale_to_fit
+                    ),
+                    shown,
+                    "bookmark reconnect"
+                );
+
+                // The steps below also kept the toggles before the fix (they reuse the same plan);
+                // they pin the rule so a later change cannot reset them. Only the bookmark step
+                // above failed on the old code.
+                // Reconnect without a bookmark.
+                v.phase = Phase::Down(Reason::Refused);
+                v.restart_same(window, cx);
+                assert_eq!(
+                    (
+                        v.toggles.auto_resize,
+                        v.toggles.view_only,
+                        v.toggles.scale_to_fit
+                    ),
+                    shown,
+                    "same-plan reconnect"
+                );
+
+                // Edit and retry to another host.
+                v.phase = Phase::Down(Reason::Refused);
+                v.open_edit('e', window, cx);
+                v.down_state.edit = Some(EditForm::open(
+                    FormKind::Rdp,
+                    &["host-b.example".into(), "3389".into(), "alice".into()],
+                    'e',
+                    |this: &mut RemoteDesktopView, ev, window, cx| {
+                        this.on_edit_event(ev, window, cx)
+                    },
+                    window,
+                    cx,
+                ));
+                v.submit_edit(window, cx);
+                assert_eq!(
+                    (
+                        v.toggles.auto_resize,
+                        v.toggles.view_only,
+                        v.toggles.scale_to_fit
+                    ),
+                    shown,
+                    "edit and retry"
+                );
+            });
+        })
+        .unwrap();
+    }
+
+    /// L4: with Auto-resize off and a Reconnect, the chip still turns on and resizes the desktop.
+    /// Review item 4 (view half): turning Auto-resize off tells the session to cancel too.
+    #[gpui::test]
+    fn auto_resize_off_then_reconnect_can_be_turned_on_again(cx: &mut gpui::TestAppContext) {
+        let mut plan = test_plan(RemoteDesktopProtocol::Rdp, None);
+        plan.username = String::new();
+        plan.domain = None;
+        let (view, win) = open_test_view(cx, plan);
+        let mut rx = cx
+            .update_window(win, |_, window, cx| {
+                view.update(cx, |v, cx| {
+                    v.toggle_auto_resize(cx);
+                    assert!(!v.toggles.auto_resize);
+                    v.phase = Phase::Down(Reason::Refused);
+                    v.restart_same(window, cx);
+                    let rx = connect_loopback(v, (640, 480));
+                    let _ = v.handle_core_event(CoreEvent::DynamicResizeSupported(true), cx);
+                    assert!(v.auto_resize_chip_enabled(), "chip usable after reconnect");
+                    rx
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+        assert!(resize_requests(&mut rx).is_empty(), "off: nothing asked");
+
+        cx.update_window(win, |_, _window, cx| {
+            view.update(cx, |v, cx| {
+                v.toggle_auto_resize(cx);
+                assert!(v.toggles.auto_resize);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+        let pane = cx.update(|cx| {
+            let (vw, vh) = view.read(cx).viewport_pixels().expect("canvas drawn");
+            aligned_resize_target(vw, vh).expect("pane big enough")
+        });
+        let mut cmds = Vec::new();
+        while let Ok(c) = rx.try_recv() {
+            cmds.push(c);
+        }
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                RemoteDesktopCommand::RequestResize { width, height, .. }
+                    if (*width, *height) == pane
+            )),
+            "turned on again: the pane size is asked for ({cmds:?})"
+        );
+
+        // Off again: the session is told to drop what it queued or sent.
+        cx.update_window(win, |_, _window, cx| {
+            view.update(cx, |v, cx| {
+                v.toggle_auto_resize(cx);
+            })
+        })
+        .unwrap();
+        let mut cmds = Vec::new();
+        while let Ok(c) = rx.try_recv() {
+            cmds.push(c);
+        }
+        assert_eq!(cmds, vec![RemoteDesktopCommand::CancelResize]);
+    }
+
+    /// Review 2 item 3: a cancel the full command channel refused is owed and goes out on the
+    /// next tick, so the session does not keep a resize the user turned off.
+    #[gpui::test]
+    fn a_cancel_the_channel_refused_is_sent_later(cx: &mut gpui::TestAppContext) {
+        let mut plan = test_plan(RemoteDesktopProtocol::Rdp, None);
+        plan.username = String::new();
+        plan.domain = None;
+        let (view, win) = open_test_view(cx, plan);
+        let mut rx = cx
+            .update_window(win, |_, _window, cx| {
+                view.update(cx, |v, cx| {
+                    let rx = connect_loopback(v, (640, 480));
+                    let _ = v.handle_core_event(CoreEvent::DynamicResizeSupported(true), cx);
+                    // Fill the command channel.
+                    if let Some(sess) = &v.session {
+                        while sess.try_send(RemoteDesktopCommand::SetClipboardEnabled(false)) {}
+                    }
+                    v.toggle_auto_resize(cx);
+                    assert!(!v.toggles.auto_resize);
+                    rx
+                })
+            })
+            .unwrap();
+        let mut cmds = Vec::new();
+        while let Ok(c) = rx.try_recv() {
+            cmds.push(c);
+        }
+        assert!(!cmds.contains(&RemoteDesktopCommand::CancelResize));
+        // The next tick (a render) sends it.
+        cx.update_window(win, |_, _window, cx| view.update(cx, |_, cx| cx.notify()))
+            .unwrap();
+        cx.run_until_parked();
+        let mut cmds = Vec::new();
+        while let Ok(c) = rx.try_recv() {
+            cmds.push(c);
+        }
+        assert_eq!(cmds, vec![RemoteDesktopCommand::CancelResize]);
+    }
+
+    /// L5: the desktop follows the pane again after the server changes size on its own, and a
+    /// clamped answer to our own request is not asked for again.
+    #[gpui::test]
+    fn a_server_initiated_resize_is_followed_back_to_the_pane_size(cx: &mut gpui::TestAppContext) {
+        let mut plan = test_plan(RemoteDesktopProtocol::Rdp, None);
+        plan.username = String::new();
+        plan.domain = None;
+        let (view, win) = open_test_view(cx, plan);
+        let mut rx = cx
+            .update_window(win, |_, _window, cx| {
+                view.update(cx, |v, cx| {
+                    let rx = connect_loopback(v, (640, 480));
+                    let _ = v.handle_core_event(CoreEvent::DynamicResizeSupported(true), cx);
+                    rx
+                })
+            })
+            .unwrap();
+        // The window draws, the canvas reports its size and the view asks for it.
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+        let pane = cx.update(|cx| {
+            let (vw, vh) = view.read(cx).viewport_pixels().expect("canvas drawn");
+            aligned_resize_target(vw, vh).expect("pane big enough")
+        });
+        assert_ne!(pane, (640, 480));
+        assert_eq!(resize_requests(&mut rx), vec![pane]);
+        // The session reports what it sent (the loopback session has no core loop).
+        let sent = |cx: &mut gpui::TestAppContext| {
+            cx.update_window(win, |_, _window, cx| {
+                view.update(cx, |v, cx| {
+                    let _ = v.handle_core_event(
+                        CoreEvent::ResizeOutcome(ResizeOutcome {
+                            id: match v.resize.phase() {
+                                ResizePhase::Asked { id, .. } => id,
+                                other => panic!("not asked: {other:?}"),
+                            },
+                            asked: pane,
+                            result: ResizeResult::Sent { size: pane },
+                        }),
+                        cx,
+                    );
+                })
+            })
+            .unwrap();
+        };
+        sent(cx);
+
+        let resize = |cx: &mut gpui::TestAppContext, w: u16, h: u16| {
+            cx.update_window(win, |_, _window, cx| {
+                view.update(cx, |v, cx| {
+                    // The core resizes the framebuffer before it reports `Resized`.
+                    if let Some(sess) = &v.session {
+                        sess.framebuffer().lock().unwrap().resize(w, h).unwrap();
+                    }
+                    let _ = v.handle_core_event(
+                        CoreEvent::Resized {
+                            width: w,
+                            height: h,
+                        },
+                        cx,
+                    );
+                    cx.notify();
+                })
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_millis(300));
+            cx.run_until_parked();
+        };
+        // The server answers our request.
+        resize(cx, pane.0, pane.1);
+        assert!(resize_requests(&mut rx).is_empty());
+        // Later it changes size on its own: the pane size is asked for again.
+        resize(cx, 1024, 768);
+        assert_eq!(
+            resize_requests(&mut rx),
+            vec![pane],
+            "the pane size is asked for again after a server-initiated resize"
+        );
+        sent(cx);
+        // The server clamps that request: the answer is final, no loop.
+        resize(cx, pane.0 - 2, pane.1 - 2);
+        assert!(
+            resize_requests(&mut rx).is_empty(),
+            "a clamped answer is final"
+        );
     }
 }
