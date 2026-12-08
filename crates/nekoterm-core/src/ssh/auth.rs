@@ -33,6 +33,8 @@ pub(crate) struct AuthCtx<'a> {
     pub hop: Hop,
     /// Legacy mode: SHA-1 RSA signatures (`ssh-rsa`) may be used.
     pub legacy: bool,
+    /// The connection's loss signal (`LossSignal`): a wait for the security-key turn ends with it.
+    pub loss: tokio::sync::watch::Receiver<Option<SshError>>,
 }
 
 /// RSA signature hashes to try for a key, best first. `server` is what
@@ -440,6 +442,9 @@ type AgentSignError = <DynAgent as russh::Signer>::Error;
 enum SignerError {
     Agent(AgentSignError),
     TouchTimeout(Duration),
+    /// The connection was lost (the server closed it) while this waited for its turn: no touch was
+    /// asked for, and the attempt ends with the loss.
+    Lost(SshError),
 }
 
 impl From<russh::SendError> for SignerError {
@@ -457,6 +462,10 @@ impl std::fmt::Display for SignerError {
                 "timed out waiting for security key touch ({} s)",
                 limit.as_secs()
             ),
+            SignerError::Lost(e) => write!(
+                f,
+                "the connection was lost while waiting for another connection's security-key touch: {e}"
+            ),
         }
     }
 }
@@ -464,9 +473,23 @@ impl std::fmt::Display for SignerError {
 /// One security-key touch at a time in this process. The agent signs one request at a time, so a
 /// second connection asking for a touch while another waits would show its own touch request and
 /// run its own timeout while the key is still busy with the first. It waits here instead, saying
-/// nothing, and asks (and starts its timeout) only when its turn comes. Waiting is cancel-safe:
-/// dropping the sign future while it waits leaves the turn to the others.
+/// only that it waits ([`Progress::SecurityKeyQueued`]), and asks (and starts its timeout) when its
+/// turn comes. Waiting is cancel-safe: dropping the sign future while it waits leaves the turn to
+/// the others; a connection lost while it waits stops waiting ([`NotifyingSigner::loss`]).
 static SECURITY_KEY_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Resolves with the connection's loss (a server disconnect or a transport error). Never resolves
+/// for a connection that cannot report one any more (its sender is gone).
+async fn connection_lost(loss: &mut tokio::sync::watch::Receiver<Option<SshError>>) -> SshError {
+    loop {
+        if let Some(e) = loss.borrow_and_update().clone() {
+            return e;
+        }
+        if loss.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
 
 /// Wraps an SSH agent signer to emit [`Progress::SecurityKeyTouch`] / [`Progress::SecurityKeyDone`]
 /// and pause the connection [`Deadline`] while waiting for physical user presence on FIDO2 keys
@@ -480,6 +503,9 @@ struct NotifyingSigner<'a> {
     touch_timeout: Duration,
     /// Whose turn it is to ask for a touch: [`SECURITY_KEY_TURN`] (tests give their own).
     turn: &'a tokio::sync::Mutex<()>,
+    /// The connection's loss signal: waiting for the turn ends when the server closes the
+    /// connection meanwhile (LoginGraceTime), and a lost connection never asks for a touch.
+    loss: tokio::sync::watch::Receiver<Option<SshError>>,
 }
 
 impl russh::Signer for NotifyingSigner<'_> {
@@ -504,11 +530,27 @@ impl russh::Signer for NotifyingSigner<'_> {
             let comment = Untrusted::line(&self.comment, MAX_NAME_CHARS);
             let limit = self.touch_timeout;
             let deadline = self.deadline.clone();
+            let mut loss = self.loss.clone();
             // The connection's clock stands still while this waits for its turn and for the touch.
             deadline
                 .asking(async {
                     // Declared first, dropped last: `Done` is sent before the turn is passed on.
-                    let _turn = self.turn.lock().await;
+                    let _turn = match self.turn.try_lock() {
+                        Ok(turn) => turn,
+                        Err(_) => {
+                            self.prompter.progress(Progress::SecurityKeyQueued {
+                                hop: self.hop.clone(),
+                            });
+                            tokio::select! {
+                                turn = self.turn.lock() => turn,
+                                e = connection_lost(&mut loss) => return Err(SignerError::Lost(e)),
+                            }
+                        }
+                    };
+                    // Lost while it waited (or before): no touch for a dead connection.
+                    if let Some(e) = loss.borrow().clone() {
+                        return Err(SignerError::Lost(e));
+                    }
                     self.prompter.progress(Progress::SecurityKeyTouch {
                         hop: self.hop.clone(),
                         key_type,
@@ -596,6 +638,7 @@ async fn try_agent(
                 comment: id.comment().to_string(),
                 touch_timeout: SECURITY_KEY_TOUCH_TIMEOUT,
                 turn: &SECURITY_KEY_TURN,
+                loss: ctx.loss.clone(),
             };
             let res = match id.clone() {
                 AgentIdentity::PublicKey { key, .. } => {
@@ -637,6 +680,7 @@ async fn try_agent(
                         break;
                     }
                 }
+                Err(SignerError::Lost(e)) => return Err(e),
                 Err(e) => {
                     // The agent refused to sign or timed out waiting for touch: record why.
                     // A touch timeout leaves an unread response on the agent stream, so stop
@@ -1220,6 +1264,7 @@ mod tests {
                     ..
                 } => format!("touch:{key_type}:{fingerprint}:{comment}"),
                 Progress::SecurityKeyDone { .. } => "done".to_string(),
+                Progress::SecurityKeyQueued { .. } => "queued".to_string(),
                 _ => "other".to_string(),
             };
             self.events
@@ -1227,6 +1272,11 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(line);
         }
+    }
+
+    /// A connection that is never lost (its sender is gone, so no loss ever arrives).
+    fn no_loss() -> tokio::sync::watch::Receiver<Option<SshError>> {
+        tokio::sync::watch::channel(None).1
     }
 
     fn test_hop() -> Hop {
@@ -1359,6 +1409,7 @@ mod tests {
             comment: id.comment().to_string(),
             touch_timeout: Duration::from_secs(5),
             turn: &tokio::sync::Mutex::const_new(()),
+            loss: no_loss(),
         };
 
         let to_sign = b"session-transcript".to_vec();
@@ -1424,6 +1475,7 @@ mod tests {
             comment: ids[0].comment().to_string(),
             touch_timeout: Duration::from_secs(5),
             turn: &tokio::sync::Mutex::const_new(()),
+            loss: no_loss(),
         };
         let _ = signer
             .auth_sign(&ids[0], None, b"data".to_vec())
@@ -1433,7 +1485,7 @@ mod tests {
         assert!(prompter.events().is_empty(), "{:?}", prompter.events());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn notifying_signer_emits_done_on_timeout_and_on_cancellation() {
         use russh::Signer;
 
@@ -1463,6 +1515,7 @@ mod tests {
             comment: "slow-key".into(),
             touch_timeout: Duration::from_millis(60),
             turn: &tokio::sync::Mutex::const_new(()),
+            loss: no_loss(),
         };
         let err = signer
             .auth_sign(&ids[0], None, b"data".to_vec())
@@ -1500,6 +1553,7 @@ mod tests {
                 comment: "cancel-key".into(),
                 touch_timeout: Duration::from_secs(60),
                 turn: &tokio::sync::Mutex::const_new(()),
+                loss: no_loss(),
             };
             let fut = signer2.auth_sign(&ids2[0], None, b"data".to_vec());
             let _ = tokio::time::timeout(Duration::from_millis(50), fut).await;
@@ -1541,10 +1595,11 @@ mod tests {
     }
 
     /// Audit 2 L6: the agent signs one request at a time, so two panes asking for a touch at once
-    /// must take turns: the second pane says nothing and its touch timeout does not start until the
-    /// first touch is over (before, both asked at once and the second's 60 s ran while the key was
-    /// busy with the first). A pane waiting for its turn can be cancelled and leaves the turn free.
-    #[tokio::test]
+    /// must take turns: the second pane says only that it waits for another connection's touch, and
+    /// its touch timeout does not start until the first touch is over (before, both asked at once
+    /// and the second's 60 s ran while the key was busy with the first). A pane waiting for its turn
+    /// can be cancelled and leaves the turn free. Paused time: the margins are exact, not wall clock.
+    #[tokio::test(start_paused = true)]
     async fn security_key_touches_take_turns_and_the_second_clock_starts_at_its_turn() {
         use russh::Signer;
         use std::sync::{Arc, Mutex};
@@ -1582,6 +1637,7 @@ mod tests {
             comment: "one".into(),
             touch_timeout: Duration::from_secs(5),
             turn: &turn,
+            loss: no_loss(),
         };
         let mut s2 = NotifyingSigner {
             agent: &mut agent2,
@@ -1591,6 +1647,7 @@ mod tests {
             comment: "two".into(),
             touch_timeout: Duration::from_millis(200),
             turn: &turn,
+            loss: no_loss(),
         };
         let first = s1.auth_sign(&ids1[0], None, b"one".to_vec());
         let second = async {
@@ -1602,11 +1659,15 @@ mod tests {
         r1.expect("first touch");
         r2.expect("the second's clock starts at its turn");
         let events = prompter.events();
-        assert_eq!(events.len(), 4, "{events:?}");
+        assert_eq!(events.len(), 5, "{events:?}");
         assert!(events[0].contains(&fp1), "{events:?}");
-        assert_eq!(events[1], "done", "one touch at a time: {events:?}");
-        assert!(events[2].starts_with("touch:") && !events[2].contains(&fp1));
-        assert_eq!(events[3], "done");
+        assert_eq!(
+            events[1], "queued",
+            "the second says why it waits: {events:?}"
+        );
+        assert_eq!(events[2], "done", "one touch at a time: {events:?}");
+        assert!(events[3].starts_with("touch:") && !events[3].contains(&fp1));
+        assert_eq!(events[4], "done");
         let t1 = first_asked
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1647,6 +1708,7 @@ mod tests {
             comment: "holder".into(),
             touch_timeout: Duration::from_secs(5),
             turn: &turn,
+            loss: no_loss(),
         };
         let held = holder.auth_sign(&ids3[0], None, b"h".to_vec());
         let cancelled = async {
@@ -1659,6 +1721,7 @@ mod tests {
                 comment: "waiter".into(),
                 touch_timeout: Duration::from_secs(5),
                 turn: &turn,
+                loss: no_loss(),
             };
             tokio::time::timeout(
                 Duration::from_millis(50),
@@ -1670,10 +1733,10 @@ mod tests {
         let (held, was_cancelled) = tokio::join!(held, cancelled);
         held.expect("holder touch");
         assert!(was_cancelled, "the waiter was still waiting for its turn");
-        assert!(
-            waiter_prompter.events().is_empty(),
-            "a pane waiting for its turn shows no touch request: {:?}",
-            waiter_prompter.events()
+        assert_eq!(
+            waiter_prompter.events(),
+            ["queued"],
+            "a pane waiting for its turn says so and shows no touch request"
         );
         let mut next = NotifyingSigner {
             agent: &mut agent4,
@@ -1683,6 +1746,7 @@ mod tests {
             comment: "next".into(),
             touch_timeout: Duration::from_secs(5),
             turn: &turn,
+            loss: no_loss(),
         };
         tokio::time::timeout(
             Duration::from_secs(5),
@@ -1691,6 +1755,113 @@ mod tests {
         .await
         .expect("the turn was released")
         .expect("next touch");
+    }
+
+    /// Audit 2 L6 review: a connection waiting for its turn can be closed by the server meanwhile
+    /// (LoginGraceTime). It stops waiting at once with the loss, never shows a touch for the dead
+    /// connection and never takes the turn; a connection already lost when its turn comes asks
+    /// nothing either. Paused time.
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_touch_gives_up_when_its_connection_is_lost() {
+        use russh::Signer;
+        use std::sync::{Arc, Mutex};
+
+        let turn = tokio::sync::Mutex::new(());
+        let mut holder_agent: DynAgent = AgentClient::connect(slow_sk_agent(
+            0x55,
+            Duration::from_millis(300),
+            Arc::new(Mutex::new(None)),
+        ))
+        .dynamic();
+        let waiter_asked = Arc::new(Mutex::new(None));
+        let mut waiter_agent: DynAgent = AgentClient::connect(slow_sk_agent(
+            0x66,
+            Duration::from_millis(10),
+            waiter_asked.clone(),
+        ))
+        .dynamic();
+        let holder_ids = holder_agent.request_identities().await.expect("identities");
+        let waiter_ids = waiter_agent.request_identities().await.expect("identities");
+        let holder_prompter = RecordingPrompter::new();
+        let waiter_prompter = RecordingPrompter::new();
+        let (loss_tx, loss_rx) = tokio::sync::watch::channel(None);
+        let mut holder = NotifyingSigner {
+            agent: &mut holder_agent,
+            deadline: Deadline::new(Duration::from_secs(5)),
+            prompter: &holder_prompter,
+            hop: test_hop(),
+            comment: "holder".into(),
+            touch_timeout: Duration::from_secs(5),
+            turn: &turn,
+            loss: no_loss(),
+        };
+        let mut waiter = NotifyingSigner {
+            agent: &mut waiter_agent,
+            deadline: Deadline::new(Duration::from_secs(5)),
+            prompter: &waiter_prompter,
+            hop: test_hop(),
+            comment: "waiter".into(),
+            touch_timeout: Duration::from_secs(5),
+            turn: &turn,
+            loss: loss_rx.clone(),
+        };
+        let start = tokio::time::Instant::now();
+        let held = holder.auth_sign(&holder_ids[0], None, b"h".to_vec());
+        let lost = async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let r = waiter.auth_sign(&waiter_ids[0], None, b"w".to_vec()).await;
+            (r, tokio::time::Instant::now())
+        };
+        let close = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _ = loss_tx.send(Some(SshError::ConnectionLost("server closed it".into())));
+        };
+        let (held, (lost, lost_at), ()) = tokio::join!(held, lost, close);
+        held.expect("the holder's touch is not disturbed");
+        assert!(
+            matches!(lost, Err(SignerError::Lost(SshError::ConnectionLost(_)))),
+            "{lost:?}"
+        );
+        let waited = lost_at - start;
+        assert!(
+            waited >= Duration::from_millis(100) && waited < Duration::from_millis(300),
+            "it stops waiting when the connection is lost, not at its turn: {waited:?}"
+        );
+        drop(waiter);
+        drop(holder);
+        assert_eq!(
+            waiter_prompter.events(),
+            ["queued"],
+            "no touch for a dead connection"
+        );
+        assert!(
+            waiter_asked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none(),
+            "its agent was never asked to sign"
+        );
+
+        // Lost before its turn came round (the turn is free): no touch either.
+        let gone_prompter = RecordingPrompter::new();
+        let mut gone = NotifyingSigner {
+            agent: &mut waiter_agent,
+            deadline: Deadline::new(Duration::from_secs(5)),
+            prompter: &gone_prompter,
+            hop: test_hop(),
+            comment: "gone".into(),
+            touch_timeout: Duration::from_secs(5),
+            turn: &turn,
+            loss: loss_rx,
+        };
+        let r = gone.auth_sign(&waiter_ids[0], None, b"g".to_vec()).await;
+        assert!(matches!(r, Err(SignerError::Lost(_))), "{r:?}");
+        assert!(
+            gone_prompter.events().is_empty(),
+            "{:?}",
+            gone_prompter.events()
+        );
+        assert!(turn.try_lock().is_ok(), "the turn is free");
     }
 
     #[test]
@@ -1756,6 +1927,7 @@ mod tests {
             net_timeout: Duration::from_secs(5),
             hop: test_hop(),
             legacy: false,
+            loss: no_loss(),
         };
 
         for p in [&unenc_path, &enc_path] {
