@@ -113,6 +113,8 @@ fn catalog_group_for_action(a: &Action) -> CatalogGroup {
         | Action::CycleTab { .. }
         | Action::MoveTab { .. }
         | Action::SwitchToTab { .. }
+        | Action::NextTmuxWindow
+        | Action::PreviousTmuxWindow
         | Action::RenameTab
         | Action::SaveLayout
         | Action::OpenLayout { .. } => CatalogGroup::Layout,

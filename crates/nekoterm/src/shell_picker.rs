@@ -593,6 +593,8 @@ mod gpui_tests {
                     attention: false,
                     zoomed: false,
                     tmux: false,
+                    session: None,
+                    slot: 0,
                     tint: None,
                     mark: crate::tab_mark::Mark::NONE,
                     private: false,

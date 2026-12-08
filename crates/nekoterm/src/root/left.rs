@@ -3432,7 +3432,7 @@ impl Root {
     /// (window coordinates).
     pub(super) fn body_rect(&self, window: &Window) -> crate::view_window::Rect {
         let vp = window.viewport_size();
-        let top = crate::ui::tabs::TAB_BAR_HEIGHT + self.toolbar_height();
+        let top = crate::ui::tabs::TAB_BAR_HEIGHT + self.tmux_row_height() + self.toolbar_height();
         crate::view_window::Rect {
             x: 0.0,
             y: top,

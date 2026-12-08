@@ -9,9 +9,11 @@ use crate::tmux_ui::{
     TmuxUiAction,
 };
 use crate::ui::display::tab_title_text;
+use crate::ui::tmux_rows;
 use crate::ui::widgets::{ButtonKind, button};
 use futures::StreamExt as _;
 use nekoterm_core::tmux_cc::{TmuxPaneId, TmuxSplitAxis, TmuxWindowId};
+use nekoterm_store::Color;
 
 /// Lifecycle phase of a `tmux -CC` gateway tab in `Root`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +70,194 @@ impl Root {
     /// True if `tab_id` is a native virtual tab mirrored from a `tmux -CC` window.
     pub(super) fn is_tmux_tab(&self, tab_id: u64) -> bool {
         self.tmux_virtual_tabs.contains_key(&tab_id)
+    }
+
+    /// Ask tmux for a new window in the session of the gateway `gateway_id` (the gateway view's
+    /// "New tmux window" button and the second row's "+").
+    pub(super) fn tmux_new_window(&mut self, gateway_id: PaneId, cx: &mut Context<Self>) {
+        let out = self
+            .tmux_gateways
+            .get_mut(&gateway_id)
+            .map(|g| g.controller.new_window())
+            .unwrap_or_default();
+        self.write_tmux_gateway(gateway_id, &out, cx);
+    }
+
+    /// The attached tmux sessions as the tab rows see them (`ui::tmux_rows`): each gateway tab with
+    /// the windows that are tabs of this window, in tmux order. A window's label is its tmux id and
+    /// name, the title its tab has.
+    pub(super) fn tmux_sessions(&self) -> Vec<tmux_rows::Session> {
+        let mut out = Vec::new();
+        for (&gateway_id, gw) in &self.tmux_gateways {
+            if gw.phase != TmuxGatewayPhase::Attached {
+                continue;
+            }
+            let Some(gi) = self.ws.tab_index_of(gateway_id) else {
+                continue;
+            };
+            let gateway = &self.ws.tabs[gi];
+            let summary = gw.controller.gateway_summary();
+            let windows = summary
+                .windows
+                .iter()
+                .filter_map(|w| {
+                    let idx = self.ws.tab_index_by_id(w.tab_id)?;
+                    Some(tmux_rows::WindowItem {
+                        tab_id: w.tab_id,
+                        label: format!("{} {}", w.window.as_u64(), self.ws.tabs[idx].title),
+                    })
+                })
+                .collect();
+            let name = summary.session_name.as_deref();
+            out.push(tmux_rows::Session {
+                gateway_tab: gateway.id,
+                title: tmux_rows::session_title(&gw.host_label, name, &gateway.title),
+                identity: tmux_rows::session_identity(&gw.host_label, name, gateway.id),
+                windows,
+            });
+        }
+        out.sort_by_key(|s| s.gateway_tab);
+        out
+    }
+
+    /// What the two tab rows show now.
+    pub(super) fn tmux_rows(&self) -> tmux_rows::Rows {
+        let ids: Vec<u64> = self.ws.tabs.iter().map(|t| t.id).collect();
+        tmux_rows::build_rows(&ids, self.ws.active, &self.tmux_sessions())
+    }
+
+    /// The height the second row takes: its own while the active tab belongs to a tmux session,
+    /// else nothing. The same for every tab of a session, so its panes keep their size while the
+    /// windows are switched.
+    pub(super) fn tmux_row_height(&self) -> f32 {
+        if self.tmux_gateways.is_empty() || self.tmux_rows().second.is_none() {
+            0.0
+        } else {
+            crate::ui::tabs::TMUX_ROW_HEIGHT
+        }
+    }
+
+    /// The main row's tabs (a tmux session's windows left out, its gateway entry carrying the
+    /// session's title, badge and colour), the active one's place in it, and the second row.
+    pub(super) fn main_row_specs(
+        &self,
+        cx: &gpui::App,
+    ) -> (Vec<TabSpec>, usize, Option<(tmux_rows::SecondRow, Color)>) {
+        let all = self.tab_specs(cx);
+        let rows = self.tmux_rows();
+        let dark = crate::ui::palette::luminance(self.palette.panel) < 0.5;
+        let specs = rows
+            .main
+            .iter()
+            .map(|e| {
+                let mut s = all[e.tab_index].clone();
+                if let Some(b) = &e.session {
+                    s.title = b.title.clone();
+                    s.tmux = false;
+                    s.session = Some(crate::ui::tabs::SessionSpec {
+                        windows: b.windows,
+                        color: tmux_rows::session_color(b.color_index, dark),
+                    });
+                }
+                s
+            })
+            .collect();
+        let second = rows.second.map(|r| {
+            let color = tmux_rows::session_color(r.color_index, dark);
+            (r, color)
+        });
+        (specs, rows.active_main.unwrap_or(0), second)
+    }
+
+    /// Every tab for the overflow picker: a tmux window is listed as "<session> › <window>" so it
+    /// stays reachable though the main row leaves it out.
+    pub(super) fn picker_specs(&self, cx: &gpui::App) -> Vec<TabSpec> {
+        let mut specs = self.tab_specs(cx);
+        for s in self.tmux_sessions() {
+            for w in &s.windows {
+                if let Some(spec) = specs.iter_mut().find(|t| t.id == w.tab_id) {
+                    spec.title = format!("{} \u{203a} {}", s.title, w.label);
+                }
+            }
+        }
+        specs
+    }
+
+    /// A click, number key or step on a main-row entry: a tmux session shows the window it showed
+    /// last (Overview before any), every other tab shows itself.
+    pub(super) fn select_main_entry(
+        &mut self,
+        tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self
+            .tmux_sessions()
+            .into_iter()
+            .find(|s| s.gateway_tab == tab_id)
+            .map_or(tab_id, |s| {
+                tmux_rows::landing(&s, self.tmux_last_window.get(&tab_id).copied())
+            });
+        self.select_tmux_tab(target, window, cx);
+    }
+
+    /// Show the tab `tab_id`; a tmux window's tab also makes it tmux's current window, as the
+    /// gateway view's list does.
+    pub(super) fn select_tmux_tab(
+        &mut self,
+        tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(idx) = self.ws.tab_index_by_id(tab_id) else {
+            return;
+        };
+        self.select(idx, window, cx);
+        if let Some(&(gateway_id, tmux_win)) = self.tmux_virtual_tabs.get(&tab_id) {
+            let out = self
+                .tmux_gateways
+                .get_mut(&gateway_id)
+                .map(|g| g.controller.select_window(tmux_win))
+                .unwrap_or_default();
+            self.write_tmux_gateway(gateway_id, &out, cx);
+        }
+    }
+
+    /// "Next / Previous tmux window": steps through the second row (Overview included); nothing
+    /// outside a tmux session.
+    pub(super) fn step_tmux_window(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(row) = self.tmux_rows().second
+            && let Some(id) = tmux_rows::step_row(&row, delta)
+        {
+            self.select_tmux_tab(id, window, cx);
+            self.tab_reveal = TAB_REVEAL_FRAMES;
+        }
+    }
+
+    /// Remember which window of its session the shown tab is (for `select_main_entry`), and forget
+    /// windows that are gone.
+    pub(super) fn note_tmux_selection(&mut self) {
+        self.tmux_last_window
+            .retain(|_, win| self.tmux_virtual_tabs.contains_key(win));
+        if let Some(t) = self.ws.tabs.get(self.ws.active)
+            && let Some(gateway_tab) = self.tmux_gateway_tab_id_for_virtual_tab(t.id)
+        {
+            self.tmux_last_window.insert(gateway_tab, t.id);
+        }
+    }
+
+    /// The gateway pane of the tmux session whose gateway tab is `tab_id`.
+    pub(super) fn tmux_gateway_pane_of_tab(&self, tab_id: u64) -> Option<PaneId> {
+        let idx = self.ws.tab_index_by_id(tab_id)?;
+        self.ws.tabs[idx]
+            .all_panes()
+            .into_iter()
+            .find(|pid| self.tmux_gateways.contains_key(pid))
     }
 
     /// True if `pane_id` is a virtual pane mirrored from a `tmux -CC` gateway.
@@ -732,14 +922,7 @@ impl Root {
                                 true,
                                 p,
                                 move |_e, _window, cx| {
-                                    t_new.update(cx, |r, cx| {
-                                        let out = r
-                                            .tmux_gateways
-                                            .get_mut(&pane_id)
-                                            .map(|g| g.controller.new_window())
-                                            .unwrap_or_default();
-                                        r.write_tmux_gateway(pane_id, &out, cx);
-                                    });
+                                    t_new.update(cx, |r, cx| r.tmux_new_window(pane_id, cx));
                                 },
                             ))
                             .child(button(
