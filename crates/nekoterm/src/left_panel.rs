@@ -3541,16 +3541,24 @@ pub struct PanelMemory {
 
 const MEMORY_VERSION: &str = "v1";
 
+/// The sides' views as one word (`left|right|bottom`, each as [`PanelMode::to_list`]).
+fn sides_word(s: Sides) -> String {
+    let list = |m: Option<PanelMode>| m.map_or_else(String::new, PanelMode::to_list);
+    format!("{}|{}|{}", list(s.left), list(s.right), list(s.bottom))
+}
+
 /// The bits of the file views (the only views a remembered place may hold).
 fn files_mask() -> u8 {
     View::FILES.into_iter().fold(0, |b, v| b | v.bit())
 }
 
 impl PanelMemory {
-    /// The stored word: `v1;s=<last side per view: L, R or B>;c=<closed bits>;h=<hidden bits>;
+    /// The stored word: `v1;p=<the saved sides it goes with: left|right|bottom lists>;
+    /// s=<last side per view: L, R or B>;c=<closed bits>;h=<hidden bits>;
     /// a=<arrangement per side: s stacked, b side by side>;k=<six places, `-` or
-    /// active:members>;w=<per side `old:wide` width or `-`>`.
-    pub fn to_setting(self) -> String {
+    /// active:members>;w=<per side `old:wide` width or `-`>`. `saved` is the layout saved
+    /// with it (views in windows left out).
+    pub fn to_setting(self, saved: Sides) -> String {
         let files = self.last.files;
         let sides: String = self
             .last
@@ -3588,7 +3596,8 @@ impl PanelMemory {
             .map(|w| w.map_or_else(|| "-".to_string(), |(a, b)| format!("{a}:{b}")))
             .collect();
         format!(
-            "{MEMORY_VERSION};s={sides};c={};h={};a={arrange};k={};w={}",
+            "{MEMORY_VERSION};p={};s={sides};c={};h={};a={arrange};k={};w={}",
+            sides_word(saved),
             self.last.closed,
             files.hidden,
             cells.join(","),
@@ -3596,15 +3605,20 @@ impl PanelMemory {
         )
     }
 
-    /// The memory a stored word holds; None for anything that is not one of this version's
-    /// (another version, a cut or edited word, bits that are not file views).
-    pub fn parse(s: &str) -> Option<PanelMemory> {
+    /// The memory a stored word holds, for the layout `saved`; None for anything that is not
+    /// one of this version's (another version, a cut or edited word, bits that are not file
+    /// views) and for a word written for other sides (the sides were edited since: what it
+    /// remembers is not about this layout).
+    pub fn parse(s: &str, saved: Sides) -> Option<PanelMemory> {
         let mut parts = s.split(';');
         if parts.next()? != MEMORY_VERSION {
             return None;
         }
         let mut field =
             |name: &str| -> Option<&str> { parts.next()?.strip_prefix(name)?.strip_prefix('=') };
+        if field("p")? != sides_word(saved) {
+            return None;
+        }
         let sides = field("s")?;
         let closed: u8 = field("c")?.parse().ok()?;
         let hidden: u8 = field("h")?.parse().ok()?;
@@ -3673,7 +3687,8 @@ impl PanelMemory {
             }
             let (a, b) = w.split_once(':')?;
             let (a, b): (f32, f32) = (a.parse().ok()?, b.parse().ok()?);
-            if !(a.is_finite() && b.is_finite() && a > 0.0 && b > 0.0) {
+            let ok = |w: f32| w.is_finite() && (MIN_SIDE_WIDTH..=100_000.0).contains(&w);
+            if !(ok(a) && ok(b)) {
                 return None;
             }
             out.widened.0[i] = Some((a, b));
@@ -8969,18 +8984,22 @@ mod tests {
         two(Some(PanelMode::BOOKMARKS), Some(pair))
     }
 
+    fn memory_of(last: LastSides, saved: Sides) -> String {
+        PanelMemory {
+            last,
+            widened: Widened::default(),
+        }
+        .to_setting(saved)
+    }
+
     #[test]
     fn files_back_survives_settings_round_trip() {
         let shown = right_pair_beside_bookmarks();
         let hidden = files_click(shown);
         assert!(!files_docked(hidden), "hidden: {hidden:?}");
         // Through the stored word into a fresh LastSides (a restart, or a new window).
-        let word = PanelMemory {
-            last: hidden.last,
-            widened: Widened::default(),
-        }
-        .to_setting();
-        let fresh = PanelMemory::parse(&word).expect("its own word reads back");
+        let word = memory_of(hidden.last, hidden.sides);
+        let fresh = PanelMemory::parse(&word, hidden.sides).expect("its own word reads back");
         assert_eq!(fresh.last, hidden.last);
         let back = files_click(RailState {
             last: fresh.last,
@@ -8994,14 +9013,7 @@ mod tests {
         );
         // Closed views are remembered too.
         let closed = View::FILES.into_iter().fold(hidden, close_tab);
-        let kept = PanelMemory::parse(
-            &PanelMemory {
-                last: closed.last,
-                widened: Widened::default(),
-            }
-            .to_setting(),
-        )
-        .unwrap();
+        let kept = PanelMemory::parse(&memory_of(closed.last, closed.sides), closed.sides).unwrap();
         assert_eq!(kept.last, closed.last);
     }
 
@@ -9013,7 +9025,8 @@ mod tests {
             last: LastSides::default(),
             widened: w,
         };
-        let got = PanelMemory::parse(&m.to_setting()).expect("reads back");
+        let saved = Sides::default();
+        let got = PanelMemory::parse(&m.to_setting(saved), saved).expect("reads back");
         assert_eq!(got.widened, w);
         // After a restart the pair breaks: the width before comes back.
         let need = side_by_side_width();
@@ -9025,27 +9038,50 @@ mod tests {
 
     #[test]
     fn garbage_in_the_panel_memory_loads_as_default() {
-        let good = PanelMemory {
-            last: right_pair_beside_bookmarks().last,
-            widened: Widened::default(),
-        }
-        .to_setting();
-        assert!(PanelMemory::parse(&good).is_some());
+        let s = right_pair_beside_bookmarks();
+        let good = memory_of(s.last, s.sides);
+        assert!(PanelMemory::parse(&good, s.sides).is_some());
+        let with = |from: &str, to: &str| {
+            assert!(good.contains(from), "{from} in {good}");
+            good.replacen(from, to, 1)
+        };
         for bad in [
-            "",
-            "garbage",
-            "v2;s=LLLLLL",
-            "v1;s=LLL;c=0;h=0;a=sss;k=-,-,-,-,-,-;w=-,-",
-            "v1;s=LLLLLL;c=99;h=0;a=sss;k=-,-,-,-,-,-;w=-,-",
-            "v1;s=LLLLLL;c=0;h=1;a=sss;k=-,-,-,-,-,-;w=-,-",
-            "v1;s=LLLLLL;c=0;h=0;a=sss;k=0:1,-,-,-,-,-;w=-,-",
-            "v1;s=LLLLLL;c=0;h=0;a=sss;k=-,-,-,-,-,-;w=NaN:9,-",
-            "v1;s=LLLLLL;c=0;h=0;a=sss;k=-,-,-,-,-,-;w=-1:9,-",
+            String::new(),
+            "garbage".to_string(),
+            with("v1;", "v2;"),
+            with(";s=", ";s=L"),
+            with(";c=0", ";c=99"),
+            with(";c=0", ";c=1"),
+            with(";h=0", ";h=1"),
+            with(";k=", ";k=0:1,-,-,-,-,-,"),
+            with(";w=-,-", ";w=NaN:900,-"),
+            with(";w=-,-", ";w=-1:900,-"),
+            with(";w=-,-", ";w=100:900,-"),
+            with(";w=-,-", ";w=260:9999999,-"),
         ] {
-            assert_eq!(PanelMemory::parse(bad), None, "{bad}");
+            assert_eq!(PanelMemory::parse(&bad, s.sides), None, "{bad}");
         }
         // A word cut short never reads.
-        assert_eq!(PanelMemory::parse(&good[..good.len() / 2]), None);
+        assert_eq!(PanelMemory::parse(&good[..good.len() / 2], s.sides), None);
+        // A word written for other sides (edited by hand since) is not about this layout.
+        assert_eq!(
+            PanelMemory::parse(&good, Sides::left_only(PanelMode::BOOKMARKS)),
+            None
+        );
+    }
+
+    #[test]
+    fn a_layout_read_from_the_settings_brings_the_memory_saved_with_it() {
+        let a = right_pair_beside_bookmarks();
+        let hidden = files_click(a);
+        let m = hidden.last;
+        let (old, new) = (a.sides, Sides::left_only(PanelMode::BOOKMARKS));
+        // Another layout (another window, an import) takes what was saved with it.
+        assert_eq!(LastSides::default().after_load(old, new, Some(m)), m);
+        // The panel's own write read back keeps what this window knows.
+        assert_eq!(m.after_load(old, old, Some(LastSides::default())), m);
+        // No memory with it: where the file views were hidden from is forgotten.
+        assert_eq!(m.after_load(old, new, None).files, FilesBack::default());
     }
 
     #[test]
