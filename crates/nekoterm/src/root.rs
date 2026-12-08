@@ -6380,7 +6380,14 @@ impl Root {
         self.apply_sizes(window, cx);
     }
 
-    pub(crate) fn on_fleet_state_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn on_fleet_state_changed(
+        &mut self,
+        busy_window: Option<gpui::WindowId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A round opening closes the previous one, so capture arming must be derived again.
+        self.derive_broadcast_flags_excluding(busy_window, cx);
         self.apply_sizes(window, cx);
         cx.notify();
     }
@@ -6562,6 +6569,7 @@ impl Root {
             panes_with_replay,
             cx,
         );
+        self.derive_broadcast_flags(cx);
         self.apply_sizes(window, cx);
         cx.notify();
     }
