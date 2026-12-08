@@ -20,6 +20,7 @@ use gpui::{
 };
 use nekoterm_core::containers::{
     self, AttachTarget, DEFAULT_SHELL, DiscoveryResult, DockerContainer, KubePod, ToolStatus,
+    docker_context_label,
 };
 
 /// What one listed container or pod offers.
@@ -68,10 +69,10 @@ pub fn pod_row(pod: &KubePod) -> RowAttach {
 }
 
 /// A section title that names the context its list was made under.
-fn context_heading(tool: &str, context: Option<&str>) -> String {
-    match context {
+fn context_heading(tool: &str, context: Option<String>) -> String {
+    match context.as_deref() {
         Some(c) => format!("{tool} \u{b7} context {}", display_text(c, 48)),
-        None => format!("{tool} \u{b7} no current context reported"),
+        None => format!("{tool} \u{b7} no current context set"),
     }
 }
 
@@ -102,7 +103,7 @@ pub fn filter_docker<'a>(items: &'a [DockerContainer], query: &str) -> Vec<&'a D
     items
         .iter()
         .filter(|c| {
-            c.name.to_lowercase().contains(&q)
+            c.display_name.to_lowercase().contains(&q)
                 || c.image.to_lowercase().contains(&q)
                 || c.id.to_lowercase().contains(&q)
         })
@@ -283,7 +284,12 @@ impl Render for ContainersDialog {
             }
             Some(res) => {
                 list = list.child(section_title(
-                    context_heading("Docker", res.docker_context.as_deref()),
+                    context_heading(
+                        "Docker",
+                        res.docker_context
+                            .as_deref()
+                            .map(|c| docker_context_label(Some(c), res.docker_host_set)),
+                    ),
                     &p,
                 ));
                 match &res.docker_status {
@@ -312,7 +318,7 @@ impl Render for ContainersDialog {
                             );
                             list = list.child(self.row(
                                 ("docker-row", i),
-                                display_text(&c.name, 64),
+                                display_text(&c.display_name, 64),
                                 detail,
                                 docker_row(c),
                                 &p,
@@ -323,7 +329,7 @@ impl Render for ContainersDialog {
                 }
 
                 list = list.child(section_title(
-                    context_heading("Kubernetes pods", res.kube_context.as_deref()),
+                    context_heading("Kubernetes pods", res.kube_context.clone()),
                     &p,
                 ));
                 match &res.kube_status {
@@ -426,7 +432,10 @@ mod tests {
             DockerContainer {
                 context: None,
                 id: "111".into(),
-                name: "web-frontend".into(),
+                name: nekoterm_core::containers::DockerName::parse("web-frontend")
+                    .expect("valid name"),
+
+                display_name: "web-frontend".into(),
                 image: "nginx:alpine".into(),
                 status: "Up".into(),
                 state: "running".into(),
@@ -434,7 +443,10 @@ mod tests {
             DockerContainer {
                 context: None,
                 id: "222".into(),
-                name: "postgres-db".into(),
+                name: nekoterm_core::containers::DockerName::parse("postgres-db")
+                    .expect("valid name"),
+
+                display_name: "postgres-db".into(),
                 image: "postgres:16".into(),
                 status: "Up".into(),
                 state: "running".into(),
@@ -442,7 +454,7 @@ mod tests {
         ];
         assert_eq!(filter_docker(&docker, "").len(), 2);
         assert_eq!(filter_docker(&docker, "NGINX").len(), 1);
-        assert_eq!(filter_docker(&docker, "222")[0].name, "postgres-db");
+        assert_eq!(filter_docker(&docker, "222")[0].display_name, "postgres-db");
 
         let pods = vec![
             KubePod {
@@ -505,7 +517,9 @@ mod tests {
         let c = |state: &str| DockerContainer {
             context: Some("desktop-linux".into()),
             id: "3f2a9c".into(),
-            name: "web".into(),
+            name: nekoterm_core::containers::DockerName::parse("web").expect("valid name"),
+
+            display_name: "web".into(),
             image: "nginx".into(),
             status: "Up".into(),
             state: state.into(),
@@ -590,11 +604,17 @@ mod ui_tests {
                 d.result = Some(DiscoveryResult {
                     docker_status: ToolStatus::Ok,
                     docker_context: Some("desktop-linux".into()),
+                    docker_host_set: false,
                     docker: (0..10)
                         .map(|i| DockerContainer {
                             context: Some("desktop-linux".into()),
                             id: format!("cid-{i:04}"),
-                            name: format!("service-{i}"),
+                            name: nekoterm_core::containers::DockerName::parse(&format!(
+                                "service-{i}"
+                            ))
+                            .expect("valid name"),
+
+                            display_name: format!("service-{i}"),
                             image: "alpine:3.19".into(),
                             status: "Up 1 hour".into(),
                             state: "running".into(),
