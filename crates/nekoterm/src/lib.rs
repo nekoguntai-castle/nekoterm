@@ -105,6 +105,7 @@ mod status_bar;
 mod streams;
 mod sync_auto;
 mod sync_ui;
+mod tab_move;
 mod term_drop;
 mod term_menu;
 mod terminal;
