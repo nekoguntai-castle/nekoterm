@@ -204,6 +204,9 @@ struct LiveWindow {
     bounds: Bounds<gpui::Pixels>,
     last_valid_bounds: Option<MainWindowBounds>,
     bounds_saved_on_close: bool,
+    /// The window opened at a restored place that did not fit its display (item 11): while it
+    /// is still at the fitted rectangle its session place is the stored one.
+    fitted: Option<FittedRestore>,
 }
 
 /// App-global runtime state stored as a GPUI `Global`.
@@ -239,6 +242,9 @@ pub struct AppRuntime {
     main_bounds: MainBoundsState,
     /// Set while the restored first window still has the rectangle fitted to a small display.
     fitted_restore: Option<FittedRestore>,
+    /// Where the first window of the session to restore was (read before the first window
+    /// opens; taken by it).
+    startup_place: Option<MainWindowBounds>,
     main_bounds_commit_seq: Arc<std::sync::Mutex<u64>>,
     pub sync_auto: crate::sync_auto::AutoSyncGuard,
     sync_dialog_windows: HashMap<WindowId, usize>,
@@ -286,6 +292,7 @@ impl Default for AppRuntime {
             non_interactive: false,
             main_bounds: MainBoundsState::default(),
             fitted_restore: None,
+            startup_place: None,
             main_bounds_commit_seq: Arc::new(std::sync::Mutex::new(0)),
             sync_auto: crate::sync_auto::AutoSyncGuard::default(),
             sync_dialog_windows: HashMap::new(),
@@ -330,6 +337,7 @@ pub fn ensure_runtime(cx: &mut App) {
 pub fn init_with_startup(
     custom_titlebar: bool,
     startup_main_bounds: Option<MainWindowBounds>,
+    startup_place: Option<MainWindowBounds>,
     non_interactive: bool,
     cx: &mut App,
 ) {
@@ -338,6 +346,7 @@ pub fn init_with_startup(
         rt.startup_custom_titlebar = custom_titlebar;
         rt.non_interactive = non_interactive;
         rt.main_bounds.seed_startup_peek(startup_main_bounds);
+        rt.startup_place = startup_place;
     });
     watch_keychain(cx);
     start_store_open(cx);
@@ -353,7 +362,7 @@ pub fn is_non_interactive(cx: &App) -> bool {
 /// Initialize the app runtime from `main`, recording the startup title bar preference and
 /// starting keychain watch and store open.
 pub fn init_with_titlebar(custom_titlebar: bool, cx: &mut App) {
-    init_with_startup(custom_titlebar, None, false, cx);
+    init_with_startup(custom_titlebar, None, None, false, cx);
 }
 
 #[allow(dead_code)]
@@ -550,6 +559,7 @@ pub fn register_window(window: &Window, root: WeakEntity<Root>, cx: &mut App) {
                 bounds,
                 last_valid_bounds: None,
                 bounds_saved_on_close: false,
+                fitted: None,
             },
         );
     });
@@ -719,13 +729,22 @@ pub fn open_new_window(initial: Vec<Initial>, cx: &mut App) -> Option<WindowHand
         let s = d.bounds().size;
         (f32::from(s.width), f32::from(s.height))
     });
-    let (window_bounds, display_id) = if let Some(active) = active_window_handle(cx) {
+    // A window of a restored session opens at its own place (J1), fitted to the display as any
+    // restored window is (`resolve_opening_bounds`); a window whose place is not known opens as
+    // a new window does.
+    let restored_place = match initial.as_slice() {
+        [Initial::RestoredWindow(w)] => w.place(),
+        _ => None,
+    };
+    let (window_bounds, display_id, fitted) = if let Some(place) = restored_place {
+        restored_window_bounds(place, cx)
+    } else if let Some(active) = active_window_handle(cx) {
         let mut bounds = Bounds::centered(None, first_window_size(screen), cx);
         let mut display_id = None;
         if let Ok(b) = active.update(cx, |_, window, _| window.bounds()) {
             (bounds, display_id) = cascaded_bounds(b, cx);
         }
-        (WindowBounds::Windowed(bounds), display_id)
+        (WindowBounds::Windowed(bounds), display_id, None)
     } else {
         opening_main_window_bounds(screen, cx)
     };
@@ -744,6 +763,13 @@ pub fn open_new_window(initial: Vec<Initial>, cx: &mut App) -> Option<WindowHand
     );
     match opened {
         Ok(h) => {
+            if fitted.is_some() {
+                cx.update_global::<AppRuntime, _>(|rt, _| {
+                    if let Some(w) = rt.windows.get_mut(&h.window_id()) {
+                        w.fitted = fitted;
+                    }
+                });
+            }
             let _ = h.update(cx, |_, window, _| window.activate_window());
             Some(h)
         }
@@ -779,16 +805,39 @@ fn cascaded_bounds(
     )
 }
 
+/// Bounds for a window of a restored session at its own place `place`, fitted to a display
+/// (`main_bounds::resolve_opening_bounds`, as the first window's), with the display's id and the
+/// fitting record.
+fn restored_window_bounds(
+    place: MainWindowBounds,
+    cx: &App,
+) -> (WindowBounds, Option<gpui::DisplayId>, Option<FittedRestore>) {
+    let displays = cx.displays();
+    match crate::main_bounds::resolve_opening_bounds(Some(place), &display_rects(cx)) {
+        Some(o) => (
+            o.bounds.to_gpui(),
+            o.display.and_then(|i| displays.get(i).map(|d| d.id())),
+            FittedRestore::of(&o),
+        ),
+        None => (place.to_gpui(), None, None),
+    }
+}
+
+/// The first window's bounds: where the first window of the session being restored was
+/// (`AppRuntime::startup_place`, J1), else the app-wide `ui.main_window_bounds`, which means
+/// only "where a brand-new first window opens"; both fitted to a display.
 fn opening_main_window_bounds(
     screen: Option<(f32, f32)>,
     cx: &mut App,
-) -> (WindowBounds, Option<gpui::DisplayId>) {
-    let stored = cx
-        .try_global::<AppRuntime>()
-        .and_then(|rt| rt.main_bounds.value);
+) -> (WindowBounds, Option<gpui::DisplayId>, Option<FittedRestore>) {
+    let (session, stored) = if cx.try_global::<AppRuntime>().is_some() {
+        cx.update_global::<AppRuntime, _>(|rt, _| (rt.startup_place.take(), rt.main_bounds.value))
+    } else {
+        (None, None)
+    };
     let displays = cx.displays();
     let rects = display_rects(cx);
-    if let Some(restored) = crate::main_bounds::resolve_opening_bounds(stored, &rects) {
+    if let Some(restored) = crate::main_bounds::resolve_opening_bounds(session.or(stored), &rects) {
         let display_id = restored
             .display
             .and_then(|idx| displays.get(idx).map(|d| d.id()));
@@ -796,10 +845,11 @@ fn opening_main_window_bounds(
         if cx.try_global::<AppRuntime>().is_some() {
             cx.update_global::<AppRuntime, _>(|rt, _| rt.fitted_restore = fitted);
         }
-        return (restored.bounds.to_gpui(), display_id);
+        return (restored.bounds.to_gpui(), display_id, fitted);
     }
     (
         WindowBounds::Windowed(Bounds::centered(None, first_window_size(screen), cx)),
+        None,
         None,
     )
 }
@@ -2144,7 +2194,7 @@ pub fn session_save_action(final_write: bool, cx: &App) -> crate::session_restor
     }
     let mut any_ready = false;
     let mut windows = Vec::new();
-    for (_, _, root) in live_windows(cx) {
+    for (id, _, root) in live_windows(cx) {
         let Some(root) = root.upgrade() else {
             continue;
         };
@@ -2153,13 +2203,26 @@ pub fn session_save_action(final_write: bool, cx: &App) -> crate::session_restor
             continue;
         }
         any_ready = true;
-        windows.extend(root.session_window(cx));
+        // Each window's own place goes with its tabs (J1).
+        windows.extend(root.session_window(cx).map(|mut w| {
+            w.bounds = session_place(rt, id).map(MainWindowBounds::to_text);
+            w
+        }));
     }
     plan_save(
         StartupRestoreMode::from_settings(&rt.settings) == StartupRestoreMode::LastSession,
         any_ready.then_some(windows),
         final_write,
     )
+}
+
+/// Where window `id` is, as its session snapshot keeps it: its last settled place (cached on
+/// every move and resize), or, while it is still at a rectangle fitted to a smaller display, the
+/// place it was restored to (`FittedRestore`).
+fn session_place(rt: &AppRuntime, id: WindowId) -> Option<MainWindowBounds> {
+    let w = rt.windows.get(&id)?;
+    let b = w.last_valid_bounds?;
+    Some(FittedRestore::to_save(w.fitted, b).0)
 }
 
 /// Write `session-restore.json` right away with every open window (app quit).
@@ -4663,6 +4726,60 @@ mod gpui_tests {
             .expect("open window");
         cx.run_until_parked();
         h
+    }
+
+    /// J1: a window of a restored session opens at its own place, fitted to the display as
+    /// every restored window is (`resolve_opening_bounds`), and its session snapshot keeps that
+    /// place (the stored one while it still has the fitted rectangle).
+    #[gpui::test]
+    fn a_restored_window_opens_at_its_own_place_and_keeps_it(cx: &mut TestAppContext) {
+        use crate::session_restore::SessionWindow;
+        setup_runtime(cx);
+        let open_at = |bounds: &str, cx: &mut TestAppContext| {
+            let w = SessionWindow {
+                active: 0,
+                tabs: Vec::new(),
+                bounds: Some(bounds.into()),
+            };
+            let h = cx
+                .update(|app| open_new_window(vec![Initial::RestoredWindow(Box::new(w))], app))
+                .expect("open window");
+            cx.run_until_parked();
+            h
+        };
+        let display = cx.update(|app| {
+            crate::view_window::rect_of(app.primary_display().expect("a display").bounds())
+        });
+        let place = crate::main_bounds::MainWindowBounds::parse("40,30,700,500").unwrap();
+        let fits = crate::main_bounds::resolve_opening_bounds(Some(place), &[display])
+            .expect("fits")
+            .bounds
+            .rect;
+        let h = open_at("40,30,700,500", cx);
+        let drawn = h
+            .update(cx, |_, window, _| {
+                crate::view_window::rect_of(window.bounds())
+            })
+            .expect("window");
+        assert_eq!((drawn.x, drawn.y), (fits.x, fits.y));
+        assert_eq!((drawn.w, drawn.h), (fits.w, fits.h));
+        // Too big for the display: fitted, and its session place stays the stored one.
+        let big = format!("0,0,{},{}", display.w + 500.0, display.h + 400.0);
+        let h = open_at(&big, cx);
+        let drawn = h
+            .update(cx, |_, window, _| {
+                crate::view_window::rect_of(window.bounds())
+            })
+            .expect("window");
+        assert!(drawn.w <= display.w && drawn.h <= display.h, "{drawn:?}");
+        let id = h.window_id();
+        cx.update(|app| {
+            let captured = crate::main_bounds::MainWindowBounds::new(drawn, false).unwrap();
+            cache_live_main_bounds(id, captured, app);
+            let rt = app.global::<AppRuntime>();
+            let kept = session_place(rt, id).expect("a place");
+            assert_eq!(kept.to_text(), big);
+        });
     }
 
     #[gpui::test]

@@ -2206,6 +2206,8 @@ impl Root {
                     return;
                 }
                 crate::window_hub::save_main_bounds_debounced(captured, cx);
+                // The window's place is in the session snapshot too (J1).
+                root.schedule_session_save(cx);
             });
         }));
     }
