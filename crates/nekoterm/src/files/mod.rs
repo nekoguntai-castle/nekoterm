@@ -442,6 +442,7 @@ enum Msg {
         attach_epoch: u64,
         nav_epoch: u64,
         content: preview::PreviewContent,
+        stamp: Option<preview_model::FileStamp>,
     },
 }
 
@@ -2230,14 +2231,16 @@ impl FilesView {
                 attach_epoch,
                 nav_epoch,
                 content,
+                stamp,
             } => {
-                if self.preview.accept_result(
+                if self.preview.accept_result_stamped(
                     seq,
                     attach_epoch,
                     nav_epoch,
                     self.attach_epoch,
                     self.nav_epoch,
                     content,
+                    stamp,
                 ) {
                     cx.notify();
                 }
@@ -2257,6 +2260,13 @@ impl FilesView {
             .close_if_missing_in_dir(&self.cwd, listing.capped, listing.stopped, |raw| {
                 listing.contains_raw(raw)
             });
+        self.preview.note_listing_row(&self.cwd, |raw| {
+            let e = listing.at(listing.row_of(raw)?)?;
+            Some(preview_model::FileStamp {
+                size: e.size,
+                mtime: e.mtime,
+            })
+        });
         // For the end-to-end scripts: the text a name that is not plain is drawn as.
         if crate::stats::enabled() {
             for r in (0..self.listing.len()).take(2_000) {
@@ -3317,12 +3327,13 @@ impl FilesView {
         );
         let tx = self.tx.clone();
         match runtime::spawn(async move {
-            let content = preview::fetch_and_prepare(client, path, display_name).await;
+            let (content, stamp) = preview::fetch_and_prepare(client, path, display_name).await;
             let _ = tx.unbounded_send(Msg::PreviewLoaded {
                 seq,
                 attach_epoch,
                 nav_epoch,
                 content,
+                stamp,
             });
         }) {
             Ok(handle) => self.preview.set_task(handle),
@@ -3338,6 +3349,25 @@ impl FilesView {
             }
         }
         cx.notify();
+    }
+
+    /// Fetch the previewed file again (the "Changed since opened" Reload action).
+    fn reload_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(active) = self.preview.active() else {
+            return;
+        };
+        if active.dir != self.cwd {
+            return;
+        }
+        let raw = active.raw_name.clone();
+        if let Some(entry) = self
+            .listing
+            .row_of(&raw)
+            .and_then(|r| self.listing.at(r))
+            .cloned()
+        {
+            self.start_preview_entry(entry, cx);
+        }
     }
 
     fn close_preview(&mut self, cx: &mut Context<Self>) {
@@ -3361,8 +3391,18 @@ impl FilesView {
         let Some(active) = self.preview.active() else {
             return;
         };
+        // The download always fetches the file as it is now, not the older text on screen.
+        let stale = active.is_stale();
         let from = active.dir.clone();
         let items = vec![(active.raw_name.clone(), active.entry_kind)];
+        if stale {
+            self.toast(
+                ToastLevel::Info,
+                "The file changed since the preview opened; the download is the current version."
+                    .into(),
+                cx,
+            );
+        }
         let route = self.list_route;
         self.pick_folder(
             "Download here",
@@ -7137,6 +7177,7 @@ impl Render for FilesView {
             let me_hex = me.clone();
             let me_copy = me.clone();
             let me_dl = me.clone();
+            let me_reload = me.clone();
             let me_close = me.clone();
             let me_text = me.clone();
             let me_hex_rows = me.clone();
@@ -7167,6 +7208,9 @@ impl Render for FilesView {
                     }),
                     on_download: Rc::new(move |_, _, cx| {
                         me_dl.update(cx, |v, cx| v.download_previewed(cx));
+                    }),
+                    on_reload: Rc::new(move |_, _, cx| {
+                        me_reload.update(cx, |v, cx| v.reload_preview(cx));
                     }),
                     on_close: Rc::new(move |_, _, cx| {
                         me_close.update(cx, |v, cx| v.close_preview(cx));
