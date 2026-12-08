@@ -702,45 +702,75 @@ pub enum Pending {
     NotInstalled(Version),
 }
 
-/// The pending-update row: the version an installer was started for and the executable that
-/// started it (its full path), stored together as one value so they cannot disagree. Only that
-/// executable acts on it at its next start (audit 2 L11).
+/// A pending-update row older than this many days is cleared silently by any executable: the
+/// one that wrote it is gone (deleted, moved) or no longer started, and a row nobody acts on must
+/// not stay for ever.
+pub const PENDING_ROW_DAYS: u64 = 30;
+
+/// The pending-update row: the version an installer was started for, the executable that started
+/// it (its full path; None when it could not be told) and when (seconds since the epoch), stored
+/// together as one value so they cannot disagree. Only that executable acts on it at its next
+/// start (audit 2 L11).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingRow {
     pub version: String,
-    pub exe: String,
+    pub exe: Option<String>,
+    pub written: u64,
 }
 
 impl PendingRow {
-    /// The stored form: `{"version": "X.Y.Z", "exe": "<path>"}`.
+    /// The stored form: `{"version": "X.Y.Z", "exe": "<path>" | null, "written": <secs>}`.
     pub fn to_value(&self) -> serde_json::Value {
-        serde_json::json!({ "version": self.version, "exe": self.exe })
+        serde_json::json!({ "version": self.version, "exe": self.exe, "written": self.written })
+    }
+}
+
+/// The running executable's path as the row records it: the resolved path when there is one,
+/// else the path the OS reported. Linux reports a binary replaced while it runs as
+/// `<path> (deleted)`, which does not resolve: the row keeps `<path>`, the file that was running.
+pub fn exe_path_text(raw: &str, canonical: Option<&str>) -> String {
+    match canonical {
+        Some(c) => c.to_string(),
+        None => raw.strip_suffix(" (deleted)").unwrap_or(raw).to_string(),
     }
 }
 
 /// Are two executable paths (as [`PendingRow::exe`] holds them) the same file? On Windows
-/// (`case_insensitive`) case does not matter and `/` is `\`.
-pub fn same_exe(a: &str, b: &str, case_insensitive: bool) -> bool {
+/// (`windows`) case does not matter, `/` is `\`, and the `\\?\` (or `\\?\UNC\`) prefix and a
+/// trailing separator do not count. Elsewhere they are compared as they are.
+pub fn same_exe(a: &str, b: &str, windows: bool) -> bool {
     if a.is_empty() || b.is_empty() {
         return false;
     }
-    if case_insensitive {
-        let norm = |s: &str| s.replace('/', "\\").to_lowercase();
-        norm(a) == norm(b)
-    } else {
-        a == b
+    if !windows {
+        return a == b;
     }
+    fn norm(s: &str) -> String {
+        let s = s.replace('/', "\\");
+        let s = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{rest}")
+        } else {
+            s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+        };
+        s.trim_end_matches('\\').to_lowercase()
+    }
+    let (a, b) = (norm(a), norm(b));
+    !a.is_empty() && a == b
 }
 
-/// What the row means to the executable `this_exe` (None: its path is unknown). A row written by
-/// another executable is [`Pending::NotMine`]. A bare version (written before the row named its
-/// executable) is anyone's, as it was. The version is parsed strictly; anything else is cleared
-/// without a notice.
+/// What the row means to the executable `this_exe` (None: its path is unknown) at `now`
+/// (seconds since the epoch):
+/// - a bare version (written before rows named their executable), or a row whose executable was
+///   not known when it was written (`exe: null`): anyone's, the next start reports it once;
+/// - a row older than [`PENDING_ROW_DAYS`]: cleared without a notice, whoever starts;
+/// - a row written by another executable: [`Pending::NotMine`], left alone;
+/// - else by the version, parsed strictly. Anything malformed is cleared without a notice.
 pub fn pending_outcome(
     stored: Option<&serde_json::Value>,
     running: &Version,
     this_exe: Option<&str>,
-    case_insensitive: bool,
+    windows: bool,
+    now: u64,
 ) -> Pending {
     let Some(value) = stored else {
         return Pending::Nothing;
@@ -748,16 +778,23 @@ pub fn pending_outcome(
     let text = match value {
         serde_json::Value::String(s) => s.as_str(),
         serde_json::Value::Object(o) => {
-            let (Some(version), Some(exe)) = (
+            let (Some(version), Some(written)) = (
                 o.get("version").and_then(|v| v.as_str()),
-                o.get("exe")
-                    .and_then(|v| v.as_str())
-                    .filter(|e| !e.is_empty()),
+                o.get("written").and_then(|v| v.as_u64()),
             ) else {
                 return Pending::ClearSilently;
             };
-            if !this_exe.is_some_and(|me| same_exe(exe, me, case_insensitive)) {
-                return Pending::NotMine;
+            if now.saturating_sub(written) > PENDING_ROW_DAYS * 24 * 60 * 60 {
+                return Pending::ClearSilently;
+            }
+            match o.get("exe") {
+                None | Some(serde_json::Value::Null) => {}
+                Some(serde_json::Value::String(exe)) => {
+                    if !this_exe.is_some_and(|me| same_exe(exe, me, windows)) {
+                        return Pending::NotMine;
+                    }
+                }
+                Some(_) => return Pending::ClearSilently,
             }
             version
         }
@@ -767,6 +804,21 @@ pub fn pending_outcome(
         None => Pending::ClearSilently,
         Some(v) if *running < v => Pending::NotInstalled(v),
         Some(_) => Pending::ClearSilently,
+    }
+}
+
+/// Remove the pending row only if it is still `read`, the row this start acted on: a row another
+/// executable wrote in between stays. True when it was removed.
+pub fn remove_pending_if_same(
+    extra: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    read: &serde_json::Value,
+) -> bool {
+    if extra.get(key) == Some(read) {
+        extra.remove(key);
+        true
+    } else {
+        false
     }
 }
 
@@ -1384,7 +1436,13 @@ mod tests {
         let run = v(0, 1, 0);
         let s = |t: &str| serde_json::Value::String(t.into());
         let pending_outcome = |stored: Option<serde_json::Value>, run: &Version| -> Pending {
-            super::pending_outcome(stored.as_ref(), run, Some("/opt/nekoterm/nekoterm"), false)
+            super::pending_outcome(
+                stored.as_ref(),
+                run,
+                Some("/opt/nekoterm/nekoterm"),
+                false,
+                0,
+            )
         };
         assert_eq!(pending_outcome(None, &run), Pending::Nothing);
         assert_eq!(
@@ -1420,6 +1478,18 @@ mod tests {
         }
     }
 
+    const DAY: u64 = 24 * 60 * 60;
+    const NOW: u64 = 1_800_000_000;
+
+    fn row(exe: Option<&str>, written: u64) -> serde_json::Value {
+        PendingRow {
+            version: "0.2.0".into(),
+            exe: exe.map(str::to_string),
+            written,
+        }
+        .to_value()
+    }
+
     #[test]
     fn only_the_exe_that_started_an_update_acts_on_its_pending_row() {
         // Audit 2 L11: the installed and a portable exe share the data folder. The installed
@@ -1429,51 +1499,129 @@ mod tests {
         let run = v(0, 1, 0);
         let installed = r"C:\Users\u\AppData\Local\Programs\NekoTerm\nekoterm.exe";
         let portable = r"D:\tools\nekoterm-portable.exe";
-        let row = PendingRow {
-            version: "0.2.0".into(),
-            exe: installed.into(),
-        }
-        .to_value();
+        let r = row(Some(installed), NOW);
         assert_eq!(
-            pending_outcome(Some(&row), &run, Some(portable), true),
+            pending_outcome(Some(&r), &run, Some(portable), true, NOW),
             Pending::NotMine
         );
         assert_eq!(
-            pending_outcome(Some(&row), &run, None, true),
+            pending_outcome(Some(&r), &run, None, true, NOW),
             Pending::NotMine
         );
         // The exe that wrote it, spelled with another case and separator on Windows.
         let same = installed.to_uppercase().replace('\\', "/");
         assert_eq!(
-            pending_outcome(Some(&row), &run, Some(&same), true),
+            pending_outcome(Some(&r), &run, Some(&same), true, NOW),
             Pending::NotInstalled(v(0, 2, 0))
         );
         // Updated: the same exe now runs 0.2.0.
         assert_eq!(
-            pending_outcome(Some(&row), &v(0, 2, 0), Some(installed), true),
+            pending_outcome(Some(&r), &v(0, 2, 0), Some(installed), true, NOW),
             Pending::ClearSilently
         );
         // Elsewhere the path is compared as it is.
-        let row = PendingRow {
-            version: "0.2.0".into(),
-            exe: "/opt/nekoterm/nekoterm".into(),
-        }
-        .to_value();
+        let r = row(Some("/opt/nekoterm/nekoterm"), NOW);
         assert_eq!(
-            pending_outcome(Some(&row), &run, Some("/opt/NekoTerm/nekoterm"), false),
+            pending_outcome(Some(&r), &run, Some("/opt/NekoTerm/nekoterm"), false, NOW),
             Pending::NotMine
         );
-        // A row with no version, or no exe, is cleared without a notice.
-        let broken = serde_json::json!({ "exe": installed });
+        // A row with no version, or not saying when, is cleared without a notice.
+        let broken = serde_json::json!({ "exe": installed, "written": NOW });
         assert_eq!(
-            pending_outcome(Some(&broken), &run, Some(installed), true),
+            pending_outcome(Some(&broken), &run, Some(installed), true, NOW),
             Pending::ClearSilently
         );
-        let no_exe = serde_json::json!({ "version": "0.2.0" });
+        let undated = serde_json::json!({ "version": "0.2.0", "exe": installed });
         assert_eq!(
-            pending_outcome(Some(&no_exe), &run, Some(installed), true),
+            pending_outcome(Some(&undated), &run, Some(installed), true, NOW),
             Pending::ClearSilently
         );
+    }
+
+    #[test]
+    fn a_row_whose_exe_was_not_known_is_anyones_once() {
+        // Review L11 (a): the writer could not tell its own path. The row says so (null), and
+        // the next exe to start reports it, as a row from before exes were recorded did.
+        let r = row(None, NOW);
+        assert_eq!(r["exe"], serde_json::Value::Null);
+        assert_eq!(
+            pending_outcome(Some(&r), &v(0, 1, 0), Some("/x/nekoterm"), false, NOW),
+            Pending::NotInstalled(v(0, 2, 0))
+        );
+        assert_eq!(
+            pending_outcome(Some(&r), &v(0, 1, 0), None, false, NOW),
+            Pending::NotInstalled(v(0, 2, 0))
+        );
+    }
+
+    #[test]
+    fn a_replaced_running_binary_is_recorded_by_its_path() {
+        // Review L11 (b): Linux reports a binary replaced while it runs as "<path> (deleted)",
+        // which cannot be resolved; the row keeps the path that was running.
+        assert_eq!(
+            exe_path_text("/opt/nekoterm/nekoterm (deleted)", None),
+            "/opt/nekoterm/nekoterm"
+        );
+        assert_eq!(
+            exe_path_text("/opt/nekoterm/nekoterm", Some("/srv/nekoterm/nekoterm")),
+            "/srv/nekoterm/nekoterm"
+        );
+        assert_eq!(
+            exe_path_text("/opt/a b/nekoterm", None),
+            "/opt/a b/nekoterm"
+        );
+    }
+
+    #[test]
+    fn windows_paths_compare_without_prefix_or_trailing_separator() {
+        // Review L11 (c).
+        let a = r"C:\Programs\NekoTerm\nekoterm.exe";
+        assert!(same_exe(a, r"\\?\C:\Programs\NekoTerm\nekoterm.exe", true));
+        assert!(same_exe(a, r"c:/programs/nekoterm/NEKOTERM.EXE\", true));
+        assert!(same_exe(
+            r"\\server\share\nekoterm.exe",
+            r"\\?\UNC\server\share\nekoterm.exe",
+            true
+        ));
+        assert!(!same_exe(a, r"C:\Programs\NekoTerm\other.exe", true));
+        // Not Windows: as it is.
+        assert!(!same_exe("/a/b", "/a/b/", false));
+        assert!(!same_exe("", "", true));
+    }
+
+    #[test]
+    fn a_row_nobody_acts_on_goes_after_its_days() {
+        // Review L11 (d): a row whose writer is gone is not kept for ever.
+        let r = row(Some("/gone/nekoterm"), NOW - PENDING_ROW_DAYS * DAY - 1);
+        assert_eq!(
+            pending_outcome(Some(&r), &v(0, 1, 0), Some("/x/nekoterm"), false, NOW),
+            Pending::ClearSilently
+        );
+        let fresh = row(Some("/gone/nekoterm"), NOW - DAY);
+        assert_eq!(
+            pending_outcome(Some(&fresh), &v(0, 1, 0), Some("/x/nekoterm"), false, NOW),
+            Pending::NotMine
+        );
+        // A clock that went back does not make a row older.
+        let future = row(Some("/gone/nekoterm"), NOW + 400 * DAY);
+        assert_eq!(
+            pending_outcome(Some(&future), &v(0, 1, 0), Some("/x/nekoterm"), false, NOW),
+            Pending::NotMine
+        );
+    }
+
+    #[test]
+    fn only_the_row_that_was_read_is_removed() {
+        // Review L11 (e): another exe wrote a new row between this start's read and its
+        // removal: that row stays.
+        let read = row(Some("/a/nekoterm"), NOW);
+        let mut extra = serde_json::Map::new();
+        extra.insert("k".into(), row(Some("/b/nekoterm"), NOW + 5));
+        assert!(!remove_pending_if_same(&mut extra, "k", &read));
+        assert!(extra.contains_key("k"));
+        extra.insert("k".into(), read.clone());
+        assert!(remove_pending_if_same(&mut extra, "k", &read));
+        assert!(!extra.contains_key("k"));
     }
 
     #[test]

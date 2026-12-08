@@ -60,9 +60,12 @@ pub const KEY_PENDING: &str = "update.pending_version";
 /// The running executable's full path as the pending-update row records it: resolved
 /// (`canonicalize`) when it can be, so a link or a relative start names the same file.
 fn this_exe() -> Option<String> {
-    let exe = std::env::current_exe().ok()?;
-    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
-    Some(exe.to_string_lossy().into_owned())
+    let raw = std::env::current_exe().ok()?;
+    let canonical = std::fs::canonicalize(&raw).ok();
+    Some(state::exe_path_text(
+        &raw.to_string_lossy(),
+        canonical.as_ref().map(|c| c.to_string_lossy()).as_deref(),
+    ))
 }
 
 /// What the controller asks of the root.
@@ -317,11 +320,15 @@ impl UpdateController {
             return;
         };
         let this = this_exe();
+        let Some(read) = s.extra.get(KEY_PENDING).cloned() else {
+            return;
+        };
         match state::pending_outcome(
-            s.extra.get(KEY_PENDING),
+            Some(&read),
             &running,
             this.as_deref(),
             cfg!(windows),
+            now_secs(),
         ) {
             state::Pending::Nothing | state::Pending::NotMine => return,
             state::Pending::ClearSilently => {}
@@ -335,9 +342,10 @@ impl UpdateController {
                 cx.emit(UpdateEvent::Toast(ToastLevel::Warning, text));
             }
         }
+        // Only the row acted on: one another executable wrote since stays.
         self.store_write(
-            |s| {
-                s.extra.remove(KEY_PENDING);
+            move |s| {
+                state::remove_pending_if_same(&mut s.extra, KEY_PENDING, &read);
             },
             cx,
         );
@@ -790,7 +798,8 @@ impl UpdateController {
                 // The row names this executable too: only it reports on the update (audit 2 L11).
                 let row = state::PendingRow {
                     version: version.clone(),
-                    exe: this_exe().unwrap_or_default(),
+                    exe: this_exe(),
+                    written: now_secs(),
                 };
                 s.extra.insert(KEY_PENDING.into(), row.to_value());
             })
