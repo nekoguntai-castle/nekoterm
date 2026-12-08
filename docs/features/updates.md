@@ -113,11 +113,11 @@ NekoTerm keeps one setting row, `last_run_version` (machine-local, no control in
 - It is **older than the running version** (compared as versions: `rc.2` is older than `rc.3`, and every `rc` is older than the final release): the tab opens.
 - It is **missing and the profile is new** (a fresh install): nothing opens. A welcome tab is a separate feature.
 - It is the same, or newer (a downgrade): nothing opens.
-
-The decision (and the Welcome tab's, and the update-restart tabs) is the first start-up window's, and it waits for the store: a window that opened while the store could not be opened yet (busy, being retried) makes it when the store opens, once (`StartWork` in `root.rs`). The opt-in restore of the last session is not added to a window that already got its default tab while it waited.
 - A stored value that does not parse counts as missing. A development build whose version does not parse never opens the tab. A temporary profile and a store that did not open neither read nor write it.
 
 The tab opens in front of the restored tabs, once. Close it with Ctrl+Shift+W.
+
+**A store that opens late.** The decision (and the Welcome tab's, and the update-restart tabs) belongs to the first start-up window, and it waits for the store: a window that opened while the store could not be opened yet (busy, being retried) makes it when the store opens, once (`StartWork` in `root.rs`). The window that does it is the oldest open window still waiting for it (`window_hub::gets_start_work`), whichever window hears first that the store opened. Such a window already has its default tab, where the user may be typing: the What's new or Welcome tab and the update-restart tabs are then added behind it (`Placement::NewTabBehind`), and the tab in front and the keyboard stay where they are. The opt-in restore of the last session is not added to that window.
 
 ### Reopened tabs (only after an update installed from inside the app)
 
