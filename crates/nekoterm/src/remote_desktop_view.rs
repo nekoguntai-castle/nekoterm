@@ -444,8 +444,16 @@ fn typed_password_survives(prev: &RemoteDesktopPlan, next: &RemoteDesktopPlan) -
     prev.protocol == next.protocol
         && prev.host == next.host
         && prev.port == next.port
-        && prev.username == next.username
-        && prev.domain == next.domain
+        && login_identity(prev.domain.as_deref(), &prev.username)
+            == login_identity(next.domain.as_deref(), &next.username)
+        // A saved password in the new plan (the owner corrected the bookmark) replaces it.
+        && next.password.is_none()
+}
+
+/// Who a domain and user field pair logs in as, the way the server will see it: `CORP\alice` with
+/// no domain and `alice` with domain `CORP` are the same login.
+fn login_identity(domain: Option<&str>, user: &str) -> (String, String) {
+    nekoterm_core::remote_desktop::rdp::credssp::split_rdp_identity(domain, user)
 }
 
 /// What the Edit form shows in its user field: `DOMAIN\user` when the plan has a domain, so the
@@ -477,14 +485,14 @@ impl EditCarry {
     /// `old` is the plan being edited, `t` the validated form.
     fn new(old: &RemoteDesktopPlan, t: &disconnect::Target) -> Self {
         let target_changed = old.host != t.host || old.port != t.port;
+        // The field is carried as it shows: untouched means the old pair exactly; anything else is
+        // read back with `split_rdp_identity`. The domain is not secret, so it goes to a new host too.
         let (username, domain) = if old.protocol != RemoteDesktopProtocol::Rdp {
             (t.user.clone(), None)
-        } else if target_changed && t.user == edit_user_prefill(old) {
-            // The field was not touched: the old host's domain is not carried to a new host.
-            (old.username.clone(), None)
+        } else if t.user == edit_user_prefill(old) {
+            (old.username.clone(), old.domain.clone())
         } else {
-            let (dom, usr) =
-                nekoterm_core::remote_desktop::rdp::credssp::split_rdp_identity(None, &t.user);
+            let (dom, usr) = login_identity(None, &t.user);
             if dom.is_empty() {
                 // Bare name, UPN or `.\name`: keep exactly what was typed.
                 (t.user.trim().to_string(), None)
@@ -500,8 +508,8 @@ impl EditCarry {
             };
         Self {
             keeps_typed_password: !target_changed
-                && username == old.username
-                && domain == old.domain,
+                && login_identity(domain.as_deref(), &username)
+                    == login_identity(old.domain.as_deref(), &old.username),
             username,
             domain,
             // It accepts ANY certificate, so it is bound to the host and port it was chosen for.
@@ -1597,7 +1605,9 @@ impl RemoteDesktopView {
             disconnect::form_hint(bm, private)
         };
         let mut notes = Vec::new();
-        if self.credential_source() == CredentialSource::TypedThisTab {
+        if self.credential_source() == CredentialSource::TypedThisTab
+            && self.plan.bookmark_id.is_none()
+        {
             notes.push("Reconnecting sends the password you typed in this tab.".into());
         }
         f(DownBanner {
@@ -2595,16 +2605,37 @@ mod tests {
     }
 
     #[test]
-    fn rdp_edit_to_new_host_does_not_carry_the_domain() {
+    fn rdp_edit_carries_what_the_user_field_shows_to_a_new_host() {
         let old = rdp_plan("a.example", 3389, "alice", Some("CORP"));
+        // Untouched, the field shows CORP\alice: that is what goes to the new host.
         let c = EditCarry::new(&old, &form("b.example", 3389, &edit_user_prefill(&old)));
-        assert_eq!(c.domain, None);
+        assert_eq!(c.domain.as_deref(), Some("CORP"));
         assert_eq!(c.username, "alice");
-        // A domain typed on purpose for the new host is the user's own.
+        // Typing the same text again gives the same result; there is no way to lose it by accident.
+        let c = EditCarry::new(&old, &form("b.example", 3389, r"CORP\alice"));
+        assert_eq!(c.domain.as_deref(), Some("CORP"));
+        // Another domain, or none, is what the user typed.
         let c = EditCarry::new(&old, &form("b.example", 3389, r"NEW\alice"));
         assert_eq!(c.domain.as_deref(), Some("NEW"));
+        let c = EditCarry::new(&old, &form("b.example", 3389, "alice"));
+        assert_eq!(c.domain, None);
     }
 
+    #[test]
+    fn rdp_edit_unchanged_field_keeps_the_login_even_with_a_backslash_user() {
+        // Domain CORP plus a user name that itself has a backslash: untouched means untouched.
+        let old = rdp_plan("a.example", 3389, r"X\alice", Some("CORP"));
+        let c = EditCarry::new(&old, &form("a.example", 3389, &edit_user_prefill(&old)));
+        assert_eq!(c.username, r"X\alice");
+        assert_eq!(c.domain.as_deref(), Some("CORP"));
+        assert!(c.keeps_typed_password);
+        // A bookmark that stores CORP\alice with no domain: an unchanged submit keeps the password.
+        let old = rdp_plan("a.example", 3389, r"CORP\alice", None);
+        let c = EditCarry::new(&old, &form("a.example", 3389, &edit_user_prefill(&old)));
+        assert!(c.keeps_typed_password);
+        assert_eq!(c.domain.as_deref(), Some("CORP"));
+        assert_eq!(c.username, "alice");
+    }
     #[test]
     fn rdp_edit_carries_typed_password_only_to_the_same_target() {
         let old = rdp_plan("a.example", 3389, "alice", Some("CORP"));
@@ -2622,6 +2653,17 @@ mod tests {
         let rebuilt = rdp_plan("a.example", 3389, "alice", Some("CORP"));
         assert!(typed_password_survives(&before, &before));
         assert!(typed_password_survives(&before, &rebuilt));
+        // The same login written two ways is the same target.
+        assert!(typed_password_survives(
+            &rdp_plan("a.example", 3389, r"CORP\alice", None),
+            &before
+        ));
+        // A bookmark whose saved password was corrected meanwhile uses that password instead.
+        let mut saved = rdp_plan("a.example", 3389, "alice", Some("CORP"));
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        store.vault().init("master-password-123").unwrap();
+        saved.password = Some(store.lease(store.lock_token(), Zeroizing::new("pw".into())));
+        assert!(!typed_password_survives(&before, &saved));
         // A bookmark edited meanwhile to another target does not inherit the typed password.
         for other in [
             rdp_plan("b.example", 3389, "alice", Some("CORP")),
@@ -2961,6 +3003,84 @@ mod gpui_tests {
                 }
                 v.submit_password_prompt(window, cx);
                 assert!(v.pending_save.is_none());
+            });
+        })
+        .unwrap();
+    }
+
+    fn open_test_view(
+        cx: &mut gpui::TestAppContext,
+        plan: RemoteDesktopPlan,
+    ) -> (Entity<RemoteDesktopView>, gpui::AnyWindowHandle) {
+        cx.update(|cx| {
+            let mut created = None;
+            let win = cx
+                .open_window(Default::default(), |window, cx| {
+                    let entity = cx.new(|cx| {
+                        RemoteDesktopView::new(
+                            plan,
+                            TermSettings::default(),
+                            Arc::new(Theme::default()),
+                            None,
+                            window,
+                            cx,
+                        )
+                    });
+                    created = Some(entity.clone());
+                    entity
+                })
+                .unwrap();
+            (created.unwrap(), win.into())
+        })
+    }
+
+    #[gpui::test]
+    fn restart_keeps_the_typed_password_for_the_same_target_only(cx: &mut gpui::TestAppContext) {
+        let (view, win) = open_test_view(cx, test_plan(RemoteDesktopProtocol::Rdp, Some("bm-1")));
+        cx.update_window(win, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.phase = Phase::Down(Reason::Refused);
+                v.session_password = Some(Zeroizing::new("typed".into()));
+                v.restart(
+                    test_plan(RemoteDesktopProtocol::Rdp, Some("bm-1")),
+                    window,
+                    cx,
+                );
+                assert!(v.session_password.is_some(), "same target keeps it");
+
+                v.phase = Phase::Down(Reason::Refused);
+                let mut other = test_plan(RemoteDesktopProtocol::Rdp, Some("bm-1"));
+                other.host = "other.example".into();
+                v.restart(other, window, cx);
+                assert!(v.session_password.is_none(), "another host drops it");
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn submit_edit_to_a_new_host_does_not_keep_self_signed_acceptance(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut plan = test_plan(RemoteDesktopProtocol::Rdp, None);
+        plan.tls_accept_self_signed = true;
+        let (view, win) = open_test_view(cx, plan);
+        cx.update_window(win, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.phase = Phase::Down(Reason::Refused);
+                v.open_edit('e', window, cx);
+                v.down_state.edit = Some(EditForm::open(
+                    FormKind::Rdp,
+                    &["host-b.example".into(), "3389".into(), "alice".into()],
+                    'e',
+                    |this: &mut RemoteDesktopView, ev, window, cx| {
+                        this.on_edit_event(ev, window, cx)
+                    },
+                    window,
+                    cx,
+                ));
+                v.submit_edit(window, cx);
+                assert!(!v.plan.tls_accept_self_signed);
             });
         })
         .unwrap();
