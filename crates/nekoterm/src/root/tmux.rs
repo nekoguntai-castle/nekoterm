@@ -239,7 +239,10 @@ impl Root {
             .map(|e| {
                 let mut s = all[e.tab_index].clone();
                 if let Some(b) = &e.session {
-                    s.title = b.title.clone();
+                    // A name the person gave the tab (Rename tab) wins over the session's title.
+                    if self.ws.tabs[e.tab_index].name.is_none() {
+                        s.title = b.title.clone();
+                    }
                     s.tmux = false;
                     s.session = Some(crate::ui::tabs::SessionSpec {
                         windows: b.windows,
@@ -275,14 +278,20 @@ impl Root {
         let n = rows.main.len();
         for (pos, e) in rows.main.iter().enumerate() {
             numbers[e.tab_index] = crate::ui::tab_number::label(pos, n);
-            if let Some(b) = &e.session {
+            if let Some(b) = &e.session
+                && self.ws.tabs[e.tab_index].name.is_none()
+            {
                 specs[e.tab_index].title = b.title.clone();
             }
         }
         for s in self.tmux_sessions(&specs) {
+            let entry_title = specs
+                .iter()
+                .find(|t| t.id == s.gateway_tab)
+                .map_or_else(|| s.title.clone(), |t| t.title.clone());
             for w in &s.windows {
                 if let Some(spec) = specs.iter_mut().find(|t| t.id == w.tab_id) {
-                    spec.title = format!("{} \u{203a} {}", s.title, w.label);
+                    spec.title = format!("{entry_title} \u{203a} {}", w.label);
                 }
             }
         }
