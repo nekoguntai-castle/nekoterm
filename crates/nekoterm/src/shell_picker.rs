@@ -625,7 +625,7 @@ mod gpui_tests {
                     on_pane_new_drop: Rc::new(|_, _, _| {}),
                     on_pane_dock_drop: Rc::new(|_, _, _| {}),
                     on_menu: Rc::new(|_, _, _, _| {}),
-                    on_new_menu: Rc::new(move |_, _, _| {
+                    on_new_menu: Rc::new(move |_, _, _, _| {
                         menu_opens.set(menu_opens.get() + 1);
                     }),
                     on_rename: Rc::new(|_, _, _| {}),

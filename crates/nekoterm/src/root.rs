@@ -9579,7 +9579,7 @@ impl Root {
                     (window.viewport_size().width - px(220.0)).max(px(16.0)),
                     px(TAB_BAR_HEIGHT),
                 );
-                self.open_shell_menu(anchor, window, cx);
+                self.open_shell_menu(gpui::Bounds::default(), anchor, window, cx);
             }
             Action::CloseTab => self.request_close_tab(self.ws.active, window, cx),
             Action::MoveTab { direction } => {
