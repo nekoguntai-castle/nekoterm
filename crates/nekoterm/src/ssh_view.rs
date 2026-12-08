@@ -70,11 +70,17 @@ pub fn strip_target_password(target: &str) -> String {
     }
 }
 
-/// Resolve the target through `~/.ssh/config` into connection options, and a label for the tab.
+/// Resolve the target with an empty ssh_config into connection options, and a label for the
+/// tab. Test-only and hermetic: neither `~/.ssh/config` nor `NEKOTERM_SSH_CONFIG` is read (a
+/// test that needs a config passes it to [`resolve_in`]).
 #[cfg(test)]
 pub fn resolve(args: &SshArgs) -> Result<(ConnectOptions, String), String> {
     resolve_in(args, || {
-        SshConfig::load_default_cached().map_err(|e| e.to_string())
+        Ok(Arc::new(SshConfig::parse(
+            "",
+            std::path::Path::new("config"),
+            std::path::Path::new("."),
+        )))
     })
 }
 
@@ -982,9 +988,12 @@ fn drop_mismatched_pending_uploads(
     before - pending.len()
 }
 
-/// Active FIDO2 hardware security key touch prompt state.
+/// Active FIDO2 hardware security key touch prompt state: the pane's question while the agent waits
+/// for the touch (`pane_question::Kind::SecurityKeyTouch`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TouchPromptState {
+    /// This touch request's question id: a new one for each request (a retry, the next hop).
+    id: QuestionId,
     /// Named jump/target hop when connecting through multiple hops (`hop.total > 1`).
     hop: Option<String>,
     key_type: String,
@@ -1005,6 +1014,31 @@ impl TouchPromptState {
             ),
         }
     }
+
+    /// The layout `touch_callout` draws, for the fit rule (`pane_question`).
+    fn shape(&self) -> Shape {
+        let mut rows = vec![Row::text(&self.callout_text())];
+        if !self.comment.is_empty() {
+            rows.push(Row::text(&format!(
+                "Key comment (from SSH agent): {}",
+                self.comment
+            )));
+        }
+        Shape {
+            frame: PROMPT_FRAME,
+            rows,
+        }
+    }
+}
+
+/// The pane's touch question: asked while the agent waits for the touch, no prompt is open (a
+/// prompt comes first) and the session is not down.
+fn touch_question(
+    touch: Option<&TouchPromptState>,
+    prompt_open: bool,
+    down: bool,
+) -> Option<QuestionId> {
+    touch.filter(|_| !prompt_open && !down).map(|t| t.id)
 }
 
 /// Log lines emitted for a security-key touch prompt: keeps untrusted agent comments clearly
@@ -1025,6 +1059,15 @@ fn touch_log_lines(
     lines
 }
 
+/// The log line while this connection waits for another connection's security-key touch (the
+/// agent signs one at a time; this pane's own touch request comes after it).
+fn queued_log_line(hop: &nekoterm_core::ssh::Hop) -> String {
+    format!(
+        "Waiting for another connection's security-key touch before asking for yours ({})...",
+        hop.describe()
+    )
+}
+
 /// Pure transition rule for `touch_waiting` across `Progress` notifications.
 fn apply_touch_progress(touch: &mut Option<TouchPromptState>, p: &Progress) {
     match p {
@@ -1035,6 +1078,7 @@ fn apply_touch_progress(touch: &mut Option<TouchPromptState>, p: &Progress) {
             comment,
         } => {
             *touch = Some(TouchPromptState {
+                id: QuestionId::alloc(),
                 hop: (hop.total > 1).then(|| hop.describe()),
                 key_type: key_type.clone(),
                 fingerprint: fingerprint.clone(),
@@ -1048,7 +1092,7 @@ fn apply_touch_progress(touch: &mut Option<TouchPromptState>, p: &Progress) {
         | Progress::Authenticating { .. } => {
             *touch = None;
         }
-        Progress::Banner { .. } | Progress::Warning(_) => {}
+        Progress::Banner { .. } | Progress::Warning(_) | Progress::SecurityKeyQueued { .. } => {}
     }
 }
 
@@ -1079,6 +1123,10 @@ pub struct SshView {
     prompt: Option<Prompt>,
     /// Active FIDO2 hardware security key touch prompt; cleared on done/connected/cancel/down.
     touch_waiting: Option<TouchPromptState>,
+    /// The last touch question that ended (touched, refused or timed out at the agent, or
+    /// cancelled). Apart from `down_state.answered`, so a touch ending never overwrites the prompt
+    /// or banner the user answered (`pane_question::Answered`).
+    touch_answered: Option<QuestionId>,
     term: Option<Entity<TerminalView>>,
     /// The emulator of the last session that showed output: the next session starts from its text
     /// (see `history`).
@@ -1763,6 +1811,7 @@ impl SshView {
             log: std::collections::VecDeque::new(),
             prompt: None,
             touch_waiting: None,
+            touch_answered: None,
             term: None,
             _term_sub: None,
             observe: false,
@@ -1852,6 +1901,7 @@ impl SshView {
             log: std::collections::VecDeque::new(),
             prompt: None,
             touch_waiting: None,
+            touch_answered: None,
             term: None,
             _term_sub: None,
             observe: false,
@@ -1933,6 +1983,7 @@ impl SshView {
             log: std::collections::VecDeque::new(),
             prompt: None,
             touch_waiting: None,
+            touch_answered: None,
             term: None,
             _term_sub: None,
             observe: false,
@@ -2062,6 +2113,7 @@ impl SshView {
             log: std::collections::VecDeque::new(),
             prompt: None,
             touch_waiting: None,
+            touch_answered: None,
             term: None,
             _term_sub: None,
             observe: false,
@@ -2191,6 +2243,7 @@ impl SshView {
             log: std::collections::VecDeque::new(),
             prompt: None,
             touch_waiting: None,
+            touch_answered: None,
             term: None,
             _term_sub: None,
             observe: false,
@@ -4196,6 +4249,14 @@ impl SshView {
     fn on_msg(&mut self, m: UiMsg, cx: &mut Context<Self>) {
         match m {
             UiMsg::Progress(p) => {
+                // The agent finished waiting (touched, refused or timed out): the touch question
+                // was answered at the key, so a window dialog for it closes without a toast (the
+                // pane's log says how it went).
+                if matches!(p, Progress::SecurityKeyDone { .. })
+                    && let Some(touch) = self.touch_id()
+                {
+                    self.touch_answered = Some(touch);
+                }
                 apply_touch_progress(&mut self.touch_waiting, &p);
                 if progress_is_interactive(&p) {
                     // Treat physical touch prompts like interactive prompts so auto-reconnect
@@ -4251,6 +4312,10 @@ impl SshView {
                         self.set_state(State::Authenticating);
                     }
                     Progress::SecurityKeyDone { .. } => {}
+                    Progress::SecurityKeyQueued { hop } => {
+                        self.log_ours(queued_log_line(&hop));
+                        self.set_state(State::Authenticating);
+                    }
                     Progress::Connected => self.log_ours("Connected."),
                 }
                 cx.notify();
@@ -4694,6 +4759,10 @@ impl SshView {
     }
 
     fn cancel_connect(&mut self, cx: &mut Context<Self>) {
+        // Cancelling while the agent waits for a touch is the user's answer to that question.
+        if let Some(touch) = self.touch_id() {
+            self.touch_answered = Some(touch);
+        }
         self.touch_waiting = None;
         self.stop_agent_fwd_on_end();
         self.agent_fwd_conn = None;
@@ -5504,13 +5573,28 @@ impl SshView {
         self.prompt.as_ref().map(|p| p.id)
     }
 
+    /// The open security-key touch question's id (`touch_question`).
+    fn touch_id(&self) -> Option<QuestionId> {
+        touch_question(
+            self.touch_waiting.as_ref(),
+            self.prompt.is_some(),
+            self.down(),
+        )
+    }
+
     /// The question this pane asks now, and whether the pane is big enough to show it
-    /// (`pane_question`). A prompt comes first; the banner while the session is down.
+    /// (`pane_question`). A prompt comes first; then a security-key touch the agent waits for; the
+    /// banner while the session is down.
     pub fn question(&self, cx: &App) -> Option<Question> {
         let pal = palette::current(cx);
-        let (id, kind, shape, set_aside) = match &self.prompt {
-            Some(p) => (p.id, p.kind()?, self.prompt_shape(p, &pal), false),
-            None => {
+        let touch = self
+            .touch_id()
+            .and(self.touch_waiting.as_ref())
+            .map(|t| (t.id, t.shape()));
+        let (id, kind, shape, set_aside) = match (&self.prompt, touch) {
+            (Some(p), _) => (p.id, p.kind()?, self.prompt_shape(p, &pal), false),
+            (None, Some((id, shape))) => (id, Kind::SecurityKeyTouch, shape, false),
+            (None, None) => {
                 let id = self.banner_id()?;
                 let shape = self.with_banner(|m| crate::banner::down_banner_shape(&m))?;
                 (
@@ -5574,9 +5658,13 @@ impl SshView {
         v
     }
 
-    /// The last question the user answered or cancelled here.
-    pub fn answered(&self) -> Option<QuestionId> {
-        self.down_state.answered
+    /// What this pane records as answered: the last prompt or banner the user answered or
+    /// cancelled here, and apart from it the last touch question that ended.
+    pub fn answered(&self) -> crate::pane_question::Answered {
+        crate::pane_question::Answered {
+            question: self.down_state.answered,
+            touch: self.touch_answered,
+        }
     }
 
     /// The body of the window's dialog for question `id`: the same box (or banner) the pane draws,
@@ -5601,6 +5689,10 @@ impl SshView {
                 )
                 .into_any_element(),
             );
+        }
+        if let Some(touch_id) = self.touch_id() {
+            let touch = self.touch_waiting.as_ref().filter(|_| touch_id == id)?;
+            return Some(self.touch_callout(touch, &pal).w_full().into_any_element());
         }
         if self.banner_id() != Some(id) {
             return None;
@@ -5657,6 +5749,15 @@ impl SshView {
                 if p.kind().map(Kind::esc) != Some(crate::pane_question::Esc::NotNow) {
                     self.cancel_prompt(cx);
                 }
+            }
+            return;
+        }
+        if let Some(touch) = self.touch_id() {
+            // A touch question has no field: Esc cancels the connection (the pane's own Esc), any
+            // other key does nothing.
+            cx.stop_propagation();
+            if esc && crate::pane_question::routes(id, Some(touch)) {
+                self.cancel_connect(cx);
             }
             return;
         }
@@ -6045,6 +6146,14 @@ impl Render for SshView {
             .bg(hsla(bgc))
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::on_key));
+        // A question this pane is too small for is shown in the window (when the pane is the focused
+        // one; the root draws it) and the pane keeps a compact mark in its place.
+        let too_small = self.question(cx).filter(|q| !q.fits).map(|q| q.kind);
+        // The touch question's callout, when it fits the pane (else its mark stands in for it).
+        let touch_shown = self
+            .touch_id()
+            .and(self.touch_waiting.as_ref())
+            .filter(|_| too_small.is_none());
         match (&self.term, &self.files) {
             (Some(term), _) => {
                 if self.settings.ssh_resource_bar
@@ -6122,10 +6231,7 @@ impl Render for SshView {
                         }
                     }
                 }
-                if let Some(touch) = &self.touch_waiting
-                    && self.prompt.is_none()
-                    && !self.state.is_down()
-                {
+                if let Some(touch) = touch_shown {
                     col = col.child(self.touch_callout(touch, &pal));
                 } else if matches!(self.state, State::Connecting | State::Authenticating)
                     && self.prompt.is_none()
@@ -6137,9 +6243,7 @@ impl Render for SshView {
         }
         if self.term.is_none()
             && self.files.is_some()
-            && self.prompt.is_none()
-            && !self.state.is_down()
-            && let Some(touch) = &self.touch_waiting
+            && let Some(touch) = touch_shown
         {
             root = root.child(
                 div()
@@ -6150,9 +6254,6 @@ impl Render for SshView {
                     .child(self.touch_callout(touch, &pal)),
             );
         }
-        // A question this pane is too small for is shown in the window (when the pane is the focused
-        // one; the root draws it) and the pane keeps a compact mark in its place.
-        let too_small = self.question(cx).filter(|q| !q.fits).map(|q| q.kind);
         if let Some(p) = &self.prompt {
             // Keep the answer field's colours in step with the theme.
             for f in &p.fields {
@@ -6742,10 +6843,7 @@ mod tests {
 
     #[test]
     fn target_syntax_resolves_without_a_config_file() {
-        // Point the config at a file that does not exist: plain host specs still resolve.
-        let dir = std::env::temp_dir().join("nekoterm-test-no-config");
-        // SAFETY: tests in this crate do not read this variable concurrently.
-        unsafe { std::env::set_var("NEKOTERM_SSH_CONFIG", dir.join("config")) };
+        // With no ssh_config at all (`resolve` passes an empty one), plain host specs resolve.
         let (o, label) = resolve(&SshArgs {
             target: "alice@example.org:2222".into(),
             ..SshArgs::default()
@@ -6798,14 +6896,6 @@ mod tests {
 
     #[test]
     fn a_password_in_the_address_is_refused_and_never_echoed() {
-        unsafe {
-            std::env::set_var(
-                "NEKOTERM_SSH_CONFIG",
-                std::env::temp_dir()
-                    .join("nekoterm-test-no-config")
-                    .join("config"),
-            )
-        };
         for bad in [
             "alice:hunter2@example.org",
             "alice:hunter2@example.org:2222",
@@ -8438,6 +8528,56 @@ mod touch_prompt_tests {
             );
         }
     }
+
+    /// Audit 2 L6: the touch wait is a question of the pane that asked, with its own id (a retry
+    /// or the next hop is a new question, so a window dialog for the old one never acts on it),
+    /// asked only while no prompt is open and the session is not down, and gone when the touch
+    /// completes, fails or times out (`SecurityKeyDone`).
+    /// Audit 2 L6 review: a connection waiting for another connection's touch says so in its log;
+    /// that wait is not a touch question (no callout, no 60 s yet) and not interactive.
+    #[test]
+    fn waiting_for_another_connections_touch_is_logged_not_asked() {
+        let mut touch: Option<TouchPromptState> = None;
+        let queued = Progress::SecurityKeyQueued { hop: test_hop() };
+        apply_touch_progress(&mut touch, &queued);
+        assert!(touch.is_none());
+        assert!(!progress_is_interactive(&queued));
+        let line = queued_log_line(&test_hop());
+        assert!(
+            line.starts_with("Waiting for another connection's security-key touch"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn a_touch_wait_is_the_panes_own_question() {
+        let mut touch: Option<TouchPromptState> = None;
+        assert_eq!(touch_question(touch.as_ref(), false, false), None);
+        apply_touch_progress(&mut touch, &touch_progress());
+        let first = touch_question(touch.as_ref(), false, false).expect("the pane asks");
+        apply_touch_progress(&mut touch, &touch_progress());
+        let second = touch_question(touch.as_ref(), false, false).expect("still asks");
+        assert_ne!(first, second, "each touch request is its own question");
+        assert_eq!(
+            touch_question(touch.as_ref(), true, false),
+            None,
+            "a prompt comes first"
+        );
+        assert_eq!(
+            touch_question(touch.as_ref(), false, true),
+            None,
+            "a down pane asks nothing"
+        );
+
+        // The fit rule: a normal pane shows the wait inside, a narrow strip does not.
+        let shape = touch.as_ref().expect("waiting").shape();
+        assert!(crate::pane_question::fits(&shape, 14.0, 505.0, 383.0));
+        assert!(!crate::pane_question::fits(&shape, 14.0, 150.0, 770.0));
+        assert!(!crate::pane_question::fits(&shape, 14.0, 1015.0, 40.0));
+
+        apply_touch_progress(&mut touch, &Progress::SecurityKeyDone { hop: test_hop() });
+        assert_eq!(touch_question(touch.as_ref(), false, false), None);
+    }
 }
 
 #[cfg(all(test, not(windows)))]
@@ -8546,6 +8686,94 @@ mod touch_view_tests {
             );
             assert!(v.touch_waiting.is_none());
             assert!(v.prompt.is_some());
+        });
+    }
+
+    /// Audit 2 L6: the pane reports its touch wait as its question (so the root marks its border
+    /// and tab), and a completed touch counts as answered (a window dialog for it closes without
+    /// the "no longer open" toast).
+    #[gpui::test]
+    fn ssh_view_reports_its_touch_wait_as_its_question(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            SshView::new_with_prompt_for_test("prod.example", window, cx)
+        });
+        view.update(cx, |v, cx| {
+            if let Some(mut p) = v.prompt.take() {
+                p.finish(false, cx);
+            }
+            // A banner (or prompt) the user answered earlier stays recorded.
+            let earlier = QuestionId::alloc();
+            v.down_state.answered = Some(earlier);
+            v.set_state(State::Authenticating);
+            v.on_msg(UiMsg::Progress(touch_progress()), cx);
+            let q = v.question(cx).expect("the pane asks for a touch");
+            assert_eq!(q.kind, Kind::SecurityKeyTouch);
+            assert!(crate::pane_question::needs_you(&q));
+            v.on_msg(
+                UiMsg::Progress(Progress::SecurityKeyDone { hop: test_hop() }),
+                cx,
+            );
+            assert!(v.question(cx).is_none());
+            let answered = v.answered();
+            assert_eq!(answered.touch, Some(q.id));
+            assert_eq!(
+                answered.question,
+                Some(earlier),
+                "a touch ending does not overwrite the answered banner"
+            );
+        });
+    }
+
+    /// Audit 2 L6 review: Esc in the window's dialog acts only on the touch question it was
+    /// opened for. After a second touch request (a retry, the next hop) the old dialog's Esc does
+    /// nothing; Esc for the current one cancels the connection.
+    #[gpui::test]
+    fn esc_in_the_touch_dialog_cancels_only_the_current_touch(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            SshView::new_with_prompt_for_test("prod.example", window, cx)
+        });
+        let esc = KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                modifiers: gpui::Modifiers::default(),
+                key: "escape".into(),
+                key_char: None,
+            },
+            is_held: false,
+        };
+        let (old, current) = view.update(cx, |v, cx| {
+            if let Some(mut p) = v.prompt.take() {
+                p.finish(false, cx);
+            }
+            v.set_state(State::Authenticating);
+            v.on_msg(UiMsg::Progress(touch_progress()), cx);
+            let old = v.question(cx).expect("first touch").id;
+            v.on_msg(UiMsg::Progress(touch_progress()), cx);
+            let current = v.question(cx).expect("second touch").id;
+            assert_ne!(old, current);
+            (old, current)
+        });
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| v.window_key(old, &esc, window, cx));
+        });
+        view.update(cx, |v, cx| {
+            assert!(
+                matches!(v.state, State::Authenticating),
+                "Esc for the old touch question does nothing: {:?}",
+                v.state
+            );
+            assert_eq!(v.question(cx).map(|q| q.id), Some(current));
+        });
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| v.window_key(current, &esc, window, cx));
+        });
+        view.update(cx, |v, cx| {
+            assert!(
+                matches!(v.state, State::Failed(Reason::Cancelled)),
+                "{:?}",
+                v.state
+            );
+            assert!(v.question(cx).map(|q| q.kind) != Some(Kind::SecurityKeyTouch));
+            assert_eq!(v.answered().touch, Some(current));
         });
     }
 }

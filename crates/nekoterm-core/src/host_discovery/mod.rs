@@ -130,6 +130,10 @@ impl Default for DiscoveryConfig {
 pub struct DiscoverySnapshot {
     pub statuses: Vec<(HostSource, SourceStatus)>,
     pub hosts: Vec<DiscoveredHost>,
+    /// The AWS context this snapshot's EC2 / SSM listings ran in (`None` when neither AWS
+    /// source was enabled or the context could not be resolved). SSM hosts carry it in their
+    /// `start-session` arguments.
+    pub aws: Option<aws::AwsContext>,
 }
 
 impl DiscoverySnapshot {
@@ -265,6 +269,16 @@ pub fn validate_aws_name(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+/// Validate an AWS CLI `--profile` / `--region` value passed as its own argument (never through a
+/// shell): 1–128 characters, no leading `-`, no whitespace or control characters. Looser than
+/// [`validate_aws_name`] because real profile names use `@`, `/`, `:` and can be long.
+pub fn validate_aws_cli_value(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().count() <= 128
+        && !s.starts_with('-')
+        && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 /// Validate an AWS EC2 / SSM managed instance identifier (`^(i|mi)-[0-9a-f]{8,32}$`).
 pub fn validate_aws_instance_id(s: &str) -> bool {
     let Some(hex) = s.strip_prefix("i-").or_else(|| s.strip_prefix("mi-")) else {
@@ -394,10 +408,10 @@ fn validate_ssm_args(args: &[String]) -> Result<&str, DiscoveryError> {
             ));
         };
         match flag {
-            "--profile" if !seen_profile && validate_aws_name(val) => {
+            "--profile" if !seen_profile && validate_aws_cli_value(val) => {
                 seen_profile = true;
             }
-            "--region" if !seen_region && validate_aws_name(val) => {
+            "--region" if !seen_region && validate_aws_cli_value(val) => {
                 seen_region = true;
             }
             _ => {
@@ -589,14 +603,23 @@ pub(crate) fn sort_hosts(hosts: &mut [DiscoveredHost]) {
 /// Disabled sources immediately return [`SourceStatus::Disabled`] without spawning
 /// any thread or subprocess.
 pub fn discover_all(config: &DiscoveryConfig) -> DiscoverySnapshot {
+    // Resolve the AWS context once, so both listings (and every host built from them) use the
+    // same profile and region.
+    let aws_ctx = (config.aws_ec2 || config.aws_ssm).then(|| aws::aws_context_for(config));
+    let run_aws = |run: fn(&aws::AwsContext) -> (SourceStatus, Vec<DiscoveredHost>)| match &aws_ctx
+    {
+        Some(Ok(ctx)) => run(ctx),
+        Some(Err(msg)) => (SourceStatus::Error(msg.clone()), Vec::new()),
+        None => (SourceStatus::Disabled, Vec::new()),
+    };
     std::thread::scope(|s| {
         let ts_job = config.tailscale.then(|| s.spawn(tailscale::discover));
         let ec2_job = config
             .aws_ec2
-            .then(|| s.spawn(|| aws::discover_ec2(config)));
+            .then(|| s.spawn(|| run_aws(aws::discover_ec2_in)));
         let ssm_job = config
             .aws_ssm
-            .then(|| s.spawn(|| aws::discover_ssm(config)));
+            .then(|| s.spawn(|| run_aws(aws::discover_ssm_in)));
         let vm_job = config.local_vms.then(|| s.spawn(local_vm::discover));
 
         let mut statuses = Vec::with_capacity(4);
@@ -627,7 +650,11 @@ pub fn discover_all(config: &DiscoveryConfig) -> DiscoverySnapshot {
         collect(HostSource::AwsSsm, ssm_job);
         collect(HostSource::LocalVm, vm_job);
 
-        DiscoverySnapshot { statuses, hosts }
+        DiscoverySnapshot {
+            statuses,
+            hosts,
+            aws: aws_ctx.clone().and_then(Result::ok),
+        }
     })
 }
 

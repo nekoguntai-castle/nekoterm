@@ -14,8 +14,10 @@
 //!
 //! Every start drops what belongs to one down period: the reconnect wait (`asked`), the "not now"
 //! mark (`banner_aside`), the banner's question id, its quiet gate, the edit form and the retry
-//! clock. What survives a start is `answered` (the last banner the user acted on: the window's
-//! dialog may close after the start, and must find that it was answered, not that it vanished).
+//! clock. What survives a start is `answered` (the last banner or prompt the user acted on: the
+//! window's dialog may close after the start, and must find that it was answered, not that it
+//! vanished). An SSH view keeps the end of a security-key touch apart from it
+//! (`SshView::touch_answered`, `pane_question::Answered`).
 //! The kinds differ in three facts:
 //!
 //! | kind                           | `edited` | failure count | auto-reconnect history |
@@ -63,7 +65,8 @@ pub struct Down<E> {
     /// The user set the banner aside with Esc in the window's dialog: the pane shows its mark until
     /// it is clicked.
     pub banner_aside: bool,
-    /// The last banner question the user answered or cancelled themselves.
+    /// The last banner or prompt question the user answered or cancelled themselves (never a
+    /// security-key touch: the SSH view records that apart, `pane_question::Answered`).
     pub answered: Option<QuestionId>,
     /// The banner's question id for the current down period.
     question: Cell<Option<QuestionId>>,
