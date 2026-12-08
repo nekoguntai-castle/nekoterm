@@ -240,6 +240,11 @@ pub enum TmuxEvent {
         session: TmuxSessionId,
         name: String,
     },
+    /// `%session-renamed $id name`. Sent for any session on the server.
+    SessionRenamed {
+        session: TmuxSessionId,
+        name: String,
+    },
     SessionsChanged,
     SessionWindowChanged {
         session: TmuxSessionId,
@@ -704,6 +709,14 @@ fn apply_event(
             }
             state.session = Some((*session, name.clone()));
         }
+        TmuxEvent::SessionRenamed { session, name } => {
+            // The notification covers every session on the server; only ours counts.
+            if let Some((cur_id, cur_name)) = state.session.as_mut()
+                && *cur_id == *session
+            {
+                cur_name.clone_from(name);
+            }
+        }
         TmuxEvent::SessionWindowChanged { session, window } => {
             if state
                 .session
@@ -1017,6 +1030,48 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn session_renamed_updates_only_the_attached_session() {
+        let mut client = TmuxClient::new();
+        client.feed(b"\x1bP1000p%session-changed $0 main\n");
+        // Another session on the server being renamed leaves ours alone.
+        client.feed(b"%session-renamed $7 elsewhere\n");
+        assert_eq!(
+            client.state().session,
+            Some((TmuxSessionId(0), String::from("main")))
+        );
+        let out = client.feed(b"%session-renamed $0 work\n");
+        assert!(out.events.contains(&TmuxEvent::SessionRenamed {
+            session: TmuxSessionId(0),
+            name: String::from("work"),
+        }));
+        assert_eq!(
+            client.state().session,
+            Some((TmuxSessionId(0), String::from("work")))
+        );
+        // Garbled id, missing name or no argument: ignored, no error, no change.
+        for bad in [
+            "%session-renamed\n",
+            "%session-renamed work\n",
+            "%session-renamed $x work\n",
+            "%session-renamed $0\n",
+            "%session-renamed $0 \n",
+        ] {
+            let out = client.feed(bad.as_bytes());
+            assert!(
+                !out.events
+                    .iter()
+                    .any(|e| matches!(e, TmuxEvent::ProtocolError(_))),
+                "{bad:?}"
+            );
+            assert_eq!(
+                client.state().session,
+                Some((TmuxSessionId(0), String::from("work"))),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

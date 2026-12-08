@@ -156,6 +156,17 @@ pub fn slot_in_tab(index: usize, x: f32, left: f32, width: f32) -> usize {
     }
 }
 
+/// The slot of a pointer over a tab: before it in its left half, else the slot of the next tab
+/// shown (`next_slot`: `index + 1` unless tabs the strip leaves out follow, such as a tmux
+/// session's windows), so the insertion line is drawn on that next tab.
+pub fn hover_slot(index: usize, next_slot: usize, x: f32, left: f32, width: f32) -> usize {
+    if slot_in_tab(index, x, left, width) == index {
+        index
+    } else {
+        next_slot
+    }
+}
+
 /// Where the dragged tab at `from` ends up when dropped in `slot` of a strip of `len` tabs: the
 /// index it has after the move, or None when the drop changes nothing (the gap before or after the
 /// tab itself, or a slot that does not exist).
@@ -165,6 +176,19 @@ pub fn drop_move(from: usize, slot: usize, len: usize) -> Option<usize> {
     }
     let to = if slot > from { slot - 1 } else { slot };
     (to != from).then_some(to)
+}
+
+/// Like [`drop_move`], but None too when the move would only pass hidden tabs (`shown` are the
+/// workspace places of the tabs the strip draws): dragging a tmux session's entry over its own
+/// right half drops it after its hidden windows, which changes nothing anyone can see.
+pub fn visible_drop_move(from: usize, slot: usize, len: usize, shown: &[usize]) -> Option<usize> {
+    let to = drop_move(from, slot, len)?;
+    let passes_a_shown_tab = if to > from {
+        shown.iter().any(|&s| s > from && s <= to)
+    } else {
+        shown.iter().any(|&s| s >= to && s < from)
+    };
+    passes_a_shown_tab.then_some(to)
 }
 
 /// The tab one place left or right of `from` in a strip of `len` tabs; None at the ends.
@@ -291,6 +315,7 @@ impl Render for FloatDragGhost {
 pub fn attach_tab(
     tab: Stateful<Div>,
     index: usize,
+    next_slot: usize,
     len: usize,
     drag: TabDrag,
     hooks: &TabHooks,
@@ -329,8 +354,9 @@ pub fn attach_tab(
         })
         .on_drag_move::<TabDrag>(move |ev: &DragMoveEvent<TabDrag>, window, cx| {
             if ev.bounds.contains(&ev.event.position) {
-                let slot = slot_in_tab(
+                let slot = hover_slot(
                     index,
+                    next_slot,
                     f32::from(ev.event.position.x),
                     f32::from(ev.bounds.left()),
                     f32::from(ev.bounds.size.width),
@@ -631,6 +657,18 @@ mod tests {
     }
 
     #[test]
+    fn the_right_half_of_a_tab_means_the_next_tab_shown_not_a_hidden_one() {
+        // Tab 1 spans 100..200; its hidden windows are tabs 2 and 3, the next shown tab is 4.
+        assert_eq!(hover_slot(1, 4, 120.0, 100.0, 100.0), 1);
+        assert_eq!(hover_slot(1, 4, 180.0, 100.0, 100.0), 4);
+        assert_eq!(
+            hover_slot(1, 2, 180.0, 100.0, 100.0),
+            2,
+            "nothing hidden: index + 1"
+        );
+    }
+
+    #[test]
     fn a_drop_moves_the_tab_to_the_index_it_has_afterwards() {
         // Four tabs, dragging tab 1.
         assert_eq!(drop_move(1, 0, 4), Some(0), "before the first");
@@ -647,6 +685,22 @@ mod tests {
         assert_eq!(drop_move(4, 0, 4), None);
         assert_eq!(drop_move(0, 5, 4), None);
         assert_eq!(drop_move(0, 0, 0), None);
+    }
+
+    #[test]
+    fn a_drop_that_only_passes_hidden_tabs_is_no_move() {
+        // Tabs: 0 plain, 1 a session's entry, 2 and 3 its hidden windows, 4 plain.
+        let shown = [0, 1, 4];
+        // Over the entry's own right half (the slot of the next tab shown): nothing to see.
+        assert_eq!(visible_drop_move(1, 4, 5, &shown), None);
+        // Past the next shown tab, and to the left: real moves.
+        assert_eq!(visible_drop_move(1, 5, 5, &shown), Some(4));
+        assert_eq!(visible_drop_move(1, 0, 5, &shown), Some(0));
+        // A plain tab moved over the hidden ones lands after them.
+        assert_eq!(visible_drop_move(0, 4, 5, &shown), Some(3));
+        // Leftwards over hidden tabs only.
+        assert_eq!(visible_drop_move(4, 2, 5, &shown), None);
+        assert_eq!(visible_drop_move(4, 1, 5, &shown), Some(1));
     }
 
     #[test]

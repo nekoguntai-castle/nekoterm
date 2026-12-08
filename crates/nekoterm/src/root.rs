@@ -45,7 +45,7 @@ use crate::ui::palette::{Palette, hsla, hsla_a};
 use crate::ui::panes::{self, Axis, PaneEntry, PaneId, TabFate, Workspace};
 use crate::ui::split::splitter_handle;
 use crate::ui::tab_drag::{FloatDragGhost, FloatMoveDrag, FloatResizeDrag, PaneDrag, PaneGhost};
-use crate::ui::tabs::{TAB_BAR_HEIGHT, TabSpec, next_tab, tab_strip};
+use crate::ui::tabs::{TAB_BAR_HEIGHT, TabSpec, tab_strip};
 use crate::ui::tiles::{self, Rect, SplitDirection};
 use crate::ui::toast::{ToastHost, ToastLevel};
 use crate::view::{LocalLaunch, TermSettings, TerminalView, ViewEvent, estimate_grid_for};
@@ -1276,6 +1276,19 @@ pub struct Root {
     tmux_gateways: HashMap<PaneId, tmux::TmuxGatewayState>,
     /// What "Open tmux session as tabs" did per pane (starting, declined).
     tmux_entry: tmux::TmuxEntryTracker,
+    /// The window tab last shown for each tmux session, by gateway tab id: what a click on the
+    /// session's main-row entry shows. View state, not a copy of tmux's: which tab the person
+    /// looked at last is known only here, and every use checks it against the session's windows
+    /// as its controller has them now (`tmux_rows::landing`), so an entry left over from a closed
+    /// window is never shown.
+    tmux_last_window: HashMap<u64, u64>,
+    /// Counts the tmux gateways seen (`TmuxGatewayState::attach_seq`).
+    tmux_attach_counter: u64,
+    /// The second row's height as of the last frame (`tmux_row_seen` changing makes the tiled area
+    /// be measured again).
+    tmux_row_seen: f32,
+    /// Scroll state of the second tab row (a session with more windows than fit).
+    tmux_row_scroll: gpui::ScrollHandle,
     /// What each side shows and how it is split (remembered in the settings).
     panel: crate::left_panel::Docking,
     /// Remote browsers docked in the left panel, one per host (`root/left.rs`).
@@ -1961,6 +1974,10 @@ impl Root {
             fleet_diff_height: crate::fleet_diff_panel::DEFAULT_HEIGHT,
             tmux_gateways: HashMap::new(),
             tmux_entry: tmux::TmuxEntryTracker::default(),
+            tmux_last_window: HashMap::new(),
+            tmux_attach_counter: 0,
+            tmux_row_seen: 0.0,
+            tmux_row_scroll: gpui::ScrollHandle::new(),
             panel: Default::default(),
             docks: Vec::new(),
             dock_opening: HashMap::new(),
@@ -4443,7 +4460,7 @@ impl Root {
         let (l, r) = self.drawn_side_widths(window);
         let t = crate::rail_place::tile_rect(
             (f32::from(vp.width), f32::from(vp.height)),
-            TAB_BAR_HEIGHT + self.toolbar_height(),
+            TAB_BAR_HEIGHT + self.tmux_row_height() + self.toolbar_height(),
             self.status_bar_height() + self.bottom_taken(window) + self.fleet_diff_taken(window),
             self.rail_insets(),
             l,
@@ -6445,6 +6462,7 @@ impl Root {
     /// one that was zoomed. A terminal ignores a size it already has, so this costs one resize
     /// per real change however often it runs.
     fn apply_sizes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.follow_tmux_row_height();
         let area = self.tile_box(window);
         // Each pane's size is its own (`Workspace::pane_rects`), whichever pane is active, less the
         // header strip a marked pane in a split has for its chip (`pane_header`).
@@ -6546,7 +6564,9 @@ impl Root {
             .get(self.ws.active)
             .map(|t| t.title.clone())
             .unwrap_or_else(|| "NekoTerm".into());
-        crate::window_hub::update_window_meta(window, tab_title, self.ws.tabs.len(), cx);
+        // The count is of the entries the main row shows (a session is one).
+        let entries = self.main_row_tab_ids().len();
+        crate::window_hub::update_window_meta(window, tab_title, entries, cx);
         self.sync_focus(window, cx);
         cx.notify();
     }
@@ -6822,6 +6842,7 @@ impl Root {
         self.cancel_pane_drag(window, cx);
         let was = self.ws.active;
         self.ws.active = idx;
+        self.note_tmux_selection();
         self.sync_pane_visibility(cx);
         if was != idx
             && let Some(prev) = self.ws.tabs.get(was)
@@ -6860,7 +6881,7 @@ impl Root {
             .map(|(_, p)| p.title.clone())
             .collect();
         let mut panes_for_transfers = panes.clone();
-        if self.ws.tabs.len() == 1 {
+        if self.is_last_main_row_tab(tab_id) {
             panes_for_transfers.extend(self.docks.iter().map(|d| d.id));
         }
         let transfers = self.transfers_note(&panes_for_transfers, cx);
@@ -7258,7 +7279,8 @@ impl Root {
     // ---------------------------------------------------------------- tab tear-off & transfer
 
     fn tear_off_tab_by_id(&mut self, tab_id: u64, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.ws.tabs.len() <= 1 {
+        // A tmux session with its windows is one tab of the main row.
+        if self.main_row_tab_ids().len() <= 1 {
             self.toast(
                 ToastLevel::Info,
                 "This is the only tab in this window.".into(),
@@ -7283,7 +7305,7 @@ impl Root {
         !self.closing_window
             && self.modals.is_empty()
             && self.tab_move_refusal(tab_id).is_none()
-            && self.ws.tabs.len() > 1
+            && self.main_row_tab_ids().len() > 1
             && self.ws.tab_index_by_id(tab_id).is_some()
     }
 
@@ -7309,8 +7331,14 @@ impl Root {
         ))
     }
 
+    /// Whether closing `tab_id` leaves the window with no tab: it is the only tab of the main row
+    /// (a tmux session's windows are not tabs there; closing the session's entry closes them too).
+    fn is_last_main_row_tab(&self, tab_id: u64) -> bool {
+        self.main_row_tab_ids() == [tab_id]
+    }
+
     pub(crate) fn has_active_docked_transfers_on_last_tab(&self, cx: &gpui::App) -> bool {
-        if self.ws.tabs.len() > 1 {
+        if self.main_row_tab_ids().len() > 1 {
             return false;
         }
         if self.pending_drop_uploads.values().any(|v| !v.is_empty()) {
@@ -7382,6 +7410,12 @@ impl Root {
         }
         let old_idx = self.ws.tab_index_by_id(tab_id)?;
         let old_active = self.ws.active;
+        // The tab to show when this one is shown now and leaves: its neighbour in the main row (or
+        // in its session's second row), so a hidden window tab is never picked by its place among
+        // the workspace's tabs. Closing a tab chooses the same way.
+        let successor = (old_idx == old_active)
+            .then(|| self.tmux_successor_after_close(&[tab_id]))
+            .flatten();
         let mut detached = self.ws.take_tab(old_idx)?;
         self.sync_share_roster(cx);
         let moved_ids: Vec<PaneId> = detached.tab.all_panes();
@@ -7455,7 +7489,10 @@ impl Root {
                 self.note_preview_dropped(cx);
                 self.refresh_palette(window, cx);
             }
-            self.select(self.ws.active, window, cx);
+            let to = successor
+                .and_then(|id| self.ws.tab_index_by_id(id))
+                .unwrap_or(self.ws.active);
+            self.select(to, window, cx);
             self.schedule_session_save(cx);
         } else {
             self.prune_orphaned_pending_drop_uploads(cx);
@@ -7986,11 +8023,25 @@ impl Root {
         let Some(tab_id) = self.ws.tabs.get(idx).map(|t| t.id) else {
             return;
         };
+        // The tab to show if this one is shown now: for a tmux window, its neighbour in the
+        // session's second row. Asked before the close goes to tmux: the window's controller
+        // forgets a window the user closed at once (`prepare_close_tab_for_tmux`).
+        let shown = self.ws.tabs.get(self.ws.active).map(|t| t.id) == Some(tab_id);
+        let window_successor = (shown && self.is_tmux_tab(tab_id))
+            .then(|| self.tmux_successor_after_close(&[tab_id]))
+            .flatten();
         self.prepare_close_tab_for_tmux(tab_id, window, cx);
         // Re-resolve index by `tab_id` because detaching a gateway tab closed its virtual tabs first.
         let Some(idx) = self.ws.tab_index_by_id(tab_id) else {
             return;
         };
+        // Any other tab (a gateway's included, its windows torn down by now): its neighbour in
+        // the main row.
+        let successor = window_successor.or_else(|| {
+            (self.ws.tabs.get(self.ws.active).map(|t| t.id) == Some(tab_id))
+                .then(|| self.tmux_successor_after_close(&[tab_id]))
+                .flatten()
+        });
         self.cancel_pane_drag(window, cx);
         let old_active = self.ws.active;
         let typing_in = (idx == old_active)
@@ -8021,7 +8072,7 @@ impl Root {
         if !self.ws.is_empty() {
             self.reap_docks(window, cx);
         }
-        self.after_tab_removed(idx, old_active, window, cx);
+        self.after_tab_removed(idx, old_active, successor, window, cx);
         self.schedule_session_save(cx);
     }
 
@@ -8031,6 +8082,7 @@ impl Root {
         &mut self,
         tab: usize,
         old_active: usize,
+        successor: Option<u64>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -8052,7 +8104,11 @@ impl Root {
             self.note_preview_dropped(cx);
             self.refresh_palette(window, cx);
         }
-        self.select(self.ws.active, window, cx);
+        // A shown tmux window that closed hands over to its neighbour in the second row.
+        let to = successor
+            .and_then(|id| self.ws.tab_index_by_id(id))
+            .unwrap_or(self.ws.active);
+        self.select(to, window, cx);
     }
 
     /// The primitive for closing a session. Dropping the pane's state drops its view and
@@ -8081,6 +8137,12 @@ impl Root {
         self.notify_transfers_changed(cx);
         let old_active = self.ws.active;
         let was_active = self.ws.is_active(id);
+        let successor = if was_active {
+            let active_tab = self.ws.tabs.get(old_active).map(|t| t.id);
+            active_tab.and_then(|t| self.tmux_successor_after_close(&[t]))
+        } else {
+            None
+        };
         let Some((state, fate)) = self.ws.close_pane(id) else {
             return;
         };
@@ -8110,7 +8172,9 @@ impl Root {
             self.reap_docks(window, cx);
         }
         match fate {
-            TabFate::Removed { tab, .. } => self.after_tab_removed(tab, old_active, window, cx),
+            TabFate::Removed { tab, .. } => {
+                self.after_tab_removed(tab, old_active, successor, window, cx)
+            }
             TabFate::Kept { tab, .. } => {
                 // Only the pane that held the keyboard hands it on (to the neighbour the
                 // workspace chose); a pane that was not active closing takes nothing from the user.
@@ -8132,10 +8196,11 @@ impl Root {
     }
 
     fn cycle(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let n = self.ws.tabs.len();
-        if n > 1 {
-            let next = next_tab(self.ws.active, n, delta);
-            self.select(next, window, cx);
+        // Steps through the main row: a tmux session counts once, its windows are not stops.
+        let rows = self.tmux_rows();
+        if let Some(pos) = crate::ui::tmux_rows::step_main(&rows, delta) {
+            let id = self.ws.tabs[rows.main[pos].tab_index].id;
+            self.select_main_entry(id, window, cx);
         }
     }
 
@@ -9006,8 +9071,8 @@ impl Root {
                 self.new_local_tab_with_profile(&profile, window, cx)
             }
             AppRequest::SelectTab(tab_id) => {
-                if let Some(i) = self.ws.tab_index_by_id(tab_id) {
-                    self.select(i, window, cx);
+                if self.ws.tab_index_by_id(tab_id).is_some() {
+                    self.select_tmux_tab(tab_id, window, cx);
                     self.tab_reveal = TAB_REVEAL_FRAMES;
                 }
             }
@@ -10071,10 +10136,15 @@ impl Root {
             ),
             // A position with no tab does nothing (`select` ignores it).
             Action::SwitchToTab { index } => {
-                if let Some(i) = crate::ui::tab_number::target(index, self.ws.tabs.len()) {
-                    self.select(i, window, cx)
+                // The place in the main row: a tmux session is one place.
+                let rows = self.tmux_rows();
+                if let Some(pos) = crate::ui::tab_number::target(index, rows.main.len()) {
+                    let id = self.ws.tabs[rows.main[pos].tab_index].id;
+                    self.select_main_entry(id, window, cx)
                 }
             }
+            Action::NextTmuxWindow => self.step_tmux_window(1, window, cx),
+            Action::PreviousTmuxWindow => self.step_tmux_window(-1, window, cx),
             Action::OpenBookmark { id } => {
                 self.connect_bookmark(id, Dest::ActiveIfDead, window, cx)
             }
@@ -13766,6 +13836,13 @@ impl Root {
             .active_pane()
             .and_then(|(_, ps)| ps.view.terminal(cx))
             .is_some_and(|v| !v.read(cx).session_live());
+        // A tmux window is listed as "<session> › <window>".
+        let listed: HashMap<u64, String> = self
+            .picker_specs(cx)
+            .0
+            .into_iter()
+            .map(|s| (s.id, s.title))
+            .collect();
         let tab_entries: Vec<crate::palette_view::TabEntry> = self
             .ws
             .tabs
@@ -13774,7 +13851,10 @@ impl Root {
             .map(|(i, t)| crate::palette_view::TabEntry {
                 tab_id: t.id,
                 index: i,
-                title: t.title.clone(),
+                title: listed
+                    .get(&t.id)
+                    .cloned()
+                    .unwrap_or_else(|| t.title.clone()),
                 protocol: self.tab_protocol(t, cx),
             })
             .collect();
@@ -16689,11 +16769,13 @@ impl Root {
     /// of tabs changed since the last draw (new tab, Ctrl+Tab, Ctrl+Alt+1 to 9, a closed tab) or a click
     /// asked for it (`tab_reveal`). The strip's layout is read from the previous frame, so while it
     /// still describes another set of tabs the move waits for the next frame, a few times at most.
-    fn reveal_active_tab(&mut self, cx: &mut Context<Self>) {
+    fn reveal_active_tab(&mut self, rows: &crate::ui::tmux_rows::Rows, cx: &mut Context<Self>) {
         let Some(active) = self.ws.tabs.get(self.ws.active).map(|t| t.id) else {
             return;
         };
-        let seen = (active, self.ws.active, self.ws.tabs.len());
+        // The strip shows the main row only: a session's windows are not in it.
+        let main_active = rows.active_main.unwrap_or(0);
+        let seen = (active, main_active, rows.main.len());
         if self.tab_seen != seen {
             self.tab_seen = seen;
             self.tab_reveal = TAB_REVEAL_FRAMES;
@@ -16712,7 +16794,7 @@ impl Root {
         // The strip's children are the tabs, then the drop space: the previous frame matches the
         // current tabs when exactly n + 1 children were laid out.
         let fresh = h.bounds_for_item(n).is_some() && h.bounds_for_item(n + 1).is_none();
-        let Some(item) = h.bounds_for_item(self.ws.active).filter(|_| fresh) else {
+        let Some(item) = h.bounds_for_item(main_active).filter(|_| fresh) else {
             cx.notify();
             return;
         };
@@ -16728,6 +16810,29 @@ impl Root {
         );
         if (x - f32::from(cur.x)).abs() > 0.5 {
             h.set_offset(gpui::point(px(x), cur.y));
+        }
+        // The second row's own strip: its children are the items only (the "+" is outside it).
+        if let Some(row) = &rows.second {
+            let (h2, n2) = (&self.tmux_row_scroll, row.items.len());
+            let fresh =
+                n2 > 0 && h2.bounds_for_item(n2 - 1).is_some() && h2.bounds_for_item(n2).is_none();
+            let Some(item) = h2.bounds_for_item(row.active).filter(|_| fresh) else {
+                cx.notify();
+                return;
+            };
+            let view = h2.bounds();
+            let cur = h2.offset();
+            let x = crate::ui::tabs::reveal_offset(
+                f32::from(view.left()),
+                f32::from(view.right()),
+                f32::from(item.left()),
+                f32::from(item.right()),
+                f32::from(cur.x),
+                f32::from(h2.max_offset().width),
+            );
+            if (x - f32::from(cur.x)).abs() > 0.5 {
+                h2.set_offset(gpui::point(px(x), cur.y));
+            }
         }
         self.tab_reveal = 0;
     }
@@ -16940,7 +17045,7 @@ impl Root {
                 f32::from(vp.height),
                 TAB_BAR_HEIGHT,
                 has_hover,
-                self.ws.tabs.len(),
+                self.main_row_tab_ids().len(),
             )
         {
             cx.defer(move |cx| {
@@ -17011,6 +17116,8 @@ impl Root {
                     }),
                     zoomed: t.zoom_indicator().is_some(),
                     tmux: self.is_tmux_tab(t.id),
+                    session: None,
+                    slot: i,
                     activity: {
                         let mut max = crate::tab_activity::Activity::None;
                         t.for_each_pane(|id| {
@@ -17101,12 +17208,28 @@ impl Render for Root {
             crate::ui::tooltip::modal_opened(cx);
         }
         self.layers_seen = layers;
+        // The tab rows, worked out once for this frame.
+        let all_specs = self.tab_specs(cx);
+        let tmux_sessions = self.tmux_sessions(&all_specs);
+        let ids: Vec<u64> = self.ws.tabs.iter().map(|t| t.id).collect();
+        let tmux_rows = crate::ui::tmux_rows::build_rows(&ids, self.ws.active, &tmux_sessions);
+        let tmux_h = if tmux_rows.second.is_some() {
+            crate::ui::tabs::TMUX_ROW_HEIGHT
+        } else {
+            0.0
+        };
+        if (self.tmux_row_seen - tmux_h).abs() > 0.01 {
+            // The second row came or went: the tiled area measured under the old height is stale
+            // (it is measured again as it paints, and the panes are sized for it).
+            self.tmux_row_seen = tmux_h;
+            self.measured.set(None);
+        }
         let keychain_waiting = crate::window_hub::keychain_waiting(cx);
         self.toasts.update(cx, |t, _| {
             t.set_palette(p);
             t.set_top(crate::ui::toast::toast_top(
                 keychain_waiting,
-                self.toolbar_height(),
+                self.toolbar_height() + tmux_h,
             ));
         });
         self.settle_activity();
@@ -17117,9 +17240,10 @@ impl Render for Root {
             let fleet = self.fleet_summary(cx);
             self.widgets_panel.update(cx, |w, _| w.set_fleet(fleet));
         }
-        let specs = self.tab_specs(cx);
+        let (specs, main_active, tmux_second) =
+            self.main_row_specs(&all_specs, &tmux_rows, &tmux_sessions);
         let this = cx.entity();
-        self.reveal_active_tab(cx);
+        self.reveal_active_tab(&tmux_rows, cx);
         let titlebar_layout =
             crate::ui::titlebar::TitlebarLayout::for_window(window, self.custom_titlebar);
         let modal_titlebar_overlay = (titlebar_layout.drag_enabled
@@ -17151,7 +17275,7 @@ impl Render for Root {
                     f32::from(vp.height),
                     TAB_BAR_HEIGHT,
                     self.tab_drag_hover.is_some(),
-                    self.ws.tabs.len(),
+                    self.main_row_tab_ids().len(),
                 );
             self.tab_tear_off_hint.set(tear);
         }
@@ -17221,16 +17345,15 @@ impl Render for Root {
             .child(div().flex_1().min_w(px(0.0)).h_full().child(tab_strip(
                 "tabs",
                 &specs,
-                self.ws.active,
+                main_active,
                 false,
                 &p,
                 move |id, window, cx| {
                     t_sel.update(cx, |r, cx| {
-                        if let Some(i) = r.ws.tab_index_by_id(id) {
-                            r.select(i, window, cx);
-                            // A click on a tab that is partly hidden brings it fully into view.
-                            r.tab_reveal = TAB_REVEAL_FRAMES;
-                        }
+                        // A tmux session's entry shows the window it showed last.
+                        r.select_main_entry(id, window, cx);
+                        // A click on a tab that is partly hidden brings it fully into view.
+                        r.tab_reveal = TAB_REVEAL_FRAMES;
                     })
                 },
                 move |id, window, cx| {
@@ -17903,7 +18026,7 @@ impl Render for Root {
                             f32::from(vp.height),
                             TAB_BAR_HEIGHT,
                             this.tab_drag_hover.is_some(),
-                            this.ws.tabs.len(),
+                            this.main_row_tab_ids().len(),
                         );
                     this.tab_tear_off_hint.set(tear);
                 },
@@ -17926,6 +18049,35 @@ impl Render for Root {
             }))
             .child(activity_capture)
             .child(tab_bar);
+        // The second row of a tmux session, right under the main row.
+        if let Some((row, strip)) = &tmux_second {
+            let (r_sel, r_close, r_new) = (this.clone(), this.clone(), this.clone());
+            let gateway_pane = row.gateway_pane;
+            root = root.child(crate::ui::tmux_rows::second_row_view(
+                row,
+                *strip,
+                &p,
+                move |id, window, cx| {
+                    r_sel.update(cx, |r, cx| {
+                        r.select_tmux_tab(id, window, cx);
+                        cx.notify();
+                    })
+                },
+                move |id, window, cx| {
+                    r_close.update(cx, |r, cx| {
+                        if let Some(i) = r.ws.tab_index_by_id(id) {
+                            r.request_close_tab(i, window, cx);
+                        }
+                    })
+                },
+                &self.tmux_row_scroll,
+                move |_window, cx| {
+                    r_new.update(cx, |r, cx| {
+                        r.tmux_new_window(gateway_pane, cx);
+                    })
+                },
+            ));
+        }
         if let Some(bar) = self.render_global_toolbar(&p, cx) {
             root = root.child(bar);
         }
@@ -17993,7 +18145,7 @@ impl Render for Root {
                 div()
                     .id("keychain-wait")
                     .absolute()
-                    .top(px(TAB_BAR_HEIGHT + self.toolbar_height() + 8.0))
+                    .top(px(TAB_BAR_HEIGHT + tmux_h + self.toolbar_height() + 8.0))
                     .left_0()
                     .w_full()
                     .flex()

@@ -9,6 +9,11 @@ use gpui::{
 };
 
 pub const TAB_BAR_HEIGHT: f32 = 30.0;
+/// The second row of a tmux session (`tmux_rows`): a little lower than the main row, with the
+/// session's coloured strip along its top edge counted in.
+pub const TMUX_ROW_HEIGHT: f32 = 26.0;
+/// The coloured strip along the top edge of a session's main-row tab and of its second row.
+pub const TMUX_STRIP_HEIGHT: f32 = 3.0;
 /// The width a tab starts from, the least it shrinks to (then the strip scrolls) and the most it
 /// grows to when there is room.
 pub const TAB_BASIS: f32 = 160.0;
@@ -61,6 +66,14 @@ pub fn step_scroll_offset(current_x: f32, delta_x: f32, max_offset_width: f32) -
 
 /// Build the `ContextMenu` items for the overflowing tab-picker dropdown.
 pub fn tab_picker_items(tabs: &[TabSpec], active: usize) -> Vec<crate::ui::menu::MenuItem> {
+    picker_items(tabs, active, |i| Some(format!("#{}", i + 1)))
+}
+
+fn picker_items(
+    tabs: &[TabSpec],
+    active: usize,
+    number: impl Fn(usize) -> Option<String>,
+) -> Vec<crate::ui::menu::MenuItem> {
     use crate::tab_activity::Activity;
     use crate::ui::menu::MenuItem;
     tabs.iter()
@@ -78,9 +91,25 @@ pub fn tab_picker_items(tabs: &[TabSpec], active: usize) -> Vec<crate::ui::menu:
                     Activity::None => {}
                 }
             }
-            MenuItem::new(format!("pick_tab:{}", t.id), label).shortcut(format!("#{}", i + 1))
+            let item = MenuItem::new(format!("pick_tab:{}", t.id), label);
+            match number(i) {
+                Some(n) => item.shortcut(n),
+                None => item,
+            }
         })
         .collect()
+}
+
+/// The picker with the tab numbers given (`numbers[i]`: the main-row number of tab `i`, as the
+/// number keys count them; None for a tab the main row leaves out, such as a tmux window).
+pub fn tab_picker_items_numbered(
+    tabs: &[TabSpec],
+    active: usize,
+    numbers: &[Option<u8>],
+) -> Vec<crate::ui::menu::MenuItem> {
+    picker_items(tabs, active, |i| {
+        numbers.get(i).copied().flatten().map(|n| format!("#{n}"))
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,6 +130,12 @@ pub struct TabSpec {
     pub zoomed: bool,
     /// Native virtual tab mirrored from a `tmux -CC` window: renders a compact `"tmux"` badge.
     pub tmux: bool,
+    /// The entry of a tmux session in the main row (its gateway tab): a `"tmux · N"` badge and a
+    /// strip in the session's colour along the top edge, whether or not the tab is active.
+    pub session: Option<SessionSpec>,
+    /// The tab's place among the workspace's tabs: the slot a drag over it means. The strip may
+    /// leave tabs out (a session's windows), so this is not its place in the strip.
+    pub slot: usize,
     /// Output or a bell in a pane of the tab while it was not on screen (`tab_activity`): a small
     /// dot or bell after the badges. On the tab on screen only while it is zoomed and a pane hidden
     /// by the zoom has activity.
@@ -113,6 +148,15 @@ pub struct TabSpec {
     pub mark: crate::tab_mark::Mark,
     /// Some pane of the tab is a private quick connect (`SshStart::private`): the tab is tinted, has the mask icon and a small "Private" marker.
     pub private: bool,
+}
+
+/// What a tmux session's main-row entry shows besides its title.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionSpec {
+    /// How many tmux windows the session has (the badge says it in words, never by colour alone).
+    pub windows: usize,
+    /// The session's strip colour (`tmux_rows::session_color`), the same as its second row's.
+    pub color: nekoterm_store::Color,
 }
 
 /// The muted purple that marks a private tab (readable on dark and light themes because only a
@@ -178,7 +222,7 @@ const ACTIVITY_BOX: f32 = crate::ui::icons::SIZE;
 
 /// The activity mark: a filled dot for output, a small bell for the bell, in a colour that reads
 /// on `ground` (the tab's background) and on the hover colour; its own tooltip says which.
-fn activity_mark(
+pub(crate) fn activity_mark(
     tab_id: u64,
     a: crate::tab_activity::Activity,
     tip: &'static str,
@@ -280,7 +324,11 @@ pub fn tab_strip(
         .h_full()
         .overflow_x_scroll()
         .track_scroll(scroll);
+    // Drag slots are places among the workspace's tabs (the strip may leave some out): a drop
+    // after the last tab shown lands right after it.
+    let slot_len = tabs.last().map_or(0, |t| t.slot + 1);
     for (i, t) in tabs.iter().enumerate() {
+        let next_slot = tabs.get(i + 1).map_or(t.slot + 1, |n| n.slot);
         let is_active = i == active;
         let (sel, close, mid) = (on_select.clone(), on_close.clone(), on_close.clone());
         let rename = hooks.on_rename.clone();
@@ -438,7 +486,11 @@ pub fn tab_strip(
                     .child("Private"),
             );
         }
-        if t.tmux {
+        if t.tmux || t.session.is_some() {
+            let badge = match &t.session {
+                Some(s) => format!("tmux \u{b7} {}", s.windows),
+                None => "tmux".to_string(),
+            };
             tab = tab.child(
                 div()
                     .id(("tab-tmux", tid))
@@ -449,7 +501,20 @@ pub fn tab_strip(
                     .border_color(hsla(p.accent))
                     .text_size(px(10.0))
                     .text_color(hsla(p.accent_fg))
-                    .child("tmux"),
+                    .child(badge),
+            );
+        }
+        if let Some(s) = &t.session {
+            // The session's colour, along the top edge, active or not; the left mark bar and the
+            // underline are untouched.
+            tab = tab.relative().child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(TMUX_STRIP_HEIGHT))
+                    .bg(hsla(s.color)),
             );
         }
         if t.zoomed {
@@ -490,11 +555,13 @@ pub fn tab_strip(
             tab_id: tid,
             title: t.title.clone(),
         };
-        row = row.child(tab_drag::attach_tab(tab, i, tabs.len(), drag, hooks, &p));
+        row = row.child(tab_drag::attach_tab(
+            tab, t.slot, next_slot, slot_len, drag, hooks, &p,
+        ));
     }
     let row = tab_drag::attach_row(
         row.child(crate::ui::titlebar::attach_drag_region(
-            tab_drag::trailing_space(tabs.len(), hooks),
+            tab_drag::trailing_space(slot_len, hooks),
             hooks.titlebar,
         )),
         hooks,
@@ -757,6 +824,8 @@ mod tint_precedence_tests {
             attention: false,
             zoomed: false,
             tmux: false,
+            session: None,
+            slot: 0,
             activity: Default::default(),
             tint,
             mark: crate::tab_mark::Mark::NONE,
@@ -931,6 +1000,8 @@ mod reveal_tests {
             attention,
             zoomed: false,
             tmux: false,
+            session: None,
+            slot: 0,
             activity,
             tint: None,
             mark: crate::tab_mark::Mark::NONE,
@@ -955,5 +1026,40 @@ mod reveal_tests {
         assert!(items[2].label.contains("[!]"));
         assert_eq!(items[3].id, "pick_tab:40");
         assert!(items[3].label.contains('\u{2022}'));
+    }
+
+    #[test]
+    fn the_picker_numbers_are_the_number_keys_and_a_window_has_none() {
+        let mk = |id: u64, title: &str| TabSpec {
+            id,
+            title: title.into(),
+            tooltip: title.into(),
+            secondary: None,
+            modified: false,
+            kind_icon: None,
+            attention: false,
+            zoomed: false,
+            tmux: false,
+            session: None,
+            slot: 0,
+            activity: Default::default(),
+            tint: None,
+            mark: crate::tab_mark::Mark::NONE,
+            private: false,
+        };
+        let specs = vec![mk(1, "a"), mk(2, "s"), mk(10, "s \u{203a} 1 w"), mk(3, "b")];
+        let numbers = [Some(1), Some(2), None, Some(3)];
+        let items = tab_picker_items_numbered(&specs, 0, &numbers);
+        assert_eq!(items[1].shortcut.as_deref(), Some("#2"));
+        assert_eq!(
+            items[2].shortcut, None,
+            "a window is not a number key's target"
+        );
+        assert_eq!(
+            items[3].shortcut.as_deref(),
+            Some("#3"),
+            "b is the third main-row tab"
+        );
+        assert_eq!(items[2].id, "pick_tab:10");
     }
 }

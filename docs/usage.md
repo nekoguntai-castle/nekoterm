@@ -235,13 +235,19 @@ To start, do one of these in a local or SSH tab:
 
 What happens next:
 
-* A banner asks **Attach native tabs** or **Detach / Keep raw**. Choosing Attach turns each tmux window into a tab with a "tmux" badge, and each tmux split into a split pane.
-* The tab you typed in stays as the gateway tab. It shows the connection and has a **Detach tmux** button.
-* Closing a tmux tab closes that tmux window. Detaching, or closing the gateway tab, leaves the session running, and you can attach again later.
+* A banner asks **Attach native tabs** or **Detach / Keep raw**. Choosing Attach turns the tab you typed in into the session's tab: its title is the session and the host, and a "tmux" badge gives the number of windows. Each tmux split becomes a split pane.
+* While that session is selected, a second row appears under the tab row. It holds **Overview** (the connection, the window list and a **Detach tmux** button), one item per tmux window in tmux's order, labelled with the window's index and name, and **+** for a new window. A thin strip in the session's colour runs along the top of the second row and along the top edge of the session's tab, so you can see which session the row belongs to.
+* The windows are not in the main tab row. The tab number keys, next and previous tab and Move tab count a session once. Close other tabs and Close tabs to the right count it once too: a session they close is detached, so tmux and its windows keep running. **Next tmux window** and **Previous tmux window** (command palette; no default keys, action names `next_tmux_window` and `previous_tmux_window`) step through the second row.
+* Clicking a session's tab shows the window it showed last.
+* A window made by another tmux client gets its tab in the second row. It is shown at once only when you are looking at that session; from a plain tab or another session the view stays where it is.
+* Closing a window in the second row closes that tmux window: its item goes at once, and tmux is asked to close it. If tmux refuses, the window comes back with a notice. If tmux ends before it could be asked, a notice says how many windows were not closed on the server; they show again when you next attach. Detaching, or closing the session's tab, leaves the session running, and you can attach again later.
+* A session's windows and panes stay in its rows: they cannot be dragged to another tab, split off or moved to another window. The session's own tab moves to another window only after **Detach tmux** (it says "Detach tmux first").
+
+Known limit: tmux does not announce `swap-window` or other reordering, so after one the second row's order and index labels are corrected at the next window add, close or window change, not at once.
 
 The setting is Settings, Terminal, **tmux control mode**: *Off* (never offered; the menu entries say so and do nothing), *Ask* (the banner above, the default) or *Auto* (attach at once).
 
-The entry does nothing, and says why, in a tab that is already a tmux session or is still starting one, in a tab where you chose Keep raw and tmux is still running, in a tab where a program is running (when shell integration can tell), at a password prompt, and in telnet, serial and remote desktop tabs. It has no default key; its keyboard action name is `open_tmux_session`.
+The entry does nothing, and says why, in a tab that is already a tmux session, or has one in any of its panes (a split holding a plain shell next to it too), or is still starting one, in a tab where you chose Keep raw and tmux is still running, in a tab where a program is running (when shell integration can tell), at a password prompt, and in telnet, serial and remote desktop tabs. It has no default key; its keyboard action name is `open_tmux_session`.
 
 ## SSH
 
