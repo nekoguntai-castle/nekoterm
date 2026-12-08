@@ -364,6 +364,55 @@ async fn a_signature_soon_after_a_decline_is_ordinary_output_until_detection_res
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_signature_held_by_the_quiet_period_says_so_once() {
+    // E10: a transfer started within the quiet period after a decline was shown as raw output
+    // with nothing saying why no offer came.
+    let (session, tx, rx, _wrx) = fake_session();
+    let mut ib = attach(session, rx, InbandOptions::default());
+    tx.send(SessionEvent::Data(Bytes::from_static(SIG)))
+        .await
+        .unwrap();
+    let s = collect(&mut ib, 5, |s| s.tx_events.iter().any(is_offer)).await;
+    ib.control.decline(s.offer_id(), false);
+    let _ = collect(&mut ib, 5, |s| s.tx_events.iter().any(is_final)).await;
+    for _ in 0..2 {
+        tx.send(SessionEvent::Data(Bytes::from_static(SIG)))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let evs = drain(&mut ib, Duration::from_millis(400)).await;
+    assert_eq!(offers(&evs), 0);
+    let mut want = SIG.to_vec();
+    want.extend_from_slice(SIG);
+    assert!(
+        text_of(&evs).ends_with(&want),
+        "the output is still shown: {:?}",
+        text_of(&evs)
+    );
+    let told: Vec<&InbandEvent> = evs
+        .iter()
+        .filter(|e| {
+            !matches!(
+                e,
+                InbandEvent::Session(SessionEvent::Data(_)) | InbandEvent::Transfer { .. }
+            )
+        })
+        .collect();
+    assert_eq!(
+        told.len(),
+        1,
+        "one notice for the held signatures: {told:?}"
+    );
+    assert_eq!(
+        told[0],
+        &InbandEvent::OfferHeld {
+            quiet: InbandOptions::default().quiet_after_decline
+        }
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn at_most_one_offer_per_interval_the_rest_is_ordinary_output() {
     let (session, tx, rx, _wrx) = fake_session();
     let opts = InbandOptions {
