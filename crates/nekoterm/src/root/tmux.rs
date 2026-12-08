@@ -49,16 +49,11 @@ pub(super) fn gateway_tab_title(host_label: &str) -> String {
     format!("tmux gateway \u{00b7} {clean}")
 }
 
-/// The `(open_label, title)` a gateway pane has once control mode is entered. The title says it is
-/// a gateway; `open_label` is what the pane was opened as (session restore and a reconnect write
-/// it down), so it never changes: a restored tab must not be called "tmux gateway".
-pub(super) fn gateway_entered_labels(open_label: &str, host_label: &str) -> (String, String) {
-    (open_label.to_string(), gateway_tab_title(host_label))
-}
-
-/// The `(open_label, title)` a gateway pane goes back to when control mode ends.
-pub(super) fn gateway_left_labels(open_label: &str, host_label: &str) -> (String, String) {
-    (open_label.to_string(), host_label.to_string())
+/// The label a pane is written down with (session restore, the update restart, saved layouts):
+/// what it was opened as. While tmux control mode is attached the pane's own `open_label` is the
+/// gateway title (the tab shows it), so the gateway's recorded host label stands in for it.
+pub(super) fn saved_pane_label<'a>(open_label: &'a str, gateway_host: Option<&'a str>) -> &'a str {
+    gateway_host.unwrap_or(open_label)
 }
 
 /// Build the inherited [`Layers`] for a virtual tmux pane so Prod Shield `env_label`, profile,
@@ -804,8 +799,9 @@ impl Root {
                     if let Some(gw) = self.tmux_gateways.get(&gateway_id)
                         && let Some(ps) = self.ws.pane_mut(gateway_id)
                     {
-                        (ps.open_label, ps.title) =
-                            gateway_entered_labels(&ps.open_label, &gw.host_label);
+                        let gw_title = gateway_tab_title(&gw.host_label);
+                        ps.open_label = gw_title.clone();
+                        ps.title = gw_title;
                     }
                     need_title_refresh = true;
                 }
@@ -1145,7 +1141,8 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         if let Some(ps) = self.ws.pane_mut(gateway_id) {
-            (ps.open_label, ps.title) = gateway_left_labels(&ps.open_label, orig_label);
+            ps.open_label = orig_label.to_string();
+            ps.title = orig_label.to_string();
         }
         self.refresh_titles(window, cx);
     }
@@ -1157,11 +1154,12 @@ mod tests {
 
     #[test]
     fn gateway_label_is_not_saved_as_the_tmux_title() {
-        let (open, title) = gateway_entered_labels("prod-web", "prod-web");
-        assert_eq!(open, "prod-web", "session restore writes open_label");
-        assert_eq!(title, "tmux gateway \u{00b7} prod-web");
-        let (open, title) = gateway_left_labels(&open, "prod-web");
-        assert_eq!((open.as_str(), title.as_str()), ("prod-web", "prod-web"));
+        // Attached: the pane open_label is the gateway title (the tab shows it, and
+        // `refresh_titles` derives the title from it); what is written down is the host label.
+        let open_label = gateway_tab_title("prod-web");
+        assert_eq!(open_label, "tmux gateway \u{00b7} prod-web");
+        assert_eq!(saved_pane_label(&open_label, Some("prod-web")), "prod-web");
+        assert_eq!(saved_pane_label("prod-web", None), "prod-web");
     }
 
     #[test]

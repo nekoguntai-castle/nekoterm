@@ -56,13 +56,17 @@ pub enum RestoredPaneKind {
         #[serde(default)]
         label: String,
     },
-    /// A container shell, discovered host or listed shell: nothing a file can start again, so
-    /// it comes back as a placeholder that names it.
+    /// A container shell, discovered host or listed shell, as structured names and ids. It comes
+    /// back as a placeholder whose Reconnect rebuilds it through the usual validators.
     Target {
         target: RestoreTarget,
         #[serde(default)]
         label: String,
     },
+    /// A pane type this build does not know (a file from a newer build): that pane is left out
+    /// instead of the whole file being ignored.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -170,6 +174,7 @@ fn clean_pane_kind(kind: RestoredPaneKind) -> Option<RestoredPaneKind> {
                 label: text::title(&label, TITLE_MAX),
             })
         }
+        RestoredPaneKind::Unknown => None,
         RestoredPaneKind::Quick { text: q, label } => {
             let text = clean_quick_text(&q)?;
             Some(RestoredPaneKind::Quick {
@@ -264,6 +269,7 @@ fn first_kept_pane_title(node: &RestoredNode) -> String {
                     label.clone()
                 }
             }
+            RestoredPaneKind::Unknown => "Local".to_string(),
             RestoredPaneKind::Quick { label, text } => {
                 if !label.trim().is_empty() {
                     label.clone()
@@ -341,6 +347,12 @@ pub fn capture_tab(
                             label: text::title(&rec.title, TITLE_MAX),
                         })
                     }),
+                    TabKind::Target { target } => {
+                        Some(RestoredNode::Leaf(RestoredPaneKind::Target {
+                            target,
+                            label: text::title(&rec.title, TITLE_MAX),
+                        }))
+                    }
                     TabKind::Quick { text: q } => clean_quick_text(&q).map(|text| {
                         RestoredNode::Leaf(RestoredPaneKind::Quick {
                             text,
@@ -1091,6 +1103,16 @@ mod tests {
         let snap = parse(old).expect("old file parses");
         assert_eq!(snap.tabs.len(), 3);
         assert_eq!(snap.active, 1);
+    }
+
+    #[test]
+    fn a_pane_type_from_a_newer_build_is_left_out_not_the_whole_file() {
+        let newer = br#"{"format":1,"active":0,"tabs":[
+            {"title":"a","tree":{"node":"leaf","type":"local","cwd":"/tmp"}},
+            {"title":"b","tree":{"node":"leaf","type":"hologram","what":1}}]}"#;
+        let snap = parse(newer).expect("the file still loads");
+        assert_eq!(snap.tabs.len(), 1);
+        assert_eq!(snap.tabs[0].title, "a");
     }
 
     #[test]
