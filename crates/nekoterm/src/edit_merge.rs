@@ -455,6 +455,11 @@ impl<T> Serial<T> {
     pub fn forget_waiting(&mut self, drop: impl Fn(&T) -> bool) {
         self.waiting.retain(|j| !drop(j));
     }
+
+    /// The job asked last that has not started yet.
+    pub fn last_waiting(&self) -> Option<&T> {
+        self.waiting.back()
+    }
 }
 
 #[cfg(test)]
