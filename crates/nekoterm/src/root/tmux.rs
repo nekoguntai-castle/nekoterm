@@ -658,6 +658,19 @@ impl Root {
         )
     }
 
+    /// Whether the tab shown now belongs to the session of `gateway_id`: the tab of its gateway
+    /// pane (its Overview) or a tab that is one of its windows.
+    fn shown_tab_is_of_session(&self, gateway_id: PaneId) -> bool {
+        let Some(shown) = self.ws.tabs.get(self.ws.active) else {
+            return false;
+        };
+        self.ws.tab_index_of(gateway_id) == Some(self.ws.active)
+            || self
+                .tmux_virtual_tabs
+                .get(&shown.id)
+                .is_some_and(|&(g, _)| g == gateway_id)
+    }
+
     /// True if `pane_id` is a virtual pane mirrored from a `tmux -CC` gateway.
     pub(super) fn is_tmux_pane(&self, pane_id: PaneId) -> bool {
         self.tmux_virtual_panes.contains_key(&pane_id)
@@ -1695,12 +1708,16 @@ impl Root {
             .is_some_and(|i| i == self.ws.active);
 
         let was_new_tab = self.ws.tab_index_by_id(tab_id).is_none();
+        // A window another client made is current in tmux, but the tab shown here is the person's:
+        // it moves only inside this session (its gateway tab, or one of its windows), never off a
+        // plain tab or another session where keys are being typed.
+        let shown_in_session = self.shown_tab_is_of_session(gateway_id);
         if was_new_tab {
             if let Some(idx) = self
                 .ws
                 .push_layout_tab(tab_id, clean_name, None, layout, new_states)
             {
-                if active {
+                if active && shown_in_session {
                     self.select(idx, window, cx);
                 }
             } else {

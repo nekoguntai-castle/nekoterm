@@ -867,3 +867,116 @@ fn renaming_the_attached_session_repaints_and_changes_the_row_title(cx: &mut Tes
         "the rename asked for a repaint"
     );
 }
+
+/// What tmux 3.5a sends for `new-window` from another client: `%window-add @n` alone, no
+/// `%layout-change`. The window gets its tab from the reply to the `list-windows` the gateway
+/// writes then; `active` is whether tmux lists it as the current window. The replies of the
+/// commands queued before that list (if any) are answered first, empty, as tmux does in order.
+pub(super) fn add_tmux_window_listed(
+    r: &mut Root,
+    gw: &Gateway,
+    n: u64,
+    active: bool,
+    window: &mut Window,
+    cx: &mut Context<Root>,
+) {
+    let before = gw.count("list-windows");
+    feed(r, gw, &format!("%window-add @{n}\n"), window, cx);
+    assert_eq!(
+        gw.count("list-windows"),
+        before + 1,
+        "the gateway asked for the window list"
+    );
+    let pending = r.tmux_gateways[&gw.id]
+        .controller
+        .pending_commands_for_test();
+    assert!(pending >= 1);
+    let mut reply = String::new();
+    for k in 0..pending - 1 {
+        reply.push_str(&format!("%begin 9 {k} 1\n%end 9 {k} 1\n"));
+    }
+    let lay = layout(&format!("80x24,0,0,{n}"));
+    let first_lay = layout("80x24,0,0,1");
+    reply.push_str(&format!(
+        "%begin 9 99 1\n@1 {} 0 {first_lay} one\n@{n} {} {} {lay} new\n%end 9 99 1\n",
+        u8::from(!active),
+        u8::from(active),
+        n - 1
+    ));
+    feed(r, gw, &reply, window, cx);
+}
+
+#[gpui::test]
+fn a_window_made_by_another_client_gets_its_tab_from_the_refresh_reply(cx: &mut TestAppContext) {
+    let (root, cx) = test_root(cx);
+    root.update_in(cx, |r, window, cx| {
+        let g = add_gateway_tab(r, "g", window, cx);
+        attach(r, &g, window, cx);
+        add_tmux_window_listed(r, &g, 2, true, window, cx);
+        let s = &r.tmux_sessions(&[])[0];
+        assert_eq!(s.windows.len(), 2, "the new window is in the session");
+        let rows = r.tmux_rows();
+        assert_eq!(rows.main[0].session.as_ref().map(|b| b.windows), Some(2));
+        let tab = s.windows[1].tab_id;
+        let idx = r.ws.tab_index_by_id(tab).expect("tab");
+        let grid_of = |r: &Root, tab_idx: usize, cx: &gpui::App| {
+            let pane = r.ws.tabs[tab_idx].active;
+            r.ws.pane(pane)
+                .and_then(|p| p.view.terminal(cx))
+                .and_then(|t| t.read(cx).grid_size())
+                .expect("grid")
+        };
+        // Sized for the area under the second row, like the first window's pane.
+        let first = r.ws.tab_index_by_id(s.windows[0].tab_id).expect("first");
+        assert_eq!(grid_of(r, idx, cx), grid_of(r, first, cx));
+    });
+}
+
+#[gpui::test]
+fn a_window_made_by_another_client_does_not_take_the_view_from_a_plain_tab(
+    cx: &mut TestAppContext,
+) {
+    let (root, cx) = test_root(cx);
+    root.update_in(cx, |r, window, cx| {
+        let g = add_gateway_tab(r, "g", window, cx);
+        attach(r, &g, window, cx);
+        let (_, p) = add_plain_tab(r, "p", window, cx);
+        assert_eq!(active_id(r), p);
+        add_tmux_window_listed(r, &g, 2, true, window, cx);
+        assert_eq!(active_id(r), p, "the person's tab stays shown");
+        let rows = r.tmux_rows();
+        let badge = rows.main.iter().find_map(|e| e.session.as_ref());
+        assert_eq!(badge.map(|b| b.windows), Some(2), "the window has its tab");
+    });
+}
+
+#[gpui::test]
+fn a_window_made_by_another_client_takes_the_view_only_inside_its_own_session(
+    cx: &mut TestAppContext,
+) {
+    let (root, cx) = test_root(cx);
+    root.update_in(cx, |r, window, cx| {
+        let g1 = add_gateway_tab(r, "g1", window, cx);
+        attach(r, &g1, window, cx);
+        let g2 = add_gateway_tab(r, "g2", window, cx);
+        attach_named(r, &g2, "build", window, cx);
+        // Another session's window shown: no switch.
+        let w_other = first_window_of(r, g2.tab_id);
+        r.select_tmux_tab(w_other, window, cx);
+        add_tmux_window_listed(r, &g1, 2, true, window, cx);
+        assert_eq!(active_id(r), w_other);
+        // The session's Overview shown: the new window is shown.
+        r.select(r.ws.tab_index_by_id(g1.tab_id).expect("g1"), window, cx);
+        add_tmux_window_listed(r, &g1, 3, true, window, cx);
+        let s = r.tmux_sessions(&[]);
+        let s1 = s.iter().find(|s| s.gateway_tab == g1.tab_id).expect("s1");
+        assert_eq!(s1.windows.len(), 3);
+        assert_eq!(active_id(r), s1.windows[2].tab_id);
+        // One of the session's windows shown: the next new window is shown too.
+        r.select_tmux_tab(s1.windows[0].tab_id, window, cx);
+        add_tmux_window_listed(r, &g1, 4, true, window, cx);
+        let s = r.tmux_sessions(&[]);
+        let s1 = s.iter().find(|s| s.gateway_tab == g1.tab_id).expect("s1");
+        assert_eq!(active_id(r), s1.windows[3].tab_id);
+    });
+}

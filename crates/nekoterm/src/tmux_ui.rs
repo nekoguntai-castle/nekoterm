@@ -996,6 +996,12 @@ impl TmuxController {
         self.client.state().active_window.or(self.listed_active)
     }
 
+    /// How many commands wait for tmux's reply (tests answer them the way tmux does).
+    #[cfg(test)]
+    pub fn pending_commands_for_test(&self) -> usize {
+        self.client.pending_command_count()
+    }
+
     /// The id of the attached session, once tmux has said it.
     pub fn session_id(&self) -> Option<TmuxSessionId> {
         self.client.state().session.as_ref().map(|(id, _)| *id)
