@@ -67,7 +67,9 @@ mod ctx_menu;
 mod layouts;
 mod left;
 mod look;
+mod opened_from;
 pub use look::WindowStatus;
+use opened_from::OpenedFrom;
 mod quick;
 mod strip;
 mod tab_menu;
@@ -383,8 +385,9 @@ pub(crate) struct PaneState {
     title: String,
     /// The title the program or server set (OSC 0 and 2), sanitised: secondary text in the tab's tooltip.
     osc: String,
-    /// The bookmark this session was opened from (reconnect reloads it).
-    bookmark_id: Option<String>,
+    /// The bookmark this session was opened from (reconnect reloads it). Read only through
+    /// `live_bookmark_id`: an edited tab is no longer its bookmark (`opened_from`).
+    opened_from: OpenedFrom,
     /// The fingerprint of the resolved bookmark this tab was opened (or last connected) with; a
     /// reconnect whose bookmark now differs asks first. `None` for tabs without a bookmark.
     fingerprint: Option<String>,
@@ -448,9 +451,9 @@ impl PaneState {
 
     /// The bookmark a reconnect, a tint or a saved layout may use for this pane: the one it was
     /// opened from, unless "Edit and retry" retargeted it (an edited tab no longer is that host).
-    /// The view owns the edited flag, so ask it rather than trusting the copy in `bookmark_id`.
+    /// The view owns the edited flag, so ask it; the stored id cannot be read any other way.
     fn live_bookmark_id(&self, cx: &gpui::App) -> Option<&str> {
-        live_bookmark(self.bookmark_id.as_deref(), self.is_edited(cx))
+        self.opened_from.live(self.is_edited(cx))
     }
 
     /// The quick-connect text this pane was opened from, unless "Edit and retry" retargeted it.
@@ -472,7 +475,7 @@ impl PaneState {
             files,
             private: self.private,
             edited: self.is_edited(cx),
-            bookmark_id: self.bookmark_id.as_deref(),
+            bookmark_id: self.live_bookmark_id(cx),
             quick_text: self.quick_text.as_deref(),
         }
     }
@@ -2857,7 +2860,7 @@ impl Root {
             view: pane,
             title: title.clone(),
             osc: String::new(),
-            bookmark_id: None,
+            opened_from: OpenedFrom::new(None),
             fingerprint: None,
             layers: Layers::default(),
             log: LogMeta::default(),
@@ -3484,7 +3487,8 @@ impl Root {
                 out.extend(record_for(&LivePane {
                     private: ps.private,
                     files,
-                    plain_local: matches!(ps.view, Pane::Local(_)) && ps.bookmark_id.is_none(),
+                    plain_local: matches!(ps.view, Pane::Local(_))
+                        && ps.live_bookmark_id(cx).is_none(),
                     bookmark_id: ps.live_bookmark_id(cx),
                     quick_text: ps.live_quick_text(cx),
                     // Never the live terminal title: a program sets that, and it can hold a
@@ -3519,7 +3523,10 @@ impl Root {
         let reads: Vec<(PaneId, Option<String>)> = work
             .iter()
             .filter(|(_, r)| *r == Redo::ReadBookmarkThenResolve)
-            .map(|(id, _)| (*id, self.pane_any(*id).and_then(|p| p.bookmark_id.clone())))
+            .map(|(id, _)| {
+                let live = self.pane_any(*id).and_then(|p| p.live_bookmark_id(cx));
+                (*id, live.map(str::to_string))
+            })
             .collect();
         if reads.is_empty() {
             self.apply_to_pane_ids(&ids, window, cx);
@@ -4301,7 +4308,7 @@ impl Root {
             view,
             title: title.clone(),
             osc: String::new(),
-            bookmark_id,
+            opened_from: OpenedFrom::new(bookmark_id),
             fingerprint: None,
             layers,
             log,
@@ -4332,7 +4339,7 @@ impl Root {
                 id,
                 state.view,
                 state.title,
-                state.bookmark_id,
+                state.opened_from,
                 state.layers,
                 state.log,
                 sub,
@@ -4685,7 +4692,7 @@ impl Root {
             view: pane,
             title: title.clone(),
             osc: String::new(),
-            bookmark_id,
+            opened_from: OpenedFrom::new(bookmark_id),
             fingerprint: None,
             layers: ov,
             log: meta,
@@ -4876,7 +4883,7 @@ impl Root {
             view: pane,
             title: label.clone(),
             osc: String::new(),
-            bookmark_id,
+            opened_from: OpenedFrom::new(bookmark_id),
             fingerprint: None,
             layers: ov,
             log: meta,
@@ -4987,7 +4994,7 @@ impl Root {
             view: pane,
             title: title.clone(),
             osc: String::new(),
-            bookmark_id,
+            opened_from: OpenedFrom::new(bookmark_id),
             fingerprint: None,
             layers: ov,
             log: meta,
@@ -5090,7 +5097,7 @@ impl Root {
             view: pane,
             title: title.clone(),
             osc: String::new(),
-            bookmark_id,
+            opened_from: OpenedFrom::new(bookmark_id),
             fingerprint: None,
             layers: ov,
             log: meta,
@@ -13568,7 +13575,7 @@ impl Root {
         // Kept so that an update restart can offer to open it again (never for a Private one).
         if !private
             && let Some(p) = self.ws.pane_mut(new)
-            && p.bookmark_id.is_none()
+            && p.live_bookmark_id(cx).is_none()
         {
             p.quick_text = Some(text.trim().to_string());
         }
@@ -13704,7 +13711,7 @@ impl Root {
                         };
                         let layers = Layers::of(&b);
                         let dest = nekoterm_store::Destination::of_session(&b.session);
-                        ps.bookmark_id = Some(b.id.clone());
+                        ps.opened_from.adopt(b.id.clone());
                         ps.quick_text = None;
                         ps.layers = layers.clone();
                         ps.fingerprint = Some(fp.clone());
@@ -13757,7 +13764,7 @@ impl Root {
                                 {
                                     let d = &mut root.docks[di];
                                     d.host = new_host;
-                                    d.state.bookmark_id = Some(b.id.clone());
+                                    d.state.opened_from.adopt(b.id.clone());
                                     d.state.layers = layers;
                                     d.state.fingerprint = Some(fp);
                                     let dock_id = d.id;
@@ -14225,12 +14232,12 @@ impl Root {
                     Dest::ActiveIfDead => match self.ws.active_pane() {
                         Some((
                             id,
-                            PaneState {
-                                view: Pane::Ssh(v),
-                                bookmark_id: Some(b),
-                                ..
+                            ps @ PaneState {
+                                view: Pane::Ssh(v), ..
                             },
-                        )) if *b == bookmark.id && v.read(cx).is_failed_or_ended() => {
+                        )) if ps.live_bookmark_id(cx) == Some(bookmark.id.as_str())
+                            && v.read(cx).is_failed_or_ended() =>
+                        {
                             Some((id, v.clone()))
                         }
                         _ => None,
@@ -14306,12 +14313,12 @@ impl Root {
                     Dest::ActiveIfDead => match self.ws.active_pane() {
                         Some((
                             id,
-                            PaneState {
+                            ps @ PaneState {
                                 view: Pane::Stream(v),
-                                bookmark_id: Some(b),
                                 ..
                             },
-                        )) if plan.bookmark_id.as_deref() == Some(b.as_str())
+                        )) if plan.bookmark_id.is_some()
+                            && ps.live_bookmark_id(cx) == plan.bookmark_id.as_deref()
                             && v.read(cx).is_ended() =>
                         {
                             Some((id, v.clone()))
@@ -14370,12 +14377,12 @@ impl Root {
                     Dest::ActiveIfDead => match self.ws.active_pane() {
                         Some((
                             id,
-                            PaneState {
+                            ps @ PaneState {
                                 view: Pane::RemoteDesktop(v),
-                                bookmark_id: Some(b),
                                 ..
                             },
-                        )) if plan.bookmark_id.as_deref() == Some(b.as_str())
+                        )) if plan.bookmark_id.is_some()
+                            && ps.live_bookmark_id(cx) == plan.bookmark_id.as_deref()
                             && v.read(cx).is_ended() =>
                         {
                             Some((id, v.clone()))
@@ -19251,7 +19258,7 @@ mod tests {
                         view: Pane::Ssh(dock_ssh.clone()),
                         title: "dock".into(),
                         osc: String::new(),
-                        bookmark_id: None,
+                        opened_from: OpenedFrom::new(None),
                         quick_text: None,
                         private: false,
                         layers: Layers::default(),
@@ -19438,7 +19445,7 @@ mod tests {
                     view: Pane::Local(term),
                     title: "local".into(),
                     osc: String::new(),
-                    bookmark_id: None,
+                    opened_from: OpenedFrom::new(None),
                     fingerprint: None,
                     layers: Default::default(),
                     log: Default::default(),
@@ -21062,7 +21069,7 @@ mod gpui_tests {
                         view: Pane::Ssh(dock_ssh.clone()),
                         title: "web.example".into(),
                         osc: String::new(),
-                        bookmark_id: None,
+                        opened_from: OpenedFrom::new(None),
                         fingerprint: None,
                         layers: Layers::default(),
                         log: LogMeta::default(),
@@ -23557,7 +23564,7 @@ mod gpui_tests {
                         view: Pane::Ssh(ssh.clone()),
                         title: "dock-host".into(),
                         osc: String::new(),
-                        bookmark_id: None,
+                        opened_from: OpenedFrom::new(None),
                         fingerprint: None,
                         layers: Layers::default(),
                         log: LogMeta::default(),
@@ -23804,7 +23811,7 @@ mod inband_root_tests {
                 view: Pane::Local(tv),
                 title: "t".into(),
                 osc: String::new(),
-                bookmark_id: None,
+                opened_from: OpenedFrom::new(None),
                 fingerprint: None,
                 layers: Layers::default(),
                 log: LogMeta::default(),

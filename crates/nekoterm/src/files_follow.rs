@@ -164,8 +164,10 @@ impl<P: Eq + std::hash::Hash, C: PartialEq + Clone> Homes<P, C> {
             return true;
         };
         match self.by_pane.get(&pane) {
-            Some(home) => home.host.eq_ignore_ascii_case(h),
-            None => {
+            // A home learned on another connection is not this pane's server any more: the key
+            // changed, so the pane learns again (no reset call to remember on retarget).
+            Some(home) if home.conn == *conn => home.host.eq_ignore_ascii_case(h),
+            _ => {
                 self.by_pane.insert(
                     pane,
                     Home {
