@@ -143,6 +143,10 @@ impl Prompter for TestPrompter {
                 hop.describe()
             ),
             Progress::SecurityKeyDone { .. } => "Security key touch finished".to_string(),
+            Progress::SecurityKeyQueued { hop } => format!(
+                "Waiting for another connection's security-key touch ({})",
+                hop.describe()
+            ),
             Progress::Connected => "Authenticated".to_string(),
         };
         self.note(|n| n.steps.push(line));

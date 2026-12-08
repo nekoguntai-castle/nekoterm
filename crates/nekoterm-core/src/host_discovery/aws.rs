@@ -6,7 +6,7 @@
 use super::{
     AWS_TIMEOUT, DiscoveredHost, DiscoveryConfig, HostConnect, HostSource, MAX_ITEMS,
     MAX_TAGS_PER_HOST, RunOutcome, SourceStatus, run_bounded_cmd, sanitize_text, sort_hosts,
-    validate_aws_instance_id, validate_aws_name, validate_host_or_ip,
+    validate_aws_cli_value, validate_aws_instance_id, validate_host_or_ip,
 };
 use serde::Deserialize;
 
@@ -85,24 +85,105 @@ pub fn normalize_aws_options(
 ) -> Result<(Option<String>, Option<String>), String> {
     let profile = match profile.map(str::trim).filter(|s| !s.is_empty()) {
         None => None,
-        Some(p) if validate_aws_name(p) => Some(p.to_string()),
+        Some(p) if validate_aws_cli_value(p) => Some(p.to_string()),
         Some(_) => {
             return Err(
-                "invalid AWS profile name (use letters, digits, `.`, `_`, `-`; no leading `-`)"
+                "invalid AWS profile name (no spaces or control characters, no leading `-`, at most 128 characters)"
                     .into(),
             );
         }
     };
     let region = match region.map(str::trim).filter(|s| !s.is_empty()) {
         None => None,
-        Some(r) if validate_aws_name(r) => Some(r.to_string()),
+        Some(r) if validate_aws_cli_value(r) => Some(r.to_string()),
         Some(_) => {
             return Err(
-                "invalid AWS region (use letters, digits, `.`, `_`, `-`; no leading `-`)".into(),
+                "invalid AWS region (no spaces or control characters, no leading `-`, at most 128 characters)"
+                    .into(),
             );
         }
     };
     Ok((profile, region))
+}
+
+/// The AWS profile and region one discovery refresh lists with, resolved once per refresh.
+///
+/// An empty setting falls back to the launch environment (`AWS_PROFILE`, then
+/// `AWS_DEFAULT_PROFILE`; `AWS_REGION`, then `AWS_DEFAULT_REGION`: the order of the AWS CLI v2
+/// config chain; an empty variable is skipped here), but the value found is then
+/// passed explicitly as `--profile` / `--region` to the listing and to every `ssm start-session`
+/// built from it, so a host is connected (or saved) with exactly the context it was listed with,
+/// whatever the environment is later. `None` means the CLI's own default (the `default` profile,
+/// the region from the AWS config).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AwsContext {
+    pub profile: Option<String>,
+    pub region: Option<String>,
+}
+
+impl AwsContext {
+    /// `--profile` / `--region` arguments for this context.
+    pub fn cli_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if let Some(p) = &self.profile {
+            args.push("--profile".into());
+            args.push(p.clone());
+        }
+        if let Some(r) = &self.region {
+            args.push("--region".into());
+            args.push(r.clone());
+        }
+        args
+    }
+}
+
+/// Resolve the [`AwsContext`] for one refresh: the setting when given, else the environment
+/// variable the AWS CLI would read (`env` is `std::env::var` in the app, a map in tests). A bad
+/// environment value is refused with the variable's name, never passed on.
+pub fn resolve_aws_context(
+    profile_setting: Option<&str>,
+    region_setting: Option<&str>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<AwsContext, String> {
+    let from_env = |keys: [&str; 2], what: &str| -> Result<Option<String>, String> {
+        let Some((key, value)) = keys.iter().find_map(|k| {
+            env(k)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .map(|v| (*k, v))
+        }) else {
+            return Ok(None);
+        };
+        if validate_aws_cli_value(&value) {
+            Ok(Some(value))
+        } else {
+            Err(format!("{key} from the environment is not a valid {what}"))
+        }
+    };
+    let set = |s: Option<&str>| {
+        s.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let profile = match set(profile_setting) {
+        Some(p) => Some(p),
+        None => from_env(["AWS_PROFILE", "AWS_DEFAULT_PROFILE"], "profile name")?,
+    };
+    let region = match set(region_setting) {
+        Some(r) => Some(r),
+        None => from_env(["AWS_REGION", "AWS_DEFAULT_REGION"], "region")?,
+    };
+    let (profile, region) = normalize_aws_options(profile.as_deref(), region.as_deref())?;
+    Ok(AwsContext { profile, region })
+}
+
+/// [`resolve_aws_context`] for `config`, reading the process environment.
+pub fn aws_context_for(config: &DiscoveryConfig) -> Result<AwsContext, String> {
+    resolve_aws_context(
+        config.aws_profile.as_deref(),
+        config.aws_region.as_deref(),
+        |k| std::env::var(k).ok(),
+    )
 }
 
 /// Build validated `aws ssm start-session` arguments without shell interpolation.
@@ -336,13 +417,15 @@ pub fn discover_ec2(config: &DiscoveryConfig) -> (SourceStatus, Vec<DiscoveredHo
     if !config.aws_ec2 {
         return (SourceStatus::Disabled, Vec::new());
     }
-    let (profile, region) =
-        match normalize_aws_options(config.aws_profile.as_deref(), config.aws_region.as_deref()) {
-            Ok(pair) => pair,
-            Err(msg) => return (SourceStatus::Error(msg), Vec::new()),
-        };
+    match aws_context_for(config) {
+        Ok(ctx) => discover_ec2_in(&ctx),
+        Err(msg) => (SourceStatus::Error(msg), Vec::new()),
+    }
+}
 
-    let mut owned_args: Vec<String> = vec![
+/// `aws ec2 describe-instances` arguments for one listing in `ctx`.
+pub fn ec2_list_args(ctx: &AwsContext) -> Vec<String> {
+    let mut args: Vec<String> = vec![
         "ec2".into(),
         "describe-instances".into(),
         "--filters".into(),
@@ -350,14 +433,25 @@ pub fn discover_ec2(config: &DiscoveryConfig) -> (SourceStatus, Vec<DiscoveredHo
         "--output".into(),
         "json".into(),
     ];
-    if let Some(p) = profile {
-        owned_args.push("--profile".into());
-        owned_args.push(p);
-    }
-    if let Some(r) = region {
-        owned_args.push("--region".into());
-        owned_args.push(r);
-    }
+    args.extend(ctx.cli_args());
+    args
+}
+
+/// `aws ssm describe-instance-information` arguments for one listing in `ctx`.
+pub fn ssm_list_args(ctx: &AwsContext) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "ssm".into(),
+        "describe-instance-information".into(),
+        "--output".into(),
+        "json".into(),
+    ];
+    args.extend(ctx.cli_args());
+    args
+}
+
+/// List EC2 instances in an already resolved context.
+pub(crate) fn discover_ec2_in(ctx: &AwsContext) -> (SourceStatus, Vec<DiscoveredHost>) {
+    let owned_args = ec2_list_args(ctx);
     let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
 
     match run_bounded_cmd("aws", &arg_refs, AWS_TIMEOUT) {
@@ -381,32 +475,22 @@ pub fn discover_ssm(config: &DiscoveryConfig) -> (SourceStatus, Vec<DiscoveredHo
     if !config.aws_ssm {
         return (SourceStatus::Disabled, Vec::new());
     }
-    let (profile, region) =
-        match normalize_aws_options(config.aws_profile.as_deref(), config.aws_region.as_deref()) {
-            Ok(pair) => pair,
-            Err(msg) => return (SourceStatus::Error(msg), Vec::new()),
-        };
+    match aws_context_for(config) {
+        Ok(ctx) => discover_ssm_in(&ctx),
+        Err(msg) => (SourceStatus::Error(msg), Vec::new()),
+    }
+}
 
-    let mut owned_args: Vec<String> = vec![
-        "ssm".into(),
-        "describe-instance-information".into(),
-        "--output".into(),
-        "json".into(),
-    ];
-    if let Some(ref p) = profile {
-        owned_args.push("--profile".into());
-        owned_args.push(p.clone());
-    }
-    if let Some(ref r) = region {
-        owned_args.push("--region".into());
-        owned_args.push(r.clone());
-    }
+/// List SSM managed instances in an already resolved context; each host's `start-session`
+/// carries the same context.
+pub(crate) fn discover_ssm_in(ctx: &AwsContext) -> (SourceStatus, Vec<DiscoveredHost>) {
+    let owned_args = ssm_list_args(ctx);
     let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
 
     match run_bounded_cmd("aws", &arg_refs, AWS_TIMEOUT) {
         RunOutcome::Ok(bytes) => {
             let text = String::from_utf8_lossy(&bytes);
-            match parse_ssm_instances(&text, profile.as_deref(), region.as_deref()) {
+            match parse_ssm_instances(&text, ctx.profile.as_deref(), ctx.region.as_deref()) {
                 Ok(hosts) => (SourceStatus::Ok, hosts),
                 Err(msg) => (SourceStatus::Error(msg), Vec::new()),
             }
@@ -454,7 +538,7 @@ mod tests {
             aws_ec2: true,
             aws_ssm: false,
             aws_profile: Some("prod".into()),
-            aws_region: Some("us-east-1;id".into()),
+            aws_region: Some("us east-1".into()),
             ..Default::default()
         };
         let (st, _) = discover_ec2(&bad_region);
@@ -576,6 +660,125 @@ mod tests {
                 ],
             }
         );
+    }
+
+    fn env_of(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        move |k| {
+            pairs
+                .iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| v.to_string())
+        }
+    }
+
+    #[test]
+    fn empty_settings_pin_the_launch_environment_into_listing_and_connect() {
+        // The settings are empty, so the listing used to rely on the environment implicitly and
+        // the start-session (or a bookmark saved from it) carried no profile: run later under a
+        // different environment it would reach another account.
+        let env = env_of(&[
+            ("AWS_PROFILE", "team-a"),
+            ("AWS_DEFAULT_REGION", "eu-west-1"),
+        ]);
+        let ctx = resolve_aws_context(None, Some("  "), &env).unwrap();
+        assert_eq!(ctx.profile.as_deref(), Some("team-a"));
+        assert_eq!(ctx.region.as_deref(), Some("eu-west-1"));
+
+        let listing = ssm_list_args(&ctx);
+        assert!(listing.ends_with(&[
+            "--profile".to_string(),
+            "team-a".into(),
+            "--region".into(),
+            "eu-west-1".into()
+        ]));
+        assert!(ec2_list_args(&ctx).ends_with(&ctx.cli_args()));
+
+        let json = r#"{"InstanceInformationList":[{"InstanceId":"mi-0123456789abcdef","PingStatus":"Online"}]}"#;
+        let hosts =
+            parse_ssm_instances(json, ctx.profile.as_deref(), ctx.region.as_deref()).unwrap();
+        let HostConnect::LocalPty { args, .. } = &hosts[0].connect else {
+            panic!("ssm host connects through a local pty");
+        };
+        assert!(
+            args.ends_with(&ctx.cli_args()),
+            "start-session uses the listing's context"
+        );
+    }
+
+    #[test]
+    fn settings_win_over_the_environment_and_bad_env_values_are_refused() {
+        let env = env_of(&[("AWS_PROFILE", "team-a"), ("AWS_REGION", "eu-west-1")]);
+        let ctx = resolve_aws_context(Some("ops"), Some("us-west-2"), &env).unwrap();
+        assert_eq!(
+            ctx,
+            AwsContext {
+                profile: Some("ops".into()),
+                region: Some("us-west-2".into()),
+            }
+        );
+        // Nothing set anywhere: the CLI's own default, and no arguments.
+        let none = resolve_aws_context(None, None, env_of(&[])).unwrap();
+        assert_eq!(none, AwsContext::default());
+        assert!(none.cli_args().is_empty());
+        // An environment value that is not a valid name is refused, not passed on.
+        let bad = resolve_aws_context(None, None, env_of(&[("AWS_PROFILE", "-x")]));
+        assert!(matches!(bad, Err(ref m) if m.contains("profile")));
+    }
+
+    #[test]
+    fn env_profile_names_the_cli_accepts_reach_listing_and_connect() {
+        // SSO and role profiles are often named like this; no shell is involved, so they pass.
+        let long = "p".repeat(100);
+        for profile in ["user@corp", "team/admin", "acct:ro", long.as_str()] {
+            let env = move |k: &str| (k == "AWS_PROFILE").then(|| profile.to_string());
+            let ctx = resolve_aws_context(None, None, env).expect("accepted");
+            assert_eq!(ctx.profile.as_deref(), Some(profile));
+            let args = build_ssm_start_session_args(
+                "mi-0123456789abcdef",
+                ctx.profile.as_deref(),
+                ctx.region.as_deref(),
+            )
+            .expect("start-session args");
+            let connect = HostConnect::LocalPty {
+                program: "aws".into(),
+                args,
+            };
+            assert!(super::super::local_spawn_spec(&connect, 80, 24).is_ok());
+        }
+        let too_long = "p".repeat(129);
+        let env = move |k: &str| (k == "AWS_PROFILE").then(|| too_long.clone());
+        assert!(resolve_aws_context(None, None, env).is_err());
+    }
+
+    #[test]
+    fn a_bad_environment_value_is_named_in_the_error() {
+        let err = resolve_aws_context(None, None, env_of(&[("AWS_PROFILE", "bad name")]))
+            .expect_err("whitespace refused");
+        assert_eq!(
+            err,
+            "AWS_PROFILE from the environment is not a valid profile name"
+        );
+        let err = resolve_aws_context(None, None, env_of(&[("AWS_DEFAULT_REGION", "-x")]))
+            .expect_err("leading dash refused");
+        assert_eq!(
+            err,
+            "AWS_DEFAULT_REGION from the environment is not a valid region"
+        );
+    }
+
+    #[test]
+    fn aws_profile_and_aws_region_win_over_the_default_variables() {
+        // Same order as the AWS CLI v2 config chain (AWS_PROFILE, then AWS_DEFAULT_PROFILE;
+        // AWS_REGION, then AWS_DEFAULT_REGION).
+        let env = env_of(&[
+            ("AWS_DEFAULT_PROFILE", "older"),
+            ("AWS_PROFILE", "newer"),
+            ("AWS_DEFAULT_REGION", "us-east-1"),
+            ("AWS_REGION", "eu-west-1"),
+        ]);
+        let ctx = resolve_aws_context(None, None, env).unwrap();
+        assert_eq!(ctx.profile.as_deref(), Some("newer"));
+        assert_eq!(ctx.region.as_deref(), Some("eu-west-1"));
     }
 
     #[test]

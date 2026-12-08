@@ -1,7 +1,8 @@
 //! Auto must never split a profile's passwords between the vault and the keychain: once a vault
 //! exists (or is written to) it is the backend, whatever a later probe finds. Kept apart from
 //! `keychain_activation.rs` because the `keyring` crate fixes its bus connection per process, and
-//! these cases must not share one with the tests that really use the fake keyring.
+//! these cases must not share one with the tests that really use the fake keyring. For the same
+//! reason each case here runs in a process of its own on its own bus (`bus::in_own_process`).
 
 #![cfg(target_os = "linux")]
 
@@ -39,10 +40,12 @@ fn temp_db(tag: &str) -> std::path::PathBuf {
 #[test]
 fn a_keyring_that_wakes_up_later_does_not_take_over_from_a_vault_with_passwords_next_start() {
     let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(fake) = bus::Fake::start_activatable(3.0) else {
+    if !bus::in_own_process(
+        "a_keyring_that_wakes_up_later_does_not_take_over_from_a_vault_with_passwords_next_start",
+        || bus::Fake::start_activatable(3.0),
+    ) {
         return;
-    };
-    std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &fake.address);
+    }
     keychain::set_activation_timeout_for_tests(Duration::from_secs(1));
     let db = temp_db("split-next");
     {
@@ -81,10 +84,12 @@ fn a_keyring_that_wakes_up_later_does_not_take_over_from_a_vault_with_passwords_
 #[test]
 fn a_keyring_that_wakes_up_later_does_not_take_over_from_a_vault_with_passwords_same_run() {
     let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(fake) = bus::Fake::start_activatable(3.0) else {
+    if !bus::in_own_process(
+        "a_keyring_that_wakes_up_later_does_not_take_over_from_a_vault_with_passwords_same_run",
+        || bus::Fake::start_activatable(3.0),
+    ) {
         return;
-    };
-    std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &fake.address);
+    }
     keychain::set_activation_timeout_for_tests(Duration::from_secs(1));
     let store = auto_store();
     let h = store.secret_store().unwrap();
@@ -107,10 +112,11 @@ fn a_keyring_that_wakes_up_later_does_not_take_over_from_a_vault_with_passwords_
 #[test]
 fn an_existing_vault_is_chosen_before_any_probe() {
     let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(fake) = bus::Fake::start_activatable(0.2) else {
+    if !bus::in_own_process("an_existing_vault_is_chosen_before_any_probe", || {
+        bus::Fake::start_activatable(0.2)
+    }) {
         return;
-    };
-    std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &fake.address);
+    }
     keychain::set_activation_timeout_for_tests(Duration::from_secs(8));
     let store = Store::open_in_memory().unwrap();
     store
