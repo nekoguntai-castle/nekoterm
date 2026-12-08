@@ -149,6 +149,39 @@ impl Root {
         }
     }
 
+    /// Toast one controller notice (dropped input, failed user command). Text from tmux is already
+    /// sanitised by the controller; `toast` sanitises again.
+    fn show_tmux_notice(&mut self, action: &TmuxUiAction, cx: &mut Context<Self>) {
+        match action {
+            TmuxUiAction::InputDropped { pane, bytes } => self.toast(
+                ToastLevel::Warning,
+                format!(
+                    "tmux dropped {bytes} byte{} of typed input for pane {pane}",
+                    if *bytes == 1 { "" } else { "s" }
+                ),
+                cx,
+            ),
+            TmuxUiAction::CommandFailed { what, message } => self.toast(
+                ToastLevel::Warning,
+                format!("tmux {what} failed: {message}"),
+                cx,
+            ),
+            _ => {}
+        }
+    }
+
+    /// Toast everything the controller of `gateway_id` queued outside `feed_wire_bytes`.
+    fn show_tmux_notices(&mut self, gateway_id: PaneId, cx: &mut Context<Self>) {
+        let notices = self
+            .tmux_gateways
+            .get_mut(&gateway_id)
+            .map(|gw| gw.controller.take_notices())
+            .unwrap_or_default();
+        for n in &notices {
+            self.show_tmux_notice(n, cx);
+        }
+    }
+
     /// Ensure a `TmuxGatewayState` exists for `gateway_id`, spawning its wake pump task once.
     fn ensure_tmux_gateway(
         &mut self,
@@ -193,6 +226,7 @@ impl Root {
                     if !out.is_empty() {
                         root.write_tmux_gateway(gateway_id, &out, cx);
                     }
+                    root.show_tmux_notices(gateway_id, cx);
                 });
                 if ok.is_err() {
                     break;
@@ -398,6 +432,7 @@ impl Root {
                         outbound.extend_from_slice(&gw.controller.kill_pane(tp));
                     }
                 }
+                self.show_tmux_notices(gateway_id, cx);
                 if !outbound.is_empty() {
                     self.write_tmux_gateway(gateway_id, &outbound, cx);
                     return true;
@@ -413,7 +448,12 @@ impl Root {
 
     /// Route `SplitPane` on a virtual tmux pane to tmux (`split-window -h/-v -t %id`) so tmux
     /// replies with `%layout-change` as the single source of truth. Returns `true` if handled.
-    pub(super) fn tmux_split_pane(&mut self, pane_id: PaneId, axis: Axis, cx: &gpui::App) -> bool {
+    pub(super) fn tmux_split_pane(
+        &mut self,
+        pane_id: PaneId,
+        axis: Axis,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(&vp) = self.tmux_virtual_panes.get(&pane_id) else {
             return false;
         };
@@ -429,13 +469,14 @@ impl Root {
         if !outbound.is_empty() {
             self.write_tmux_gateway(vp.gateway, &outbound, cx);
         }
+        self.show_tmux_notices(vp.gateway, cx);
         true
     }
 
     /// Route user-initiated `ClosePane` on a virtual tmux pane to tmux (`kill-pane -t %id`).
     /// Returns `true` if handled via tmux (pane will be removed when `%layout-change` / `%window-close`
     /// arrives).
-    pub(super) fn tmux_kill_pane(&mut self, pane_id: PaneId, cx: &gpui::App) -> bool {
+    pub(super) fn tmux_kill_pane(&mut self, pane_id: PaneId, cx: &mut Context<Self>) -> bool {
         let Some(&vp) = self.tmux_virtual_panes.get(&pane_id) else {
             return false;
         };
@@ -445,6 +486,7 @@ impl Root {
             .filter(|gw| gw.controller.is_active())
             .map(|gw| gw.controller.kill_pane(vp.pane))
             .unwrap_or_default();
+        self.show_tmux_notices(vp.gateway, cx);
         if outbound.is_empty() {
             return false;
         }
@@ -504,6 +546,7 @@ impl Root {
                 if !out.is_empty() {
                     root.write_tmux_gateway(gateway_id, &out, cx);
                 }
+                root.show_tmux_notices(gateway_id, cx);
                 if has_more {
                     root.schedule_tmux_resize_timer(gateway_id, cx);
                 }
@@ -654,6 +697,7 @@ impl Root {
                                             .map(|g| g.controller.select_window(tmux_win))
                                             .unwrap_or_default();
                                         r.write_tmux_gateway(pane_id, &out, cx);
+                                        r.show_tmux_notices(pane_id, cx);
                                     });
                                 })
                                 .flex()
@@ -746,6 +790,7 @@ impl Root {
                                             .map(|g| g.controller.new_window())
                                             .unwrap_or_default();
                                         r.write_tmux_gateway(pane_id, &out, cx);
+                                        r.show_tmux_notices(pane_id, cx);
                                     });
                                 },
                             ))
@@ -897,6 +942,10 @@ impl Root {
                 }
                 TmuxUiAction::Outbound(bytes) => {
                     self.write_tmux_gateway(gateway_id, &bytes, cx);
+                }
+                notice @ (TmuxUiAction::InputDropped { .. }
+                | TmuxUiAction::CommandFailed { .. }) => {
+                    self.show_tmux_notice(&notice, cx);
                 }
             }
         }
