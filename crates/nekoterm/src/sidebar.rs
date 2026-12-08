@@ -437,6 +437,12 @@ pub fn bookmark_matches(b: &BookmarkSummary, protocol: ProtocolFilter, tag: Opti
 
 /// Combine optional text-search bookmark IDs with protocol and tag filters. Returns `None` when
 /// no filter is active so empty groups remain visible.
+/// What the tree's filter is, for telling one filter from another (the search text a result
+/// answers and the other filters).
+pub fn filter_id(query: Option<&str>, protocol: ProtocolFilter, tag: Option<&str>) -> String {
+    format!("{query:?}\u{1f}{protocol:?}\u{1f}{tag:?}")
+}
+
 pub fn combined_filter(
     index: &HashMap<String, NodeInfo>,
     text_hits: Option<&HashSet<String>>,
@@ -600,17 +606,27 @@ pub fn rebuild_rows(
 
 /// The selected key after the rows changed. A row the user chose stays selected while it is
 /// shown and is dropped (not replaced) when it is not. An automatic pick (`auto`: the keyboard
-/// moved from the search box into the list) follows the first row, so a search that answers after
-/// the move still leaves its first result selected.
+/// moved from the search box into the list) follows [`auto_pick_key`], so a search that answers
+/// after the move still leaves its first result selected.
 pub fn selection_after_rebuild(
     rows: &[FlatRow],
     selected: Option<&str>,
     auto: bool,
 ) -> Option<String> {
     if auto {
-        return rows.first().map(|r| r.key.clone());
+        return auto_pick_key(rows);
     }
     restore_selection(rows, selected).map(|i| rows[i].key.clone())
+}
+
+/// The row picked for the user when the keyboard moves into the list: the first bookmark, so
+/// Enter opens it (on a search-forced folder it would collapse the folder); the first row when
+/// no bookmark is shown.
+pub fn auto_pick_key(rows: &[FlatRow]) -> Option<String> {
+    rows.iter()
+        .find(|r| !r.is_group())
+        .or(rows.first())
+        .map(|r| r.key.clone())
 }
 
 /// Index of the previously selected key after rows changed.
@@ -884,7 +900,8 @@ pub struct Sidebar {
     search_gen: u64,
     /// The search whose result is applied (`search_gen` while none is running).
     search_done_gen: u64,
-    search_hits: Option<HashSet<String>>,
+    /// The applied search result: the query it answers and its matches.
+    search_hits: Option<(String, HashSet<String>)>,
     /// The row picked for the user when the keyboard moved from the search box into the list.
     /// While `selected_key` still equals it and a search is running, the pick follows the first
     /// row; the search's result moves it to the first result and makes it an ordinary selection.
@@ -1045,7 +1062,7 @@ impl Sidebar {
         // not what the new query is looking for, so the pick starts over (and follows the
         // first row until the answer).
         if self.selected_key.is_none() || self.selection_is_auto() || self.search_pending() {
-            self.selected_key = self.rows.first().map(|r| r.key.clone());
+            self.selected_key = auto_pick_key(&self.rows);
             self.auto_pick = self.selected_key.clone();
         }
         window.focus(&self.focus);
@@ -1218,11 +1235,18 @@ impl Sidebar {
         let nodes = sort_tree_nodes(&l.nodes, &l.index, self.sort_mode);
         let eff_filter = combined_filter(
             &l.index,
-            self.search_hits.as_ref(),
+            self.search_hits.as_ref().map(|(_, h)| h),
             self.protocol_filter,
             self.tag_filter.as_deref(),
         );
-        let rows = self.expansion.rows(&nodes, eff_filter.as_ref());
+        let id = filter_id(
+            self.search_hits.as_ref().map(|(q, _)| q.as_str()),
+            self.protocol_filter,
+            self.tag_filter.as_deref(),
+        );
+        let rows = self
+            .expansion
+            .rows(&nodes, eff_filter.as_ref().map(|f| (id.as_str(), f)));
         // The automatic pick follows the first row only while a search is replacing the rows it
         // was picked from; once the result is applied (or with no search running: a reload, a
         // sort or filter change) it is an ordinary selection.
@@ -1264,6 +1288,7 @@ impl Sidebar {
             self.enter_after_search = Some(g);
         }
         let q = self.query.clone();
+        let asked = q.clone();
         with_store(
             cx,
             move |svc| svc.store().search_bookmark_ids(&q, Some(SEARCH_LIMIT)),
@@ -1275,7 +1300,7 @@ impl Sidebar {
                 let enter = this.enter_after_search.take() == Some(g);
                 match r {
                     Some(Ok(ids)) => {
-                        this.search_hits = Some(filter_set(&ids));
+                        this.search_hits = Some((asked, filter_set(&ids)));
                         this.rebuild_with(true, cx);
                         // The automatic pick is now the first result; a row the user chose is
                         // still selected only if the results show it.
@@ -1374,12 +1399,15 @@ impl Sidebar {
 
     fn toggle(&mut self, key: &str, open: Option<bool>, cx: &mut Context<Self>) {
         crate::stats::trace("sidebar-toggle");
-        match open {
+        let changed = match open {
             Some(want) => self.expansion.set(key, want),
             None => self.expansion.toggle(key),
-        }
+        };
         self.rebuild(cx);
-        self.save_expanded_later(cx);
+        // Closing a search-forced folder changes nothing saved: no write of this window's copy.
+        if changed {
+            self.save_expanded_later(cx);
+        }
     }
 
     fn toast(&self, cx: &mut Context<Self>, level: ToastLevel, msg: impl Into<String>) {
@@ -1783,8 +1811,9 @@ impl Sidebar {
                         cx,
                         move |svc| svc.store().create_group(&name, p2.as_deref()),
                         move |s, _g, cx| {
-                            if let Some(p) = parent {
-                                s.expansion.set(&p, true);
+                            if let Some(p) = parent
+                                && s.expansion.set(&p, true)
+                            {
                                 s.save_expanded_later(cx);
                             }
                             s.changed(cx);
@@ -2178,8 +2207,9 @@ impl Sidebar {
             None => None,
         };
         let plan = plan_drop(&l.nodes, &dragged, &hint.target, current_parent.as_deref());
-        if let Some(p) = &hint.target.parent {
-            self.expansion.set(p, true);
+        if let Some(p) = &hint.target.parent
+            && self.expansion.set(p, true)
+        {
             self.save_expanded_later(cx);
         }
         self.store_op(
@@ -4095,6 +4125,26 @@ mod tests {
     }
 
     #[test]
+    fn automatic_pick_is_the_first_bookmark_not_a_folder() {
+        let (nodes, _) = build_nodes(sample());
+        let hits = rebuild_rows(
+            &nodes,
+            &HashSet::new(),
+            Some(&filter_set(&["b3".to_string()])),
+        );
+        assert_eq!(keys(&hits), vec!["g1", "g1a", "b3"]);
+        // Enter on the pick opens the bookmark instead of collapsing a search-forced folder.
+        assert_eq!(
+            selection_after_rebuild(&hits, None, true).as_deref(),
+            Some("b3")
+        );
+        assert_eq!(auto_pick_key(&hits).as_deref(), Some("b3"));
+        // Only folders shown: the first row.
+        assert_eq!(auto_pick_key(&hits[..2]).as_deref(), Some("g1"));
+        assert_eq!(auto_pick_key(&[]), None);
+    }
+
+    #[test]
     fn group_labels_are_indented_and_can_exclude_a_subtree() {
         let (nodes, index) = build_nodes(sample());
         let all = group_labels(&nodes, &index, None);
@@ -5648,9 +5698,10 @@ mod gpui_tests {
     }
 
     /// A result inside a folder: the first row after the answer is the folder (shown as the
-    /// result's ancestor), and the result is the row after it.
+    /// result's ancestor), and the result is the row after it. The pick is the result, so Enter
+    /// opens it instead of collapsing the search-forced folder.
     #[gpui::test]
-    fn a_result_inside_a_folder_selects_the_folder_row_first(cx: &mut TestAppContext) {
+    fn a_result_inside_a_folder_picks_the_result_not_the_folder(cx: &mut TestAppContext) {
         let store = nekoterm_store::Store::open_in_memory().unwrap();
         store
             .create_bookmark(nekoterm_store::Bookmark::ssh("alpha", "10.0.0.1", "ops"))
@@ -5669,7 +5720,7 @@ mod gpui_tests {
         sb.read_with(vcx, |s, _| {
             let keys: Vec<&str> = s.rows.iter().map(|r| r.key.as_str()).collect();
             assert_eq!(keys, vec![g.as_str(), beta.as_str()]);
-            assert_eq!(s.selected_key.as_deref(), Some(g.as_str()));
+            assert_eq!(s.selected_key.as_deref(), Some(beta.as_str()));
         });
     }
 
