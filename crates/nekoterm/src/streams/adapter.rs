@@ -37,6 +37,14 @@ pub enum Flavour {
     Serial,
 }
 
+impl Flavour {
+    /// The one place that says which streams can carry `tmux -CC` (the stream view of telnet and
+    /// serial drops the tmux events, so they never can).
+    fn tmux_capable(self) -> bool {
+        matches!(self, Flavour::Local | Flavour::Ssh)
+    }
+}
+
 /// What the terminal view drives: the input path plus the unified session.
 ///
 /// Telnet and serial take **one ordered path** for everything written to the session: the app writes
@@ -1234,9 +1242,10 @@ pub fn connected_with_detect(
     flavour: Flavour,
     detect_on: bool,
 ) -> Result<Connected, String> {
-    let tmux_mode = match flavour {
-        Flavour::Local | Flavour::Ssh => TmuxCcMode::Ask,
-        Flavour::Telnet | Flavour::Serial => TmuxCcMode::Off,
+    let tmux_mode = if flavour.tmux_capable() {
+        TmuxCcMode::Ask
+    } else {
+        TmuxCcMode::Off
     };
     connected_with_options(byte, rx, flavour, detect_on, tmux_mode)
 }
@@ -1262,8 +1271,8 @@ pub fn connected_with_options(
         ..InbandOptions::default()
     };
     let ib = nekoterm_core::inband::attach_on(&rt, byte.clone(), rx, opts);
-    let tmux_capable = matches!(flavour, Flavour::Local | Flavour::Ssh);
-    let (tmux_ctl, tmux_cmd_rx) = TmuxAdapterControl::new(tmux_capable, tmux_mode, detect_on);
+    let (tmux_ctl, tmux_cmd_rx) =
+        TmuxAdapterControl::new(flavour.tmux_capable(), tmux_mode, detect_on);
     let tmux_gate = TmuxStreamGate::new(tmux_ctl.clone(), tmux_cmd_rx);
     Ok(Connected {
         session: Arc::new(Adapter {
@@ -2151,9 +2160,10 @@ mod inband_tests {
                     tx.try_send(stream::SessionEvent::Data(Bytes::copy_from_slice(piece)))
                         .expect("send");
                 }
+                drop(tx);
                 let mut out = Vec::new();
-                for _ in 0..3 {
-                    if let Some(SessionEvent::Output(b)) = c.events.recv() {
+                while let Some(ev) = c.events.recv() {
+                    if let SessionEvent::Output(b) = ev {
                         out.extend_from_slice(&b);
                     }
                 }
