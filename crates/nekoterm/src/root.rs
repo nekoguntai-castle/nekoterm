@@ -2506,6 +2506,15 @@ impl Root {
         self.revalidate_offers(cx);
         self.refresh_tints(window, cx);
         self.refresh_toolbar_refs(cx);
+        for m in &self.modals {
+            if let Ok(d) = m
+                .view
+                .clone()
+                .downcast::<crate::host_discovery_ui::HostDiscoveryDialog>()
+            {
+                d.update(cx, |d, cx| d.reload_saved(cx));
+            }
+        }
         self.sync_focus(window, cx);
         cx.notify();
     }
