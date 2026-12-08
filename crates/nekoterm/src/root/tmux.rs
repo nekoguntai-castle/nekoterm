@@ -702,7 +702,10 @@ impl Root {
         if !outbound.is_empty() {
             self.write_tmux_gateway(gateway_id, &outbound, cx);
         }
-        self.show_tmux_notices(gateway_id, cx);
+        // The gateway is already out of `tmux_gateways`: show the notices of its own controller.
+        for notice in gw.controller.take_notices() {
+            self.show_tmux_notice(&notice, cx);
+        }
         if let Some(ps) = self.ws.pane(gateway_id)
             && let Some(tv) = ps.view.terminal(cx)
             && let Some(ctl) = tv.read(cx).tmux_control()
