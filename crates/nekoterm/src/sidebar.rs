@@ -702,6 +702,38 @@ pub fn new_item_group(info: Option<&NodeInfo>, key: Option<&str>) -> Option<Stri
     }
 }
 
+/// Where the header's "+ > New bookmark" puts the new bookmark: the folder of the selected row
+/// (which may be scrolled away or a search pick), or the top level. Decided once, when the menu
+/// opens, by [`new_bookmark_place`]; the menu's label ([`add_menu_items`]) and the action both
+/// read this value, so what the menu says is where the bookmark goes (audit 2 J8).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NewBookmarkPlace {
+    /// The folder's id; None: the top level.
+    pub group_id: Option<String>,
+    /// The folder's name as the sidebar shows it (None at the top level).
+    pub group_name: Option<String>,
+}
+
+/// The one rule for [`NewBookmarkPlace`]: the selected row's folder ([`new_item_group`]) with its
+/// name. A selection whose row is gone, or a folder the index no longer has, is the top level.
+pub fn new_bookmark_place<'a>(
+    selected: Option<&str>,
+    info: impl Fn(&str) -> Option<&'a NodeInfo>,
+) -> NewBookmarkPlace {
+    let group_id = new_item_group(selected.and_then(&info), selected);
+    let group_name = group_id.as_deref().and_then(|g| match info(g) {
+        Some(NodeInfo::Group { name, .. }) => Some(name.clone()),
+        _ => None,
+    });
+    match group_name {
+        Some(name) => NewBookmarkPlace {
+            group_id,
+            group_name: Some(name),
+        },
+        None => NewBookmarkPlace::default(),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Dragged {
     Bookmark(String),
@@ -829,8 +861,9 @@ struct Loaded {
 
 #[derive(Clone)]
 enum MenuTarget {
-    /// The header's "+": a new bookmark or group in the selection.
-    Add,
+    /// The header's "+": a new bookmark in the place the menu names (fixed when it opened), or
+    /// a new top-level group.
+    Add(NewBookmarkPlace),
     Bookmark(String),
     Group(String),
     SshConfig(nekoterm_core::ssh::HostSummary),
@@ -1662,14 +1695,17 @@ impl Sidebar {
         {
             return;
         }
-        if matches!(self.menu, Some((_, MenuTarget::Add, _))) {
+        if matches!(self.menu, Some((_, MenuTarget::Add(_), _))) {
             self.menu = None;
             window.focus(&self.focus);
             cx.notify();
             return;
         }
         let at = crate::ui::menu::menu_anchor_under(button, click);
-        let items = add_menu_items();
+        // Where "New bookmark" goes is fixed now and named in the menu; choosing it uses this
+        // value, not the selection at the time of the click.
+        let place = self.new_bookmark_place();
+        let items = add_menu_items(&place);
         let p = palette::current(cx);
         let menu = cx.new(|cx| ContextMenu::new(items, at, p, cx));
         let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
@@ -1692,7 +1728,7 @@ impl Sidebar {
             }
             cx.notify();
         });
-        self.menu = Some((menu, MenuTarget::Add, sub));
+        self.menu = Some((menu, MenuTarget::Add(place), sub));
         cx.notify();
     }
 
@@ -1736,8 +1772,8 @@ impl Sidebar {
             ("down", t) => self.move_step(t, 1, cx),
             ("delete", MenuTarget::Bookmark(b)) => self.delete_prompt(&b, cx),
             ("delete", MenuTarget::Group(g)) => self.delete_prompt(&g, cx),
-            ("add_bookmark", MenuTarget::Add) => self.new_bookmark_in_selection(cx),
-            ("add_group", MenuTarget::Add) => self.new_group_prompt(None, cx),
+            ("add_bookmark", MenuTarget::Add(place)) => self.new_bookmark_in(place, cx),
+            ("add_group", MenuTarget::Add(_)) => self.new_group_prompt(None, cx),
             ("ssh_connect", MenuTarget::SshConfig(h)) => {
                 cx.emit(AppRequest::ConnectQuick(h.alias));
             }
@@ -1752,11 +1788,19 @@ impl Sidebar {
 
     // --------------------------------------------------------------- operations
 
+    /// Where a new bookmark made from the selection goes ([`new_bookmark_place`]).
+    fn new_bookmark_place(&self) -> NewBookmarkPlace {
+        new_bookmark_place(self.selected_key.as_deref(), |k| self.info(k))
+    }
+
     pub fn new_bookmark_in_selection(&mut self, cx: &mut Context<Self>) {
-        let key = self.selected_key.clone();
-        let group = new_item_group(key.as_deref().and_then(|k| self.info(k)), key.as_deref());
+        let place = self.new_bookmark_place();
+        self.new_bookmark_in(place, cx);
+    }
+
+    fn new_bookmark_in(&mut self, place: NewBookmarkPlace, cx: &mut Context<Self>) {
         cx.emit(AppRequest::Open(DialogKind::Editor(EditTarget::New {
-            group_id: group,
+            group_id: place.group_id,
             prefill: None,
         })));
     }
@@ -1992,7 +2036,7 @@ impl Sidebar {
                     ),
                 }
             }
-            MenuTarget::SshConfig(_) | MenuTarget::Add => {}
+            MenuTarget::SshConfig(_) | MenuTarget::Add(_) => {}
         }
     }
 
@@ -2073,7 +2117,7 @@ impl Sidebar {
                 ),
                 _ => return,
             },
-            MenuTarget::SshConfig(_) | MenuTarget::Add => return,
+            MenuTarget::SshConfig(_) | MenuTarget::Add(_) => return,
         };
         let mut options = vec![SelectOption::new("", "(top level)")];
         options.extend(
@@ -2100,7 +2144,7 @@ impl Sidebar {
                             |s, _, cx| s.changed(cx),
                         );
                     }
-                    MenuTarget::SshConfig(_) | MenuTarget::Add => {}
+                    MenuTarget::SshConfig(_) | MenuTarget::Add(_) => {}
                 });
             });
         let p = palette::current(cx);
@@ -4143,6 +4187,36 @@ mod tests {
     }
 
     #[test]
+    fn add_menu_names_the_folder_a_new_bookmark_goes_to() {
+        // Audit 2 J8: the "+" menu's "New bookmark" goes into the selected row's folder, which
+        // may be off-screen or a search pick. The label names that folder, and the label and
+        // the action read the same place.
+        let (_, index) = build_nodes(sample());
+        let label_for = |sel: Option<&str>| {
+            let place = new_bookmark_place(sel, |k| index.get(k));
+            let items = add_menu_items(&place);
+            items[0].label.clone()
+        };
+        assert_eq!(label_for(Some("b3")), "New bookmark in name-g1a...");
+        assert_eq!(label_for(Some("g2")), "New bookmark in name-g2...");
+        assert_eq!(label_for(Some("b4")), "New bookmark (top level)...");
+        assert_eq!(label_for(None), "New bookmark (top level)...");
+        // A stale selection (the row is gone) is the top level, not a missing folder.
+        assert_eq!(label_for(Some("gone")), "New bookmark (top level)...");
+        // The action reads the same place: the folder the label names.
+        assert_eq!(
+            new_bookmark_place(Some("b3"), |k| index.get(k)),
+            NewBookmarkPlace {
+                group_id: Some("g1a".into()),
+                group_name: Some("name-g1a".into()),
+            }
+        );
+        // "New group" says where it goes too: always the top level.
+        let items = add_menu_items(&NewBookmarkPlace::default());
+        assert_eq!(items[1].label, "New group (top level)...");
+    }
+
+    #[test]
     fn drop_plans() {
         let (nodes, _) = build_nodes(sample());
         // b4 (top level) dropped before b2 inside g1: moves and lands between b1 and b2.
@@ -5090,7 +5164,10 @@ mod tests {
         };
         click(vcx, plus.center());
         assert!(
-            sb.read_with(vcx, |s, _| matches!(s.menu, Some((_, MenuTarget::Add, _)))),
+            sb.read_with(vcx, |s, _| matches!(
+                s.menu,
+                Some((_, MenuTarget::Add(_), _))
+            )),
             "a click on + opens its menu"
         );
         let before = requests.get();
@@ -5111,15 +5188,23 @@ mod tests {
         );
         // And a third opens it again.
         click(vcx, plus.center());
-        assert!(sb.read_with(vcx, |s, _| matches!(s.menu, Some((_, MenuTarget::Add, _)))));
+        assert!(sb.read_with(vcx, |s, _| matches!(
+            s.menu,
+            Some((_, MenuTarget::Add(_), _))
+        )));
     }
 }
 
-/// What the header's "+" offers.
-fn add_menu_items() -> Vec<MenuItem> {
+/// What the header's "+" offers. Each item names where it puts what it makes: the bookmark in
+/// `place` (from [`new_bookmark_place`], the same value the action uses), a group at the top level.
+fn add_menu_items(place: &NewBookmarkPlace) -> Vec<MenuItem> {
+    let bookmark = match &place.group_name {
+        Some(name) => format!("New bookmark in {name}..."),
+        None => "New bookmark (top level)...".to_string(),
+    };
     vec![
-        MenuItem::new("add_bookmark", "New bookmark..."),
-        MenuItem::new("add_group", "New group..."),
+        MenuItem::new("add_bookmark", bookmark),
+        MenuItem::new("add_group", "New group (top level)..."),
     ]
 }
 
@@ -5293,7 +5378,10 @@ mod files_tip_tests {
 
     #[test]
     fn add_menu_offers_new_bookmark_and_group_only() {
-        let ids: Vec<String> = add_menu_items().into_iter().map(|i| i.id).collect();
+        let ids: Vec<String> = add_menu_items(&super::NewBookmarkPlace::default())
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
         assert_eq!(ids, ["add_bookmark", "add_group"]);
     }
 }
