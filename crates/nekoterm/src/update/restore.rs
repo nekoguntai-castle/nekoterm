@@ -11,6 +11,7 @@
 //! Everything that decides is a pure function ([`Snapshot::build`], [`parse`], [`decide`]); the
 //! file functions at the end only move bytes.
 
+use crate::pane_origin::RestoreTarget;
 use nekoterm_core::update::{Version, text};
 use serde::{Deserialize, Serialize};
 use std::io::Read;
@@ -41,6 +42,10 @@ pub enum TabKind {
     Bookmark { id: String },
     /// A quick connect, by the text that opens it again.
     Quick { text: String },
+    /// A container, discovered host or shell-list shell: structured names and ids, never a
+    /// command line. It comes back as a placeholder whose Reconnect rebuilds it through the
+    /// usual validators.
+    Target { target: RestoreTarget },
 }
 
 /// One tab (one session).
@@ -67,6 +72,7 @@ impl TabRecord {
             {
                 TabKind::Quick { text }
             }
+            TabKind::Target { target } => TabKind::Target { target },
             _ => return None,
         };
         Some(TabRecord {
@@ -178,6 +184,8 @@ pub struct LivePane<'a> {
     pub bookmark_id: Option<&'a str>,
     /// The text a (non-private) quick connect was opened from.
     pub quick_text: Option<&'a str>,
+    /// A container, discovered host or shell-list shell.
+    pub target: Option<&'a RestoreTarget>,
     /// The bookmark's title, or the quick connect's host: what the tab was called when it opened.
     pub label: &'a str,
     /// The name the user gave the tab, carried by its origin pane only (each pane comes back as
@@ -197,6 +205,9 @@ fn record_for_unnamed(p: &LivePane) -> Option<TabRecord> {
     }
     if p.plain_local {
         return TabRecord::new(TabKind::Local, "");
+    }
+    if let Some(t) = p.target {
+        return TabRecord::new(TabKind::Target { target: t.clone() }, p.label);
     }
     match (p.bookmark_id, p.quick_text) {
         (Some(id), _) => TabRecord::new(TabKind::Bookmark { id: id.to_string() }, p.label),
@@ -632,6 +643,37 @@ mod tests {
         );
         let got = parse(old.as_bytes(), NOW, "0.1.0").unwrap();
         assert_eq!(got.tabs[0].name, None);
+    }
+
+    #[test]
+    fn a_target_pane_survives_an_update_restart_as_a_target_record() {
+        let t = RestoreTarget::Docker {
+            name: "web".into(),
+            shell: "/bin/sh".into(),
+        };
+        let r = record_for(&LivePane {
+            target: Some(&t),
+            label: "docker: web",
+            name: Some("my web"),
+            ..LivePane::default()
+        })
+        .expect("a record");
+        assert_eq!(r.kind, TabKind::Target { target: t.clone() });
+        assert_eq!(r.title, "docker: web");
+        assert_eq!(r.name.as_deref(), Some("my web"));
+        // It goes through the file and comes back the same.
+        let s = Snapshot::build("0.1.0", vec![r.clone()], NOW);
+        let got = parse(&s.to_bytes(), NOW, "0.1.0").unwrap();
+        assert_eq!(got.tabs, vec![r]);
+        // A private pane still leaves nothing.
+        assert!(
+            record_for(&LivePane {
+                private: true,
+                target: Some(&t),
+                ..LivePane::default()
+            })
+            .is_none()
+        );
     }
 
     #[test]

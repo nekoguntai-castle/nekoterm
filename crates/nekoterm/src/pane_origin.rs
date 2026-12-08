@@ -83,6 +83,61 @@ impl RestoreTarget {
         }
     }
 
+    /// What a restored placeholder says it names, written from the target itself (never from a
+    /// label in a file): the tool, the name and everything that picks the session.
+    pub fn describe(&self) -> String {
+        match self {
+            RestoreTarget::Docker { name, shell } => {
+                format!("docker container {name}, shell {shell}")
+            }
+            RestoreTarget::Kubernetes {
+                namespace,
+                pod,
+                container,
+                shell,
+            } => {
+                let c = container
+                    .as_deref()
+                    .map(|c| format!(", container {c}"))
+                    .unwrap_or_default();
+                // The kubectl context is not pinned: the current one applies.
+                format!("kubectl pod {namespace}/{pod}{c}, shell {shell}, current kubectl context")
+            }
+            RestoreTarget::Wsl { name } => format!("WSL distribution {name}"),
+            RestoreTarget::Multipass { name } => format!("Multipass instance {name}"),
+            RestoreTarget::Lima { name } => format!("Lima instance {name}"),
+            RestoreTarget::Ssm {
+                instance,
+                profile,
+                region,
+            } => {
+                let p = profile
+                    .as_deref()
+                    .map(|p| format!(", profile {p}"))
+                    .unwrap_or_default();
+                let r = region
+                    .as_deref()
+                    .map(|r| format!(", region {r}"))
+                    .unwrap_or_default();
+                format!("AWS SSM instance {instance}{p}{r}")
+            }
+            RestoreTarget::ShellProfile { id } => format!("shell {id}"),
+        }
+    }
+
+    /// The host a session log and its file name carry, from the target.
+    pub fn log_host(&self) -> String {
+        match self {
+            RestoreTarget::Docker { name, .. } => format!("docker:{name}"),
+            RestoreTarget::Kubernetes { namespace, pod, .. } => format!("k8s:{namespace}/{pod}"),
+            RestoreTarget::Wsl { name } => format!("wsl:{name}"),
+            RestoreTarget::Multipass { name } => format!("multipass:{name}"),
+            RestoreTarget::Lima { name } => format!("lima:{name}"),
+            RestoreTarget::Ssm { instance, .. } => format!("ssm:{instance}"),
+            RestoreTarget::ShellProfile { .. } => "local".to_string(),
+        }
+    }
+
     /// The target a live container attach had. A Docker container is kept by name (a short id
     /// is not stable across a recreated container); the id stands in only when it has no name.
     pub fn from_attach(t: &AttachTarget) -> RestoreTarget {
@@ -263,9 +318,9 @@ impl LocalOrigin {
     pub fn log_host(&self) -> String {
         match self {
             LocalOrigin::DefaultShell | LocalOrigin::ShellProfile { .. } => "local".to_string(),
-            LocalOrigin::Container { title, .. } | LocalOrigin::Discovered { title, .. } => {
-                // "docker: web" -> "docker:web".
-                title.split(": ").collect::<Vec<_>>().join(":")
+            // From the target, never the display title (an EC2 Name tag, "Ubuntu").
+            LocalOrigin::Container { target, .. } | LocalOrigin::Discovered { target, .. } => {
+                target.log_host()
             }
         }
     }
@@ -282,12 +337,9 @@ pub fn check_target(t: &RestoreTarget) -> Result<(), String> {
             });
     }
     if let RestoreTarget::ShellProfile { id } = t {
-        let ok = !id.is_empty()
-            && !id.starts_with('-')
-            && id.len() <= 128
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'));
+        // The id is only compared with the shell list (`unix:/bin/zsh`, `wsl:Ubuntu`); it is never
+        // run, so only its size and control characters are checked.
+        let ok = !id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control);
         return if ok {
             Ok(())
         } else {
@@ -416,6 +468,42 @@ mod tests {
             .log_host(),
             "wsl:Ubuntu"
         );
+    }
+
+    #[test]
+    fn the_log_host_comes_from_the_target_not_the_display_title() {
+        // The discovery dialog titles an EC2 host by its Name tag.
+        let o = LocalOrigin::Discovered {
+            target: ssm(),
+            title: "Ubuntu".into(),
+        };
+        assert_eq!(o.log_host(), "ssm:i-0abc12345");
+        let k = LocalOrigin::Container {
+            target: RestoreTarget::Kubernetes {
+                namespace: "prod".into(),
+                pod: "api-0".into(),
+                container: None,
+                shell: "sh".into(),
+            },
+            title: "anything: at all".into(),
+        };
+        assert_eq!(k.log_host(), "k8s:prod/api-0");
+    }
+
+    #[test]
+    fn the_description_comes_from_the_target() {
+        let d = ssm().describe();
+        assert!(d.contains("i-0abc12345") && d.contains("prod") && d.contains("eu-west-1"));
+        let k = RestoreTarget::Kubernetes {
+            namespace: "prod".into(),
+            pod: "api-0".into(),
+            container: Some("app".into()),
+            shell: "/bin/bash".into(),
+        };
+        let d = k.describe();
+        assert!(d.contains("prod/api-0") && d.contains("app") && d.contains("/bin/bash"));
+        assert!(d.contains("context"));
+        assert!(docker().describe().contains("/bin/sh"));
     }
 
     #[test]
@@ -552,9 +640,8 @@ mod tests {
                 shell: "/bin/sh".into(),
             },
             RestoreTarget::Wsl { name: "-it".into() },
-            RestoreTarget::ShellProfile {
-                id: "-c calc".into(),
-            },
+            RestoreTarget::ShellProfile { id: "a\nb".into() },
+            RestoreTarget::ShellProfile { id: String::new() },
         ] {
             assert!(check_target(&t).is_err(), "{t:?}");
         }
@@ -563,6 +650,9 @@ mod tests {
             ssm(),
             RestoreTarget::ShellProfile {
                 id: "wsl:Ubuntu".into(),
+            },
+            RestoreTarget::ShellProfile {
+                id: "unix:/bin/zsh".into(),
             },
         ] {
             assert!(check_target(&t).is_ok(), "{t:?}");

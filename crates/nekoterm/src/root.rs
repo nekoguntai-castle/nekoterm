@@ -459,7 +459,7 @@ impl PaneState {
 
     /// What a local pane was, for every way a pane is written down (session restore, the update
     /// restart, saved layouts). `None` for panes that are not local PTY panes.
-    fn local_origin_record(&self, cx: &gpui::App) -> Option<OriginRecord> {
+    fn local_origin_record(&self, label: &str, cx: &gpui::App) -> Option<OriginRecord> {
         let Pane::Local(v) = &self.view else {
             return None;
         };
@@ -470,7 +470,7 @@ impl PaneState {
         Some(pane_origin::origin_record(
             &self.origin,
             self.live_bookmark_id(cx),
-            &self.open_label,
+            label,
             cwd,
         ))
     }
@@ -2775,6 +2775,14 @@ impl Root {
                         self.name_tab_of_pane(pane, n, window, cx);
                     }
                 }
+                TabKind::Target { target } => {
+                    let name = rec.name.clone();
+                    let kind = NoticeKind::restored_target(target, rec.title.clone());
+                    let pane = self.open_notice_tab(kind, window, cx);
+                    if let (Some(n), Some(pane)) = (name, pane) {
+                        self.name_tab_of_pane(pane, &n, window, cx);
+                    }
+                }
                 _ => {
                     // The Reconnect tab carries the name; it moves to the tab that replaces it.
                     let name = rec.name.clone();
@@ -3429,6 +3437,8 @@ impl Root {
             TabKind::Bookmark { id: bookmark } => {
                 self.connect_bookmark(bookmark, dest, window, cx);
             }
+            // A restored target is a `RestoredTarget` placeholder, never a Reconnect record.
+            TabKind::Target { .. } => self.end_reconnect(id, cx),
             TabKind::Quick { text } => {
                 match self.connect_quick_text_at(&text, false, false, placement, window, cx) {
                     Ok(new) => {
@@ -3466,13 +3476,17 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         use crate::pane_origin::RestoreTarget;
-        let allowed = match self.ws.pane(id).map(|p| &p.view) {
-            Some(Pane::Notice(v)) => v.update(cx, |v, cx| v.begin_reconnect(cx)),
-            _ => false,
+        let notice = match self.ws.pane(id).map(|p| &p.view) {
+            Some(Pane::Notice(v)) => Some(v.clone()),
+            _ => None,
         };
-        if !allowed {
+        let Some(notice) = notice else {
+            return;
+        };
+        if !notice.update(cx, |v, cx| v.begin_reconnect(cx)) {
             return;
         }
+        let notice = notice.downgrade();
         let at = Placement::ReplaceInPlace(id);
         if let RestoreTarget::ShellProfile { id: profile_id } = target {
             // The shell list is probed off the UI thread, as the new tab menu does.
@@ -3482,6 +3496,11 @@ impl Root {
                 nekoterm_core::shell::discover,
                 move |this, profiles, window, cx| {
                     if this.ws.pane(id).is_none() {
+                        // The tab moved to another window or closed: that notice is not ours to
+                        // leave waiting.
+                        if let Some(v) = notice.upgrade() {
+                            v.update(cx, |v, cx| v.end_reconnect(cx));
+                        }
                         return;
                     }
                     let Some(profile) = profiles.into_iter().find(|p| p.id == profile_id) else {
@@ -3565,7 +3584,7 @@ impl Root {
     /// Split layouts are not kept (each pane is its own tab afterwards), and a pane opened from
     /// the command line as a local shell comes back as a plain local shell.
     fn restore_records(&self, cx: &gpui::App) -> Vec<crate::update::restore::TabRecord> {
-        use crate::update::restore::{LivePane, record_for};
+        use crate::update::restore::{LivePane, TabKind, TabRecord, record_for};
         let mut out = Vec::new();
         for tab in &self.ws.tabs {
             let origin = Some(tab.label_pane());
@@ -3580,26 +3599,42 @@ impl Root {
                     Pane::Notice(v) => {
                         if let Some(r) = v.read(cx).record() {
                             out.push(r.clone().with_name(name.or(r.name.as_deref())));
+                        } else if let Some((target, label)) = v.read(cx).restored_target() {
+                            // A restored placeholder not used yet is carried over.
+                            out.extend(
+                                TabRecord::new(
+                                    TabKind::Target {
+                                        target: target.clone(),
+                                    },
+                                    label,
+                                )
+                                .map(|r| r.with_name(name)),
+                            );
                         }
                         continue;
                     }
                     Pane::Ssh(v) => v.read(cx).is_files_pane(),
                     _ => false,
                 };
-                // A container, discovered host or listed shell has no address to open again.
-                let local = ps.local_origin_record(cx);
-                if matches!(local, Some(OriginRecord::Target { .. })) {
-                    continue;
-                }
+                let saved_label = tmux::saved_pane_label(
+                    &ps.open_label,
+                    self.tmux_gateways.get(&id).map(|g| g.host_label.as_str()),
+                );
+                let local = ps.local_origin_record(saved_label, cx);
+                let target = match &local {
+                    Some(OriginRecord::Target { target, .. }) => Some(target),
+                    _ => None,
+                };
                 out.extend(record_for(&LivePane {
                     private: ps.private,
                     files,
                     plain_local: matches!(local, Some(OriginRecord::Local { .. })),
                     bookmark_id: ps.live_bookmark_id(cx),
                     quick_text: ps.live_quick_text(cx),
+                    target,
                     // Never the live terminal title: a program sets that, and it can hold a
                     // command line with a password in it.
-                    label: &ps.open_label,
+                    label: saved_label,
                     name,
                 }));
             }
