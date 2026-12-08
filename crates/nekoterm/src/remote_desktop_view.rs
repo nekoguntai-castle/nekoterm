@@ -1783,6 +1783,42 @@ impl RemoteDesktopView {
         cx.notify();
     }
 
+    fn auto_resize_on(&self) -> bool {
+        self.plan.dynamic_resize
+    }
+
+    fn view_only_on(&self) -> bool {
+        self.plan.view_only
+    }
+
+    fn scale_fit_on(&self) -> bool {
+        self.plan.scale_to_fit
+    }
+
+    fn auto_resize_chip_enabled(&self) -> bool {
+        self.is_connected() && self.dynamic_resize_supported && !self.plan.view_only
+    }
+
+    fn toggle_scale(&mut self, cx: &mut Context<Self>) {
+        self.plan.scale_to_fit = !self.plan.scale_to_fit;
+        cx.notify();
+    }
+
+    fn toggle_auto_resize(&mut self, cx: &mut Context<Self>) {
+        self.plan.dynamic_resize = !self.plan.dynamic_resize;
+        if self.plan.dynamic_resize {
+            self.last_resize_target = None;
+            if let Some((vw, vh)) = self.viewport_pixels() {
+                self.schedule_dynamic_resize(vw, vh, cx);
+            }
+        } else {
+            self.resize_gen = self.resize_gen.wrapping_add(1);
+            self._resize_task = None;
+            self.last_resize_target = None;
+        }
+        cx.notify();
+    }
+
     fn disconnect_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.release_held_inputs();
         if let Some(s) = &self.session {
@@ -2048,8 +2084,7 @@ impl RemoteDesktopView {
             RdpClipboardMode::Bidirectional => Some("Clip: Auto"),
         };
         let auto_resize_active = self.plan.dynamic_resize && self.dynamic_resize_supported;
-        let auto_resize_enabled =
-            connected && self.dynamic_resize_supported && !self.plan.view_only;
+        let auto_resize_enabled = self.auto_resize_chip_enabled();
 
         type ChipClick =
             Box<dyn Fn(&mut RemoteDesktopView, &mut Window, &mut Context<RemoteDesktopView>)>;
@@ -2166,20 +2201,7 @@ impl RemoteDesktopView {
                     "Auto-resize".into(),
                     auto_resize_active,
                     auto_resize_enabled,
-                    Box::new(|this, _w, cx| {
-                        this.plan.dynamic_resize = !this.plan.dynamic_resize;
-                        if this.plan.dynamic_resize {
-                            this.last_resize_target = None;
-                            if let Some((vw, vh)) = this.viewport_pixels() {
-                                this.schedule_dynamic_resize(vw, vh, cx);
-                            }
-                        } else {
-                            this.resize_gen = this.resize_gen.wrapping_add(1);
-                            this._resize_task = None;
-                            this.last_resize_target = None;
-                        }
-                        cx.notify();
-                    }),
+                    Box::new(|this, _w, cx| this.toggle_auto_resize(cx)),
                 ))
             })
             .child(chip(
@@ -2187,10 +2209,7 @@ impl RemoteDesktopView {
                 scale_label.into(),
                 self.plan.scale_to_fit,
                 true,
-                Box::new(|this, _w, cx| {
-                    this.plan.scale_to_fit = !this.plan.scale_to_fit;
-                    cx.notify();
-                }),
+                Box::new(|this, _w, cx| this.toggle_scale(cx)),
             ))
             .child(chip(
                 "rd-viewonly",
@@ -2825,6 +2844,17 @@ mod tests {
         assert!(!rdp_target_changed(&p1, false, &p2));
         p2.security_mode = RdpSecurityMode::Auto;
         assert!(rdp_target_changed(&p1, false, &p2));
+    }
+
+    /// L4: flipping a control-strip toggle is not a new target (it used to forgive the failures).
+    #[test]
+    fn a_session_toggle_change_is_not_a_target_change() {
+        let p1 = rdp_plan("a.example", 3389, "alice", None);
+        let mut p2 = p1.clone();
+        p2.dynamic_resize = !p1.dynamic_resize;
+        p2.view_only = !p1.view_only;
+        p2.scale_to_fit = !p1.scale_to_fit;
+        assert!(!rdp_target_changed(&p1, false, &p2));
     }
 
     #[test]
@@ -3812,5 +3842,182 @@ mod gpui_tests {
             });
         })
         .unwrap();
+    }
+
+    /// A connected RDP view on a loopback session (commands land in the returned receiver).
+    fn connect_loopback(
+        v: &mut RemoteDesktopView,
+        fb: (u16, u16),
+    ) -> tokio::sync::mpsc::Receiver<RemoteDesktopCommand> {
+        let (sess, rx) =
+            RemoteDesktopSession::new_loopback_for_test(RemoteDesktopProtocol::Rdp, fb.0, fb.1)
+                .unwrap();
+        // Detach the event stream of the real connection attempt `new` started.
+        v._poll_task = None;
+        v.session = Some(sess);
+        v.phase = Phase::Connected;
+        v.fb_size = fb;
+        rx
+    }
+
+    fn resize_requests(
+        rx: &mut tokio::sync::mpsc::Receiver<RemoteDesktopCommand>,
+    ) -> Vec<(u16, u16)> {
+        let mut out = Vec::new();
+        while let Ok(c) = rx.try_recv() {
+            if let RemoteDesktopCommand::RequestResize { width, height } = c {
+                out.push((width, height));
+            }
+        }
+        out
+    }
+
+    /// L4: the toggles belong to the tab. A Reconnect that brings a fresh plan from the bookmark
+    /// keeps what the strip shows, and so does Edit and retry.
+    #[gpui::test]
+    fn session_toggles_survive_reconnect_and_edit_and_retry(cx: &mut gpui::TestAppContext) {
+        let plan = test_plan(RemoteDesktopProtocol::Rdp, Some("bm-1"));
+        let (view, win) = open_test_view(cx, plan);
+        cx.update_window(win, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.toggle_auto_resize(cx);
+                v.set_view_only(true, cx);
+                v.toggle_scale(cx);
+                let shown = (v.auto_resize_on(), v.view_only_on(), v.scale_fit_on());
+                assert_eq!(shown, (false, true, false));
+
+                // Reconnect through the bookmark: a fresh plan with the bookmark's values.
+                v.phase = Phase::Down(Reason::Refused);
+                v.mark_reconnect();
+                v.restart(
+                    test_plan(RemoteDesktopProtocol::Rdp, Some("bm-1")),
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    (v.auto_resize_on(), v.view_only_on(), v.scale_fit_on()),
+                    shown,
+                    "bookmark reconnect"
+                );
+
+                // Reconnect without a bookmark.
+                v.phase = Phase::Down(Reason::Refused);
+                v.restart_same(window, cx);
+                assert_eq!(
+                    (v.auto_resize_on(), v.view_only_on(), v.scale_fit_on()),
+                    shown,
+                    "same-plan reconnect"
+                );
+
+                // Edit and retry to another host.
+                v.phase = Phase::Down(Reason::Refused);
+                v.open_edit('e', window, cx);
+                v.down_state.edit = Some(EditForm::open(
+                    FormKind::Rdp,
+                    &["host-b.example".into(), "3389".into(), "alice".into()],
+                    'e',
+                    |this: &mut RemoteDesktopView, ev, window, cx| {
+                        this.on_edit_event(ev, window, cx)
+                    },
+                    window,
+                    cx,
+                ));
+                v.submit_edit(window, cx);
+                assert_eq!(
+                    (v.auto_resize_on(), v.view_only_on(), v.scale_fit_on()),
+                    shown,
+                    "edit and retry"
+                );
+            });
+        })
+        .unwrap();
+    }
+
+    /// L4: with Auto-resize off and a Reconnect, the chip still turns on and resizes the desktop.
+    #[gpui::test]
+    fn auto_resize_off_then_reconnect_can_be_turned_on_again(cx: &mut gpui::TestAppContext) {
+        let plan = test_plan(RemoteDesktopProtocol::Rdp, None);
+        let (view, win) = open_test_view(cx, plan);
+        cx.update_window(win, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.toggle_auto_resize(cx);
+                assert!(!v.auto_resize_on());
+                v.phase = Phase::Down(Reason::Refused);
+                v.restart_same(window, cx);
+                let mut rx = connect_loopback(v, (800, 600));
+                v.pane_size = Some(gpui::size(px(1600.0), px(1000.0 + BAR_HEIGHT)));
+                let _ = v.handle_core_event(CoreEvent::DynamicResizeSupported(true), cx);
+                assert!(v.auto_resize_chip_enabled(), "chip usable after reconnect");
+                assert!(resize_requests(&mut rx).is_empty());
+                v.toggle_auto_resize(cx);
+                assert!(v.auto_resize_on());
+                drop(rx);
+            });
+        })
+        .unwrap();
+    }
+
+    /// L5: the desktop follows the pane again after the server changes size on its own, and a
+    /// clamped answer to our own request is not asked for again.
+    #[gpui::test]
+    fn a_server_initiated_resize_is_followed_back_to_the_pane_size(cx: &mut gpui::TestAppContext) {
+        let mut plan = test_plan(RemoteDesktopProtocol::Rdp, None);
+        plan.username = String::new();
+        plan.domain = None;
+        let (view, win) = open_test_view(cx, plan);
+        let mut rx = cx
+            .update_window(win, |_, _window, cx| {
+                view.update(cx, |v, cx| {
+                    let rx = connect_loopback(v, (640, 480));
+                    let _ = v.handle_core_event(CoreEvent::DynamicResizeSupported(true), cx);
+                    rx
+                })
+            })
+            .unwrap();
+        // The window draws, the canvas reports its size and the view asks for it.
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+        let pane = cx.update(|cx| {
+            let (vw, vh) = view.read(cx).viewport_pixels().expect("canvas drawn");
+            aligned_resize_target(vw, vh).expect("pane big enough")
+        });
+        assert_ne!(pane, (640, 480));
+        assert_eq!(resize_requests(&mut rx), vec![pane]);
+
+        let resize = |cx: &mut gpui::TestAppContext, w: u16, h: u16| {
+            cx.update_window(win, |_, _window, cx| {
+                view.update(cx, |v, cx| {
+                    let _ = v.handle_core_event(
+                        CoreEvent::Resized {
+                            width: w,
+                            height: h,
+                        },
+                        cx,
+                    );
+                    cx.notify();
+                })
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_millis(300));
+            cx.run_until_parked();
+        };
+        // The server answers our request.
+        resize(cx, pane.0, pane.1);
+        assert!(resize_requests(&mut rx).is_empty());
+        // Later it changes size on its own: the pane size is asked for again.
+        resize(cx, 1024, 768);
+        assert_eq!(
+            resize_requests(&mut rx),
+            vec![pane],
+            "the pane size is asked for again after a server-initiated resize"
+        );
+        // The server clamps that request: the answer is final, no loop.
+        resize(cx, pane.0 - 2, pane.1 - 2);
+        assert!(
+            resize_requests(&mut rx).is_empty(),
+            "a clamped answer is final"
+        );
     }
 }
