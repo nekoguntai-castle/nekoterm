@@ -1,7 +1,10 @@
 //! Local Docker & Kubernetes container discovery dialog (`DialogKind::Containers`, `Action::Containers`).
 //!
-//! Lists running containers/pods with refresh and live filter, and opens a local PTY tab running
-//! `docker exec -it` or `kubectl exec -it` without shell interpolation.
+//! Lists containers/pods with refresh and live filter, and opens a local PTY tab running
+//! `docker exec -it` or `kubectl exec -it` without shell interpolation. Each section names the
+//! context its list was made under; every attach from a row carries that context (see
+//! `nekoterm_core::containers::AttachTarget`). What a row offers is [`docker_row`] /
+//! [`pod_row`]: one attach, a choice of containers, or the state and why there is none.
 
 use crate::app::{AppRequest, bg};
 use crate::ui::display::display_text;
@@ -16,8 +19,61 @@ use gpui::{
     div, px,
 };
 use nekoterm_core::containers::{
-    self, AttachTarget, DiscoveryResult, DockerContainer, KubePod, ToolStatus,
+    self, AttachTarget, DEFAULT_SHELL, DiscoveryResult, DockerContainer, KubePod, ToolStatus,
 };
+
+/// What one listed container or pod offers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowAttach {
+    /// One button: a shell in this target.
+    One(AttachTarget),
+    /// A pod with several containers: one button per container, labelled with its name.
+    Pick(Vec<(String, AttachTarget)>),
+    /// No attach (a pod that is not running, a paused container, ...): why, shown in the row.
+    Unavailable(String),
+}
+
+/// What a listed Docker container offers: attach only when it is running.
+pub fn docker_row(c: &DockerContainer) -> RowAttach {
+    match c.attach_target(DEFAULT_SHELL) {
+        Ok(t) => RowAttach::One(t),
+        Err(why) => RowAttach::Unavailable(why),
+    }
+}
+
+/// What a listed pod offers: attach only when it is running; a choice when it has several
+/// containers.
+pub fn pod_row(pod: &KubePod) -> RowAttach {
+    match pod.attach_choices(DEFAULT_SHELL) {
+        Err(why) => RowAttach::Unavailable(why),
+        Ok(mut targets) if targets.len() == 1 => match targets.pop() {
+            Some(t) => RowAttach::One(t),
+            None => RowAttach::Unavailable("no container".into()),
+        },
+        Ok(targets) => RowAttach::Pick(
+            targets
+                .into_iter()
+                .map(|t| {
+                    let label = match &t {
+                        AttachTarget::Kubernetes {
+                            container: Some(c), ..
+                        } => c.clone(),
+                        _ => String::new(),
+                    };
+                    (label, t)
+                })
+                .collect(),
+        ),
+    }
+}
+
+/// A section title that names the context its list was made under.
+fn context_heading(tool: &str, context: Option<&str>) -> String {
+    match context {
+        Some(c) => format!("{tool} \u{b7} context {}", display_text(c, 48)),
+        None => format!("{tool} \u{b7} no current context reported"),
+    }
+}
 
 pub struct ContainersDialog {
     filter: Entity<TextField>,
@@ -122,6 +178,88 @@ impl ContainersDialog {
     }
 }
 
+impl ContainersDialog {
+    /// One listed container or pod: its name and detail, and what it offers (`what`).
+    fn row(
+        &self,
+        id: (&'static str, usize),
+        name: String,
+        detail: String,
+        what: RowAttach,
+        p: &crate::ui::palette::Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let enabled = !self.attached.is_running();
+        let key = format!("{}-{}", id.0, id.1);
+        let mut info = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(div().truncate().child(name))
+            .child(
+                div()
+                    .truncate()
+                    .text_size(px(11.5))
+                    .text_color(hsla(p.text_dim))
+                    .child(detail),
+            );
+        let mut controls = div().flex().flex_row().flex_wrap().gap(px(6.0));
+        match what {
+            RowAttach::One(target) => {
+                controls = controls.child(button(
+                    gpui::ElementId::Name(format!("{key}-attach").into()),
+                    "Attach shell",
+                    ButtonKind::Secondary,
+                    enabled,
+                    p,
+                    cx.listener(move |this, _e, _w, cx| this.attach(target.clone(), cx)),
+                ));
+            }
+            RowAttach::Pick(choices) => {
+                info = info.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(hsla(p.text_dim))
+                        .child("Several containers: pick one for the shell."),
+                );
+                for (j, (label, target)) in choices.into_iter().enumerate() {
+                    controls = controls.child(button(
+                        gpui::ElementId::Name(format!("{key}-attach-{j}").into()),
+                        format!("Shell in {}", display_text(&label, 32)),
+                        ButtonKind::Secondary,
+                        enabled,
+                        p,
+                        cx.listener(move |this, _e, _w, cx| this.attach(target.clone(), cx)),
+                    ));
+                }
+            }
+            RowAttach::Unavailable(why) => {
+                info = info.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(hsla(p.warn))
+                        .child(format!("No shell: {}", display_text(&why, 120))),
+                );
+            }
+        }
+        div()
+            .id(id)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(8.0))
+            .py(px(6.0))
+            .rounded(px(4.0))
+            .border_1()
+            .border_color(hsla(p.border))
+            .child(info)
+            .child(controls)
+            .into_any_element()
+    }
+}
+
 impl Render for ContainersDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
@@ -144,7 +282,10 @@ impl Render for ContainersDialog {
                 );
             }
             Some(res) => {
-                list = list.child(section_title("Docker", &p));
+                list = list.child(section_title(
+                    context_heading("Docker", res.docker_context.as_deref()),
+                    &p,
+                ));
                 match &res.docker_status {
                     ToolStatus::Unavailable => {
                         list = list.child(message("Docker CLI is not installed.", p.text_dim));
@@ -159,65 +300,32 @@ impl Render for ContainersDialog {
                                 div()
                                     .text_size(px(12.0))
                                     .text_color(hsla(p.text_dim))
-                                    .child("No running Docker containers match."),
+                                    .child("No Docker containers match."),
                             );
                         }
                         for (i, c) in shown.into_iter().enumerate() {
-                            let target = AttachTarget::Docker {
-                                id: c.id.clone(),
-                                name: c.name.clone(),
-                                shell: "/bin/sh".into(),
-                            };
-                            list = list.child(
-                                div()
-                                    .id(("docker-row", i))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .px(px(8.0))
-                                    .py(px(6.0))
-                                    .rounded(px(4.0))
-                                    .border_1()
-                                    .border_color(hsla(p.border))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .child(
-                                                div().truncate().child(display_text(&c.name, 64)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .text_size(px(11.5))
-                                                    .text_color(hsla(p.text_dim))
-                                                    .child(format!(
-                                                        "{} \u{b7} {} \u{b7} {}",
-                                                        display_text(&c.id, 16),
-                                                        display_text(&c.image, 48),
-                                                        display_text(&c.status, 32),
-                                                    )),
-                                            ),
-                                    )
-                                    .child(button(
-                                        gpui::ElementId::Name(format!("docker-attach-{i}").into()),
-                                        "Attach shell",
-                                        ButtonKind::Secondary,
-                                        !self.attached.is_running(),
-                                        &p,
-                                        cx.listener(move |this, _e, _w, cx| {
-                                            this.attach(target.clone(), cx)
-                                        }),
-                                    )),
+                            let detail = format!(
+                                "{} \u{b7} {} \u{b7} {}",
+                                display_text(&c.id, 16),
+                                display_text(&c.image, 48),
+                                display_text(&c.status, 32),
                             );
+                            list = list.child(self.row(
+                                ("docker-row", i),
+                                display_text(&c.name, 64),
+                                detail,
+                                docker_row(c),
+                                &p,
+                                cx,
+                            ));
                         }
                     }
                 }
 
-                list = list.child(section_title("Kubernetes pods", &p));
+                list = list.child(section_title(
+                    context_heading("Kubernetes pods", res.kube_context.as_deref()),
+                    &p,
+                ));
                 match &res.kube_status {
                     ToolStatus::Unavailable => {
                         list = list.child(message("kubectl CLI is not installed.", p.text_dim));
@@ -236,55 +344,18 @@ impl Render for ContainersDialog {
                             );
                         }
                         for (i, pod) in shown.into_iter().enumerate() {
-                            let container = pod.containers.first().cloned();
-                            let target = AttachTarget::Kubernetes {
-                                namespace: pod.namespace.clone(),
-                                pod: pod.name.clone(),
-                                container,
-                                shell: "/bin/sh".into(),
-                            };
-                            list = list.child(
-                                div()
-                                    .id(("k8s-row", i))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .px(px(8.0))
-                                    .py(px(6.0))
-                                    .rounded(px(4.0))
-                                    .border_1()
-                                    .border_color(hsla(p.border))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .child(div().truncate().child(format!(
-                                                "{}/{}",
-                                                display_text(&pod.namespace, 32),
-                                                display_text(&pod.name, 64)
-                                            )))
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .text_size(px(11.5))
-                                                    .text_color(hsla(p.text_dim))
-                                                    .child(display_text(&pod.status, 32)),
-                                            ),
-                                    )
-                                    .child(button(
-                                        gpui::ElementId::Name(format!("k8s-attach-{i}").into()),
-                                        "Attach shell",
-                                        ButtonKind::Secondary,
-                                        !self.attached.is_running(),
-                                        &p,
-                                        cx.listener(move |this, _e, _w, cx| {
-                                            this.attach(target.clone(), cx)
-                                        }),
-                                    )),
-                            );
+                            list = list.child(self.row(
+                                ("k8s-row", i),
+                                format!(
+                                    "{}/{}",
+                                    display_text(&pod.namespace, 32),
+                                    display_text(&pod.name, 64)
+                                ),
+                                display_text(&pod.status, 32),
+                                pod_row(pod),
+                                &p,
+                                cx,
+                            ));
                         }
                     }
                 }
@@ -353,16 +424,20 @@ mod tests {
     fn filters_docker_and_k8s_case_insensitively() {
         let docker = vec![
             DockerContainer {
+                context: None,
                 id: "111".into(),
                 name: "web-frontend".into(),
                 image: "nginx:alpine".into(),
                 status: "Up".into(),
+                state: "running".into(),
             },
             DockerContainer {
+                context: None,
                 id: "222".into(),
                 name: "postgres-db".into(),
                 image: "postgres:16".into(),
                 status: "Up".into(),
+                state: "running".into(),
             },
         ];
         assert_eq!(filter_docker(&docker, "").len(), 2);
@@ -371,12 +446,14 @@ mod tests {
 
         let pods = vec![
             KubePod {
+                context: None,
                 namespace: "prod".into(),
                 name: "api-server".into(),
                 status: "Running".into(),
                 containers: vec!["api".into()],
             },
             KubePod {
+                context: None,
                 namespace: "kube-system".into(),
                 name: "coredns".into(),
                 status: "Running".into(),
@@ -385,6 +462,65 @@ mod tests {
         ];
         assert_eq!(filter_pods(&pods, "PROD").len(), 1);
         assert_eq!(filter_pods(&pods, "core")[0].name, "coredns");
+    }
+
+    fn pod(phase: &str, containers: &[&str]) -> KubePod {
+        KubePod {
+            context: Some("prod".into()),
+            namespace: "shop".into(),
+            name: "api-0".into(),
+            status: phase.into(),
+            containers: containers.iter().map(|c| c.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_pod_with_several_containers_is_a_choice_and_only_running_rows_attach() {
+        // One container: one attach, to that container, under the listed context.
+        match pod_row(&pod("Running", &["app"])) {
+            RowAttach::One(AttachTarget::Kubernetes {
+                context, container, ..
+            }) => {
+                assert_eq!(context.as_deref(), Some("prod"));
+                assert_eq!(container.as_deref(), Some("app"));
+            }
+            other => panic!("one attach expected, got {other:?}"),
+        }
+        // Several: a choice, each labelled and carrying its own container.
+        let RowAttach::Pick(choices) = pod_row(&pod("Running", &["api", "sidecar"])) else {
+            panic!("a choice expected");
+        };
+        let labels: Vec<&str> = choices.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(labels, ["api", "sidecar"]);
+        for (label, t) in &choices {
+            assert!(matches!(t, AttachTarget::Kubernetes { container: Some(c), .. } if c == label));
+        }
+        // Not running: no attach, and the row says why.
+        for phase in ["Pending", "Succeeded", "Failed"] {
+            let RowAttach::Unavailable(why) = pod_row(&pod(phase, &["app", "b"])) else {
+                panic!("{phase} must not be attachable");
+            };
+            assert!(why.contains(phase) && why.contains("running"), "{why}");
+        }
+        let c = |state: &str| DockerContainer {
+            context: Some("desktop-linux".into()),
+            id: "3f2a9c".into(),
+            name: "web".into(),
+            image: "nginx".into(),
+            status: "Up".into(),
+            state: state.into(),
+        };
+        assert_eq!(
+            docker_row(&c("running")),
+            RowAttach::One(AttachTarget::Docker {
+                context: Some("desktop-linux".into()),
+                name: "web".into(),
+                shell: DEFAULT_SHELL.into(),
+            })
+        );
+        assert!(
+            matches!(docker_row(&c("paused")), RowAttach::Unavailable(w) if w.contains("paused"))
+        );
     }
 }
 
@@ -432,7 +568,7 @@ mod ui_tests {
         });
 
         let target = AttachTarget::Docker {
-            id: "c1".into(),
+            context: None,
             name: "web".into(),
             shell: "/bin/sh".into(),
         };
@@ -453,17 +589,22 @@ mod ui_tests {
                 d.loading = false;
                 d.result = Some(DiscoveryResult {
                     docker_status: ToolStatus::Ok,
+                    docker_context: Some("desktop-linux".into()),
                     docker: (0..10)
                         .map(|i| DockerContainer {
+                            context: Some("desktop-linux".into()),
                             id: format!("cid-{i:04}"),
                             name: format!("service-{i}"),
                             image: "alpine:3.19".into(),
                             status: "Up 1 hour".into(),
+                            state: "running".into(),
                         })
                         .collect(),
                     kube_status: ToolStatus::Ok,
+                    kube_context: Some("prod".into()),
                     kube: (0..5)
                         .map(|i| KubePod {
+                            context: Some("prod".into()),
                             namespace: "prod".into(),
                             name: format!("pod-{i}"),
                             status: "Running".into(),
