@@ -288,7 +288,8 @@ impl Root {
 
     /// Show the tab `tab_id`, as the person asked for it (a click, a number key, a step, the
     /// picker): when it is a tmux window, tmux is told it is the current one. Closing a window and
-    /// teardown select with `select` alone: they follow what tmux did and tell it nothing.
+    /// teardown select with `select` alone: they show the neighbour in the second row (or the tab
+    /// that is left) and send nothing, so tmux keeps the current window it picked itself.
     pub(super) fn select_tmux_tab(
         &mut self,
         tab_id: u64,
