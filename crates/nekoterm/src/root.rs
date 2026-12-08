@@ -12188,32 +12188,36 @@ impl Root {
     /// sharing `Dock::host` (fail-safe).
     pub(super) fn sync_files_prod_locks(&mut self, cx: &mut Context<Self>) {
         let lock_on = crate::prod_shield::sftp_lock_enabled(&self.settings);
-        let mut host_is_prod: HashMap<files_toggle::HostKey, bool> = HashMap::new();
-        let mut standalone: Vec<(Entity<crate::files::FilesView>, bool)> = Vec::new();
+        // The open SSH tabs per host, with their tab labels: a docked browser's lock follows
+        // them and names the one that made it Production (`files::files_prod_lock`).
+        let mut by_host: HashMap<
+            files_toggle::HostKey,
+            Vec<(String, crate::prod_shield::PaneEnv)>,
+        > = HashMap::new();
+        let mut locks: Vec<(
+            Entity<crate::files::FilesView>,
+            Option<crate::files::ProdLockInfo>,
+        )> = Vec::new();
         for (id, ps) in self.ws.panes() {
-            let is_prod = self.pane_state_env_label(id, ps, cx).is_production;
+            let env = self.pane_state_env_label(id, ps, cx);
             if let Pane::Ssh(v) = &ps.view {
-                let host = v.read(cx).host_key();
-                if is_prod {
-                    host_is_prod.insert(host, true);
-                }
                 if let Some(f) = v.read(cx).files_view() {
-                    standalone.push((f, lock_on && is_prod));
+                    locks.push((f, crate::files::files_prod_lock(lock_on, &env, &[])));
                 }
+                by_host
+                    .entry(v.read(cx).host_key())
+                    .or_default()
+                    .push((ps.title.clone(), env));
             }
         }
-        let mut docked: Vec<(Entity<crate::files::FilesView>, bool)> = Vec::new();
         for d in &self.docks {
-            let dock_prod = self.pane_state_env_label(d.id, &d.state, cx).is_production
-                || host_is_prod.get(&d.host).copied().unwrap_or(false);
+            let own = self.pane_state_env_label(d.id, &d.state, cx);
+            let same_host = by_host.get(&d.host).map(Vec::as_slice).unwrap_or(&[]);
             if let Some(f) = d.state.view.files(cx) {
-                docked.push((f, lock_on && dock_prod));
+                locks.push((f, crate::files::files_prod_lock(lock_on, &own, same_host)));
             }
         }
-        for (f, locked) in standalone.into_iter().chain(docked) {
-            let info = locked.then(|| crate::files::ProdLockInfo {
-                label: "Production".into(),
-            });
+        for (f, info) in locks {
             f.update(cx, |v, cx| v.set_prod_lock(info, cx));
         }
     }
