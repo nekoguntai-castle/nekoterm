@@ -931,8 +931,8 @@ impl Root {
         if self.focus_state(window, cx).blocks_content() || self.ws.tabs.is_empty() {
             return;
         }
-        let specs = self.picker_specs(cx);
-        let items = crate::ui::tabs::tab_picker_items(&specs, self.ws.active);
+        let (specs, numbers) = self.picker_specs(cx);
+        let items = crate::ui::tabs::tab_picker_items_numbered(&specs, self.ws.active, &numbers);
         self.show_tab_popup(TabMenuKind::Picker, items, at, window, cx);
     }
 
@@ -1002,7 +1002,9 @@ impl Root {
         };
         match id {
             "move_left" | "move_right" => {
-                if let Some(to) = tab_drag::step(idx, id == "move_right", self.ws.tabs.len()) {
+                if let Some(to) =
+                    crate::ui::tmux_rows::move_target(&self.tmux_rows(), idx, id == "move_right")
+                {
                     self.move_tab_to(idx, to, window, cx);
                 }
             }
@@ -1610,6 +1612,35 @@ mod tests {
         assert_eq!(right_tab_ids(&ids, 20), vec![30, 40]);
         assert_eq!(right_tab_ids(&ids, 40), Vec::<u64>::new());
         assert_eq!(right_tab_ids(&ids, 99), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn tmux_close_others_and_close_right_leave_out_a_sessions_windows() {
+        use crate::tab_activity::Activity;
+        use crate::ui::tmux_rows::{Session, WindowItem, build_rows, main_tab_ids};
+        let win = |tab_id| WindowItem {
+            tab_id,
+            label: format!("w{tab_id}"),
+            attention: false,
+            activity: Activity::None,
+        };
+        // Tabs: a plain tab, a session's gateway (2) with windows 3 and 4, another plain tab.
+        let all = [1, 2, 3, 4, 5];
+        let sessions = [Session {
+            gateway_tab: 2,
+            title: "main".into(),
+            color_index: 0,
+            windows: vec![win(3), win(4)],
+        }];
+        let rows = build_rows(&all, 0, &sessions);
+        let shown = main_tab_ids(&rows, &all);
+        assert_eq!(shown, vec![1, 2, 5]);
+        // From the session's entry: the tabs to its right are just the last plain tab, and the
+        // others are the two plain tabs; its own windows are never targets.
+        assert_eq!(right_tab_ids(&shown, 2), vec![5]);
+        assert_eq!(other_tab_ids(&shown, 2), vec![1, 5]);
+        // (Counting every workspace tab would have closed the windows under the kept entry.)
+        assert_eq!(right_tab_ids(&all, 2), vec![3, 4, 5]);
     }
 
     #[test]

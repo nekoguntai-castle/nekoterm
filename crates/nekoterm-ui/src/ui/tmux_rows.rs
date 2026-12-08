@@ -11,6 +11,7 @@
 //! (a strip along the top of its main-row tab and along the top of its second row) is one palette
 //! index worked out once per session; both strips take their colour from that index.
 
+use crate::tab_activity::Activity;
 use crate::tab_mark::{fnv1a, hsl};
 use crate::ui::palette::{Palette, hsla};
 use crate::ui::tabs::{TMUX_ROW_HEIGHT, TMUX_STRIP_HEIGHT};
@@ -67,6 +68,9 @@ pub fn session_title(host: &str, name: Option<&str>, fallback: &str) -> String {
 pub struct WindowItem {
     pub tab_id: u64,
     pub label: String,
+    /// The window's tab waits for the user (a prompt) / has output or a bell while not shown.
+    pub attention: bool,
+    pub activity: Activity,
 }
 
 /// One attached tmux session: its gateway tab and its windows (each already a tab of the
@@ -75,7 +79,8 @@ pub struct WindowItem {
 pub struct Session {
     pub gateway_tab: u64,
     pub title: String,
-    pub identity: String,
+    /// The palette entry, fixed when the session attached (renames and a late name never change it).
+    pub color_index: usize,
     pub windows: Vec<WindowItem>,
 }
 
@@ -106,6 +111,8 @@ pub struct RowItem {
     pub tab_id: u64,
     pub label: String,
     pub kind: ItemKind,
+    pub attention: bool,
+    pub activity: Activity,
 }
 
 /// The second row of the active session.
@@ -137,7 +144,7 @@ pub fn build_rows(tab_ids: &[u64], active: usize, sessions: &[Session]) -> Rows 
             tab_ids
                 .iter()
                 .position(|&t| t == s.gateway_tab)
-                .map(|_| (session_palette_index(&s.identity), s))
+                .map(|_| (s.color_index, s))
         })
         .collect();
     let hidden = |tab: u64| {
@@ -181,11 +188,15 @@ pub fn build_rows(tab_ids: &[u64], active: usize, sessions: &[Session]) -> Rows 
                 tab_id: s.gateway_tab,
                 label: "Overview".into(),
                 kind: ItemKind::Overview,
+                attention: false,
+                activity: Activity::None,
             }];
             items.extend(s.windows.iter().map(|w| RowItem {
                 tab_id: w.tab_id,
                 label: w.label.clone(),
                 kind: ItemKind::Window,
+                attention: w.attention,
+                activity: w.activity,
             }));
             let active_item = items.iter().position(|it| it.tab_id == active_id);
             rows.second = active_item.map(|active| SecondRow {
@@ -231,6 +242,102 @@ pub fn landing(session: &Session, last: Option<u64>) -> u64 {
         .unwrap_or(session.gateway_tab)
 }
 
+/// The sessions to draw when several gateways may share a tab: candidates come with their attach
+/// order, and the first-attached gateway of a tab owns the tab's entry. A later gateway in the
+/// same tab is dropped, so its windows stay ordinary tabs in the main row.
+pub fn pick_sessions(mut candidates: Vec<(u64, Session)>) -> Vec<Session> {
+    candidates.sort_by_key(|(seq, _)| *seq);
+    let mut out: Vec<Session> = Vec::new();
+    for (_, s) in candidates {
+        if out.iter().all(|o| o.gateway_tab != s.gateway_tab) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// The ids of the tabs the main row shows, in order.
+pub fn main_tab_ids(rows: &Rows, tab_ids: &[u64]) -> Vec<u64> {
+    rows.main
+        .iter()
+        .filter_map(|e| tab_ids.get(e.tab_index).copied())
+        .collect()
+}
+
+/// The place of the workspace tab `tab_index` in the main row and the length of the row.
+pub fn menu_place(rows: &Rows, tab_index: usize) -> Option<(usize, usize)> {
+    rows.main
+        .iter()
+        .position(|e| e.tab_index == tab_index)
+        .map(|p| (p, rows.main.len()))
+}
+
+/// Where "Move tab left / right" puts the tab at `tab_index`: the workspace place of the
+/// neighbouring main-row entry, so a session's hidden windows are stepped over. None at the ends.
+pub fn move_target(rows: &Rows, tab_index: usize, right: bool) -> Option<usize> {
+    let (pos, len) = menu_place(rows, tab_index)?;
+    let to = if right {
+        (pos + 1 < len).then_some(pos + 1)?
+    } else {
+        pos.checked_sub(1)?
+    };
+    Some(rows.main[to].tab_index)
+}
+
+/// The tab to show after the active window tab closes (with the other tabs of `closing`): the next
+/// item of the second row, else the previous one, else Overview; None when the active tab is not
+/// among `closing`.
+pub fn successor_after_close(row: &SecondRow, closing: &[u64]) -> Option<u64> {
+    let active = row.items.get(row.active)?;
+    if !closing.contains(&active.tab_id) {
+        return None;
+    }
+    let open = |it: &&RowItem| !closing.contains(&it.tab_id);
+    row.items[row.active + 1..]
+        .iter()
+        .find(open)
+        .or_else(|| row.items[..row.active].iter().rev().find(open))
+        .map(|it| it.tab_id)
+}
+
+/// What the session's main-row entry shows: the strongest attention and activity of the gateway tab
+/// and all of its windows.
+pub fn merged_marks(own: (bool, Activity), windows: &[(bool, Activity)]) -> (bool, Activity) {
+    windows
+        .iter()
+        .fold(own, |(a, m), &(wa, wm)| (a || wa, m.max(wm)))
+}
+
+/// Remember which tab of its session is shown (by gateway tab), and forget sessions whose gateway
+/// tab is gone. Overview counts: it is the gateway tab itself.
+pub fn record_last(last: &mut std::collections::HashMap<u64, u64>, rows: &Rows, tab_ids: &[u64]) {
+    last.retain(|gateway, _| tab_ids.contains(gateway));
+    if let Some(row) = &rows.second
+        && let Some(item) = row.items.get(row.active)
+    {
+        last.insert(row.gateway_tab, item.tab_id);
+    }
+}
+
+/// The sort key of a window: its tmux index while known (those not yet known come after, by id).
+pub fn window_sort_key(index: Option<u32>, window_id: u64) -> (u32, u64) {
+    (index.unwrap_or(u32::MAX), window_id)
+}
+
+/// A window's label: "<tmux index> <name>", just the name while the index is not known.
+pub fn window_label(index: Option<u32>, title: &str) -> String {
+    match index {
+        Some(i) => format!("{i} {title}"),
+        None => title.to_string(),
+    }
+}
+
+/// The height a tmux pane gets: the area's `base_height` less the second row where the area does
+/// not have it yet (`row_now` is what the area has taken for it, `row_full` the row's height).
+pub fn tmux_pane_height(base_height: f32, row_now: f32, row_full: f32) -> f32 {
+    (base_height - (row_full - row_now)).max(1.0)
+}
+
 /// The second row, drawn under the main row. `strip` is the session's colour (the same value the
 /// main-row entry's strip has).
 pub fn second_row_view(
@@ -239,6 +346,7 @@ pub fn second_row_view(
     p: &Palette,
     on_select: impl Fn(u64, &mut Window, &mut App) + Clone + 'static,
     on_close: impl Fn(u64, &mut Window, &mut App) + Clone + 'static,
+    scroll: &gpui::ScrollHandle,
     on_new: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let p = *p;
@@ -250,7 +358,8 @@ pub fn second_row_view(
         .flex_1()
         .min_w_0()
         .h_full()
-        .overflow_x_scroll();
+        .overflow_x_scroll()
+        .track_scroll(scroll);
     for (i, it) in row.items.iter().enumerate() {
         let is_active = i == row.active;
         let tid = it.tab_id;
@@ -288,6 +397,29 @@ pub fn second_row_view(
                     .whitespace_nowrap()
                     .child(it.label.clone()),
             );
+        if it.attention {
+            item = item.child(
+                div()
+                    .id(("tmux-row-attention", tid))
+                    .flex_none()
+                    .text_color(hsla(p.warn))
+                    .child("{25cf}")
+                    .tooltip(crate::ui::tooltip::chrome_tooltip(
+                        crate::ui::tabs::ATTENTION_TIP,
+                        p,
+                    )),
+            );
+        }
+        if let Some(tip) = it.activity.tooltip() {
+            let ground = if is_active { p.raised } else { p.panel };
+            item = item.child(crate::ui::tabs::activity_mark(
+                tid,
+                it.activity,
+                tip,
+                ground,
+                &p,
+            ));
+        }
         if it.kind == ItemKind::Window {
             item = item.child(
                 div()
@@ -307,27 +439,25 @@ pub fn second_row_view(
         }
         items = items.child(item);
     }
-    items = items.child(
-        div()
-            .id("tmux-row-new")
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .w(px(TMUX_ROW_HEIGHT))
-            .h_full()
-            .cursor_pointer()
-            .text_size(px(14.0))
-            .text_color(hsla(p.text_dim))
-            .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
-            .tooltip(crate::ui::tooltip::chrome_tooltip("New tmux window", p))
-            .child("+")
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(move |_, w, cx| {
-                on_new(w, cx);
-                cx.stop_propagation();
-            }),
-    );
+    let plus = div()
+        .id("tmux-row-new")
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(TMUX_ROW_HEIGHT))
+        .h_full()
+        .cursor_pointer()
+        .text_size(px(14.0))
+        .text_color(hsla(p.text_dim))
+        .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
+        .tooltip(crate::ui::tooltip::chrome_tooltip("New tmux window", p))
+        .child("+")
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, w, cx| {
+            on_new(w, cx);
+            cx.stop_propagation();
+        });
     div()
         .id("tmux-row")
         .relative()
@@ -348,6 +478,7 @@ pub fn second_row_view(
                 .bg(hsla(strip)),
         )
         .child(items)
+        .child(plus)
 }
 
 #[cfg(test)]
@@ -359,6 +490,8 @@ mod tests {
         WindowItem {
             tab_id,
             label: label.into(),
+            attention: false,
+            activity: Activity::None,
         }
     }
 
@@ -366,7 +499,11 @@ mod tests {
         Session {
             gateway_tab,
             title: format!("main \u{b7} web-01 #{gateway_tab}"),
-            identity: session_identity("web-01", Some("main"), gateway_tab),
+            color_index: session_palette_index(&session_identity(
+                "web-01",
+                Some("main"),
+                gateway_tab,
+            )),
             windows: windows.iter().map(|(t, l)| win(*t, l)).collect(),
         }
     }
@@ -444,7 +581,7 @@ mod tests {
         let parent = rows.main[1].session.as_ref().expect("badge").color_index;
         let strip = rows.second.as_ref().expect("row").color_index;
         assert_eq!(parent, strip);
-        assert_eq!(parent, session_palette_index(&s[0].identity));
+        assert_eq!(parent, s[0].color_index);
         for dark in [true, false] {
             assert_eq!(session_color(parent, dark), session_color(strip, dark));
         }
@@ -583,6 +720,181 @@ mod tests {
         assert_eq!(
             session_title("web-01", Some(""), "tmux gateway \u{b7} web-01"),
             "tmux gateway \u{b7} web-01"
+        );
+    }
+
+    fn marked(tab_id: u64, label: &str, attention: bool, activity: Activity) -> WindowItem {
+        WindowItem {
+            tab_id,
+            label: label.into(),
+            attention,
+            activity,
+        }
+    }
+
+    #[test]
+    fn two_gateways_in_one_tab_the_first_attached_owns_the_entry() {
+        let mut first = session(2, &[(10, "1 a")]);
+        first.title = "first".into();
+        let mut second = session(2, &[(20, "1 b")]);
+        second.title = "second".into();
+        let other = session(7, &[(30, "1 c")]);
+        // Attach order, not the order the candidates come in.
+        let picked = pick_sessions(vec![(5, second), (3, first), (4, other)]);
+        let titles: Vec<&str> = picked.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(titles, vec!["first", "main \u{b7} web-01 #7"]);
+        // The second gateway's window is not hidden: it stays an ordinary tab of the main row.
+        let tabs = [1u64, 2, 10, 20, 7, 30];
+        let rows = build_rows(&tabs, 0, &picked);
+        let ids: Vec<u64> = rows.main.iter().map(|e| tabs[e.tab_index]).collect();
+        assert_eq!(ids, vec![1, 2, 20, 7]);
+    }
+
+    #[test]
+    fn close_others_and_close_right_never_reach_a_sessions_windows() {
+        let rows = build_rows(&TABS, 0, &one_session());
+        let ids = main_tab_ids(&rows, &TABS);
+        assert_eq!(ids, vec![1, 2, 3]);
+        assert_eq!(
+            menu_place(&rows, 1),
+            Some((1, 3)),
+            "the gateway: place 2 of 3"
+        );
+        assert_eq!(menu_place(&rows, 2), None, "a window is not in the row");
+        assert_eq!(menu_place(&rows, 4), Some((2, 3)));
+    }
+
+    #[test]
+    fn move_tab_steps_over_a_sessions_hidden_windows() {
+        let rows = build_rows(&TABS, 0, &one_session());
+        // Tab 1 (place 0) moves right past the session: to the session's workspace place.
+        assert_eq!(move_target(&rows, 0, true), Some(1));
+        // The session (place 1, windows after it) moves right past tab 3 (workspace place 4).
+        assert_eq!(move_target(&rows, 1, true), Some(4));
+        // Tab 3 moves left past the session to the session's place, not into its windows.
+        assert_eq!(move_target(&rows, 4, false), Some(1));
+        assert_eq!(move_target(&rows, 0, false), None, "the visible left end");
+        assert_eq!(move_target(&rows, 4, true), None, "the visible right end");
+        assert_eq!(move_target(&rows, 2, true), None, "a window is not a place");
+    }
+
+    #[test]
+    fn closing_the_active_window_shows_a_neighbour_in_the_row_else_overview() {
+        let s = vec![session(2, &[(10, "1 a"), (11, "2 b"), (12, "3 c")])];
+        let tabs = [2u64, 10, 11, 12];
+        let row = |active| build_rows(&tabs, active, &s).second.expect("row");
+        assert_eq!(successor_after_close(&row(2), &[11]), Some(12), "the next");
+        assert_eq!(
+            successor_after_close(&row(3), &[12]),
+            Some(11),
+            "the last: the previous"
+        );
+        assert_eq!(successor_after_close(&row(1), &[10]), Some(11));
+        assert_eq!(
+            successor_after_close(&row(2), &[10, 11, 12]),
+            Some(2),
+            "every window closes: Overview"
+        );
+        assert_eq!(
+            successor_after_close(&row(0), &[10]),
+            None,
+            "Overview is not closing"
+        );
+        assert_eq!(
+            successor_after_close(&row(1), &[12]),
+            None,
+            "not the active tab"
+        );
+        let lone = vec![session(2, &[(10, "1 a")])];
+        let r = build_rows(&[2, 10], 1, &lone).second.expect("row");
+        assert_eq!(successor_after_close(&r, &[10]), Some(2));
+    }
+
+    #[test]
+    fn the_entry_and_the_row_show_what_background_windows_have() {
+        let own = (false, Activity::None);
+        let w = [
+            (false, Activity::Output),
+            (true, Activity::None),
+            (false, Activity::Bell),
+        ];
+        assert_eq!(merged_marks(own, &w), (true, Activity::Bell));
+        assert_eq!(
+            merged_marks((false, Activity::Output), &[]),
+            (false, Activity::Output)
+        );
+        assert_eq!(
+            merged_marks((true, Activity::None), &[]),
+            (true, Activity::None)
+        );
+        assert_eq!(merged_marks(own, &[]), (false, Activity::None));
+        // The row's items carry each window's own marks.
+        let s = vec![Session {
+            gateway_tab: 2,
+            title: "t".into(),
+            color_index: 0,
+            windows: vec![
+                marked(10, "1 a", false, Activity::Bell),
+                marked(11, "2 b", true, Activity::None),
+            ],
+        }];
+        let row = build_rows(&[2, 10, 11], 0, &s).second.expect("row");
+        assert_eq!(
+            (row.items[1].attention, row.items[1].activity),
+            (false, Activity::Bell)
+        );
+        assert_eq!(
+            (row.items[2].attention, row.items[2].activity),
+            (true, Activity::None)
+        );
+    }
+
+    #[test]
+    fn the_last_shown_tab_of_a_session_includes_overview_and_forgets_gone_sessions() {
+        let s = one_session();
+        let mut last = std::collections::HashMap::new();
+        record_last(&mut last, &build_rows(&TABS, 2, &s), &TABS);
+        assert_eq!(last.get(&2), Some(&10), "a window");
+        record_last(&mut last, &build_rows(&TABS, 1, &s), &TABS);
+        assert_eq!(last.get(&2), Some(&2), "Overview is remembered too");
+        assert_eq!(landing(&s[0], last.get(&2).copied()), 2);
+        record_last(&mut last, &build_rows(&TABS, 0, &s), &TABS);
+        assert_eq!(last.get(&2), Some(&2), "a plain tab changes nothing");
+        // The gateway tab went away.
+        record_last(&mut last, &build_rows(&[1, 3], 0, &[]), &[1, 3]);
+        assert!(last.is_empty());
+    }
+
+    #[test]
+    fn windows_are_ordered_and_labelled_by_their_tmux_index() {
+        // @7 has index 0, @3 has index 1: by index, not by id.
+        let mut v = [(Some(1u32), 3u64), (Some(0), 7), (None, 5), (None, 4)];
+        v.sort_by_key(|&(i, id)| window_sort_key(i, id));
+        assert_eq!(
+            v.map(|x| x.1),
+            [7, 3, 4, 5],
+            "unknown indexes come last, by id"
+        );
+        assert_eq!(window_label(Some(2), "logs"), "2 logs");
+        assert_eq!(window_label(None, "logs"), "logs");
+    }
+
+    #[test]
+    fn a_pane_is_sized_for_the_second_row_even_before_it_is_shown() {
+        assert_eq!(
+            tmux_pane_height(600.0, 26.0, 26.0),
+            600.0,
+            "the row is in the area"
+        );
+        assert_eq!(
+            tmux_pane_height(600.0, 0.0, 26.0),
+            574.0,
+            "a plain tab is shown now"
+        );
+        assert_eq!(
+            tmux_pane_height(10.0, 0.0, 26.0),
+            1.0,
+            "never below one pixel"
         );
     }
 }

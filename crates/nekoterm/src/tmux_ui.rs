@@ -622,20 +622,23 @@ fn convert_node(node: &TmuxLayoutNode, pane_map: &HashMap<TmuxPaneId, PaneId>) -
     }
 }
 
-/// One parsed line from `list-windows -F "#{window_id} #{window_active} #{window_layout} #{window_name}"`.
+/// One parsed line from `list-windows -F "#{window_id} #{window_active} #{window_index} #{window_layout} #{window_name}"`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListedWindow {
     pub window: TmuxWindowId,
     pub active: bool,
     pub layout: TmuxLayout,
+    /// The window's place in its session (`window_index`).
+    pub index: u32,
     pub name: String,
 }
 
 /// Parse one output line from `codec::encode_list_windows()`.
 pub fn parse_list_windows_line(line: &str) -> Option<ListedWindow> {
-    let mut parts = line.splitn(4, ' ');
+    let mut parts = line.splitn(5, ' ');
     let win_tok = parts.next()?;
     let active_tok = parts.next()?;
+    let index: u32 = parts.next()?.parse().ok()?;
     let layout_tok = parts.next()?;
     let raw_name = parts.next().unwrap_or("");
 
@@ -647,6 +650,7 @@ pub fn parse_list_windows_line(line: &str) -> Option<ListedWindow> {
         window,
         active,
         layout,
+        index,
         name,
     })
 }
@@ -744,6 +748,8 @@ pub struct GatewayWindowInfo {
     pub window: TmuxWindowId,
     pub tab_id: u64,
     pub name: String,
+    /// tmux's `window_index`, once a `list-windows` reply has said it.
+    pub index: Option<u32>,
     pub pane_count: usize,
     pub active: bool,
 }
@@ -845,6 +851,8 @@ pub struct TmuxController {
     window_to_tab: HashMap<TmuxWindowId, u64>,
     tab_to_window: HashMap<u64, TmuxWindowId>,
     window_names: HashMap<TmuxWindowId, String>,
+    /// Each window's tmux index, as the last `list-windows` reply gave it.
+    window_indexes: HashMap<TmuxWindowId, u32>,
     window_panes: HashMap<TmuxWindowId, Vec<TmuxPaneId>>,
     /// Local `PaneId`s whose tmux pane moved to another window before the old window's own
     /// `%layout-change` / `%window-close` arrived; drained on the old window's next update/close.
@@ -885,6 +893,7 @@ impl TmuxController {
             window_to_tab: HashMap::new(),
             tab_to_window: HashMap::new(),
             window_names: HashMap::new(),
+            window_indexes: HashMap::new(),
             window_panes: HashMap::new(),
             orphaned_panes: HashMap::new(),
             pane_to_local: HashMap::new(),
@@ -924,6 +933,11 @@ impl TmuxController {
         self.applying_inbound_layout = applying;
     }
 
+    /// The window tmux has current.
+    pub fn active_window(&self) -> Option<TmuxWindowId> {
+        self.client.state().active_window
+    }
+
     /// Snapshot of gateway health and active windows for rendering the gateway status view.
     pub fn gateway_summary(&self) -> GatewaySummary {
         let active_win = self.client.state().active_window;
@@ -947,12 +961,13 @@ impl TmuxController {
                     window,
                     tab_id,
                     name,
+                    index: self.window_indexes.get(&window).copied(),
                     pane_count,
                     active: active_win == Some(window),
                 }
             })
             .collect();
-        windows.sort_by_key(|w| w.window);
+        windows.sort_by_key(|w| (w.index.unwrap_or(u32::MAX), w.window));
         GatewaySummary {
             session_name,
             windows,
@@ -1086,6 +1101,7 @@ impl TmuxController {
                                     for line in &lines {
                                         if let Some(listed) = parse_list_windows_line(line) {
                                             self.window_names.insert(listed.window, listed.name);
+                                            self.window_indexes.insert(listed.window, listed.index);
                                             if let Some(sync) = self.apply_window_layout(
                                                 listed.window,
                                                 &listed.layout,
@@ -1372,6 +1388,7 @@ impl TmuxController {
         }
         self.tab_to_window.clear();
         self.window_names.clear();
+        self.window_indexes.clear();
         self.window_panes.clear();
         self.orphaned_panes.clear();
         self.pane_to_local.clear();
@@ -1550,6 +1567,7 @@ impl TmuxController {
         let tab_id = self.window_to_tab.remove(&window)?;
         self.tab_to_window.remove(&tab_id);
         self.window_names.remove(&window);
+        self.window_indexes.remove(&window);
         self.last_sent_size.remove(&window);
         self.pending_resizes.remove(&window);
         let tpanes = self.window_panes.remove(&window).unwrap_or_default();
@@ -1589,6 +1607,40 @@ mod tests {
 
     fn with_checksum(body: &str) -> String {
         format!("{:04x},{body}", tmux_layout_checksum(body))
+    }
+
+    #[test]
+    fn a_listed_window_carries_its_tmux_index() {
+        let lay = with_checksum("80x24,0,0,5");
+        let listed = parse_list_windows_line(&format!("@3 0 7 {lay} my win")).expect("parsed");
+        assert_eq!(listed.window, TmuxWindowId(3));
+        assert_eq!(listed.index, 7);
+        assert_eq!(listed.name, "my win");
+        // The old four-field line (no index) is not a line of this format.
+        assert!(parse_list_windows_line(&format!("@3 0 {lay} my win")).is_none());
+    }
+
+    #[test]
+    fn the_summary_lists_windows_in_tmux_order_with_their_index() {
+        let mut ctl = TmuxController::new(None);
+        let _ = ctl.feed_wire_bytes(b"\x1bP1000p");
+        let (lay_a, lay_b) = (with_checksum("80x24,0,0,5"), with_checksum("80x24,0,0,6"));
+        // Window @9 is tmux window 0 and @2 is window 1: the order is the index, not the id.
+        let response = format!(
+            "%begin 1 1 0\n%end 1 1 0\n%begin 2 2 1\n%end 2 2 1\n%begin 3 3 1\n@9 1 0 {lay_a} first\n@2 0 1 {lay_b} second\n%end 3 3 1\n"
+        );
+        let _ = ctl.feed_wire_bytes(response.as_bytes());
+        let s = ctl.gateway_summary();
+        let order: Vec<(u64, Option<u32>)> = s
+            .windows
+            .iter()
+            .map(|w| (w.window.as_u64(), w.index))
+            .collect();
+        assert_eq!(order, vec![(9, Some(0)), (2, Some(1))]);
+        // The current window is what tmux says with its events, not the list's flag.
+        assert_eq!(ctl.active_window(), None);
+        let _ = ctl.feed_wire_bytes(format!("%layout-change @2 {lay_b} {lay_b} *\n").as_bytes());
+        assert_eq!(ctl.active_window(), Some(TmuxWindowId(2)));
     }
 
     #[test]
@@ -1832,7 +1884,7 @@ mod tests {
         // then list-windows reply (flags=1).
         let lay5 = with_checksum("80x24,0,0,5");
         let response = format!(
-            "%begin 1 1 0\n%end 1 1 0\n%begin 2 2 1\n%end 2 2 1\n%begin 3 3 1\n@1 1 {lay5} main shell\n%end 3 3 1\n"
+            "%begin 1 1 0\n%end 1 1 0\n%begin 2 2 1\n%end 2 2 1\n%begin 3 3 1\n@1 1 0 {lay5} main shell\n%end 3 3 1\n"
         );
         let actions = ctl.feed_wire_bytes(response.as_bytes());
         let mut pane5 = None;
@@ -1958,7 +2010,7 @@ mod tests {
         // superseded by capture-pane rather than duplicated ahead of scrollback.
         let lay5 = with_checksum("80x24,0,0,5");
         let list_reply = format!(
-            "%output %5 stale-pre\n%begin 1 1 0\n%end 1 1 0\n%begin 2 2 1\n%end 2 2 1\n%begin 3 3 1\n@1 1 {lay5} work\n%end 3 3 1\n"
+            "%output %5 stale-pre\n%begin 1 1 0\n%end 1 1 0\n%begin 2 2 1\n%end 2 2 1\n%begin 3 3 1\n@1 1 0 {lay5} work\n%end 3 3 1\n"
         );
         let actions = ctl.feed_wire_bytes(list_reply.as_bytes());
         let mut pane5 = actions
@@ -2029,7 +2081,7 @@ mod tests {
         let _ = ctl.feed_wire_bytes(b"\x1bP1000p");
         let lay5 = with_checksum("80x24,0,0,5");
         let list_reply = format!(
-            "%output %5 pre-buf\n%begin 1 1 0\n%end 1 1 0\n%begin 2 2 1\n%end 2 2 1\n%begin 3 3 1\n@1 1 {lay5} work\n%end 3 3 1\n"
+            "%output %5 pre-buf\n%begin 1 1 0\n%end 1 1 0\n%begin 2 2 1\n%end 2 2 1\n%begin 3 3 1\n@1 1 0 {lay5} work\n%end 3 3 1\n"
         );
         let actions = ctl.feed_wire_bytes(list_reply.as_bytes());
         let mut pane5 = actions

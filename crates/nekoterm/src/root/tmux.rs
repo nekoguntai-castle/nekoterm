@@ -32,6 +32,11 @@ pub(super) struct TmuxGatewayState {
     /// Original sanitized label of the gateway pane before renaming to `"tmux gateway · <host>"`.
     pub host_label: String,
     pub controller: TmuxController,
+    /// The session's palette entry (`ui::tmux_rows`), fixed when the gateway is first seen so a
+    /// rename or a late session name never changes the colour.
+    pub color_index: usize,
+    /// Order the gateways were first seen in: when several share a tab, the first owns its entry.
+    pub attach_seq: u64,
     _cmd_task: Option<Task<()>>,
     _resize_task: Option<Task<()>>,
     resize_gen: u64,
@@ -84,10 +89,20 @@ impl Root {
     }
 
     /// The attached tmux sessions as the tab rows see them (`ui::tmux_rows`): each gateway tab with
-    /// the windows that are tabs of this window, in tmux order. A window's label is its tmux id and
-    /// name, the title its tab has.
-    pub(super) fn tmux_sessions(&self) -> Vec<tmux_rows::Session> {
-        let mut out = Vec::new();
+    /// the windows that are tabs of this window, in tmux order (the windows' own index). `specs` are
+    /// the tabs' specs (marks come from them; pass none where only the shape matters). A gateway
+    /// whose tab already belongs to an earlier gateway is dropped (`pick_sessions`), and a tab that
+    /// is itself a window of a session is not a session's entry.
+    pub(super) fn tmux_sessions(&self, specs: &[TabSpec]) -> Vec<tmux_rows::Session> {
+        let mark = |tab: u64| {
+            specs
+                .iter()
+                .find(|s| s.id == tab)
+                .map_or((false, crate::tab_activity::Activity::None), |s| {
+                    (s.attention, s.activity)
+                })
+        };
+        let mut candidates = Vec::new();
         for (&gateway_id, gw) in &self.tmux_gateways {
             if gw.phase != TmuxGatewayPhase::Attached {
                 continue;
@@ -96,34 +111,61 @@ impl Root {
                 continue;
             };
             let gateway = &self.ws.tabs[gi];
+            // A gateway that is itself shown as a window of another session is a window.
+            if self.tmux_virtual_tabs.contains_key(&gateway.id) {
+                continue;
+            }
             let summary = gw.controller.gateway_summary();
             let windows = summary
                 .windows
                 .iter()
+                .filter(|w| {
+                    // Only windows this gateway really shows (not the gateway's own tab).
+                    self.tmux_virtual_tabs
+                        .get(&w.tab_id)
+                        .is_some_and(|&(g, _)| g == gateway_id)
+                })
                 .filter_map(|w| {
                     let idx = self.ws.tab_index_by_id(w.tab_id)?;
+                    let (attention, activity) = mark(w.tab_id);
                     Some(tmux_rows::WindowItem {
                         tab_id: w.tab_id,
-                        label: format!("{} {}", w.window.as_u64(), self.ws.tabs[idx].title),
+                        label: tmux_rows::window_label(w.index, &self.ws.tabs[idx].title),
+                        attention,
+                        activity,
                     })
                 })
                 .collect();
             let name = summary.session_name.as_deref();
-            out.push(tmux_rows::Session {
-                gateway_tab: gateway.id,
-                title: tmux_rows::session_title(&gw.host_label, name, &gateway.title),
-                identity: tmux_rows::session_identity(&gw.host_label, name, gateway.id),
-                windows,
-            });
+            candidates.push((
+                gw.attach_seq,
+                tmux_rows::Session {
+                    gateway_tab: gateway.id,
+                    title: tmux_rows::session_title(&gw.host_label, name, &gateway.title),
+                    color_index: gw.color_index,
+                    windows,
+                },
+            ));
         }
-        out.sort_by_key(|s| s.gateway_tab);
-        out
+        tmux_rows::pick_sessions(candidates)
     }
 
-    /// What the two tab rows show now.
+    /// What the two tab rows show now (marks left out; see `tmux_rows_marked`).
     pub(super) fn tmux_rows(&self) -> tmux_rows::Rows {
+        self.tmux_rows_for(&[])
+    }
+
+    /// The rows with the tabs' marks (`specs` from `tab_specs`).
+    pub(super) fn tmux_rows_for(&self, specs: &[TabSpec]) -> tmux_rows::Rows {
         let ids: Vec<u64> = self.ws.tabs.iter().map(|t| t.id).collect();
-        tmux_rows::build_rows(&ids, self.ws.active, &self.tmux_sessions())
+        tmux_rows::build_rows(&ids, self.ws.active, &self.tmux_sessions(specs))
+    }
+
+    /// The ids of the tabs the main row shows, in order: what "Close other tabs", "Close tabs to
+    /// the right" and the tab menu count as the tabs (a session's windows are not among them).
+    pub(super) fn main_row_tab_ids(&self) -> Vec<u64> {
+        let ids: Vec<u64> = self.ws.tabs.iter().map(|t| t.id).collect();
+        tmux_rows::main_tab_ids(&self.tmux_rows(), &ids)
     }
 
     /// The height the second row takes: its own while the active tab belongs to a tmux session,
@@ -138,14 +180,16 @@ impl Root {
     }
 
     /// The main row's tabs (a tmux session's windows left out, its gateway entry carrying the
-    /// session's title, badge and colour), the active one's place in it, and the second row.
+    /// session's title, badge and colour, and the strongest marks of its windows), the active
+    /// one's place in it, and the second row. `all` are the workspace's tab specs, `rows` the rows
+    /// built from them (`tmux_rows_for`).
     pub(super) fn main_row_specs(
         &self,
-        cx: &gpui::App,
+        all: &[TabSpec],
+        rows: &tmux_rows::Rows,
     ) -> (Vec<TabSpec>, usize, Option<(tmux_rows::SecondRow, Color)>) {
-        let all = self.tab_specs(cx);
-        let rows = self.tmux_rows();
         let dark = crate::ui::palette::luminance(self.palette.panel) < 0.5;
+        let sessions = self.tmux_sessions(all);
         let specs = rows
             .main
             .iter()
@@ -158,29 +202,48 @@ impl Root {
                         windows: b.windows,
                         color: tmux_rows::session_color(b.color_index, dark),
                     });
+                    if let Some(sess) = sessions.iter().find(|x| x.gateway_tab == s.id) {
+                        let wins: Vec<_> = sess
+                            .windows
+                            .iter()
+                            .map(|w| (w.attention, w.activity))
+                            .collect();
+                        (s.attention, s.activity) =
+                            tmux_rows::merged_marks((s.attention, s.activity), &wins);
+                    }
                 }
                 s
             })
             .collect();
-        let second = rows.second.map(|r| {
+        let second = rows.second.clone().map(|r| {
             let color = tmux_rows::session_color(r.color_index, dark);
             (r, color)
         });
         (specs, rows.active_main.unwrap_or(0), second)
     }
 
-    /// Every tab for the overflow picker: a tmux window is listed as "<session> › <window>" so it
-    /// stays reachable though the main row leaves it out.
-    pub(super) fn picker_specs(&self, cx: &gpui::App) -> Vec<TabSpec> {
+    /// Every tab for the overflow picker, with the number key each main-row tab has: a tmux
+    /// window is listed as "<session> \u{203a} <window>" with no number (the main row leaves it
+    /// out, so no number key reaches it), and a session's gateway carries the session's title.
+    pub(super) fn picker_specs(&self, cx: &gpui::App) -> (Vec<TabSpec>, Vec<Option<u8>>) {
         let mut specs = self.tab_specs(cx);
-        for s in self.tmux_sessions() {
+        let rows = self.tmux_rows_for(&specs);
+        let mut numbers = vec![None; specs.len()];
+        let n = rows.main.len();
+        for (pos, e) in rows.main.iter().enumerate() {
+            numbers[e.tab_index] = crate::ui::tab_number::label(pos, n);
+            if let Some(b) = &e.session {
+                specs[e.tab_index].title = b.title.clone();
+            }
+        }
+        for s in self.tmux_sessions(&specs) {
             for w in &s.windows {
                 if let Some(spec) = specs.iter_mut().find(|t| t.id == w.tab_id) {
                     spec.title = format!("{} \u{203a} {}", s.title, w.label);
                 }
             }
         }
-        specs
+        (specs, numbers)
     }
 
     /// A click, number key or step on a main-row entry: a tmux session shows the window it showed
@@ -192,7 +255,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let target = self
-            .tmux_sessions()
+            .tmux_sessions(&[])
             .into_iter()
             .find(|s| s.gateway_tab == tab_id)
             .map_or(tab_id, |s| {
@@ -201,24 +264,35 @@ impl Root {
         self.select_tmux_tab(target, window, cx);
     }
 
-    /// Show the tab `tab_id`; a tmux window's tab also makes it tmux's current window, as the
-    /// gateway view's list does.
+    /// Show the tab `tab_id`. (`select` also makes a tmux window tmux's current window.)
     pub(super) fn select_tmux_tab(
         &mut self,
         tab_id: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(idx) = self.ws.tab_index_by_id(tab_id) else {
+        if let Some(idx) = self.ws.tab_index_by_id(tab_id) {
+            self.select(idx, window, cx);
+        }
+    }
+
+    /// Tell tmux the shown tab's window is its current one, whichever way the tab was reached (a
+    /// click, a number key, a step, the picker, a closed neighbour): when the shown tab is a tmux
+    /// window that tmux does not have current.
+    pub(super) fn sync_tmux_current_window(&mut self, cx: &mut Context<Self>) {
+        let Some(t) = self.ws.tabs.get(self.ws.active) else {
             return;
         };
-        self.select(idx, window, cx);
-        if let Some(&(gateway_id, tmux_win)) = self.tmux_virtual_tabs.get(&tab_id) {
-            let out = self
-                .tmux_gateways
-                .get_mut(&gateway_id)
-                .map(|g| g.controller.select_window(tmux_win))
-                .unwrap_or_default();
+        let Some(&(gateway_id, tmux_win)) = self.tmux_virtual_tabs.get(&t.id) else {
+            return;
+        };
+        let out = self
+            .tmux_gateways
+            .get_mut(&gateway_id)
+            .filter(|g| g.controller.active_window() != Some(tmux_win))
+            .map(|g| g.controller.select_window(tmux_win))
+            .unwrap_or_default();
+        if !out.is_empty() {
             self.write_tmux_gateway(gateway_id, &out, cx);
         }
     }
@@ -239,16 +313,19 @@ impl Root {
         }
     }
 
-    /// Remember which window of its session the shown tab is (for `select_main_entry`), and forget
-    /// windows that are gone.
+    /// Remember which tab of its session is shown (for `select_main_entry`; the Overview counts),
+    /// and forget sessions that are gone.
     pub(super) fn note_tmux_selection(&mut self) {
-        self.tmux_last_window
-            .retain(|_, win| self.tmux_virtual_tabs.contains_key(win));
-        if let Some(t) = self.ws.tabs.get(self.ws.active)
-            && let Some(gateway_tab) = self.tmux_gateway_tab_id_for_virtual_tab(t.id)
-        {
-            self.tmux_last_window.insert(gateway_tab, t.id);
-        }
+        let ids: Vec<u64> = self.ws.tabs.iter().map(|t| t.id).collect();
+        let rows = tmux_rows::build_rows(&ids, self.ws.active, &self.tmux_sessions(&[]));
+        tmux_rows::record_last(&mut self.tmux_last_window, &rows, &ids);
+    }
+
+    /// The tab to show when the tabs `closing` close: the neighbour in the second row when the
+    /// shown tab is a window of a session that closes (else the workspace's own rule).
+    pub(super) fn tmux_successor_after_close(&self, closing: &[u64]) -> Option<u64> {
+        let row = self.tmux_rows().second?;
+        tmux_rows::successor_after_close(&row, closing)
     }
 
     /// The gateway pane of the tmux session whose gateway tab is `tab_id`.
@@ -382,12 +459,25 @@ impl Root {
                 }
             }
         });
+        let gateway_tab = self
+            .ws
+            .tab_index_of(gateway_id)
+            .map_or(0, |i| self.ws.tabs[i].id);
+        let color_index = tmux_rows::session_palette_index(&tmux_rows::session_identity(
+            &host_label,
+            None,
+            gateway_tab,
+        ));
+        self.tmux_attach_counter += 1;
+        let attach_seq = self.tmux_attach_counter;
         self.tmux_gateways.insert(
             gateway_id,
             TmuxGatewayState {
                 phase,
                 host_label,
                 controller,
+                color_index,
+                attach_seq,
                 _cmd_task: Some(cmd_task),
                 _resize_task: None,
                 resize_gen: 0,
@@ -1117,7 +1207,16 @@ impl Root {
         let fw_enabled = crate::prod_shield::firewall_enabled(&self.settings);
         let custom_rules = Arc::new(crate::prod_shield::custom_rules(&self.settings));
         let clean_name = tab_title_text(&name, &tmux_win.to_string());
-        let size = self.content_size(window);
+        // The area as it will be once the session's second row is drawn.
+        let area = self.content_size(window);
+        let size = gpui::size(
+            area.width,
+            px(crate::ui::tmux_rows::tmux_pane_height(
+                f32::from(area.height),
+                self.tmux_row_height(),
+                crate::ui::tabs::TMUX_ROW_HEIGHT,
+            )),
+        );
 
         let mut new_states: Vec<(PaneId, PaneState)> = Vec::with_capacity(added_panes.len());
         for new_pane in added_panes {
@@ -1267,6 +1366,21 @@ impl Root {
         let mut active_removed = false;
         let old_active = self.ws.active;
         let prev_active_pane = self.ws.active_pane_id();
+        // Where to land when the shown window is among those closing: the neighbouring window of
+        // its session while the session is still drawn, else the session's gateway (Overview).
+        let closing: Vec<u64> = windows.iter().map(|w| w.tab_id).collect();
+        let successor = self
+            .ws
+            .tabs
+            .get(old_active)
+            .map(|t| t.id)
+            .and_then(|active| {
+                if !closing.contains(&active) {
+                    return None;
+                }
+                self.tmux_successor_after_close(&closing)
+                    .or_else(|| self.tmux_gateway_tab_id_for_virtual_tab(active))
+            });
         for w in windows {
             self.tmux_virtual_tabs.remove(&w.tab_id);
             for pid in &w.pane_ids {
@@ -1301,9 +1415,12 @@ impl Root {
             self.prune_marks();
             self.prune_quick_saves();
             if !self.ws.is_empty() {
-                self.select(self.ws.active.min(self.ws.tabs.len() - 1), window, cx);
+                let to = successor
+                    .and_then(|id| self.ws.tab_index_by_id(id))
+                    .unwrap_or(self.ws.active.min(self.ws.tabs.len() - 1));
+                self.select(to, window, cx);
             } else {
-                self.after_tab_removed(0, old_active, window, cx);
+                self.after_tab_removed(0, old_active, None, window, cx);
             }
         }
     }
