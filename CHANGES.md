@@ -16,7 +16,7 @@ RDP security, clipboard, and dynamic resize
 
 Live Broadcast Fleet Diff
 - Captures OSC 133 command output across broadcast panes, normalizes timestamps, IPs, hostnames, and whitespace, clusters identical hosts into a majority baseline, and highlights outlier panes with OUTLIER pills.
-- Resizable bottom Fleet Diff drawer with side-by-side/unified diff view, normalization toggles, Broadcast Bar live pill, and three-layer hidden-input and Private-pane redaction.
+- Resizable bottom Fleet Diff drawer with unified diff and raw output views, normalization toggles, Broadcast Bar live pill, and three-layer hidden-input and Private-pane redaction.
 
 Native tmux -CC control mode
 - Pure-Rust tmux control-mode engine and native workspace integration: remote tmux windows open as native tabs and split panes with tmux 3.2+ flow control, initial scrollback hydration, debounced resize, and graceful detach on close.
@@ -32,7 +32,7 @@ FIDO2 hardware security keys
 
 Dynamic host discovery
 - Discover Hosts dialog (sidebar button and Command Palette) queries Tailscale peers, local VMs (WSL, Multipass, Lima), and strictly opt-in AWS EC2 and SSM instances for one-click connect or bookmark creation.
-- Six machine-local discovery toggles and AWS profile/region controls on Settings > Connections (never imported or exported).
+- Four machine-local discovery toggles and AWS profile/region controls on Settings > Connections (never imported or exported).
 
 ## 0.1.1
 

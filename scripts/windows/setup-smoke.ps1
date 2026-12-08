@@ -15,7 +15,7 @@
    5. with the installed app running: install B and uninstall are refused (exit 3, message in the log) and the
       install tree is unchanged;
    5b. update flow: with the app running, setup C /S /waitpid=<app pid> /relaunch waits; the script closes the app
-      with WM_CLOSE about 2 s later; setup upgrades B 0.1.1-smoke to C 0.1.2-smoke (exit 0) and starts a new
+      with WM_CLOSE about 2 s later; setup upgrades B 9.9.1-smoke to C 9.9.2-smoke (exit 0) and starts a new
       nekoterm.exe from the install folder (new by id or start time), which is then closed. Failure after the wait
       (a locked file): exit 1, rolled back, the old app is relaunched. /waitpid timeout (hidden /waittimeout=1500):
       exit 4, nothing changed, no relaunch. A pid that is not running, or belongs to another program: no wait.
@@ -287,7 +287,7 @@ try {
         $ve = $zb.Entries | Where-Object { $_.FullName -match '/version\.txt$' } | Select-Object -First 1
         $root = $ve.FullName -replace 'version\.txt$', ''
         $ve.Delete()
-        $w = New-Object IO.StreamWriter($zb.CreateEntry($root + 'version.txt').Open()); $w.WriteLine('0.1.1-smoke'); $w.Dispose()
+        $w = New-Object IO.StreamWriter($zb.CreateEntry($root + 'version.txt').Open()); $w.WriteLine('9.9.1-smoke'); $w.Dispose()
         $w = New-Object IO.StreamWriter($zb.CreateEntry($root + 'licenses/upgrade-extra.txt').Open()); $w.WriteLine('added by the upgrade'); $w.Dispose()
         $gone = $zb.Entries | Where-Object { $_.FullName -eq ($root + 'licenses/ConPTY-MIT-LICENSE.txt') } | Select-Object -First 1
         if ($gone) { $gone.Delete() }
@@ -297,10 +297,10 @@ try {
     $archName = ($Setup -replace '^.*-(arm64|x64)\.exe$', '$1')
     $bOut = Join-Path $work 'b'
     & $BuildScript -Arch $archName -Zip $zipA -OutDir $bOut -Stub $stubFile -TestPayloadVersionMismatch | Out-Null
-    $setupB = Join-Path $bOut "NekoTerm-Setup-0.1.1-smoke-$archName.exe"
+    $setupB = Join-Path $bOut "NekoTerm-Setup-9.9.1-smoke-$archName.exe"
     if (-not (Test-Path -LiteralPath $setupB)) { throw "setup B was not built: $setupB" }
     # Setups C and D: the same package as B with newer versions, so the update scenarios are real upgrades
-    # (installed B 0.1.1-smoke -> C 0.1.2-smoke -> D 0.1.3-smoke).
+    # (installed B 9.9.1-smoke -> C 9.9.2-smoke -> D 9.9.3-smoke).
     function New-VersionSetup([string]$Ver) {
         $z = Join-Path $work "v-$Ver.zip"
         Copy-Item -LiteralPath $zipA -Destination $z -Force
@@ -317,14 +317,14 @@ try {
         if (-not (Test-Path -LiteralPath $p)) { throw "setup $Ver was not built: $p" }
         $p
     }
-    $setupC = New-VersionSetup '0.1.2-smoke'
-    $setupD = New-VersionSetup '0.1.3-smoke'
+    $setupC = New-VersionSetup '9.9.2-smoke'
+    $setupD = New-VersionSetup '9.9.3-smoke'
 
     $r = Invoke-Setup $setupB (@('/S', "/dir=$inst") + $hooks) $envData
     Check 'upgrade in place: exit 0, new version in registry and manifest' {
         $k = Get-ItemProperty -LiteralPath $regPath
         $mf = Get-Content -LiteralPath $manifestPath
-        if ($r.Code -eq 0 -and $k.DisplayVersion -eq '0.1.1-smoke' -and ($mf -contains 'version=0.1.1-smoke')) { 'DisplayVersion 0.1.1-smoke' } else { throw "exit $($r.Code) $($r.Log)" }
+        if ($r.Code -eq 0 -and $k.DisplayVersion -eq '9.9.1-smoke' -and ($mf -contains 'version=9.9.1-smoke')) { 'DisplayVersion 9.9.1-smoke' } else { throw "exit $($r.Code) $($r.Log)" }
     } | Out-Null
     Check 'upgrade: added file present, removed file gone, no .nt-new/.nt-old leftovers, desktop shortcut kept in manifest' {
         $leftovers = @(Get-ChildItem -LiteralPath $inst -Recurse -Force | Where-Object { $_.Name -match '\.nt-(new|old)$' })
@@ -356,7 +356,7 @@ try {
     Check 'no process left in the install folder' { @(Get-Procs $inst).Count -eq 0 } | Out-Null
 
     # 5b. the in-app update: the app runs "Setup /S /waitpid=<pid> /relaunch" and exits about 2 s later.
-    #     Installed now: B (0.1.1-smoke). C (0.1.2-smoke) is the real upgrade; D (0.1.3-smoke) comes later.
+    #     Installed now: B (9.9.1-smoke). C (9.9.2-smoke) is the real upgrade; D (9.9.3-smoke) comes later.
     foreach ($badArg in '/waitpid=abc', '/waitpid=0', '/waitpid=-4', '/waitpid=', '/waittimeout=500') {
         Check "bad argument $badArg is a usage error (exit 2)" { $c = (Invoke-Setup $setupC (@('/S', "/dir=$inst", $badArg) + $hooks) $envData).Code; if ($c -eq 2) { 'exit 2' } else { throw "exit $c" } } | Out-Null
     }
@@ -380,7 +380,7 @@ try {
 
     $app = Start-App
     $alive = Wait-Until { $app.Refresh(); -not $app.HasExited -and $app.MainWindowHandle -ne 0 } 20
-    Check 'update: the installed app (0.1.1-smoke) started and shows a window' { if ($alive) { "pid $($app.Id)" } else { $false } } | Out-Null
+    Check 'update: the installed app (9.9.1-smoke) started and shows a window' { if ($alive) { "pid $($app.Id)" } else { $false } } | Out-Null
     $old = [pscustomobject]@{ Id = $app.Id; StartTime = $app.StartTime }
     $treeBefore = Get-TreeHashes $inst
     $from = Get-LogLength
@@ -398,10 +398,10 @@ try {
     Check 'update: the app had exited from WM_CLOSE (not killed by the script) and nothing was replaced while it ran' {
         if ($app.HasExited -and $treeWhileWaiting -eq $treeBefore) { 'ok' } else { throw "app exited=$($app.HasExited), tree unchanged while waiting=$($treeWhileWaiting -eq $treeBefore)" }
     } | Out-Null
-    Check 'update: upgraded 0.1.1-smoke -> 0.1.2-smoke (registry and manifest)' {
+    Check 'update: upgraded 9.9.1-smoke -> 9.9.2-smoke (registry and manifest)' {
         $k = Get-ItemProperty -LiteralPath $regPath
         $mf = Get-Content -LiteralPath $manifestPath
-        if ($k.DisplayVersion -eq '0.1.2-smoke' -and ($mf -contains 'version=0.1.2-smoke') -and $ulog -notmatch 'downgrade') { 'DisplayVersion 0.1.2-smoke' } else { throw "DisplayVersion $($k.DisplayVersion), expected 0.1.2-smoke; log: $ulog" }
+        if ($k.DisplayVersion -eq '9.9.2-smoke' -and ($mf -contains 'version=9.9.2-smoke') -and $ulog -notmatch 'downgrade') { 'DisplayVersion 9.9.2-smoke' } else { throw "DisplayVersion $($k.DisplayVersion), expected 9.9.2-smoke; log: $ulog" }
     } | Out-Null
     $fresh = $null
     Check 'update: /relaunch started a new nekoterm.exe from the install folder' {
@@ -436,9 +436,9 @@ try {
         Wait-Until { $script:fresh = Get-NewApp $old; [bool]$script:fresh } 20 | Out-Null
     } finally { $lock.Dispose() }
     $ulog = Get-LogSince $from
-    Check 'failed update (locked file): exit 1, rolled back to 0.1.2-smoke, tree unchanged' {
+    Check 'failed update (locked file): exit 1, rolled back to 9.9.2-smoke, tree unchanged' {
         $k = Get-ItemProperty -LiteralPath $regPath
-        if ($alive -and $app.HasExited -and $exited -and $su.ExitCode -eq 1 -and $ulog -match 'FAILED \(1\)' -and $k.DisplayVersion -eq '0.1.2-smoke' -and (Get-TreeHashes $inst) -eq $treeBefore) { 'exit 1' } else { throw "alive=$alive app exited=$($app.HasExited) exited=$exited exit=$(if ($exited) { $su.ExitCode }) version $($k.DisplayVersion): $ulog" }
+        if ($alive -and $app.HasExited -and $exited -and $su.ExitCode -eq 1 -and $ulog -match 'FAILED \(1\)' -and $k.DisplayVersion -eq '9.9.2-smoke' -and (Get-TreeHashes $inst) -eq $treeBefore) { 'exit 1' } else { throw "alive=$alive app exited=$($app.HasExited) exited=$exited exit=$(if ($exited) { $su.ExitCode }) version $($k.DisplayVersion): $ulog" }
     } | Out-Null
     Check 'failed update: the existing (old) nekoterm.exe was relaunched and the log says so' {
         if ($fresh -and $ulog -match 'relaunched the existing NekoTerm') { "pid $($fresh.Id)" } else { throw "no relaunched app: $ulog" }
@@ -477,7 +477,7 @@ try {
     $dt = ([DateTime]::UtcNow - $t0).TotalMilliseconds
     Check 'waitpid with a pid that is not running: no wait, upgrades 0.1.2 -> 0.1.3 (exit 0), nothing started' {
         $k = Get-ItemProperty -LiteralPath $regPath
-        if ($r.Code -eq 0 -and $r.Log -match 'is not running|has exited' -and $dt -lt 10000 -and $k.DisplayVersion -eq '0.1.3-smoke' -and @(Get-Procs $inst).Count -eq 0) { "exit 0 in $([math]::Round($dt)) ms" } else { throw "exit $($r.Code) in $([math]::Round($dt)) ms, version $($k.DisplayVersion): $($r.Log)" }
+        if ($r.Code -eq 0 -and $r.Log -match 'is not running|has exited' -and $dt -lt 10000 -and $k.DisplayVersion -eq '9.9.3-smoke' -and @(Get-Procs $inst).Count -eq 0) { "exit 0 in $([math]::Round($dt)) ms" } else { throw "exit $($r.Code) in $([math]::Round($dt)) ms, version $($k.DisplayVersion): $($r.Log)" }
     } | Out-Null
     # a pid that belongs to another program (pid reuse): not waited for
     $other = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList '-NoProfile', '-Command', 'Start-Sleep 60' -PassThru
@@ -572,7 +572,7 @@ try {
     # 7d. downgrade: allowed with /S, and logged
     $r0 = Invoke-Setup $setupB (@('/S', "/dir=$xi") + $hx)
     $r = Invoke-Setup $Setup (@('/S', "/dir=$xi") + $hx)
-    Check 'silent downgrade 0.1.1-smoke -> setup version: proceeds (exit 0) and is logged' {
+    Check 'silent downgrade 9.9.1-smoke -> setup version: proceeds (exit 0) and is logged' {
         $k = Get-ItemProperty -LiteralPath $xKey
         if ($r0.Code -eq 0 -and $r.Code -eq 0 -and $r.Log -match 'downgrade' -and $k.DisplayVersion -eq $version) { "DisplayVersion $($k.DisplayVersion)" } else { throw "exit $($r0.Code)/$($r.Code), version $($k.DisplayVersion): $($r.Log)" }
     } | Out-Null
