@@ -49,7 +49,7 @@ const MIN_MEASURED: &[(SettingsSection, usize, usize)] = &[
     (SettingsSection::Terminal, 8, 6),
     (SettingsSection::Shell, 3, 0),
     (SettingsSection::Window, 4, 3),
-    (SettingsSection::Connections, 4, 0),
+    (SettingsSection::Connections, 6, 0),
     (SettingsSection::Logging, 7, 1),
     (SettingsSection::Secrets, 3, 1),
     (SettingsSection::Profiles, 1, 0),

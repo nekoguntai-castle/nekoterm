@@ -4591,6 +4591,62 @@ impl Root {
         );
     }
 
+    /// Open a new local PTY tab for a discovered local VM or AWS SSM host.
+    fn open_discovered_local(
+        &mut self,
+        title: String,
+        connect: nekoterm_core::host_discovery::HostConnect,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (base_spec, fallback_title) =
+            match nekoterm_core::host_discovery::local_spawn_spec(&connect, 80, 24) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    self.toast(ToastLevel::Error, e.to_string(), cx);
+                    return;
+                }
+            };
+        let tab_title = {
+            let clean = nekoterm_core::host_discovery::sanitize_text(&title, 64);
+            if clean.is_empty() {
+                fallback_title
+            } else {
+                clean
+            }
+        };
+        let shell_kind = if base_spec.exec.eq_ignore_ascii_case("wsl.exe") {
+            Some(nekoterm_core::shell::ShellKind::Wsl)
+        } else {
+            Some(nekoterm_core::shell::ShellKind::Posix)
+        };
+        let (exec, args, cwd, env) = (base_spec.exec, base_spec.args, base_spec.cwd, base_spec.env);
+        let launch = LocalLaunch {
+            spec: Arc::new(move |c, r| nekoterm_core::SpawnSpec {
+                exec: exec.clone(),
+                args: args.clone(),
+                cwd: cwd.clone(),
+                env: env.clone(),
+                cols: c,
+                rows: r,
+            }),
+            post_input: None,
+            shell_kind,
+        };
+        self.open_local_launch_at(
+            tab_title,
+            "discovered",
+            None,
+            Layers::default(),
+            None,
+            None,
+            launch,
+            Placement::NewTab,
+            window,
+            cx,
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build_local_launch_entry(
         &mut self,
@@ -7382,6 +7438,9 @@ impl Root {
         if let Pane::RemoteDesktop(v) = view {
             v.update(cx, |v, cx| v.teardown(Some(window), cx));
         }
+        if let Pane::Ssh(s) = view {
+            s.update(cx, |s, _| s.drop_retired_files_images(window));
+        }
         if let Some(f) = view.files(cx) {
             if let Some(hk) = f.read(cx).host_key().map(str::to_string) {
                 let closing_eid = f.entity_id();
@@ -7403,7 +7462,10 @@ impl Root {
                 self.handle_request(AppRequest::CloseDialogOf(eid), None, window, cx);
             }
             let places = f.read(cx).leftover_places();
-            let rx = f.update(cx, |f, _| f.shutdown(crate::files::SHUTDOWN_BOUND));
+            let rx = f.update(cx, |f, _| {
+                f.drop_gpu_images(window);
+                f.shutdown(crate::files::SHUTDOWN_BOUND)
+            });
             // Told when the clean-up did not finish in time: what may be left, and where.
             let (tx, forwarded) = futures::channel::oneshot::channel();
             cx.spawn(async move |this, cx| {
@@ -8444,8 +8506,19 @@ impl Root {
                 });
             }
             AppRequest::SaveQuickAsBookmark(text) => self.save_quick_as_bookmark(text, window, cx),
-            AppRequest::ConnectQuick(text) => self.connect_recent(text, window, cx),
+            AppRequest::ConnectQuick(text) => {
+                if let Some(id) = source {
+                    self.remove_modal(id, window, cx);
+                }
+                self.connect_recent(text, window, cx);
+            }
             AppRequest::AttachContainer(target) => self.attach_container(target, window, cx),
+            AppRequest::OpenDiscoveredLocal { title, connect } => {
+                if let Some(id) = source {
+                    self.remove_modal(id, window, cx);
+                }
+                self.open_discovered_local(title, connect, window, cx);
+            }
             AppRequest::OpenShellProfile(profile) => {
                 self.new_local_tab_with_profile(&profile, window, cx)
             }
@@ -9572,6 +9645,7 @@ impl Root {
             Action::ManageTriggers => self.open_dialog(DialogKind::Triggers, window, cx),
             Action::GenerateSshKey => self.open_dialog(DialogKind::Keygen, window, cx),
             Action::Containers => self.open_dialog(DialogKind::Containers, window, cx),
+            Action::DiscoverHosts => self.open_dialog(DialogKind::HostDiscovery, window, cx),
             Action::ToggleAiAssistant => self.toggle_ai_panel(window, cx),
             Action::ToggleWidgets => self.toggle_widgets_panel(window, cx),
             Action::ToggleFleetDiff => self.toggle_fleet_diff_panel(window, cx),

@@ -951,6 +951,89 @@ fn drop_mismatched_pending_uploads(
     before - pending.len()
 }
 
+/// Active FIDO2 hardware security key touch prompt state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TouchPromptState {
+    /// Named jump/target hop when connecting through multiple hops (`hop.total > 1`).
+    hop: Option<String>,
+    key_type: String,
+    fingerprint: String,
+    comment: nekoterm_core::ssh::Untrusted,
+}
+
+impl TouchPromptState {
+    fn callout_text(&self) -> String {
+        match &self.hop {
+            Some(hop) => format!(
+                "Touch your security key for {hop} ({}, {}) — press Esc to cancel",
+                self.key_type, self.fingerprint
+            ),
+            None => format!(
+                "Touch your security key ({}, {}) — press Esc to cancel",
+                self.key_type, self.fingerprint
+            ),
+        }
+    }
+}
+
+/// Log lines emitted for a security-key touch prompt: keeps untrusted agent comments clearly
+/// attributed on a separate line rather than interpolating them into NekoTerm's own instruction.
+fn touch_log_lines(
+    hop: &nekoterm_core::ssh::Hop,
+    key_type: &str,
+    fingerprint: &str,
+    comment: &nekoterm_core::ssh::Untrusted,
+) -> Vec<String> {
+    let mut lines = vec![format!(
+        "Touch your security key for {} ({key_type}, {fingerprint})...",
+        hop.describe()
+    )];
+    if !comment.is_empty() {
+        lines.push(format!("Key comment (from SSH agent): {comment}"));
+    }
+    lines
+}
+
+/// Pure transition rule for `touch_waiting` across `Progress` notifications.
+fn apply_touch_progress(touch: &mut Option<TouchPromptState>, p: &Progress) {
+    match p {
+        Progress::SecurityKeyTouch {
+            hop,
+            key_type,
+            fingerprint,
+            comment,
+        } => {
+            *touch = Some(TouchPromptState {
+                hop: (hop.total > 1).then(|| hop.describe()),
+                key_type: key_type.clone(),
+                fingerprint: fingerprint.clone(),
+                comment: comment.clone(),
+            });
+        }
+        Progress::SecurityKeyDone { .. }
+        | Progress::Connected
+        | Progress::Connecting { .. }
+        | Progress::Handshake { .. }
+        | Progress::Authenticating { .. } => {
+            *touch = None;
+        }
+        Progress::Banner { .. } | Progress::Warning(_) => {}
+    }
+}
+
+/// Whether this progress event requires live user interaction (suppressing auto-reconnect loops
+/// if the attempt later times out or fails while the user is away).
+fn progress_is_interactive(p: &Progress) -> bool {
+    matches!(p, Progress::SecurityKeyTouch { .. })
+}
+
+/// Entering any down, running, or closed state always clears a pending security key touch prompt.
+fn clear_touch_for_state(touch: &mut Option<TouchPromptState>, next: &State) {
+    if next.is_down() || matches!(next, State::Running | State::Closed) {
+        *touch = None;
+    }
+}
+
 pub struct SshView {
     /// The size of the pane this view sits in (set by the root whenever the layout changes). A
     /// session that starts or restarts begins with it, never with another pane's size.
@@ -963,6 +1046,8 @@ pub struct SshView {
     state: State,
     log: std::collections::VecDeque<LogLine>,
     prompt: Option<Prompt>,
+    /// Active FIDO2 hardware security key touch prompt; cleared on done/connected/cancel/down.
+    touch_waiting: Option<TouchPromptState>,
     term: Option<Entity<TerminalView>>,
     /// The emulator of the last session that showed output: the next session starts from its text
     /// (see `history`).
@@ -1010,6 +1095,9 @@ pub struct SshView {
     /// The road the browser's current session took; a reconnect over another road does not
     /// carry the browser (and its queue) over. See `route_identity`.
     files_route: Option<crate::route_identity::RouteIdentity>,
+    /// GPU preview textures retired from a dropped `FilesView` when no `Window` was available,
+    /// drained via `window.drop_image` on the next `SshView::render`.
+    retired_files_images: Vec<Arc<gpui::RenderImage>>,
     /// The window hosting this pane, as told by the root (see `set_host_window`).
     host_window: Option<gpui::WindowId>,
     /// Confirmed terminal-drop uploads waiting for this Files-mode view's SFTP session to attach.
@@ -1642,6 +1730,7 @@ impl SshView {
             state: State::Running,
             log: std::collections::VecDeque::new(),
             prompt: None,
+            touch_waiting: None,
             term: None,
             _term_sub: None,
             observe: false,
@@ -1660,6 +1749,7 @@ impl SshView {
             files_mode: false,
             files: None,
             files_route: None,
+            retired_files_images: Vec::new(),
             host_window: None,
             pending_drop_uploads: Vec::new(),
             _files_sub: None,
@@ -1729,6 +1819,7 @@ impl SshView {
             state: State::Connecting,
             log: std::collections::VecDeque::new(),
             prompt: None,
+            touch_waiting: None,
             term: None,
             _term_sub: None,
             observe: false,
@@ -1747,6 +1838,7 @@ impl SshView {
             files_mode,
             files: None,
             files_route: None,
+            retired_files_images: Vec::new(),
             host_window: None,
             pending_drop_uploads: Vec::new(),
             _files_sub: None,
@@ -1808,6 +1900,7 @@ impl SshView {
             state: State::Connecting,
             log: std::collections::VecDeque::new(),
             prompt: None,
+            touch_waiting: None,
             term: None,
             _term_sub: None,
             observe: false,
@@ -1826,6 +1919,7 @@ impl SshView {
             files_mode: false,
             files: None,
             files_route: None,
+            retired_files_images: Vec::new(),
             host_window: None,
             pending_drop_uploads: Vec::new(),
             _files_sub: None,
@@ -1935,6 +2029,7 @@ impl SshView {
             state: State::Running,
             log: std::collections::VecDeque::new(),
             prompt: None,
+            touch_waiting: None,
             term: None,
             _term_sub: None,
             observe: false,
@@ -1953,6 +2048,7 @@ impl SshView {
             files_mode: true,
             files: Some((dest, files_view)),
             files_route: None,
+            retired_files_images: Vec::new(),
             host_window: None,
             pending_drop_uploads: Vec::new(),
             _files_sub: None,
@@ -2060,6 +2156,7 @@ impl SshView {
             state: State::Authenticating,
             log: std::collections::VecDeque::new(),
             prompt: None,
+            touch_waiting: None,
             term: None,
             _term_sub: None,
             observe: false,
@@ -2078,6 +2175,7 @@ impl SshView {
             files_mode: false,
             files: None,
             files_route: None,
+            retired_files_images: Vec::new(),
             host_window: None,
             pending_drop_uploads: Vec::new(),
             _files_sub: None,
@@ -2188,6 +2286,7 @@ impl SshView {
 
     #[cfg(all(test, not(windows)))]
     pub(crate) fn cancel_connect_for_test(&mut self) {
+        self.touch_waiting = None;
         self._connect = None;
         self._pump = None;
     }
@@ -2196,7 +2295,7 @@ impl SshView {
     pub(crate) fn test_arm_countdown(&mut self) -> u64 {
         self.cancel_connect_for_test();
         self.auto_reconnect.on_connected();
-        self.state = State::Failed(Reason::ConnectionLost("drop".into()));
+        self.set_state(State::Failed(Reason::ConnectionLost("drop".into())));
         let (g, _) = self
             .auto_reconnect
             .on_disconnect(
@@ -2941,6 +3040,13 @@ impl SshView {
         }
     }
 
+    /// Drain any GPU preview textures collected from a previously dropped `FilesView`.
+    pub fn drop_retired_files_images(&mut self, window: &mut Window) {
+        for img in self.retired_files_images.drain(..) {
+            let _ = window.drop_image(img);
+        }
+    }
+
     pub fn files_view(&self) -> Option<Entity<crate::files::FilesView>> {
         self.files.as_ref().map(|(_, f)| f.clone())
     }
@@ -3110,6 +3216,11 @@ impl SshView {
             })
     }
 
+    fn set_state(&mut self, next: State) {
+        clear_touch_for_state(&mut self.touch_waiting, &next);
+        self.state = next;
+    }
+
     fn start_connect(
         &mut self,
         saved: SavedSecrets,
@@ -3117,6 +3228,7 @@ impl SshView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.touch_waiting = None;
         self.stop_agent_fwd_on_end();
         self.agent_fwd_conn = None;
         self.forwarding_popover = ForwardingPopover::None;
@@ -3154,6 +3266,7 @@ impl SshView {
                 // Target changed (e.g. "Edit and retry" or bookmark retarget): drop the old
                 // browser so its Slot and TransferQueue can never upload to or delete on the new host.
                 dropped_files_pending = f.read(cx).has_pending_uploads();
+                f.update(cx, |f, _| f.drop_gpu_images(window));
                 self.files = None;
                 self._files_sub = None;
             } else {
@@ -3173,7 +3286,7 @@ impl SshView {
             p.finish(false, cx);
         }
         self.log.clear();
-        self.state = State::Connecting;
+        self.set_state(State::Connecting);
         self.last_method = None;
         self.drop_offer(cx);
         self.quick_secret = None;
@@ -3659,7 +3772,7 @@ impl SshView {
         match spawned {
             Ok(h) => self._connect = Some(AbortOnDrop(h)),
             Err(e) => {
-                self.state = State::Failed(Reason::Other(e.to_string()));
+                self.set_state(State::Failed(Reason::Other(e.to_string())));
                 self.cancel_pending_drop_uploads(cx);
             }
         }
@@ -3675,6 +3788,8 @@ impl SshView {
     }
 
     fn make_prompt(&mut self, req: PromptReq, cx: &mut Context<Self>) {
+        // An interactive prompt is mutually exclusive with a pending security-key touch banner.
+        self.touch_waiting = None;
         #[cfg(feature = "test-hooks")]
         {
             let kind = match &req {
@@ -3971,7 +4086,7 @@ impl SshView {
             ViewEvent::Tmux(msg) => cx.emit(SshEvent::Tmux(msg.clone())),
         }));
         self.term = Some(view);
-        self.state = State::Running;
+        self.set_state(State::Running);
         self.sync_metrics_poller(cx);
         self.saw_interactive_prompt = false;
         self.auto_reconnect.on_connected();
@@ -4030,6 +4145,13 @@ impl SshView {
     fn on_msg(&mut self, m: UiMsg, cx: &mut Context<Self>) {
         match m {
             UiMsg::Progress(p) => {
+                apply_touch_progress(&mut self.touch_waiting, &p);
+                if progress_is_interactive(&p) {
+                    // Treat physical touch prompts like interactive prompts so auto-reconnect
+                    // does not loop re-triggering security key / Windows Hello dialogs when
+                    // the user is away.
+                    self.saw_interactive_prompt = true;
+                }
                 match p {
                     Progress::Connecting {
                         host,
@@ -4042,7 +4164,7 @@ impl SshView {
                         } else {
                             format!("Connecting to {host}:{port}...")
                         });
-                        self.state = State::Connecting;
+                        self.set_state(State::Connecting);
                     }
                     Progress::Handshake { host } => {
                         self.log_ours(format!("Negotiating encryption with {host}..."))
@@ -4050,7 +4172,7 @@ impl SshView {
                     Progress::Authenticating { user, method } => {
                         self.last_method = Some(method);
                         self.log_ours(format!("Authenticating as {user} ({method})..."));
-                        self.state = State::Authenticating;
+                        self.set_state(State::Authenticating);
                     }
                     // Server-controlled text: capped, labelled with its source, drawn apart from our own lines.
                     Progress::Banner { hop, text } => {
@@ -4066,6 +4188,18 @@ impl SshView {
                         text: w,
                         kind: LogKind::Warning,
                     }),
+                    Progress::SecurityKeyTouch {
+                        hop,
+                        key_type,
+                        fingerprint,
+                        comment,
+                    } => {
+                        for line in touch_log_lines(&hop, &key_type, &fingerprint, &comment) {
+                            self.log_ours(line);
+                        }
+                        self.set_state(State::Authenticating);
+                    }
+                    Progress::SecurityKeyDone { .. } => {}
                     Progress::Connected => self.log_ours("Connected."),
                 }
                 cx.notify();
@@ -4159,7 +4293,7 @@ impl SshView {
                 }
                 self.stop_and_clear_forwards();
                 self.ssh_conn = Some(LiveConn::with_hold(Arc::new(WeakSshConn(conn)), hold));
-                self.state = State::Running;
+                self.set_state(State::Running);
                 self.saw_interactive_prompt = false;
                 self.auto_reconnect.on_connected();
                 self._auto_reconnect_task = None;
@@ -4202,7 +4336,7 @@ impl SshView {
                     self.stop_and_clear_forwards();
                     self.files_down(&why, cx);
                     let reason = Reason::ConnectionLost(why.clone());
-                    self.state = State::Ended(SessionEnd::Lost(why));
+                    self.set_state(State::Ended(SessionEnd::Lost(why)));
                     #[cfg(feature = "test-hooks")]
                     eprintln!("E2E_EVENT ssh_state=ended");
                     self.maybe_schedule_auto_reconnect(&reason, cx);
@@ -4231,7 +4365,7 @@ impl SshView {
                 if self.files_mode {
                     self.files_down(&why, cx);
                 }
-                self.state = State::Failed(reason.clone());
+                self.set_state(State::Failed(reason.clone()));
                 #[cfg(feature = "test-hooks")]
                 eprintln!("E2E_EVENT ssh_state=failed");
                 if let Ok(mut c) = self.capture.lock() {
@@ -4338,6 +4472,7 @@ impl SshView {
         if matches!(self.state, State::Ended(_) | State::Closed) {
             return;
         }
+        self.touch_waiting = None;
         self.halt_x11_on_end();
         self.stop_and_clear_forwards();
         self.conn = None;
@@ -4349,14 +4484,14 @@ impl SshView {
         if end.is_clean() {
             self.auto_reconnect.cancel();
             self._auto_reconnect_task = None;
-            self.state = State::Closed;
+            self.set_state(State::Closed);
             #[cfg(feature = "test-hooks")]
             eprintln!("E2E_EVENT ssh_state=closed");
             cx.emit(SshEvent::Close);
         } else {
             let reason = Reason::from_end(Transport::Ssh, &end, true);
             let retryable = crate::reconnect::is_retryable_end(Transport::Ssh, &end, &reason);
-            self.state = State::Ended(end);
+            self.set_state(State::Ended(end));
             #[cfg(feature = "test-hooks")]
             eprintln!("E2E_EVENT ssh_state=ended");
             cx.emit(SshEvent::Disconnected);
@@ -4392,7 +4527,10 @@ impl SshView {
     ) -> bool {
         let target = self.current_target();
         if self.files.as_ref().is_some_and(|(dest, _)| *dest != target) {
-            self.files = None;
+            if let Some((_, f)) = self.files.take() {
+                let imgs = f.update(cx, |f, _| f.take_gpu_images());
+                self.retired_files_images.extend(imgs);
+            }
             self._files_sub = None;
         }
         // The same target over another road (a different jump chain, proxy or host key) is not
@@ -4417,6 +4555,8 @@ impl SshView {
             if change.any() {
                 let had_work =
                     f.read(cx).has_unfinished_work() || !self.pending_drop_uploads.is_empty();
+                let imgs = f.update(cx, |f, _| f.take_gpu_images());
+                self.retired_files_images.extend(imgs);
                 self.files = None;
                 self._files_sub = None;
                 self.pending_drop_uploads.clear();
@@ -4454,9 +4594,9 @@ impl SshView {
                     self.files = Some((target, view));
                 }
                 Err(e) => {
-                    self.state = State::Failed(Reason::Other(format!(
+                    self.set_state(State::Failed(Reason::Other(format!(
                         "the file browser could not start: {e}"
-                    )));
+                    ))));
                     self.cancel_pending_drop_uploads(cx);
                     return false;
                 }
@@ -4503,6 +4643,7 @@ impl SshView {
     }
 
     fn cancel_connect(&mut self, cx: &mut Context<Self>) {
+        self.touch_waiting = None;
         self.stop_agent_fwd_on_end();
         self.agent_fwd_conn = None;
         self.forwarding_popover = ForwardingPopover::None;
@@ -4523,7 +4664,7 @@ impl SshView {
         if self.files_mode {
             self.files_down("cancelled", cx);
         }
-        self.state = State::Failed(Reason::Cancelled);
+        self.set_state(State::Failed(Reason::Cancelled));
         #[cfg(feature = "test-hooks")]
         eprintln!("E2E_EVENT ssh_state=failed");
         cx.emit(SshEvent::WantsFocus);
@@ -4647,6 +4788,35 @@ impl SshView {
             .text_size(px(self.settings.font_size))
             .text_color(hsla(color))
             .child(s.into())
+    }
+
+    fn touch_callout(&self, touch: &TouchPromptState, pal: &Palette) -> gpui::Stateful<gpui::Div> {
+        let mut box_el = div()
+            .id("ssh-security-key-touch")
+            .mt(px(8.0))
+            .p(px(12.0))
+            .rounded(px(6.0))
+            .bg(hsla(pal.panel))
+            .border_1()
+            .border_color(hsla(pal.accent))
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(hsla(pal.accent_fg))
+                    .child(touch.callout_text()),
+            );
+        if !touch.comment.is_empty() {
+            box_el = box_el.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(hsla(pal.text_dim))
+                    .child(format!("Key comment (from SSH agent): {}", touch.comment)),
+            );
+        }
+        box_el
     }
 
     /// What a question says, in the order it is drawn (`prompt_card`) and measured
@@ -5800,6 +5970,9 @@ fn shared_id(i: usize) -> gpui::SharedString {
 
 impl Render for SshView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        for img in self.retired_files_images.drain(..) {
+            let _ = window.drop_image(img);
+        }
         // The status of the keychain may have changed since the question was asked: it drops or
         // gains its line here, and the fit rule and the box read the same value.
         if let Some(p) = self.prompt.as_mut() {
@@ -5898,13 +6071,33 @@ impl Render for SshView {
                         }
                     }
                 }
-                if matches!(self.state, State::Connecting | State::Authenticating)
+                if let Some(touch) = &self.touch_waiting
+                    && self.prompt.is_none()
+                    && !self.state.is_down()
+                {
+                    col = col.child(self.touch_callout(touch, &pal));
+                } else if matches!(self.state, State::Connecting | State::Authenticating)
                     && self.prompt.is_none()
                 {
                     col = col.child(self.text("Press Esc to cancel.", dim));
                 }
                 root = root.child(col);
             }
+        }
+        if self.term.is_none()
+            && self.files.is_some()
+            && self.prompt.is_none()
+            && !self.state.is_down()
+            && let Some(touch) = &self.touch_waiting
+        {
+            root = root.child(
+                div()
+                    .absolute()
+                    .top(px(12.0))
+                    .left(px(16.0))
+                    .right(px(16.0))
+                    .child(self.touch_callout(touch, &pal)),
+            );
         }
         // A question this pane is too small for is shown in the window (when the pane is the focused
         // one; the root draws it) and the pane keeps a compact mark in its place.
@@ -6984,6 +7177,66 @@ mod tests {
 
     #[cfg(not(windows))]
     #[gpui::test]
+    async fn ssh_view_security_key_touch_timeout_suppresses_auto_reconnect(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(|w, cx| {
+            let mut v = SshView::new(
+                test_ssh_start("alice@one.example"),
+                SavedSecrets::default(),
+                TermSettings::default(),
+                Arc::new(Theme::default()),
+                None,
+                w,
+                cx,
+            );
+            v._connect = None;
+            v._pump = None;
+            v
+        });
+        set_auto_reconnect_global(cx, true);
+
+        cx.update(|_w, app| {
+            view.update(app, |v, cx| {
+                v.auto_reconnect.on_connected();
+                v.on_msg(
+                    UiMsg::Progress(Progress::SecurityKeyTouch {
+                        hop: nekoterm_core::ssh::Hop {
+                            host: "one.example".into(),
+                            port: 22,
+                            user: "alice".into(),
+                            index: 0,
+                            total: 1,
+                        },
+                        key_type: "sk-ssh-ed25519@openssh.com".into(),
+                        fingerprint: "SHA256:touch".into(),
+                        comment: nekoterm_core::ssh::Untrusted::line("token", 80),
+                    }),
+                    cx,
+                );
+                assert!(v.saw_interactive_prompt);
+                assert!(v.touch_waiting.is_some());
+                v.on_msg(
+                    UiMsg::Connected(
+                        Err(SshError::Timeout {
+                            stage: "agent authentication",
+                        }),
+                        80,
+                        24,
+                        Vec::new(),
+                    ),
+                    cx,
+                );
+                assert!(v.touch_waiting.is_none());
+            });
+        });
+
+        assert!(!view.read_with(cx, |v, _| v.auto_reconnect.is_counting_down()));
+        assert_eq!(view.read_with(cx, |v, _| v.auto_reconnect.attempts()), 0);
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
     async fn ssh_view_reconnect_question_open_clears_attempting_and_asked(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -7968,5 +8221,241 @@ mod drop_upload_queue_tests {
         let dropped2 = drop_mismatched_pending_uploads(&mut pending, &dest_b);
         assert_eq!(dropped2, 1);
         assert!(pending.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod touch_prompt_tests {
+    use super::*;
+    use nekoterm_core::ssh::{Hop, Untrusted};
+
+    fn test_hop() -> Hop {
+        Hop {
+            host: "prod.example".into(),
+            port: 22,
+            user: "ops".into(),
+            index: 0,
+            total: 1,
+        }
+    }
+
+    fn touch_progress() -> Progress {
+        Progress::SecurityKeyTouch {
+            hop: test_hop(),
+            key_type: "sk-ssh-ed25519@openssh.com".into(),
+            fingerprint: "SHA256:abc123".into(),
+            comment: Untrusted::line("yubikey-5", 80),
+        }
+    }
+
+    #[test]
+    fn touch_prompt_sets_callout_and_clears_on_done_handshake_connected_and_down_states() {
+        let mut touch: Option<TouchPromptState> = None;
+        let tp = touch_progress();
+        assert!(progress_is_interactive(&tp));
+        assert!(!progress_is_interactive(&Progress::SecurityKeyDone {
+            hop: test_hop()
+        }));
+        assert!(!progress_is_interactive(&Progress::Connected));
+
+        apply_touch_progress(&mut touch, &tp);
+        let active = touch.as_ref().expect("touch active");
+        assert_eq!(active.hop, None);
+        assert_eq!(
+            active.callout_text(),
+            "Touch your security key (sk-ssh-ed25519@openssh.com, SHA256:abc123) — press Esc to cancel"
+        );
+        assert_eq!(active.comment.as_str(), "yubikey-5");
+
+        // Multi-hop touch prompt names the hop asking for the touch.
+        let jump_hop = Hop {
+            host: "bastion.example".into(),
+            port: 22,
+            user: "ops".into(),
+            index: 0,
+            total: 2,
+        };
+        apply_touch_progress(
+            &mut touch,
+            &Progress::SecurityKeyTouch {
+                hop: jump_hop.clone(),
+                key_type: "sk-ssh-ed25519@openssh.com".into(),
+                fingerprint: "SHA256:abc123".into(),
+                comment: Untrusted::line("jump-key", 80),
+            },
+        );
+        let jump_active = touch.as_ref().expect("jump touch active");
+        assert_eq!(
+            jump_active.callout_text(),
+            "Touch your security key for bastion.example:22 (hop 1 of 2) (sk-ssh-ed25519@openssh.com, SHA256:abc123) — press Esc to cancel"
+        );
+
+        // Log lines keep untrusted agent comment on its own attributed line.
+        let lines = touch_log_lines(
+            &jump_hop,
+            "sk-ssh-ed25519@openssh.com",
+            "SHA256:abc123",
+            &Untrusted::line("jump-key", 80),
+        );
+        assert_eq!(lines.len(), 2);
+        assert!(!lines[0].contains("jump-key"));
+        assert_eq!(lines[1], "Key comment (from SSH agent): jump-key");
+
+        let no_comment_lines = touch_log_lines(
+            &test_hop(),
+            "sk-ssh-ed25519@openssh.com",
+            "SHA256:abc123",
+            &Untrusted::line("", 80),
+        );
+        assert_eq!(no_comment_lines.len(), 1);
+
+        // Clears on SecurityKeyDone.
+        apply_touch_progress(&mut touch, &Progress::SecurityKeyDone { hop: test_hop() });
+        assert!(touch.is_none());
+
+        // Clears on Handshake (e.g. advancing to the next hop).
+        apply_touch_progress(&mut touch, &touch_progress());
+        assert!(touch.is_some());
+        apply_touch_progress(
+            &mut touch,
+            &Progress::Handshake {
+                host: "target.example".into(),
+            },
+        );
+        assert!(touch.is_none());
+
+        // Clears on Connected.
+        apply_touch_progress(&mut touch, &touch_progress());
+        assert!(touch.is_some());
+        apply_touch_progress(&mut touch, &Progress::Connected);
+        assert!(touch.is_none());
+
+        // Clears on any State::is_down() transition (Failed / Ended) and Running / Closed.
+        for state in [
+            State::Failed(Reason::Cancelled),
+            State::Failed(Reason::Other("timeout".into())),
+            State::Ended(SessionEnd::Lost("drop".into())),
+            State::Ended(SessionEnd::Exited(1)),
+            State::Running,
+            State::Closed,
+        ] {
+            apply_touch_progress(&mut touch, &touch_progress());
+            assert!(touch.is_some());
+            clear_touch_for_state(&mut touch, &state);
+            assert!(
+                touch.is_none(),
+                "touch_waiting must clear on transition to {state:?}"
+            );
+        }
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod touch_view_tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use nekoterm_core::ssh::{Hop, Untrusted};
+
+    fn test_hop() -> Hop {
+        Hop {
+            host: "prod.example".into(),
+            port: 22,
+            user: "ops".into(),
+            index: 0,
+            total: 1,
+        }
+    }
+
+    fn touch_progress() -> Progress {
+        Progress::SecurityKeyTouch {
+            hop: test_hop(),
+            key_type: "sk-ssh-ed25519@openssh.com".into(),
+            fingerprint: "SHA256:xyz789".into(),
+            comment: Untrusted::line("token", 80),
+        }
+    }
+
+    #[gpui::test]
+    fn ssh_view_touch_waiting_clears_on_done_connected_cancel_and_down(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            SshView::new_with_prompt_for_test("prod.example", window, cx)
+        });
+
+        // 1. SecurityKeyTouch sets touch_waiting; SecurityKeyDone clears it.
+        view.update(cx, |v, cx| {
+            v.on_msg(UiMsg::Progress(touch_progress()), cx);
+            assert!(v.touch_waiting.is_some());
+            v.on_msg(
+                UiMsg::Progress(Progress::SecurityKeyDone { hop: test_hop() }),
+                cx,
+            );
+            assert!(v.touch_waiting.is_none());
+        });
+
+        // 2. Progress::Connected clears touch_waiting.
+        view.update(cx, |v, cx| {
+            v.on_msg(UiMsg::Progress(touch_progress()), cx);
+            assert!(v.touch_waiting.is_some());
+            v.on_msg(UiMsg::Progress(Progress::Connected), cx);
+            assert!(v.touch_waiting.is_none());
+        });
+
+        // 3. cancel_connect clears touch_waiting and enters State::Failed(Cancelled) (is_down).
+        view.update(cx, |v, cx| {
+            v.on_msg(UiMsg::Progress(touch_progress()), cx);
+            assert!(v.touch_waiting.is_some());
+            v.cancel_connect(cx);
+            assert!(v.touch_waiting.is_none());
+            assert!(v.state.is_down());
+        });
+
+        // 4. Transition to State::Failed via UiMsg::Connected(Err) clears touch_waiting.
+        view.update(cx, |v, cx| {
+            v.on_msg(UiMsg::Progress(touch_progress()), cx);
+            assert!(v.touch_waiting.is_some());
+            v.on_msg(
+                UiMsg::Connected(
+                    Err(SshError::Timeout {
+                        stage: "agent authentication",
+                    }),
+                    80,
+                    24,
+                    Vec::new(),
+                ),
+                cx,
+            );
+            assert!(v.touch_waiting.is_none());
+            assert!(v.state.is_down());
+        });
+
+        // 5. on_end clears touch_waiting.
+        view.update(cx, |v, cx| {
+            v.set_state(State::Authenticating);
+            v.on_msg(UiMsg::Progress(touch_progress()), cx);
+            assert!(v.touch_waiting.is_some());
+            v.on_end(SessionEnd::Exited(1), cx);
+            assert!(v.touch_waiting.is_none());
+            assert!(v.state.is_down());
+        });
+
+        // 6. make_prompt defensively clears touch_waiting (mutual exclusion).
+        view.update(cx, |v, cx| {
+            v.set_state(State::Authenticating);
+            v.on_msg(UiMsg::Progress(touch_progress()), cx);
+            assert!(v.touch_waiting.is_some());
+            let (reply, _rx) = oneshot::channel();
+            v.make_prompt(
+                PromptReq::Password {
+                    req: PasswordRequest {
+                        hop: test_hop(),
+                        attempt: 1,
+                    },
+                    reply,
+                },
+                cx,
+            );
+            assert!(v.touch_waiting.is_none());
+            assert!(v.prompt.is_some());
+        });
     }
 }

@@ -9,6 +9,8 @@
 #[cfg(feature = "ai")]
 pub mod ai;
 pub mod containers;
+#[cfg(feature = "discovery")]
+pub mod host_discovery;
 #[cfg(feature = "inband")]
 pub mod inband;
 pub mod log;

@@ -1,0 +1,1221 @@
+//! Dynamic host discovery dialog (`DialogKind::HostDiscovery`, `Action::DiscoverHosts`).
+//!
+//! Queries enabled discovery providers (Tailscale, opt-in AWS EC2/SSM, and local VMs:
+//! WSL / Multipass / Lima) lazily off the UI thread when opened or refreshed, lets the user
+//! filter by text, source, or online status, connect via SSH or local PTY, or prefill a new
+//! bookmark in the editor (never inventing passwords).
+
+use crate::app::{AppRequest, DialogKind, EditTarget, SettingsSection, bg};
+use crate::ui::display::display_text;
+use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
+use crate::ui::palette::{self, hsla};
+use crate::ui::scroll::scroll_container;
+use crate::ui::text_field::{FieldEvent, TextField};
+use crate::ui::widgets::{
+    ButtonKind, button, checkbox, message, section_title, segment, segmented,
+};
+use gpui::{
+    App, AppContext, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, Styled,
+    Subscription, Window, div, px,
+};
+use nekoterm_core::host_discovery::{
+    self, DiscoveredHost, DiscoveryConfig, DiscoverySnapshot, HostConnect, HostSource,
+    SourceStatus, local_spawn_spec, validate_aws_name, validate_host_or_ip, validate_username,
+};
+use nekoterm_store::model::{Bookmark, LocalSession, Session, SshSession};
+use nekoterm_store::settings::AppSettings;
+
+pub const KEY_TAILSCALE: &str = "ui.discovery_tailscale";
+pub const KEY_LOCAL_VMS: &str = "ui.discovery_local_vms";
+pub const KEY_AWS_EC2: &str = "ui.discovery_aws_ec2";
+pub const KEY_AWS_SSM: &str = "ui.discovery_aws_ssm";
+pub const KEY_AWS_PROFILE: &str = "ui.discovery_aws_profile";
+pub const KEY_AWS_REGION: &str = "ui.discovery_aws_region";
+
+/// Read a boolean discovery toggle from `AppSettings::extra` with its registry default.
+pub fn tailscale_enabled(s: &AppSettings) -> bool {
+    crate::app::extra_bool(s, KEY_TAILSCALE).unwrap_or(true)
+}
+
+pub fn local_vms_enabled(s: &AppSettings) -> bool {
+    crate::app::extra_bool(s, KEY_LOCAL_VMS).unwrap_or(true)
+}
+
+pub fn aws_ec2_enabled(s: &AppSettings) -> bool {
+    crate::app::extra_bool(s, KEY_AWS_EC2).unwrap_or(false)
+}
+
+pub fn aws_ssm_enabled(s: &AppSettings) -> bool {
+    crate::app::extra_bool(s, KEY_AWS_SSM).unwrap_or(false)
+}
+
+pub fn aws_profile(s: &AppSettings) -> String {
+    s.extra
+        .get(KEY_AWS_PROFILE)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string()
+}
+
+pub fn aws_region(s: &AppSettings) -> String {
+    s.extra
+        .get(KEY_AWS_REGION)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string()
+}
+
+pub fn set_bool_key(s: &mut AppSettings, key: &str, default: bool, value: bool) {
+    if value == default {
+        s.extra.remove(key);
+    } else {
+        s.extra.insert(key.to_string(), value.into());
+    }
+}
+
+pub fn set_aws_text_key(s: &mut AppSettings, key: &str, raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        s.extra.remove(key);
+    } else if validate_aws_name(trimmed) {
+        s.extra.insert(key.to_string(), trimmed.into());
+    }
+}
+
+/// Validate an AWS CLI profile or region input for Settings inline feedback.
+pub fn aws_option_problem(raw: &str, label: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() || validate_aws_name(t) {
+        None
+    } else {
+        Some(format!(
+            "Invalid {label}: use 1–64 letters, digits, '.', '_', or '-' (no leading '-')."
+        ))
+    }
+}
+
+/// Build a [`DiscoveryConfig`] from machine-local `AppSettings`.
+pub fn config_from_settings(s: &AppSettings) -> DiscoveryConfig {
+    let profile = aws_profile(s);
+    let region = aws_region(s);
+    DiscoveryConfig {
+        tailscale: tailscale_enabled(s),
+        local_vms: local_vms_enabled(s),
+        aws_ec2: aws_ec2_enabled(s),
+        aws_ssm: aws_ssm_enabled(s),
+        aws_profile: (!profile.is_empty()).then_some(profile),
+        aws_region: (!region.is_empty()).then_some(region),
+    }
+}
+
+/// Source filter chip in [`HostDiscoveryDialog`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceFilter {
+    All,
+    Tailscale,
+    Aws,
+    LocalVm,
+}
+
+impl SourceFilter {
+    pub fn matches(self, source: HostSource) -> bool {
+        match self {
+            SourceFilter::All => true,
+            SourceFilter::Tailscale => source == HostSource::Tailscale,
+            SourceFilter::Aws => matches!(source, HostSource::AwsEc2 | HostSource::AwsSsm),
+            SourceFilter::LocalVm => source == HostSource::LocalVm,
+        }
+    }
+}
+
+/// Filter discovered hosts by source chip, online-only toggle, and case-insensitive search text.
+pub fn filter_hosts<'a>(
+    hosts: &'a [DiscoveredHost],
+    query: &str,
+    source: SourceFilter,
+    online_only: bool,
+) -> Vec<&'a DiscoveredHost> {
+    let q = query.trim().to_lowercase();
+    hosts
+        .iter()
+        .filter(|h| source.matches(h.source))
+        .filter(|h| !online_only || h.online)
+        .filter(|h| {
+            if q.is_empty() {
+                return true;
+            }
+            h.name.to_lowercase().contains(&q)
+                || h.address.to_lowercase().contains(&q)
+                || h.detail.to_lowercase().contains(&q)
+                || h.id.to_lowercase().contains(&q)
+                || h.source.label().to_lowercase().contains(&q)
+                || h.tags.iter().any(|t| t.to_lowercase().contains(&q))
+        })
+        .collect()
+}
+
+/// Format a validated SSH quick-connect target string (`[user@]host[:port]`) so it flows
+/// through NekoTerm's standard quick-connect path (`~/.ssh/config`, `ask_user`, host keys).
+pub fn quick_connect_target(host: &str, port: u16, user: Option<&str>) -> Option<String> {
+    if !validate_host_or_ip(host) || port == 0 {
+        return None;
+    }
+    if let Some(u) = user
+        && !validate_username(u)
+    {
+        return None;
+    }
+    let host_part = if host.contains(':') {
+        if port != 22 {
+            format!("[{host}]:{port}")
+        } else {
+            format!("[{host}]")
+        }
+    } else if port != 22 {
+        format!("{host}:{port}")
+    } else {
+        host.to_string()
+    };
+    Some(match user {
+        Some(u) => format!("{u}@{host_part}"),
+        None => host_part,
+    })
+}
+
+/// Construct a prefilled [`Bookmark`] for "Save as bookmark" (never invents passwords).
+pub fn bookmark_for_host(host: &DiscoveredHost) -> Option<Bookmark> {
+    let title = host_discovery::sanitize_text(
+        if host.name.is_empty() {
+            &host.address
+        } else {
+            &host.name
+        },
+        128,
+    );
+    let title = if title.is_empty() {
+        host.source.label().to_string()
+    } else {
+        title
+    };
+
+    let session = match &host.connect {
+        HostConnect::Ssh {
+            host: ssh_host,
+            port,
+            user,
+        } => {
+            if !validate_host_or_ip(ssh_host) || *port == 0 {
+                return None;
+            }
+            if let Some(u) = user.as_deref()
+                && !validate_username(u)
+            {
+                return None;
+            }
+            Session::Ssh(SshSession {
+                host: ssh_host.clone(),
+                port: *port,
+                username: user.clone().unwrap_or_default(),
+                ..Default::default()
+            })
+        }
+        HostConnect::LocalPty { program, args } => {
+            // Re-validate against structured command allow-list before prefilling.
+            let _ = local_spawn_spec(&host.connect, 80, 24).ok()?;
+            Session::Local(LocalSession {
+                shell: Some(program.clone()),
+                args: args.clone(),
+                ..Default::default()
+            })
+        }
+    };
+
+    let mut bm = Bookmark::new(title, session);
+    bm.description = host_discovery::sanitize_text(&host.detail, 256);
+    let mut tags: Vec<String> = Vec::new();
+    let src_tag = match host.source {
+        HostSource::Tailscale => "tailscale",
+        HostSource::AwsEc2 => "aws-ec2",
+        HostSource::AwsSsm => "aws-ssm",
+        HostSource::LocalVm => "local-vm",
+    };
+    tags.push(src_tag.to_string());
+    for t in &host.tags {
+        let clean = host_discovery::sanitize_text(t, 48);
+        if !clean.is_empty() && !tags.iter().any(|x| x == &clean) && tags.len() < 8 {
+            tags.push(clean);
+        }
+    }
+    bm.tags = tags;
+    Some(bm)
+}
+
+pub struct HostDiscoveryDialog {
+    filter: Entity<TextField>,
+    source_filter: SourceFilter,
+    online_only: bool,
+    loading: bool,
+    refresh_gen: u64,
+    in_flight: crate::ui::in_flight::InFlight,
+    snapshot: Option<DiscoverySnapshot>,
+    scroll: ScrollHandle,
+    focus: FocusHandle,
+    _sub: Subscription,
+}
+
+impl EventEmitter<AppRequest> for HostDiscoveryDialog {}
+
+impl Focusable for HostDiscoveryDialog {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl HostDiscoveryDialog {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let filter = cx.new(|cx| {
+            TextField::new("host-discovery-filter", cx)
+                .placeholder("Filter hosts by name, IP, source, or tag...")
+        });
+        let sub = cx.subscribe(&filter, |_this, _f, ev: &FieldEvent, cx| match ev {
+            FieldEvent::Changed => cx.notify(),
+            FieldEvent::Submit => {}
+            FieldEvent::Cancel => cx.emit(AppRequest::CloseDialog),
+        });
+        filter.update(cx, |f, _| f.focus(window));
+        let mut d = HostDiscoveryDialog {
+            filter,
+            source_filter: SourceFilter::All,
+            online_only: false,
+            loading: false,
+            refresh_gen: 0,
+            in_flight: Default::default(),
+            snapshot: None,
+            scroll: ScrollHandle::new(),
+            focus: cx.focus_handle(),
+            _sub: sub,
+        };
+        d.refresh(cx);
+        d
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.refresh_gen = self.refresh_gen.wrapping_add(1);
+        let generation = self.refresh_gen;
+        let cfg = config_from_settings(&crate::app::settings(cx));
+        self.loading = true;
+        cx.notify();
+        bg(
+            cx,
+            move || host_discovery::discover_all(&cfg),
+            move |this, snapshot, cx| {
+                this.apply_snapshot(generation, snapshot, cx);
+            },
+        );
+    }
+
+    /// Apply a completed background snapshot only if its generation is still current.
+    fn apply_snapshot(
+        &mut self,
+        generation: u64,
+        snapshot: DiscoverySnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        if self.refresh_gen != generation {
+            return;
+        }
+        self.loading = false;
+        self.snapshot = Some(snapshot);
+        cx.notify();
+    }
+
+    fn connect_host(&mut self, host: &DiscoveredHost, cx: &mut Context<Self>) {
+        match &host.connect {
+            HostConnect::Ssh {
+                host: ssh_host,
+                port,
+                user,
+            } => {
+                let Some(target) = quick_connect_target(ssh_host, *port, user.as_deref()) else {
+                    cx.emit(AppRequest::Toast(
+                        crate::ui::toast::ToastLevel::Error,
+                        "Host address is not valid for SSH.".into(),
+                    ));
+                    return;
+                };
+                if !self.in_flight.begin() {
+                    return;
+                }
+                cx.emit(AppRequest::ConnectQuick(target));
+                cx.emit(AppRequest::CloseDialog);
+            }
+            HostConnect::LocalPty { .. } => {
+                if let Err(e) = local_spawn_spec(&host.connect, 80, 24) {
+                    cx.emit(AppRequest::Toast(
+                        crate::ui::toast::ToastLevel::Error,
+                        e.to_string(),
+                    ));
+                    return;
+                }
+                if !self.in_flight.begin() {
+                    return;
+                }
+                let title = if host.name.is_empty() {
+                    host.address.clone()
+                } else {
+                    host.name.clone()
+                };
+                cx.emit(AppRequest::OpenDiscoveredLocal {
+                    title,
+                    connect: host.connect.clone(),
+                });
+                cx.emit(AppRequest::CloseDialog);
+            }
+        }
+    }
+
+    fn save_as_bookmark(&mut self, host: &DiscoveredHost, cx: &mut Context<Self>) {
+        let Some(bm) = bookmark_for_host(host) else {
+            cx.emit(AppRequest::Toast(
+                crate::ui::toast::ToastLevel::Error,
+                "Could not build a bookmark from this discovered host.".into(),
+            ));
+            return;
+        };
+        if !self.in_flight.begin() {
+            return;
+        }
+        // Emit Open BEFORE CloseDialog: Root::remove_modal drops the modal's subscription on
+        // CloseDialog, so emitting CloseDialog first would drop the subsequent Open event.
+        cx.emit(AppRequest::Open(DialogKind::Editor(EditTarget::New {
+            group_id: None,
+            prefill: Some(Box::new(bm)),
+        })));
+        cx.emit(AppRequest::CloseDialog);
+    }
+
+    fn open_discovery_settings(&mut self, cx: &mut Context<Self>) {
+        if !self.in_flight.begin() {
+            return;
+        }
+        // Emit Open BEFORE CloseDialog so Root receives Open before unsubscribing this modal.
+        cx.emit(AppRequest::Open(DialogKind::Settings(
+            SettingsSection::Connections,
+        )));
+        cx.emit(AppRequest::CloseDialog);
+    }
+
+    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if dialog_key(ev, window, cx) == Some(ModalKey::Cancel) {
+            cx.emit(AppRequest::CloseDialog);
+            cx.stop_propagation();
+        }
+    }
+}
+
+impl Render for HostDiscoveryDialog {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette::current(cx);
+        let locale = crate::i18n::from_settings(&crate::app::settings(cx));
+        let services_ready = crate::app::services(cx).is_some();
+        self.filter.update(cx, |f, _| f.set_palette(p));
+        let query = self.filter.read(cx).text().to_string();
+
+        let source_segs = vec![
+            segment(
+                "hd-src-all",
+                "All",
+                self.source_filter == SourceFilter::All,
+                &p,
+                cx.listener(|this, _e, _w, cx| {
+                    this.source_filter = SourceFilter::All;
+                    cx.notify();
+                }),
+            ),
+            segment(
+                "hd-src-ts",
+                "Tailscale",
+                self.source_filter == SourceFilter::Tailscale,
+                &p,
+                cx.listener(|this, _e, _w, cx| {
+                    this.source_filter = SourceFilter::Tailscale;
+                    cx.notify();
+                }),
+            ),
+            segment(
+                "hd-src-aws",
+                "AWS",
+                self.source_filter == SourceFilter::Aws,
+                &p,
+                cx.listener(|this, _e, _w, cx| {
+                    this.source_filter = SourceFilter::Aws;
+                    cx.notify();
+                }),
+            ),
+            segment(
+                "hd-src-vm",
+                "Local VMs",
+                self.source_filter == SourceFilter::LocalVm,
+                &p,
+                cx.listener(|this, _e, _w, cx| {
+                    this.source_filter = SourceFilter::LocalVm;
+                    cx.notify();
+                }),
+            ),
+        ];
+
+        let controls = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(segmented("hd-source-filter", &p, source_segs))
+            .child(checkbox(
+                "hd-online-only",
+                "Online only",
+                self.online_only,
+                true,
+                &p,
+                cx.listener(|this, _e, _w, cx| {
+                    this.online_only = !this.online_only;
+                    cx.notify();
+                }),
+            ));
+
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .pr(px(crate::ui::list::SCROLLBAR_GUTTER));
+
+        match &self.snapshot {
+            None => {
+                list = list.child(
+                    div()
+                        .text_color(hsla(p.text_dim))
+                        .child("Discovering hosts..."),
+                );
+            }
+            Some(snap) => {
+                list = list.child(section_title("Sources", &p));
+                let mut status_box = div().flex().flex_col().gap(px(4.0));
+                let aws_both_disabled = matches!(
+                    snap.status_of(HostSource::AwsEc2),
+                    Some(SourceStatus::Disabled)
+                ) && matches!(
+                    snap.status_of(HostSource::AwsSsm),
+                    Some(SourceStatus::Disabled)
+                );
+                let mut aws_settings_shown = false;
+                for (source, status) in &snap.statuses {
+                    if !self.source_filter.matches(*source) {
+                        continue;
+                    }
+                    let count = snap.hosts.iter().filter(|h| h.source == *source).count();
+                    let (summary, color, show_settings) = match status {
+                        SourceStatus::Ok => (
+                            format!(
+                                "{}: {} {}",
+                                source.label(),
+                                count,
+                                if count == 1 { "host" } else { "hosts" }
+                            ),
+                            p.text_dim,
+                            false,
+                        ),
+                        SourceStatus::Disabled => {
+                            let is_aws = matches!(source, HostSource::AwsEc2 | HostSource::AwsSsm);
+                            if is_aws && aws_both_disabled {
+                                if aws_settings_shown {
+                                    continue;
+                                }
+                                aws_settings_shown = true;
+                                (
+                                    "AWS EC2 / SSM: disabled (opt-in)".to_string(),
+                                    p.text_dim,
+                                    true,
+                                )
+                            } else {
+                                (
+                                    format!(
+                                        "{}: disabled{}",
+                                        source.label(),
+                                        if is_aws { " (opt-in)" } else { "" }
+                                    ),
+                                    p.text_dim,
+                                    is_aws,
+                                )
+                            }
+                        }
+                        SourceStatus::Unavailable(why) => (
+                            format!("{}: {}", source.label(), display_text(why, 120)),
+                            p.text_dim,
+                            false,
+                        ),
+                        SourceStatus::Error(err) => (
+                            format!("{}: {}", source.label(), display_text(err, 160)),
+                            p.warn,
+                            false,
+                        ),
+                    };
+
+                    let mut row = div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(div().flex_1().min_w_0().child(message(summary, color)));
+                    if show_settings && services_ready {
+                        row = row.child(button(
+                            ElementId::Name(format!("hd-open-settings-{source:?}").into()),
+                            "Settings\u{2026}",
+                            ButtonKind::Secondary,
+                            !self.in_flight.is_running(),
+                            &p,
+                            cx.listener(|this, _e, _w, cx| this.open_discovery_settings(cx)),
+                        ));
+                    }
+                    status_box = status_box.child(row);
+                }
+                list = list.child(status_box);
+
+                list = list.child(section_title("Hosts", &p));
+                let shown = filter_hosts(&snap.hosts, &query, self.source_filter, self.online_only);
+                if shown.is_empty() {
+                    list = list.child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(hsla(p.text_dim))
+                            .child("No discovered hosts match the current filter."),
+                    );
+                }
+
+                for (i, host) in shown.into_iter().enumerate() {
+                    let host_for_connect = host.clone();
+                    let host_for_save = host.clone();
+                    let dot_color = if host.online { p.ok } else { p.text_dim };
+                    let meta = if host.detail.is_empty() {
+                        format!(
+                            "{} \u{b7} {}",
+                            host.source.label(),
+                            display_text(&host.address, 64)
+                        )
+                    } else {
+                        format!(
+                            "{} \u{b7} {} \u{b7} {}",
+                            host.source.label(),
+                            display_text(&host.address, 64),
+                            display_text(&host.detail, 80)
+                        )
+                    };
+                    let tags_line = if host.tags.is_empty() {
+                        None
+                    } else {
+                        let joined = host
+                            .tags
+                            .iter()
+                            .take(4)
+                            .map(|t| display_text(t, 32))
+                            .collect::<Vec<_>>()
+                            .join(" \u{b7} ");
+                        Some(joined)
+                    };
+
+                    let mut info_col = div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .w(px(7.0))
+                                        .h(px(7.0))
+                                        .rounded(px(4.0))
+                                        .flex_shrink_0()
+                                        .bg(hsla(dot_color)),
+                                )
+                                .child(div().truncate().child(display_text(&host.name, 64))),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(11.5))
+                                .text_color(hsla(p.text_dim))
+                                .child(meta),
+                        );
+
+                    if let Some(tags) = tags_line {
+                        info_col = info_col.child(
+                            div()
+                                .truncate()
+                                .text_size(px(11.0))
+                                .text_color(hsla(p.text_dim))
+                                .child(tags),
+                        );
+                    }
+
+                    let mut actions = div().flex().flex_row().items_center().gap(px(6.0));
+                    if services_ready {
+                        actions = actions.child(button(
+                            ElementId::Name(format!("hd-save-{i}").into()),
+                            "Save",
+                            ButtonKind::Secondary,
+                            !self.in_flight.is_running(),
+                            &p,
+                            cx.listener(move |this, _e, _w, cx| {
+                                this.save_as_bookmark(&host_for_save, cx)
+                            }),
+                        ));
+                    }
+                    actions = actions.child(button(
+                        ElementId::Name(format!("hd-connect-{i}").into()),
+                        "Connect",
+                        ButtonKind::Primary,
+                        !self.in_flight.is_running(),
+                        &p,
+                        cx.listener(move |this, _e, _w, cx| {
+                            this.connect_host(&host_for_connect, cx)
+                        }),
+                    ));
+
+                    list = list.child(
+                        div()
+                            .id(("hd-host-row", i))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(hsla(p.border))
+                            .child(info_col)
+                            .child(actions),
+                    );
+                }
+            }
+        }
+
+        let body = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap(px(8.0))
+            .child(self.filter.clone())
+            .child(controls)
+            .child(
+                scroll_container("host-discovery-list", &self.scroll, &p)
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(list),
+            );
+
+        let mut footer = div().flex().gap(px(8.0));
+        if services_ready {
+            footer = footer.child(button(
+                "host-discovery-settings",
+                "Settings\u{2026}",
+                ButtonKind::Secondary,
+                !self.in_flight.is_running(),
+                &p,
+                cx.listener(|this, _e, _w, cx| this.open_discovery_settings(cx)),
+            ));
+        }
+        footer = footer
+            .child(button(
+                "host-discovery-refresh",
+                if self.loading {
+                    "Refreshing..."
+                } else {
+                    crate::i18n::t(locale, crate::i18n::Msg::BtnRefresh)
+                },
+                ButtonKind::Secondary,
+                !self.loading,
+                &p,
+                cx.listener(|this, _e, _w, cx| this.refresh(cx)),
+            ))
+            .child(button(
+                "host-discovery-close",
+                crate::i18n::t(locale, crate::i18n::Msg::BtnClose),
+                ButtonKind::Primary,
+                true,
+                &p,
+                cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::CloseDialog)),
+            ));
+
+        div()
+            .id("host-discovery-dialog")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key))
+            .child(modal_frame(
+                &p,
+                window,
+                crate::i18n::t(locale, crate::i18n::Msg::HostDiscoveryTitle),
+                660.0,
+                body.into_any_element(),
+                Some(footer.into_any_element()),
+            ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_hosts() -> Vec<DiscoveredHost> {
+        vec![
+            DiscoveredHost {
+                source: HostSource::Tailscale,
+                id: "ts:1".into(),
+                name: "web-01".into(),
+                address: "100.64.0.10".into(),
+                detail: "linux".into(),
+                tags: vec!["tag:prod".into()],
+                online: true,
+                connect: HostConnect::Ssh {
+                    host: "web-01.tailnet.ts.net".into(),
+                    port: 22,
+                    user: None,
+                },
+            },
+            DiscoveredHost {
+                source: HostSource::AwsEc2,
+                id: "ec2:i-0123456789abcdef0".into(),
+                name: "api-east".into(),
+                address: "203.0.113.5".into(),
+                detail: "Linux/UNIX".into(),
+                tags: vec!["env=staging".into()],
+                online: true,
+                connect: HostConnect::Ssh {
+                    host: "203.0.113.5".into(),
+                    port: 22,
+                    user: None,
+                },
+            },
+            DiscoveredHost {
+                source: HostSource::AwsSsm,
+                id: "ssm:mi-01234567".into(),
+                name: "bastion".into(),
+                address: "10.0.1.9".into(),
+                detail: "Ubuntu · SSM Online".into(),
+                tags: vec!["ssm".into()],
+                online: true,
+                connect: HostConnect::LocalPty {
+                    program: "aws".into(),
+                    args: vec![
+                        "ssm".into(),
+                        "start-session".into(),
+                        "--target".into(),
+                        "mi-01234567".into(),
+                    ],
+                },
+            },
+            DiscoveredHost {
+                source: HostSource::LocalVm,
+                id: "wsl:Debian".into(),
+                name: "Debian".into(),
+                address: "wsl".into(),
+                detail: "WSL 2 · Stopped".into(),
+                tags: vec!["wsl".into()],
+                online: false,
+                connect: HostConnect::LocalPty {
+                    program: "wsl.exe".into(),
+                    args: vec!["-d".into(), "Debian".into()],
+                },
+            },
+        ]
+    }
+
+    #[test]
+    fn filters_hosts_by_source_online_and_query() {
+        let hosts = sample_hosts();
+        assert_eq!(filter_hosts(&hosts, "", SourceFilter::All, false).len(), 4);
+        assert_eq!(filter_hosts(&hosts, "", SourceFilter::All, true).len(), 3);
+        assert_eq!(
+            filter_hosts(&hosts, "", SourceFilter::Tailscale, false).len(),
+            1
+        );
+        assert_eq!(filter_hosts(&hosts, "", SourceFilter::Aws, false).len(), 2);
+        assert_eq!(
+            filter_hosts(&hosts, "", SourceFilter::LocalVm, true).len(),
+            0
+        );
+        assert_eq!(
+            filter_hosts(&hosts, "STAGING", SourceFilter::All, false)[0].name,
+            "api-east"
+        );
+        assert_eq!(
+            filter_hosts(&hosts, "100.64.0.10", SourceFilter::All, false)[0].name,
+            "web-01"
+        );
+    }
+
+    #[test]
+    fn quick_connect_target_handles_ipv4_ipv6_ports_and_rejects_bad_input() {
+        assert_eq!(
+            quick_connect_target("web.tailnet.ts.net", 22, None).as_deref(),
+            Some("web.tailnet.ts.net")
+        );
+        assert_eq!(
+            quick_connect_target("100.64.0.10", 2222, Some("ubuntu")).as_deref(),
+            Some("ubuntu@100.64.0.10:2222")
+        );
+        assert_eq!(
+            quick_connect_target("fd7a:115c:a1e0::1", 22, None).as_deref(),
+            Some("[fd7a:115c:a1e0::1]")
+        );
+        assert_eq!(
+            quick_connect_target("fd7a:115c:a1e0::1", 2222, Some("root")).as_deref(),
+            Some("root@[fd7a:115c:a1e0::1]:2222")
+        );
+        assert_eq!(quick_connect_target("-oProxyCommand=evil", 22, None), None);
+        assert_eq!(quick_connect_target("100.64.0.10", 0, None), None);
+        assert_eq!(quick_connect_target("100.64.0.10", 22, Some("-bad")), None);
+    }
+
+    #[test]
+    fn bookmark_for_host_prefills_ssh_and_local_without_inventing_passwords() {
+        let hosts = sample_hosts();
+        let ssh_bm = bookmark_for_host(&hosts[0]).expect("ssh bookmark");
+        assert_eq!(ssh_bm.title, "web-01");
+        assert!(ssh_bm.tags.contains(&"tailscale".to_string()));
+        assert!(matches!(
+            ssh_bm.session,
+            Session::Ssh(ref s) if s.host == "web-01.tailnet.ts.net" && s.port == 22 && s.username.is_empty()
+        ));
+
+        let local_bm = bookmark_for_host(&hosts[2]).expect("ssm bookmark");
+        assert_eq!(local_bm.title, "bastion");
+        assert!(matches!(
+            local_bm.session,
+            Session::Local(ref l) if l.shell.as_deref() == Some("aws")
+                && l.args == vec!["ssm", "start-session", "--target", "mi-01234567"]
+        ));
+
+        // Rejects tampered local commands.
+        let bad_local = DiscoveredHost {
+            source: HostSource::LocalVm,
+            id: "bad".into(),
+            name: "bad".into(),
+            address: "x".into(),
+            detail: String::new(),
+            tags: vec![],
+            online: true,
+            connect: HostConnect::LocalPty {
+                program: "sh".into(),
+                args: vec!["-c".into(), "id".into()],
+            },
+        };
+        assert!(bookmark_for_host(&bad_local).is_none());
+    }
+
+    #[test]
+    fn config_from_settings_reads_defaults_and_overrides() {
+        let mut s = AppSettings::default();
+        let def = config_from_settings(&s);
+        assert!(def.tailscale);
+        assert!(def.local_vms);
+        assert!(!def.aws_ec2);
+        assert!(!def.aws_ssm);
+        assert!(def.aws_profile.is_none());
+        assert!(def.aws_region.is_none());
+
+        set_bool_key(&mut s, KEY_TAILSCALE, true, false);
+        set_bool_key(&mut s, KEY_AWS_EC2, false, true);
+        set_aws_text_key(&mut s, KEY_AWS_PROFILE, "prod-ops");
+        set_aws_text_key(&mut s, KEY_AWS_REGION, "us-west-2");
+        let cfg = config_from_settings(&s);
+        assert!(!cfg.tailscale);
+        assert!(cfg.aws_ec2);
+        assert_eq!(cfg.aws_profile.as_deref(), Some("prod-ops"));
+        assert_eq!(cfg.aws_region.as_deref(), Some("us-west-2"));
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod ui_tests {
+    use super::*;
+    use crate::ui::modal::backdrop;
+    use gpui::{Bounds, Pixels, TestAppContext, VisualTestContext, point, size};
+
+    struct Host {
+        dialog: Entity<HostDiscoveryDialog>,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .relative()
+                .child(backdrop(self.dialog.clone(), 0))
+        }
+    }
+
+    fn inside(inner: &Bounds<Pixels>, outer: &Bounds<Pixels>) -> bool {
+        let s = px(0.6);
+        inner.left() >= outer.left() - s
+            && inner.right() <= outer.right() + s
+            && inner.top() >= outer.top() - s
+            && inner.bottom() <= outer.bottom() + s
+    }
+
+    #[gpui::test]
+    fn connect_twice_emits_only_once_and_stale_refresh_is_discarded(cx: &mut TestAppContext) {
+        let (dialog, cx): (_, &mut VisualTestContext) =
+            cx.add_window_view(HostDiscoveryDialog::new);
+        let connects = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let closes = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let c_c = connects.clone();
+        let cl_c = closes.clone();
+        cx.update(|_, app| {
+            app.subscribe(&dialog, move |_d, req: &AppRequest, _cx| match req {
+                AppRequest::ConnectQuick(_) => c_c.set(c_c.get() + 1),
+                AppRequest::CloseDialog => cl_c.set(cl_c.get() + 1),
+                _ => {}
+            })
+            .detach();
+        });
+
+        let host = DiscoveredHost {
+            source: HostSource::Tailscale,
+            id: "ts:1".into(),
+            name: "box".into(),
+            address: "100.64.0.5".into(),
+            detail: "linux".into(),
+            tags: vec![],
+            online: true,
+            connect: HostConnect::Ssh {
+                host: "100.64.0.5".into(),
+                port: 22,
+                user: None,
+            },
+        };
+        dialog.update(cx, |d, cx| {
+            let stale_gen = d.refresh_gen.wrapping_sub(1);
+            d.snapshot = None;
+            d.apply_snapshot(
+                stale_gen,
+                DiscoverySnapshot {
+                    statuses: vec![],
+                    hosts: vec![host.clone()],
+                },
+                cx,
+            );
+            assert!(d.snapshot.is_none(), "stale generation must be discarded");
+
+            d.connect_host(&host, cx);
+            d.connect_host(&host, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(connects.get(), 1);
+        assert_eq!(closes.get(), 1);
+    }
+
+    #[gpui::test]
+    fn save_and_settings_emit_open_before_close_when_close_unsubscribes(cx: &mut TestAppContext) {
+        let host = DiscoveredHost {
+            source: HostSource::Tailscale,
+            id: "ts:1".into(),
+            name: "box".into(),
+            address: "100.64.0.5".into(),
+            detail: "linux".into(),
+            tags: vec![],
+            online: true,
+            connect: HostConnect::Ssh {
+                host: "100.64.0.5".into(),
+                port: 22,
+                user: None,
+            },
+        };
+
+        // Case 1: save_as_bookmark delivers Open(Editor) BEFORE CloseDialog drops the subscription.
+        {
+            let (dialog, vcx): (_, &mut VisualTestContext) =
+                cx.add_window_view(HostDiscoveryDialog::new);
+            let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::<&'static str>::new()));
+            let sub_slot: std::rc::Rc<std::cell::RefCell<Option<Subscription>>> =
+                std::rc::Rc::new(std::cell::RefCell::new(None));
+            let ev_c = events.clone();
+            let sub_c = sub_slot.clone();
+            vcx.update(|_, app| {
+                let sub = app.subscribe(&dialog, move |_d, req: &AppRequest, _cx| match req {
+                    AppRequest::Open(DialogKind::Editor(_)) => {
+                        ev_c.borrow_mut().push("open_editor");
+                    }
+                    AppRequest::CloseDialog => {
+                        ev_c.borrow_mut().push("close");
+                        // Mirror Root::remove_modal dropping the modal's subscription immediately.
+                        let _ = sub_c.borrow_mut().take();
+                    }
+                    _ => {}
+                });
+                *sub_slot.borrow_mut() = Some(sub);
+            });
+            dialog.update(vcx, |d, cx| d.save_as_bookmark(&host, cx));
+            vcx.run_until_parked();
+            assert_eq!(*events.borrow(), vec!["open_editor", "close"]);
+        }
+
+        // Case 2: open_discovery_settings delivers Open(Settings) BEFORE CloseDialog unsubscribes.
+        {
+            let (dialog, vcx): (_, &mut VisualTestContext) =
+                cx.add_window_view(HostDiscoveryDialog::new);
+            let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::<&'static str>::new()));
+            let sub_slot: std::rc::Rc<std::cell::RefCell<Option<Subscription>>> =
+                std::rc::Rc::new(std::cell::RefCell::new(None));
+            let ev_c = events.clone();
+            let sub_c = sub_slot.clone();
+            vcx.update(|_, app| {
+                let sub = app.subscribe(&dialog, move |_d, req: &AppRequest, _cx| match req {
+                    AppRequest::Open(DialogKind::Settings(SettingsSection::Connections)) => {
+                        ev_c.borrow_mut().push("open_settings");
+                    }
+                    AppRequest::CloseDialog => {
+                        ev_c.borrow_mut().push("close");
+                        let _ = sub_c.borrow_mut().take();
+                    }
+                    _ => {}
+                });
+                *sub_slot.borrow_mut() = Some(sub);
+            });
+            dialog.update(vcx, |d, cx| d.open_discovery_settings(cx));
+            vcx.run_until_parked();
+            assert_eq!(*events.borrow(), vec!["open_settings", "close"]);
+        }
+    }
+
+    #[gpui::test]
+    fn invalid_local_connect_toasts_without_closing_or_locking_in_flight(cx: &mut TestAppContext) {
+        let (dialog, cx): (_, &mut VisualTestContext) =
+            cx.add_window_view(HostDiscoveryDialog::new);
+        let toasts = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let opens = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let closes = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let t_c = toasts.clone();
+        let o_c = opens.clone();
+        let cl_c = closes.clone();
+        cx.update(|_, app| {
+            app.subscribe(&dialog, move |_d, req: &AppRequest, _cx| match req {
+                AppRequest::Toast(crate::ui::toast::ToastLevel::Error, _) => t_c.set(t_c.get() + 1),
+                AppRequest::OpenDiscoveredLocal { .. } => o_c.set(o_c.get() + 1),
+                AppRequest::CloseDialog => cl_c.set(cl_c.get() + 1),
+                _ => {}
+            })
+            .detach();
+        });
+
+        let bad_local = DiscoveredHost {
+            source: HostSource::LocalVm,
+            id: "bad".into(),
+            name: "bad".into(),
+            address: "x".into(),
+            detail: String::new(),
+            tags: vec![],
+            online: true,
+            connect: HostConnect::LocalPty {
+                program: "sh".into(),
+                args: vec!["-c".into(), "id".into()],
+            },
+        };
+        let good_local = DiscoveredHost {
+            source: HostSource::LocalVm,
+            id: "wsl:Ubuntu".into(),
+            name: "Ubuntu".into(),
+            address: "wsl".into(),
+            detail: "WSL 2".into(),
+            tags: vec![],
+            online: true,
+            connect: HostConnect::LocalPty {
+                program: "wsl.exe".into(),
+                args: vec!["-d".into(), "Ubuntu".into()],
+            },
+        };
+        dialog.update(cx, |d, cx| {
+            d.connect_host(&bad_local, cx);
+            assert!(
+                !d.in_flight.is_running(),
+                "invalid local spec must not arm in_flight"
+            );
+            d.connect_host(&good_local, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(toasts.get(), 1);
+        assert_eq!(opens.get(), 1);
+        assert_eq!(closes.get(), 1);
+    }
+
+    #[gpui::test]
+    fn host_discovery_dialog_fits_640x480(cx: &mut TestAppContext) {
+        let (host, cx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
+            let dialog = cx.new(|cx| {
+                let mut d = HostDiscoveryDialog::new(window, cx);
+                // Advance refresh_gen so the live background discovery started by `new()` is
+                // discarded when it finishes and cannot overwrite our synthetic test snapshot.
+                d.refresh_gen = d.refresh_gen.wrapping_add(1);
+                d.loading = false;
+                d.snapshot = Some(DiscoverySnapshot {
+                    statuses: vec![
+                        (HostSource::Tailscale, SourceStatus::Ok),
+                        (HostSource::AwsEc2, SourceStatus::Disabled),
+                        (HostSource::AwsSsm, SourceStatus::Disabled),
+                        (HostSource::LocalVm, SourceStatus::Ok),
+                    ],
+                    hosts: (0..10)
+                        .map(|i| DiscoveredHost {
+                            source: HostSource::Tailscale,
+                            id: format!("ts:{i}"),
+                            name: format!("node-{i}"),
+                            address: format!("100.64.0.{i}"),
+                            detail: "linux".into(),
+                            tags: vec!["tag:dev".into()],
+                            online: i % 2 == 0,
+                            connect: HostConnect::Ssh {
+                                host: format!("100.64.0.{i}"),
+                                port: 22,
+                                user: None,
+                            },
+                        })
+                        .collect(),
+                });
+                d
+            });
+            Host { dialog }
+        });
+        cx.simulate_resize(size(px(640.0), px(480.0)));
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        let dialog = host.read_with(cx, |h, _| h.dialog.clone());
+        let host_count = dialog.read_with(cx, |d, _| d.snapshot.as_ref().map(|s| s.hosts.len()));
+        assert_eq!(
+            host_count,
+            Some(10),
+            "synthetic snapshot must not be overwritten by the initial background refresh"
+        );
+        let window_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(640.0), px(480.0)));
+        let frame = cx.debug_bounds("modal-frame").expect("modal-frame drawn");
+        let body = cx.debug_bounds("modal-body").expect("modal-body drawn");
+        let footer = cx.debug_bounds("modal-footer").expect("modal-footer drawn");
+        assert!(inside(&frame, &window_bounds));
+        assert!(inside(&body, &frame));
+        assert!(inside(&footer, &frame));
+        assert!(footer.size.height > px(20.0));
+    }
+}

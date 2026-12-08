@@ -691,6 +691,11 @@ impl Listing {
     pub fn names(&self) -> HashSet<&[u8]> {
         self.entries.iter().map(|e| e.raw.as_ref()).collect()
     }
+
+    /// True when the unfiltered listing contains an entry with exact raw bytes `raw`.
+    pub fn contains_raw(&self, raw: &[u8]) -> bool {
+        self.entries.iter().any(|e| e.raw.as_ref() == raw)
+    }
 }
 
 // ------------------------------------------------------------------ selection

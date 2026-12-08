@@ -170,6 +170,7 @@ pub enum Msg {
     QuickConnect,
     CommandPalette,
     ContainersTitle,
+    HostDiscoveryTitle,
     TriggersTitle,
     KeygenTitle,
     BtnClose,
@@ -247,6 +248,7 @@ impl Msg {
         Msg::QuickConnect,
         Msg::CommandPalette,
         Msg::ContainersTitle,
+        Msg::HostDiscoveryTitle,
         Msg::TriggersTitle,
         Msg::KeygenTitle,
         Msg::BtnClose,
@@ -329,6 +331,7 @@ fn en(msg: Msg) -> &'static str {
         Msg::QuickConnect => "Quick connect",
         Msg::CommandPalette => "Command palette",
         Msg::ContainersTitle => "Containers (Docker / Kubernetes)",
+        Msg::HostDiscoveryTitle => "Discover Hosts (Tailscale / Cloud / VMs)",
         Msg::TriggersTitle => "Highlights & Triggers",
         Msg::KeygenTitle => "Generate SSH Key",
         Msg::BtnClose => "Close",
@@ -411,6 +414,7 @@ fn ja(msg: Msg) -> &'static str {
         Msg::QuickConnect => "クイック接続",
         Msg::CommandPalette => "コマンドパレット",
         Msg::ContainersTitle => "コンテナ (Docker / Kubernetes)",
+        Msg::HostDiscoveryTitle => "ホスト検出 (Tailscale / クラウド / VM)",
         Msg::TriggersTitle => "ハイライトとトリガー",
         Msg::KeygenTitle => "SSH鍵の生成",
         Msg::BtnClose => "閉じる",
@@ -569,6 +573,7 @@ mod tests {
             | Msg::QuickConnect
             | Msg::CommandPalette
             | Msg::ContainersTitle
+            | Msg::HostDiscoveryTitle
             | Msg::TriggersTitle
             | Msg::KeygenTitle
             | Msg::BtnClose
@@ -584,6 +589,6 @@ mod tests {
         for m in Msg::ALL {
             check_all(*m);
         }
-        assert_eq!(Msg::ALL.len(), 71);
+        assert_eq!(Msg::ALL.len(), 72);
     }
 }
