@@ -16,7 +16,6 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use crate::spec::AI_API_KEY_ENV;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -773,9 +772,8 @@ pub fn transport_from_streams<'a, R: BufRead + 'a, W: Write + 'a>(
 }
 
 fn build_stdio_command(config: &McpServerConfig) -> Command {
-    let mut cmd = Command::new(config.command.trim());
+    let mut cmd = crate::platform::child_command(config.command.trim());
     cmd.args(&config.args)
-        .env_remove(AI_API_KEY_ENV)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -1331,6 +1329,7 @@ mod tests {
             enabled: true,
             confirmed: true,
         };
+        use crate::spec::AI_API_KEY_ENV;
         let cmd = build_stdio_command(&cfg);
         assert!(
             cmd.get_envs()
