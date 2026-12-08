@@ -99,7 +99,7 @@ pub(super) fn add_plain_tab(
         window,
         cx,
     ));
-    let tab_id = r.ws.tabs[r.ws.active].id;
+    let tab_id = r.ws.tab_index_of(id).map(|i| r.ws.tabs[i].id).expect("tab");
     (id, tab_id)
 }
 
@@ -107,6 +107,17 @@ pub(super) fn add_plain_tab(
 pub(super) fn add_gateway_tab(
     r: &mut Root,
     title: &str,
+    window: &mut Window,
+    cx: &mut Context<Root>,
+) -> Gateway {
+    add_gateway_at(r, title, Placement::NewTab, window, cx)
+}
+
+/// A gateway pane placed as `at` (a split of another gateway's tab, for instance).
+pub(super) fn add_gateway_at(
+    r: &mut Root,
+    title: &str,
+    at: Placement,
     window: &mut Window,
     cx: &mut Context<Root>,
 ) -> Gateway {
@@ -138,11 +149,11 @@ pub(super) fn add_gateway_tab(
         Default::default(),
         None,
         sub,
-        Placement::NewTab,
+        at,
         window,
         cx,
     ));
-    let tab_id = r.ws.tabs[r.ws.active].id;
+    let tab_id = r.ws.tab_index_of(id).map(|i| r.ws.tabs[i].id).expect("tab");
     Gateway {
         id,
         tab_id,
@@ -168,13 +179,23 @@ pub(super) fn feed(
 
 /// Attach `gw` to session `$0 work`; its first window is `@1` (current), at index 0.
 pub(super) fn attach(r: &mut Root, gw: &Gateway, window: &mut Window, cx: &mut Context<Root>) {
+    attach_named(r, gw, "work", window, cx);
+}
+
+pub(super) fn attach_named(
+    r: &mut Root,
+    gw: &Gateway,
+    session: &str,
+    window: &mut Window,
+    cx: &mut Context<Root>,
+) {
     feed(r, gw, "\x1bP1000p", window, cx);
     let lay = layout("80x24,0,0,1");
     feed(
         r,
         gw,
         &format!(
-            "%begin 1 1 0\n%end 1 1 0\n%session-changed $0 work\n%begin 2 2 1\n%end 2 2 1\n%begin 3 3 1\n@1 1 0 {lay} one\n%end 3 3 1\n"
+            "%begin 1 1 0\n%end 1 1 0\n%session-changed $0 {session}\n%begin 2 2 1\n%end 2 2 1\n%begin 3 3 1\n@1 1 0 {lay} one\n%end 3 3 1\n"
         ),
         window,
         cx,
@@ -349,9 +370,7 @@ fn panes_of_a_session_are_sized_for_the_second_row_in_the_frame_it_appears(
 }
 
 #[gpui::test]
-fn a_name_the_person_gave_a_session_entry_shows_in_the_row_and_the_picker(
-    cx: &mut TestAppContext,
-) {
+fn a_name_the_person_gave_a_session_entry_shows_in_the_row_and_the_picker(cx: &mut TestAppContext) {
     let (root, cx) = test_root(cx);
     root.update_in(cx, |r, window, cx| {
         let g = add_gateway_tab(r, "g", window, cx);
@@ -380,5 +399,321 @@ fn a_name_the_person_gave_a_session_entry_shows_in_the_row_and_the_picker(
         // Back to the automatic name: the session's title again.
         assert!(r.ws.set_tab_name(g.tab_id, None));
         assert_eq!(main_title(r, cx), automatic);
+    });
+}
+
+fn tab_of(r: &Root, window_n: u64) -> u64 {
+    // The tab of the virtual window `@window_n` of the only attached gateway.
+    r.tmux_virtual_tabs
+        .iter()
+        .find(|&(_, &(_, w))| w == TmuxWindowId(window_n))
+        .map(|(&t, _)| t)
+        .expect("window tab")
+}
+
+#[gpui::test]
+fn close_others_from_a_plain_tab_detaches_the_session_and_kills_nothing(cx: &mut TestAppContext) {
+    let (root, cx) = test_root(cx);
+    root.update_in(cx, |r, window, cx| {
+        Arc::make_mut(&mut r.settings).confirm_on_close = false;
+        let (_, p) = add_plain_tab(r, "p", window, cx);
+        let g = add_gateway_tab(r, "g", window, cx);
+        attach(r, &g, window, cx);
+        add_tmux_window(r, &g, 2, window, cx);
+        assert_eq!(r.ws.tabs.len(), 4);
+        r.select(r.ws.tab_index_by_id(p).expect("p"), window, cx);
+        let targets = r
+            .main_row_tab_ids()
+            .into_iter()
+            .filter(|&t| t != p)
+            .collect();
+        r.request_close_tabs(p, targets, "Close other tabs", window, cx);
+        // The session's entry is one tab: it closes as a whole. The gateway is detached (the tmux
+        // session lives on) and its windows are dropped locally; no window or pane is killed.
+        assert_eq!(r.ws.tabs.len(), 1);
+        assert_eq!(active_id(r), p);
+        assert!(r.tmux_gateways.is_empty());
+        assert!(r.tmux_virtual_tabs.is_empty());
+        let wire = g.text();
+        assert_eq!(g.count("detach-client"), 1, "{wire}");
+        assert_eq!(g.count("kill-pane") + g.count("kill-window"), 0, "{wire}");
+    });
+}
+
+#[gpui::test]
+fn the_keyboard_move_takes_a_session_entry_past_its_neighbour(cx: &mut TestAppContext) {
+    use crate::actions::{Action, TabMove};
+    let (root, cx) = test_root(cx);
+    root.update_in(cx, |r, window, cx| {
+        let (_, a) = add_plain_tab(r, "a", window, cx);
+        let g = add_gateway_tab(r, "g", window, cx);
+        attach(r, &g, window, cx);
+        add_tmux_window(r, &g, 2, window, cx);
+        let (_, b) = add_plain_tab(r, "b", window, cx);
+        let w2 = tab_of(r, 2);
+        r.select_tmux_tab(w2, window, cx);
+        assert_eq!(r.main_row_tab_ids(), vec![a, g.tab_id, b]);
+        r.run_action(
+            Action::MoveTab {
+                direction: TabMove::Right,
+            },
+            window,
+            cx,
+        );
+        assert_eq!(r.main_row_tab_ids(), vec![a, b, g.tab_id]);
+        assert_eq!(active_id(r), w2, "the window stays shown");
+        // At the end: nowhere to go.
+        r.run_action(
+            Action::MoveTab {
+                direction: TabMove::Right,
+            },
+            window,
+            cx,
+        );
+        assert_eq!(r.main_row_tab_ids(), vec![a, b, g.tab_id]);
+        r.run_action(
+            Action::MoveTab {
+                direction: TabMove::Left,
+            },
+            window,
+            cx,
+        );
+        assert_eq!(r.main_row_tab_ids(), vec![a, g.tab_id, b]);
+        r.run_action(
+            Action::MoveTab {
+                direction: TabMove::Left,
+            },
+            window,
+            cx,
+        );
+        assert_eq!(r.main_row_tab_ids(), vec![g.tab_id, a, b]);
+        assert_eq!(active_id(r), w2);
+        // The windows stayed together with their gateway's entry wherever it went.
+        assert_eq!(r.tmux_sessions(&[])[0].windows.len(), 2);
+    });
+}
+
+#[gpui::test]
+fn number_keys_and_cycling_count_main_row_entries_and_land_on_the_session_window(
+    cx: &mut TestAppContext,
+) {
+    use crate::actions::{Action, TabDirection};
+    let (root, cx) = test_root(cx);
+    root.update_in(cx, |r, window, cx| {
+        let (_, a) = add_plain_tab(r, "a", window, cx);
+        let g = add_gateway_tab(r, "g", window, cx);
+        attach(r, &g, window, cx);
+        add_tmux_window(r, &g, 2, window, cx);
+        let (_, b) = add_plain_tab(r, "b", window, cx);
+        let (w1, w2) = (tab_of(r, 1), tab_of(r, 2));
+        // Main row: a, session, b. Attaching showed window @1, so Ctrl+2 is that window.
+        r.run_action(Action::SwitchToTab { index: 2 }, window, cx);
+        assert_eq!(active_id(r), w1);
+        // The Overview is where a session goes before any window of it was shown.
+        r.tmux_last_window.remove(&g.tab_id);
+        r.run_action(Action::SwitchToTab { index: 1 }, window, cx);
+        r.tmux_last_window.remove(&g.tab_id);
+        r.run_action(Action::SwitchToTab { index: 2 }, window, cx);
+        assert_eq!(active_id(r), g.tab_id);
+        r.select_tmux_tab(w2, window, cx);
+        r.run_action(Action::SwitchToTab { index: 1 }, window, cx);
+        assert_eq!(active_id(r), a);
+        r.run_action(Action::SwitchToTab { index: 2 }, window, cx);
+        assert_eq!(active_id(r), w2, "the window last shown");
+        // Ctrl+3 is `b` (the windows hold no number); Ctrl+4 does not exist.
+        r.run_action(Action::SwitchToTab { index: 3 }, window, cx);
+        assert_eq!(active_id(r), b);
+        r.run_action(Action::SwitchToTab { index: 4 }, window, cx);
+        assert_eq!(active_id(r), b);
+        // Next and previous step over the whole session.
+        r.run_action(
+            Action::CycleTab {
+                direction: TabDirection::Prev,
+            },
+            window,
+            cx,
+        );
+        assert_eq!(active_id(r), w2);
+        r.run_action(
+            Action::CycleTab {
+                direction: TabDirection::Prev,
+            },
+            window,
+            cx,
+        );
+        assert_eq!(active_id(r), a);
+        r.run_action(
+            Action::CycleTab {
+                direction: TabDirection::Prev,
+            },
+            window,
+            cx,
+        );
+        assert_eq!(active_id(r), b, "wraps");
+        r.run_action(
+            Action::CycleTab {
+                direction: TabDirection::Next,
+            },
+            window,
+            cx,
+        );
+        assert_eq!(active_id(r), a);
+        r.run_action(
+            Action::CycleTab {
+                direction: TabDirection::Next,
+            },
+            window,
+            cx,
+        );
+        assert_eq!(active_id(r), w2);
+        r.run_action(
+            Action::CycleTab {
+                direction: TabDirection::Next,
+            },
+            window,
+            cx,
+        );
+        assert_eq!(active_id(r), b);
+    });
+}
+
+#[gpui::test]
+fn selecting_a_window_asks_tmux_for_it_once_and_only_when_needed(cx: &mut TestAppContext) {
+    let (root, cx) = test_root(cx);
+    root.update_in(cx, |r, window, cx| {
+        let g = add_gateway_tab(r, "g", window, cx);
+        attach(r, &g, window, cx);
+        add_tmux_window(r, &g, 2, window, cx);
+        let (w1, w2) = (tab_of(r, 1), tab_of(r, 2));
+        // tmux's current window is @1 (the list said so).
+        let none = g.count("select-window");
+        r.select_tmux_tab(w2, window, cx);
+        assert_eq!(g.count("select-window") - none, 1, "{}", g.text());
+        assert!(g.text().contains("select-window -t @2"));
+        // Already the current one: nothing is sent.
+        let before = g.count("select-window");
+        r.select_tmux_tab(w1, window, cx);
+        assert_eq!(
+            g.count("select-window"),
+            before,
+            "@1 is tmux's current window"
+        );
+        // The Overview is not a window: nothing is sent.
+        r.select_tmux_tab(g.tab_id, window, cx);
+        assert_eq!(g.count("select-window"), before);
+        // A window closing while shown: the neighbour is shown and tmux is told nothing.
+        r.select_tmux_tab(w2, window, cx);
+        let before = g.count("select-window");
+        feed(r, &g, "%window-close @2\n", window, cx);
+        assert_eq!(active_id(r), w1);
+        assert_eq!(g.count("select-window"), before, "teardown sends nothing");
+    });
+}
+
+#[gpui::test]
+fn no_select_window_while_tmuxs_current_window_is_unknown(cx: &mut TestAppContext) {
+    let (root, cx) = test_root(cx);
+    root.update_in(cx, |r, window, cx| {
+        let g = add_gateway_tab(r, "g", window, cx);
+        feed(r, &g, "\x1bP1000p", window, cx);
+        // Windows come by layout alone, none marked current, and the list is not answered yet.
+        let (l1, l2) = (layout("80x24,0,0,1"), layout("80x24,0,0,2"));
+        feed(
+            r,
+            &g,
+            &format!(
+                "%begin 1 1 0\n%end 1 1 0\n%session-changed $0 work\n%window-add @1\n%layout-change @1 {l1} {l1} -\n%window-add @2\n%layout-change @2 {l2} {l2} -\n"
+            ),
+            window,
+            cx,
+        );
+        let w2 = tab_of(r, 2);
+        r.select_tmux_tab(w2, window, cx);
+        assert_eq!(active_id(r), w2);
+        assert_eq!(g.count("select-window"), 0, "{}", g.text());
+    });
+}
+
+#[gpui::test]
+fn the_first_attached_gateway_of_a_tab_owns_its_entry(cx: &mut TestAppContext) {
+    for first_is_upper in [true, false] {
+        let (root, cx) = test_root(cx);
+        root.update_in(cx, |r, window, cx| {
+            let upper = add_gateway_tab(r, "upper", window, cx);
+            let lower = add_gateway_at(
+                r,
+                "lower",
+                Placement::Split {
+                    target: upper.id,
+                    axis: Axis::Vertical,
+                },
+                window,
+                cx,
+            );
+            assert_eq!(upper.tab_id, lower.tab_id, "two gateways in one tab");
+            let (first, second) = if first_is_upper {
+                (&upper, &lower)
+            } else {
+                (&lower, &upper)
+            };
+            attach_named(r, first, "first", window, cx);
+            attach_named(r, second, "second", window, cx);
+            let sessions = r.tmux_sessions(&[]);
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0].gateway_pane, first.id);
+            assert!(
+                sessions[0].title.starts_with("first"),
+                "{}",
+                sessions[0].title
+            );
+            // The later gateway's window stays an ordinary tab of the main row.
+            let main = r.main_row_tab_ids();
+            let second_window = r
+                .tmux_virtual_tabs
+                .iter()
+                .find(|&(_, &(gw, _))| gw == second.id)
+                .map(|(&t, _)| t)
+                .expect("second window");
+            assert!(main.contains(&second_window), "{main:?}");
+            let first_window = r
+                .tmux_virtual_tabs
+                .iter()
+                .find(|&(_, &(gw, _))| gw == first.id)
+                .map(|(&t, _)| t)
+                .expect("first window");
+            assert!(!main.contains(&first_window), "{main:?}");
+        });
+    }
+}
+
+#[gpui::test]
+fn next_and_previous_tmux_window_step_through_the_second_row(cx: &mut TestAppContext) {
+    use crate::actions::Action;
+    let (root, cx) = test_root(cx);
+    root.update_in(cx, |r, window, cx| {
+        let (_, a) = add_plain_tab(r, "a", window, cx);
+        let g = add_gateway_tab(r, "g", window, cx);
+        attach(r, &g, window, cx);
+        add_tmux_window(r, &g, 2, window, cx);
+        let (w1, w2) = (tab_of(r, 1), tab_of(r, 2));
+        // Outside a session nothing happens.
+        r.select(r.ws.tab_index_by_id(a).expect("a"), window, cx);
+        r.run_action(Action::NextTmuxWindow, window, cx);
+        r.run_action(Action::PreviousTmuxWindow, window, cx);
+        assert_eq!(active_id(r), a);
+        // Overview, window 1, window 2, and around.
+        r.select_tmux_tab(g.tab_id, window, cx);
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            r.run_action(Action::NextTmuxWindow, window, cx);
+            seen.push(active_id(r));
+        }
+        assert_eq!(seen, vec![w1, w2, g.tab_id, w1]);
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            r.run_action(Action::PreviousTmuxWindow, window, cx);
+            seen.push(active_id(r));
+        }
+        assert_eq!(seen, vec![g.tab_id, w2, w1]);
     });
 }
