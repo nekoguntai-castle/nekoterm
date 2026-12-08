@@ -13,6 +13,41 @@ use crate::ui::widgets::{ButtonKind, button};
 use futures::StreamExt as _;
 use nekoterm_core::tmux_cc::{TmuxPaneId, TmuxSplitAxis, TmuxWindowId};
 
+/// The command typed into a local or SSH terminal to start tmux in control mode. `-A` attaches to
+/// the session `main` when it exists and makes it otherwise, so repeating the action is harmless.
+pub(super) const OPEN_TMUX_COMMAND: &str = "tmux -CC new-session -A -s main";
+
+/// What "Open tmux session as tabs" does for one pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OpenTmuxPlan {
+    /// The pane or its tab already belongs to a tmux session: say so, do nothing.
+    AlreadyTmux,
+    /// Not a local or SSH terminal: say so, do nothing.
+    Unsupported,
+    /// `ui.tmux_cc_mode` is Off: the control text would fill the tab, so do nothing.
+    ModeOff,
+    /// Type the command through the same path as `Action::SendText`.
+    Send,
+}
+
+/// Pick the outcome from plain facts: `is_tmux` (a virtual tmux pane or tab, a gateway, or an
+/// active controller), `supports_tmux` (a local or SSH terminal with the tmux gate) and the mode.
+pub(super) fn open_tmux_plan(
+    is_tmux: bool,
+    supports_tmux: bool,
+    mode: crate::tmux_ui::TmuxCcMode,
+) -> OpenTmuxPlan {
+    if is_tmux {
+        OpenTmuxPlan::AlreadyTmux
+    } else if !supports_tmux {
+        OpenTmuxPlan::Unsupported
+    } else if mode == crate::tmux_ui::TmuxCcMode::Off {
+        OpenTmuxPlan::ModeOff
+    } else {
+        OpenTmuxPlan::Send
+    }
+}
+
 /// Lifecycle phase of a `tmux -CC` gateway tab in `Root`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TmuxGatewayPhase {
@@ -65,6 +100,88 @@ pub(super) fn inherited_layers_for_virtual(
 }
 
 impl Root {
+    /// The two facts `open_tmux_plan` needs for `pane`: (already tmux, supports tmux).
+    fn tmux_entry_facts(&self, pane: PaneId, cx: &gpui::App) -> (bool, bool) {
+        let in_tmux_tab = self
+            .ws
+            .tab_index_of(pane)
+            .and_then(|i| self.ws.tabs.get(i))
+            .is_some_and(|t| self.is_tmux_tab(t.id));
+        let control = self
+            .ws
+            .pane(pane)
+            .and_then(|p| p.view.terminal(cx))
+            .and_then(|t| t.read(cx).tmux_control());
+        let is_tmux = self.is_tmux_pane(pane)
+            || self.tmux_gateways.contains_key(&pane)
+            || in_tmux_tab
+            || control.as_ref().is_some_and(|c| c.is_active());
+        // Telnet and serial panes carry a control handle too (always Off), so the pane kind
+        // decides: only local shells and SSH terminals can start tmux control mode.
+        let supports = self
+            .ws
+            .pane(pane)
+            .is_some_and(|p| matches!(p.view, Pane::Local(_) | Pane::Ssh(_)))
+            && control.is_some();
+        (is_tmux, supports)
+    }
+
+    /// Whether the tab at `idx` offers "Open tmux session as tabs" (its shown pane is a local or
+    /// SSH terminal that is not already tmux).
+    pub(super) fn tab_offers_tmux_entry(&self, idx: usize, cx: &gpui::App) -> bool {
+        let Some(t) = self.ws.tabs.get(idx) else {
+            return false;
+        };
+        let (is_tmux, supports) = self.tmux_entry_facts(t.active, cx);
+        !is_tmux && supports
+    }
+
+    /// Whether the right-click menu of `pane` offers "Open tmux session as tabs".
+    pub(super) fn pane_offers_tmux_entry(&self, pane: PaneId, cx: &gpui::App) -> bool {
+        let (is_tmux, supports) = self.tmux_entry_facts(pane, cx);
+        !is_tmux && supports
+    }
+
+    /// `Action::OpenTmuxSession`: type `tmux -CC new-session -A -s main` and Enter into the active
+    /// pane through the `SendText` path, so its refusals and questions apply. This is the user's
+    /// own request (palette or menu), so it is neither unattended nor an external binding.
+    pub(super) fn open_tmux_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pane) = self.ws.active_pane_id() else {
+            self.toast(
+                ToastLevel::Info,
+                "There is no pane to start tmux in.".into(),
+                cx,
+            );
+            return;
+        };
+        let (is_tmux, supports) = self.tmux_entry_facts(pane, cx);
+        match open_tmux_plan(is_tmux, supports, crate::tmux_ui::mode(&self.settings)) {
+            OpenTmuxPlan::AlreadyTmux => self.toast(
+                ToastLevel::Info,
+                "This tab is already a tmux session.".into(),
+                cx,
+            ),
+            OpenTmuxPlan::Unsupported => self.toast(
+                ToastLevel::Info,
+                "tmux sessions open in local and SSH terminal tabs.".into(),
+                cx,
+            ),
+            OpenTmuxPlan::ModeOff => self.toast(
+                ToastLevel::Warning,
+                "tmux control mode is off. Turn it on in Settings > Terminal.".into(),
+                cx,
+            ),
+            OpenTmuxPlan::Send => self.run_send_text(
+                OPEN_TMUX_COMMAND.to_string(),
+                true,
+                false,
+                false,
+                window,
+                cx,
+            ),
+        }
+    }
+
     /// True if `tab_id` is a native virtual tab mirrored from a `tmux -CC` window.
     pub(super) fn is_tmux_tab(&self, tab_id: u64) -> bool {
         self.tmux_virtual_tabs.contains_key(&tab_id)
@@ -1143,6 +1260,31 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tmux_ui::TmuxCcMode;
+
+    #[test]
+    fn open_session_plan_covers_every_outcome_in_order() {
+        use OpenTmuxPlan::*;
+        // Already tmux wins over everything else.
+        for supports in [false, true] {
+            for mode in [TmuxCcMode::Off, TmuxCcMode::Ask, TmuxCcMode::Auto] {
+                assert_eq!(open_tmux_plan(true, supports, mode), AlreadyTmux);
+            }
+        }
+        // Not a local or SSH terminal: refused whatever the mode.
+        for mode in [TmuxCcMode::Off, TmuxCcMode::Ask, TmuxCcMode::Auto] {
+            assert_eq!(open_tmux_plan(false, false, mode), Unsupported);
+        }
+        // Supported but the setting is Off: typing would fill the tab with control text.
+        assert_eq!(open_tmux_plan(false, true, TmuxCcMode::Off), ModeOff);
+        assert_eq!(open_tmux_plan(false, true, TmuxCcMode::Ask), Send);
+        assert_eq!(open_tmux_plan(false, true, TmuxCcMode::Auto), Send);
+    }
+
+    #[test]
+    fn open_session_command_is_the_documented_one() {
+        assert_eq!(OPEN_TMUX_COMMAND, "tmux -CC new-session -A -s main");
+    }
 
     #[test]
     fn gateway_tab_title_sanitizes_untrusted_host_text() {

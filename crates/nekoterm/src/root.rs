@@ -7189,6 +7189,18 @@ impl Root {
     }
 
     #[cfg(all(test, not(windows)))]
+    pub(crate) fn set_tmux_mode_for_test(
+        &mut self,
+        mode: crate::tmux_ui::TmuxCcMode,
+        cx: &mut Context<Self>,
+    ) {
+        let mut s = (*self.settings).clone();
+        crate::tmux_ui::set_mode(&mut s, mode);
+        self.settings = Arc::new(s);
+        cx.notify();
+    }
+
+    #[cfg(all(test, not(windows)))]
     pub(crate) fn enable_status_bar_for_test(&mut self, on: bool, cx: &mut Context<Self>) {
         let mut s = (*self.settings).clone();
         crate::status_bar::set_enabled(&mut s, on);
@@ -9649,6 +9661,7 @@ impl Root {
             Action::ToggleAiAssistant => self.toggle_ai_panel(window, cx),
             Action::ToggleWidgets => self.toggle_widgets_panel(window, cx),
             Action::ToggleFleetDiff => self.toggle_fleet_diff_panel(window, cx),
+            Action::OpenTmuxSession => self.open_tmux_session(window, cx),
             Action::ManageMcpServers => self.open_dialog(DialogKind::McpServers, window, cx),
             Action::InbandSendFile => {
                 self.open_inband_picker(nekoterm_core::inband::Direction::Upload, cx)

@@ -191,6 +191,26 @@ The server's files are in the Server view of the left panel (its icon in the rai
 
 The pane that is active in a tab with several panes has a border; it is drawn in the accent colour only while the keyboard is in the panes, and in a quieter colour while the sidebar, a dialog, the palette or the quick-connect bar has the keyboard.
 
+## tmux sessions as tabs
+
+NekoTerm can show a tmux session as native tabs instead of tmux's own screen. It works in local shell tabs and SSH tabs, and needs tmux 3.2 or newer on the machine tmux runs on.
+
+To start, do one of these in a local or SSH tab:
+
+* Open the command palette and run **Open tmux session as tabs**.
+* Right-click the tab and choose **Open tmux session as tabs**, or right-click the terminal and choose it there.
+* Type `tmux -CC` yourself (the two entries above type `tmux -CC new-session -A -s main` for you, which attaches to the session called `main` or creates it).
+
+What happens next:
+
+* A banner asks **Attach native tabs** or **Detach / Keep raw**. Choosing Attach turns each tmux window into a tab with a "tmux" badge, and each tmux split into a split pane.
+* The tab you typed in stays as the gateway tab. It shows the connection and has a **Detach tmux** button.
+* Detaching, or closing a tmux tab, never ends the tmux session on the remote machine: it keeps running, and you can attach again later.
+
+The setting is Settings, Terminal, **tmux control mode**: *Off* (never offered; the menu entries say so and do nothing), *Ask* (the banner above, the default) or *Auto* (attach at once).
+
+The entry does nothing in a tab that is already a tmux session, and in telnet, serial and remote desktop tabs. It has no default key; its keyboard action name is `open_tmux_session`.
+
 ## SSH
 
 ```
