@@ -5,6 +5,7 @@ use crate::layouts_ui::{
     self, CaptureSource, StartupRestoreMode, layout_security_details, startup_layout_id,
     template_to_quick_text,
 };
+use crate::pane_origin::{LocalOrigin, OriginRecord};
 use crate::session_restore::{
     self, RestoredPaneKind, RestoredTab, SessionLeafSource, SessionWindow, StartupAction,
 };
@@ -39,33 +40,39 @@ impl Root {
         );
     }
 
+    /// What a pane was opened as, for everything written down about it (a tmux gateway pane shows
+    /// its gateway title while attached; the host label stands in for it).
+    fn saved_label(&self, id: PaneId, ps: &PaneState) -> String {
+        super::tmux::saved_pane_label(
+            &ps.open_label,
+            self.tmux_gateways.get(&id).map(|g| g.host_label.as_str()),
+        )
+        .to_string()
+    }
+
     /// Capture a live pane as a layout template source (`CaptureSource`).
-    fn pane_capture_source(&self, ps: &PaneState, cx: &gpui::App) -> CaptureSource {
+    fn pane_capture_source(&self, id: PaneId, ps: &PaneState, cx: &gpui::App) -> CaptureSource {
         if ps.private {
             return CaptureSource::Private;
         }
+        let saved_label = self.saved_label(id, ps);
         match &ps.view {
             Pane::Notice(_) => CaptureSource::Notice,
             Pane::Ssh(v) if v.read(cx).is_files_pane() => CaptureSource::Files,
-            Pane::Local(v) => {
-                if let Some(id) = ps.live_bookmark_id(cx) {
-                    CaptureSource::Bookmark {
-                        bookmark_id: id.to_string(),
-                        fallback_label: ps.open_label.clone(),
-                    }
-                } else {
-                    let cwd = v
-                        .read(cx)
-                        .start_dir()
-                        .map(|d| d.into_path().to_string_lossy().into_owned());
-                    CaptureSource::Local { cwd }
-                }
-            }
+            Pane::Local(_) => match ps.local_origin_record(&saved_label, cx) {
+                Some(OriginRecord::Bookmark { id, label }) => CaptureSource::Bookmark {
+                    bookmark_id: id,
+                    fallback_label: label,
+                },
+                Some(OriginRecord::Local { cwd }) => CaptureSource::Local { cwd },
+                // A container, discovered host or listed shell has no template to open it again.
+                Some(OriginRecord::Target { .. }) | None => CaptureSource::Notice,
+            },
             Pane::Ssh(_) | Pane::Stream(_) | Pane::RemoteDesktop(_) => {
                 if let Some(id) = ps.live_bookmark_id(cx) {
                     CaptureSource::Bookmark {
                         bookmark_id: id.to_string(),
-                        fallback_label: ps.open_label.clone(),
+                        fallback_label: saved_label.clone(),
                     }
                 } else if let Some(text) = ps.live_quick_text(cx) {
                     if let Some(kind) = layouts_ui::template_from_quick_text(text) {
@@ -99,33 +106,41 @@ impl Root {
     }
 
     /// Capture a live pane for `session-restore.json` (`SessionLeafSource`).
-    fn pane_session_source(&self, ps: &PaneState, cx: &gpui::App) -> SessionLeafSource {
+    fn pane_session_source(&self, id: PaneId, ps: &PaneState, cx: &gpui::App) -> SessionLeafSource {
         if ps.private {
             return SessionLeafSource::Private;
         }
+        let saved_label = self.saved_label(id, ps);
         match &ps.view {
-            Pane::Notice(v) => match v.read(cx).record() {
-                Some(r) => SessionLeafSource::Reconnect(r.clone()),
-                None => SessionLeafSource::WhatsNew,
+            Pane::Notice(v) => match (v.read(cx).record(), v.read(cx).restored_target()) {
+                (Some(r), _) => SessionLeafSource::Reconnect(r.clone()),
+                (None, Some((target, label))) => SessionLeafSource::Target {
+                    target: target.clone(),
+                    label: label.to_string(),
+                },
+                (None, None) => SessionLeafSource::WhatsNew,
             },
             Pane::Ssh(v) if v.read(cx).is_files_pane() => SessionLeafSource::Files,
-            Pane::Local(v) => {
-                let cwd = v
-                    .read(cx)
-                    .start_dir()
-                    .map(|d| d.into_path().to_string_lossy().into_owned());
-                SessionLeafSource::Local { cwd }
-            }
+            Pane::Local(_) => match ps.local_origin_record(&saved_label, cx) {
+                Some(OriginRecord::Bookmark { id, label }) => {
+                    SessionLeafSource::Bookmark { id, label }
+                }
+                Some(OriginRecord::Target { target, label }) => {
+                    SessionLeafSource::Target { target, label }
+                }
+                Some(OriginRecord::Local { cwd }) => SessionLeafSource::Local { cwd },
+                None => SessionLeafSource::WhatsNew,
+            },
             Pane::Ssh(_) | Pane::Stream(_) | Pane::RemoteDesktop(_) => {
                 if let Some(id) = ps.live_bookmark_id(cx) {
                     SessionLeafSource::Bookmark {
                         id: id.to_string(),
-                        label: ps.open_label.clone(),
+                        label: saved_label.clone(),
                     }
                 } else if let Some(text) = ps.live_quick_text(cx) {
                     SessionLeafSource::Quick {
                         text: text.to_string(),
-                        label: ps.open_label.clone(),
+                        label: saved_label.clone(),
                     }
                 } else {
                     SessionLeafSource::WhatsNew
@@ -156,7 +171,7 @@ impl Root {
         let tab_title = tab.title.clone();
         let tab_name = tab.name.clone();
         let (tree, stats) = layouts_ui::capture_tree(&layout, &|id| match self.ws.pane(id) {
-            Some(ps) => self.pane_capture_source(ps, cx),
+            Some(ps) => self.pane_capture_source(id, ps, cx),
             None => CaptureSource::Notice,
         });
         let Some(tree) = tree else {
@@ -429,6 +444,7 @@ impl Root {
                         None,
                         None,
                         None,
+                        LocalOrigin::DefaultShell,
                         window,
                         cx,
                     )
@@ -625,6 +641,7 @@ impl Root {
                         None,
                         None,
                         valid_cwd,
+                        LocalOrigin::DefaultShell,
                         window,
                         cx,
                     )
@@ -646,6 +663,22 @@ impl Root {
                         cx,
                     )
                 }
+                RestoredPaneKind::Target { target, label } => self.build_notice_entry(
+                    pane_id,
+                    NoticeKind::restored_target(target, label),
+                    window,
+                    cx,
+                ),
+                // Left out when the file was read; an inert notice if one ever gets here.
+                RestoredPaneKind::Unknown => self.build_notice_entry(
+                    pane_id,
+                    NoticeKind::Unavailable {
+                        title: "Unknown pane".into(),
+                        message: "This pane type is not known to this version of NekoTerm.".into(),
+                    },
+                    window,
+                    cx,
+                ),
                 RestoredPaneKind::Quick { text, label } => {
                     let rec =
                         TabRecord::new(TabKind::Quick { text }, &label).unwrap_or(TabRecord {
@@ -824,7 +857,7 @@ impl Root {
                         return SessionLeafSource::WhatsNew;
                     }
                     match self.ws.pane(id) {
-                        Some(ps) => self.pane_session_source(ps, cx),
+                        Some(ps) => self.pane_session_source(id, ps, cx),
                         None => SessionLeafSource::WhatsNew,
                     }
                 })
