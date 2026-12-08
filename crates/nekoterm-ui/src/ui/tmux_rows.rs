@@ -34,8 +34,7 @@ pub const SESSION_PALETTE: [(f32, f32); 6] = [
     (210.0, 0.16),
 ];
 
-/// The palette entry a session identity gets: a stable hash (the same in every run), so the colour
-/// never changes while the session lives.
+/// The palette entry a session identity gets: a stable hash (the same in every run).
 pub fn session_palette_index(identity: &str) -> usize {
     // The high half: FNV-1a's lowest bits only follow how many odd bytes there are.
     ((fnv1a(identity) >> 32) % SESSION_PALETTE.len() as u64) as usize
@@ -59,8 +58,9 @@ pub fn session_identity(host: &str, name: Option<&str>, gateway_tab: u64) -> Str
 /// The palette entry of a gateway's session, and whether it is final. `current` is what the
 /// gateway had before (`None` the first time). The colour is the session's own: host plus session
 /// name, so the same session attached again from another tab looks the same. It is derived the
-/// first time the name is known and never changes after (a rename keeps it); until then the
-/// gateway tab stands in and the entry is not final.
+/// first time the name is known and then stays (a rename keeps it); until then the gateway tab
+/// stands in and the entry is not final. A gateway that switches to another session passes
+/// `None` for `current` and settles again.
 pub fn settle_color(
     host: &str,
     name: Option<&str>,
