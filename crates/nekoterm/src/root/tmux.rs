@@ -5,8 +5,8 @@
 use super::*;
 use crate::session::SessionEnd;
 use crate::tmux_ui::{
-    NewTmuxPane, TmuxAdapterMsg, TmuxController, TmuxInheritedSecurity, TmuxTeardownWindow,
-    TmuxUiAction,
+    LocalTmuxPane, NewTmuxPane, TmuxAdapterMsg, TmuxController, TmuxInheritedSecurity,
+    TmuxTeardownWindow, TmuxUiAction,
 };
 use crate::ui::display::tab_title_text;
 use crate::ui::widgets::{ButtonKind, button};
@@ -43,6 +43,18 @@ pub(super) struct TmuxVirtualPane {
     pub pane: TmuxPaneId,
 }
 
+/// What a split of a pane means for tmux (decided from the controller's answer for that pane).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TmuxSplit {
+    /// Not a tmux pane: split it here.
+    NotTmux,
+    /// Sent to tmux as `split-window`; its `%layout-change` makes the new pane.
+    Routed,
+    /// A tmux pane that cannot be split now (its tmux pane is moving to another window). A local
+    /// split would be removed by the next sync, ending its shell.
+    Refused,
+}
+
 /// Format the gateway tab title (`"tmux gateway · <host>"`) from an untrusted or local host label.
 pub(super) fn gateway_tab_title(host_label: &str) -> String {
     let clean = tab_title_text(host_label, "local");
@@ -75,6 +87,15 @@ impl Root {
         self.tmux_gateway_of_pane(pane_id).is_some()
     }
 
+    /// The one rule for every action that moves panes between tabs (detach, drag to a tab or a
+    /// new tab, drop on a pane, dock a tab, tear off or transfer a tab): refused when any pane
+    /// named is a tmux pane or any tab named is a tmux tab. A tmux tab holds exactly its tmux
+    /// window's panes; a pane moved out would stay mapped and every later sync of its window
+    /// would fail.
+    pub(super) fn tmux_refuses_move(&self, panes: &[PaneId], tabs: &[u64]) -> bool {
+        panes.iter().any(|&p| self.is_tmux_pane(p)) || tabs.iter().any(|&t| self.is_tmux_tab(t))
+    }
+
     /// The gateway pane and tmux window behind virtual tab `tab_id`. The tmux mirror has one
     /// owner, each gateway's [`TmuxController`]; `Root` keeps no copy and reads it through here.
     fn tmux_virtual_tab(&self, tab_id: u64) -> Option<(PaneId, TmuxWindowId)> {
@@ -87,13 +108,14 @@ impl Root {
     /// that pane in its window.
     fn tmux_virtual_pane(&self, pane_id: PaneId) -> Option<TmuxVirtualPane> {
         self.tmux_gateways.iter().find_map(|(&gateway, st)| {
-            st.controller
-                .tmux_pane_for(pane_id)
-                .map(|(window, pane)| TmuxVirtualPane {
+            match st.controller.local_pane(pane_id) {
+                Some(LocalTmuxPane::Live { window, pane }) => Some(TmuxVirtualPane {
                     gateway,
                     window,
                     pane,
-                })
+                }),
+                _ => None,
+            }
         })
     }
 
@@ -102,12 +124,40 @@ impl Root {
     pub(super) fn tmux_gateway_of_pane(&self, pane_id: PaneId) -> Option<PaneId> {
         self.tmux_gateways
             .iter()
-            .find(|(_, st)| st.controller.owns_local_pane(pane_id))
+            .find(|(_, st)| st.controller.local_pane(pane_id).is_some())
             .map(|(&gw, _)| gw)
     }
 
-    /// Virtual tab `tab_id` was closed here, not by tmux: its gateway forgets the window's mirror,
-    /// so the window gets a fresh tab when tmux next reports it.
+    /// The user closed tmux tab `tab_id` here: its gateway kills the window's panes (now or when
+    /// a slot frees) and shows no tab for it meanwhile; a refused kill shows it again.
+    pub(super) fn tmux_close_tab_by_user(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        let Some((gateway_id, _)) = self.tmux_virtual_tab(tab_id) else {
+            return;
+        };
+        let out = self
+            .tmux_gateways
+            .get_mut(&gateway_id)
+            .map(|gw| gw.controller.close_tab_by_user(tab_id))
+            .unwrap_or_default();
+        self.write_tmux_gateway(gateway_id, &out, cx);
+    }
+
+    /// The user closed tmux pane `pane_id` here: its gateway kills it (now or when a slot frees)
+    /// and no report brings it back meanwhile; a refused kill shows it again.
+    pub(super) fn tmux_close_pane_by_user(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
+        let Some(gateway_id) = self.tmux_gateway_of_pane(pane_id) else {
+            return;
+        };
+        let out = self
+            .tmux_gateways
+            .get_mut(&gateway_id)
+            .map(|gw| gw.controller.close_pane_by_user(pane_id))
+            .unwrap_or_default();
+        self.write_tmux_gateway(gateway_id, &out, cx);
+    }
+
+    /// `Root` could not place tmux tab `tab_id`: its gateway forgets the window's mirror, so the
+    /// window gets a fresh tab when tmux next reports it.
     pub(super) fn forget_tmux_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
         let Some((gateway_id, _)) = self.tmux_virtual_tab(tab_id) else {
             return;
@@ -116,20 +166,6 @@ impl Root {
             .tmux_gateways
             .get_mut(&gateway_id)
             .map(|gw| gw.controller.forget_tab(tab_id))
-            .unwrap_or_default();
-        self.write_tmux_gateway(gateway_id, &out, cx);
-    }
-
-    /// Virtual pane `pane_id` was closed here, not by tmux: its gateway forgets the pane's mirror,
-    /// so the pane comes back when tmux next reports its window.
-    pub(super) fn forget_tmux_pane(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
-        let Some(gateway_id) = self.tmux_gateway_of_pane(pane_id) else {
-            return;
-        };
-        let out = self
-            .tmux_gateways
-            .get_mut(&gateway_id)
-            .map(|gw| gw.controller.forget_local_pane(pane_id))
             .unwrap_or_default();
         self.write_tmux_gateway(gateway_id, &out, cx);
     }
@@ -450,64 +486,33 @@ impl Root {
         self.restore_gateway_label(gateway_id, &gw.host_label, window, cx);
     }
 
-    /// Before closing a tab, if it contains any active tmux gateway pane(s), detach cleanly
-    /// (`detach-client`) and tear down their virtual tmux tabs without killing the remote tmux
-    /// session. Returns `true` if `tab_id` itself is a virtual tmux tab whose close was delegated
-    /// to tmux (`kill-pane` for its panes).
+    /// Before closing tab `tab_id` here: a tmux tab is closed by the user (its panes are killed in
+    /// tmux, see [`Self::tmux_close_tab_by_user`]); a tab holding tmux gateway pane(s) detaches
+    /// them cleanly (`detach-client`, the remote session lives on) and closes their tmux tabs.
     pub(super) fn prepare_close_tab_for_tmux(
         &mut self,
         tab_id: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
-        if let Some((gateway_id, _)) = self.tmux_virtual_tab(tab_id)
-            && self
-                .tmux_gateways
-                .get(&gateway_id)
-                .is_some_and(|gw| gw.controller.is_active())
-        {
-            let pane_ids: Vec<TmuxPaneId> = self
-                .ws
-                .tab_index_by_id(tab_id)
-                .map(|idx| {
-                    self.ws.tabs[idx]
-                        .all_panes()
-                        .into_iter()
-                        .filter_map(|pid| self.tmux_virtual_pane(pid).map(|vp| vp.pane))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !pane_ids.is_empty() {
-                let mut outbound = Vec::new();
-                if let Some(gw) = self.tmux_gateways.get_mut(&gateway_id) {
-                    for tp in pane_ids {
-                        outbound.extend_from_slice(&gw.controller.kill_pane(tp));
-                    }
-                }
-                self.show_tmux_notices(gateway_id, cx);
-                if !outbound.is_empty() {
-                    self.write_tmux_gateway(gateway_id, &outbound, cx);
-                    return true;
-                }
-            }
-        }
-
-        // If this tab contains any gateway pane(s), send `detach-client` and cleanly tear down
-        // all of their virtual tmux tabs BEFORE closing the gateway tab itself.
+    ) {
+        self.tmux_close_tab_by_user(tab_id, cx);
         self.detach_tmux_gateways_in_tab(tab_id, window, cx);
-        false
     }
 
-    /// Route `SplitPane` on a virtual tmux pane to tmux (`split-window -h/-v -t %id`) so tmux
-    /// replies with `%layout-change` as the single source of truth. Returns `true` if handled.
+    /// Route `SplitPane` on a pane: a live tmux pane is split by tmux (`split-window`, whose
+    /// `%layout-change` is the single source of truth); an orphaned one is refused; any other
+    /// pane is split here.
     pub(super) fn tmux_split_pane(
         &mut self,
         pane_id: PaneId,
         axis: Axis,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) -> TmuxSplit {
+        let Some(gateway) = self.tmux_gateway_of_pane(pane_id) else {
+            return TmuxSplit::NotTmux;
+        };
         let Some(vp) = self.tmux_virtual_pane(pane_id) else {
-            return false;
+            return TmuxSplit::Refused;
         };
         let tmux_axis = match axis {
             Axis::Horizontal => TmuxSplitAxis::Horizontal,
@@ -515,35 +520,12 @@ impl Root {
         };
         let outbound = self
             .tmux_gateways
-            .get_mut(&vp.gateway)
+            .get_mut(&gateway)
             .map(|gw| gw.controller.split_window(vp.pane, tmux_axis))
             .unwrap_or_default();
-        if !outbound.is_empty() {
-            self.write_tmux_gateway(vp.gateway, &outbound, cx);
-        }
-        self.show_tmux_notices(vp.gateway, cx);
-        true
-    }
-
-    /// Route user-initiated `ClosePane` on a virtual tmux pane to tmux (`kill-pane -t %id`).
-    /// Returns `true` if handled via tmux (pane will be removed when `%layout-change` / `%window-close`
-    /// arrives).
-    pub(super) fn tmux_kill_pane(&mut self, pane_id: PaneId, cx: &mut Context<Self>) -> bool {
-        let Some(vp) = self.tmux_virtual_pane(pane_id) else {
-            return false;
-        };
-        let outbound = self
-            .tmux_gateways
-            .get_mut(&vp.gateway)
-            .filter(|gw| gw.controller.is_active())
-            .map(|gw| gw.controller.kill_pane(vp.pane))
-            .unwrap_or_default();
-        self.show_tmux_notices(vp.gateway, cx);
-        if outbound.is_empty() {
-            return false;
-        }
-        self.write_tmux_gateway(vp.gateway, &outbound, cx);
-        true
+        self.write_tmux_gateway(gateway, &outbound, cx);
+        self.show_tmux_notices(gateway, cx);
+        TmuxSplit::Routed
     }
 
     /// Notify the tmux controller when a virtual tmux tab's viewport grid size changes (debounced
@@ -1097,8 +1079,6 @@ impl Root {
             ));
         }
 
-        let inserted_pids: Vec<PaneId> = new_states.iter().map(|(pid, _)| *pid).collect();
-
         let prev_active_pane = self.ws.active_pane_id();
         let was_active_tab = self
             .ws
@@ -1141,10 +1121,15 @@ impl Root {
                 }
             }
         } else {
-            // The new panes could not be placed: forget them so the next sync adds them again.
-            for pid in inserted_pids {
-                self.forget_tmux_pane(pid, cx);
-            }
+            // The tab and the mirror disagree (a leaf the workspace does not have here): close
+            // the tab here and forget the window, so tmux's next report rebuilds it whole.
+            self.forget_tmux_tab(tab_id, cx);
+            let torn = [TmuxTeardownWindow {
+                window: tmux_win,
+                tab_id,
+                pane_ids: Vec::new(),
+            }];
+            self.teardown_tmux_virtual_tabs(&torn, window, cx);
         }
 
         self.broadcast_reconcile(false, cx);
@@ -1271,11 +1256,6 @@ mod gpui_tests {
     use gpui::TestAppContext;
     use nekoterm_core::tmux_cc::tmux_layout_checksum;
 
-    fn layout_change(window: u32, body: &str) -> TmuxAdapterMsg {
-        let lay = format!("{:04x},{body}", tmux_layout_checksum(body));
-        TmuxAdapterMsg::WireBytes(format!("%layout-change @{window} {lay} {lay} *\n").into())
-    }
-
     /// The tabs of the window that mirror a tmux window, with that window.
     fn tmux_tabs(r: &Root) -> Vec<(u64, TmuxWindowId)> {
         r.ws.tabs
@@ -1284,29 +1264,42 @@ mod gpui_tests {
             .collect()
     }
 
-    /// K5: when `kill-pane` cannot be sent, closing a tmux tab falls back to closing it here only.
-    /// The mirror has one owner, so that fallback also clears the controller's copy, and the tmux
-    /// window (still alive in tmux) gets a tab again the next time tmux reports it.
+    /// Attach a gateway (a Welcome notice pane stands in for it) and feed `wire` after the
+    /// control-mode start; the attach-time commands stay in flight. Returns the gateway pane.
+    fn attach(r: &mut Root, wire: &str, window: &mut Window, cx: &mut Context<Root>) -> PaneId {
+        let gw = r
+            .open_notice_tab(NoticeKind::Welcome, window, cx)
+            .expect("gateway pane");
+        let bytes = format!("\x1bP1000p{wire}").into_bytes();
+        r.on_tmux_adapter_msg(gw, TmuxAdapterMsg::WireBytes(bytes.into()), window, cx);
+        gw
+    }
+
+    fn feed(r: &mut Root, gw: PaneId, wire: &str, window: &mut Window, cx: &mut Context<Root>) {
+        let msg = TmuxAdapterMsg::WireBytes(wire.as_bytes().to_vec().into());
+        r.on_tmux_adapter_msg(gw, msg, window, cx);
+    }
+
+    fn lay(body: &str) -> String {
+        format!("{:04x},{body}", tmux_layout_checksum(body))
+    }
+
+    fn change(window: u32, body: &str) -> String {
+        let l = lay(body);
+        format!("%layout-change @{window} {l} {l} *\n")
+    }
+
+    const TWO: &str = "160x24,0,0{80x24,0,0,1,79x24,81,0,2}";
+
+    /// K5 / review item 2: the user closes a tmux tab while `kill-pane` cannot be queued. The tab
+    /// goes, the kill is owed, and a later `%layout-change` for the window does not bring it back.
     #[gpui::test]
-    fn a_locally_closed_tmux_tab_shows_again_on_the_next_layout_change(cx: &mut TestAppContext) {
+    fn a_tmux_tab_closed_while_the_queue_is_full_stays_closed(cx: &mut TestAppContext) {
         let (root, cx) = super::super::gpui_tests::open_test_root(cx);
         cx.update(|window, app| {
             root.update(app, |r, cx| {
-                let gw = r
-                    .open_notice_tab(NoticeKind::Welcome, window, cx)
-                    .expect("gateway pane");
-                let mut attach = b"\x1bP1000p".to_vec();
-                if let TmuxAdapterMsg::WireBytes(b) = layout_change(1, "80x24,0,0,1") {
-                    attach.extend_from_slice(&b);
-                }
-                r.on_tmux_adapter_msg(gw, TmuxAdapterMsg::WireBytes(attach.into()), window, cx);
-                let tabs = tmux_tabs(r);
-                assert_eq!(tabs.len(), 1, "window @1 has a tab");
-                let (old_tab, w) = tabs[0];
-                assert_eq!(w, TmuxWindowId(1));
-
-                // Fill tmux's in-flight queue so `kill-pane` cannot be sent: closing the tab now
-                // takes the local fallback.
+                let gw = attach(r, &change(1, "80x24,0,0,1"), window, cx);
+                let (old_tab, _) = tmux_tabs(r)[0];
                 let gw_state = r.tmux_gateways.get_mut(&gw).expect("gateway");
                 for _ in 0..nekoterm_core::tmux_cc::MAX_INFLIGHT_COMMANDS {
                     let _ = gw_state
@@ -1317,27 +1310,207 @@ mod gpui_tests {
                 let idx = r.ws.tab_index_by_id(old_tab).expect("tab index");
                 r.close_tab(idx, window, cx);
                 assert!(r.ws.tab_index_by_id(old_tab).is_none(), "closed here");
-                assert!(tmux_tabs(r).is_empty());
 
-                // tmux still has @1: its next layout change brings it back as a fresh tab.
-                r.on_tmux_adapter_msg(gw, layout_change(1, "80x24,0,0,1"), window, cx);
+                feed(r, gw, &change(1, "80x24,0,0,1"), window, cx);
+                assert!(tmux_tabs(r).is_empty(), "the closed tab must stay closed");
+            });
+        });
+        cx.run_until_parked();
+    }
+
+    /// Review item 2: tmux refuses the kill of a closed tab: the window shows again.
+    #[gpui::test]
+    fn a_refused_kill_shows_the_closed_tmux_tab_again(cx: &mut TestAppContext) {
+        let (root, cx) = super::super::gpui_tests::open_test_root(cx);
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                let gw = attach(r, &change(1, "80x24,0,0,1"), window, cx);
+                let (old_tab, _) = tmux_tabs(r)[0];
+                let idx = r.ws.tab_index_by_id(old_tab).expect("tab index");
+                r.close_tab(idx, window, cx);
+                feed(r, gw, &change(1, "80x24,0,0,1"), window, cx);
+                assert!(tmux_tabs(r).is_empty());
+                // In flight: refresh-client, list-windows, kill-pane (answered in that order).
+                feed(
+                    r,
+                    gw,
+                    "%begin 1 1 1\n%end 1 1 1\n%begin 2 2 1\n%end 2 2 1\n",
+                    window,
+                    cx,
+                );
+                feed(r, gw, "%begin 3 3 1\nno\n%error 3 3 1\n", window, cx);
                 let tabs = tmux_tabs(r);
-                assert_eq!(tabs.len(), 1, "window @1 must show again");
-                let (new_tab, w) = tabs[0];
-                assert_eq!(w, TmuxWindowId(1));
-                assert_ne!(new_tab, old_tab);
-                let idx = r.ws.tab_index_by_id(new_tab).expect("tab index");
+                assert_eq!(tabs.len(), 1, "window @1 shows again");
+                assert_ne!(tabs[0].0, old_tab);
+                let idx = r.ws.tab_index_by_id(tabs[0].0).expect("tab");
                 let panes = r.ws.tabs[idx].all_panes();
                 assert_eq!(panes.len(), 1);
-                assert!(r.ws.pane(panes[0]).is_some(), "its pane has a state");
-                assert!(r.is_tmux_pane(panes[0]));
+                assert!(r.ws.pane(panes[0]).is_some());
+            });
+        });
+        cx.run_until_parked();
+    }
+
+    /// Review item 1: "Detach pane" on a tmux pane is refused; the tab keeps syncing.
+    #[gpui::test]
+    fn detach_pane_refuses_a_tmux_pane(cx: &mut TestAppContext) {
+        let (root, cx) = super::super::gpui_tests::open_test_root(cx);
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                let gw = attach(r, &change(1, TWO), window, cx);
+                let (tab, _) = tmux_tabs(r)[0];
+                let idx = r.ws.tab_index_by_id(tab).expect("tab");
+                r.select(idx, window, cx);
+                let b = r.ws.tabs[idx].all_panes()[1];
+                r.ws.activate_pane(b);
+                let tabs_before = r.ws.tabs.len();
+                r.run_action(Action::DetachPane, window, cx);
+                assert_eq!(r.ws.tabs.len(), tabs_before, "no new tab");
+                assert_eq!(r.ws.tab_index_of(b), r.ws.tab_index_by_id(tab));
+
+                // The window still syncs: tmux splits %2, and the tab gets the new pane.
+                let three = "240x24,0,0{80x24,0,0,1,79x24,81,0,2,79x24,161,0,3}";
+                feed(r, gw, &change(1, three), window, cx);
+                let idx = r.ws.tab_index_by_id(tab).expect("tab");
+                assert_eq!(r.ws.tabs[idx].all_panes().len(), 3);
+            });
+        });
+        cx.run_until_parked();
+    }
+
+    /// Review item 1: closing a tmux pane forgets the pane in both `close_pane` branches: a pane
+    /// of a tab that stays, and the last pane of a tab (the window is closed too).
+    #[gpui::test]
+    fn close_pane_closes_the_tmux_pane_and_its_last_tab(cx: &mut TestAppContext) {
+        let (root, cx) = super::super::gpui_tests::open_test_root(cx);
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                let gw = attach(r, &change(1, TWO), window, cx);
+                let (tab, _) = tmux_tabs(r)[0];
+                let idx = r.ws.tab_index_by_id(tab).expect("tab");
+                let panes = r.ws.tabs[idx].all_panes();
+                let (a, b) = (panes[0], panes[1]);
+
+                // Branch 1: the tab stays.
+                r.close_pane(b, window, cx);
+                assert!(!r.is_tmux_pane(b));
+                feed(r, gw, &change(1, TWO), window, cx);
+                let idx = r.ws.tab_index_by_id(tab).expect("tab stays");
+                assert_eq!(
+                    r.ws.tabs[idx].all_panes(),
+                    vec![a],
+                    "the closed pane must not come back while its kill is pending"
+                );
+
+                // Branch 2: the last pane takes the tab, and the window is closed too.
+                r.close_pane(a, window, cx);
+                assert!(r.ws.tab_index_by_id(tab).is_none());
                 assert!(
                     r.tmux_gateways[&gw]
                         .controller
-                        .window_for_tab(old_tab)
-                        .is_none(),
-                    "the controller must not keep a mirror of the closed tab"
+                        .window_for_tab(tab)
+                        .is_none()
                 );
+                feed(r, gw, &change(1, TWO), window, cx);
+                assert!(
+                    tmux_tabs(r).is_empty(),
+                    "the closed window must not come back"
+                );
+            });
+        });
+        cx.run_until_parked();
+    }
+
+    /// Review item 4: a pane whose tmux pane moved to another window (orphaned until its old
+    /// window syncs) is not split locally.
+    #[gpui::test]
+    fn split_of_an_orphaned_tmux_pane_is_refused(cx: &mut TestAppContext) {
+        let (root, cx) = super::super::gpui_tests::open_test_root(cx);
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                let wire = format!("{}{}", change(1, TWO), change(2, "80x24,0,0,3"));
+                let gw = attach(r, &wire, window, cx);
+                let tab1 = tmux_tabs(r)
+                    .into_iter()
+                    .find(|(_, w)| *w == TmuxWindowId(1))
+                    .expect("@1")
+                    .0;
+                let idx = r.ws.tab_index_by_id(tab1).expect("tab");
+                let b = r.ws.tabs[idx].all_panes()[1];
+                // %2 moves to @2; @1's own report has not come yet.
+                feed(
+                    r,
+                    gw,
+                    &change(2, "160x24,0,0{80x24,0,0,3,79x24,81,0,2}"),
+                    window,
+                    cx,
+                );
+                assert!(r.is_tmux_pane(b), "still the gateway's (orphaned)");
+                let idx = r.ws.tab_index_by_id(tab1).expect("tab");
+                r.select(idx, window, cx);
+                r.ws.activate_pane(b);
+                let before = r.ws.tabs[idx].all_panes().len();
+                r.split_active(SplitDirection::Right, SplitMode::Local, window, cx);
+                let idx = r.ws.tab_index_by_id(tab1).expect("tab");
+                assert_eq!(r.ws.tabs[idx].all_panes().len(), before, "no local split");
+            });
+        });
+        cx.run_until_parked();
+    }
+
+    /// Finding 6: `apply_tmux_window_sync` could not make the tab (the workspace lost it): the
+    /// window is forgotten and the next report rebuilds it.
+    #[gpui::test]
+    fn a_tab_that_cannot_be_made_is_rebuilt_on_the_next_report(cx: &mut TestAppContext) {
+        let (root, cx) = super::super::gpui_tests::open_test_root(cx);
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                let gw = attach(r, &change(1, "80x24,0,0,1"), window, cx);
+                let (tab, _) = tmux_tabs(r)[0];
+                // Out of step on purpose: the workspace drops the tab behind the mirror's back.
+                let idx = r.ws.tab_index_by_id(tab).expect("tab");
+                drop(r.ws.close_tab(idx));
+                feed(r, gw, &change(1, "80x24,0,0,1"), window, cx);
+                assert!(r.ws.tab_index_by_id(tab).is_none());
+                assert!(
+                    r.tmux_gateways[&gw]
+                        .controller
+                        .window_for_tab(tab)
+                        .is_none()
+                );
+                feed(r, gw, &change(1, "80x24,0,0,1"), window, cx);
+                let tabs = tmux_tabs(r);
+                assert_eq!(tabs.len(), 1, "window @1 is rebuilt");
+                assert_ne!(tabs[0].0, tab);
+            });
+        });
+        cx.run_until_parked();
+    }
+
+    /// Finding 6: the tab exists but its layout cannot be synced (a leaf the workspace lost): the
+    /// tab is closed here and the window rebuilt whole on the next report.
+    #[gpui::test]
+    fn a_tab_whose_layout_cannot_be_synced_is_rebuilt_whole(cx: &mut TestAppContext) {
+        let (root, cx) = super::super::gpui_tests::open_test_root(cx);
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                let gw = attach(r, &change(1, TWO), window, cx);
+                let (tab, _) = tmux_tabs(r)[0];
+                let idx = r.ws.tab_index_by_id(tab).expect("tab");
+                let b = r.ws.tabs[idx].all_panes()[1];
+                // Out of step on purpose: the workspace drops %2's pane behind the mirror's back.
+                drop(r.ws.close_pane(b));
+                let three = "240x24,0,0{80x24,0,0,1,79x24,81,0,2,79x24,161,0,3}";
+                feed(r, gw, &change(1, three), window, cx);
+                assert!(tmux_tabs(r).is_empty(), "the out-of-step tab is closed");
+                assert!(!r.is_tmux_pane(b));
+                feed(r, gw, &change(1, three), window, cx);
+                let tabs = tmux_tabs(r);
+                assert_eq!(tabs.len(), 1, "window @1 is rebuilt");
+                let idx = r.ws.tab_index_by_id(tabs[0].0).expect("tab");
+                let panes = r.ws.tabs[idx].all_panes();
+                assert_eq!(panes.len(), 3);
+                assert!(panes.iter().all(|p| r.ws.pane(*p).is_some()));
             });
         });
         cx.run_until_parked();

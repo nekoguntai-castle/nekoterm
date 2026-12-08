@@ -481,7 +481,7 @@ impl Root {
         window: &Window,
         cx: &gpui::App,
     ) -> bool {
-        if src == dst || self.is_tmux_pane(src) || self.is_tmux_pane(dst) {
+        if src == dst || self.tmux_refuses_move(&[src, dst], &[]) {
             return false;
         }
         match zone {
@@ -508,8 +508,7 @@ impl Root {
         self.snap_preview = None;
         if self.focus_state(window, cx).blocks_content()
             || !self.modals.is_empty()
-            || self.is_tmux_pane(pane)
-            || self.is_tmux_tab(tab_id)
+            || self.tmux_refuses_move(&[pane], &[tab_id])
         {
             cx.notify();
             return;
@@ -531,7 +530,7 @@ impl Root {
         self.snap_preview = None;
         if self.focus_state(window, cx).blocks_content()
             || !self.modals.is_empty()
-            || self.is_tmux_pane(pane)
+            || self.tmux_refuses_move(&[pane], &[])
         {
             cx.notify();
             return;
@@ -555,8 +554,7 @@ impl Root {
         };
         if self.focus_state(window, cx).blocks_content()
             || !self.modals.is_empty()
-            || self.is_tmux_pane(src)
-            || self.is_tmux_pane(dst)
+            || self.tmux_refuses_move(&[src, dst], &[])
         {
             cx.notify();
             return;
@@ -627,11 +625,11 @@ impl Root {
         window: &Window,
         cx: &gpui::App,
     ) -> bool {
-        if self.is_tmux_pane(pane) {
+        if self.tmux_refuses_move(&[pane], &[]) {
             return false;
         }
         if drag.source_window == window.window_handle().window_id() {
-            if self.is_tmux_tab(drag.tab_id) {
+            if self.tmux_refuses_move(&[], &[drag.tab_id]) {
                 return false;
             }
             let heads = self.dock_headers(cx);
@@ -670,7 +668,7 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.is_tmux_tab(id) || self.is_tmux_pane(pane) {
+        if self.tmux_refuses_move(&[pane], &[id]) {
             return false;
         }
         let area = self.tile_box(window);

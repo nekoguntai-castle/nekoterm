@@ -6577,9 +6577,6 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.tmux_kill_pane(id, cx) {
-            return;
-        }
         if self.tmux_gateways.contains_key(&id) {
             self.detach_tmux_gateway(id, window, cx);
         }
@@ -6826,7 +6823,7 @@ impl Root {
     pub(crate) fn can_tear_off_tab(&self, tab_id: u64) -> bool {
         !self.closing_window
             && self.modals.is_empty()
-            && !self.is_tmux_tab(tab_id)
+            && !self.tmux_refuses_move(&[], &[tab_id])
             && self.ws.tabs.len() > 1
             && self.ws.tab_index_by_id(tab_id).is_some()
     }
@@ -6839,7 +6836,8 @@ impl Root {
         Option<crate::ui::panes::Layout>,
         std::collections::HashMap<PaneId, f32>,
     )> {
-        if self.closing_window || !self.modals.is_empty() || self.is_tmux_tab(tab_id) {
+        if self.closing_window || !self.modals.is_empty() || self.tmux_refuses_move(&[], &[tab_id])
+        {
             return None;
         }
         let idx = self.ws.tab_index_by_id(tab_id)?;
@@ -6891,7 +6889,7 @@ impl Root {
         let Some(to) = self.ws.tab_index_of(target) else {
             return false;
         };
-        if self.is_tmux_pane(target) || self.is_tmux_tab(self.ws.tabs[to].id) {
+        if self.tmux_refuses_move(&[target], &[self.ws.tabs[to].id]) {
             return false;
         }
         let Some(mut layout) = self.ws.tabs[to].layout.clone() else {
@@ -6917,7 +6915,8 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<(crate::window_hub::TabTransferBundle, Option<String>)> {
-        if self.closing_window || !self.modals.is_empty() || self.is_tmux_tab(tab_id) {
+        if self.closing_window || !self.modals.is_empty() || self.tmux_refuses_move(&[], &[tab_id])
+        {
             return None;
         }
         // Moving a gateway tab to another window detaches its tmux control session cleanly first
@@ -7502,15 +7501,11 @@ impl Root {
         let Some(tab_id) = self.ws.tabs.get(idx).map(|t| t.id) else {
             return;
         };
-        if self.prepare_close_tab_for_tmux(tab_id, window, cx) {
-            return;
-        }
+        self.prepare_close_tab_for_tmux(tab_id, window, cx);
         // Re-resolve index by `tab_id` because detaching a gateway tab closed its virtual tabs first.
         let Some(idx) = self.ws.tab_index_by_id(tab_id) else {
             return;
         };
-        // A virtual tmux tab closed here, not by tmux: its gateway forgets the window's mirror.
-        self.forget_tmux_tab(tab_id, cx);
         self.cancel_pane_drag(window, cx);
         let old_active = self.ws.active;
         let typing_in = (idx == old_active)
@@ -7604,11 +7599,11 @@ impl Root {
         let Some((state, fate)) = self.ws.close_pane(id) else {
             return;
         };
-        // A virtual tmux pane closed here, not by tmux: its gateway forgets the mirror.
+        // A tmux pane closed here: tmux is asked to kill it, and when it was its tab's last pane
+        // the window's tab is closed by the user as well (both, never one or the other).
+        self.tmux_close_pane_by_user(id, cx);
         if let TabFate::Removed { tab_id, .. } = &fate {
-            self.forget_tmux_tab(*tab_id, cx);
-        } else {
-            self.forget_tmux_pane(id, cx);
+            self.tmux_close_tab_by_user(*tab_id, cx);
         }
         let was_private = state.private;
         // The tree, the map, the active pane and the zoom were updated together by the
@@ -9894,8 +9889,17 @@ impl Root {
             return;
         };
         let axis = direction.axis(rect);
-        if self.tmux_split_pane(target, axis, cx) {
-            return;
+        match self.tmux_split_pane(target, axis, cx) {
+            tmux::TmuxSplit::NotTmux => {}
+            tmux::TmuxSplit::Routed => return,
+            tmux::TmuxSplit::Refused => {
+                self.toast(
+                    ToastLevel::Info,
+                    "tmux is moving this pane to another window; it cannot be split now.".into(),
+                    cx,
+                );
+                return;
+            }
         }
         if let Some(why) = split_refusal(rect, axis) {
             self.toast(ToastLevel::Info, why.message().into(), cx);
@@ -12640,6 +12644,14 @@ impl Root {
             return;
         };
         let title = ps.title.clone();
+        if self.tmux_refuses_move(&[pane], &[]) {
+            self.toast(
+                ToastLevel::Info,
+                "A tmux pane stays in its tmux window's tab.".into(),
+                cx,
+            );
+            return;
+        }
         let tab_id = panes::alloc_tab_id();
         if self.ws.detach_pane(pane, tab_id, title).is_none() {
             self.toast(
