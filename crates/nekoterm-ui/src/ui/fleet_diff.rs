@@ -679,7 +679,7 @@ impl FleetDiffStore {
         let Some(round) = self.rounds.back_mut() else {
             return false;
         };
-        if !round.accepts_marks() {
+        if !round.is_open() {
             return false;
         }
         let mut changed = false;
@@ -1724,7 +1724,7 @@ pub fn analyze_round(round: &FleetRound, opts: &NormOptions) -> RoundAnalysis {
         format!("Fleet Diff · {baseline_count}/{comparable_count} match · {outlier_count} {word}")
     };
 
-    if comparable_count > 0 && unfinished_count > 0 && in_progress_count == 0 {
+    if unfinished_count > 0 && !badge_text.contains("not finished") {
         badge_text.push_str(&format!(" · {unfinished_count} not finished"));
     }
 
@@ -2239,6 +2239,78 @@ mod tests {
         let round = store.latest_round().unwrap();
         assert_eq!(round.pane(b).unwrap().outcome, PaneOutcome::PrivateCleared);
         assert_eq!(round.phase, RoundPhase::Closed);
+    }
+
+    #[test]
+    fn closing_round_is_not_changed_by_a_later_broadcast_leave() {
+        let mut store = FleetDiffStore::new();
+        let (a, _b, _c) = open_three(&mut store);
+        assert!(store.apply_mark(a, 7, started(1)));
+        store.freeze_active();
+        assert!(!store.mark_panes_left(&[a]));
+        assert!(matches!(
+            store.latest_round().unwrap().pane(a).unwrap().outcome,
+            PaneOutcome::Running { .. }
+        ));
+    }
+
+    #[test]
+    fn badge_reports_unfinished_in_mixed_cases() {
+        // Unfinished next to a finished pane.
+        let mut store = FleetDiffStore::new();
+        let (a, _b, _c) = open_three(&mut store);
+        store.apply_mark(a, 7, started(1));
+        store.apply_mark(a, 7, finished(1));
+        store.freeze_active();
+        let t = store.latest_summary_ref().unwrap().badge_text.clone();
+        assert!(t.ends_with("2 not finished"), "{t}");
+        // Unfinished next to a pane still running (closing round).
+        let mut store = FleetDiffStore::new();
+        let (a, b, _c) = open_three(&mut store);
+        store.apply_mark(a, 7, started(1));
+        store.apply_mark(b, 7, started(1));
+        store.apply_mark(b, 7, finished(1));
+        store.freeze_active();
+        let t = store.latest_summary_ref().unwrap().badge_text.clone();
+        assert!(t.contains("done…") && t.ends_with("1 not finished"), "{t}");
+        // Unfinished next to a pane without shell integration.
+        let mut store = FleetDiffStore::new();
+        let (a, b) = (PaneId::alloc(), PaneId::alloc());
+        let mut no_int = mk_pane(b, "b", None, 1, 7);
+        no_int.has_integration = false;
+        store.open_round(
+            a,
+            Scope::Tab,
+            "x",
+            1,
+            vec![mk_pane(a, "a", None, 1, 7), no_int],
+        );
+        store.freeze_active();
+        let t = store.latest_summary_ref().unwrap().badge_text.clone();
+        assert!(
+            t.contains("no shell integration") && t.ends_with("1 not finished"),
+            "{t}"
+        );
+        // Redacted next to unfinished.
+        let mut store = FleetDiffStore::new();
+        let (a, b, _c) = open_three(&mut store);
+        store.apply_mark(
+            a,
+            7,
+            FleetMarkEvent::CommandStarted {
+                command_seq: 1,
+                command: None,
+                hidden: true,
+                timestamp_ms: 1,
+            },
+        );
+        let _ = b;
+        store.freeze_active();
+        let t = store.latest_summary_ref().unwrap().badge_text.clone();
+        assert!(
+            t.contains("redacted") && t.ends_with("2 not finished"),
+            "{t}"
+        );
     }
 
     #[test]
