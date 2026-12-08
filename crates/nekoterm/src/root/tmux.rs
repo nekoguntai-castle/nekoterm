@@ -201,6 +201,20 @@ pub(super) enum TmuxEnd {
     Detached,
     /// The user closed the gateway's pane or tab (detached first).
     GatewayClosed,
+    /// The window is closing: its gateways detach and nothing is said (the window is going).
+    WindowClosing,
+}
+
+/// How tmux control mode starts on the wire (`\x1bP1000p`): the adapter's first chunk of a new
+/// control-mode session begins with it (Auto mode, or the held bytes released by an Attach).
+const CONTROL_MODE_START: &[u8] = b"\x1bP1000p";
+
+/// May control-mode bytes from a pane's adapter go to a gateway? Into one that exists, yes. With
+/// none, only the start of a new control-mode session makes one: anything else is output tmux
+/// sent before the adapter learned that the gateway ended (a Detach, a close), and must not bring
+/// a gateway back.
+pub(super) fn wire_reaches_gateway(has_gateway: bool, bytes: &[u8]) -> bool {
+    has_gateway || bytes.starts_with(CONTROL_MODE_START)
 }
 
 /// The toast for a gateway whose tmux state ended in `phase` (`TmuxEnd`), or None when nothing
@@ -213,6 +227,9 @@ pub(super) fn tmux_end_toast(
     end: &TmuxEnd,
 ) -> Option<(ToastLevel, String)> {
     let info = |t: &str| Some((ToastLevel::Info, t.to_string()));
+    if *end == TmuxEnd::WindowClosing {
+        return None;
+    }
     match phase {
         TmuxGatewayPhase::Asking => return None,
         TmuxGatewayPhase::Attaching => {
@@ -232,6 +249,7 @@ pub(super) fn tmux_end_toast(
                     ),
                 )),
                 TmuxEnd::Exited { .. } => info("tmux did not attach: tmux exited"),
+                TmuxEnd::WindowClosing => None,
             };
         }
         TmuxGatewayPhase::Attached => {}
@@ -269,6 +287,7 @@ pub(super) fn tmux_end_toast(
             "tmux detached: its gateway tab closed; the session keeps running on the server"
                 .to_string(),
         ),
+        TmuxEnd::WindowClosing => return None,
     })
 }
 
@@ -447,16 +466,21 @@ impl Root {
     }
 
     /// Send `detach-client\n` to every active tmux gateway during window shutdown so remote tmux
-    /// sessions detach cleanly instead of hanging on a broken client pipe.
-    pub(super) fn detach_all_tmux_gateways_for_shutdown(&mut self, cx: &gpui::App) {
+    /// sessions detach cleanly instead of hanging on a broken client pipe. Each gateway ends here,
+    /// for `TmuxEnd::WindowClosing` (no toast): a session that ends during the clean-up wait finds
+    /// no gateway and says nothing either.
+    pub(super) fn detach_all_tmux_gateways_for_shutdown(&mut self, cx: &mut Context<Self>) {
         let gw_ids: Vec<PaneId> = self.tmux_gateways.keys().copied().collect();
         for gw_id in gw_ids {
-            let outbound = self
-                .tmux_gateways
-                .get_mut(&gw_id)
-                .filter(|gw| gw.controller.is_active())
-                .map(|gw| gw.controller.detach().0)
-                .unwrap_or_default();
+            let Some(mut gw) = self.tmux_gateways.remove(&gw_id) else {
+                continue;
+            };
+            self.toast_tmux_end(gw.phase, &TmuxEnd::WindowClosing, cx);
+            let outbound = if gw.controller.is_active() {
+                gw.controller.detach().0
+            } else {
+                Vec::new()
+            };
             if !outbound.is_empty() {
                 self.write_tmux_gateway(gw_id, &outbound, cx);
             }
@@ -614,6 +638,10 @@ impl Root {
                 }
             }
             TmuxAdapterMsg::WireBytes(bytes) => {
+                let has_gateway = self.tmux_gateways.contains_key(&gateway_id);
+                if !wire_reaches_gateway(has_gateway, &bytes) {
+                    return;
+                }
                 self.tmux_entry.on_wire(gateway_id);
                 self.ensure_tmux_gateway(gateway_id, TmuxGatewayPhase::Attached, cx);
                 let actions = self
@@ -772,7 +800,21 @@ impl Root {
         let tmux = if self.is_tmux_tab(tab_id) {
             TabTmux::TmuxTab
         } else if phases.iter().any(|p| *p != TmuxGatewayPhase::Asking) {
-            TabTmux::Gateway
+            // The tmux windows a move would close: each is a tmux tab of one of its gateways.
+            let gateways: Vec<PaneId> = self
+                .ws
+                .tab_index_by_id(tab_id)
+                .map(|i| self.ws.tabs[i].all_panes())
+                .unwrap_or_default();
+            let windows = self
+                .tmux_virtual_tabs
+                .values()
+                .filter(|(gw, _)| gateways.contains(gw))
+                .count();
+            TabTmux::Gateway {
+                windows,
+                attaching: phases.contains(&TmuxGatewayPhase::Attaching),
+            }
         } else if !phases.is_empty() {
             TabTmux::Question
         } else {
@@ -1744,6 +1786,16 @@ mod tests {
     }
 
     #[test]
+    fn only_a_control_mode_start_makes_a_gateway() {
+        // Review of item 12: output tmux sent before the adapter saw a Detach made an Attached
+        // gateway again.
+        assert!(wire_reaches_gateway(true, b"%output %0 x\n"));
+        assert!(!wire_reaches_gateway(false, b"%output %0 x\n"));
+        assert!(!wire_reaches_gateway(false, b""));
+        assert!(wire_reaches_gateway(false, b"\x1bP1000p%begin 1 1 0\n"));
+    }
+
+    #[test]
     fn every_end_of_a_tmux_session_says_why_once_for_its_phase() {
         // Review finding K6: tmux tabs vanished with no word when tmux exited without a reason,
         // the control stream ended, or the gateway's connection was lost. Review of item 12: a
@@ -1762,6 +1814,14 @@ mod tests {
             TmuxEnd::Detached,
             TmuxEnd::GatewayClosed,
         ];
+        // A closing window says nothing, in every phase.
+        for phase in [
+            TmuxGatewayPhase::Asking,
+            TmuxGatewayPhase::Attaching,
+            TmuxGatewayPhase::Attached,
+        ] {
+            assert_eq!(tmux_end_toast(phase, &TmuxEnd::WindowClosing), None);
+        }
         for end in &ends {
             let (_, text) = tmux_end_toast(TmuxGatewayPhase::Attached, end).expect("said");
             assert!(text.starts_with("tmux "), "{end:?} -> {text:?}");

@@ -2265,7 +2265,7 @@ fn refuse_tab_move(src: AnyWindowHandle, tab_id: u64, cx: &mut App) -> bool {
         .flatten();
     match why {
         Some(why) => {
-            toast_in(src, why.message().into(), cx);
+            toast_in(src, why.message(), cx);
             true
         }
         None => false,
@@ -2361,7 +2361,7 @@ pub fn transfer_tab_to_window(
         .ok()
         .flatten();
     if let Some(why) = dst_refusal {
-        toast_in(src_handle, why.message().into(), cx);
+        toast_in(src_handle, why.message(), cx);
         return false;
     }
 

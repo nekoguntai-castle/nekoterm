@@ -1369,6 +1369,10 @@ pub struct Root {
     tab_tear_off_hint: Rc<Cell<bool>>,
     quick: Option<(Entity<QuickConnect>, Vec<Subscription>)>,
     toasts: Entity<ToastHost>,
+    /// Tests: every toast this root pushed, in order (the toast queue merges identical texts, so
+    /// its length does not count pushes).
+    #[cfg(all(test, not(windows)))]
+    toast_log: Vec<String>,
     pending: PendingQueue,
     /// The in-memory profile is in use: nothing is saved (a banner says so).
     temporary: bool,
@@ -1941,6 +1945,8 @@ impl Root {
             tab_tear_off_hint: Rc::new(Cell::new(false)),
             quick: None,
             toasts,
+            #[cfg(all(test, not(windows)))]
+            toast_log: Vec::new(),
             pending: PendingQueue::default(),
             temporary: false,
             profile_existed: false,
@@ -5956,6 +5962,8 @@ impl Root {
     fn toast(&mut self, level: ToastLevel, text: String, cx: &mut Context<Self>) {
         // Toasts carry text from servers, files and errors: one line, no control or bidi characters, capped.
         let text = crate::ui::display::message_text(&text);
+        #[cfg(all(test, not(windows)))]
+        self.toast_log.push(text.clone());
         self.toasts.update(cx, |t, cx| {
             t.push(level, text, cx);
         });
@@ -6826,7 +6834,7 @@ impl Root {
             return;
         }
         if let Some(why) = self.tab_move_refusal(tab_id) {
-            self.toast(ToastLevel::Info, why.message().into(), cx);
+            self.toast(ToastLevel::Info, why.message(), cx);
             return;
         }
         if !self.can_tear_off_tab(tab_id) {
@@ -7204,15 +7212,11 @@ impl Root {
         self.toasts.entity_id()
     }
 
-    /// The texts of the toasts this window shows now, oldest first.
+    /// Every toast this root pushed, oldest first (a push the queue merged with an identical
+    /// one still counts).
     #[cfg(all(test, not(windows)))]
-    pub(crate) fn toast_texts_for_test(&self, cx: &gpui::App) -> Vec<String> {
-        self.toasts
-            .read(cx)
-            .items()
-            .iter()
-            .map(|t| t.text.clone())
-            .collect()
+    pub(crate) fn toast_texts_for_test(&self) -> Vec<String> {
+        self.toast_log.clone()
     }
 
     #[cfg(all(test, not(windows)))]
@@ -17606,6 +17610,18 @@ pub(crate) struct MovedFiles {
     follow_seen: Vec<(PaneId, crate::files_follow::Seen<PaneId>)>,
     docks: Vec<left::Dock>,
     strip: crate::transfer_strip_view::MovedStrip,
+    queue: MovedQueue,
+}
+
+/// Drop uploads that waited for a browser of a host whose last pane moved, and that browser's
+/// opening, per host; `from`: the window they were taken from (`tab_move::queue_arrival`).
+pub(crate) struct MovedQueue {
+    from: gpui::WindowId,
+    hosts: Vec<(
+        files_toggle::HostKey,
+        Option<Vec<left::PendingDropUpload>>,
+        Option<Instant>,
+    )>,
 }
 
 /// The pending questions that travel with a tab to another window.
