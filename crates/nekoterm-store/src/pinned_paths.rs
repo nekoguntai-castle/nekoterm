@@ -358,6 +358,45 @@ impl Store {
         Ok(pin)
     }
 
+    /// Copy the pins of `from` to `to` (a quick-connect target saved as a bookmark: the tab now
+    /// reads the bookmark's key). A path `to` already has keeps its own row; copies go after the
+    /// existing ones, in `from`'s order, up to the per-host bound. Returns how many were added.
+    pub fn copy_pinned_paths(&self, from: &str, to: &str) -> Result<usize> {
+        validate_host_key(from)?;
+        validate_host_key(to)?;
+        if from == to {
+            return Ok(0);
+        }
+        let added = self.with_tx(|tx| {
+            let mut added = 0;
+            for src in list_for_host_raw(tx, from)? {
+                if get_by_host_and_path_raw(tx, to, &src.path)?.is_some() {
+                    continue;
+                }
+                if count_for_host_raw(tx, to)? >= MAX_PINS_PER_HOST
+                    || count_all_raw(tx)? >= MAX_PINS_TOTAL
+                {
+                    break;
+                }
+                let pin = PinnedPath {
+                    id: new_id(),
+                    host_key: to.to_string(),
+                    path: src.path,
+                    label: src.label,
+                    position: next_position_raw(tx, to)?,
+                    created_at: now_ms(),
+                };
+                insert_raw(tx, &pin)?;
+                added += 1;
+            }
+            Ok(added)
+        })?;
+        if added > 0 {
+            self.notify_event(&crate::store::StoreEvent::PinnedPathsChanged);
+        }
+        Ok(added)
+    }
+
     /// Atomically toggle pinning for `(host_key, path)`. Returns `Some(pin)` if newly pinned, or
     /// `None` if an existing pin was removed.
     pub fn toggle_pinned_path(
@@ -522,6 +561,40 @@ mod tests {
             .unwrap());
         assert!(s.remove_pinned_path_by_host_and_path(&hk, "/etc/").unwrap());
         assert_eq!(s.list_pinned_paths(&hk).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn saving_a_target_as_a_bookmark_copies_its_pins_once() {
+        // E10: pins made on a quick-connect tab live under the target key; once the tab is saved
+        // as a bookmark it reads the bookmark key, so the pins must come along.
+        let s = Store::open_in_memory().unwrap();
+        let target = host_key_for_target("alice", "app.example.com", 22);
+        let bookmark = host_key_for_bookmark("b1");
+        s.add_pinned_path(&target, "/var/log", "Logs").unwrap();
+        s.add_pinned_path(&target, "/etc", "").unwrap();
+        s.add_pinned_path(&bookmark, "/etc", "Mine").unwrap();
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let f2 = fired.clone();
+        s.subscribe_events(move |ev| {
+            if matches!(ev, crate::store::StoreEvent::PinnedPathsChanged) {
+                f2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        assert_eq!(s.copy_pinned_paths(&target, &bookmark).unwrap(), 1);
+        let list = s.list_pinned_paths(&bookmark).unwrap();
+        let paths: Vec<(&str, &str)> = list
+            .iter()
+            .map(|p| (p.path.as_str(), p.label.as_str()))
+            .collect();
+        // The bookmark's own pin stays as it was; the new one follows it.
+        assert_eq!(paths, [("/etc", "Mine"), ("/var/log", "Logs")]);
+        // The target keeps its pins (other quick-connect tabs to it still use them).
+        assert_eq!(s.list_pinned_paths(&target).unwrap().len(), 2);
+        assert_eq!(fired.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // A second copy changes nothing and says nothing.
+        assert_eq!(s.copy_pinned_paths(&target, &bookmark).unwrap(), 0);
+        assert_eq!(fired.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]
