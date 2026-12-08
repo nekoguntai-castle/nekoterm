@@ -144,6 +144,56 @@ pub fn row_state_in(
     }
 }
 
+/// Which layer a Settings page row stands for, as tabs see it. Settings rows always edit the
+/// global value; for a profile-scoped key the default profile (what local tabs and bookmarks
+/// without a profile of their own use) can set its own value on top, and then an edit here does
+/// not change what those tabs get.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EditLayer {
+    /// Nothing between this row and a new local tab: an edit here is what those tabs get.
+    Global,
+    /// The default profile sets this key (`value`, valid, in force), so it overrides the edit.
+    UnderDefaultProfile { profile: String, value: Value },
+}
+
+/// The [`EditLayer`] of the Settings row for `key`. Uses the registry's `Scope::Profile` and
+/// [`row_state`] (the resolver's own skip list), so a value the resolver ignores is not reported
+/// as overriding.
+pub fn edit_layer(key: &str, global: &AppSettings, profiles: &[Profile]) -> EditLayer {
+    let Some(info) = registry::find(key) else {
+        return EditLayer::Global;
+    };
+    if !info.scopes.contains(&registry::Scope::Profile) {
+        return EditLayer::Global;
+    }
+    let Some(default) = global
+        .default_profile_id
+        .as_deref()
+        .and_then(|id| profiles.iter().find(|p| p.id == id))
+    else {
+        return EditLayer::Global;
+    };
+    match row_state(info, default, global) {
+        RowState::Set(value) => EditLayer::UnderDefaultProfile {
+            profile: default.name.clone(),
+            value,
+        },
+        RowState::Inherited(_) | RowState::Ignored(..) => EditLayer::Global,
+    }
+}
+
+/// The line a Settings row shows for [`EditLayer::UnderDefaultProfile`]; `shown` is the
+/// profile's value as a person reads it ([`describe_value`]).
+pub fn layer_note(layer: &EditLayer, shown: &str) -> Option<String> {
+    match layer {
+        EditLayer::Global => None,
+        EditLayer::UnderDefaultProfile { profile, .. } => Some(format!(
+            "The default profile \"{}\" sets this ({shown}) for local tabs and bookmarks without a profile of their own. A change here edits the Settings value, used only where no profile sets it.",
+            display_text(profile, 40)
+        )),
+    }
+}
+
 fn number_text(f: f64) -> String {
     if f.fract() == 0.0 && f.abs() < 1e15 {
         format!("{}", f as i64)
@@ -637,6 +687,23 @@ impl ProfilesUi {
 impl SettingsDialog {
     fn pf_list(&self, cx: &gpui::App) -> std::sync::Arc<Vec<Profile>> {
         crate::app::profiles(cx)
+    }
+
+    /// The note a Settings page row for `key` shows when the default profile overrides it
+    /// ([`edit_layer`] on this dialog's settings and the app's profile list).
+    pub(super) fn row_layer_note(&self, key: &str, cx: &gpui::App) -> Option<String> {
+        let layer = edit_layer(key, &self.s, &self.pf_list(cx));
+        let EditLayer::UnderDefaultProfile { value, .. } = &layer else {
+            return None;
+        };
+        let info = registry::find(key)?;
+        let names = Self::pf_theme_name(cx);
+        let labels = nekoterm_store::env_label::labels(
+            self.s.extra.get(nekoterm_store::env_label::SETTING_KEY),
+        );
+        let env_names =
+            |id: &str| nekoterm_store::env_label::find(&labels, id).map(|l| l.name.clone());
+        layer_note(&layer, &describe_value(info, value, &names, &env_names))
     }
 
     fn pf_selected_profile(&self, cx: &gpui::App) -> Option<Profile> {
@@ -1609,6 +1676,68 @@ mod tests {
 
     fn ids(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn settings_rows_report_a_default_profile_override_and_only_then() {
+        let p = profile(json!({"copy_on_select": true, "font_size": 99999.0}));
+        let others = Profile {
+            id: "q".into(),
+            name: "Q".into(),
+            values: json!({"copy_on_select": false})
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+            ..p.clone()
+        };
+        let list = vec![others, p];
+        let with_default = AppSettings {
+            default_profile_id: Some("p".into()),
+            ..AppSettings::default()
+        };
+        // The default profile sets copy_on_select: the Settings checkbox does not reach local tabs.
+        assert_eq!(
+            edit_layer("copy_on_select", &with_default, &list),
+            EditLayer::UnderDefaultProfile {
+                profile: "P".into(),
+                value: json!(true)
+            }
+        );
+        // Right-click is global only: the Mouse preset half that is never overridden.
+        assert_eq!(
+            edit_layer("ui.right_click", &with_default, &list),
+            EditLayer::Global
+        );
+        // A value the resolver skips is not in force, so it does not override.
+        assert_eq!(
+            edit_layer("font_size", &with_default, &list),
+            EditLayer::Global
+        );
+        // A key the default profile leaves alone, no default profile, a default that is gone.
+        assert_eq!(
+            edit_layer("cursor_style", &with_default, &list),
+            EditLayer::Global
+        );
+        assert_eq!(
+            edit_layer("copy_on_select", &AppSettings::default(), &list),
+            EditLayer::Global
+        );
+        let gone = AppSettings {
+            default_profile_id: Some("deleted".into()),
+            ..AppSettings::default()
+        };
+        assert_eq!(
+            edit_layer("copy_on_select", &gone, &list),
+            EditLayer::Global
+        );
+
+        let note = layer_note(&edit_layer("copy_on_select", &with_default, &list), "On")
+            .expect("an overridden row says so");
+        assert!(
+            note.contains("\"P\"") && note.contains("On") && note.contains("Settings value"),
+            "{note}"
+        );
+        assert_eq!(layer_note(&EditLayer::Global, "On"), None);
     }
 
     #[test]
