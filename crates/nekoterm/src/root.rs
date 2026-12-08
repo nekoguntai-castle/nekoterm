@@ -1198,10 +1198,11 @@ pub struct Root {
     /// The bottom dock's height as the user set it (`ui.bottom_height`); drawn fitted to the
     /// window (`left_panel::bottom_height`), never written back smaller by a short window.
     bottom_height: f32,
-    /// Was the bottom dock drawn with some height at the last drawing? A dock whose views a very
-    /// short window draws at 0 px holds nothing on screen (`view_on_screen`). True until the
-    /// first drawing.
-    bottom_drawn: bool,
+    /// The window's content size as the window last reported it (at creation and at each bounds
+    /// change, `observe_window_bounds`): an input, never written by `render`. Whether the bottom
+    /// dock is drawn is worked out from it and the panel state (`bottom_drawn`) by readers that
+    /// have no `Window` at hand (audit 2 H6).
+    viewport: gpui::Size<gpui::Pixels>,
     /// The read generation at which the last `ui.bottom_height` write landed, and how many are
     /// in flight: a reload read before it (an older value) does not put the height back.
     bottom_written_gen: Option<u64>,
@@ -1871,7 +1872,7 @@ impl Root {
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             right_width: DEFAULT_SIDEBAR_WIDTH,
             bottom_height: crate::left_panel::BOTTOM_DEFAULT_H,
-            bottom_drawn: true,
+            viewport: window.viewport_size(),
             bottom_written_gen: None,
             bottom_pending_writes: 0,
             ai_panel: ai_panel.clone(),
@@ -2088,6 +2089,7 @@ impl Root {
         // on Windows the check in `render` alone left it hidden; the cause was not found there).
         root._subs
             .push(cx.observe_window_bounds(window, |this, window, cx| {
+                this.viewport = window.viewport_size();
                 crate::window_hub::update_window_bounds(window, cx);
                 this.schedule_main_bounds_save(window, cx);
                 this.apply_sidebar_shown(window, cx);
@@ -4044,19 +4046,38 @@ impl Root {
     /// Height the bottom dock would take if `sidebar_visible` were true (0 when no bottom dock is
     /// configured or the window is too short to draw it).
     pub(crate) fn bottom_fit_height(&self, window: &Window) -> f32 {
+        self.bottom_fit_height_in(window.viewport_size())
+    }
+
+    /// [`Self::bottom_fit_height`] for a window whose content is `viewport` large.
+    fn bottom_fit_height_in(&self, viewport: gpui::Size<gpui::Pixels>) -> f32 {
         if self.panel.sides.bottom.is_none() {
             return 0.0;
         }
         let ins = self.rail_insets();
-        let room = self.body_rect(window).h - ins.top - ins.bottom - crate::ui::split::GRIP_WIDTH;
+        let room =
+            self.body_rect_in(viewport).h - ins.top - ins.bottom - crate::ui::split::GRIP_WIDTH;
         crate::left_panel::bottom_height(self.bottom_height, room)
     }
 
     pub(crate) fn bottom_drawn_height(&self, window: &Window) -> f32 {
+        self.bottom_drawn_height_in(window.viewport_size())
+    }
+
+    /// The one rule for the bottom dock's drawn height: what `render` draws, and what
+    /// [`Self::bottom_drawn`] tells readers without a `Window`.
+    fn bottom_drawn_height_in(&self, viewport: gpui::Size<gpui::Pixels>) -> f32 {
         if !self.sidebar_visible {
             return 0.0;
         }
-        self.bottom_fit_height(window)
+        self.bottom_fit_height_in(viewport)
+    }
+
+    /// Is the bottom dock drawn with some height? A dock a very short window draws at 0 px holds
+    /// nothing on screen (`view_on_screen`). Worked out now from the panel state and the window
+    /// size last reported, so a change is seen before the next drawing (audit 2 H6).
+    pub(crate) fn bottom_drawn(&self) -> bool {
+        self.bottom_drawn_height_in(self.viewport) > 0.0
     }
 
     /// Where the bottom dock runs across the window (window x, from and to): between a toolbar
@@ -17089,7 +17110,6 @@ impl Render for Root {
                 // terminal window: a view's own window draws that view alone
                 // (`view_window_content`).
                 let bottom_h = self.bottom_drawn_height(window);
-                self.bottom_drawn = bottom_h > 0.0;
                 if bottom_h <= 0.0 {
                     // Not drawn: no drop bands left from an earlier layout.
                     self.zone_bands[crate::left_panel::Side::Bottom.index()]
@@ -22273,6 +22293,54 @@ mod gpui_tests {
     /// Review finding: a dock a very short window draws at 0 px still counted as on screen, so
     /// This computer's strip went under a list that was not drawn. Not drawn: not on screen, and
     /// its strip goes under the Server list.
+    /// Audit 2 H6: whether the bottom dock is drawn was a flag written by `render` and read by
+    /// the keyboard and Files-key decisions, so between a change and the next drawing they saw
+    /// the old answer. It is worked out from the state it comes from, at once.
+    #[gpui::test]
+    fn the_bottom_dock_is_on_screen_as_soon_as_it_is_set(cx: &mut TestAppContext) {
+        use crate::left_panel::{PanelMode, Sides, View};
+        let (root, cx) = open_test_root(cx);
+        let sides = |bottom: Option<PanelMode>| {
+            Sides {
+                left: Some(PanelMode::FILES),
+                right: None,
+                bottom,
+            }
+            .normalized()
+        };
+        cx.update(|window, app| root.update(app, |r, cx| r.set_sides(sides(None), window, cx)));
+        bottom_refresh(cx);
+        // In one go, with no drawing in between: docked along the bottom of a tall window is
+        // on screen, and taken away again is not.
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                r.set_sides(sides(Some(PanelMode::LOCAL_FILES)), window, cx);
+                assert!(
+                    r.view_on_screen(View::LocalFiles),
+                    "on screen right after it is docked"
+                );
+            })
+        });
+        bottom_refresh(cx);
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                r.set_sides(sides(None), window, cx);
+                assert!(!r.view_on_screen(View::LocalFiles));
+                r.set_sides(sides(Some(PanelMode::LOCAL_FILES)), window, cx);
+                assert!(r.view_on_screen(View::LocalFiles));
+            })
+        });
+        // A window too short for the dock: not on screen, also before it is drawn again.
+        cx.simulate_resize(size(px(1000.0), px(170.0)));
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                r.set_sides(sides(None), window, cx);
+                r.set_sides(sides(Some(PanelMode::LOCAL_FILES)), window, cx);
+                assert!(!r.view_on_screen(View::LocalFiles), "too short to draw it");
+            })
+        });
+    }
+
     #[gpui::test]
     fn a_dock_drawn_at_no_height_holds_nothing_on_screen(cx: &mut TestAppContext) {
         use crate::left_panel::{PanelMode, Sides, View};
