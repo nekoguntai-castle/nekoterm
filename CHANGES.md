@@ -5,12 +5,15 @@ section of its own version in a "What's new" tab, once, the first time it runs a
 and the notes of a release are taken from the same section. One heading per version, `## ` and
 the version exactly as `nekoterm --version` prints it; plain lines and `- ` bullets only.
 
-## 0.2.0-rc.2
+## 0.2.0-rc.3
 
-UI polish and release-pipeline hardening on top of 0.2.0-rc.1.
+Fewer buttons, and UI polish on top of 0.2.0-rc.1 (0.2.0-rc.2 was prepared but not published; its changes are here).
+
+Fewer buttons
+- The tab bar has one "+" instead of "+" and a separate arrow. A click opens one menu: New tab (your default shell, selected, so "+" then Enter opens a plain tab), your other shells and WSL distributions, Quick connect, Containers, Discover hosts (Tailscale, cloud, VMs), and saved layouts. The new-tab key still opens a shell straight away.
+- The bookmarks panel is back to a search box and one "+". The filter button sits inside the search box and lights up while a filter or sort is on; "+" offers New bookmark and New group. Quick connect, Containers and Discover hosts moved to the tab bar's "+" menu (the palette and their keys work as before).
 
 Polish
-- Compacted sidebar header button padding and shortened the bookmark search placeholder so it fits cleanly beside the Discover Hosts button at default sidebar width.
 - Sized the Setup Shell Integration button naturally inside the Fleet Diff drawer instead of stretching across the full panel width.
 
 ## 0.2.0-rc.1
