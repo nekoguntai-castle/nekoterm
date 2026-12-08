@@ -5430,7 +5430,11 @@ mod gpui_tests {
         let written = Arc::new(Mutex::new(Vec::<u8>::new()));
         let (_tx, rx) = channel();
         let (ctl, _cmd_rx) = crate::tmux_ui::TmuxAdapterControl::new(true, mode, false);
+        let pane_ctl = ctl.clone();
         let _ = win.update(cx, |root, window, cx| {
+            // The setting first, so the new view installs it; then the pane's own controller, as
+            // the settings-change path does for open panes.
+            root.set_tmux_mode_for_test(mode, cx);
             root.add_ssh_tab_for_test(
                 crate::session::Connected {
                     session: Arc::new(Recording(written.clone(), ctl)),
@@ -5440,7 +5444,7 @@ mod gpui_tests {
                 window,
                 cx,
             );
-            root.set_tmux_mode_for_test(mode, cx);
+            pane_ctl.set_mode(mode);
             for _ in 0..runs {
                 root.run_action_for_test(Action::OpenTmuxSession, window, cx);
             }
