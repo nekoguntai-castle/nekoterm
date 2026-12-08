@@ -1262,11 +1262,8 @@ pub fn connected_with_options(
         ..InbandOptions::default()
     };
     let ib = nekoterm_core::inband::attach_on(&rt, byte.clone(), rx, opts);
-    let effective_tmux_mode = match flavour {
-        Flavour::Local | Flavour::Ssh => tmux_mode,
-        Flavour::Telnet | Flavour::Serial => TmuxCcMode::Off,
-    };
-    let (tmux_ctl, tmux_cmd_rx) = TmuxAdapterControl::new(effective_tmux_mode, detect_on);
+    let tmux_capable = matches!(flavour, Flavour::Local | Flavour::Ssh);
+    let (tmux_ctl, tmux_cmd_rx) = TmuxAdapterControl::new(tmux_capable, tmux_mode, detect_on);
     let tmux_gate = TmuxStreamGate::new(tmux_ctl.clone(), tmux_cmd_rx);
     Ok(Connected {
         session: Arc::new(Adapter {
@@ -2082,6 +2079,18 @@ mod inband_tests {
         tokio::sync::mpsc::Sender<stream::SessionEvent>,
         Connected,
     ) {
+        make_mock_connected_for(Flavour::Ssh, tmux_mode, detect_inband)
+    }
+
+    fn make_mock_connected_for(
+        flavour: Flavour,
+        tmux_mode: TmuxCcMode,
+        detect_inband: bool,
+    ) -> (
+        Arc<MockByte>,
+        tokio::sync::mpsc::Sender<stream::SessionEvent>,
+        Connected,
+    ) {
         let byte = Arc::new(MockByte {
             written: Mutex::new(Vec::new()),
             state: Mutex::new(SessionState::Running),
@@ -2117,12 +2126,56 @@ mod inband_tests {
         let c = connected_with_options(
             Box::new(Wrap(byte.clone())),
             rx,
-            Flavour::Ssh,
+            flavour,
             detect_inband,
             tmux_mode,
         )
         .expect("connected");
         (byte, tx, c)
+    }
+
+    #[test]
+    fn telnet_adapter_ignores_set_mode_ask() {
+        for flavour in [Flavour::Telnet, Flavour::Serial] {
+            for mode in [TmuxCcMode::Ask, TmuxCcMode::Auto] {
+                let (_byte, tx, mut c) = make_mock_connected_for(flavour, TmuxCcMode::Off, true);
+                let ctl = c.session.tmux().expect("ctl");
+                // The view calls this on install and on every settings change.
+                ctl.set_mode(mode);
+                assert_eq!(
+                    ctl.mode(),
+                    TmuxCcMode::Off,
+                    "{flavour:?} cannot do tmux -CC"
+                );
+                for piece in [&b"hi "[..], &b"\x1bP1000p%begin 1 1 0\n"[..], &b"tail"[..]] {
+                    tx.try_send(stream::SessionEvent::Data(Bytes::copy_from_slice(piece)))
+                        .expect("send");
+                }
+                let mut out = Vec::new();
+                for _ in 0..3 {
+                    if let Some(SessionEvent::Output(b)) = c.events.recv() {
+                        out.extend_from_slice(&b);
+                    }
+                }
+                assert_eq!(
+                    out, b"hi \x1bP1000p%begin 1 1 0\ntail",
+                    "{flavour:?} {mode:?}"
+                );
+                assert!(!ctl.is_active());
+            }
+        }
+    }
+
+    #[test]
+    fn ssh_and_local_controls_honour_set_mode() {
+        for flavour in [Flavour::Ssh, Flavour::Local] {
+            let (_byte, _tx, c) = make_mock_connected_for(flavour, TmuxCcMode::Off, true);
+            let ctl = c.session.tmux().expect("ctl");
+            ctl.set_mode(TmuxCcMode::Ask);
+            assert_eq!(ctl.mode(), TmuxCcMode::Ask);
+            ctl.set_mode(TmuxCcMode::Auto);
+            assert_eq!(ctl.mode(), TmuxCcMode::Auto);
+        }
     }
 
     #[test]
@@ -2227,7 +2280,7 @@ mod inband_tests {
     #[test]
     fn mutual_exclusion_blocks_tmux_during_inband_and_pauses_inband_during_tmux() {
         // Part A: Pure gate check — in-band offer/transfer owns the stream, so `\x1bP1000p` must NOT activate tmux.
-        let (ctl, rx) = TmuxAdapterControl::new(TmuxCcMode::Auto, true);
+        let (ctl, rx) = TmuxAdapterControl::new(true, TmuxCcMode::Auto, true);
         let mut gate = TmuxStreamGate::new(ctl.clone(), rx);
         let mut out = VecDeque::new();
         let offer = TransferEvent::Offered(nekoterm_core::inband::Offer {
