@@ -325,6 +325,9 @@ pub enum RemoteDesktopEvent {
 /// What became of a desktop resize the UI asked for (`RemoteDesktopCommand::RequestResize`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResizeOutcome {
+    /// The `id` of the `RequestResize` this answers. The UI applies an outcome only to the request
+    /// with this id, so an outcome for an earlier request of the same size cannot end a newer one.
+    pub id: u64,
     /// The size the UI asked for, as given in `RequestResize`.
     pub asked: (u16, u16),
     pub result: ResizeResult,
@@ -371,6 +374,8 @@ pub enum RemoteDesktopCommand {
     RequestResize {
         width: u16,
         height: u16,
+        /// Chosen by the UI, echoed in the request's `ResizeOutcome`.
+        id: u64,
     },
     /// Drop a resize queued during a reactivation and stop waiting for one in flight (sent when
     /// Auto-resize is turned off or view-only on).

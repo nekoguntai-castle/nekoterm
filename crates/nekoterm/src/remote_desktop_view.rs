@@ -541,24 +541,29 @@ pub struct SessionToggles {
     pub scale_to_fit: bool,
 }
 
-/// Where a desktop resize the client asked for stands. The size the desktop has reached is the
-/// view's `fb_size`; this holds only what was asked, so "asked for" and "reached" are no longer one
-/// field. Every request ends: the session answers each `RequestResize` with a `ResizeOutcome`, and
-/// a layout it sent ends with the server's resize or with `ResizeResult::NoAnswer`.
+/// Where a desktop resize the client asked for stands (`ResizeState::phase`). The size the
+/// desktop has reached is the view's `fb_size`; this holds only what was asked, so "asked for"
+/// and "reached" are no longer one field. Every request ends: the session answers each
+/// `RequestResize` with a `ResizeOutcome` carrying the request's id, and a layout it sent ends
+/// with the server's resize to the sent size or with `ResizeResult::NoAnswer`.
 ///
 /// Transitions (`want`, `fire`, `outcome`, `resized`, `cancel`, `set_supported`):
 /// - `Idle` -> `Scheduled` when the pane wants a size the desktop is not at and that was not
-///   declined; `Scheduled` -> `Asked` when the debounce ends (`fire`).
+///   declined; `Scheduled` -> `Asked { id }` when the debounce ends (`fire` picks a new id).
+/// - Only an outcome with the current request's id counts; any other (an earlier request, even
+///   of the same size) is ignored.
 /// - `Asked` -> `Requested { sent }` on `Sent`/`InFlight` (the size the session really asked the
 ///   server for); -> `Idle` on every "not sent" outcome (`AlreadyAtSize` declines the pane size
 ///   when the session's aligned size differs from it); -> `Unsupported` on `Unsupported`.
-/// - `Requested` -> `Idle` on the server's next resize (the answer; a size other than the pane's
-///   is declined) or on `NoAnswer` for the sent size (declined).
+/// - `Requested` -> `Idle` on a resize to the sent size (a sent size other than the pane's is
+///   declined) or on `NoAnswer` (declined). A resize to any other size (the answer to an earlier
+///   layout, or the server's own) keeps it waiting, so a server that clamps is declined after
+///   `RESIZE_ANSWER_WAIT`, not at once.
 /// - A resize outside `Requested` is the server's own: in `Idle` it clears the decline only when
 ///   the size really changed (a same-size reactivation changes nothing); `Scheduled` and `Asked`
 ///   keep going.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ResizeState {
+pub(crate) enum ResizePhase {
     /// No live session, or the server has no Display Control channel: nothing is asked.
     Unsupported,
     /// Nothing waiting. `declined` is a pane size the server (or the session's alignment) could
@@ -567,37 +572,95 @@ pub(crate) enum ResizeState {
     Idle { declined: Option<(u16, u16)> },
     /// The pane wants `target`; the request goes to the session when the debounce ends (`fire`).
     Scheduled { target: (u16, u16) },
-    /// `RequestResize` for `target` was given to the session; its outcome has not come yet.
-    Asked { target: (u16, u16) },
-    /// The session sent the server a layout for `sent` (its aligned size for `target`); the next
-    /// resize from the server is taken as the answer.
+    /// `RequestResize { id }` for `target` was given to the session; its outcome has not come.
+    Asked { target: (u16, u16), id: u64 },
+    /// The session sent the server a layout for `sent` (its aligned size for `target`); the
+    /// server's resize to `sent` is the answer.
     Requested {
         target: (u16, u16),
         sent: (u16, u16),
+        id: u64,
     },
 }
 
+/// Whether the session has been told about the last `cancel` (`RemoteDesktopCommand::CancelResize`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CancelDelivery {
+    /// Nothing owed.
+    Delivered,
+    /// The command channel was full: send `CancelResize` before anything else resize-related.
+    Owed,
+}
+
+/// The view's resize bookkeeping: the phase, the request-id counter and an owed cancel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ResizeState {
+    phase: ResizePhase,
+    /// The id of the last request given to the session (ids start at 1).
+    last_id: u64,
+    cancel: CancelDelivery,
+}
+
+impl PartialEq<ResizePhase> for ResizeState {
+    fn eq(&self, other: &ResizePhase) -> bool {
+        self.phase == *other
+    }
+}
+
 impl ResizeState {
+    pub(crate) fn new() -> Self {
+        Self {
+            phase: ResizePhase::Unsupported,
+            last_id: 0,
+            cancel: CancelDelivery::Delivered,
+        }
+    }
+
+    pub(crate) fn phase(self) -> ResizePhase {
+        self.phase
+    }
+
     pub(crate) fn is_supported(self) -> bool {
-        self != Self::Unsupported
+        self.phase != ResizePhase::Unsupported
+    }
+
+    /// The session ended: nothing is asked and nothing is owed to it. The id counter goes on, so
+    /// an outcome from the old session can never match a request in the next one.
+    pub(crate) fn reset(&mut self) {
+        self.phase = ResizePhase::Unsupported;
+        self.cancel = CancelDelivery::Delivered;
     }
 
     /// The session says whether the server has Display Control.
     pub(crate) fn set_supported(&mut self, yes: bool) {
-        *self = match (*self, yes) {
-            (_, false) => Self::Unsupported,
-            (Self::Unsupported, true) => Self::Idle { declined: None },
+        self.phase = match (self.phase, yes) {
+            (_, false) => ResizePhase::Unsupported,
+            (ResizePhase::Unsupported, true) => ResizePhase::Idle { declined: None },
             (s, true) => s,
         };
     }
 
     /// Auto-resize or view-only was switched: stop waiting and forget any declined size, so
     /// turning resizing back on asks again. The view sends `CancelResize` with it
-    /// (`RemoteDesktopView::cancel_resize`), so the session drops its side too.
+    /// (`RemoteDesktopView::cancel_resize`); `cancel_not_delivered` records a refused send.
     pub(crate) fn cancel(&mut self) {
         if self.is_supported() {
-            *self = Self::Idle { declined: None };
+            self.phase = ResizePhase::Idle { declined: None };
         }
+    }
+
+    /// `CancelResize` could not be given to the session: it is owed.
+    pub(crate) fn cancel_not_delivered(&mut self) {
+        self.cancel = CancelDelivery::Owed;
+    }
+
+    pub(crate) fn cancel_owed(self) -> bool {
+        self.cancel == CancelDelivery::Owed
+    }
+
+    /// The owed `CancelResize` was given to the session.
+    pub(crate) fn cancel_delivered(&mut self) {
+        self.cancel = CancelDelivery::Delivered;
     }
 
     /// The pane wants `target` while the desktop is at `fb`; `allowed` is whether resizing is on
@@ -608,76 +671,83 @@ impl ResizeState {
         fb: (u16, u16),
         allowed: bool,
     ) -> Option<(u16, u16)> {
+        use ResizePhase as P;
         if !allowed {
-            if matches!(self, Self::Scheduled { .. }) {
-                *self = Self::Idle { declined: None };
+            if matches!(self.phase, P::Scheduled { .. }) {
+                self.phase = P::Idle { declined: None };
             }
             return None;
         }
         let t = target?;
-        match *self {
-            Self::Unsupported => None,
-            Self::Idle { declined } => {
+        match self.phase {
+            P::Unsupported => None,
+            P::Idle { declined } => {
                 if t == fb || declined == Some(t) {
                     None
                 } else {
-                    *self = Self::Scheduled { target: t };
+                    self.phase = P::Scheduled { target: t };
                     Some(t)
                 }
             }
-            Self::Scheduled { target } if target == t => None,
-            Self::Scheduled { .. } if t == fb => {
-                *self = Self::Idle { declined: None };
+            P::Scheduled { target } if target == t => None,
+            P::Scheduled { .. } if t == fb => {
+                self.phase = P::Idle { declined: None };
                 None
             }
             // Under way: its outcome or answer comes first; a pane back at the current size waits.
-            Self::Asked { target } | Self::Requested { target, .. } if target == t || t == fb => {
-                None
-            }
-            Self::Scheduled { .. } | Self::Asked { .. } | Self::Requested { .. } => {
-                *self = Self::Scheduled { target: t };
+            P::Asked { target, .. } | P::Requested { target, .. } if target == t || t == fb => None,
+            P::Scheduled { .. } | P::Asked { .. } | P::Requested { .. } => {
+                self.phase = P::Scheduled { target: t };
                 Some(t)
             }
         }
     }
 
-    /// The debounce for `target` ended with the desktop at `fb`: give the request to the session?
-    pub(crate) fn fire(&mut self, target: (u16, u16), fb: (u16, u16)) -> bool {
-        match *self {
-            Self::Scheduled { target: t } if t == target => {
+    /// The debounce for `target` ended with the desktop at `fb`. Returns the id to send the
+    /// request with, or `None` when nothing is to be sent.
+    pub(crate) fn fire(&mut self, target: (u16, u16), fb: (u16, u16)) -> Option<u64> {
+        match self.phase {
+            ResizePhase::Scheduled { target: t } if t == target => {
                 if fb == t {
-                    *self = Self::Idle { declined: None };
-                    false
+                    self.phase = ResizePhase::Idle { declined: None };
+                    None
                 } else {
-                    *self = Self::Asked { target: t };
-                    true
+                    self.last_id += 1;
+                    self.phase = ResizePhase::Asked {
+                        target: t,
+                        id: self.last_id,
+                    };
+                    Some(self.last_id)
                 }
             }
-            _ => false,
+            _ => None,
         }
     }
 
     /// The session reports what it did with a request (or that a sent layout got no answer).
-    /// Outcomes for a request this state no longer waits for are ignored.
+    /// Only the outcome of the current request (same id) counts.
     pub(crate) fn outcome(&mut self, o: ResizeOutcome) {
-        *self = match (*self, o.result) {
-            (Self::Asked { target }, r) if o.asked == target => match r {
-                ResizeResult::Sent { size } | ResizeResult::InFlight { size } => {
-                    Self::Requested { target, sent: size }
-                }
-                ResizeResult::AlreadyAtSize { size } => Self::Idle {
+        use ResizePhase as P;
+        self.phase = match (self.phase, o.result) {
+            (P::Asked { target, id }, r) if o.id == id => match r {
+                ResizeResult::Sent { size } | ResizeResult::InFlight { size } => P::Requested {
+                    target,
+                    sent: size,
+                    id,
+                },
+                ResizeResult::AlreadyAtSize { size } => P::Idle {
                     declined: (size != target).then_some(target),
                 },
-                ResizeResult::NoAnswer { .. } => Self::Idle {
+                ResizeResult::NoAnswer { .. } => P::Idle {
                     declined: Some(target),
                 },
-                ResizeResult::Unsupported => Self::Unsupported,
+                ResizeResult::Unsupported => P::Unsupported,
                 ResizeResult::ViewOnly | ResizeResult::Superseded | ResizeResult::Cancelled => {
-                    Self::Idle { declined: None }
+                    P::Idle { declined: None }
                 }
             },
-            (Self::Requested { target, sent }, ResizeResult::NoAnswer { size }) if size == sent => {
-                Self::Idle {
+            (P::Requested { target, id, .. }, ResizeResult::NoAnswer { .. }) if o.id == id => {
+                P::Idle {
                     declined: Some(target),
                 }
             }
@@ -687,20 +757,31 @@ impl ResizeState {
 
     /// The server changed the desktop from `old` to `new` (`new` may equal `old`).
     pub(crate) fn resized(&mut self, old: (u16, u16), new: (u16, u16)) {
-        *self = match *self {
-            Self::Unsupported => Self::Unsupported,
-            // The answer to our layout; another size than the pane's is declined.
-            Self::Requested { target, .. } => Self::Idle {
+        use ResizePhase as P;
+        self.phase = match self.phase {
+            P::Unsupported => P::Unsupported,
+            // The answer to our layout; a sent size other than the pane's is declined.
+            P::Requested { target, sent, .. } if new == sent => P::Idle {
                 declined: (new != target).then_some(target),
             },
+            // Another size: an earlier layout's answer or the server's own; ours keeps waiting.
+            s @ P::Requested { .. } => s,
             // The server resized on its own: an earlier decline no longer stands, unless nothing
             // changed (a same-size reactivation).
-            Self::Idle { declined } => Self::Idle {
+            P::Idle { declined } => P::Idle {
                 declined: if old == new { declined } else { None },
             },
             // On its own, while ours is still waiting or with the session: ours goes on.
-            s @ (Self::Scheduled { .. } | Self::Asked { .. }) => s,
+            s @ (P::Scheduled { .. } | P::Asked { .. }) => s,
         };
+    }
+
+    #[cfg(test)]
+    pub(crate) fn at(phase: ResizePhase) -> Self {
+        Self {
+            phase,
+            ..Self::new()
+        }
     }
 }
 
@@ -878,7 +959,7 @@ impl RemoteDesktopView {
             remote_clipboard: None,
             last_synced_clip_hash: None,
             toggles,
-            resize: ResizeState::Unsupported,
+            resize: ResizeState::new(),
             desktop_size: fb_size,
             pending_save: None,
             buttons_held: 0,
@@ -1017,7 +1098,7 @@ impl RemoteDesktopView {
 
     fn reset_resize_state(&mut self) {
         self._resize_task = None;
-        self.resize = ResizeState::Unsupported;
+        self.resize.reset();
     }
 
     /// Resizing is on now: an RDP tab, connected, Auto-resize on and not view-only.
@@ -1078,12 +1159,14 @@ impl RemoteDesktopView {
     }
 
     fn schedule_dynamic_resize(&mut self, vw: f32, vh: f32, cx: &mut Context<Self>) {
+        // Called on every render: the tick on which an owed cancel goes out.
+        self.deliver_owed_cancel();
         let allowed = self.resize_allowed();
         let Some((w, h)) = self
             .resize
             .want(aligned_resize_target(vw, vh), self.fb_size, allowed)
         else {
-            if !matches!(self.resize, ResizeState::Scheduled { .. }) {
+            if !matches!(self.resize.phase(), ResizePhase::Scheduled { .. }) {
                 self._resize_task = None;
             }
             return;
@@ -1094,18 +1177,26 @@ impl RemoteDesktopView {
                 .timer(Duration::from_millis(250))
                 .await;
             let _ = this.update(cx, |view, _cx| {
-                if !view.resize_allowed() || !view.resize.fire((w, h), view.fb_size) {
+                // A cancel still owed goes before any new request.
+                view.deliver_owed_cancel();
+                // (Still owed means the channel is full: the request below fails too and ends.)
+                if !view.resize_allowed() {
                     return;
                 }
+                let Some(id) = view.resize.fire((w, h), view.fb_size) else {
+                    return;
+                };
                 let given = view.session.as_ref().is_some_and(|sess| {
                     sess.try_send(RemoteDesktopCommand::RequestResize {
                         width: w,
                         height: h,
+                        id,
                     })
                 });
                 if !given {
                     // The session never saw it, so no outcome will come: end the request here.
                     view.resize.outcome(ResizeOutcome {
+                        id,
                         asked: (w, h),
                         result: ResizeResult::Cancelled,
                     });
@@ -2014,8 +2105,20 @@ impl RemoteDesktopView {
     fn cancel_resize(&mut self) {
         self.resize.cancel();
         self._resize_task = None;
-        if let Some(s) = &self.session {
-            s.try_send(RemoteDesktopCommand::CancelResize);
+        if let Some(s) = &self.session
+            && !s.try_send(RemoteDesktopCommand::CancelResize)
+        {
+            self.resize.cancel_not_delivered();
+        }
+    }
+
+    /// Send a `CancelResize` the full command channel refused earlier (`CancelDelivery::Owed`).
+    fn deliver_owed_cancel(&mut self) {
+        if self.resize.cancel_owed()
+            && let Some(s) = &self.session
+            && s.try_send(RemoteDesktopCommand::CancelResize)
+        {
+            self.resize.cancel_delivered();
         }
     }
 
@@ -3080,57 +3183,67 @@ mod tests {
         assert!(!rdp_target_changed(&p1, false, &p2));
     }
 
+    use ResizePhase as P;
+
     fn supported() -> ResizeState {
-        let mut r = ResizeState::Unsupported;
+        let mut r = ResizeState::new();
         r.set_supported(true);
         r
     }
 
-    fn out(asked: (u16, u16), result: ResizeResult) -> ResizeOutcome {
-        ResizeOutcome { asked, result }
+    fn out(id: u64, asked: (u16, u16), result: ResizeResult) -> ResizeOutcome {
+        ResizeOutcome { id, asked, result }
     }
 
-    /// Schedule, fire and have the session send `target` as `sent`.
-    fn request(r: &mut ResizeState, target: (u16, u16), fb: (u16, u16), sent: (u16, u16)) {
+    /// Schedule and fire `target`; returns the request id.
+    fn ask(r: &mut ResizeState, target: (u16, u16), fb: (u16, u16)) -> u64 {
         assert_eq!(r.want(Some(target), fb, true), Some(target));
-        assert!(r.fire(target, fb));
-        assert_eq!(*r, ResizeState::Asked { target });
-        r.outcome(out(target, ResizeResult::Sent { size: sent }));
-        assert_eq!(*r, ResizeState::Requested { target, sent });
+        let id = r.fire(target, fb).expect("fired");
+        assert_eq!(*r, P::Asked { target, id });
+        id
+    }
+
+    /// Schedule, fire and have the session send `target` as `sent`; returns the request id.
+    fn request(r: &mut ResizeState, target: (u16, u16), fb: (u16, u16), sent: (u16, u16)) -> u64 {
+        let id = ask(r, target, fb);
+        r.outcome(out(id, target, ResizeResult::Sent { size: sent }));
+        assert_eq!(*r, P::Requested { target, sent, id });
+        id
     }
 
     #[test]
-    fn resize_state_asks_once_and_takes_a_clamped_answer_as_final() {
-        let mut r = ResizeState::Unsupported;
+    fn resize_state_asks_once_and_declines_a_clamped_size_after_no_answer() {
+        let mut r = ResizeState::new();
         assert_eq!(r.want(Some((1600, 1000)), (800, 600), true), None);
         r = supported();
-        assert_eq!(r, ResizeState::Idle { declined: None });
+        assert_eq!(r, P::Idle { declined: None });
         // Already the size, or no usable pane size: nothing.
         assert_eq!(r.want(Some((800, 600)), (800, 600), true), None);
         assert_eq!(r.want(None, (800, 600), true), None);
         // Debounce, then give it to the session.
-        assert_eq!(
-            r.want(Some((1600, 1000)), (800, 600), true),
-            Some((1600, 1000))
-        );
-        assert_eq!(r.want(Some((1600, 1000)), (800, 600), true), None);
-        assert!(
-            !r.fire((1500, 1000), (800, 600)),
-            "a stale debounce does not send"
-        );
-        assert!(r.fire((1600, 1000), (800, 600)));
-        assert_eq!(r.want(Some((1600, 1000)), (800, 600), true), None);
-        r.outcome(out((1600, 1000), ResizeResult::Sent { size: (1600, 1000) }));
-        assert_eq!(r.want(Some((1600, 1000)), (800, 600), true), None);
-        // Clamped answer: declined, not asked again for the same pane size.
+        let p = (1600, 1000);
+        assert_eq!(r.want(Some(p), (800, 600), true), Some(p));
+        assert_eq!(r.want(Some(p), (800, 600), true), None);
+        assert_eq!(r.fire((1500, 1000), (800, 600)), None, "a stale debounce");
+        let id = r.fire(p, (800, 600)).expect("fired");
+        assert_eq!(r.want(Some(p), (800, 600), true), None);
+        r.outcome(out(id, p, ResizeResult::Sent { size: p }));
+        assert_eq!(r.want(Some(p), (800, 600), true), None);
+        // Clamped resize: not the sent size, so the layout is still waited for.
         r.resized((800, 600), (1280, 800));
         assert_eq!(
             r,
-            ResizeState::Idle {
-                declined: Some((1600, 1000))
+            P::Requested {
+                target: p,
+                sent: p,
+                id
             }
         );
-        assert_eq!(r.want(Some((1600, 1000)), (1280, 800), true), None);
+        assert_eq!(r.want(Some(p), (1280, 800), true), None);
+        // The session stops waiting: the pane size is declined, not asked again.
+        r.outcome(out(id, p, ResizeResult::NoAnswer { size: p }));
+        assert_eq!(r, P::Idle { declined: Some(p) });
+        assert_eq!(r.want(Some(p), (1280, 800), true), None);
         // A different pane size is asked for.
         assert_eq!(
             r.want(Some((1400, 900)), (1280, 800), true),
@@ -3139,180 +3252,184 @@ mod tests {
     }
 
     #[test]
-    fn resize_state_follows_the_pane_after_a_server_initiated_resize() {
+    fn resize_state_ids_are_new_for_every_request() {
         let mut r = supported();
-        request(&mut r, (1600, 1000), (800, 600), (1600, 1000));
-        r.resized((800, 600), (1600, 1000));
-        assert_eq!(r, ResizeState::Idle { declined: None });
-        assert_eq!(r.want(Some((1600, 1000)), (1600, 1000), true), None);
+        let a = ask(&mut r, (1600, 1000), (800, 600));
+        r.outcome(out(a, (1600, 1000), ResizeResult::Cancelled));
+        let b = ask(&mut r, (1600, 1000), (800, 600));
+        assert!(b > a);
+        // A reset (new session) keeps counting, so the old session's outcomes never match.
+        r.reset();
+        r.set_supported(true);
+        let c = ask(&mut r, (1600, 1000), (800, 600));
+        assert!(c > b);
+        r.outcome(out(b, (1600, 1000), ResizeResult::Superseded));
+        assert_eq!(
+            r,
+            P::Asked {
+                target: (1600, 1000),
+                id: c
+            }
+        );
+    }
+
+    #[test]
+    fn resize_state_follows_the_pane_after_a_server_initiated_resize() {
+        let p = (1600, 1000);
+        let mut r = supported();
+        request(&mut r, p, (800, 600), p);
+        r.resized((800, 600), p);
+        assert_eq!(r, P::Idle { declined: None });
+        assert_eq!(r.want(Some(p), p, true), None);
         // The server goes to 1024x768 on its own: the pane size is asked for again.
-        r.resized((1600, 1000), (1024, 768));
-        assert_eq!(
-            r.want(Some((1600, 1000)), (1024, 768), true),
-            Some((1600, 1000))
-        );
+        r.resized(p, (1024, 768));
+        assert_eq!(r.want(Some(p), (1024, 768), true), Some(p));
         // Also after a declined answer: a later server-initiated resize forgets the decline.
-        let mut r = ResizeState::Idle {
-            declined: Some((1600, 1000)),
-        };
+        let mut r = ResizeState::at(P::Idle { declined: Some(p) });
         r.resized((1280, 800), (1024, 768));
-        assert_eq!(
-            r.want(Some((1600, 1000)), (1024, 768), true),
-            Some((1600, 1000))
-        );
+        assert_eq!(r.want(Some(p), (1024, 768), true), Some(p));
     }
 
     #[test]
     fn resize_state_server_resize_while_a_request_is_pending() {
+        let p = (1600, 1000);
         // During the debounce (nothing given yet): the server's resize is its own, ours still goes.
         let mut r = supported();
-        assert_eq!(
-            r.want(Some((1600, 1000)), (800, 600), true),
-            Some((1600, 1000))
-        );
+        assert_eq!(r.want(Some(p), (800, 600), true), Some(p));
         r.resized((800, 600), (1024, 768));
-        assert_eq!(
-            r,
-            ResizeState::Scheduled {
-                target: (1600, 1000)
-            }
-        );
-        assert!(r.fire((1600, 1000), (1024, 768)));
+        assert_eq!(r, P::Scheduled { target: p });
+        let id = r.fire(p, (1024, 768)).expect("fired");
         // Given to the session, outcome not back yet: a server resize does not end it.
         r.resized((1024, 768), (1100, 768));
-        assert_eq!(
-            r,
-            ResizeState::Asked {
-                target: (1600, 1000)
-            }
-        );
+        assert_eq!(r, P::Asked { target: p, id });
         // The server went to exactly the pane size on its own: nothing is sent.
         let mut r = supported();
-        assert_eq!(
-            r.want(Some((1600, 1000)), (800, 600), true),
-            Some((1600, 1000))
-        );
-        r.resized((800, 600), (1600, 1000));
-        assert!(!r.fire((1600, 1000), (1600, 1000)));
-        assert_eq!(r, ResizeState::Idle { declined: None });
-        // Sent, then a server-initiated resize arrives before our answer: it is taken as the
-        // answer (declined); our real answer then arrives in Idle and clears the decline, so the
-        // pane size is asked for at most once more. No loop either way.
+        assert_eq!(r.want(Some(p), (800, 600), true), Some(p));
+        r.resized((800, 600), p);
+        assert_eq!(r.fire(p, p), None);
+        assert_eq!(r, P::Idle { declined: None });
+        // Sent, then a server-initiated resize to another size arrives before our answer: we
+        // keep waiting; our answer then ends the request.
         let mut r = supported();
-        request(&mut r, (1600, 1000), (800, 600), (1600, 1000));
+        let id = request(&mut r, p, (800, 600), p);
         r.resized((800, 600), (1024, 768));
         assert_eq!(
             r,
-            ResizeState::Idle {
-                declined: Some((1600, 1000))
+            P::Requested {
+                target: p,
+                sent: p,
+                id
             }
         );
-        r.resized((1024, 768), (1600, 1000));
-        assert_eq!(r, ResizeState::Idle { declined: None });
-        assert_eq!(r.want(Some((1600, 1000)), (1600, 1000), true), None);
+        r.resized((1024, 768), p);
+        assert_eq!(r, P::Idle { declined: None });
+        assert_eq!(r.want(Some(p), p, true), None);
     }
 
     #[test]
     fn resize_state_off_cancels_and_unsupported_ends_everything() {
+        let p = (1600, 1000);
         let mut r = supported();
-        assert_eq!(
-            r.want(Some((1600, 1000)), (800, 600), true),
-            Some((1600, 1000))
-        );
+        assert_eq!(r.want(Some(p), (800, 600), true), Some(p));
         // Auto-resize off or view-only: a waiting request is dropped and never sent.
-        assert_eq!(r.want(Some((1600, 1000)), (800, 600), false), None);
-        assert_eq!(r, ResizeState::Idle { declined: None });
-        assert!(!r.fire((1600, 1000), (800, 600)));
+        assert_eq!(r.want(Some(p), (800, 600), false), None);
+        assert_eq!(r, P::Idle { declined: None });
+        assert_eq!(r.fire(p, (800, 600)), None);
         // cancel forgets a declined size, so turning resizing on again asks once more.
-        let mut r = ResizeState::Idle {
-            declined: Some((1600, 1000)),
-        };
+        let mut r = ResizeState::at(P::Idle { declined: Some(p) });
         r.cancel();
-        assert_eq!(
-            r.want(Some((1600, 1000)), (1280, 800), true),
-            Some((1600, 1000))
-        );
+        assert_eq!(r.want(Some(p), (1280, 800), true), Some(p));
         // Unsupported stays unsupported through every event until the session says otherwise.
-        let mut r = ResizeState::Requested {
-            target: (1600, 1000),
-            sent: (1600, 1000),
-        };
+        let mut r = ResizeState::at(P::Requested {
+            target: p,
+            sent: p,
+            id: 1,
+        });
         r.set_supported(false);
         r.cancel();
-        r.resized((800, 600), (1600, 1000));
-        r.outcome(out((1600, 1000), ResizeResult::Sent { size: (1600, 1000) }));
-        assert_eq!(r, ResizeState::Unsupported);
-        assert_eq!(r.want(Some((1600, 1000)), (800, 600), true), None);
+        r.resized((800, 600), p);
+        r.outcome(out(1, p, ResizeResult::Sent { size: p }));
+        assert_eq!(r, P::Unsupported);
+        assert_eq!(r.want(Some(p), (800, 600), true), None);
         // A repeated "supported" does not lose a request under way.
-        let mut r = ResizeState::Asked {
-            target: (1600, 1000),
-        };
+        let mut r = ResizeState::at(P::Asked { target: p, id: 1 });
         r.set_supported(true);
-        assert_eq!(
-            r,
-            ResizeState::Asked {
-                target: (1600, 1000)
-            }
-        );
+        assert_eq!(r, P::Asked { target: p, id: 1 });
+    }
+
+    #[test]
+    fn resize_state_a_cancel_not_delivered_is_owed_until_delivered() {
+        let mut r = supported();
+        assert!(!r.cancel_owed());
+        r.cancel();
+        r.cancel_not_delivered();
+        assert!(r.cancel_owed());
+        r.cancel_delivered();
+        assert!(!r.cancel_owed());
+        // A new session owes nothing.
+        r.cancel_not_delivered();
+        r.reset();
+        assert!(!r.cancel_owed());
     }
 
     /// Every outcome the session can give ends `Asked`; only `Sent`/`InFlight` wait for the
-    /// server, and `NoAnswer` ends that wait. Outcomes for another request change nothing.
+    /// server, and `NoAnswer` ends that wait. Outcomes for another request id change nothing.
     #[test]
     fn resize_state_every_outcome_ends_the_request() {
         let p = (1600, 1000);
-        let asked = || ResizeState::Asked { target: p };
+        let asked = || ResizeState::at(P::Asked { target: p, id: 5 });
         let cases = [
             (
                 ResizeResult::Sent { size: (1598, 1000) },
-                ResizeState::Requested {
+                P::Requested {
                     target: p,
                     sent: (1598, 1000),
+                    id: 5,
                 },
             ),
             (
                 ResizeResult::InFlight { size: p },
-                ResizeState::Requested { target: p, sent: p },
+                P::Requested {
+                    target: p,
+                    sent: p,
+                    id: 5,
+                },
             ),
             (
                 ResizeResult::AlreadyAtSize { size: p },
-                ResizeState::Idle { declined: None },
+                P::Idle { declined: None },
             ),
             (
                 ResizeResult::AlreadyAtSize { size: (1500, 900) },
-                ResizeState::Idle { declined: Some(p) },
+                P::Idle { declined: Some(p) },
             ),
-            (ResizeResult::Unsupported, ResizeState::Unsupported),
-            (ResizeResult::ViewOnly, ResizeState::Idle { declined: None }),
-            (
-                ResizeResult::Superseded,
-                ResizeState::Idle { declined: None },
-            ),
-            (
-                ResizeResult::Cancelled,
-                ResizeState::Idle { declined: None },
-            ),
+            (ResizeResult::Unsupported, P::Unsupported),
+            (ResizeResult::ViewOnly, P::Idle { declined: None }),
+            (ResizeResult::Superseded, P::Idle { declined: None }),
+            (ResizeResult::Cancelled, P::Idle { declined: None }),
             (
                 ResizeResult::NoAnswer { size: p },
-                ResizeState::Idle { declined: Some(p) },
+                P::Idle { declined: Some(p) },
             ),
         ];
         for (result, want) in cases {
             let mut r = asked();
-            r.outcome(out((1, 1), result));
+            // Another request id, even with the same size, changes nothing.
+            r.outcome(out(4, p, result));
             assert_eq!(r, asked(), "an outcome for another request: {result:?}");
-            r.outcome(out(p, result));
+            r.outcome(out(5, p, result));
             assert_eq!(r, want, "{result:?}");
         }
-        // A sent layout the server ignores ends with NoAnswer for that size.
-        let mut r = ResizeState::Requested {
+        // A sent layout the server ignores ends with NoAnswer for that request.
+        let mut r = ResizeState::at(P::Requested {
             target: p,
             sent: (1598, 1000),
-        };
-        r.outcome(out(p, ResizeResult::NoAnswer { size: (1500, 900) }));
-        assert!(matches!(r, ResizeState::Requested { .. }), "another size");
-        r.outcome(out(p, ResizeResult::NoAnswer { size: (1598, 1000) }));
-        assert_eq!(r, ResizeState::Idle { declined: Some(p) });
+            id: 5,
+        });
+        r.outcome(out(4, p, ResizeResult::NoAnswer { size: (1598, 1000) }));
+        assert!(matches!(r.phase(), P::Requested { .. }), "another request");
+        r.outcome(out(5, p, ResizeResult::NoAnswer { size: (1598, 1000) }));
+        assert_eq!(r, P::Idle { declined: Some(p) });
     }
 
     /// Review item 1: a request the core never sends must not leave the state waiting for an
@@ -3324,14 +3441,13 @@ mod tests {
         let mut r = supported();
         request(&mut r, p, (800, 600), a);
         r.resized((800, 600), a);
-        assert_eq!(r, ResizeState::Idle { declined: Some(p) });
+        assert_eq!(r, P::Idle { declined: Some(p) });
         // The user flips View-only on and off: the decline is forgotten and P asked again.
         r.cancel();
-        assert_eq!(r.want(Some(p), a, true), Some(p));
-        assert!(r.fire(p, a));
+        let id = ask(&mut r, p, a);
         // The core aligns P to A, which is the current size, and says so: the request ends.
-        r.outcome(out(p, ResizeResult::AlreadyAtSize { size: a }));
-        assert_eq!(r, ResizeState::Idle { declined: Some(p) });
+        r.outcome(out(id, p, ResizeResult::AlreadyAtSize { size: a }));
+        assert_eq!(r, P::Idle { declined: Some(p) });
         // Later the server resizes on its own to X.
         r.resized(a, x);
         assert_eq!(
@@ -3348,15 +3464,23 @@ mod tests {
     fn resize_state_an_outcome_for_an_earlier_same_size_request_is_ignored() {
         let (a, b) = ((1600, 1000), (1400, 900));
         let mut r = supported();
-        assert_eq!(r.want(Some(a), (800, 600), true), Some(a));
-        assert!(r.fire(a, (800, 600)));
+        let first = ask(&mut r, a, (800, 600));
         assert_eq!(r.want(Some(b), (800, 600), true), Some(b));
         assert_eq!(r.want(Some(a), (800, 600), true), Some(a));
-        assert!(r.fire(a, (800, 600)));
+        let second = r.fire(a, (800, 600)).expect("fired");
         let current = r;
         // The session replaced its queued first A with the second A.
-        r.outcome(out(a, ResizeResult::Superseded));
+        r.outcome(out(first, a, ResizeResult::Superseded));
         assert_eq!(r, current, "the second request is still waiting");
+        r.outcome(out(second, a, ResizeResult::Sent { size: a }));
+        assert_eq!(
+            r,
+            P::Requested {
+                target: a,
+                sent: a,
+                id: second
+            }
+        );
     }
 
     /// Review 2 item 2: the server's answer to an earlier layout does not end the wait for a
@@ -3367,14 +3491,14 @@ mod tests {
         let mut r = supported();
         request(&mut r, a, (800, 600), a);
         assert_eq!(r.want(Some(b), (800, 600), true), Some(b));
-        assert!(r.fire(b, (800, 600)));
-        r.outcome(out(b, ResizeResult::Sent { size: b }));
+        let id = r.fire(b, (800, 600)).expect("fired");
+        r.outcome(out(id, b, ResizeResult::Sent { size: b }));
         let waiting = r;
         // The server's resize to A (the answer to the first layout) arrives.
         r.resized((800, 600), a);
         assert_eq!(r, waiting, "still waiting for B");
         r.resized(a, b);
-        assert_eq!(r, ResizeState::Idle { declined: None });
+        assert_eq!(r, P::Idle { declined: None });
     }
 
     /// Review item 3: a reactivation to the same size is not a server-initiated resize.
@@ -3382,34 +3506,58 @@ mod tests {
     fn resize_state_a_same_size_reactivation_keeps_the_decline() {
         let (p, c) = ((1600, 1000), (1280, 800));
         let mut r = supported();
-        request(&mut r, p, (800, 600), p);
+        let id = request(&mut r, p, (800, 600), p);
         r.resized((800, 600), c);
+        r.outcome(out(id, p, ResizeResult::NoAnswer { size: p }));
+        assert_eq!(r, P::Idle { declined: Some(p) });
         // The server reactivates a second time at the same clamped size.
         r.resized(c, c);
         assert_eq!(r.want(Some(p), c, true), None, "no new request");
     }
 
-    /// Review item 3, proof style: a server that clamps every layout and answers each with two
-    /// reactivations gets one request per pane size, however long it runs.
+    /// Review items 3 and review 2 item 2, proof style. A server that clamps every layout and
+    /// answers each with two reactivations: the layout is waited for until `NoAnswer`, then the
+    /// pane size is declined, so it gets one request per pane size however long it runs. A server
+    /// that also changes size on its own now and then gets at most one more request per real
+    /// change.
     #[test]
     fn resize_state_a_clamping_double_reactivating_server_gets_a_bounded_number_of_requests() {
         let (p, c) = ((1600, 1000), (1280, 800));
-        let mut r = supported();
-        let mut fb = (800, 600);
-        let mut sent = 0;
-        for _ in 0..1000 {
-            if let Some(t) = r.want(Some(p), fb, true)
-                && r.fire(t, fb)
-            {
-                sent += 1;
-                r.outcome(out(t, ResizeResult::Sent { size: t }));
-                let old = fb;
-                fb = c;
-                r.resized(old, c);
-                r.resized(c, c);
+        for own_change_every in [None, Some(97usize)] {
+            let mut r = supported();
+            let mut fb = (800, 600);
+            let mut sent = 0;
+            let mut own_changes = 0;
+            for tick in 0..1000usize {
+                if let Some(t) = r.want(Some(p), fb, true)
+                    && let Some(id) = r.fire(t, fb)
+                {
+                    sent += 1;
+                    r.outcome(out(id, t, ResizeResult::Sent { size: t }));
+                    let old = fb;
+                    fb = c;
+                    r.resized(old, c);
+                    r.resized(c, c);
+                    // The session's wait ends.
+                    r.outcome(out(id, t, ResizeResult::NoAnswer { size: t }));
+                }
+                if let Some(n) = own_change_every
+                    && tick % n == n - 1
+                {
+                    let old = fb;
+                    fb = if fb == c { (1024, 768) } else { c };
+                    r.resized(old, fb);
+                    own_changes += 1;
+                }
+            }
+            assert!(
+                sent <= 1 + own_changes,
+                "{sent} requests, {own_changes} own changes"
+            );
+            if own_change_every.is_none() {
+                assert_eq!(sent, 1);
             }
         }
-        assert_eq!(sent, 1);
     }
 
     #[test]
@@ -4360,13 +4508,15 @@ mod gpui_tests {
                 v.pressed_keys.insert("a".into(), (0x61, 0x1E));
                 v.last_fb_pos = Some((10, 20));
                 v.scroll_offset = (30.0, 40.0);
-                v.resize = ResizeState::Requested {
+                v.resize = ResizeState::at(ResizePhase::Requested {
                     target: (1600, 1000),
                     sent: (1600, 1000),
-                };
+                    id: 1,
+                });
 
-                // CoreEvent::Resized updates fb_size, marks dirty, clears held input/pointer/scroll,
-                // and takes a clamped answer as final so server-clamped dimensions don't loop.
+                // CoreEvent::Resized updates fb_size, marks dirty, clears held input/pointer/scroll.
+                // A clamped size keeps the layout waited for; the session's NoAnswer then declines
+                // the pane size so server-clamped dimensions don't loop.
                 let _ = v.handle_core_event(
                     CoreEvent::Resized {
                         width: 1440,
@@ -4380,9 +4530,18 @@ mod gpui_tests {
                 assert!(v.pressed_keys.is_empty());
                 assert_eq!(v.last_fb_pos, None);
                 assert_eq!(v.scroll_offset, (0.0, 0.0));
+                assert!(matches!(v.resize.phase(), ResizePhase::Requested { .. }));
+                let _ = v.handle_core_event(
+                    CoreEvent::ResizeOutcome(ResizeOutcome {
+                        id: 1,
+                        asked: (1600, 1000),
+                        result: ResizeResult::NoAnswer { size: (1600, 1000) },
+                    }),
+                    cx,
+                );
                 assert_eq!(
                     v.resize,
-                    ResizeState::Idle {
+                    ResizePhase::Idle {
                         declined: Some((1600, 1000))
                     }
                 );
@@ -4394,7 +4553,7 @@ mod gpui_tests {
                 // set_view_only(true) cancels a pending resize and forgets the declined size.
                 v.set_view_only(true, cx);
                 assert!(v._resize_task.is_none());
-                assert_eq!(v.resize, ResizeState::Idle { declined: None });
+                assert_eq!(v.resize, ResizePhase::Idle { declined: None });
                 v.set_view_only(false, cx);
                 // Drain SetViewOnly commands from loopback queue.
                 while cmd_rx.try_recv().is_ok() {}
@@ -4477,7 +4636,7 @@ mod gpui_tests {
     ) -> Vec<(u16, u16)> {
         let mut out = Vec::new();
         while let Ok(c) = rx.try_recv() {
-            if let RemoteDesktopCommand::RequestResize { width, height } = c {
+            if let RemoteDesktopCommand::RequestResize { width, height, .. } = c {
                 out.push((width, height));
             }
         }
@@ -4610,10 +4769,11 @@ mod gpui_tests {
             cmds.push(c);
         }
         assert!(
-            cmds.contains(&RemoteDesktopCommand::RequestResize {
-                width: pane.0,
-                height: pane.1
-            }),
+            cmds.iter().any(|c| matches!(
+                c,
+                RemoteDesktopCommand::RequestResize { width, height, .. }
+                    if (*width, *height) == pane
+            )),
             "turned on again: the pane size is asked for ({cmds:?})"
         );
 
@@ -4703,6 +4863,10 @@ mod gpui_tests {
                 view.update(cx, |v, cx| {
                     let _ = v.handle_core_event(
                         CoreEvent::ResizeOutcome(ResizeOutcome {
+                            id: match v.resize.phase() {
+                                ResizePhase::Asked { id, .. } => id,
+                                other => panic!("not asked: {other:?}"),
+                            },
                             asked: pane,
                             result: ResizeResult::Sent { size: pane },
                         }),

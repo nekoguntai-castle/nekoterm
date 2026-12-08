@@ -2541,8 +2541,10 @@ where
                                 .await;
                             return Ok(ReactivateOutcome::Exit);
                         }
-                        Some(RemoteDesktopCommand::RequestResize { width, height }) => {
-                            if let Some(o) = display_control.queue_pending_resize(width, height) {
+                        Some(RemoteDesktopCommand::RequestResize { width, height, id }) => {
+                            if let Some(o) =
+                                display_control.queue_pending_resize(width, height, id)
+                            {
                                 let _ = ev_tx.send(RemoteDesktopEvent::ResizeOutcome(o)).await;
                             }
                         }
@@ -2854,12 +2856,13 @@ where
                     RemoteDesktopCommand::SetClipboardEnabled(en) => {
                         cliprdr.set_enabled(en);
                     }
-                    RemoteDesktopCommand::RequestResize { width, height } => {
+                    RemoteDesktopCommand::RequestResize { width, height, id } => {
                         // Without the channel `display_control` is never supported, so the
                         // outcome is `Unsupported`.
                         let (chunks, outcome) = display_control.request_resize(
                             width,
                             height,
+                            id,
                             view_only,
                             std::time::Instant::now(),
                         );
@@ -2989,7 +2992,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote_desktop::{RemoteDesktopProtocol, RemoteDesktopSession};
+    use crate::remote_desktop::{
+        RemoteDesktopProtocol, RemoteDesktopSession, ResizeOutcome, ResizeResult,
+    };
     use std::time::Duration;
     use tokio::net::TcpListener;
 
@@ -4265,6 +4270,7 @@ mod tests {
                             .send(RemoteDesktopCommand::RequestResize {
                                 width: 1441,
                                 height: 900,
+                                id: 0,
                             })
                             .await
                             .unwrap();
@@ -4463,11 +4469,16 @@ mod tests {
         let _ = srv.await;
     }
 
-    /// Handshake against a mock server that assigns `svc_ids` in SC_NET; returns the first event.
+    /// Handshake against a mock server that assigns `svc_ids` in SC_NET. After activation, when
+    /// `clip_chan` is given, the server runs the CLIPRDR handshake on it (the client must answer
+    /// there), then sends `drdynvc` capabilities and a Display Control channel on that same id;
+    /// on id 0 it sends nothing more. Returns every event the client emits in that time, or the
+    /// error the connection failed with.
     async fn connect_with_svc_ids(
         svc_ids: &'static [u16],
         clipboard_mode: RdpClipboardMode,
-    ) -> Result<RemoteDesktopEvent, RemoteDesktopError> {
+        clip_chan: Option<u16>,
+    ) -> Result<Vec<RemoteDesktopEvent>, RemoteDesktopError> {
         let (srv_stream, cli_stream) = tokio::io::duplex(64 * 1024);
         let (srv_r, mut srv_w) = tokio::io::split(srv_stream);
         let (cli_r, cli_w) = tokio::io::split(cli_stream);
@@ -4503,14 +4514,50 @@ mod tests {
             for _ in 0..5 {
                 let _ = read_pdu(&mut srv_r).await.ok()?;
             }
+            let mut clip_answers = 0;
+            if let Some(chan) = clip_chan {
+                // CB_MONITOR_READY: the client answers CB_CLIP_CAPS + CB_FORMAT_LIST on `chan`.
+                let mon_ready = cliprdr::chunk_svc_pdu(&[1, 0, 0, 0, 0, 0, 0, 0], 0)
+                    .pop()
+                    .unwrap();
+                srv_w
+                    .write_all(&wrap_mcs_send_data_ind_on(chan, &mon_ready))
+                    .await
+                    .ok()?;
+                for _ in 0..2 {
+                    let IncomingPdu::Tpkt(t) = read_pdu(&mut srv_r).await.ok()? else {
+                        return None;
+                    };
+                    if decode_client_mcs_send_data_req(&t).0 == chan {
+                        clip_answers += 1;
+                    }
+                }
+                // drdynvc caps, a Display Control channel and its caps, all on `chan`.
+                let caps = [0x50u8, 0x00, 0x02, 0x00];
+                let mut create = vec![0x10u8, 1]; // DYNVC_CREATE, channel 1
+                create.extend_from_slice(b"Microsoft::Windows::RDS::DisplayControl\0");
+                let mut disp_caps = vec![0x30u8, 1];
+                disp_caps.extend_from_slice(&5u32.to_le_bytes());
+                disp_caps.extend_from_slice(&20u32.to_le_bytes());
+                disp_caps.extend_from_slice(&1u32.to_le_bytes());
+                disp_caps.extend_from_slice(&3840u32.to_le_bytes());
+                disp_caps.extend_from_slice(&2160u32.to_le_bytes());
+                for pdu in [&caps[..], &create, &disp_caps] {
+                    let svc = cliprdr::chunk_svc_pdu(pdu, 0).pop().unwrap();
+                    srv_w
+                        .write_all(&wrap_mcs_send_data_ind_on(chan, &svc))
+                        .await
+                        .ok()?;
+                }
+            }
             // Keep the connection open until the client goes away.
             let _ = read_pdu(&mut srv_r).await;
-            Some(())
+            Some(clip_answers)
         });
         let fb = Arc::new(Mutex::new(Framebuffer::new(64, 64).unwrap()));
         let (cmd_tx, cmd_rx) = mpsc::channel(8);
-        let (ev_tx, mut ev_rx) = mpsc::channel(8);
-        let cli = tokio::spawn(run_after_transport(
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+        let mut cli = tokio::spawn(run_after_transport(
             RemoteDesktopConfig {
                 width: 64,
                 height: 64,
@@ -4524,41 +4571,59 @@ mod tests {
             cmd_rx,
             ev_tx,
         ));
-        let out = tokio::select! {
-            ev = ev_rx.recv() => ev.ok_or_else(|| RemoteDesktopError::Protocol("no event".into())),
-            res = cli => match res {
-                Ok(Err(e)) => Err(e),
-                _ => Err(RemoteDesktopError::Protocol("session ended".into())),
-            },
-        };
+        let mut events = Vec::new();
+        loop {
+            tokio::select! {
+                ev = tokio::time::timeout(Duration::from_millis(300), ev_rx.recv()) => match ev {
+                    Ok(Some(e)) => events.push(e),
+                    _ => break,
+                },
+                res = &mut cli => {
+                    return match res {
+                        Ok(Err(e)) => Err(e),
+                        _ => Err(RemoteDesktopError::Protocol("session ended".into())),
+                    };
+                }
+            }
+        }
         let _ = cmd_tx.send(RemoteDesktopCommand::Disconnect).await;
-        srv.abort();
-        out
+        let clip_answers = tokio::time::timeout(Duration::from_secs(2), srv).await;
+        if clip_chan.is_some() {
+            assert!(
+                matches!(clip_answers, Ok(Ok(Some(2)))),
+                "the clipboard channel answered on its id: {clip_answers:?}"
+            );
+        }
+        Ok(events)
     }
 
     /// Review item 2: `drdynvc` is always asked for, so a server that gives it an unusable channel
-    /// id means "no Display Control", never a refused connection.
+    /// id means "no Display Control", never a refused connection; the clipboard channel still
+    /// works on its own id, and Display Control traffic on a colliding id is not taken as support.
     #[tokio::test]
     async fn an_unusable_drdynvc_channel_id_does_not_refuse_the_connection() {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            // Channel id 0 for drdynvc (no clipboard requested).
-            let ev = connect_with_svc_ids(&[0], RdpClipboardMode::Off).await;
-            assert!(
-                matches!(ev, Ok(RemoteDesktopEvent::Connected { .. })),
-                "id 0: {ev:?}"
-            );
-            // drdynvc colliding with cliprdr.
-            let ev = connect_with_svc_ids(&[1004, 1004], RdpClipboardMode::Manual).await;
-            assert!(
-                matches!(ev, Ok(RemoteDesktopEvent::Connected { .. })),
-                "colliding: {ev:?}"
-            );
-            // drdynvc colliding with the I/O channel.
-            let ev = connect_with_svc_ids(&[1003], RdpClipboardMode::Off).await;
-            assert!(
-                matches!(ev, Ok(RemoteDesktopEvent::Connected { .. })),
-                "io collision: {ev:?}"
-            );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for (ids, mode, clip) in [
+                // Channel id 0 for drdynvc (no clipboard requested).
+                (&[0u16][..], RdpClipboardMode::Off, None),
+                // drdynvc colliding with cliprdr.
+                (&[1004, 1004][..], RdpClipboardMode::Manual, Some(1004)),
+                // drdynvc colliding with the I/O channel.
+                (&[1003][..], RdpClipboardMode::Off, None),
+            ] {
+                let ev = connect_with_svc_ids(ids, mode, clip).await;
+                let Ok(events) = ev else {
+                    panic!("{ids:?}: {ev:?}");
+                };
+                assert!(
+                    matches!(events.first(), Some(RemoteDesktopEvent::Connected { .. })),
+                    "{ids:?}: {events:?}"
+                );
+                assert!(
+                    !events.contains(&RemoteDesktopEvent::DynamicResizeSupported(true)),
+                    "{ids:?}: {events:?}"
+                );
+            }
         })
         .await
         .expect("timed out");
@@ -4698,6 +4763,8 @@ mod tests {
 
             // Wait for DynamicResizeSupported(true), then fire interleaved RequestResize commands
             // right while the server splits DemandActivePDU across two writes!
+            let mut outcomes = Vec::new();
+            let mut resized = false;
             while let Ok(Some(ev)) =
                 tokio::time::timeout(Duration::from_secs(3), ev_rx.recv()).await
             {
@@ -4708,6 +4775,7 @@ mod tests {
                             .send(RemoteDesktopCommand::RequestResize {
                                 width: 1360,
                                 height: 768,
+                                id: 1,
                             })
                             .await
                             .unwrap();
@@ -4716,18 +4784,46 @@ mod tests {
                             .send(RemoteDesktopCommand::RequestResize {
                                 width: 1600,
                                 height: 900,
+                                id: 2,
                             })
                             .await
                             .unwrap();
                     }
+                    RemoteDesktopEvent::ResizeOutcome(o) => outcomes.push((resized, o)),
                     RemoteDesktopEvent::Resized { width, height } => {
                         assert_eq!((width, height), (1280, 720));
-                        break;
+                        resized = true;
                     }
                     RemoteDesktopEvent::Disconnected(r) => panic!("unexpected disconnect: {r:?}"),
                     _ => {}
                 }
+                if outcomes.iter().any(|(_, o)| o.id == 2) {
+                    break;
+                }
             }
+            // The outcome wiring through the reactivation loop: the first request was replaced
+            // while queued, the second is sent after the reactivation ends.
+            assert_eq!(
+                outcomes,
+                vec![
+                    (
+                        false,
+                        ResizeOutcome {
+                            id: 1,
+                            asked: (1360, 768),
+                            result: ResizeResult::Superseded
+                        }
+                    ),
+                    (
+                        true,
+                        ResizeOutcome {
+                            id: 2,
+                            asked: (1600, 900),
+                            result: ResizeResult::Sent { size: (1600, 900) }
+                        }
+                    ),
+                ]
+            );
 
             tokio::time::timeout(Duration::from_secs(2), srv)
                 .await
