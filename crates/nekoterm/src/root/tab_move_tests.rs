@@ -983,3 +983,87 @@ fn the_two_move_rules_agree_on_tmux_tabs(cx: &mut TestAppContext) {
         );
     });
 }
+
+// ---------------------------------------------------------------- Prod lock (audit 2 K8)
+
+/// Mark `pane` Production (its tab's own label) and name its tab `name`, as the user would.
+fn make_prod(w: WindowHandle<Root>, pane: PaneId, tab: u64, name: &str, cx: &mut TestAppContext) {
+    let name = name.to_string();
+    w.update(cx, move |r, window, cx| {
+        if let Some(ps) = r.ws.pane_mut(pane) {
+            ps.layers.env_label = Some(nekoterm_store::env_label::PRODUCTION.into());
+        }
+        r.set_tab_name(tab, &name, window, cx);
+        // The label change's own trigger (bookmark and settings changes call this).
+        r.sync_files_prod_locks(cx);
+    })
+    .expect("prod");
+    cx.run_until_parked();
+}
+
+fn lock_of(files: &Entity<FilesView>, cx: &mut TestAppContext) -> Option<String> {
+    cx.read(|app| {
+        files
+            .read(app)
+            .prod_lock_for_test()
+            .map(|l| l.reason_text())
+    })
+}
+
+/// Audit 2 K8 review: the docked browser's lock comes from the window's tabs as they are now.
+/// It names the other tab as the tab strip shows it (its name, not the pane's label), it goes
+/// when that tab closes, and it follows a Production tab that leaves the window or arrives in it.
+#[gpui::test]
+fn the_prod_lock_follows_the_tabs_of_the_window(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (_t1, _p1, host) = ssh_tab(&mut rig, 1, cx);
+    let (t2, p2, _) = ssh_tab(&mut rig, 1, cx);
+    let dock = push_dock(rig.w1, &host, "/", None, cx);
+    make_prod(rig.w1, p2, t2, "web prod", cx);
+    assert_eq!(
+        lock_of(&dock, cx).as_deref(),
+        Some("Another tab to this host (\"web prod\") is marked Production"),
+        "names the tab as the strip shows it"
+    );
+    // Renamed: the reason follows the strip.
+    rig.w1
+        .update(cx, |r, window, cx| {
+            r.set_tab_name(t2, "db prod", window, cx)
+        })
+        .expect("rename");
+    cx.run_until_parked();
+    assert_eq!(
+        lock_of(&dock, cx).as_deref(),
+        Some("Another tab to this host (\"db prod\") is marked Production")
+    );
+    // The Production tab closes (the other tab to the host keeps the dock): no lock.
+    rig.w1
+        .update(cx, |r, window, cx| r.close_pane(p2, window, cx))
+        .expect("close");
+    cx.run_until_parked();
+    assert_eq!(
+        lock_of(&dock, cx),
+        None,
+        "the tab that made it Production is gone"
+    );
+
+    // A Production tab arriving from another window locks a same-host dock here at once, and
+    // the window it left unlocks.
+    let (_t3, _p3, host2) = ssh_tab(&mut rig, 2, cx);
+    let dock2 = push_dock(rig.w2, &host2, "/", None, cx);
+    let (t4, p4, _) = ssh_tab(&mut rig, 1, cx);
+    make_prod(rig.w1, p4, t4, "web prod", cx);
+    assert!(lock_of(&dock, cx).is_some());
+    assert_eq!(lock_of(&dock2, cx), None);
+    assert!(move_tab(&rig, t4, cx), "the tab moved");
+    assert_eq!(
+        lock_of(&dock, cx),
+        None,
+        "the Production tab left this window"
+    );
+    assert_eq!(
+        lock_of(&dock2, cx).as_deref(),
+        Some("Another tab to this host (\"web prod\") is marked Production"),
+        "the Production tab arrived"
+    );
+}

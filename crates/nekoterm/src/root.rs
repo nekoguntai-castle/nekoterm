@@ -547,6 +547,16 @@ pub struct OpenFailure {
     pub newer_version: bool,
 }
 
+/// One SSH pane or docked browser of the window as the Files Prod locks read it
+/// (`Root::files_lock_tabs`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FilesLockTab {
+    pane: PaneId,
+    /// The tab's name as the strip shows it (empty for a docked browser).
+    tab: String,
+    host: files_toggle::HostKey,
+}
+
 enum Phase {
     Opening,
     Ready,
@@ -1446,6 +1456,10 @@ pub struct Root {
     profile_existed: bool,
     /// Tabs saved before an in-app update restart, taken from `Opened`.
     pending_restore: (Option<std::path::PathBuf>, crate::update::restore::Taken),
+    /// The window's tabs the Files Prod locks were last derived from (`files_lock_tabs`):
+    /// written only by `sync_files_prod_locks`, compared after every change of this window
+    /// (`observe_self`), so a tab closing, leaving, arriving, renamed or moved re-derives them.
+    files_lock_seen: Vec<FilesLockTab>,
     /// Cached saved layouts for the `+` new-tab menu and startup layout lookup.
     layouts: Vec<nekoterm_store::layouts::SavedLayout>,
     /// True once `open_initial` has run so debounced session saves never overwrite startup state
@@ -2015,6 +2029,7 @@ impl Root {
             temporary: false,
             profile_existed: false,
             pending_restore: (None, crate::update::restore::Taken::NoFile),
+            files_lock_seen: Vec::new(),
             layouts: Vec::new(),
             startup_restored: false,
             start_work: StartWork::Settled,
@@ -2091,6 +2106,14 @@ impl Root {
         ));
         root._subs
             .push(cx.observe_global::<crate::sync_auto::SyncAutoGlobal>(|_this, cx| cx.notify()));
+        // One place for every change of the window's tabs (close, leave, arrive, rename, a pane
+        // moved between tabs): each ends in a notify of the root, and the Files Prod locks are
+        // derived again when the tabs they depend on differ (audit 2 K8).
+        root._subs.push(cx.observe_self(|this, cx| {
+            if this.files_lock_tabs(cx) != this.files_lock_seen {
+                this.sync_files_prod_locks(cx);
+            }
+        }));
         root._sidebar_sub = Some(cx.subscribe_in(
             &sidebar,
             window,
@@ -12564,10 +12587,44 @@ impl Root {
         }
     }
 
+    /// The window's tabs as the Files Prod locks depend on them: each SSH pane (with its tab's
+    /// name as the strip shows it and its host) and each docked browser (with its host).
+    fn files_lock_tabs(&self, cx: &gpui::App) -> Vec<FilesLockTab> {
+        let mut out: Vec<FilesLockTab> = self
+            .ws
+            .panes()
+            .filter_map(|(id, ps)| match &ps.view {
+                Pane::Ssh(v) => Some(FilesLockTab {
+                    pane: id,
+                    tab: self.strip_name_of(id, ps),
+                    host: v.read(cx).host_key(),
+                }),
+                _ => None,
+            })
+            .chain(self.docks.iter().map(|d| FilesLockTab {
+                pane: d.id,
+                tab: String::new(),
+                host: d.host.clone(),
+            }))
+            .collect();
+        out.sort_by_key(|t| t.pane);
+        out
+    }
+
+    /// The name the tab strip shows for the tab holding `pane` (its name, else its label).
+    fn strip_name_of(&self, pane: PaneId, ps: &PaneState) -> String {
+        self.ws
+            .tab_index_of(pane)
+            .and_then(|i| self.ws.tabs.get(i))
+            .map(|t| t.title.clone())
+            .unwrap_or_else(|| ps.title.clone())
+    }
+
     /// Sync SFTP Prod-Lock onto every standalone and docked `FilesView` in this window.
     /// For docked views, Production status is the union of `Dock::state` and every open SSH pane
     /// sharing `Dock::host` (fail-safe).
     pub(super) fn sync_files_prod_locks(&mut self, cx: &mut Context<Self>) {
+        self.files_lock_seen = self.files_lock_tabs(cx);
         let lock_on = crate::prod_shield::sftp_lock_enabled(&self.settings);
         // The open SSH tabs per host, with their tab labels: a docked browser's lock follows
         // them and names the one that made it Production (`files::files_prod_lock`).
@@ -12585,10 +12642,12 @@ impl Root {
                 if let Some(f) = v.read(cx).files_view() {
                     locks.push((f, crate::files::files_prod_lock(lock_on, &env, &[])));
                 }
+                // Named as the tab strip shows its tab (the tab's name, else its label).
+                let tab = self.strip_name_of(id, ps);
                 by_host
                     .entry(v.read(cx).host_key())
                     .or_default()
-                    .push((ps.title.clone(), env));
+                    .push((tab, env));
             }
         }
         for d in &self.docks {

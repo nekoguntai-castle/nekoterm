@@ -769,7 +769,7 @@ impl Root {
 
     /// Give the tab `tab_id` the name `answer`. An empty answer, or one equal to the tab's
     /// automatic label (or a "…" cut of it), restores the automatic label (`name_to_store`).
-    fn set_tab_name(
+    pub(super) fn set_tab_name(
         &mut self,
         tab_id: u64,
         answer: &str,
