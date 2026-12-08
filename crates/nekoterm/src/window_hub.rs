@@ -2872,7 +2872,7 @@ fn notify_all_windows_excluding(excluding: Option<WindowId>, cx: &mut App) {
         }
         let _ = handle.update(cx, |view, window, cx| {
             if let Ok(root) = view.downcast::<Root>() {
-                root.update(cx, |r, cx| r.on_fleet_state_changed(window, cx));
+                root.update(cx, |r, cx| r.on_fleet_state_changed(excluding, window, cx));
             }
         });
     }
