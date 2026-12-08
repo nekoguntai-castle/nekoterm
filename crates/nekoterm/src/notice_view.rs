@@ -708,6 +708,7 @@ mod tests {
     #[test]
     fn a_long_pod_name_does_not_cut_off_the_shell_and_the_context_note() {
         let target = RestoreTarget::Kubernetes {
+            context: None,
             namespace: "production-payments".into(),
             pod: "checkout-service-7d9f8b6c5d-x2x9z-with-a-long-generated-suffix".into(),
             container: Some("app".into()),
@@ -721,6 +722,7 @@ mod tests {
     #[test]
     fn a_label_in_the_file_cannot_change_what_the_restored_notice_says() {
         let target = RestoreTarget::Docker {
+            context: None,
             name: "web".into(),
             shell: "/bin/sh".into(),
         };
@@ -734,6 +736,7 @@ mod tests {
         // A target that fails the validators is invalid (Close only); a good one is not.
         let bad = NoticeKind::restored_target(
             RestoreTarget::Docker {
+                context: None,
                 name: "--privileged".into(),
                 shell: "/bin/sh".into(),
             },
