@@ -605,7 +605,8 @@ impl Root {
         cx.notify();
     }
 
-    /// What the two sides show, as the user chose it (saved).
+    /// What the two sides show, as the user chose it (saved; the tests' way in).
+    #[cfg(all(test, not(windows)))]
     pub(super) fn set_sides(&mut self, sides: Sides, window: &mut Window, cx: &mut Context<Self>) {
         self.set_sides_inner(sides, true, window, cx);
     }
