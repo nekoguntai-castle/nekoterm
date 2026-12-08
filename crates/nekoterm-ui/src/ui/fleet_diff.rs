@@ -104,6 +104,63 @@ pub enum PaneOutcome {
     PrivateCleared,
     LeftBroadcast,
     Disconnected,
+    /// The round closed before this pane reported a start (or, for a superseded round, before a
+    /// running command finished). Final: nothing is waiting any more.
+    Unfinished {
+        why: UnfinishedReason,
+    },
+}
+
+/// Why a pane ended as [`PaneOutcome::Unfinished`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnfinishedReason {
+    /// Broadcast stopped before the pane reported a command start (no OSC 133 mark arrived, for
+    /// example a nested shell without shell integration).
+    BroadcastStopped,
+    /// A newer round opened first.
+    Superseded,
+}
+
+impl UnfinishedReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            UnfinishedReason::BroadcastStopped => {
+                "Broadcast stopped before this pane reported the command."
+            }
+            UnfinishedReason::Superseded => {
+                "A newer broadcast started before this pane reported the command."
+            }
+        }
+    }
+}
+
+/// Why a round stopped being `Open`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseReason {
+    BroadcastStopped,
+    Superseded,
+}
+
+impl From<CloseReason> for UnfinishedReason {
+    fn from(r: CloseReason) -> Self {
+        match r {
+            CloseReason::BroadcastStopped => UnfinishedReason::BroadcastStopped,
+            CloseReason::Superseded => UnfinishedReason::Superseded,
+        }
+    }
+}
+
+/// Lifecycle of one round. `Open`: accepts every mark. `Closing`: broadcast stopped, entries that
+/// never started are already `Unfinished`, but commands already `Running` may still finish
+/// (only `CommandFinished` is accepted). `Closed`: nothing is accepted and nothing is in progress.
+/// `Closing` ends when the last `Running` entry finishes or its pane ends or leaves; there is no
+/// timer, because a command that is really still running is not "unfinished". A newer round
+/// closes it at once (`Running` becomes `Unfinished { Superseded }`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoundPhase {
+    Open,
+    Closing(CloseReason),
+    Closed,
 }
 
 impl PaneOutcome {
@@ -170,7 +227,7 @@ pub struct FleetRound {
     pub scope: Scope,
     pub command_label: String,
     pub started_ms: u64,
-    pub frozen: bool,
+    pub phase: RoundPhase,
     pub baseline_override: Option<PaneId>,
     pub panes: Vec<PaneEntry>,
 }
@@ -182,6 +239,56 @@ impl FleetRound {
 
     pub fn pane_mut(&mut self, pane_id: PaneId) -> Option<&mut PaneEntry> {
         self.panes.iter_mut().find(|p| p.pane_id == pane_id)
+    }
+
+    /// Whether the round still takes new starts (broadcast is live and nothing closed it).
+    pub fn is_open(&self) -> bool {
+        self.phase == RoundPhase::Open
+    }
+
+    /// Whether `pane_id`'s entry may still change (`Open`, or `Closing` with a running command).
+    pub fn accepts_marks(&self) -> bool {
+        self.phase != RoundPhase::Closed
+    }
+
+    /// Move an `Open` (or `Closing`) round towards `Closed`: `Pending` entries become
+    /// `Unfinished`; with `Superseded` running entries do too. Returns whether anything changed.
+    fn close(&mut self, reason: CloseReason) -> bool {
+        let before = self.phase;
+        let why = UnfinishedReason::from(reason);
+        let mut changed = false;
+        for e in &mut self.panes {
+            let hit = match e.outcome {
+                PaneOutcome::Pending => true,
+                PaneOutcome::Running { .. } => reason == CloseReason::Superseded,
+                _ => false,
+            };
+            if hit {
+                e.outcome = PaneOutcome::Unfinished { why };
+                changed = true;
+            }
+        }
+        self.phase = if reason == CloseReason::Superseded {
+            RoundPhase::Closed
+        } else if before == RoundPhase::Open {
+            RoundPhase::Closing(reason)
+        } else {
+            before
+        };
+        self.settle();
+        changed || self.phase != before
+    }
+
+    /// `Closing` becomes `Closed` once no entry is `Running`.
+    fn settle(&mut self) {
+        if matches!(self.phase, RoundPhase::Closing(_))
+            && !self
+                .panes
+                .iter()
+                .any(|e| matches!(e.outcome, PaneOutcome::Running { .. }))
+        {
+            self.phase = RoundPhase::Closed;
+        }
     }
 }
 
@@ -221,6 +328,8 @@ pub struct RoundSummary {
     pub partial_count: usize,
     pub comparable_count: usize,
     pub in_progress_count: usize,
+    /// Entries that ended as [`PaneOutcome::Unfinished`] (round closed before they reported).
+    pub unfinished_count: usize,
     pub baseline_count: usize,
     pub outlier_count: usize,
     pub is_split: bool,
@@ -306,7 +415,7 @@ impl FleetDiffStore {
         panes: Vec<PaneInit>,
     ) -> u64 {
         for r in &mut self.rounds {
-            r.frozen = true;
+            r.close(CloseReason::Superseded);
         }
         self.next_round_id = self.next_round_id.saturating_add(1);
         let id = self.next_round_id;
@@ -355,7 +464,7 @@ impl FleetDiffStore {
             scope,
             command_label,
             started_ms,
-            frozen: false,
+            phase: RoundPhase::Open,
             baseline_override: None,
             panes: entries,
         });
@@ -366,12 +475,13 @@ impl FleetDiffStore {
         id
     }
 
-    /// Freeze the latest round (e.g., when broadcast stops and no further marks should attach).
+    /// Broadcast stopped: close the latest round. Entries that never started become
+    /// `Unfinished`; running commands may still finish (see [`RoundPhase`]).
     pub fn freeze_active(&mut self) {
         if let Some(last) = self.rounds.back_mut()
-            && !last.frozen
+            && last.is_open()
+            && last.close(CloseReason::BroadcastStopped)
         {
-            last.frozen = true;
             self.bump_revision();
         }
     }
@@ -407,7 +517,7 @@ impl FleetDiffStore {
     }
 
     /// Apply a shell-integration mark event from `pane_id` carrying `session_token` to the active
-    /// unfrozen round. Returns `true` if round state changed.
+    /// open round. Returns `true` if round state changed.
     pub fn apply_mark(
         &mut self,
         pane_id: PaneId,
@@ -417,15 +527,24 @@ impl FleetDiffStore {
         let Some(round) = self.rounds.back_mut() else {
             return false;
         };
-        if round.frozen {
-            return false;
-        }
+        let closing = match round.phase {
+            RoundPhase::Open => false,
+            RoundPhase::Closing(_) => true,
+            RoundPhase::Closed => return false,
+        };
         let source_pane = round.source_pane;
         let Some(entry) = round.panes.iter_mut().find(|p| p.pane_id == pane_id) else {
             return false;
         };
         // Reject events from stale or reconnected sessions.
         if entry.session_token != session_token {
+            return false;
+        }
+        // A closing round only lets commands that were already running report their end.
+        if closing
+            && !(matches!(event, FleetMarkEvent::CommandFinished { .. })
+                && matches!(entry.outcome, PaneOutcome::Running { .. }))
+        {
             return false;
         }
         // Terminal/redacted/left/disconnected outcomes are sticky within a round.
@@ -549,17 +668,18 @@ impl FleetDiffStore {
         }
 
         if changed {
+            round.settle();
             self.bump_revision();
         }
         changed
     }
 
-    /// Mark panes that left the broadcast while still waiting in the active unfrozen round.
+    /// Mark panes that left the broadcast while still waiting in the active open round.
     pub fn mark_panes_left(&mut self, pane_ids: &[PaneId]) -> bool {
         let Some(round) = self.rounds.back_mut() else {
             return false;
         };
-        if round.frozen {
+        if !round.accepts_marks() {
             return false;
         }
         let mut changed = false;
@@ -575,19 +695,20 @@ impl FleetDiffStore {
             }
         }
         if changed {
+            round.settle();
             self.bump_revision();
         }
         changed
     }
 
-    /// Mark a pane as disconnected in the active unfrozen round, and if `scrub_private` is true
+    /// Mark a pane as disconnected in the active open round, and if `scrub_private` is true
     /// (or the entry is flagged `is_private`), scrub all captured output, host tokens, and labels
-    /// across ALL rounds (including frozen history) to [`PaneOutcome::PrivateCleared`].
+    /// across ALL rounds (including closed history) to [`PaneOutcome::PrivateCleared`].
     pub fn handle_pane_ended(&mut self, pane_id: PaneId, scrub_private: bool) -> bool {
         let mut changed = false;
         let last_idx = self.rounds.len().saturating_sub(1);
         for (idx, round) in self.rounds.iter_mut().enumerate() {
-            let is_active = idx == last_idx && !round.frozen;
+            let is_active = idx == last_idx && round.accepts_marks();
             let mut scrubbed_source = false;
             for entry in &mut round.panes {
                 if entry.pane_id != pane_id {
@@ -624,6 +745,7 @@ impl FleetDiffStore {
                 round.command_label.clear();
                 changed = true;
             }
+            round.settle();
         }
         if changed {
             self.bump_revision();
@@ -631,16 +753,19 @@ impl FleetDiffStore {
         changed
     }
 
-    /// Whether `pane_id` still needs `fleet_capture_armed` for the active unfrozen round.
+    /// Whether `pane_id` still needs `fleet_capture_armed` for the active open round.
     pub fn pane_needs_capture(&self, pane_id: PaneId) -> bool {
         let Some(round) = self.rounds.back() else {
             return false;
         };
-        if round.frozen {
-            return false;
-        }
+        let closing = match round.phase {
+            RoundPhase::Open => false,
+            RoundPhase::Closing(_) => true,
+            RoundPhase::Closed => return false,
+        };
         round.panes.iter().any(|p| {
             p.pane_id == pane_id
+                && (!closing || matches!(p.outcome, PaneOutcome::Running { .. }))
                 && match p.mode {
                     CaptureMode::ExactSeq { .. } => matches!(
                         p.outcome,
@@ -718,7 +843,8 @@ fn seq_matches_start(mode: CaptureMode, outcome: &PaneOutcome, seq: u64) -> bool
                 PaneOutcome::RedactedHidden
                 | PaneOutcome::PrivateCleared
                 | PaneOutcome::LeftBroadcast
-                | PaneOutcome::Disconnected => false,
+                | PaneOutcome::Disconnected
+                | PaneOutcome::Unfinished { .. } => false,
             }
         }
     }
@@ -749,7 +875,8 @@ fn seq_matches_finish(mode: CaptureMode, outcome: &PaneOutcome, seq: u64) -> boo
                 PaneOutcome::RedactedHidden
                 | PaneOutcome::PrivateCleared
                 | PaneOutcome::LeftBroadcast
-                | PaneOutcome::Disconnected => false,
+                | PaneOutcome::Disconnected
+                | PaneOutcome::Unfinished { .. } => false,
             }
         }
     }
@@ -1402,6 +1529,7 @@ pub fn analyze_round(round: &FleetRound, opts: &NormOptions) -> RoundAnalysis {
     let mut completed_count = 0usize;
     let mut partial_count = 0usize;
     let mut in_progress_count = 0usize;
+    let mut unfinished_count = 0usize;
     let mut no_integration_count = 0usize;
     let mut redacted_count = 0usize;
     let mut private_cleared_count = 0usize;
@@ -1446,6 +1574,9 @@ pub fn analyze_round(round: &FleetRound, opts: &NormOptions) -> RoundAnalysis {
             }
             PaneOutcome::PrivateCleared => {
                 private_cleared_count += 1;
+            }
+            PaneOutcome::Unfinished { .. } => {
+                unfinished_count += 1;
             }
             PaneOutcome::LeftBroadcast | PaneOutcome::Disconnected => {}
         }
@@ -1547,7 +1678,8 @@ pub fn analyze_round(round: &FleetRound, opts: &NormOptions) -> RoundAnalysis {
             | PaneOutcome::RedactedHidden
             | PaneOutcome::PrivateCleared
             | PaneOutcome::LeftBroadcast
-            | PaneOutcome::Disconnected => PaneClusterKind::Other,
+            | PaneOutcome::Disconnected
+            | PaneOutcome::Unfinished { .. } => PaneClusterKind::Other,
         };
         classification.insert(entry.pane_id, kind);
     }
@@ -1557,7 +1689,7 @@ pub fn analyze_round(round: &FleetRound, opts: &NormOptions) -> RoundAnalysis {
     let no_integration_only =
         comparable_count == 0 && in_progress_count == 0 && no_integration_count > 0;
 
-    let badge_text = if in_progress_count > 0 {
+    let mut badge_text = if in_progress_count > 0 {
         let trackable = comparable_count + in_progress_count;
         format!("Fleet Diff · {comparable_count}/{trackable} done…")
     } else if comparable_count == 0 {
@@ -1567,6 +1699,8 @@ pub fn analyze_round(round: &FleetRound, opts: &NormOptions) -> RoundAnalysis {
             "Fleet Diff · redacted".to_string()
         } else if private_cleared_count > 0 {
             "Fleet Diff · private cleared".to_string()
+        } else if unfinished_count > 0 {
+            "Fleet Diff · not finished".to_string()
         } else {
             "Fleet Diff · no output".to_string()
         }
@@ -1590,6 +1724,10 @@ pub fn analyze_round(round: &FleetRound, opts: &NormOptions) -> RoundAnalysis {
         format!("Fleet Diff · {baseline_count}/{comparable_count} match · {outlier_count} {word}")
     };
 
+    if comparable_count > 0 && unfinished_count > 0 && in_progress_count == 0 {
+        badge_text.push_str(&format!(" · {unfinished_count} not finished"));
+    }
+
     RoundAnalysis {
         clusters,
         baseline_cluster,
@@ -1604,6 +1742,7 @@ pub fn analyze_round(round: &FleetRound, opts: &NormOptions) -> RoundAnalysis {
             partial_count,
             comparable_count,
             in_progress_count,
+            unfinished_count,
             baseline_count,
             outlier_count,
             is_split,
@@ -1942,6 +2081,164 @@ mod tests {
             has_integration: true,
             hidden_at_submit: false,
         }
+    }
+
+    fn started(seq: u64) -> FleetMarkEvent {
+        FleetMarkEvent::CommandStarted {
+            command_seq: seq,
+            command: Some("sleep 5".to_string()),
+            hidden: false,
+            timestamp_ms: 10,
+        }
+    }
+
+    fn finished(seq: u64) -> FleetMarkEvent {
+        FleetMarkEvent::CommandFinished {
+            command_seq: seq,
+            exit_code: Some(0),
+            duration_ms: Some(5),
+            output: Some("ok".to_string()),
+            truncated: false,
+            hidden: false,
+        }
+    }
+
+    fn open_three(store: &mut FleetDiffStore) -> (PaneId, PaneId, PaneId) {
+        let (a, b, c) = (PaneId::alloc(), PaneId::alloc(), PaneId::alloc());
+        store.open_round(
+            a,
+            Scope::Tab,
+            "sleep 5",
+            1,
+            vec![
+                mk_pane(a, "a", None, 1, 7),
+                mk_pane(b, "b", None, 1, 7),
+                mk_pane(c, "c", None, 1, 7),
+            ],
+        );
+        (a, b, c)
+    }
+
+    #[test]
+    fn freeze_resolves_pending_entries_to_unfinished() {
+        let mut store = FleetDiffStore::new();
+        let (a, b, c) = open_three(&mut store);
+        assert!(store.apply_mark(a, 7, started(1)));
+        assert!(store.apply_mark(a, 7, finished(1)));
+        // b and c never reported anything (nested shell without OSC 133, say).
+        store.freeze_active();
+        let round = store.latest_round().unwrap();
+        for id in [b, c] {
+            let o = &round.pane(id).unwrap().outcome;
+            assert!(!o.is_in_progress(), "{o:?}");
+        }
+        let sum = store.latest_summary_ref().unwrap();
+        assert_eq!(sum.in_progress_count, 0);
+        assert!(!sum.badge_text.contains("done…"), "{}", sum.badge_text);
+    }
+
+    #[test]
+    fn running_entry_finishes_after_broadcast_stop() {
+        let mut store = FleetDiffStore::new();
+        let (a, b, _c) = open_three(&mut store);
+        assert!(store.apply_mark(a, 7, started(1)));
+        assert!(store.apply_mark(b, 7, started(1)));
+        store.freeze_active();
+        assert!(store.apply_mark(a, 7, finished(1)));
+        assert!(matches!(
+            store.latest_round().unwrap().pane(a).unwrap().outcome,
+            PaneOutcome::Completed { .. }
+        ));
+        assert!(!store.apply_mark(b, 99, finished(1)));
+        assert!(store.apply_mark(b, 7, finished(1)));
+        let sum = store.latest_summary_ref().unwrap();
+        assert_eq!(sum.in_progress_count, 0);
+        assert!(!sum.badge_text.contains("done…"), "{}", sum.badge_text);
+    }
+
+    #[test]
+    fn closing_phases_and_reasons() {
+        let mut store = FleetDiffStore::new();
+        let (a, b, c) = open_three(&mut store);
+        assert_eq!(store.latest_round().unwrap().phase, RoundPhase::Open);
+        assert!(store.apply_mark(a, 7, started(1)));
+        assert!(store.apply_mark(b, 7, started(1)));
+        store.freeze_active();
+        let round = store.latest_round().unwrap();
+        assert_eq!(
+            round.phase,
+            RoundPhase::Closing(CloseReason::BroadcastStopped)
+        );
+        assert_eq!(
+            round.pane(c).unwrap().outcome,
+            PaneOutcome::Unfinished {
+                why: UnfinishedReason::BroadcastStopped
+            }
+        );
+        // Running entries still count as in progress, and a start is refused while closing.
+        assert_eq!(store.latest_summary_ref().unwrap().in_progress_count, 2);
+        assert!(!store.apply_mark(c, 7, started(1)));
+        assert!(store.pane_needs_capture(a));
+        assert!(!store.pane_needs_capture(c));
+        assert!(store.apply_mark(a, 7, finished(1)));
+        assert_eq!(
+            store.latest_round().unwrap().phase,
+            RoundPhase::Closing(CloseReason::BroadcastStopped)
+        );
+        assert!(store.apply_mark(b, 7, finished(1)));
+        let round = store.latest_round().unwrap();
+        assert_eq!(round.phase, RoundPhase::Closed);
+        assert!(!store.pane_needs_capture(b));
+        assert!(!store.apply_mark(b, 7, finished(1)));
+        let sum = store.latest_summary_ref().unwrap();
+        assert_eq!(sum.unfinished_count, 1);
+        assert!(
+            sum.badge_text.ends_with("1 not finished"),
+            "{}",
+            sum.badge_text
+        );
+    }
+
+    #[test]
+    fn new_round_supersedes_running_entries_of_the_old_one() {
+        let mut store = FleetDiffStore::new();
+        let (a, b, _c) = open_three(&mut store);
+        assert!(store.apply_mark(a, 7, started(1)));
+        let first = store.latest_round().unwrap().id;
+        store.open_round(a, Scope::Tab, "ls", 2, vec![mk_pane(a, "a", None, 2, 7)]);
+        let old = store.round_by_id(first).unwrap();
+        assert_eq!(old.phase, RoundPhase::Closed);
+        let why = PaneOutcome::Unfinished {
+            why: UnfinishedReason::Superseded,
+        };
+        assert_eq!(old.pane(a).unwrap().outcome, why);
+        assert_eq!(old.pane(b).unwrap().outcome, why);
+        let sum = analyze_round(old, &NormOptions::default()).summary;
+        assert_eq!(sum.in_progress_count, 0);
+        assert_eq!(sum.unfinished_count, 3);
+        assert_eq!(sum.badge_text, "Fleet Diff · not finished");
+    }
+
+    #[test]
+    fn closing_round_still_resolves_on_disconnect_and_scrubs_private() {
+        let mut store = FleetDiffStore::new();
+        let (a, b, _c) = open_three(&mut store);
+        assert!(store.apply_mark(a, 7, started(1)));
+        assert!(store.apply_mark(b, 7, started(1)));
+        store.freeze_active();
+        assert!(store.handle_pane_ended(a, false));
+        assert_eq!(
+            store.latest_round().unwrap().pane(a).unwrap().outcome,
+            PaneOutcome::Disconnected
+        );
+        assert_eq!(
+            store.latest_round().unwrap().phase,
+            RoundPhase::Closing(CloseReason::BroadcastStopped)
+        );
+        assert!(store.handle_pane_ended(b, true));
+        let round = store.latest_round().unwrap();
+        assert_eq!(round.pane(b).unwrap().outcome, PaneOutcome::PrivateCleared);
+        assert_eq!(round.phase, RoundPhase::Closed);
     }
 
     #[test]

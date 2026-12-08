@@ -6045,8 +6045,13 @@ mod fleet_diff_plumbing_tests {
         );
         assert!(changed);
         let round = rt.fleet_diff.latest_round().unwrap();
-        assert!(round.frozen);
-        assert_eq!(round.pane(p_stay).unwrap().outcome, PaneOutcome::Pending);
+        assert!(!round.is_open());
+        assert_eq!(
+            round.pane(p_stay).unwrap().outcome,
+            PaneOutcome::Unfinished {
+                why: crate::ui::fleet_diff::UnfinishedReason::BroadcastStopped
+            }
+        );
         assert_eq!(
             round.pane(p_obs).unwrap().outcome,
             PaneOutcome::LeftBroadcast

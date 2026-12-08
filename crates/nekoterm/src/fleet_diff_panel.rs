@@ -546,6 +546,9 @@ impl FleetDiffPanel {
                     row = row.child(badge(format!("exit {code}"), bg, fg));
                 }
             }
+            PaneOutcome::Unfinished { .. } => {
+                row = row.child(badge("not finished", p.text_dim, text_on(p.text_dim)));
+            }
             PaneOutcome::Pending | PaneOutcome::Running { .. } => {
                 row = row.child(badge("…", p.warn, text_on(p.warn)));
             }
@@ -738,11 +741,18 @@ impl FleetDiffPanel {
                         .child("This session disconnected before finishing the command."),
                 );
             }
+            PaneOutcome::Unfinished { why } => {
+                body = body.child(div().text_color(hsla(p.text_dim)).child(why.label()));
+            }
             PaneOutcome::Pending | PaneOutcome::Running { .. } => {
                 body = body.child(
                     div()
                         .text_color(hsla(p.text_dim))
-                        .child("Waiting for command to finish…"),
+                        .child(if round.is_open() {
+                            "Waiting for command to finish…"
+                        } else {
+                            "Broadcast stopped; this command is still running."
+                        }),
                 );
             }
             PaneOutcome::PartialIntegration { exit_code } => {
