@@ -12,7 +12,7 @@ use crate::ui::display::tab_title_text;
 use crate::ui::tmux_rows;
 use crate::ui::widgets::{ButtonKind, button};
 use futures::StreamExt as _;
-use nekoterm_core::tmux_cc::{TmuxPaneId, TmuxSplitAxis, TmuxWindowId};
+use nekoterm_core::tmux_cc::{TmuxPaneId, TmuxSessionId, TmuxSplitAxis, TmuxWindowId};
 use nekoterm_store::Color;
 
 /// The command typed into a local or SSH terminal to start tmux in control mode. `-A` attaches to
@@ -171,11 +171,14 @@ pub(super) struct TmuxGatewayState {
     /// Original sanitized label of the gateway pane before renaming to `"tmux gateway · <host>"`.
     pub host_label: String,
     pub controller: TmuxController,
-    /// The session's palette entry (`ui::tmux_rows`), fixed when the gateway is first seen so a
-    /// rename or a late session name never changes the colour.
+    /// The session's palette entry (`ui::tmux_rows`). A fallback until the session's name is
+    /// known; then derived from host and name and fixed for that session. It is settled again
+    /// when the gateway switches to another session (`color_session`); a rename never changes it.
     pub color_index: usize,
-    /// `color_index` is final (derived from host and session name; `tmux_rows::settle_color`).
+    /// `color_index` is final for `color_session` (`tmux_rows::settle_color`).
     pub color_fixed: bool,
+    /// The session `color_index` was settled for (`None` until tmux has named one).
+    pub color_session: Option<TmuxSessionId>,
     /// Order the gateways reached Attached in (0 until then): when several share a tab, the first attached owns its entry.
     pub attach_seq: u64,
     _cmd_task: Option<Task<()>>,
@@ -748,7 +751,8 @@ impl Root {
         }
     }
 
-    /// Fix the session's colour the first time its name is known (`tmux_rows::settle_color`).
+    /// Fix the session's colour the first time its name is known (`tmux_rows::settle_color`), and
+    /// settle it again when the gateway has switched to another session.
     pub(super) fn settle_tmux_color(&mut self, gateway_id: PaneId) {
         let gateway_tab = self
             .ws
@@ -756,12 +760,15 @@ impl Root {
             .map_or(0, |i| self.ws.tabs[i].id);
         if let Some(gw) = self.tmux_gateways.get_mut(&gateway_id) {
             let name = gw.controller.session_name();
-            (gw.color_index, gw.color_fixed) = tmux_rows::settle_color(
-                &gw.host_label,
-                name.as_deref(),
-                gateway_tab,
-                Some((gw.color_index, gw.color_fixed)),
-            );
+            let session = gw.controller.session_id();
+            let switched =
+                session.is_some() && gw.color_session.is_some() && gw.color_session != session;
+            let current = (!switched).then_some((gw.color_index, gw.color_fixed));
+            (gw.color_index, gw.color_fixed) =
+                tmux_rows::settle_color(&gw.host_label, name.as_deref(), gateway_tab, current);
+            if session.is_some() {
+                gw.color_session = session;
+            }
         }
     }
 
@@ -852,6 +859,7 @@ impl Root {
                 controller,
                 color_index,
                 color_fixed,
+                color_session: None,
                 attach_seq,
                 _cmd_task: Some(cmd_task),
                 _resize_task: None,

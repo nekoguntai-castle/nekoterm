@@ -994,6 +994,11 @@ impl TmuxController {
         self.client.state().active_window.or(self.listed_active)
     }
 
+    /// The id of the attached session, once tmux has said it.
+    pub fn session_id(&self) -> Option<TmuxSessionId> {
+        self.client.state().session.as_ref().map(|(id, _)| *id)
+    }
+
     /// The attached session's name (as shown), once tmux has said it.
     pub fn session_name(&self) -> Option<String> {
         self.client

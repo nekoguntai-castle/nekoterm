@@ -790,3 +790,37 @@ fn control_ending_and_detaching_land_on_the_gateway_tab(cx: &mut TestAppContext)
         assert_eq!(active_id(r), g3.tab_id);
     });
 }
+
+fn color_of(r: &Root, gateway_tab: u64) -> usize {
+    r.tmux_sessions(&[])
+        .iter()
+        .find(|s| s.gateway_tab == gateway_tab)
+        .map(|s| s.color_index)
+        .expect("session")
+}
+
+#[gpui::test]
+fn the_colour_follows_the_session_when_the_gateway_switches_session(cx: &mut TestAppContext) {
+    let (root, cx) = test_root(cx);
+    root.update_in(cx, |r, window, cx| {
+        let g = add_gateway_tab(r, "g", window, cx);
+        attach(r, &g, window, cx);
+        let host = r.tmux_gateways[&g.id].host_label.clone();
+        let own = |name: &str| tmux_rows::settle_color(&host, Some(name), g.tab_id, None).0;
+        assert_eq!(color_of(r, g.tab_id), own("work"));
+        // A second name that hashes to another colour (some pairs collide in a small palette).
+        let build = ["build", "ops", "dev", "logs", "db", "web", "ci", "mail"]
+            .into_iter()
+            .find(|n| own(n) != own("work"))
+            .expect("a differing name");
+        feed(r, &g, &format!("%session-changed $1 {build}\n"), window, cx);
+        assert_eq!(
+            color_of(r, g.tab_id),
+            own(build),
+            "the colour is the new session's"
+        );
+        // A rename of the same session keeps it.
+        feed(r, &g, "%session-renamed $1 other\n", window, cx);
+        assert_eq!(color_of(r, g.tab_id), own(build));
+    });
+}
