@@ -1188,6 +1188,8 @@ pub struct Root {
     fleet_diff_height: f32,
     /// Active `tmux -CC` gateways keyed by the gateway pane's `PaneId`.
     tmux_gateways: HashMap<PaneId, tmux::TmuxGatewayState>,
+    /// What "Open tmux session as tabs" did per pane (starting, declined).
+    tmux_entry: tmux::TmuxEntryTracker,
     /// Native virtual panes mirrored from `tmux -CC` windows, keyed by local `PaneId`.
     tmux_virtual_panes: HashMap<PaneId, tmux::TmuxVirtualPane>,
     /// Native virtual tab ids mirrored from `tmux -CC` windows -> `(gateway_pane_id, tmux_window_id)`.
@@ -1853,6 +1855,7 @@ impl Root {
             fleet_diff_visible: false,
             fleet_diff_height: crate::fleet_diff_panel::DEFAULT_HEIGHT,
             tmux_gateways: HashMap::new(),
+            tmux_entry: tmux::TmuxEntryTracker::default(),
             tmux_virtual_panes: HashMap::new(),
             tmux_virtual_tabs: HashMap::new(),
             panel: Default::default(),
@@ -7616,6 +7619,7 @@ impl Root {
         let Some((state, fate)) = self.ws.close_pane(id) else {
             return;
         };
+        self.tmux_entry.forget(id);
         self.tmux_virtual_panes.remove(&id);
         if let TabFate::Removed { tab_id, .. } = fate {
             self.tmux_virtual_tabs.remove(&tab_id);

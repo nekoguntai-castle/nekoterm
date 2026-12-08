@@ -5399,6 +5399,7 @@ mod gpui_tests {
     fn tmux_entry_rig(
         cx: &mut TestAppContext,
         mode: crate::tmux_ui::TmuxCcMode,
+        runs: usize,
     ) -> (Vec<u8>, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
         use crate::session::{EventSource, Session, SessionEvent};
         use std::sync::{
@@ -5440,7 +5441,9 @@ mod gpui_tests {
                 cx,
             );
             root.set_tmux_mode_for_test(mode, cx);
-            root.run_action_for_test(Action::OpenTmuxSession, window, cx);
+            for _ in 0..runs {
+                root.run_action_for_test(Action::OpenTmuxSession, window, cx);
+            }
         });
         cx.run_until_parked();
         let sent = written.lock().unwrap().clone();
@@ -5449,7 +5452,7 @@ mod gpui_tests {
 
     #[gpui::test]
     fn open_tmux_session_types_the_command_into_a_supported_pane(cx: &mut TestAppContext) {
-        let (sent, _) = tmux_entry_rig(cx, crate::tmux_ui::TmuxCcMode::Ask);
+        let (sent, _) = tmux_entry_rig(cx, crate::tmux_ui::TmuxCcMode::Ask, 1);
         let text = String::from_utf8_lossy(&sent).to_string();
         assert!(
             text.contains("tmux -CC new-session -A -s main"),
@@ -5462,8 +5465,19 @@ mod gpui_tests {
     }
 
     #[gpui::test]
+    fn a_second_open_while_tmux_is_starting_types_nothing_more(cx: &mut TestAppContext) {
+        let (sent, _) = tmux_entry_rig(cx, crate::tmux_ui::TmuxCcMode::Ask, 2);
+        let text = String::from_utf8_lossy(&sent).to_string();
+        assert_eq!(
+            text.matches("tmux -CC new-session").count(),
+            1,
+            "typed once, not twice: {text:?}"
+        );
+    }
+
+    #[gpui::test]
     fn open_tmux_session_writes_nothing_when_the_mode_is_off(cx: &mut TestAppContext) {
-        let (sent, _) = tmux_entry_rig(cx, crate::tmux_ui::TmuxCcMode::Off);
+        let (sent, _) = tmux_entry_rig(cx, crate::tmux_ui::TmuxCcMode::Off, 1);
         assert!(sent.is_empty(), "nothing may be typed: {sent:?}");
     }
 
