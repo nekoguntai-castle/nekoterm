@@ -68,11 +68,222 @@ pub enum AiPanelEvent {
     Toast(ToastLevel, String),
 }
 
+/// Which provider, endpoint and model a turn was sent to. Turns are only sent again to the
+/// same fingerprint (owner decision: after a change, earlier turns stay on screen but are not
+/// sent to the new provider). Holds no key material; `Debug` and the label leave out the
+/// endpoint, which may carry a token in its query.
+#[derive(Clone, PartialEq, Eq)]
+struct ProviderFingerprint {
+    provider: AiProvider,
+    endpoint: String,
+    model: String,
+}
+
+/// The endpoint as the validator normalises it (scheme case, trailing slash), so `/v1` and `/v1/`
+/// are one provider. An invalid URL is compared as trimmed text (sending refuses it anyway).
+fn normalized_endpoint(raw: &str) -> String {
+    validate_endpoint_url(raw)
+        .map(|v| v.base_url)
+        .unwrap_or_else(|_| raw.trim().to_string())
+}
+
+impl ProviderFingerprint {
+    fn new(provider: AiProvider, endpoint: &str, model: &str) -> Self {
+        Self {
+            provider,
+            endpoint: normalized_endpoint(endpoint),
+            model: model.trim().to_string(),
+        }
+    }
+
+    /// Short text for the transcript: provider and model only.
+    fn label(&self) -> String {
+        if self.model.is_empty() {
+            self.provider.label().to_string()
+        } else {
+            format!(
+                "{} / {}",
+                self.provider.label(),
+                display_text(&self.model, 30)
+            )
+        }
+    }
+}
+
+impl std::fmt::Debug for ProviderFingerprint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ProviderFingerprint({}, {})",
+            self.provider.as_str(),
+            self.model
+        )
+    }
+}
+
+/// The separator line shown where the provider changes.
+fn provider_change_notice(prev: &ProviderFingerprint, next: &ProviderFingerprint) -> String {
+    format!(
+        "Earlier messages were with {}; they are not sent to {}",
+        prev.label(),
+        next.label()
+    )
+}
+
+/// The user's wish to attach terminal context, kept apart from the private-pane block so that
+/// visiting a Private tab does not clear the choice.
+#[derive(Clone, Copy, Debug, Default)]
+struct AttachChoice {
+    wanted: bool,
+    pane_private: bool,
+}
+
+impl AttachChoice {
+    fn set_private(&mut self, private: bool) {
+        self.pane_private = private;
+    }
+
+    fn toggle(&mut self) {
+        if !self.pane_private {
+            self.wanted = !self.wanted;
+        }
+    }
+
+    /// What is in force now: wanted and the active pane is not private.
+    fn effective(&self) -> bool {
+        self.wanted && !self.pane_private
+    }
+}
+
+/// Send-time decision: the choice, the pane state Root reports now, and a hidden-input prompt.
+fn should_attach(wanted: bool, ctx_private: bool, input_hidden: bool) -> bool {
+    wanted && !ctx_private && !input_hidden
+}
+
 #[derive(Clone, Debug)]
 struct UiChatMessage {
     role: &'static str,
+    /// What the transcript shows (may carry a UI suffix; never sent).
     text: String,
+    /// The user's own words (user turns) or the reply (assistant turns): the source of the wire text.
+    user_text: String,
+    /// Whether terminal context was attached when the turn was sent. The screen text itself is
+    /// not kept: later requests only carry a marker.
+    had_context: bool,
+    fingerprint: ProviderFingerprint,
     commands: Vec<SuggestedCommand>,
+}
+
+impl UiChatMessage {
+    fn user(user_text: String, had_context: bool, fingerprint: ProviderFingerprint) -> Self {
+        let text = if had_context {
+            format!("{user_text} (with terminal context)")
+        } else {
+            user_text.clone()
+        };
+        Self {
+            role: "user",
+            text,
+            user_text,
+            had_context,
+            fingerprint,
+            commands: Vec::new(),
+        }
+    }
+
+    fn assistant(
+        reply: String,
+        commands: Vec<SuggestedCommand>,
+        fingerprint: ProviderFingerprint,
+    ) -> Self {
+        Self {
+            role: "assistant",
+            text: reply.clone(),
+            user_text: reply,
+            had_context: false,
+            fingerprint,
+            commands,
+        }
+    }
+}
+
+const SYSTEM_PROMPT: &str = "You are a concise terminal assistant inside NekoTerm. Put runnable shell commands in fenced ```sh or ```bash code blocks. Never ask for passwords or secrets.";
+const CONTEXT_OMITTED_MARKER: &str = "[terminal context omitted]";
+
+/// Wire text of one user turn. The current turn carries its context in full; an earlier turn
+/// carries only a short marker instead of the old screen text (bounded size, and old screen
+/// content is not repeated to the provider on every later request). The UI suffix is never used.
+fn wire_user_text(user_text: &str, context: Option<&str>, had_context: bool) -> String {
+    match (context, had_context) {
+        (Some(c), _) => format!(
+            "{user_text}
+
+[Terminal context]
+```
+{c}
+```"
+        ),
+        (None, true) => format!(
+            "{user_text}
+
+{CONTEXT_OMITTED_MARKER}"
+        ),
+        (None, false) => user_text.to_string(),
+    }
+}
+
+/// The messages for one request: the system prompt, the earlier turns that were sent to this
+/// same provider/endpoint/model, then the new user turn.
+fn build_wire_messages(
+    history: &[UiChatMessage],
+    current: &ProviderFingerprint,
+    user_text: &str,
+    context: Option<&str>,
+) -> Vec<ChatMessage> {
+    let mut out = vec![ChatMessage::system(SYSTEM_PROMPT)];
+    for m in history.iter().filter(|m| &m.fingerprint == current) {
+        if m.role == "user" {
+            out.push(ChatMessage::user(wire_user_text(
+                &m.user_text,
+                None,
+                m.had_context,
+            )));
+        } else {
+            out.push(ChatMessage::assistant(m.user_text.clone()));
+        }
+    }
+    out.push(ChatMessage::user(wire_user_text(
+        user_text,
+        context,
+        context.is_some(),
+    )));
+    out
+}
+
+/// Everything `execute_send` needs to start a turn: the request messages and the turn to show
+/// (stamped with the fingerprint it is sent to).
+fn begin_turn(
+    history: &[UiChatMessage],
+    fingerprint: &ProviderFingerprint,
+    user_text: &str,
+    context: Option<&str>,
+) -> (Vec<ChatMessage>, UiChatMessage) {
+    let wire = build_wire_messages(history, fingerprint, user_text, context);
+    let turn = UiChatMessage::user(
+        user_text.to_string(),
+        context.is_some(),
+        fingerprint.clone(),
+    );
+    (wire, turn)
+}
+
+/// Commit an answered turn: the reply is stamped with the fingerprint of the turn it answers,
+/// not with whatever the settings say when the reply arrives.
+fn commit_turn(messages: &mut Vec<UiChatMessage>, turn: UiChatMessage, reply: String) {
+    let fingerprint = turn.fingerprint.clone();
+    messages.push(turn);
+    let commands = extract_suggested_commands(&reply);
+    messages.push(UiChatMessage::assistant(reply, commands, fingerprint));
 }
 
 #[derive(Clone, Debug)]
@@ -87,8 +298,7 @@ pub struct AiPanel {
     mcp_args: Entity<TextField>,
     messages: Vec<UiChatMessage>,
     pending_user: Option<PendingTurn>,
-    attach_context: bool,
-    pane_is_private: bool,
+    attach: AttachChoice,
     in_flight: Option<(u64, Arc<AtomicBool>)>,
     next_req_id: u64,
     error: Option<String>,
@@ -166,8 +376,7 @@ impl AiPanel {
             mcp_args,
             messages: Vec::new(),
             pending_user: None,
-            attach_context: false,
-            pane_is_private: false,
+            attach: AttachChoice::default(),
             in_flight: None,
             next_req_id: 1,
             error: None,
@@ -207,15 +416,20 @@ impl AiPanel {
         }
     }
 
+    /// Display hint only (disables the checkbox); it never changes the user's choice. The send
+    /// path re-checks the private state that Root reports at that moment.
     pub fn set_pane_private(&mut self, is_private: bool) {
-        self.pane_is_private = is_private;
-        if is_private {
-            self.attach_context = false;
-        }
+        self.attach.set_private(is_private);
+    }
+
+    /// The user's choice (checkbox), whatever the active pane is. Privacy is decided by the live
+    /// state at send time, not by this.
+    pub fn attach_wanted(&self) -> bool {
+        self.attach.wanted
     }
 
     pub fn wants_context(&self) -> bool {
-        self.attach_context && !self.pane_is_private
+        self.attach.effective()
     }
 
     fn request_send(&mut self, cx: &mut Context<Self>) {
@@ -265,7 +479,7 @@ impl AiPanel {
         }
 
         // Enforce Private-tab and hidden-input blocks unconditionally at send time.
-        let attached = if !ctx.is_private && !ctx.input_hidden && self.attach_context {
+        let attached = if should_attach(self.attach.wanted, ctx.is_private, ctx.input_hidden) {
             ctx.context_text
                 .map(|t| truncate_utf8(&t, MAX_CONTEXT_BYTES))
                 .filter(|t| !t.trim().is_empty())
@@ -273,37 +487,18 @@ impl AiPanel {
             None
         };
 
-        let wire_user = match attached {
-            Some(ref c) => format!("{user_text}\n\n[Terminal context]\n```\n{c}\n```"),
-            None => user_text.clone(),
-        };
-
-        let display_user_text = if attached.is_some() {
-            format!("{user_text} (with terminal context)")
-        } else {
-            user_text.clone()
-        };
-
-        let mut wire_messages = vec![ChatMessage::system(
-            "You are a concise terminal assistant inside NekoTerm. Put runnable shell commands in fenced ```sh or ```bash code blocks. Never ask for passwords or secrets.",
-        )];
-        for m in &self.messages {
-            if m.role == "user" {
-                wire_messages.push(ChatMessage::user(m.text.clone()));
-            } else {
-                wire_messages.push(ChatMessage::assistant(m.text.clone()));
-            }
-        }
-        wire_messages.push(ChatMessage::user(wire_user));
+        let fingerprint = ProviderFingerprint::new(provider, &endpoint, &model);
+        let (wire_messages, ui_message) = begin_turn(
+            &self.messages,
+            &fingerprint,
+            &user_text,
+            attached.as_deref(),
+        );
 
         self.error = None;
         self.prompt.update(cx, |f, cx| f.clear(cx));
         self.pending_user = Some(PendingTurn {
-            ui_message: UiChatMessage {
-                role: "user",
-                text: display_user_text,
-                commands: Vec::new(),
-            },
+            ui_message,
             restore_prompt: user_text,
         });
 
@@ -410,14 +605,8 @@ impl AiPanel {
         match res {
             Ok(reply) => {
                 if let Some(pending) = self.pending_user.take() {
-                    self.messages.push(pending.ui_message);
+                    commit_turn(&mut self.messages, pending.ui_message, reply);
                 }
-                let commands = extract_suggested_commands(&reply);
-                self.messages.push(UiChatMessage {
-                    role: "assistant",
-                    text: reply,
-                    commands,
-                });
                 trim_chat_history(&mut self.messages, MAX_CHAT_HISTORY);
                 self.error = None;
             }
@@ -794,7 +983,8 @@ impl Render for AiPanel {
         self.mcp_args.update(cx, |f, _| f.set_palette(p));
 
         let settings = crate::app::settings(cx);
-        let (provider, _endpoint, model, _) = read_ai_settings(&settings);
+        let (provider, endpoint, model, _) = read_ai_settings(&settings);
+        let current_fp = ProviderFingerprint::new(provider, &endpoint, &model);
         let enabled_servers: Vec<McpServerConfig> = load_servers(&settings)
             .into_iter()
             .filter(|s| s.may_spawn())
@@ -907,12 +1097,25 @@ impl Render for AiPanel {
             ));
         }
 
+        let separator = |text: String| {
+            div()
+                .text_size(px(11.0))
+                .text_color(hsla(p.text_dim))
+                .child(sanitize_chat_text(&text))
+        };
+        let mut prev_fp: Option<&ProviderFingerprint> = None;
         for (mi, msg) in self
             .messages
             .iter()
             .chain(self.pending_user.as_ref().map(|p| &p.ui_message))
             .enumerate()
         {
+            if let Some(prev) = prev_fp
+                && prev != &msg.fingerprint
+            {
+                history = history.child(separator(provider_change_notice(prev, &msg.fingerprint)));
+            }
+            prev_fp = Some(&msg.fingerprint);
             let is_user = msg.role == "user";
             let mut card = div()
                 .flex()
@@ -990,6 +1193,12 @@ impl Render for AiPanel {
                 );
             }
             history = history.child(card);
+        }
+        if provider != AiProvider::Disabled
+            && let Some(prev) = prev_fp
+            && prev != &current_fp
+        {
+            history = history.child(separator(provider_change_notice(prev, &current_fp)));
         }
 
         // MCP tools strip inside the panel (bounded height & scrollable so tools never crush chat history).
@@ -1144,7 +1353,7 @@ impl Render for AiPanel {
             );
         }
 
-        let ctx_label = if self.pane_is_private {
+        let ctx_label = if self.attach.pane_private {
             "Attach terminal context (disabled in Private tabs)"
         } else {
             "Attach last command / visible context"
@@ -1162,11 +1371,11 @@ impl Render for AiPanel {
                 "ai-attach-context",
                 ctx_label,
                 self.wants_context(),
-                !self.pane_is_private,
+                !self.attach.pane_private,
                 &p,
                 cx.listener(|this, _e, _w, cx| {
-                    if !this.pane_is_private {
-                        this.attach_context = !this.attach_context;
+                    if !this.attach.pane_private {
+                        this.attach.toggle();
                         cx.notify();
                     }
                 }),
@@ -1227,6 +1436,129 @@ impl Render for AiPanel {
 mod tests {
     use super::*;
 
+    pub(super) fn test_msg(role: &'static str, text: impl Into<String>) -> UiChatMessage {
+        let text: String = text.into();
+        let f = ProviderFingerprint::new(AiProvider::OpenAiCompat, "https://e.example", "m");
+        if role == "user" {
+            UiChatMessage::user(text, false, f)
+        } else {
+            UiChatMessage::assistant(text, Vec::new(), f)
+        }
+    }
+
+    fn fp(provider: AiProvider, endpoint: &str, model: &str) -> ProviderFingerprint {
+        ProviderFingerprint::new(provider, endpoint, model)
+    }
+
+    fn wire_text(m: &ChatMessage) -> String {
+        format!("{m:?}")
+    }
+
+    #[test]
+    fn ai_panel_does_not_resend_history_after_endpoint_change() {
+        let old = fp(AiProvider::OpenAiCompat, "https://old.example/v1", "m1");
+        let new = fp(AiProvider::OpenAiCompat, "https://new.example/v1", "m1");
+        let history = vec![
+            UiChatMessage::user("secret question".into(), false, old.clone()),
+            UiChatMessage::assistant("old answer".into(), Vec::new(), old.clone()),
+        ];
+        let to_new = build_wire_messages(&history, &new, "next", None);
+        let dump: String = to_new.iter().map(wire_text).collect();
+        assert!(
+            !dump.contains("secret question") && !dump.contains("old answer"),
+            "{dump}"
+        );
+        assert_eq!(to_new.len(), 2, "system prompt and the new turn only");
+        // Same fingerprint still sends the history.
+        let to_old = build_wire_messages(&history, &old, "next", None);
+        assert_eq!(to_old.len(), 4);
+        // A model or provider change counts too.
+        assert_ne!(
+            old,
+            fp(AiProvider::OpenAiCompat, "https://old.example/v1", "m2")
+        );
+        assert_ne!(
+            old,
+            fp(AiProvider::Anthropic, "https://old.example/v1", "m1")
+        );
+        // Separator text names provider/model, not the endpoint.
+        let note = provider_change_notice(&old, &new);
+        assert!(note.starts_with("Earlier messages were with "));
+        assert!(!note.contains("example"));
+    }
+
+    #[test]
+    fn ai_panel_history_does_not_send_display_suffix() {
+        let f = fp(AiProvider::Anthropic, "https://api.example", "m");
+        let (first_wire, turn) = begin_turn(&[], &f, "why", Some("SCREEN-TEXT"));
+        assert!(wire_text(&first_wire[1]).contains("SCREEN-TEXT"));
+        assert!(turn.text.contains("(with terminal context)"));
+        assert!(turn.had_context);
+        let mut history = Vec::new();
+        commit_turn(&mut history, turn, "because".into());
+        let (wire, _) = begin_turn(&history, &f, "again", Some("NEW-SCREEN"));
+        let dump: String = wire.iter().map(wire_text).collect();
+        assert!(!dump.contains("(with terminal context)"), "{dump}");
+        assert!(
+            !dump.contains("SCREEN-TEXT"),
+            "old context is replaced by a marker: {dump}"
+        );
+        assert!(dump.contains(CONTEXT_OMITTED_MARKER));
+        assert!(
+            dump.contains("NEW-SCREEN"),
+            "the current turn keeps its context"
+        );
+    }
+
+    #[test]
+    fn ai_panel_fingerprint_ignores_trailing_slash_and_scheme_case() {
+        let a = fp(AiProvider::OpenAiCompat, "https://api.example/v1", "m");
+        assert_eq!(
+            a,
+            fp(AiProvider::OpenAiCompat, " https://api.example/v1/ ", " m ")
+        );
+        assert_eq!(
+            a,
+            fp(AiProvider::OpenAiCompat, "HTTPS://api.example/v1", "m")
+        );
+        assert_ne!(
+            a,
+            fp(AiProvider::OpenAiCompat, "https://api.example/v2", "m")
+        );
+    }
+
+    #[test]
+    fn ai_panel_reply_is_stamped_with_the_fingerprint_of_its_turn() {
+        let sent_to = fp(AiProvider::OpenAiCompat, "https://old.example", "m1");
+        let (_, turn) = begin_turn(&[], &sent_to, "q", None);
+        // Settings changed while the request was in flight; the reply still belongs to `sent_to`.
+        let mut history = Vec::new();
+        commit_turn(&mut history, turn, "a".into());
+        assert_eq!(history.len(), 2);
+        assert!(history.iter().all(|m| m.fingerprint == sent_to));
+        // The request for the new provider sees none of it.
+        let now = fp(AiProvider::OpenAiCompat, "https://new.example", "m1");
+        let (wire, _) = begin_turn(&history, &now, "q2", None);
+        assert_eq!(wire.len(), 2);
+    }
+    #[test]
+    fn ai_panel_attach_choice_survives_private_pane() {
+        let mut a = AttachChoice::default();
+        a.toggle();
+        assert!(a.effective());
+        a.set_private(true);
+        assert!(!a.effective());
+        a.toggle(); // ignored while private
+        a.set_private(false);
+        assert!(
+            a.effective(),
+            "the choice comes back after the private pane"
+        );
+        assert!(!should_attach(true, true, false));
+        assert!(!should_attach(true, false, true));
+        assert!(should_attach(true, false, false));
+        assert!(!should_attach(false, false, false));
+    }
     #[test]
     fn sanitize_chat_text_preserves_newlines_and_strips_bidi_and_controls() {
         let raw = "line1\u{202E}evil\nline2\u{200B}\u{2066}\x1b[31m\x07\tcol";
@@ -1253,17 +1585,12 @@ mod tests {
     fn trim_chat_history_keeps_leading_user_turn() {
         let mut msgs = Vec::new();
         for i in 0..40 {
-            msgs.push(UiChatMessage {
-                role: if i % 2 == 0 { "user" } else { "assistant" },
-                text: format!("m{i}"),
-                commands: Vec::new(),
-            });
+            msgs.push(test_msg(
+                if i % 2 == 0 { "user" } else { "assistant" },
+                format!("m{i}"),
+            ));
         }
-        msgs.push(UiChatMessage {
-            role: "user",
-            text: "new".into(),
-            commands: Vec::new(),
-        });
+        msgs.push(test_msg("user", "new"));
         trim_chat_history(&mut msgs, MAX_CHAT_HISTORY);
         assert_eq!(msgs.first().map(|m| m.role), Some("user"));
         assert_eq!(msgs.last().map(|m| m.text.as_str()), Some("new"));
@@ -1296,6 +1623,7 @@ mod tests {
 
 #[cfg(all(test, not(windows)))]
 mod ui_tests {
+    use super::tests::test_msg;
     use super::*;
     use gpui::{TestAppContext, VisualTestContext};
     use std::cell::Cell;
@@ -1323,11 +1651,7 @@ mod ui_tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_check = cancel.clone();
         panel.update(cx, |p, cx| {
-            p.messages.push(UiChatMessage {
-                role: "user",
-                text: "hi".into(),
-                commands: Vec::new(),
-            });
+            p.messages.push(test_msg("user", "hi"));
             p.in_flight = Some((1, cancel));
             p.error = Some("previous error".into());
             p.clear_history(cx);
@@ -1362,10 +1686,11 @@ mod ui_tests {
             cx.add_window_view(AiPanel::new);
 
         let full_history: Vec<UiChatMessage> = (0..MAX_CHAT_HISTORY)
-            .map(|i| UiChatMessage {
-                role: if i % 2 == 0 { "user" } else { "assistant" },
-                text: format!("msg-{i}"),
-                commands: Vec::new(),
+            .map(|i| {
+                test_msg(
+                    if i % 2 == 0 { "user" } else { "assistant" },
+                    format!("msg-{i}"),
+                )
             })
             .collect();
 
@@ -1375,11 +1700,7 @@ mod ui_tests {
             let arm_pending = |p: &mut AiPanel, cx: &mut Context<AiPanel>, id: u64| {
                 p.prompt.update(cx, |f, cx| f.clear(cx));
                 p.pending_user = Some(PendingTurn {
-                    ui_message: UiChatMessage {
-                        role: "user",
-                        text: "pending question".into(),
-                        commands: Vec::new(),
-                    },
+                    ui_message: test_msg("user", "pending question"),
                     restore_prompt: "pending question".into(),
                 });
                 p.in_flight = Some((id, Arc::new(AtomicBool::new(false))));
