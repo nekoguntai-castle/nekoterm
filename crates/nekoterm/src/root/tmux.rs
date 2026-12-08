@@ -67,18 +67,77 @@ pub(super) fn inherited_layers_for_virtual(
 impl Root {
     /// True if `tab_id` is a native virtual tab mirrored from a `tmux -CC` window.
     pub(super) fn is_tmux_tab(&self, tab_id: u64) -> bool {
-        self.tmux_virtual_tabs.contains_key(&tab_id)
+        self.tmux_virtual_tab(tab_id).is_some()
     }
 
     /// True if `pane_id` is a virtual pane mirrored from a `tmux -CC` gateway.
     pub(super) fn is_tmux_pane(&self, pane_id: PaneId) -> bool {
-        self.tmux_virtual_panes.contains_key(&pane_id)
+        self.tmux_gateway_of_pane(pane_id).is_some()
+    }
+
+    /// The gateway pane and tmux window behind virtual tab `tab_id`. The tmux mirror has one
+    /// owner, each gateway's [`TmuxController`]; `Root` keeps no copy and reads it through here.
+    fn tmux_virtual_tab(&self, tab_id: u64) -> Option<(PaneId, TmuxWindowId)> {
+        self.tmux_gateways
+            .iter()
+            .find_map(|(&gw, st)| st.controller.window_for_tab(tab_id).map(|w| (gw, w)))
+    }
+
+    /// The gateway, tmux window and tmux pane behind virtual pane `pane_id`, while tmux still has
+    /// that pane in its window.
+    fn tmux_virtual_pane(&self, pane_id: PaneId) -> Option<TmuxVirtualPane> {
+        self.tmux_gateways.iter().find_map(|(&gateway, st)| {
+            st.controller
+                .tmux_pane_for(pane_id)
+                .map(|(window, pane)| TmuxVirtualPane {
+                    gateway,
+                    window,
+                    pane,
+                })
+        })
+    }
+
+    /// The gateway pane that virtual pane `pane_id` belongs to (also while its tmux pane is moving
+    /// to another window).
+    pub(super) fn tmux_gateway_of_pane(&self, pane_id: PaneId) -> Option<PaneId> {
+        self.tmux_gateways
+            .iter()
+            .find(|(_, st)| st.controller.owns_local_pane(pane_id))
+            .map(|(&gw, _)| gw)
+    }
+
+    /// Virtual tab `tab_id` was closed here, not by tmux: its gateway forgets the window's mirror,
+    /// so the window gets a fresh tab when tmux next reports it.
+    pub(super) fn forget_tmux_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        let Some((gateway_id, _)) = self.tmux_virtual_tab(tab_id) else {
+            return;
+        };
+        let out = self
+            .tmux_gateways
+            .get_mut(&gateway_id)
+            .map(|gw| gw.controller.forget_tab(tab_id))
+            .unwrap_or_default();
+        self.write_tmux_gateway(gateway_id, &out, cx);
+    }
+
+    /// Virtual pane `pane_id` was closed here, not by tmux: its gateway forgets the pane's mirror,
+    /// so the pane comes back when tmux next reports its window.
+    pub(super) fn forget_tmux_pane(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
+        let Some(gateway_id) = self.tmux_gateway_of_pane(pane_id) else {
+            return;
+        };
+        let out = self
+            .tmux_gateways
+            .get_mut(&gateway_id)
+            .map(|gw| gw.controller.forget_local_pane(pane_id))
+            .unwrap_or_default();
+        self.write_tmux_gateway(gateway_id, &out, cx);
     }
 
     /// If `tab_id` is a virtual tmux tab, return the tab id hosting its gateway pane so batch
     /// actions such as "Close Other Tabs" never tear down the gateway underneath the kept tab.
     pub(super) fn tmux_gateway_tab_id_for_virtual_tab(&self, tab_id: u64) -> Option<u64> {
-        let &(gateway_id, _) = self.tmux_virtual_tabs.get(&tab_id)?;
+        let (gateway_id, _) = self.tmux_virtual_tab(tab_id)?;
         let gw_idx = self.ws.tab_index_of(gateway_id)?;
         Some(self.ws.tabs[gw_idx].id)
     }
@@ -401,7 +460,7 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if let Some(&(gateway_id, _)) = self.tmux_virtual_tabs.get(&tab_id)
+        if let Some((gateway_id, _)) = self.tmux_virtual_tab(tab_id)
             && self
                 .tmux_gateways
                 .get(&gateway_id)
@@ -414,7 +473,7 @@ impl Root {
                     self.ws.tabs[idx]
                         .all_panes()
                         .into_iter()
-                        .filter_map(|pid| self.tmux_virtual_panes.get(&pid).map(|vp| vp.pane))
+                        .filter_map(|pid| self.tmux_virtual_pane(pid).map(|vp| vp.pane))
                         .collect()
                 })
                 .unwrap_or_default();
@@ -447,7 +506,7 @@ impl Root {
         axis: Axis,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(&vp) = self.tmux_virtual_panes.get(&pane_id) else {
+        let Some(vp) = self.tmux_virtual_pane(pane_id) else {
             return false;
         };
         let tmux_axis = match axis {
@@ -470,7 +529,7 @@ impl Root {
     /// Returns `true` if handled via tmux (pane will be removed when `%layout-change` / `%window-close`
     /// arrives).
     pub(super) fn tmux_kill_pane(&mut self, pane_id: PaneId, cx: &mut Context<Self>) -> bool {
-        let Some(&vp) = self.tmux_virtual_panes.get(&pane_id) else {
+        let Some(vp) = self.tmux_virtual_pane(pane_id) else {
             return false;
         };
         let outbound = self
@@ -496,7 +555,7 @@ impl Root {
         rows: u16,
         cx: &mut Context<Self>,
     ) {
-        let Some(&(gateway_id, tmux_win)) = self.tmux_virtual_tabs.get(&tab_id) else {
+        let Some((gateway_id, tmux_win)) = self.tmux_virtual_tab(tab_id) else {
             return;
         };
         let Some(gw) = self.tmux_gateways.get_mut(&gateway_id) else {
@@ -858,7 +917,9 @@ impl Root {
                     layout,
                     active,
                     added_panes,
-                    removed_panes,
+                    // The controller already dropped their mirror; the layout sync below removes
+                    // their pane states.
+                    removed_panes: _,
                 } => {
                     self.apply_tmux_window_sync(
                         gateway_id,
@@ -868,7 +929,6 @@ impl Root {
                         layout,
                         active,
                         added_panes,
-                        removed_panes,
                         window,
                         cx,
                     );
@@ -959,7 +1019,6 @@ impl Root {
         layout: panes::Layout,
         active: bool,
         added_panes: Vec<NewTmuxPane>,
-        removed_panes: Vec<PaneId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -988,7 +1047,6 @@ impl Root {
         let mut new_states: Vec<(PaneId, PaneState)> = Vec::with_capacity(added_panes.len());
         for new_pane in added_panes {
             let pid = new_pane.pane_id;
-            let tmux_pane = new_pane.tmux_pane;
             let mut settings = self.term_settings(&virt_layers, cx);
             settings.log = None;
             let tid = self.theme_id_of(&virt_layers, None, false).to_string();
@@ -1015,14 +1073,6 @@ impl Root {
             });
             let pane = Pane::Local(view);
             let sub = self.subscribe_pane(pid, &pane, None, window, cx);
-            self.tmux_virtual_panes.insert(
-                pid,
-                TmuxVirtualPane {
-                    gateway: gateway_id,
-                    window: tmux_win,
-                    pane: tmux_pane,
-                },
-            );
             new_states.push((
                 pid,
                 PaneState {
@@ -1051,8 +1101,6 @@ impl Root {
         }
 
         let inserted_pids: Vec<PaneId> = new_states.iter().map(|(pid, _)| *pid).collect();
-        self.tmux_virtual_tabs
-            .insert(tab_id, (gateway_id, tmux_win));
 
         let prev_active_pane = self.ws.active_pane_id();
         let was_active_tab = self
@@ -1070,10 +1118,8 @@ impl Root {
                     self.select(idx, window, cx);
                 }
             } else {
-                self.tmux_virtual_tabs.remove(&tab_id);
-                for pid in &inserted_pids {
-                    self.tmux_virtual_panes.remove(pid);
-                }
+                // No tab could be made: forget the window so its next sync starts afresh.
+                self.forget_tmux_tab(tab_id, cx);
             }
         } else if let Some(removed_states) = self.ws.sync_tab_layout(tab_id, layout, new_states) {
             if !removed_states.is_empty() {
@@ -1084,7 +1130,6 @@ impl Root {
                 if prev_active_pane == Some(rid) {
                     active_removed = true;
                 }
-                self.tmux_virtual_panes.remove(&rid);
                 let was_private = st.private;
                 drop(st);
                 crate::window_hub::fleet_pane_ended(Some(self.window_id), rid, was_private, cx);
@@ -1099,13 +1144,10 @@ impl Root {
                 }
             }
         } else {
-            for pid in &inserted_pids {
-                self.tmux_virtual_panes.remove(pid);
+            // The new panes could not be placed: forget them so the next sync adds them again.
+            for pid in inserted_pids {
+                self.forget_tmux_pane(pid, cx);
             }
-        }
-
-        for rid in removed_panes {
-            self.tmux_virtual_panes.remove(&rid);
         }
 
         self.broadcast_reconcile(false, cx);
@@ -1134,10 +1176,6 @@ impl Root {
         let old_active = self.ws.active;
         let prev_active_pane = self.ws.active_pane_id();
         for w in windows {
-            self.tmux_virtual_tabs.remove(&w.tab_id);
-            for pid in &w.pane_ids {
-                self.tmux_virtual_panes.remove(pid);
-            }
             let Some(idx) = self.ws.tab_index_by_id(w.tab_id) else {
                 continue;
             };
@@ -1153,7 +1191,6 @@ impl Root {
                 if prev_active_pane == Some(id) {
                     active_removed = true;
                 }
-                self.tmux_virtual_panes.remove(&id);
                 crate::window_hub::fleet_pane_ended(Some(self.window_id), id, was_private, cx);
                 self.pending.drop_pane(id);
             }

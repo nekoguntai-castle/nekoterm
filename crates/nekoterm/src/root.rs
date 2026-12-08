@@ -1188,10 +1188,6 @@ pub struct Root {
     fleet_diff_height: f32,
     /// Active `tmux -CC` gateways keyed by the gateway pane's `PaneId`.
     tmux_gateways: HashMap<PaneId, tmux::TmuxGatewayState>,
-    /// Native virtual panes mirrored from `tmux -CC` windows, keyed by local `PaneId`.
-    tmux_virtual_panes: HashMap<PaneId, tmux::TmuxVirtualPane>,
-    /// Native virtual tab ids mirrored from `tmux -CC` windows -> `(gateway_pane_id, tmux_window_id)`.
-    tmux_virtual_tabs: HashMap<u64, (PaneId, nekoterm_core::tmux_cc::TmuxWindowId)>,
     /// What each side shows and how it is split (remembered in the settings).
     panel: crate::left_panel::Docking,
     /// Remote browsers docked in the left panel, one per host (`root/left.rs`).
@@ -1853,8 +1849,6 @@ impl Root {
             fleet_diff_visible: false,
             fleet_diff_height: crate::fleet_diff_panel::DEFAULT_HEIGHT,
             tmux_gateways: HashMap::new(),
-            tmux_virtual_panes: HashMap::new(),
-            tmux_virtual_tabs: HashMap::new(),
             panel: Default::default(),
             docks: Vec::new(),
             dock_opening: HashMap::new(),
@@ -3467,7 +3461,7 @@ impl Root {
                 // The tab's own name goes with its origin pane (each pane comes back as a tab).
                 let name = tab.name.as_deref().filter(|_| Some(id) == origin);
                 let Some(ps) = self.ws.pane(id) else { continue };
-                if ps.private || self.tmux_virtual_panes.contains_key(&id) {
+                if ps.private || self.is_tmux_pane(id) {
                     continue;
                 }
                 let files = match &ps.view {
@@ -7515,7 +7509,8 @@ impl Root {
         let Some(idx) = self.ws.tab_index_by_id(tab_id) else {
             return;
         };
-        self.tmux_virtual_tabs.remove(&tab_id);
+        // A virtual tmux tab closed here, not by tmux: its gateway forgets the window's mirror.
+        self.forget_tmux_tab(tab_id, cx);
         self.cancel_pane_drag(window, cx);
         let old_active = self.ws.active;
         let typing_in = (idx == old_active)
@@ -7526,9 +7521,6 @@ impl Root {
             return;
         }
         let ids: Vec<(PaneId, bool)> = removed.iter().map(|(id, st)| (*id, st.private)).collect();
-        for &(id, _) in &ids {
-            self.tmux_virtual_panes.remove(&id);
-        }
         for (_, st) in &removed {
             self.track_cleanup(&st.view, window, cx);
         }
@@ -7612,9 +7604,11 @@ impl Root {
         let Some((state, fate)) = self.ws.close_pane(id) else {
             return;
         };
-        self.tmux_virtual_panes.remove(&id);
-        if let TabFate::Removed { tab_id, .. } = fate {
-            self.tmux_virtual_tabs.remove(&tab_id);
+        // A virtual tmux pane closed here, not by tmux: its gateway forgets the mirror.
+        if let TabFate::Removed { tab_id, .. } = &fate {
+            self.forget_tmux_tab(*tab_id, cx);
+        } else {
+            self.forget_tmux_pane(id, cx);
         }
         let was_private = state.private;
         // The tree, the map, the active pane and the zoom were updated together by the
