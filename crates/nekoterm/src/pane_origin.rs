@@ -3,34 +3,55 @@
 //! A local PTY pane can be the default shell, a shell picked from the shell list, a local
 //! bookmark, a container shell (`docker exec`, `kubectl exec`) or a discovered host
 //! (WSL, an SSM session, Multipass, Lima). Only the bookmark has an address that can be
-//! reopened by id. The rest must never come back as a plain default shell in the client's
-//! directory: that would look like the pane they were, and it is not.
+//! reopened by id. The others are remembered as a [`RestoreTarget`]: structured, validated
+//! data (names and ids, never a command line). A restored placeholder offers Reconnect, which
+//! rebuilds the command through the same builders and validators the live paths use, so a
+//! changed file can at most name another container or host of an allowed kind.
 //!
 //! [`origin_record`] is the one decision. Session restore, the update restart file and saved
 //! layouts all read it, so they cannot disagree about what a pane was. The functions here are
 //! pure; `root/layouts.rs` and `root.rs` only move their results into the structures they own.
 
+use nekoterm_core::containers::AttachTarget;
+use nekoterm_core::host_discovery::HostConnect;
+use nekoterm_core::host_discovery::aws::build_ssm_start_session_args;
 use serde::{Deserialize, Serialize};
 
-/// What opened a local pane. The bookmark a pane came from is not here: `PaneState` already
-/// holds it (`bookmark_id`), and a second copy could disagree.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum LocalOrigin {
-    /// The default shell, or a command-line / deep-link shell. Starts fresh anywhere.
-    #[default]
-    DefaultShell,
-    /// A shell picked from the shell list; `name` is the list's name for it.
-    ShellProfile { name: String },
-    /// A container shell; `target` is the title the attach command gave it (`docker: web`).
-    Container { target: String },
-    /// A discovered host; `target` is the title its connect command gave it (`wsl: Ubuntu`).
-    Discovered { target: String },
+/// The structured, serialisable identity of a pane that cannot be reopened by id. Names and ids
+/// only: no program and no argument list ever comes from a file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RestoreTarget {
+    /// `docker exec` into a container, by name.
+    Docker { name: String, shell: String },
+    /// `kubectl exec` into a pod (and container).
+    Kubernetes {
+        namespace: String,
+        pod: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        container: Option<String>,
+        shell: String,
+    },
+    /// A WSL distribution.
+    Wsl { name: String },
+    /// A Multipass instance.
+    Multipass { name: String },
+    /// A Lima instance.
+    Lima { name: String },
+    /// An AWS SSM session to an instance, with the profile and region the discovery used.
+    Ssm {
+        instance: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        region: Option<String>,
+    },
+    /// A shell from the shell list, by its stable id (`pwsh`, `wsl:Ubuntu`, ...).
+    ShellProfile { id: String },
 }
 
-/// The kind of target a restored placeholder names (the origins that cannot be reopened from a
-/// file).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// What a restored placeholder says the pane was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetKind {
     ShellProfile,
     Container,
@@ -46,15 +67,150 @@ impl TargetKind {
             TargetKind::Discovered => "A discovered host",
         }
     }
+}
 
-    /// Where to open it again.
-    pub fn hint(self) -> &'static str {
+impl RestoreTarget {
+    pub fn kind(&self) -> TargetKind {
         match self {
-            TargetKind::ShellProfile => "Open it again from the new tab menu.",
-            TargetKind::Container => "Open it again from Containers.",
-            TargetKind::Discovered => "Open it again from Discover hosts.",
+            RestoreTarget::Docker { .. } | RestoreTarget::Kubernetes { .. } => {
+                TargetKind::Container
+            }
+            RestoreTarget::Wsl { .. }
+            | RestoreTarget::Multipass { .. }
+            | RestoreTarget::Lima { .. }
+            | RestoreTarget::Ssm { .. } => TargetKind::Discovered,
+            RestoreTarget::ShellProfile { .. } => TargetKind::ShellProfile,
         }
     }
+
+    /// The target a live container attach had. A Docker container is kept by name (a short id
+    /// is not stable across a recreated container); the id stands in only when it has no name.
+    pub fn from_attach(t: &AttachTarget) -> RestoreTarget {
+        match t {
+            AttachTarget::Docker { id, name, shell } => RestoreTarget::Docker {
+                name: if name.is_empty() {
+                    id.clone()
+                } else {
+                    name.clone()
+                },
+                shell: shell.clone(),
+            },
+            AttachTarget::Kubernetes {
+                namespace,
+                pod,
+                container,
+                shell,
+            } => RestoreTarget::Kubernetes {
+                namespace: namespace.clone(),
+                pod: pod.clone(),
+                container: container.clone(),
+                shell: shell.clone(),
+            },
+        }
+    }
+
+    /// The attach target for a container target (`containers::attach_spawn_spec` validates it).
+    pub fn attach_target(&self) -> Option<AttachTarget> {
+        match self {
+            RestoreTarget::Docker { name, shell } => Some(AttachTarget::Docker {
+                id: name.clone(),
+                name: name.clone(),
+                shell: shell.clone(),
+            }),
+            RestoreTarget::Kubernetes {
+                namespace,
+                pod,
+                container,
+                shell,
+            } => Some(AttachTarget::Kubernetes {
+                namespace: namespace.clone(),
+                pod: pod.clone(),
+                container: container.clone(),
+                shell: shell.clone(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// The connect description of a discovered-host target, built the way discovery builds it
+    /// (`host_discovery::local_spawn_spec` still validates it before anything starts).
+    pub fn host_connect(&self) -> Option<HostConnect> {
+        let (program, args) = match self {
+            RestoreTarget::Wsl { name } => ("wsl.exe", vec!["-d".to_string(), name.clone()]),
+            RestoreTarget::Multipass { name } => {
+                ("multipass", vec!["shell".to_string(), name.clone()])
+            }
+            RestoreTarget::Lima { name } => ("limactl", vec!["shell".to_string(), name.clone()]),
+            RestoreTarget::Ssm {
+                instance,
+                profile,
+                region,
+            } => (
+                "aws",
+                build_ssm_start_session_args(instance, profile.as_deref(), region.as_deref())
+                    .ok()?,
+            ),
+            _ => return None,
+        };
+        Some(HostConnect::LocalPty {
+            program: program.to_string(),
+            args,
+        })
+    }
+
+    /// The target a live discovered-host connect had. Only a connect that rebuilds to exactly
+    /// itself counts, so what is kept is what [`RestoreTarget::host_connect`] would start.
+    pub fn from_connect(c: &HostConnect) -> Option<RestoreTarget> {
+        let HostConnect::LocalPty { program, args } = c else {
+            return None;
+        };
+        let t = match (program.as_str(), args.as_slice()) {
+            ("wsl.exe", [d, n]) if d == "-d" => RestoreTarget::Wsl { name: n.clone() },
+            ("multipass", [s, n]) if s == "shell" => RestoreTarget::Multipass { name: n.clone() },
+            ("limactl", [s, n]) if s == "shell" => RestoreTarget::Lima { name: n.clone() },
+            ("aws", [a, b, c, id, rest @ ..])
+                if a == "ssm" && b == "start-session" && c == "--target" =>
+            {
+                let mut profile = None;
+                let mut region = None;
+                for pair in rest.chunks(2) {
+                    match pair {
+                        [f, v] if f == "--profile" => profile = Some(v.clone()),
+                        [f, v] if f == "--region" => region = Some(v.clone()),
+                        _ => return None,
+                    }
+                }
+                RestoreTarget::Ssm {
+                    instance: id.clone(),
+                    profile,
+                    region,
+                }
+            }
+            _ => return None,
+        };
+        (t.host_connect().as_ref() == Some(c)).then_some(t)
+    }
+}
+
+/// What opened a local pane. The bookmark a pane came from is not here: `PaneState` already
+/// holds it (`bookmark_id`), and a second copy could disagree.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum LocalOrigin {
+    /// The default shell, or a command-line / deep-link shell. Starts fresh anywhere.
+    #[default]
+    DefaultShell,
+    /// A shell picked from the shell list; `name` is the list's name for it.
+    ShellProfile { id: String, name: String },
+    /// A container shell; `title` is what the attach command called it (`docker: web`).
+    Container {
+        target: RestoreTarget,
+        title: String,
+    },
+    /// A discovered host; `title` is what its connect command called it (`wsl: Ubuntu`).
+    Discovered {
+        target: RestoreTarget,
+        title: String,
+    },
 }
 
 /// What one live local pane is, for every way the app writes a pane down.
@@ -64,8 +220,12 @@ pub enum OriginRecord {
     Local { cwd: Option<String> },
     /// A local bookmark: reopened by id.
     Bookmark { id: String, label: String },
-    /// A shell with no address in a file: restored as a placeholder naming it.
-    Target { kind: TargetKind, label: String },
+    /// A shell with no address in a file: restored as a placeholder naming it, which can
+    /// rebuild it on Reconnect.
+    Target {
+        target: RestoreTarget,
+        label: String,
+    },
 }
 
 /// The one decision. `bookmark_id` is the pane's live bookmark (`PaneState::live_bookmark_id`).
@@ -84,18 +244,16 @@ pub fn origin_record(
     }
     match origin {
         LocalOrigin::DefaultShell => OriginRecord::Local { cwd },
-        LocalOrigin::ShellProfile { name } => OriginRecord::Target {
-            kind: TargetKind::ShellProfile,
+        LocalOrigin::ShellProfile { id, name } => OriginRecord::Target {
+            target: RestoreTarget::ShellProfile { id: id.clone() },
             label: name.clone(),
         },
-        LocalOrigin::Container { target } => OriginRecord::Target {
-            kind: TargetKind::Container,
-            label: target.clone(),
-        },
-        LocalOrigin::Discovered { target } => OriginRecord::Target {
-            kind: TargetKind::Discovered,
-            label: target.clone(),
-        },
+        LocalOrigin::Container { target, title } | LocalOrigin::Discovered { target, title } => {
+            OriginRecord::Target {
+                target: target.clone(),
+                label: title.clone(),
+            }
+        }
     }
 }
 
@@ -105,27 +263,77 @@ impl LocalOrigin {
     pub fn log_host(&self) -> String {
         match self {
             LocalOrigin::DefaultShell | LocalOrigin::ShellProfile { .. } => "local".to_string(),
-            LocalOrigin::Container { target } | LocalOrigin::Discovered { target } => {
+            LocalOrigin::Container { title, .. } | LocalOrigin::Discovered { title, .. } => {
                 // "docker: web" -> "docker:web".
-                target.split(": ").collect::<Vec<_>>().join(":")
+                title.split(": ").collect::<Vec<_>>().join(":")
             }
         }
+    }
+}
+
+/// Whether a restored target may be rebuilt: the same validators the live paths use. The
+/// `Err` text is what the placeholder says; a target that fails offers only Close.
+pub fn check_target(t: &RestoreTarget) -> Result<(), String> {
+    if let Some(a) = t.attach_target() {
+        return nekoterm_core::containers::attach_spawn_spec(&a, 80, 24)
+            .map(|_| ())
+            .map_err(|e| {
+                format!("This container target is not valid, so it cannot be opened: {e}.")
+            });
+    }
+    if let RestoreTarget::ShellProfile { id } = t {
+        let ok = !id.is_empty()
+            && !id.starts_with('-')
+            && id.len() <= 128
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'));
+        return if ok {
+            Ok(())
+        } else {
+            Err("This shell id is not valid, so it cannot be opened.".to_string())
+        };
+    }
+    match t.host_connect() {
+        Some(c) => nekoterm_core::host_discovery::local_spawn_spec(&c, 80, 24)
+            .map(|_| ())
+            .map_err(|e| format!("This host target is not valid, so it cannot be opened: {e}.")),
+        None => Err("This host target is not valid, so it cannot be opened.".to_string()),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nekoterm_core::containers::attach_spawn_spec;
+    use nekoterm_core::host_discovery::local_spawn_spec;
+
+    fn docker() -> RestoreTarget {
+        RestoreTarget::Docker {
+            name: "web".into(),
+            shell: "/bin/sh".into(),
+        }
+    }
 
     fn container() -> LocalOrigin {
         LocalOrigin::Container {
-            target: "docker: web".into(),
+            target: docker(),
+            title: "docker: web".into(),
+        }
+    }
+
+    fn ssm() -> RestoreTarget {
+        RestoreTarget::Ssm {
+            instance: "i-0abc12345".into(),
+            profile: Some("prod".into()),
+            region: Some("eu-west-1".into()),
         }
     }
 
     fn discovered() -> LocalOrigin {
         LocalOrigin::Discovered {
-            target: "ssm: i-0abc".into(),
+            target: ssm(),
+            title: "ssm: i-0abc12345".into(),
         }
     }
 
@@ -163,50 +371,220 @@ mod tests {
         assert_eq!(
             c,
             OriginRecord::Target {
-                kind: TargetKind::Container,
+                target: docker(),
                 label: "docker: web".into()
             }
         );
-        let d = origin_record(&discovered(), None, "ssm: i-0abc", None);
+        let d = origin_record(&discovered(), None, "ssm: i-0abc12345", None);
         assert_eq!(
             d,
             OriginRecord::Target {
-                kind: TargetKind::Discovered,
-                label: "ssm: i-0abc".into()
+                target: ssm(),
+                label: "ssm: i-0abc12345".into()
             }
         );
         let p = origin_record(
             &LocalOrigin::ShellProfile {
+                id: "pwsh".into(),
                 name: "PowerShell".into(),
             },
             None,
             "PowerShell",
             Some("C:/x".into()),
         );
-        assert!(matches!(
+        assert_eq!(
             p,
             OriginRecord::Target {
-                kind: TargetKind::ShellProfile,
-                ..
+                target: RestoreTarget::ShellProfile { id: "pwsh".into() },
+                label: "PowerShell".into()
             }
-        ));
+        );
     }
 
     #[test]
     fn log_host_names_the_target() {
         assert_eq!(LocalOrigin::DefaultShell.log_host(), "local");
         assert_eq!(container().log_host(), "docker:web");
-        assert_eq!(discovered().log_host(), "ssm:i-0abc");
+        assert_eq!(discovered().log_host(), "ssm:i-0abc12345");
         assert_eq!(
             LocalOrigin::Discovered {
-                target: "wsl: Ubuntu".into()
+                target: RestoreTarget::Wsl {
+                    name: "Ubuntu".into()
+                },
+                title: "wsl: Ubuntu".into()
             }
             .log_host(),
             "wsl:Ubuntu"
         );
+    }
+
+    #[test]
+    fn a_restored_container_target_rebuilds_the_live_argv() {
+        // Docker: live attach by name (the live path may use the short id; the name is kept).
+        let live = AttachTarget::Docker {
+            id: "web".into(),
+            name: "web".into(),
+            shell: "/bin/sh".into(),
+        };
+        let t = RestoreTarget::from_attach(&live);
+        assert_eq!(t, docker());
+        let back = t.attach_target().expect("container");
         assert_eq!(
-            LocalOrigin::ShellProfile { name: "x".into() }.log_host(),
-            "local"
+            attach_spawn_spec(&back, 80, 24).map(|(s, _)| (s.exec, s.args)),
+            attach_spawn_spec(&live, 80, 24).map(|(s, _)| (s.exec, s.args))
         );
+        // A container with a short id and a name: kept by name.
+        let live = AttachTarget::Docker {
+            id: "3f2a9c".into(),
+            name: "web".into(),
+            shell: "/bin/sh".into(),
+        };
+        assert_eq!(RestoreTarget::from_attach(&live), docker());
+        // Kubernetes round trips exactly.
+        let live = AttachTarget::Kubernetes {
+            namespace: "prod".into(),
+            pod: "api-0".into(),
+            container: Some("app".into()),
+            shell: "/bin/bash".into(),
+        };
+        let back = RestoreTarget::from_attach(&live)
+            .attach_target()
+            .expect("container");
+        assert_eq!(back, live);
+        assert_eq!(
+            attach_spawn_spec(&back, 80, 24).map(|(s, t)| (s.exec, s.args, t)),
+            attach_spawn_spec(&live, 80, 24).map(|(s, t)| (s.exec, s.args, t))
+        );
+    }
+
+    #[test]
+    fn a_restored_discovered_target_rebuilds_the_live_connect() {
+        let live = [
+            HostConnect::LocalPty {
+                program: "wsl.exe".into(),
+                args: vec!["-d".into(), "Ubuntu".into()],
+            },
+            HostConnect::LocalPty {
+                program: "multipass".into(),
+                args: vec!["shell".into(), "vm1".into()],
+            },
+            HostConnect::LocalPty {
+                program: "limactl".into(),
+                args: vec!["shell".into(), "default".into()],
+            },
+            HostConnect::LocalPty {
+                program: "aws".into(),
+                args: build_ssm_start_session_args("i-0abc12345", Some("prod"), Some("eu-west-1"))
+                    .expect("args"),
+            },
+            HostConnect::LocalPty {
+                program: "aws".into(),
+                args: build_ssm_start_session_args("i-0abc12345", None, None).expect("args"),
+            },
+        ];
+        for c in live {
+            let t = RestoreTarget::from_connect(&c).expect("target");
+            assert_eq!(t.kind(), TargetKind::Discovered);
+            let back = t.host_connect().expect("connect");
+            assert_eq!(back, c);
+            assert_eq!(
+                local_spawn_spec(&back, 80, 24).map(|(s, t)| (s.exec, s.args, t)),
+                local_spawn_spec(&c, 80, 24).map(|(s, t)| (s.exec, s.args, t))
+            );
+        }
+        // Anything that is not one of the four allowed shapes is not remembered.
+        let other = HostConnect::LocalPty {
+            program: "sh".into(),
+            args: vec!["-c".into(), "x".into()],
+        };
+        assert_eq!(RestoreTarget::from_connect(&other), None);
+    }
+
+    #[test]
+    fn a_tampered_target_with_an_option_name_is_refused() {
+        for bad in ["--privileged", "-it", "-v/:/host"] {
+            let d = RestoreTarget::Docker {
+                name: bad.into(),
+                shell: "/bin/sh".into(),
+            };
+            let a = d.attach_target().expect("container");
+            assert!(attach_spawn_spec(&a, 80, 24).is_err(), "{bad}");
+            let k = RestoreTarget::Kubernetes {
+                namespace: "prod".into(),
+                pod: bad.into(),
+                container: None,
+                shell: "/bin/sh".into(),
+            };
+            let a = k.attach_target().expect("container");
+            assert!(attach_spawn_spec(&a, 80, 24).is_err(), "{bad}");
+            for t in [
+                RestoreTarget::Wsl { name: bad.into() },
+                RestoreTarget::Multipass { name: bad.into() },
+                RestoreTarget::Lima { name: bad.into() },
+            ] {
+                let c = t.host_connect().expect("connect");
+                assert!(local_spawn_spec(&c, 80, 24).is_err(), "{t:?}");
+            }
+        }
+        // A shell that is an option, and an AWS option smuggled in as a profile or instance.
+        let d = RestoreTarget::Docker {
+            name: "web".into(),
+            shell: "-x".into(),
+        };
+        assert!(attach_spawn_spec(&d.attach_target().expect("container"), 80, 24).is_err());
+        for t in [
+            RestoreTarget::Ssm {
+                instance: "i-0abc12345".into(),
+                profile: Some("--endpoint-url".into()),
+                region: None,
+            },
+            RestoreTarget::Ssm {
+                instance: "--target".into(),
+                profile: None,
+                region: None,
+            },
+        ] {
+            assert_eq!(t.host_connect(), None, "{t:?}");
+        }
+        for t in [
+            RestoreTarget::Docker {
+                name: "--privileged".into(),
+                shell: "/bin/sh".into(),
+            },
+            RestoreTarget::Wsl { name: "-it".into() },
+            RestoreTarget::ShellProfile {
+                id: "-c calc".into(),
+            },
+        ] {
+            assert!(check_target(&t).is_err(), "{t:?}");
+        }
+        for t in [
+            docker(),
+            ssm(),
+            RestoreTarget::ShellProfile {
+                id: "wsl:Ubuntu".into(),
+            },
+        ] {
+            assert!(check_target(&t).is_ok(), "{t:?}");
+        }
+    }
+
+    #[test]
+    fn restore_targets_round_trip_and_an_unknown_kind_is_refused() {
+        for t in [
+            docker(),
+            ssm(),
+            RestoreTarget::ShellProfile { id: "pwsh".into() },
+            RestoreTarget::Kubernetes {
+                namespace: "a".into(),
+                pod: "b".into(),
+                container: None,
+                shell: "sh".into(),
+            },
+        ] {
+            let s = serde_json::to_string(&t).expect("json");
+            assert_eq!(serde_json::from_str::<RestoreTarget>(&s).expect("parse"), t);
+        }
+        assert!(serde_json::from_str::<RestoreTarget>(r#"{"kind":"exec","argv":["sh"]}"#).is_err());
     }
 }

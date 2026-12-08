@@ -102,8 +102,8 @@ impl Root {
         match &ps.view {
             Pane::Notice(v) => match (v.read(cx).record(), v.read(cx).restored_target()) {
                 (Some(r), _) => SessionLeafSource::Reconnect(r.clone()),
-                (None, Some((kind, label))) => SessionLeafSource::Target {
-                    kind,
+                (None, Some((target, label))) => SessionLeafSource::Target {
+                    target: target.clone(),
                     label: label.to_string(),
                 },
                 (None, None) => SessionLeafSource::WhatsNew,
@@ -113,8 +113,8 @@ impl Root {
                 Some(OriginRecord::Bookmark { id, label }) => {
                     SessionLeafSource::Bookmark { id, label }
                 }
-                Some(OriginRecord::Target { kind, label }) => {
-                    SessionLeafSource::Target { kind, label }
+                Some(OriginRecord::Target { target, label }) => {
+                    SessionLeafSource::Target { target, label }
                 }
                 Some(OriginRecord::Local { cwd }) => SessionLeafSource::Local { cwd },
                 None => SessionLeafSource::WhatsNew,
@@ -651,9 +651,13 @@ impl Root {
                         cx,
                     )
                 }
-                RestoredPaneKind::Target { kind, label } => self.build_notice_entry(
+                RestoredPaneKind::Target { target, label } => self.build_notice_entry(
                     pane_id,
-                    NoticeKind::RestoredTarget { kind, label },
+                    NoticeKind::RestoredTarget {
+                        error: crate::pane_origin::check_target(&target).err(),
+                        target,
+                        label,
+                    },
                     window,
                     cx,
                 ),
