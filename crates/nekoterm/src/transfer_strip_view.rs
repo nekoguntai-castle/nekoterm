@@ -128,6 +128,14 @@ pub struct StripData {
     _tick: Option<Task<()>>,
 }
 
+/// What a window's strips held for browsers and terminals that move to another window with a tab
+/// (`StripData::take_owners` / `absorb`): their rows, what left, and the browsers to ask whether
+/// they are still open.
+pub struct MovedStrip {
+    state: StripState<UnifiedTransferRow>,
+    runners: HashMap<u64, WeakEntity<crate::files::FilesView>>,
+}
+
 impl StripData {
     pub fn new(source: StripSource) -> Self {
         StripData {
@@ -292,6 +300,29 @@ impl StripData {
     pub fn perform(&mut self, action: RowAction, row: &UnifiedTransferRow, cx: &mut Context<Self>) {
         if crate::transfers_data::perform_live(action, row, cx) {
             self.refresh(cx);
+        }
+    }
+
+    /// What this window's strips hold for `owners` (browsers and terminals moving to another
+    /// window with a tab; `tab_move`), taken out to go along.
+    pub fn take_owners(&mut self, owners: &[Owner]) -> MovedStrip {
+        let state = self.state.take_owners(|o| owners.contains(&o));
+        let runners = owners
+            .iter()
+            .filter_map(|o| match o {
+                Owner::Browser(id) => self.runners.remove(id).map(|w| (*id, w)),
+                Owner::Terminal(_) => None,
+            })
+            .collect();
+        MovedStrip { state, runners }
+    }
+
+    /// Hold what came with a tab from another window (`take_owners`). The caller looks again
+    /// once its root is free (`Root::refresh_strips`): a look reads the root.
+    pub fn absorb(&mut self, moved: MovedStrip) {
+        self.state.absorb(moved.state);
+        for (id, w) in moved.runners {
+            self.runners.entry(id).or_insert(w);
         }
     }
 
