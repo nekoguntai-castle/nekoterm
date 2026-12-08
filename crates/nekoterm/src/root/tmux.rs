@@ -510,6 +510,21 @@ impl Root {
                 format!("tmux {what} failed: {message}"),
                 cx,
             ),
+            TmuxUiAction::UnsentCloses { windows } => self.toast(
+                ToastLevel::Warning,
+                format!(
+                    "{windows} tmux window{} closed here {} not closed on the server: tmux ended \
+                     before it could be asked. {} again when you next attach.",
+                    if *windows == 1 { "" } else { "s" },
+                    if *windows == 1 { "was" } else { "were" },
+                    if *windows == 1 {
+                        "It shows"
+                    } else {
+                        "They show"
+                    },
+                ),
+                cx,
+            ),
             _ => {}
         }
     }
@@ -641,8 +656,12 @@ impl Root {
                     )
                 {
                     let torn = gw.controller.teardown(SessionEnd::Exited(0));
+                    let notices = gw.controller.take_notices();
                     let orig_label = gw.host_label.clone();
                     self.tmux_gateways.remove(&gateway_id);
+                    for n in &notices {
+                        self.show_tmux_notice(n, cx);
+                    }
                     self.teardown_tmux_virtual_tabs(&torn, window, cx);
                     self.restore_gateway_label(gateway_id, &orig_label, window, cx);
                     self.broadcast_reconcile(true, cx);
@@ -713,6 +732,9 @@ impl Root {
             return;
         }
         let (outbound, torn) = gw.controller.detach();
+        for n in &gw.controller.take_notices() {
+            self.show_tmux_notice(n, cx);
+        }
         if !outbound.is_empty() {
             self.write_tmux_gateway(gateway_id, &outbound, cx);
         }
@@ -743,6 +765,9 @@ impl Root {
             return;
         };
         let torn = gw.controller.on_gateway_disconnected(end);
+        for n in &gw.controller.take_notices() {
+            self.show_tmux_notice(n, cx);
+        }
         self.teardown_tmux_virtual_tabs(&torn, window, cx);
         self.restore_gateway_label(gateway_id, &gw.host_label, window, cx);
     }
@@ -1237,7 +1262,8 @@ impl Root {
                     self.write_tmux_gateway(gateway_id, &bytes, cx);
                 }
                 notice @ (TmuxUiAction::InputDropped { .. }
-                | TmuxUiAction::CommandFailed { .. }) => {
+                | TmuxUiAction::CommandFailed { .. }
+                | TmuxUiAction::UnsentCloses { .. }) => {
                     self.show_tmux_notice(&notice, cx);
                 }
             }
@@ -1347,6 +1373,7 @@ impl Root {
             .tab_index_by_id(tab_id)
             .is_some_and(|i| i == self.ws.active);
 
+        let shown_name = clean_name.clone();
         let was_new_tab = self.ws.tab_index_by_id(tab_id).is_none();
         if was_new_tab {
             if let Some(idx) = self
@@ -1356,11 +1383,14 @@ impl Root {
                 if active {
                     self.select(idx, window, cx);
                 }
+                self.tmux_window_placed(gateway_id, tmux_win);
             } else {
                 // No tab could be made: forget the window so its next sync starts afresh.
                 self.forget_tmux_tab(tab_id, cx);
+                self.toast_tmux_rebuild(&shown_name, cx);
             }
         } else if let Some(removed_states) = self.ws.sync_tab_layout(tab_id, layout, new_states) {
+            self.tmux_window_placed(gateway_id, tmux_win);
             if !removed_states.is_empty() {
                 self.cancel_pane_drag(window, cx);
             }
@@ -1392,6 +1422,7 @@ impl Root {
                 pane_ids: Vec::new(),
             }];
             self.teardown_tmux_virtual_tabs(&torn, window, cx);
+            self.toast_tmux_rebuild(&shown_name, cx);
         }
 
         self.broadcast_reconcile(false, cx);
@@ -1403,6 +1434,22 @@ impl Root {
         if let Some(gw) = self.tmux_gateways.get_mut(&gateway_id) {
             gw.controller.set_applying_inbound_layout(false);
         }
+    }
+
+    /// `Root` placed tmux window `tmux_win`'s tab: a later failure to place it may list again.
+    fn tmux_window_placed(&mut self, gateway_id: PaneId, tmux_win: TmuxWindowId) {
+        if let Some(gw) = self.tmux_gateways.get_mut(&gateway_id) {
+            gw.controller.window_placed(tmux_win);
+        }
+    }
+
+    /// One toast for a tmux tab that could not be placed and is being rebuilt from tmux.
+    fn toast_tmux_rebuild(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.toast(
+            ToastLevel::Info,
+            format!("Rebuilding the tab of tmux window \u{201c}{name}\u{201d} from tmux."),
+            cx,
+        );
     }
 
     /// Close virtual tmux tabs locally without sending `kill-pane` to tmux.
