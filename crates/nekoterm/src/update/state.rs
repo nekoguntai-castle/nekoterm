@@ -693,16 +693,75 @@ pub fn may_start_installer(since: Option<u64>) -> bool {
 pub enum Pending {
     /// Nothing stored.
     Nothing,
+    /// Another executable started that update (the installed and a portable exe share one data
+    /// folder): it is that one's to report. Leave the row alone, say nothing.
+    NotMine,
     /// Clear the row, say nothing (the update happened, or the value is not a version).
     ClearSilently,
     /// The update to this version was started but the running version is lower: say so, clear the row.
     NotInstalled(Version),
 }
 
-/// The row holds a version only, parsed strictly; anything else is cleared without a notice.
-pub fn pending_outcome(stored: Option<&str>, running: &Version) -> Pending {
-    let Some(text) = stored else {
+/// The pending-update row: the version an installer was started for and the executable that
+/// started it (its full path), stored together as one value so they cannot disagree. Only that
+/// executable acts on it at its next start (audit 2 L11).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingRow {
+    pub version: String,
+    pub exe: String,
+}
+
+impl PendingRow {
+    /// The stored form: `{"version": "X.Y.Z", "exe": "<path>"}`.
+    pub fn to_value(&self) -> serde_json::Value {
+        serde_json::json!({ "version": self.version, "exe": self.exe })
+    }
+}
+
+/// Are two executable paths (as [`PendingRow::exe`] holds them) the same file? On Windows
+/// (`case_insensitive`) case does not matter and `/` is `\`.
+pub fn same_exe(a: &str, b: &str, case_insensitive: bool) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if case_insensitive {
+        let norm = |s: &str| s.replace('/', "\\").to_lowercase();
+        norm(a) == norm(b)
+    } else {
+        a == b
+    }
+}
+
+/// What the row means to the executable `this_exe` (None: its path is unknown). A row written by
+/// another executable is [`Pending::NotMine`]. A bare version (written before the row named its
+/// executable) is anyone's, as it was. The version is parsed strictly; anything else is cleared
+/// without a notice.
+pub fn pending_outcome(
+    stored: Option<&serde_json::Value>,
+    running: &Version,
+    this_exe: Option<&str>,
+    case_insensitive: bool,
+) -> Pending {
+    let Some(value) = stored else {
         return Pending::Nothing;
+    };
+    let text = match value {
+        serde_json::Value::String(s) => s.as_str(),
+        serde_json::Value::Object(o) => {
+            let (Some(version), Some(exe)) = (
+                o.get("version").and_then(|v| v.as_str()),
+                o.get("exe")
+                    .and_then(|v| v.as_str())
+                    .filter(|e| !e.is_empty()),
+            ) else {
+                return Pending::ClearSilently;
+            };
+            if !this_exe.is_some_and(|me| same_exe(exe, me, case_insensitive)) {
+                return Pending::NotMine;
+            }
+            version
+        }
+        _ => return Pending::ClearSilently,
     };
     match Version::parse(text) {
         None => Pending::ClearSilently,
@@ -1323,13 +1382,27 @@ mod tests {
     #[test]
     fn the_pending_update_row_at_start_up() {
         let run = v(0, 1, 0);
+        let s = |t: &str| serde_json::Value::String(t.into());
+        let pending_outcome = |stored: Option<serde_json::Value>, run: &Version| -> Pending {
+            super::pending_outcome(stored.as_ref(), run, Some("/opt/nekoterm/nekoterm"), false)
+        };
         assert_eq!(pending_outcome(None, &run), Pending::Nothing);
         assert_eq!(
-            pending_outcome(Some("0.2.0"), &run),
+            pending_outcome(Some(s("0.2.0")), &run),
             Pending::NotInstalled(v(0, 2, 0))
         );
-        assert_eq!(pending_outcome(Some("0.1.0"), &run), Pending::ClearSilently);
-        assert_eq!(pending_outcome(Some("0.0.9"), &run), Pending::ClearSilently);
+        assert_eq!(
+            pending_outcome(Some(s("0.1.0")), &run),
+            Pending::ClearSilently
+        );
+        assert_eq!(
+            pending_outcome(Some(s("0.0.9")), &run),
+            Pending::ClearSilently
+        );
+        assert_eq!(
+            pending_outcome(Some(serde_json::json!(5)), &run),
+            Pending::ClearSilently
+        );
         for bad in [
             "",
             "x",
@@ -1340,11 +1413,67 @@ mod tests {
             "9999999.0.0",
         ] {
             assert_eq!(
-                pending_outcome(Some(bad), &run),
+                pending_outcome(Some(s(bad)), &run),
                 Pending::ClearSilently,
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn only_the_exe_that_started_an_update_acts_on_its_pending_row() {
+        // Audit 2 L11: the installed and a portable exe share the data folder. The installed
+        // one starts an installer; the portable one (older, still 0.1.0) starts next. It must
+        // not report "the update to 0.2.0 was not installed" nor clear the row: the row is the
+        // installed exe's.
+        let run = v(0, 1, 0);
+        let installed = r"C:\Users\u\AppData\Local\Programs\NekoTerm\nekoterm.exe";
+        let portable = r"D:\tools\nekoterm-portable.exe";
+        let row = PendingRow {
+            version: "0.2.0".into(),
+            exe: installed.into(),
+        }
+        .to_value();
+        assert_eq!(
+            pending_outcome(Some(&row), &run, Some(portable), true),
+            Pending::NotMine
+        );
+        assert_eq!(
+            pending_outcome(Some(&row), &run, None, true),
+            Pending::NotMine
+        );
+        // The exe that wrote it, spelled with another case and separator on Windows.
+        let same = installed.to_uppercase().replace('\\', "/");
+        assert_eq!(
+            pending_outcome(Some(&row), &run, Some(&same), true),
+            Pending::NotInstalled(v(0, 2, 0))
+        );
+        // Updated: the same exe now runs 0.2.0.
+        assert_eq!(
+            pending_outcome(Some(&row), &v(0, 2, 0), Some(installed), true),
+            Pending::ClearSilently
+        );
+        // Elsewhere the path is compared as it is.
+        let row = PendingRow {
+            version: "0.2.0".into(),
+            exe: "/opt/nekoterm/nekoterm".into(),
+        }
+        .to_value();
+        assert_eq!(
+            pending_outcome(Some(&row), &run, Some("/opt/NekoTerm/nekoterm"), false),
+            Pending::NotMine
+        );
+        // A row with no version, or no exe, is cleared without a notice.
+        let broken = serde_json::json!({ "exe": installed });
+        assert_eq!(
+            pending_outcome(Some(&broken), &run, Some(installed), true),
+            Pending::ClearSilently
+        );
+        let no_exe = serde_json::json!({ "version": "0.2.0" });
+        assert_eq!(
+            pending_outcome(Some(&no_exe), &run, Some(installed), true),
+            Pending::ClearSilently
+        );
     }
 
     #[test]
