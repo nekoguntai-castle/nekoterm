@@ -493,6 +493,42 @@ impl<R> StripState<R> {
         });
     }
 
+    /// Take out everything held for the owners `of` names: their rows and what left with them. A
+    /// browser or terminal moving to another window takes this along (`tab_move`), so a row
+    /// dismissed or timed out here does not show again there.
+    pub fn take_owners(&mut self, of: impl Fn(Owner) -> bool) -> StripState<R> {
+        let (moved, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.tracked)
+            .into_iter()
+            .partition(|t| of(t.owner));
+        self.tracked = kept;
+        let mut left = HashMap::new();
+        self.left.retain(|k, o| {
+            if of(*o) {
+                left.insert(k.clone(), *o);
+                false
+            } else {
+                true
+            }
+        });
+        StripState {
+            tracked: moved,
+            left,
+        }
+    }
+
+    /// Hold what another window's strip held for owners that came here (`take_owners`). A row
+    /// this strip already holds keeps its own state.
+    pub fn absorb(&mut self, other: StripState<R>) {
+        for t in other.tracked {
+            if !self.tracked.iter().any(|h| h.id == t.id) {
+                self.tracked.push(t);
+            }
+        }
+        for (k, o) in other.left {
+            self.left.entry(k).or_insert(o);
+        }
+    }
+
     /// Dismiss a row that does not run (its x). True when there was one.
     pub fn dismiss(&mut self, id: &str) -> bool {
         let Some(i) = self.tracked.iter().position(|t| t.id == id) else {
@@ -592,6 +628,43 @@ mod tests {
 
     fn all_alive(_: PaneId) -> bool {
         true
+    }
+
+    #[test]
+    fn a_browser_that_moves_takes_its_rows_and_dismissals_along() {
+        // Review of item 12: a browser that went to another window showed its dismissed failed
+        // rows again there (each window has its own strip state).
+        let now = Instant::now();
+        let r = StripRoute::Server(None);
+        let mut here: StripState<()> = StripState::default();
+        observe(
+            &mut here,
+            now,
+            vec![
+                seen("bad", TransferStatus::Failed, r, Some(1)),
+                seen("run", TransferStatus::Active, r, Some(1)),
+                seen("other", TransferStatus::Failed, r, Some(2)),
+            ],
+            |_| Gone::Dropped,
+        );
+        assert!(here.dismiss("bad"));
+        let moved = here.take_owners(|o| o == Owner::Browser(1));
+        assert_eq!(here.tracked().len(), 1, "browser 2's row stays");
+        assert!(!here.has_left("bad"));
+        let mut there: StripState<()> = StripState::default();
+        there.absorb(moved);
+        assert!(there.has_left("bad"));
+        observe(
+            &mut there,
+            now,
+            vec![
+                seen("bad", TransferStatus::Failed, r, Some(1)),
+                seen("run", TransferStatus::Active, r, Some(1)),
+            ],
+            |_| Gone::Dropped,
+        );
+        let ids: Vec<&str> = there.tracked().iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["run"], "the dismissed row stays dismissed");
     }
 
     fn ids(v: Vec<&Tracked<()>>) -> Vec<String> {

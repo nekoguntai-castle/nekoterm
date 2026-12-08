@@ -18,7 +18,9 @@
 //! * A path being typed in the browser is not interrupted; that change is not replayed.
 //! * A browser that is not ready (no dock yet, no connected view, hidden, a dialog open) is waited
 //!   for: the look is not noted, so opening the dock later goes to the terminal's folder.
-//! * Reports from another host than the pane's own server (nested ssh) are ignored (`accept_host`).
+//! * Reports from another host than the pane's own server (nested ssh) are ignored (`Followed`). The
+//!   home is kept with the connection it was learned on, so a pane pointed at another server
+//!   (Edit and retry, a bookmark whose host changed) learns its new home from its next report.
 
 /// What the terminal reported at one look: which pane it was and its folder, as reported.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,20 +133,108 @@ pub fn reload_applies(read_gen: Option<u64>, written: Option<u64>, pending: u32)
         }
 }
 
-/// Is a report from `reported` the pane's own server? The first host a pane reports is taken as
-/// its server (kept in `home`); later reports from another host (a nested `ssh` inside the
-/// session) are not. A report without a host is accepted. Limit: if the first report already
-/// comes from a nested session, that one counts as home.
-pub fn accept_host(home: &mut Option<String>, reported: Option<&str>) -> bool {
-    let Some(h) = reported else {
-        return true;
-    };
-    match home {
-        None => {
-            *home = Some(h.to_string());
-            true
+/// What is kept for one pane, all of it for the connection `conn` it was learned on.
+#[derive(Clone, Debug)]
+struct Record<P, C> {
+    conn: C,
+    /// The pane's own server: the first host its shell reported on this connection.
+    home: Option<String>,
+    /// The last look acted on (`decide`'s `last`).
+    last: Option<Seen<P>>,
+}
+
+/// Per pane: its own server, for telling its reports from those of a nested `ssh` (the first
+/// host a pane reports is taken as its server; later reports from another host are not followed;
+/// a report without a host is accepted), and the last look acted on. Everything is kept with the
+/// connection it was learned on: a pane now connected elsewhere (Edit and retry) starts again.
+/// Limit: if the first report already comes from a nested session, that one counts as home.
+#[derive(Debug)]
+pub struct Followed<P, C> {
+    by_pane: std::collections::HashMap<P, Record<P, C>>,
+}
+
+impl<P, C> Default for Followed<P, C> {
+    fn default() -> Self {
+        Followed {
+            by_pane: std::collections::HashMap::new(),
         }
-        Some(own) => own.eq_ignore_ascii_case(h),
+    }
+}
+
+impl<P: Eq + std::hash::Hash + Clone, C: PartialEq + Clone> Followed<P, C> {
+    /// The record of `pane` for the connection `conn`.
+    fn record(&mut self, pane: &P, conn: &C) -> &mut Record<P, C> {
+        let r = self.by_pane.entry(pane.clone()).or_insert_with(|| Record {
+            conn: conn.clone(),
+            home: None,
+            last: None,
+        });
+        if r.conn != *conn {
+            // Another connection: nothing learned on the old one holds (home and last look).
+            *r = Record {
+                conn: conn.clone(),
+                home: None,
+                last: None,
+            };
+        }
+        r
+    }
+
+    /// Is a report from `reported` the own server of `pane`, now connected as `conn`?
+    pub fn accept(&mut self, pane: &P, conn: &C, reported: Option<&str>) -> bool {
+        let Some(h) = reported else {
+            return true;
+        };
+        let r = self.record(pane, conn);
+        match &r.home {
+            Some(own) => own.eq_ignore_ascii_case(h),
+            None => {
+                r.home = Some(h.to_string());
+                true
+            }
+        }
+    }
+
+    /// The last look acted on for `pane` on the connection `conn`.
+    pub fn last(&self, pane: &P, conn: &C) -> Option<&Seen<P>> {
+        self.by_pane
+            .get(pane)
+            .filter(|r| r.conn == *conn)
+            .and_then(|r| r.last.as_ref())
+    }
+
+    /// Note the look acted on (its pane, connected as `conn`).
+    pub fn note(&mut self, conn: &C, seen: Seen<P>) {
+        let pane = seen.pane.clone();
+        self.record(&pane, conn).last = Some(seen);
+    }
+
+    /// Forget every last look (the switch changed): the next look counts as a change.
+    pub fn forget_looks(&mut self) {
+        for r in self.by_pane.values_mut() {
+            r.last = None;
+        }
+    }
+
+    /// Forget the panes `keep` says no to.
+    pub fn retain(&mut self, mut keep: impl FnMut(&P) -> bool) {
+        self.by_pane.retain(|p, _| keep(p));
+    }
+
+    /// Take the records of `panes` out (their tab moves to another window): home and last look
+    /// leave together, with the connection they were learned on.
+    pub fn take_panes(&mut self, panes: &[P]) -> Followed<P, C> {
+        Followed {
+            by_pane: panes
+                .iter()
+                .filter_map(|p| self.by_pane.remove_entry(p))
+                .collect(),
+        }
+    }
+
+    /// Take in the records that came with a moved tab (`take_panes` in the window it left).
+    pub fn absorb(&mut self, moved: Followed<P, C>) {
+        self.by_pane.extend(moved.by_pane);
     }
 }
 
@@ -329,17 +419,81 @@ mod tests {
 
     #[test]
     fn only_the_panes_own_server_is_followed() {
-        let mut home = None;
-        assert!(accept_host(&mut home, Some("a.example")));
-        assert_eq!(home.as_deref(), Some("a.example"));
-        assert!(accept_host(&mut home, Some("A.example")));
+        let mut homes: Followed<u32, &str> = Followed::default();
+        assert!(homes.accept(&1, &"conn-a", Some("a.example")));
+        assert!(homes.accept(&1, &"conn-a", Some("A.example")));
         // A nested ssh to another machine.
-        assert!(!accept_host(&mut home, Some("b.example")));
-        assert_eq!(home.as_deref(), Some("a.example"));
+        assert!(!homes.accept(&1, &"conn-a", Some("b.example")));
+        assert!(homes.accept(&1, &"conn-a", Some("a.example")));
         // No host given: accepted, and it does not set the home.
-        let mut h2 = None;
-        assert!(accept_host(&mut h2, None));
-        assert_eq!(h2, None);
-        assert!(accept_host(&mut home, None));
+        assert!(homes.accept(&2, &"conn-a", None));
+        assert!(homes.accept(&2, &"conn-a", Some("c.example")));
+        assert!(homes.accept(&1, &"conn-a", None));
+        // Another pane learns its own.
+        assert!(homes.accept(&3, &"conn-a", Some("b.example")));
+    }
+
+    #[test]
+    fn a_moved_panes_record_leaves_whole_and_arrives_whole() {
+        // The pane's tab moves to another window: its home and its last look go together, and
+        // the window it left keeps nothing for it.
+        let mut from: Followed<u32, &str> = Followed::default();
+        assert!(from.accept(&1, &"host a", Some("a.example")));
+        from.note(&"host a", seen(1, Some("/srv/app")));
+        assert!(from.accept(&2, &"host a", Some("a.example")));
+        let moved = from.take_panes(&[1]);
+        assert!(from.last(&1, &"host a").is_none());
+        // Pane 2 stayed, and still has its home: a nested host is refused.
+        assert!(!from.accept(&2, &"host a", Some("nested.example")));
+        let mut to: Followed<u32, &str> = Followed::default();
+        to.absorb(moved);
+        // The home came along: the nested host is still refused, the home still accepted.
+        assert!(!to.accept(&1, &"host a", Some("nested.example")));
+        assert!(to.accept(&1, &"host a", Some("a.example")));
+        assert_eq!(
+            to.last(&1, &"host a").and_then(|s| s.folder.as_deref()),
+            Some("/srv/app")
+        );
+    }
+
+    #[test]
+    fn a_retargeted_pane_goes_to_the_same_folder_on_its_new_host() {
+        let mut f: Followed<u32, &str> = Followed::default();
+        let browser = ready(Some("/elsewhere"));
+        // Seen and acted on for the first host.
+        assert!(f.accept(&1, &"host a", Some("a.example")));
+        let now = seen(1, Some("/srv/app"));
+        assert_eq!(
+            decide(f.last(&1, &"host a"), &now, browser),
+            Follow::Go("/srv/app".into())
+        );
+        f.note(&"host a", now);
+        // Edit and retry to host b, whose shell starts in the same path: the browser of host b
+        // has not been there, so it goes.
+        assert!(f.accept(&1, &"host b", Some("b.example")));
+        let now = seen(1, Some("/srv/app"));
+        assert_eq!(
+            decide(f.last(&1, &"host b"), &now, browser),
+            Follow::Go("/srv/app".into())
+        );
+        // On the same connection, nothing new.
+        f.note(&"host b", now.clone());
+        assert_eq!(decide(f.last(&1, &"host b"), &now, browser), Follow::Idle);
+        // Turning the switch on again counts as a change.
+        f.forget_looks();
+        assert!(f.last(&1, &"host b").is_none());
+    }
+
+    #[test]
+    fn a_retargeted_pane_accepts_its_new_host() {
+        let mut homes: Followed<u32, &str> = Followed::default();
+        assert!(homes.accept(&1, &"bookmark one", Some("a.example")));
+        // "Edit and retry" pointed the pane at another server: its shell is home now.
+        assert!(homes.accept(&1, &"edited: b", Some("b.example")));
+        assert!(!homes.accept(&1, &"edited: b", Some("a.example")));
+        // A reconnect to the same target keeps the home it learned.
+        assert!(homes.accept(&1, &"edited: b", Some("B.example")));
+        homes.retain(|_| false);
+        assert!(homes.accept(&1, &"edited: b", Some("c.example")));
     }
 }

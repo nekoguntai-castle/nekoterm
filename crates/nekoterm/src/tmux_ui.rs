@@ -1049,6 +1049,11 @@ impl TmuxController {
         self.window_to_tab.values().copied().collect()
     }
 
+    /// How many tmux windows this gateway shows as tabs.
+    pub fn tab_count(&self) -> usize {
+        self.window_to_tab.len()
+    }
+
     /// The tmux window mirrored by native tab `tab_id`, if this gateway owns that tab. The
     /// controller is the only owner of the tab/window mirror; `Root` reads it through here.
     pub fn window_for_tab(&self, tab_id: u64) -> Option<TmuxWindowId> {
