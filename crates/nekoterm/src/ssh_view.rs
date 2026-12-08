@@ -1022,6 +1022,15 @@ fn touch_log_lines(
     lines
 }
 
+/// The log line while this connection waits for another connection's security-key touch (the
+/// agent signs one at a time; this pane's own touch request comes after it).
+fn queued_log_line(hop: &nekoterm_core::ssh::Hop) -> String {
+    format!(
+        "Waiting for another connection's security-key touch before asking for yours ({})...",
+        hop.describe()
+    )
+}
+
 /// Pure transition rule for `touch_waiting` across `Progress` notifications.
 fn apply_touch_progress(touch: &mut Option<TouchPromptState>, p: &Progress) {
     match p {
@@ -1046,7 +1055,7 @@ fn apply_touch_progress(touch: &mut Option<TouchPromptState>, p: &Progress) {
         | Progress::Authenticating { .. } => {
             *touch = None;
         }
-        Progress::Banner { .. } | Progress::Warning(_) => {}
+        Progress::Banner { .. } | Progress::Warning(_) | Progress::SecurityKeyQueued { .. } => {}
     }
 }
 
@@ -4246,6 +4255,10 @@ impl SshView {
                         self.set_state(State::Authenticating);
                     }
                     Progress::SecurityKeyDone { .. } => {}
+                    Progress::SecurityKeyQueued { hop } => {
+                        self.log_ours(queued_log_line(&hop));
+                        self.set_state(State::Authenticating);
+                    }
                     Progress::Connected => self.log_ours("Connected."),
                 }
                 cx.notify();
@@ -8435,6 +8448,22 @@ mod touch_prompt_tests {
     /// or the next hop is a new question, so a window dialog for the old one never acts on it),
     /// asked only while no prompt is open and the session is not down, and gone when the touch
     /// completes, fails or times out (`SecurityKeyDone`).
+    /// Audit 2 L6 review: a connection waiting for another connection's touch says so in its log;
+    /// that wait is not a touch question (no callout, no 60 s yet) and not interactive.
+    #[test]
+    fn waiting_for_another_connections_touch_is_logged_not_asked() {
+        let mut touch: Option<TouchPromptState> = None;
+        let queued = Progress::SecurityKeyQueued { hop: test_hop() };
+        apply_touch_progress(&mut touch, &queued);
+        assert!(touch.is_none());
+        assert!(!progress_is_interactive(&queued));
+        let line = queued_log_line(&test_hop());
+        assert!(
+            line.starts_with("Waiting for another connection's security-key touch"),
+            "{line}"
+        );
+    }
+
     #[test]
     fn a_touch_wait_is_the_panes_own_question() {
         let mut touch: Option<TouchPromptState> = None;
