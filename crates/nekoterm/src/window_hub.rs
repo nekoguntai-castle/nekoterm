@@ -4665,6 +4665,7 @@ mod tests {
             value,
             disk,
             widths: [None, None],
+            again: false,
         };
         let commit = std::sync::Mutex::new(0);
         write_panel(&svc, &commit, w, Floats::NONE).expect("written");
