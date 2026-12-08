@@ -13235,6 +13235,8 @@ impl Root {
         if values.is_empty() {
             return;
         }
+        // The widths before a pair widened a side go with the widths (`PanelMemory`).
+        let memory = self.memory_setting(cx);
         app::with_store(
             cx,
             move |s| {
@@ -13242,6 +13244,8 @@ impl Root {
                     for (k, w) in values {
                         st.extra.insert(k.to_string(), serde_json::json!(w));
                     }
+                    st.extra
+                        .insert(crate::left_panel::keys::MEMORY.to_string(), memory);
                 });
             },
             |_, _, _| {},
@@ -22389,6 +22393,122 @@ mod gpui_tests {
             assert!(r.view_on_screen(View::LocalFiles));
             assert_eq!(r.local_strip_at(), LocalStripAt::Local);
         });
+    }
+
+    /// The Files icon's memory is saved with the panel: what the settings hold is what the
+    /// window knows (also after a placement on purpose, `show_local_instead`, which forgets
+    /// where the file views were hidden from), and a fresh window that reads it brings the pair
+    /// back side by side on the right with the bookmarks staying left. (A gpui test: runs on
+    /// Linux, not on Windows.)
+    #[gpui::test]
+    fn the_files_icon_memory_is_saved_with_the_panel_and_read_by_a_fresh_window(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::left_panel::{
+            Arrange, Docking, PanelMemory, PanelMode, Side, Sides, View, keys,
+        };
+        let (root, cx) = open_test_root(cx);
+        let refresh = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        };
+        let stored = |cx: &mut VisualTestContext| {
+            cx.update(|_, app| {
+                app.global::<Services>()
+                    .store()
+                    .settings()
+                    .expect("settings")
+            })
+        };
+        // The memory in the settings, read for the sides in the settings.
+        let saved_memory = |cx: &mut VisualTestContext| {
+            let s = stored(cx);
+            let sides = Docking::from_settings(
+                |k| s.extra.get(k).and_then(|v| v.as_str()).map(str::to_string),
+                |k| s.extra.get(k).and_then(|v| v.as_f64()),
+            )
+            .sides;
+            let word = s
+                .extra
+                .get(keys::MEMORY)
+                .and_then(|v| v.as_str())?
+                .to_string();
+            PanelMemory::parse(&word, sides)
+        };
+        let pair = PanelMode::alone(View::LocalFiles).next_to(
+            View::LocalFiles,
+            View::Files,
+            false,
+            Arrange::SideBySide,
+        );
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                r.set_sides(
+                    Sides {
+                        left: Some(PanelMode::BOOKMARKS),
+                        right: Some(pair),
+                        bottom: None,
+                    },
+                    window,
+                    cx,
+                )
+            })
+        });
+        refresh(cx);
+        // The Files icon hides the pair: the settings hold where it was.
+        let at = cx.debug_bounds("rail-files").expect("icon drawn").center();
+        cx.simulate_click(at, gpui::Modifiers::none());
+        refresh(cx);
+        let (live, widened) = root.read_with(cx, |r, _| {
+            assert!(!r.panel.sides.holds(View::Files), "{:?}", r.panel.sides);
+            (r.view_last, r.widened)
+        });
+        let m = saved_memory(cx).expect("the memory is saved with the sides");
+        assert_eq!(m.last, live);
+        assert_eq!(m.widened, widened);
+        // A fresh window (nothing remembered, nothing loaded yet) reads the settings.
+        let s = stored(cx);
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                r.view_last = Default::default();
+                r.widened = Default::default();
+                r.panel_loaded = false;
+                r.load_panel(&s, None, window, cx);
+            })
+        });
+        refresh(cx);
+        root.read_with(cx, |r, _| assert_eq!(r.view_last, live));
+        let at = cx.debug_bounds("rail-files").expect("icon drawn").center();
+        cx.simulate_click(at, gpui::Modifiers::none());
+        refresh(cx);
+        root.read_with(cx, |r, _| {
+            let m = r.panel.sides.right.expect("the right side");
+            assert_eq!(m.arrange(), Arrange::SideBySide, "{m:?}");
+            assert_eq!(m.cell_of(View::LocalFiles), Some(0), "{m:?}");
+            assert_eq!(m.cell_of(View::Files), Some(1), "{m:?}");
+            assert_eq!(r.panel.sides.left, Some(PanelMode::BOOKMARKS));
+            assert_eq!(r.view_last.get(View::Bookmarks), Side::Left);
+        });
+        // A placement on purpose: what the window decided is what is saved.
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                r.set_sides(
+                    Sides {
+                        left: Some(PanelMode::BOOKMARKS),
+                        right: Some(PanelMode::FILES),
+                        bottom: None,
+                    },
+                    window,
+                    cx,
+                );
+                r.show_local_instead(window, cx);
+            })
+        });
+        refresh(cx);
+        let live = root.read_with(cx, |r, _| r.view_last);
+        let m = saved_memory(cx).expect("the memory is saved with the sides");
+        assert_eq!(m.last, live, "the disk keeps what the window dropped");
     }
 
     /// The owner's report (rc.9): This computer and Server side by side on the right, then the
