@@ -331,11 +331,11 @@ impl Root {
         nekoterm_store::profiles::Resolved,
         Arc<Vec<nekoterm_store::env_label::EnvLabel>>,
     ) {
-        if let Some(vp) = self.tmux_virtual_panes.get(&pane)
-            && vp.gateway != pane
-            && let Some(gw_ps) = self.ws.pane(vp.gateway)
+        if let Some(gateway) = self.tmux_gateway_of_pane(pane)
+            && gateway != pane
+            && let Some(gw_ps) = self.ws.pane(gateway)
         {
-            return self.resolve_pane_env_parts(vp.gateway, gw_ps, cx);
+            return self.resolve_pane_env_parts(gateway, gw_ps, cx);
         }
         let sidebar = self.sidebar.read(cx);
         let edited = ps.is_edited(cx);
@@ -433,9 +433,8 @@ impl Root {
             return (tab_mark::Mark::NONE, None);
         };
         let source_ps = self
-            .tmux_virtual_panes
-            .get(&pane)
-            .and_then(|vp| self.ws.pane(vp.gateway))
+            .tmux_gateway_of_pane(pane)
+            .and_then(|gateway| self.ws.pane(gateway))
             .unwrap_or(ps);
         let tree_gen = self.sidebar.read(cx).tree_gen();
         let private = self.pane_is_private(pane);

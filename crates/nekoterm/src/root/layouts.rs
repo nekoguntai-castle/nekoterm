@@ -853,7 +853,7 @@ impl Root {
             };
             let Some(restored) =
                 session_restore::capture_tab(&layout, &tab.title, tab.name.as_deref(), &|id| {
-                    if self.tmux_virtual_panes.contains_key(&id) {
+                    if self.is_tmux_pane(id) {
                         return SessionLeafSource::WhatsNew;
                     }
                     match self.ws.pane(id) {
