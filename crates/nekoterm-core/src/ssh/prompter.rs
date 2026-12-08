@@ -296,6 +296,11 @@ pub enum Progress {
     SecurityKeyDone {
         hop: Hop,
     },
+    /// This connection waits for another connection's security-key touch: the agent signs one at a
+    /// time, so its own touch request (and its timeout) comes when that one is over.
+    SecurityKeyQueued {
+        hop: Hop,
+    },
     Connected,
 }
 
