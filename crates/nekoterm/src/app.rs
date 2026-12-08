@@ -463,6 +463,8 @@ pub enum DialogKind {
     Keygen,
     /// Discover local Docker containers & Kubernetes pods and attach a shell.
     Containers,
+    /// Discover hosts across Tailscale, opt-in AWS EC2/SSM, and local VMs.
+    HostDiscovery,
     /// Manage user-configured stdio MCP servers (`ui.mcp_servers`).
     McpServers,
     /// Any other dialog entity (it must emit `AppRequest` and provide its focus handle).
@@ -529,6 +531,11 @@ pub enum AppRequest {
     ConnectQuick(String),
     /// Open a local PTY shell attached to a Docker container or Kubernetes pod.
     AttachContainer(nekoterm_core::containers::AttachTarget),
+    /// Open a local PTY shell for a discovered host (AWS SSM, WSL, Multipass, Lima).
+    OpenDiscoveredLocal {
+        title: String,
+        connect: nekoterm_core::host_discovery::HostConnect,
+    },
     /// Open a new local tab running a discovered shell profile.
     OpenShellProfile(nekoterm_core::shell::ShellProfile),
     /// Switch to an open tab by its stable tab id.

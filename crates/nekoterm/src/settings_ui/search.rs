@@ -275,6 +275,8 @@ impl SettingsDialog {
             self.ai_endpoint.read(cx).focus_handle(cx),
             self.ai_model.read(cx).focus_handle(cx),
             self.ai_key_input.read(cx).focus_handle(cx),
+            self.discovery_aws_profile.read(cx).focus_handle(cx),
+            self.discovery_aws_region.read(cx).focus_handle(cx),
             l.directory.read(cx).focus_handle(cx),
             l.pattern.read(cx).focus_handle(cx),
             self.size.read(cx).focus_handle(cx),
@@ -686,6 +688,20 @@ impl SettingsDialog {
                         .unwrap_or("")
                         .to_string();
                     self.ai_model.update(cx, |f, cx| f.set_text(&t, cx));
+                }
+                crate::host_discovery_ui::KEY_AWS_PROFILE => {
+                    let t = crate::host_discovery_ui::aws_profile(&self.s);
+                    self.discovery_aws_profile
+                        .update(cx, |f, cx| f.set_text(&t, cx));
+                    self.discovery_aws_profile_err =
+                        crate::host_discovery_ui::aws_option_problem(&t, "AWS profile");
+                }
+                crate::host_discovery_ui::KEY_AWS_REGION => {
+                    let t = crate::host_discovery_ui::aws_region(&self.s);
+                    self.discovery_aws_region
+                        .update(cx, |f, cx| f.set_text(&t, cx));
+                    self.discovery_aws_region_err =
+                        crate::host_discovery_ui::aws_option_problem(&t, "AWS region");
                 }
                 crate::layouts_ui::STARTUP_LAYOUT_ID_KEY => {
                     let v = crate::layouts_ui::startup_layout_id(&self.s);

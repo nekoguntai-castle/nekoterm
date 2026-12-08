@@ -299,6 +299,8 @@ pub enum Action {
     GenerateSshKey,
     /// Discover and attach to local Docker containers and Kubernetes pods.
     Containers,
+    /// Discover hosts across Tailscale, opt-in AWS EC2/SSM, and local VMs.
+    DiscoverHosts,
     /// Show or hide the right-side AI assistant drawer.
     ToggleAiAssistant,
     /// Show or hide the right-side widgets drawer.
@@ -1101,6 +1103,11 @@ pub const KINDS: &[KindInfo] = &[
     plain("manage_triggers", "Highlights & triggers...", &[]),
     plain("generate_ssh_key", "Generate SSH key...", &[]),
     plain("containers", "Containers (Docker / Kubernetes)...", &[]),
+    plain(
+        "discover_hosts",
+        "Discover hosts (Tailscale / Cloud / VMs)...",
+        &[],
+    ),
     plain("toggle_ai_assistant", "Toggle AI assistant", &[]),
     plain("toggle_widgets", "Toggle widgets drawer", &[]),
     plain("manage_mcp_servers", "Manage MCP servers", &[]),
@@ -1620,6 +1627,7 @@ impl Action {
             Action::ManageTriggers => ("manage_triggers", vec![]),
             Action::GenerateSshKey => ("generate_ssh_key", vec![]),
             Action::Containers => ("containers", vec![]),
+            Action::DiscoverHosts => ("discover_hosts", vec![]),
             Action::ToggleAiAssistant => ("toggle_ai_assistant", vec![]),
             Action::ToggleWidgets => ("toggle_widgets", vec![]),
             Action::ManageMcpServers => ("manage_mcp_servers", vec![]),
@@ -2063,6 +2071,7 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         "manage_triggers" => Action::ManageTriggers,
         "generate_ssh_key" => Action::GenerateSshKey,
         "containers" => Action::Containers,
+        "discover_hosts" => Action::DiscoverHosts,
         "toggle_ai_assistant" => Action::ToggleAiAssistant,
         "toggle_widgets" => Action::ToggleWidgets,
         "manage_mcp_servers" => Action::ManageMcpServers,
@@ -4293,9 +4302,10 @@ mod tests {
                 Action::CyclePanelTab { .. } => 86,
                 Action::ToggleObserveMode => 87,
                 Action::ToggleFleetDiff => 88,
+                Action::DiscoverHosts => 89,
             }
         }
-        const VARIANTS: usize = 89;
+        const VARIANTS: usize = 90;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -4667,6 +4677,7 @@ mod tests {
                 | Action::ManageTriggers
                 | Action::GenerateSshKey
                 | Action::Containers
+                | Action::DiscoverHosts
                 | Action::ToggleAiAssistant
                 | Action::ToggleWidgets
                 | Action::ManageMcpServers

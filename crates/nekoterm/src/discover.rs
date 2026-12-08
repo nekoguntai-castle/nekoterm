@@ -103,7 +103,8 @@ pub fn group_of(a: &Action) -> Group {
         | Action::TelnetDetails
         | Action::DismissNotices
         | Action::NoticeHistory
-        | Action::Containers => Group::Connections,
+        | Action::Containers
+        | Action::DiscoverHosts => Group::Connections,
         Action::ToggleSidebar
         | Action::ToggleQuickCommands
         | Action::FocusSidebar

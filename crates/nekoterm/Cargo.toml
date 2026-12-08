@@ -25,7 +25,7 @@ update-test-hooks = ["nekoterm-core/update-test-hooks", "test-hooks"]
 test-hooks = []
 
 [dependencies]
-nekoterm-core = { path = "../nekoterm-core", default-features = false, features = ["ssh", "telnet", "serial", "update", "inband", "remote-desktop", "ai", "mcp"] }
+nekoterm-core = { path = "../nekoterm-core", default-features = false, features = ["ssh", "telnet", "serial", "update", "inband", "remote-desktop", "ai", "mcp", "discovery"] }
 nekoterm-ipc = { path = "../nekoterm-ipc" }
 nekoterm-report = { path = "../nekoterm-report" }
 nekoterm-store = { path = "../nekoterm-store" }
