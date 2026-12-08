@@ -347,3 +347,38 @@ fn panes_of_a_session_are_sized_for_the_second_row_in_the_frame_it_appears(
         after.h
     );
 }
+
+#[gpui::test]
+fn a_name_the_person_gave_a_session_entry_shows_in_the_row_and_the_picker(
+    cx: &mut TestAppContext,
+) {
+    let (root, cx) = test_root(cx);
+    root.update_in(cx, |r, window, cx| {
+        let g = add_gateway_tab(r, "g", window, cx);
+        attach(r, &g, window, cx);
+        let main_title = |r: &Root, cx: &gpui::App| {
+            let specs = r.tab_specs(cx);
+            let rows = r.tmux_rows_for(&specs);
+            let sessions = r.tmux_sessions(&specs);
+            let (main, _, _) = r.main_row_specs(&specs, &rows, &sessions);
+            main[0].title.clone()
+        };
+        let picker_title = |r: &Root, cx: &gpui::App| {
+            let (specs, _) = r.picker_specs(cx);
+            specs
+                .iter()
+                .find(|s| s.id == g.tab_id)
+                .map(|s| s.title.clone())
+                .expect("gateway in the picker")
+        };
+        let automatic = main_title(r, cx);
+        assert!(automatic.starts_with("work \u{b7} "), "{automatic}");
+        assert_eq!(picker_title(r, cx), automatic);
+        assert!(r.ws.set_tab_name(g.tab_id, Some("deploys".into())));
+        assert_eq!(main_title(r, cx), "deploys");
+        assert_eq!(picker_title(r, cx), "deploys");
+        // Back to the automatic name: the session's title again.
+        assert!(r.ws.set_tab_name(g.tab_id, None));
+        assert_eq!(main_title(r, cx), automatic);
+    });
+}
