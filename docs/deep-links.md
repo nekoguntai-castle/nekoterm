@@ -1,14 +1,14 @@
-# Deep links: registering NekoTerm as the `ssh://`, `telnet://`, `rdp://`, and `vnc://` handler
+# Deep links: registering NekoTerm as the `ssh://`, `sftp://`, `telnet://`, `rdp://`, and `vnc://` handler
 
 What the application does with a link is described in [features/links-and-command-line.md](features/links-and-command-line.md). Registering the
 application with the operating system is packaging work and is not done in code. This page records what is needed.
 
 ## Linux
 
-`assets/nekoterm-url-handler.desktop` declares `MimeType=x-scheme-handler/ssh;x-scheme-handler/telnet;` and
+`assets/nekoterm-url-handler.desktop` declares `MimeType=x-scheme-handler/ssh;x-scheme-handler/sftp;x-scheme-handler/telnet;` and
 `Exec=nekoterm %u` (one URL per launch). A package installs it under `/usr/share/applications/`. For one user:
 copy it to `~/.local/share/applications/`, refresh that folder's desktop database, then run
-`xdg-mime default nekoterm-url-handler.desktop x-scheme-handler/ssh x-scheme-handler/telnet`. No script or test in this
+`xdg-mime default nekoterm-url-handler.desktop x-scheme-handler/ssh x-scheme-handler/sftp x-scheme-handler/telnet`. No script or test in this
 repository does this: it changes the user's desktop settings.
 
 ## Windows
@@ -16,13 +16,13 @@ repository does this: it changes the user's desktop settings.
 Per user, no administrator rights needed. Both `crates/nekoterm-setup` (`src/os_reg.rs`) and
 `packaging/windows/install.ps1` / `uninstall.ps1` register NekoTerm under `HKEY_CURRENT_USER`:
 
-- **ProgIds** for `ssh`, `telnet`, `rdp`, and `vnc`:
+- **ProgIds** for `ssh`, `sftp`, `telnet`, `rdp`, and `vnc`:
   - `HKCU\Software\Classes\NekoTerm.URL.<scheme>` (`(Default)` = `"URL:SSH Protocol"`, etc.; `URL Protocol` = `""`)
   - `HKCU\Software\Classes\NekoTerm.URL.<scheme>\DefaultIcon` (`(Default)` = `"\"<exe>\",0"`)
   - `HKCU\Software\Classes\NekoTerm.URL.<scheme>\shell\open\command` (`(Default)` = `"\"<exe>\" -- \"%1\""`)
 - **Capabilities & Default Apps registration**:
   - `HKCU\Software\NekoTerm\Capabilities` (`ApplicationName`, `ApplicationDescription`)
-  - `HKCU\Software\NekoTerm\Capabilities\URLAssociations` (`ssh`, `telnet`, `rdp`, `vnc` -> `NekoTerm.URL.<scheme>`)
+  - `HKCU\Software\NekoTerm\Capabilities\URLAssociations` (`ssh`, `sftp`, `telnet`, `rdp`, `vnc` -> `NekoTerm.URL.<scheme>`)
   - `HKCU\Software\RegisteredApplications` value `NekoTerm` = `"Software\NekoTerm\Capabilities"`
 - **Direct scheme keys** (`HKCU\Software\Classes\<scheme>`): written ONLY when `<scheme>` does not already exist or its `shell\open\command` already points to `nekoterm.exe` (never clobbering another user-configured handler such as PuTTY, Windows Terminal, or `mstsc.exe`). Claimed schemes are recorded as `scheme=<scheme>` lines in `install-manifest.txt` (`os_integration=1`); uninstall deletes only direct scheme keys owned by NekoTerm that still point to this install's executable, while always removing `NekoTerm.URL.*`, `Software\NekoTerm\Capabilities`, `RegisteredApplications\NekoTerm`, and the Explorer entries.
 - **Windows Explorer "Open in NekoTerm here"**:
@@ -38,15 +38,15 @@ is the single-instance channel (`single_instance/windows.rs`, unchanged).
 
 ## macOS
 
-`packaging/macos/Info.plist.in` declares the `ssh` and `telnet` URL schemes in the bundle's `Info.plist`:
+`packaging/macos/Info.plist.in` declares the `ssh`, `sftp`, `telnet`, `rdp` and `vnc` URL schemes in the bundle's `Info.plist`:
 
 ```xml
 <key>CFBundleURLTypes</key>
 <array>
   <dict>
-    <key>CFBundleURLName</key><string>SSH and telnet links</string>
+    <key>CFBundleURLName</key><string>SSH, SFTP, telnet, RDP and VNC links</string>
     <key>CFBundleURLSchemes</key>
-    <array><string>ssh</string><string>telnet</string></array>
+    <array><string>ssh</string><string>sftp</string><string>telnet</string><string>rdp</string><string>vnc</string></array>
   </dict>
 </array>
 ```
@@ -60,4 +60,4 @@ The user chooses the default handler per scheme (there is no `xdg-mime`; the bun
 
 ## Not covered yet
 
-`sftp://`; running a command from the command line.
+Running a command from the command line.
