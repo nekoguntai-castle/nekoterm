@@ -13,6 +13,7 @@
 //!   ignored cleanly without breaking startup.
 
 use crate::layouts_ui::StartupRestoreMode;
+use crate::main_bounds::MainWindowBounds;
 use crate::ui::panes::{Axis, Layout, PaneId};
 use crate::update::restore::{TabKind, TabRecord};
 use nekoterm_core::update::text;
@@ -88,6 +89,19 @@ pub struct SessionWindow {
     #[serde(default)]
     pub active: usize,
     pub tabs: Vec<RestoredTab>,
+    /// Where this window was, in the stored form of [`MainWindowBounds`] (finding J1: each
+    /// window's place is its own, kept with its tabs; the app-wide `ui.main_window_bounds` is
+    /// only where a brand-new first window opens). Absent in snapshots written before it was
+    /// kept and for a window whose place was never known: it then opens as a new window does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<String>,
+}
+
+impl SessionWindow {
+    /// Where the window was, when the snapshot holds a valid place.
+    pub fn place(&self) -> Option<MainWindowBounds> {
+        self.bounds.as_deref().and_then(MainWindowBounds::parse)
+    }
 }
 
 /// `session-restore.json`. The first window is stored in `active` / `tabs` (the original
@@ -99,6 +113,9 @@ pub struct SessionSnapshot {
     #[serde(default)]
     pub active: usize,
     pub tabs: Vec<RestoredTab>,
+    /// The first window's place ([`SessionWindow::bounds`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub more_windows: Vec<SessionWindow>,
 }
@@ -369,6 +386,7 @@ impl SessionSnapshot {
             format: FORMAT,
             active,
             tabs,
+            bounds: None,
             more_windows: Vec::new(),
         }
     }
@@ -386,7 +404,11 @@ impl SessionSnapshot {
                 continue;
             }
             let active = w.active.min(tabs.len() - 1);
-            kept.push(SessionWindow { active, tabs });
+            kept.push(SessionWindow {
+                active,
+                tabs,
+                bounds: w.bounds,
+            });
         }
         let mut it = kept.into_iter();
         let Some(first) = it.next() else {
@@ -396,8 +418,14 @@ impl SessionSnapshot {
             format: FORMAT,
             active: first.active,
             tabs: first.tabs,
+            bounds: first.bounds,
             more_windows: it.collect(),
         }
+    }
+
+    /// Where the first window was ([`SessionWindow::place`]).
+    pub fn first_place(&self) -> Option<MainWindowBounds> {
+        self.bounds.as_deref().and_then(MainWindowBounds::parse)
     }
 
     /// Every window of the snapshot in order (the first window, then `more_windows`).
@@ -405,6 +433,7 @@ impl SessionSnapshot {
         let mut out = vec![SessionWindow {
             active: self.active,
             tabs: self.tabs,
+            bounds: self.bounds,
         }];
         out.extend(self.more_windows);
         out
@@ -428,15 +457,19 @@ pub fn parse(bytes: &[u8]) -> Option<SessionSnapshot> {
     let mut windows = vec![SessionWindow {
         active: raw.active,
         tabs: raw.tabs,
+        bounds: raw.bounds,
     }];
     windows.extend(raw.more_windows.into_iter().take(MAX_WINDOWS));
     let cleaned: Vec<SessionWindow> = windows
         .into_iter()
         .map(|w| {
+            // A place that does not read is no place (the window opens as a new one does).
+            let bounds = w.place().map(MainWindowBounds::to_text);
             let tabs = clean_tabs(w.tabs);
             SessionWindow {
                 active: w.active,
                 tabs,
+                bounds,
             }
         })
         .collect();
@@ -638,6 +671,17 @@ pub fn sync_file_gen(
 #[cfg(test)]
 pub fn sync_file(dir: &Path, snap: Option<&SessionSnapshot>) -> std::io::Result<()> {
     sync_file_gen(dir, snap, next_save_gen())
+}
+
+/// Where the first window of the session that will be restored was, read before the first
+/// window opens (it cannot be moved once open): only when "restore last session" is on.
+pub fn startup_first_place() -> Option<MainWindowBounds> {
+    let mode = nekoterm_store::settings::peek_extra_str(crate::layouts_ui::STARTUP_RESTORE_KEY)?;
+    if mode != "last_session" {
+        return None;
+    }
+    let dir = nekoterm_store::default_data_dir().ok()?;
+    read(&dir)?.first_place()
 }
 
 pub fn read(dir: &Path) -> Option<SessionSnapshot> {
@@ -984,6 +1028,7 @@ mod tests {
         SessionWindow {
             active,
             tabs: names.iter().map(|n| tab(n)).collect(),
+            bounds: None,
         }
     }
 
@@ -1043,6 +1088,59 @@ mod tests {
         // One window writes no `more_windows` key (older builds read it unchanged).
         let one = SessionSnapshot::build_windows(vec![win(&["a"], 0)]).to_bytes();
         assert!(!String::from_utf8(one).unwrap().contains("more_windows"));
+    }
+
+    /// J1: each window's bounds are in that window's part of the snapshot, so a restored
+    /// two-window session puts each window's tabs at that window's place. Written and read back
+    /// through the file's bytes; a snapshot written before bounds were kept still loads.
+    #[test]
+    fn a_two_window_snapshot_keeps_each_windows_own_bounds() {
+        let mut one = serde_json::to_value(win(&["a"], 0)).unwrap();
+        one["bounds"] = "10,20,900,700".into();
+        let mut two = serde_json::to_value(win(&["b"], 0)).unwrap();
+        two["bounds"] = "1200,40,800,600,maximized".into();
+        let raw = serde_json::json!({
+            "format": FORMAT,
+            "active": 0,
+            "tabs": one["tabs"],
+            "bounds": one["bounds"],
+            "more_windows": [two],
+        });
+        let back = parse(&serde_json::to_vec(&raw).unwrap()).expect("parses");
+        let text = String::from_utf8(back.to_bytes()).unwrap();
+        assert!(text.contains("10,20,900,700"), "{text}");
+        assert!(text.contains("1200,40,800,600,maximized"), "{text}");
+        let again = parse(text.as_bytes()).expect("parses again");
+        assert_eq!(again, back);
+        let places: Vec<Option<String>> = again
+            .into_windows()
+            .iter()
+            .map(|w| w.place().map(MainWindowBounds::to_text))
+            .collect();
+        assert_eq!(
+            places,
+            [
+                Some("10,20,900,700".to_string()),
+                Some("1200,40,800,600,maximized".to_string())
+            ]
+        );
+        // A place that does not read is dropped (the window opens as a new one does).
+        let mut bad = raw.clone();
+        bad["bounds"] = "10,20,nope,700".into();
+        let bad = parse(&serde_json::to_vec(&bad).unwrap()).expect("parses");
+        assert_eq!(bad.bounds, None);
+        assert!(bad.more_windows[0].place().is_some());
+        // Written before bounds were kept: loads, both windows, no bounds.
+        let old = serde_json::json!({
+            "format": FORMAT,
+            "active": 0,
+            "tabs": serde_json::to_value(win(&["a"], 0)).unwrap()["tabs"],
+            "more_windows": [serde_json::to_value(win(&["b"], 0)).unwrap()],
+        });
+        let old = parse(&serde_json::to_vec(&old).unwrap()).expect("an old snapshot loads");
+        let old = old.into_windows();
+        assert_eq!(old.len(), 2);
+        assert!(old.iter().all(|w| w.place().is_none()));
     }
 
     #[test]

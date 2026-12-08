@@ -5,7 +5,10 @@ use crate::view_window::{Rect, rect_of};
 use crate::window_hub::{MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH};
 use gpui::{Bounds, Window, WindowBounds, point, px, size};
 
-/// Settings key (in `AppSettings::extra`, machine-local and page-less).
+/// Settings key (in `AppSettings::extra`, machine-local and page-less). One app-wide value that
+/// means only "where a brand-new first window opens" (the active window's place at quit). The
+/// windows of a restored session open at their own places, kept in the session snapshot
+/// (`session_restore::SessionWindow::bounds`).
 pub const KEY: &str = "ui.main_window_bounds";
 
 /// Maximum accepted width or height in logical pixels.
