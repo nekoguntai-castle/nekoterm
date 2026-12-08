@@ -170,8 +170,8 @@ pub struct Expansion {
     user: HashSet<String>,
     /// The folders the user opened or closed while the current filter is on.
     chosen_in_filter: HashSet<String>,
-    /// The rows last built had a filter.
-    filtered: bool,
+    /// The filter the rows were last built with (`None`: no filter).
+    filter_id: Option<String>,
 }
 
 impl Expansion {
@@ -190,7 +190,7 @@ impl Expansion {
     pub fn open(&self, key: &str) -> Open {
         if self.user.contains(key) {
             Open::ByUser
-        } else if self.filtered && !self.chosen_in_filter.contains(key) {
+        } else if self.filter_id.is_some() && !self.chosen_in_filter.contains(key) {
             Open::ForcedByFilter
         } else {
             Open::Closed
@@ -198,30 +198,41 @@ impl Expansion {
     }
 
     /// The user opens or closes folder `key`. During a filter the choice also overrides the
-    /// filter's forced opening until the filter ends.
-    pub fn set(&mut self, key: &str, open: bool) {
-        if open {
-            self.user.insert(key.to_string());
+    /// filter's forced opening until the filter ends. True when the user's own (saved)
+    /// expansion changed.
+    pub fn set(&mut self, key: &str, open: bool) -> bool {
+        let changed = if open {
+            self.user.insert(key.to_string())
         } else {
-            self.user.remove(key);
-        }
-        if self.filtered {
+            self.user.remove(key)
+        };
+        if self.filter_id.is_some() {
             self.chosen_in_filter.insert(key.to_string());
         }
+        changed
     }
 
-    /// The user toggles folder `key` as it is shown.
-    pub fn toggle(&mut self, key: &str) {
+    /// The user toggles folder `key` as it is shown; see [`Expansion::set`].
+    pub fn toggle(&mut self, key: &str) -> bool {
         let open = self.open(key).is_open();
-        self.set(key, !open);
+        self.set(key, !open)
     }
 
-    /// The visible rows (see [`flatten`]). Without a filter the choices made during the last
-    /// one are dropped: the tree is the user's own expansion again.
-    pub fn rows(&mut self, nodes: &[TreeNode], filter: Option<&HashSet<String>>) -> Vec<FlatRow> {
-        self.filtered = filter.is_some();
-        if !self.filtered {
+    /// The visible rows (see [`flatten`]) for `filter`: what the filter is (`id`, e.g. the
+    /// search text and the other filters) and its matches. Without a filter, or with a
+    /// different one, the choices made during the last one are dropped.
+    pub fn rows(
+        &mut self,
+        nodes: &[TreeNode],
+        filter: Option<(&str, &HashSet<String>)>,
+    ) -> Vec<FlatRow> {
+        let (id, filter) = match filter {
+            Some((id, f)) => (Some(id), Some(f)),
+            None => (None, None),
+        };
+        if self.filter_id.as_deref() != id {
             self.chosen_in_filter.clear();
+            self.filter_id = id.map(str::to_string);
         }
         flatten_with(nodes, filter, &|k| self.open(k).is_open())
     }
@@ -457,7 +468,7 @@ mod tests {
     #[test]
     fn search_forced_folders_are_not_the_users_expansion() {
         let mut e = Expansion::default();
-        let rows = e.rows(&sample(), Some(&set(&["b2"])));
+        let rows = e.rows(&sample(), Some(("q", &set(&["b2"]))));
         assert_eq!(keys(&rows), ["g1", "g1a", "b2"]);
         assert_eq!(e.open("g1"), Open::ForcedByFilter);
         assert!(e.user().is_empty(), "forced folders are not saved");
@@ -470,9 +481,9 @@ mod tests {
     fn toggling_a_search_forced_folder_collapses_it_visibly() {
         let mut e = Expansion::default();
         let f = set(&["b2"]);
-        e.rows(&sample(), Some(&f));
+        e.rows(&sample(), Some(("q", &f)));
         e.toggle("g1");
-        let rows = e.rows(&sample(), Some(&f));
+        let rows = e.rows(&sample(), Some(("q", &f)));
         assert_eq!(keys(&rows), ["g1"], "the click shows");
         assert_eq!(open_of(&rows, "g1"), Some(false));
         assert_eq!(e.open("g1"), Open::Closed);
@@ -481,7 +492,7 @@ mod tests {
             "closing a folder the user never opened saves nothing"
         );
         e.toggle("g1");
-        let rows = e.rows(&sample(), Some(&f));
+        let rows = e.rows(&sample(), Some(("q", &f)));
         assert_eq!(keys(&rows), ["g1", "g1a", "b2"]);
         assert_eq!(e.open("g1"), Open::ByUser);
         assert_eq!(e.user(), &set(&["g1"]), "opening one is the user's choice");
@@ -492,10 +503,10 @@ mod tests {
         let mut e = Expansion::default();
         e.set_user(set(&["g1", "g1a"]));
         let f = set(&["b2"]);
-        e.rows(&sample(), Some(&f));
+        e.rows(&sample(), Some(("q", &f)));
         // Collapse g1a with the keyboard (left), which acts on what is shown.
         e.set("g1a", false);
-        let rows = e.rows(&sample(), Some(&f));
+        let rows = e.rows(&sample(), Some(("q", &f)));
         assert_eq!(keys(&rows), ["g1", "g1a"]);
         assert_eq!(e.user(), &set(&["g1"]));
         let rows = e.rows(&sample(), None);
@@ -512,13 +523,50 @@ mod tests {
     fn a_new_search_forces_folders_open_again() {
         let mut e = Expansion::default();
         let f = set(&["b2"]);
-        e.rows(&sample(), Some(&f));
+        e.rows(&sample(), Some(("q", &f)));
         e.toggle("g1a");
-        assert_eq!(keys(&e.rows(&sample(), Some(&f))), ["g1", "g1a"]);
+        assert_eq!(keys(&e.rows(&sample(), Some(("q", &f)))), ["g1", "g1a"]);
         e.rows(&sample(), None);
-        assert_eq!(keys(&e.rows(&sample(), Some(&f))), ["g1", "g1a", "b2"]);
+        assert_eq!(
+            keys(&e.rows(&sample(), Some(("q", &f)))),
+            ["g1", "g1a", "b2"]
+        );
         assert_eq!(e.open("g1a"), Open::ForcedByFilter);
         assert!(e.user().is_empty());
+    }
+
+    #[test]
+    fn changing_the_filter_drops_choices_made_under_the_old_one() {
+        let mut e = Expansion::default();
+        let f = set(&["b2"]);
+        e.rows(&sample(), Some(("web", &f)));
+        e.toggle("g1a");
+        assert_eq!(keys(&e.rows(&sample(), Some(("web", &f)))), ["g1", "g1a"]);
+        // The query is edited in place: no pass through an empty search.
+        let rows = e.rows(&sample(), Some(("db", &f)));
+        assert_eq!(
+            keys(&rows),
+            ["g1", "g1a", "b2"],
+            "a new search shows its matches"
+        );
+        assert_eq!(e.open("g1a"), Open::ForcedByFilter);
+    }
+
+    #[test]
+    fn set_reports_whether_the_saved_expansion_changed() {
+        let mut e = Expansion::default();
+        let f = set(&["b2"]);
+        e.rows(&sample(), Some(("q", &f)));
+        assert!(
+            !e.toggle("g1"),
+            "closing a forced folder changes nothing saved"
+        );
+        assert!(e.toggle("g1"), "opening it is the user's choice");
+        assert!(!e.set("g1", true), "already open");
+        e.rows(&sample(), None);
+        assert!(!e.set("g2", false), "already closed");
+        assert!(e.set("g2", true));
+        assert_eq!(e.user(), &set(&["g1", "g2"]));
     }
 
     #[test]
