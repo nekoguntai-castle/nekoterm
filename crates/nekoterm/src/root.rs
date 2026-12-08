@@ -1249,13 +1249,13 @@ pub struct Root {
     files_active: crate::left_panel::Which,
     /// In a panel too short for bookmarks and files both: the user asked for the bookmarks.
     prefer_bookmarks: bool,
-    /// The panel's state has been read from the settings.
+    /// The panel's state has been set from the app's value (`window_hub::panel`).
     panel_loaded: bool,
-    /// The newest settings read that had started when the panel's last write landed: reads up to
-    /// it are older than the panel (`left_panel::on_reload`).
-    panel_written_gen: u64,
-    /// Number of panel settings writes currently in flight (`root/left.rs`).
-    panel_pending_writes: u64,
+    /// The version of the app's panel value this window's copy is of (`Root::panel_follow`).
+    panel_seen: u64,
+    /// The app's panel value as this window last took or sent it: what a change of this window
+    /// is made from (`left_panel::AppPanel::rebase`).
+    panel_base: crate::left_panel::AppPanel,
     /// Where the keyboard was in the Files view at the last draw (`left_panel::follow_focus`).
     focus_seen: Option<crate::left_panel::Which>,
     /// The panel's last plan and what it was made from (for the divider drags and nudges).
@@ -1881,8 +1881,8 @@ impl Root {
             files_active: Default::default(),
             prefer_bookmarks: false,
             panel_loaded: false,
-            panel_written_gen: 0,
-            panel_pending_writes: 0,
+            panel_seen: 0,
+            panel_base: Default::default(),
             focus_seen: None,
             last_plan: Rc::new(Cell::new(None)),
             right_last_plan: Rc::new(Cell::new(None)),
@@ -13180,36 +13180,14 @@ impl Root {
     fn save_side_widths_of(&mut self, which: [bool; 2], cx: &mut Context<Self>) {
         // Never below the least width the settings accept (a tiny window can draw less).
         let min = crate::left_panel::MIN_SIDE_WIDTH;
-        let values = [
-            (app::ui_keys::SIDEBAR_WIDTH, self.sidebar_width.max(min)),
-            (
-                crate::left_panel::keys::RIGHT_WIDTH,
-                self.right_width.max(min),
-            ),
-        ];
-        let values: Vec<(&'static str, f32)> = values
-            .into_iter()
-            .zip(which)
-            .filter_map(|(v, w)| w.then_some(v))
-            .collect();
-        if values.is_empty() {
+        let widths = [self.sidebar_width.max(min), self.right_width.max(min)];
+        let widths = [0, 1].map(|i| which[i].then_some(widths[i]));
+        if widths.iter().all(Option::is_none) {
             return;
         }
-        // The widths before a pair widened a side go with the widths (`PanelMemory`).
-        let memory = self.memory_setting(cx);
-        app::with_store(
-            cx,
-            move |s| {
-                let _ = s.store().update_settings(|st| {
-                    for (k, w) in values {
-                        st.extra.insert(k.to_string(), serde_json::json!(w));
-                    }
-                    st.extra
-                        .insert(crate::left_panel::keys::MEMORY.to_string(), memory);
-                });
-            },
-            |_, _, _| {},
-        );
+        // The widths before a pair widened a side are part of the panel's memory: the widths go
+        // in the same write as the app's panel value (`Root::send_panel`).
+        self.send_panel(widths, cx);
     }
     fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.palette_view = None;
@@ -22271,6 +22249,90 @@ mod gpui_tests {
             assert!(r.view_on_screen(View::LocalFiles));
             assert_eq!(r.local_strip_at(), LocalStripAt::Local);
         });
+    }
+
+    /// H2 (decision 1, option a): the panel layout and the Files icon's memory are one value
+    /// for the whole app. Two windows: the Files icon in window 1 hides the pair, the only views
+    /// on screen (the sides collapse and keep their views, so only the memory changes); window 2
+    /// knows where the pair was, and its Bookmarks then Files clicks bring the pair back side by
+    /// side, as window 1 would; window 1 follows. Settings reloads as the app runs them. (A gpui
+    /// test: runs on Linux, not on Windows.)
+    #[gpui::test]
+    fn two_windows_share_the_panel_and_the_files_icon_memory(cx: &mut TestAppContext) {
+        use crate::left_panel::{Arrange, Icon, PanelMode, Sides, View};
+        let w1 = cx.add_window(|w, cx| Root::new_shell_init(w, cx, true));
+        cx.update(|app| app.set_global(Services::new(Store::open_in_memory().expect("store"))));
+        let w2 = cx.add_window(|w, cx| Root::new_shell_init(w, cx, true));
+        for w in [w1, w2] {
+            let _ = w.update(cx, |r, window, cx| {
+                r.phase = Phase::Ready;
+                r.sync_focus(window, cx);
+            });
+        }
+        cx.run_until_parked();
+        // Every write is followed by a settings read in every window, as in the app.
+        let settle = |cx: &mut TestAppContext| {
+            cx.run_until_parked();
+            cx.update(|app| crate::window_hub::reload_all(false, None, app));
+            cx.run_until_parked();
+        };
+        let memory = |w: gpui::WindowHandle<Root>, cx: &mut TestAppContext| {
+            w.update(cx, |r, _, _| (r.panel_saved, r.view_last, r.widened))
+                .expect("window open")
+        };
+        let pair = PanelMode::alone(View::LocalFiles).next_to(
+            View::LocalFiles,
+            View::Files,
+            false,
+            Arrange::SideBySide,
+        );
+        let _ = w1.update(cx, |r, window, cx| {
+            r.set_sides(
+                Sides {
+                    left: None,
+                    right: Some(pair),
+                    bottom: None,
+                },
+                window,
+                cx,
+            )
+        });
+        settle(cx);
+        assert_eq!(memory(w1, cx), memory(w2, cx), "the layout is the app's");
+        // The pair widened the right side; a drag of its edge forgets the width to give back:
+        // only the memory changes, the sides stay. Window 2 knows it too.
+        let had = w1.update(cx, |r, _, _| r.widened).expect("window open");
+        assert_ne!(had, Default::default(), "the pair widened the right side");
+        let _ = w1.update(cx, |r, window, cx| {
+            r.set_side_width(crate::left_panel::Side::Right, 400.0, window, cx);
+            r.save_side_widths(cx);
+        });
+        settle(cx);
+        assert_eq!(
+            memory(w1, cx),
+            memory(w2, cx),
+            "a width set by hand is the app's"
+        );
+        let _ = w1.update(cx, |r, window, cx| r.rail_pick(Icon::Files, window, cx));
+        settle(cx);
+        assert_eq!(
+            memory(w1, cx),
+            memory(w2, cx),
+            "where the Files icon hid the pair is known in both windows"
+        );
+        let _ = w2.update(cx, |r, window, cx| {
+            r.rail_pick(Icon::One(View::Bookmarks), window, cx)
+        });
+        settle(cx);
+        let _ = w2.update(cx, |r, window, cx| r.rail_pick(Icon::Files, window, cx));
+        settle(cx);
+        let _ = w2.update(cx, |r, _, _| {
+            let m = r.panel.sides.right.expect("the right side");
+            assert_eq!(m.arrange(), Arrange::SideBySide, "{m:?}");
+            assert_eq!(m.cell_of(View::LocalFiles), Some(0), "{m:?}");
+            assert_eq!(m.cell_of(View::Files), Some(1), "{m:?}");
+        });
+        assert_eq!(memory(w1, cx), memory(w2, cx), "window 1 follows");
     }
 
     /// The Files icon's memory is saved with the panel: what the settings hold is what the

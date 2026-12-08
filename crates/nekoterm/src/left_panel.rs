@@ -3697,6 +3697,224 @@ impl PanelMemory {
     }
 }
 
+/// The panel as the whole app holds it: the layout the user chose and what the panel remembers
+/// with it ([`PanelMemory`]: where the Files icon hid the file views, the views the user closed,
+/// each view's last side, the widths before a pair widened a side). The owner's decision 1 of
+/// the second implicit-state audit: one layout for the app, every window follows it, including
+/// what the Files icon brings back. One value with one owner, the window hub ([`PanelHub`] in
+/// `window_hub`); every terminal window mirrors it (`Root::panel_follow`) and sends its changes
+/// as changes ([`AppPanel::rebase`]), never its whole copy.
+///
+/// What stays per window: views shown for now (a reveal for a drop, the bookmark shortcuts), the
+/// window's drawn widths, and the Quick Commands drawer's way back (`QuickBack`).
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct AppPanel {
+    /// The sides the user chose (`Root::panel_saved`, no view shown for now) and the dividers.
+    /// Never views in their own windows: those have their own owner (`view_window`), so
+    /// `floats` is always empty here.
+    pub layout: Docking,
+    pub memory: PanelMemory,
+}
+
+impl AppPanel {
+    pub fn new(layout: Docking, memory: PanelMemory) -> AppPanel {
+        AppPanel {
+            layout: Docking {
+                floats: Floats::NONE,
+                ..layout
+            },
+            memory,
+        }
+    }
+
+    /// A window changed its copy from `before` to `after`: applied to the value held. What the
+    /// window changed (the layout, the memory) is taken from it; what it did not change stays
+    /// as held, so a copy that lags behind never puts back an older part.
+    pub fn rebase(self, before: AppPanel, after: AppPanel) -> AppPanel {
+        AppPanel {
+            layout: if after.layout != before.layout {
+                after.layout
+            } else {
+                self.layout
+            },
+            memory: if after.memory != before.memory {
+                after.memory
+            } else {
+                self.memory
+            },
+        }
+    }
+
+    /// The value after a settings read (an import, an edit of the file, another instance) that
+    /// holds the layout `stored` and the memory saved with it (None: none that reads for those
+    /// sides). The stored memory is taken; without one, the memory held is kept for the same
+    /// sides, and where file views were hidden from is forgotten for other ones
+    /// ([`LastSides::after_load`]).
+    pub fn read(self, stored: Docking, memory: Option<PanelMemory>) -> AppPanel {
+        let layout = AppPanel::new(stored, PanelMemory::default()).layout;
+        let memory = match memory {
+            Some(m) => m,
+            None => PanelMemory {
+                last: self
+                    .memory
+                    .last
+                    .after_load(self.layout.sides, layout.sides, None),
+                widened: self.memory.widened,
+            },
+        };
+        AppPanel { layout, memory }
+    }
+}
+
+/// The app-wide state of the panel ([`AppPanel`]), kept by the window hub: the value, a version
+/// that moves with every change (a window whose copy is of another version follows it), and its
+/// one writer: one write at a time, always of the latest value, with the widths it must be saved
+/// with. While the value in memory is not on disk yet (`dirty`, or a write in flight) a settings
+/// read carries an older one and is not taken; a read that started before the last write landed
+/// is not taken either.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct PanelHub {
+    value: Option<AppPanel>,
+    version: u64,
+    /// A settings read was taken.
+    loaded: bool,
+    /// A write is in flight.
+    writing: bool,
+    /// The value differs from what was last written (changed since, a write failed, or a write
+    /// was asked for).
+    dirty: bool,
+    /// The sides' widths (left, right) waiting to be written with the value: a width a pair
+    /// widened is never on disk without the width it gives back (`PanelMemory::widened`).
+    widths: [Option<f32>; 2],
+    /// The settings generation current when the last write landed: reads up to it are older.
+    written_gen: u64,
+    /// Writes that failed in a row.
+    failures: u8,
+}
+
+impl PanelHub {
+    /// The value and its version (None before the first read or change).
+    pub fn value(&self) -> Option<(AppPanel, u64)> {
+        self.value.map(|v| (v, self.version))
+    }
+
+    fn set(&mut self, next: AppPanel) -> bool {
+        if self.value == Some(next) {
+            return false;
+        }
+        self.value = Some(next);
+        self.version += 1;
+        true
+    }
+
+    /// A settings read started at generation `read_gen` (None: the settings the app holds
+    /// already, as a new window reads them) holding the layout `stored` and the memory saved with
+    /// it. The first read is taken (merged under changes made before it, which are kept); a
+    /// later one only when nothing waits to be written and it started after the last write
+    /// landed. A read with no generation after the first is never newer than the value held
+    /// (every read the app took went through here with its generation). Returns whether the
+    /// value changed.
+    pub fn on_read(
+        &mut self,
+        stored: Docking,
+        memory: Option<PanelMemory>,
+        read_gen: Option<u64>,
+    ) -> bool {
+        if !self.loaded {
+            self.loaded = true;
+            return match self.value {
+                // Changed before the first read: the change stays and is written.
+                Some(_) => false,
+                None => self.set(AppPanel::new(stored, memory.unwrap_or_default())),
+            };
+        }
+        let Some(cur) = self.value else {
+            return self.set(AppPanel::new(stored, memory.unwrap_or_default()));
+        };
+        let newer = read_gen.is_some_and(|g| g > self.written_gen);
+        if self.writing || self.dirty || !newer {
+            return false;
+        }
+        self.set(cur.read(stored, memory))
+    }
+
+    /// A window changed its copy from `before` to `after` ([`AppPanel::rebase`]), and the
+    /// sides' widths in `widths` (None: not changed) are to be saved with it. Returns whether the
+    /// value changed (the other windows then follow it).
+    pub fn change(&mut self, before: AppPanel, after: AppPanel, widths: [Option<f32>; 2]) -> bool {
+        let cur = self.value.unwrap_or(before);
+        let changed = self.set(cur.rebase(before, after));
+        for (held, w) in self.widths.iter_mut().zip(widths) {
+            if w.is_some() {
+                *held = w;
+            }
+        }
+        if changed || widths.iter().any(Option::is_some) {
+            self.dirty = true;
+        }
+        changed
+    }
+
+    /// Write the value even though it did not change (a layout read in an old form, written
+    /// back in the new one).
+    pub fn write_again(&mut self) {
+        if self.value.is_some() {
+            self.dirty = true;
+        }
+    }
+
+    /// Start a write: the value and the widths to write with it; None when a write is in flight
+    /// (the next one starts when it lands), nothing waits, or nothing was read yet (writing first
+    /// would drop what the settings hold).
+    pub fn start_write(&mut self) -> Option<(AppPanel, [Option<f32>; 2])> {
+        if self.writing || !self.dirty || !self.loaded {
+            return None;
+        }
+        let v = self.value?;
+        self.writing = true;
+        self.dirty = false;
+        Some((v, std::mem::take(&mut self.widths)))
+    }
+
+    /// The write in flight landed (`ok`) at settings generation `read_gen`, or failed: then the
+    /// value and the widths it carried (unless newer ones wait) wait to be written again.
+    /// Returns the writes failed in a row.
+    pub fn write_done(&mut self, ok: bool, read_gen: u64, widths: [Option<f32>; 2]) -> u8 {
+        self.writing = false;
+        if ok {
+            self.written_gen = self.written_gen.max(read_gen);
+            self.failures = 0;
+        } else {
+            self.dirty = true;
+            self.failures = self.failures.saturating_add(1);
+            for (held, w) in self.widths.iter_mut().zip(widths) {
+                if held.is_none() {
+                    *held = w;
+                }
+            }
+        }
+        self.failures
+    }
+}
+
+/// What a window shows after the app's layout became `stored` (floats: the views in windows
+/// now), from what it shows now (`current`: the state and the sides the user chose; None before
+/// its first). Views shown for now stay while the chosen sides are the same (less a view another
+/// window just put in its own window: never in both); otherwise the window shows the stored
+/// sides. Returns the state and the chosen sides.
+pub fn mirror(current: Option<(Docking, Sides)>, stored: Docking) -> (Docking, Sides) {
+    match current {
+        None => (stored, stored.sides),
+        Some((cur, saved)) => {
+            let mut s = stored;
+            if cur.sides != saved && stored.sides == saved {
+                s.sides = stored.floats.strip(cur.sides);
+            }
+            (s, stored.sides)
+        }
+    }
+}
+
 /// What [`sync_widths`] decided.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WidthSync {
@@ -4425,6 +4643,11 @@ pub fn keys_retired() -> [&'static str; 1] {
 /// `pending_writes`: number of panel saves currently in flight; while any write is pending,
 /// reloads cannot overwrite the user's in-flight choice.
 /// Returns the new state and chosen sides, or None to keep the panel as it is.
+///
+/// The app runs it in two halves: the gate is the app-wide [`PanelHub::on_read`], and every
+/// window then follows the value with [`mirror`]. This one function is the pair as one window
+/// sees it, for the tests of the two halves together.
+#[cfg(test)]
 pub fn on_reload(
     current: Option<(Docking, Sides)>,
     stored: Docking,
@@ -4433,16 +4656,9 @@ pub fn on_reload(
     pending_writes: u64,
 ) -> Option<(Docking, Sides)> {
     match current {
-        None => Some((stored, stored.sides)),
+        None => Some(mirror(None, stored)),
         Some(_) if pending_writes > 0 || read_gen <= written_gen => None,
-        Some((cur, saved)) => {
-            let mut s = stored;
-            if cur.sides != saved && stored.sides == saved {
-                // Less a view another window just put in its own window: never in both.
-                s.sides = stored.floats.strip(cur.sides);
-            }
-            Some((s, stored.sides))
-        }
+        Some(c) => Some(mirror(Some(c), stored)),
     }
 }
 

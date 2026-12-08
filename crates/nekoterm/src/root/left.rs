@@ -365,49 +365,20 @@ impl Root {
         }
         let stored = Docking::from_settings_using(s, f, |_| in_memory);
         let floats_before = self.panel.floats;
-        let current = self.panel_loaded.then_some((self.panel, self.panel_saved));
-        let read = read_gen.unwrap_or(u64::MAX);
-        if let Some((state, saved)) = left_panel::on_reload(
-            current,
-            stored,
-            read,
-            self.panel_written_gen,
-            self.panel_pending_writes,
-        ) {
-            self.quick_drawer_prev_mode = self
-                .quick_drawer_prev_mode
-                .after_load(self.panel_saved, saved);
-            // What the Files icon hid, the views the user closed and the widths before a pair
-            // widened a side are saved with the sides (`ui.panel_memory`): a fresh window starts
-            // with them; a layout another window or an import wrote brings its own; the panel's
-            // own write read back keeps what is known here.
-            let stored = s(left_panel::keys::MEMORY)
-                .as_deref()
-                .and_then(|w| left_panel::PanelMemory::parse(w, saved));
-            if self.panel_loaded {
-                let changed = self.panel_saved != saved;
-                self.view_last =
-                    self.view_last
-                        .after_load(self.panel_saved, saved, stored.map(|m| m.last));
-                if changed && let Some(m) = stored {
-                    self.widened = m.widened;
-                }
-            } else if let Some(m) = stored {
-                self.view_last = m.last;
-                self.widened = m.widened;
-            }
-            self.view_last = self.view_last.record(state.sides);
-            self.panel = state;
-            self.panel_saved = saved;
-            self.panel_loaded = true;
-            // Read, not chosen: a narrow window is not announced at start.
-            self.sync_widths(false, window, cx);
-            // A layout of the old Remote / Local / Both switch was just moved to the two browser
-            // views: write it back now, which removes the old key, so the next start does not
-            // move a later choice again.
-            if Docking::needs_migration_write(|k| settings.extra.contains_key(k)) {
-                self.save_panel(cx);
-            }
+        // The layout and the memory saved with it (`ui.panel_memory`: what the Files icon hid,
+        // the views the user closed, the widths before a pair widened a side) go to the app's
+        // one value (`window_hub::panel_on_read`), which takes them only when the read is newer
+        // than what it holds; this window then follows that value, never the read itself.
+        let memory = s(left_panel::keys::MEMORY)
+            .as_deref()
+            .and_then(|w| left_panel::PanelMemory::parse(w, stored.sides));
+        crate::window_hub::panel_on_read(stored, memory, read_gen, cx);
+        self.panel_follow(window, cx);
+        // A layout of the old Remote / Local / Both switch was just moved to the two browser
+        // views: write it back now, which removes the old key, so the next start does not move a
+        // later choice again.
+        if Docking::needs_migration_write(|k| settings.extra.contains_key(k)) {
+            crate::window_hub::panel_write_again(cx);
         }
         // The views in their own windows: the list read goes to the app-wide state, which takes
         // it only when it is newer than what it holds (`view_window::FloatsState::on_read`); this
@@ -449,60 +420,79 @@ impl Root {
         self.ensure_local(window, cx);
     }
 
-    /// The panel's memory as the settings hold it ([`left_panel::PanelMemory`]).
-    /// It is written for the saved sides it goes with (views in their own windows left out, as
-    /// the sides are written), so a read of other sides never takes it.
-    pub(super) fn memory_setting(&self, cx: &gpui::App) -> serde_json::Value {
-        left_panel::PanelMemory {
-            last: self.view_last,
-            widened: self.widened,
+    /// Follow the app's panel value (`window_hub::panel`, decision 1: one layout for the app,
+    /// every window follows it) when this window's copy is of another version or was never set:
+    /// the sides the user chose, the dividers and the memory are the app's; views this window
+    /// shows for now stay while the chosen sides are the same (`left_panel::mirror`), and the
+    /// memory records them. Views in their own windows are this window's copy of their own list
+    /// (`mirror_floats` keeps it).
+    pub(crate) fn panel_follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((v, version)) = crate::window_hub::panel(cx) else {
+            return;
+        };
+        if self.panel_loaded && version == self.panel_seen {
+            return;
         }
-        .to_setting(crate::view_window::floats(cx).strip(self.panel_saved))
-        .into()
+        let floats = self.panel.floats;
+        let stored = Docking {
+            floats,
+            sides: floats.strip(v.layout.sides),
+            ..v.layout
+        };
+        let current = self.panel_loaded.then_some((self.panel, self.panel_saved));
+        let (state, saved) = left_panel::mirror(current, stored);
+        self.quick_drawer_prev_mode = self
+            .quick_drawer_prev_mode
+            .after_load(self.panel_saved, saved);
+        self.view_last = v.memory.last.record(state.sides);
+        self.widened = v.memory.widened;
+        self.panel = state;
+        self.panel_saved = saved;
+        self.panel_loaded = true;
+        self.panel_seen = version;
+        self.panel_base = v;
+        // Read, not chosen: a narrow window is not announced.
+        self.sync_widths(false, window, cx);
+        self.ensure_local(window, cx);
+        cx.notify();
     }
 
-    /// Write the panel state. The views are the ones the user chose (`panel_saved`): transient
-    /// reveals never become the saved choice. One atomic transaction for all keys of both sides
-    /// (the retired ones are removed in it); while writes are in flight, reloads cannot overwrite
-    /// the panel state, and once the write lands `panel_written_gen` marks earlier reads as older
-    /// than it (see `load_panel`).
+    /// This window's copy of the app's panel value: the sides the user chose (`panel_saved`:
+    /// transient reveals never become the saved choice), the dividers and the memory.
+    pub(super) fn app_panel(&self) -> left_panel::AppPanel {
+        let mut layout = self.panel.with_pair_of(self.panel_saved);
+        layout.sides = self.panel_saved;
+        left_panel::AppPanel::new(
+            layout,
+            left_panel::PanelMemory {
+                last: self.view_last,
+                widened: self.widened,
+            },
+        )
+    }
+
+    /// Send this window's change of the panel to the app's value (`window_hub::panel_change`:
+    /// applied as a change to what the app holds, saved by its one writer with `widths`, the
+    /// sides' widths to save with it; the other windows follow). This window's copy is the value
+    /// from then on when nothing else changed it meanwhile; otherwise it follows on a later turn.
+    pub(crate) fn send_panel(&mut self, widths: [Option<f32>; 2], cx: &mut Context<Self>) {
+        let after = self.app_panel();
+        crate::window_hub::panel_change(self.panel_base, after, widths, cx);
+        if let Some((v, version)) = crate::window_hub::panel(cx)
+            && v == after
+        {
+            self.panel_base = v;
+            self.panel_seen = version;
+        }
+    }
+
+    /// Save the panel state: this window's change goes to the app's one value
+    /// ([`Root::send_panel`]), whose writer saves every key of both sides, the memory and the
+    /// retired keys' removal in one settings update.
     fn save_panel(&mut self, cx: &mut Context<Self>) {
         // The saved layout holds the browser pair: how it sits is the pair's preference.
         self.panel = self.panel.with_pair_of(self.panel_saved);
-        let mut kept = self.panel;
-        kept.sides = self.panel_saved;
-        // The app-wide list, not this window's copy: a view floated by another window a moment
-        // ago is never written back on a side here.
-        kept.floats = crate::view_window::floats(cx);
-        let values = kept.to_settings();
-        let memory = self.memory_setting(cx);
-        self.panel_pending_writes = self.panel_pending_writes.saturating_add(1);
-        app::with_store(
-            cx,
-            move |s| {
-                let _ = s.store().update_settings(|st| {
-                    for (k, v) in values {
-                        match v {
-                            Some(v) => {
-                                st.extra.insert(k.to_string(), v);
-                            }
-                            None => {
-                                st.extra.remove(k);
-                            }
-                        }
-                    }
-                    st.extra
-                        .insert(left_panel::keys::MEMORY.to_string(), memory);
-                    for k in left_panel::keys_retired() {
-                        st.extra.remove(k);
-                    }
-                });
-            },
-            |root: &mut Root, _, cx| {
-                root.panel_pending_writes = root.panel_pending_writes.saturating_sub(1);
-                root.panel_written_gen = crate::window_hub::current_read_gen(cx);
-            },
-        );
+        self.send_panel([None, None], cx);
     }
 
     pub(super) fn ensure_local(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3304,10 +3294,22 @@ impl Root {
         // A file view whose window the user closed (`view_window::close_by_user`, not a view
         // docked from its window or one whose window another view took) and that is on no side:
         // the Files icon brings it back (`LastSides::closed`).
+        // Remembered in the app's value as an operation on what it holds (every window sees the
+        // close and does the same; a copy that lags behind is never sent whole for it).
         let by_user = crate::view_window::closed_by_user(cx);
         for v in View::FILES {
             if before.holds(v) && !now.holds(v) && by_user.holds(v) && !self.panel.sides.holds(v) {
                 self.view_last = self.view_last.closed(v);
+                crate::window_hub::panel_update(
+                    move |p| left_panel::AppPanel {
+                        memory: left_panel::PanelMemory {
+                            last: p.memory.last.closed(v),
+                            ..p.memory
+                        },
+                        ..p
+                    },
+                    cx,
+                );
             }
         }
         self.sync_widths(true, window, cx);

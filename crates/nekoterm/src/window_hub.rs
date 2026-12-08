@@ -1051,6 +1051,178 @@ fn pump_main_bounds(cx: &mut App) {
     .detach();
 }
 
+// ---------------------------------------------------------------- the panel (app-wide)
+
+/// The panel layout and what the panel remembers with it: one value for the whole app
+/// ([`crate::left_panel::AppPanel`], the owner's decision 1), kept here with its one writer.
+#[derive(Default)]
+struct PanelGlobal(crate::left_panel::PanelHub);
+
+impl Global for PanelGlobal {}
+
+fn panel_hub(cx: &App) -> crate::left_panel::PanelHub {
+    cx.try_global::<PanelGlobal>()
+        .map(|g| g.0)
+        .unwrap_or_default()
+}
+
+fn set_panel_hub(h: crate::left_panel::PanelHub, cx: &mut App) {
+    cx.set_global(PanelGlobal(h));
+}
+
+/// The app's panel value and its version (None before the settings were read).
+pub(crate) fn panel(cx: &App) -> Option<(crate::left_panel::AppPanel, u64)> {
+    panel_hub(cx).value()
+}
+
+/// A terminal window read the settings (`read_gen`: the generation the read started at; None:
+/// the settings the app holds, as a new window reads them): the layout and memory in them are
+/// taken when newer than the value held ([`crate::left_panel::PanelHub::on_read`]); every window
+/// then follows the value.
+pub(crate) fn panel_on_read(
+    stored: crate::left_panel::Docking,
+    memory: Option<crate::left_panel::PanelMemory>,
+    read_gen: Option<u64>,
+    cx: &mut App,
+) {
+    let mut h = panel_hub(cx);
+    let changed = h.on_read(stored, memory, read_gen);
+    set_panel_hub(h, cx);
+    if changed {
+        panel_follow_later(cx);
+    }
+    pump_panel(cx);
+}
+
+/// A terminal window changed its copy of the panel from `before` to `after`, and asks for the
+/// sides' widths in `widths` to be saved with it: the change is applied to the app's value
+/// (never the window's whole copy), which is saved; every other window follows it (deferred:
+/// this runs inside a window's update). Returns whether the value changed.
+pub(crate) fn panel_change(
+    before: crate::left_panel::AppPanel,
+    after: crate::left_panel::AppPanel,
+    widths: [Option<f32>; 2],
+    cx: &mut App,
+) -> bool {
+    let mut h = panel_hub(cx);
+    let changed = h.change(before, after, widths);
+    set_panel_hub(h, cx);
+    if changed {
+        panel_follow_later(cx);
+    }
+    pump_panel(cx);
+    changed
+}
+
+/// An operation on the app's panel value (`f` applied to what it holds, never a window's copy):
+/// saved, and every window follows.
+pub(crate) fn panel_update(
+    f: impl FnOnce(crate::left_panel::AppPanel) -> crate::left_panel::AppPanel,
+    cx: &mut App,
+) {
+    let Some((cur, _)) = panel(cx) else {
+        return;
+    };
+    panel_change(cur, f(cur), [None, None], cx);
+}
+
+/// Write the panel value again although it did not change (a layout read in an old form).
+pub(crate) fn panel_write_again(cx: &mut App) {
+    let mut h = panel_hub(cx);
+    h.write_again();
+    set_panel_hub(h, cx);
+    pump_panel(cx);
+}
+
+/// Every terminal window whose copy is of another version follows the app's value.
+fn panel_follow_later(cx: &mut App) {
+    crate::view_window::later(
+        |cx| {
+            if is_quitting(cx) {
+                return;
+            }
+            for (_, h, root) in live_roots(cx) {
+                let _ = h.update(cx, |_, window, cx| {
+                    if let Some(r) = root.upgrade() {
+                        r.update(cx, |r, cx| r.panel_follow(window, cx));
+                    }
+                });
+            }
+        },
+        cx,
+    );
+}
+
+/// The panel's one writer: one write at a time, of the latest value, with every panel key (the
+/// views in windows left out of the sides, as their own list says), the memory and the widths
+/// waiting, in one settings update. A failed write is tried again a few times; then the value
+/// waits for the next change.
+fn pump_panel(cx: &mut App) {
+    use crate::left_panel::keys;
+    let Some(svc) = app::services(cx) else {
+        return;
+    };
+    let mut h = panel_hub(cx);
+    let Some((value, widths)) = h.start_write() else {
+        return;
+    };
+    set_panel_hub(h, cx);
+    let floats = crate::view_window::floats(cx);
+    let mut kept = value.layout;
+    kept.floats = floats;
+    let values = kept.to_settings();
+    let memory = value.memory.to_setting(floats.strip(value.layout.sides));
+    let width_keys = [app::ui_keys::SIDEBAR_WIDTH, keys::RIGHT_WIDTH];
+    let write = cx.background_executor().spawn(async move {
+        svc.store()
+            .update_settings(|st| {
+                for (k, v) in values {
+                    match v {
+                        Some(v) => {
+                            st.extra.insert(k.to_string(), v);
+                        }
+                        None => {
+                            st.extra.remove(k);
+                        }
+                    }
+                }
+                st.extra.insert(keys::MEMORY.to_string(), memory.into());
+                for k in crate::left_panel::keys_retired() {
+                    st.extra.remove(k);
+                }
+                for (k, w) in width_keys.into_iter().zip(widths) {
+                    if let Some(w) = w {
+                        st.extra.insert(k.to_string(), serde_json::json!(w));
+                    }
+                }
+            })
+            .map(|_| ())
+            .map_err(|e| app::describe_store_error(&e))
+    });
+    cx.spawn(async move |cx| {
+        let res = write.await;
+        let _ = cx.update(|cx| {
+            let mut h = panel_hub(cx);
+            let failures = h.write_done(res.is_ok(), current_read_gen(cx), widths);
+            set_panel_hub(h, cx);
+            match res {
+                Ok(()) => pump_panel(cx),
+                Err(why) => {
+                    eprintln!("nekoterm: could not save the panel layout: {why}");
+                    if failures < 3 {
+                        cx.spawn(async move |cx| {
+                            cx.background_executor().timer(Duration::from_secs(2)).await;
+                            let _ = cx.update(pump_panel);
+                        })
+                        .detach();
+                    }
+                }
+            }
+        });
+    })
+    .detach();
+}
+
 /// Deliver a single-instance / deep-link handoff: opens a new window when `req.new_window` is set,
 /// otherwise routes to the active (or first) open window.
 pub fn handle_handoff(req: crate::single_instance::Request, cx: &mut App) {
