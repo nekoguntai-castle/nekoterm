@@ -177,6 +177,19 @@ pub fn drop_move(from: usize, slot: usize, len: usize) -> Option<usize> {
     (to != from).then_some(to)
 }
 
+/// Like [`drop_move`], but None too when the move would only pass hidden tabs (`shown` are the
+/// workspace places of the tabs the strip draws): dragging a tmux session's entry over its own
+/// right half drops it after its hidden windows, which changes nothing anyone can see.
+pub fn visible_drop_move(from: usize, slot: usize, len: usize, shown: &[usize]) -> Option<usize> {
+    let to = drop_move(from, slot, len)?;
+    let passes_a_shown_tab = if to > from {
+        shown.iter().any(|&s| s > from && s <= to)
+    } else {
+        shown.iter().any(|&s| s >= to && s < from)
+    };
+    passes_a_shown_tab.then_some(to)
+}
+
 /// The tab one place left or right of `from` in a strip of `len` tabs; None at the ends.
 pub fn step(from: usize, right: bool, len: usize) -> Option<usize> {
     if from >= len {
@@ -671,6 +684,22 @@ mod tests {
         assert_eq!(drop_move(4, 0, 4), None);
         assert_eq!(drop_move(0, 5, 4), None);
         assert_eq!(drop_move(0, 0, 0), None);
+    }
+
+    #[test]
+    fn a_drop_that_only_passes_hidden_tabs_is_no_move() {
+        // Tabs: 0 plain, 1 a session's entry, 2 and 3 its hidden windows, 4 plain.
+        let shown = [0, 1, 4];
+        // Over the entry's own right half (the slot of the next tab shown): nothing to see.
+        assert_eq!(visible_drop_move(1, 4, 5, &shown), None);
+        // Past the next shown tab, and to the left: real moves.
+        assert_eq!(visible_drop_move(1, 5, 5, &shown), Some(4));
+        assert_eq!(visible_drop_move(1, 0, 5, &shown), Some(0));
+        // A plain tab moved over the hidden ones lands after them.
+        assert_eq!(visible_drop_move(0, 4, 5, &shown), Some(3));
+        // Leftwards over hidden tabs only.
+        assert_eq!(visible_drop_move(4, 2, 5, &shown), None);
+        assert_eq!(visible_drop_move(4, 1, 5, &shown), Some(1));
     }
 
     #[test]

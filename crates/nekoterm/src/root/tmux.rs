@@ -35,7 +35,7 @@ pub(super) struct TmuxGatewayState {
     /// The session's palette entry (`ui::tmux_rows`), fixed when the gateway is first seen so a
     /// rename or a late session name never changes the colour.
     pub color_index: usize,
-    /// Order the gateways were first seen in: when several share a tab, the first owns its entry.
+    /// Order the gateways reached Attached in (0 until then): when several share a tab, the first attached owns its entry.
     pub attach_seq: u64,
     _cmd_task: Option<Task<()>>,
     _resize_task: Option<Task<()>>,
@@ -48,6 +48,12 @@ pub(super) struct TmuxVirtualPane {
     pub gateway: PaneId,
     pub window: TmuxWindowId,
     pub pane: TmuxPaneId,
+}
+
+/// Whether selecting a tab that is the tmux window `target` must send `select-window`: only when
+/// tmux's current window is known and another. Unknown (not yet listed) sends nothing.
+pub(super) fn select_window_needed(active: Option<TmuxWindowId>, target: TmuxWindowId) -> bool {
+    active.is_some_and(|a| a != target)
 }
 
 /// Format the gateway tab title (`"tmux gateway · <host>"`) from an untrusted or local host label.
@@ -117,21 +123,28 @@ impl Root {
                 continue;
             }
             let summary = gw.controller.gateway_summary();
-            let windows = summary
-                .windows
+            // Every tab this gateway shows as a window is one, listed or not (the summary only
+            // gives the order and the tmux index): it must never show in the main row.
+            let owned: Vec<u64> = self
+                .tmux_virtual_tabs
                 .iter()
-                .filter(|w| {
-                    // Only windows this gateway really shows (not the gateway's own tab).
-                    self.tmux_virtual_tabs
-                        .get(&w.tab_id)
-                        .is_some_and(|&(g, _)| g == gateway_id)
-                })
-                .filter_map(|w| {
-                    let idx = self.ws.tab_index_by_id(w.tab_id)?;
-                    let (attention, activity) = mark(w.tab_id);
+                .filter(|&(_, &(g, _))| g == gateway_id)
+                .map(|(&tab, _)| tab)
+                .collect();
+            let listed: Vec<u64> = summary.windows.iter().map(|w| w.tab_id).collect();
+            let windows = tmux_rows::order_window_tabs(&owned, &listed)
+                .into_iter()
+                .filter_map(|tab_id| {
+                    let idx = self.ws.tab_index_by_id(tab_id)?;
+                    let index = summary
+                        .windows
+                        .iter()
+                        .find(|w| w.tab_id == tab_id)
+                        .and_then(|w| w.index);
+                    let (attention, activity) = mark(tab_id);
                     Some(tmux_rows::WindowItem {
-                        tab_id: w.tab_id,
-                        label: tmux_rows::window_label(w.index, &self.ws.tabs[idx].title),
+                        tab_id,
+                        label: tmux_rows::window_label(index, &self.ws.tabs[idx].title),
                         attention,
                         activity,
                     })
@@ -142,6 +155,7 @@ impl Root {
                 gw.attach_seq,
                 tmux_rows::Session {
                     gateway_tab: gateway.id,
+                    gateway_pane: gateway_id,
                     title: tmux_rows::session_title(&gw.host_label, name, &gateway.title),
                     color_index: gw.color_index,
                     windows,
@@ -169,6 +183,11 @@ impl Root {
         tmux_rows::main_tab_ids(&self.tmux_rows(), &ids)
     }
 
+    /// The workspace places of the tabs the main row draws.
+    pub(super) fn shown_tab_places(&self) -> Vec<usize> {
+        self.tmux_rows().main.iter().map(|e| e.tab_index).collect()
+    }
+
     /// The height the second row takes: its own while the active tab belongs to a tmux session,
     /// else nothing. The same for every tab of a session, so its panes keep their size while the
     /// windows are switched.
@@ -188,9 +207,9 @@ impl Root {
         &self,
         all: &[TabSpec],
         rows: &tmux_rows::Rows,
+        sessions: &[tmux_rows::Session],
     ) -> (Vec<TabSpec>, usize, Option<(tmux_rows::SecondRow, Color)>) {
         let dark = crate::ui::palette::luminance(self.palette.panel) < 0.5;
-        let sessions = self.tmux_sessions(all);
         let specs = rows
             .main
             .iter()
@@ -265,7 +284,9 @@ impl Root {
         self.select_tmux_tab(target, window, cx);
     }
 
-    /// Show the tab `tab_id`. (`select` also makes a tmux window tmux's current window.)
+    /// Show the tab `tab_id`, as the person asked for it (a click, a number key, a step, the
+    /// picker): when it is a tmux window, tmux is told it is the current one. Closing a window and
+    /// teardown select with `select` alone: they follow what tmux did and tell it nothing.
     pub(super) fn select_tmux_tab(
         &mut self,
         tab_id: u64,
@@ -274,13 +295,13 @@ impl Root {
     ) {
         if let Some(idx) = self.ws.tab_index_by_id(tab_id) {
             self.select(idx, window, cx);
+            self.sync_tmux_current_window(cx);
         }
     }
 
-    /// Tell tmux the shown tab's window is its current one, whichever way the tab was reached (a
-    /// click, a number key, a step, the picker, a closed neighbour): when the shown tab is a tmux
-    /// window that tmux does not have current.
-    pub(super) fn sync_tmux_current_window(&mut self, cx: &mut Context<Self>) {
+    /// Tell tmux the shown tab's window is its current one: when the shown tab is a window of an
+    /// attached session whose current window is known and another (`select_window_needed`).
+    fn sync_tmux_current_window(&mut self, cx: &mut Context<Self>) {
         let Some(t) = self.ws.tabs.get(self.ws.active) else {
             return;
         };
@@ -290,12 +311,12 @@ impl Root {
         let out = self
             .tmux_gateways
             .get_mut(&gateway_id)
-            .filter(|g| g.controller.active_window() != Some(tmux_win))
+            .filter(|g| g.phase == TmuxGatewayPhase::Attached)
+            .filter(|g| select_window_needed(g.controller.active_window(), tmux_win))
             .map(|g| g.controller.select_window(tmux_win))
             .unwrap_or_default();
-        if !out.is_empty() {
-            self.write_tmux_gateway(gateway_id, &out, cx);
-        }
+        self.write_tmux_gateway(gateway_id, &out, cx);
+        self.show_tmux_notices(gateway_id, cx);
     }
 
     /// "Next / Previous tmux window": steps through the second row (Overview included); nothing
@@ -317,6 +338,10 @@ impl Root {
     /// Remember which tab of its session is shown (for `select_main_entry`; the Overview counts),
     /// and forget sessions that are gone.
     pub(super) fn note_tmux_selection(&mut self) {
+        if self.tmux_gateways.is_empty() {
+            self.tmux_last_window.clear();
+            return;
+        }
         let ids: Vec<u64> = self.ws.tabs.iter().map(|t| t.id).collect();
         let rows = tmux_rows::build_rows(&ids, self.ws.active, &self.tmux_sessions(&[]));
         tmux_rows::record_last(&mut self.tmux_last_window, &rows, &ids);
@@ -327,15 +352,6 @@ impl Root {
     pub(super) fn tmux_successor_after_close(&self, closing: &[u64]) -> Option<u64> {
         let row = self.tmux_rows().second?;
         tmux_rows::successor_after_close(&row, closing)
-    }
-
-    /// The gateway pane of the tmux session whose gateway tab is `tab_id`.
-    pub(super) fn tmux_gateway_pane_of_tab(&self, tab_id: u64) -> Option<PaneId> {
-        let idx = self.ws.tab_index_by_id(tab_id)?;
-        self.ws.tabs[idx]
-            .all_panes()
-            .into_iter()
-            .find(|pid| self.tmux_gateways.contains_key(pid))
     }
 
     /// True if `pane_id` is a virtual pane mirrored from a `tmux -CC` gateway.
@@ -453,6 +469,10 @@ impl Root {
         if let Some(gw) = self.tmux_gateways.get_mut(&gateway_id) {
             let changed = gw.phase != phase;
             gw.phase = phase;
+            if phase == TmuxGatewayPhase::Attached && gw.attach_seq == 0 {
+                self.tmux_attach_counter += 1;
+                gw.attach_seq = self.tmux_attach_counter;
+            }
             if changed {
                 self.broadcast_reconcile(true, cx);
             }
@@ -503,8 +523,12 @@ impl Root {
             None,
             gateway_tab,
         ));
-        self.tmux_attach_counter += 1;
-        let attach_seq = self.tmux_attach_counter;
+        let attach_seq = if phase == TmuxGatewayPhase::Attached {
+            self.tmux_attach_counter += 1;
+            self.tmux_attach_counter
+        } else {
+            0
+        };
         self.tmux_gateways.insert(
             gateway_id,
             TmuxGatewayState {
@@ -641,6 +665,7 @@ impl Root {
         if !outbound.is_empty() {
             self.write_tmux_gateway(gateway_id, &outbound, cx);
         }
+        self.show_tmux_notices(gateway_id, cx);
         if let Some(ps) = self.ws.pane(gateway_id)
             && let Some(tv) = ps.view.terminal(cx)
             && let Some(ctl) = tv.read(cx).tmux_control()
@@ -941,7 +966,6 @@ impl Root {
                 } else {
                     for w in &summary.windows {
                         let tab_id = w.tab_id;
-                        let tmux_win = w.window;
                         let t_pick = this.clone();
                         let pane_word = if w.pane_count == 1 { "pane" } else { "panes" };
                         let hover_bg = p.hover;
@@ -962,16 +986,7 @@ impl Root {
                                 })
                                 .on_click(move |_e, window, cx| {
                                     t_pick.update(cx, |r, cx| {
-                                        if let Some(idx) = r.ws.tab_index_by_id(tab_id) {
-                                            r.select(idx, window, cx);
-                                        }
-                                        let out = r
-                                            .tmux_gateways
-                                            .get_mut(&pane_id)
-                                            .map(|g| g.controller.select_window(tmux_win))
-                                            .unwrap_or_default();
-                                        r.write_tmux_gateway(pane_id, &out, cx);
-                                        r.show_tmux_notices(pane_id, cx);
+                                        r.select_tmux_tab(tab_id, window, cx);
                                     });
                                 })
                                 .flex()
@@ -1492,6 +1507,14 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn select_window_is_sent_only_when_tmux_current_window_is_known_and_another() {
+        let (a, b) = (TmuxWindowId(1), TmuxWindowId(2));
+        assert!(select_window_needed(Some(a), b));
+        assert!(!select_window_needed(Some(a), a), "already current");
+        assert!(!select_window_needed(None, b), "unknown: send nothing");
+    }
 
     #[test]
     fn gateway_tab_title_sanitizes_untrusted_host_text() {

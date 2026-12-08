@@ -6390,7 +6390,6 @@ impl Root {
         let was = self.ws.active;
         self.ws.active = idx;
         self.note_tmux_selection();
-        self.sync_tmux_current_window(cx);
         self.sync_pane_visibility(cx);
         if was != idx
             && let Some(prev) = self.ws.tabs.get(was)
@@ -8567,8 +8566,8 @@ impl Root {
                 self.new_local_tab_with_profile(&profile, window, cx)
             }
             AppRequest::SelectTab(tab_id) => {
-                if let Some(i) = self.ws.tab_index_by_id(tab_id) {
-                    self.select(i, window, cx);
+                if self.ws.tab_index_by_id(tab_id).is_some() {
+                    self.select_tmux_tab(tab_id, window, cx);
                     self.tab_reveal = TAB_REVEAL_FRAMES;
                 }
             }
@@ -16471,7 +16470,7 @@ impl Root {
                 f32::from(vp.height),
                 TAB_BAR_HEIGHT,
                 has_hover,
-                self.ws.tabs.len(),
+                self.main_row_tab_ids().len(),
             )
         {
             cx.defer(move |cx| {
@@ -16636,7 +16635,9 @@ impl Render for Root {
         self.layers_seen = layers;
         // The tab rows, worked out once for this frame.
         let all_specs = self.tab_specs(cx);
-        let tmux_rows = self.tmux_rows_for(&all_specs);
+        let tmux_sessions = self.tmux_sessions(&all_specs);
+        let ids: Vec<u64> = self.ws.tabs.iter().map(|t| t.id).collect();
+        let tmux_rows = crate::ui::tmux_rows::build_rows(&ids, self.ws.active, &tmux_sessions);
         let tmux_h = if tmux_rows.second.is_some() {
             crate::ui::tabs::TMUX_ROW_HEIGHT
         } else {
@@ -16664,7 +16665,8 @@ impl Render for Root {
             let fleet = self.fleet_summary(cx);
             self.widgets_panel.update(cx, |w, _| w.set_fleet(fleet));
         }
-        let (specs, main_active, tmux_second) = self.main_row_specs(&all_specs, &tmux_rows);
+        let (specs, main_active, tmux_second) =
+            self.main_row_specs(&all_specs, &tmux_rows, &tmux_sessions);
         let this = cx.entity();
         self.reveal_active_tab(&tmux_rows, cx);
         let titlebar_layout =
@@ -16698,7 +16700,7 @@ impl Render for Root {
                     f32::from(vp.height),
                     TAB_BAR_HEIGHT,
                     self.tab_drag_hover.is_some(),
-                    self.ws.tabs.len(),
+                    self.main_row_tab_ids().len(),
                 );
             self.tab_tear_off_hint.set(tear);
         }
@@ -17450,7 +17452,7 @@ impl Render for Root {
                             f32::from(vp.height),
                             TAB_BAR_HEIGHT,
                             this.tab_drag_hover.is_some(),
-                            this.ws.tabs.len(),
+                            this.main_row_tab_ids().len(),
                         );
                     this.tab_tear_off_hint.set(tear);
                 },
@@ -17476,7 +17478,7 @@ impl Render for Root {
         // The second row of a tmux session, right under the main row.
         if let Some((row, strip)) = &tmux_second {
             let (r_sel, r_close, r_new) = (this.clone(), this.clone(), this.clone());
-            let gateway_tab = row.gateway_tab;
+            let gateway_pane = row.gateway_pane;
             root = root.child(crate::ui::tmux_rows::second_row_view(
                 row,
                 *strip,
@@ -17497,9 +17499,7 @@ impl Render for Root {
                 &self.tmux_row_scroll,
                 move |_window, cx| {
                     r_new.update(cx, |r, cx| {
-                        if let Some(gw) = r.tmux_gateway_pane_of_tab(gateway_tab) {
-                            r.tmux_new_window(gw, cx);
-                        }
+                        r.tmux_new_window(gateway_pane, cx);
                     })
                 },
             ));
