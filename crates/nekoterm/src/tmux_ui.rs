@@ -148,6 +148,9 @@ pub(crate) enum TmuxGateCmd {
 /// Shared atomic/channel control handle between `Session::tmux()` and `streams::adapter::Events`.
 #[derive(Clone)]
 pub struct TmuxAdapterControl {
+    /// Fixed when the stream is built (only the stream flavour decides it). A stream that cannot carry
+    /// `tmux -CC` (telnet, serial) stays Off whatever the settings say.
+    capable: bool,
     mode: Arc<AtomicU8>,
     active: Arc<AtomicBool>,
     inband_user_enabled: Arc<AtomicBool>,
@@ -156,13 +159,15 @@ pub struct TmuxAdapterControl {
 
 impl TmuxAdapterControl {
     pub(crate) fn new(
+        capable: bool,
         initial_mode: TmuxCcMode,
         inband_user_enabled: bool,
     ) -> (Self, tokio::sync::mpsc::UnboundedReceiver<TmuxGateCmd>) {
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         (
             Self {
-                mode: Arc::new(AtomicU8::new(initial_mode.to_u8())),
+                capable,
+                mode: Arc::new(AtomicU8::new(Self::clamp(capable, initial_mode).to_u8())),
                 active: Arc::new(AtomicBool::new(false)),
                 inband_user_enabled: Arc::new(AtomicBool::new(inband_user_enabled)),
                 cmd_tx,
@@ -171,9 +176,15 @@ impl TmuxAdapterControl {
         )
     }
 
-    /// Update the configured `ui.tmux_cc_mode` live.
+    fn clamp(capable: bool, m: TmuxCcMode) -> TmuxCcMode {
+        if capable { m } else { TmuxCcMode::Off }
+    }
+
+    /// Update the configured `ui.tmux_cc_mode` live. Ignored (stays Off) on an incapable stream.
+    /// Open question: a live SSH gateway keeps running when this changes to Off; not decided here.
     pub fn set_mode(&self, m: TmuxCcMode) {
-        self.mode.store(m.to_u8(), Ordering::SeqCst);
+        self.mode
+            .store(Self::clamp(self.capable, m).to_u8(), Ordering::SeqCst);
     }
 
     /// Read the configured `ui.tmux_cc_mode`.
