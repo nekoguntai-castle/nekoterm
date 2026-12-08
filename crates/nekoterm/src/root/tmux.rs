@@ -917,9 +917,6 @@ impl Root {
                     layout,
                     active,
                     added_panes,
-                    // The controller already dropped their mirror; the layout sync below removes
-                    // their pane states.
-                    removed_panes: _,
                 } => {
                     self.apply_tmux_window_sync(
                         gateway_id,

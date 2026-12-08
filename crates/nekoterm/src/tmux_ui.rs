@@ -743,7 +743,6 @@ fn deque_to_vec(buf: VecDeque<u8>) -> Vec<u8> {
 
 /// Newly created virtual tmux pane ready for `Root` to wrap in a `TerminalView`.
 pub struct NewTmuxPane {
-    pub tmux_pane: TmuxPaneId,
     pub pane_id: PaneId,
     pub connected: Connected,
 }
@@ -809,6 +808,8 @@ pub enum TmuxUiAction {
     /// session's `list-windows` reply arrives.
     SessionChanged { torn_down: Vec<TmuxTeardownWindow> },
     /// A tmux window was added or its layout changed; `Root` creates or updates its native tab.
+    /// Panes that left the window are the tab's leaves not in `layout`; the controller has
+    /// already dropped their mirror (it is the only owner of it).
     WindowSynced {
         window: TmuxWindowId,
         tab_id: u64,
@@ -816,7 +817,6 @@ pub enum TmuxUiAction {
         layout: Layout,
         active: bool,
         added_panes: Vec<NewTmuxPane>,
-        removed_panes: Vec<PaneId>,
     },
     /// A tmux window was renamed (`%window-renamed`).
     WindowRenamed { tab_id: u64, name: String },
@@ -1712,7 +1712,7 @@ impl TmuxController {
         // Remove panes that left this window's layout (including any orphaned local ids whose tmux
         // pane already moved to another window before this window's `%layout-change` arrived).
         let old_panes = self.window_panes.get(&window).cloned().unwrap_or_default();
-        let mut removed_panes = self.orphaned_panes.remove(&window).unwrap_or_default();
+        self.orphaned_panes.remove(&window);
         for old_tp in old_panes {
             if !new_set.contains(&old_tp) {
                 if let Some(ch) = self.channels.remove(&old_tp) {
@@ -1720,7 +1720,6 @@ impl TmuxController {
                 }
                 if let Some(local_id) = self.pane_to_local.remove(&old_tp) {
                     self.local_to_pane.remove(&local_id);
-                    removed_panes.push(local_id);
                 }
                 self.paused_panes.remove(&old_tp);
                 self.continue_sent.remove(&old_tp);
@@ -1799,7 +1798,6 @@ impl TmuxController {
                 self.pane_to_local.insert(tp, local_id);
                 self.local_to_pane.insert(local_id, (window, tp));
                 added_panes.push(NewTmuxPane {
-                    tmux_pane: tp,
                     pane_id: local_id,
                     connected: Connected { session, events },
                 });
@@ -1830,7 +1828,6 @@ impl TmuxController {
             layout,
             active,
             added_panes,
-            removed_panes,
         })
     }
 
@@ -2029,7 +2026,10 @@ mod tests {
             _ => None,
         });
         let mut pane = added.take().expect("synced").pop().expect("pane %7");
-        assert_eq!(pane.tmux_pane, TmuxPaneId(7));
+        assert_eq!(
+            ctl.tmux_pane_for(pane.pane_id).map(|(_, p)| p),
+            Some(TmuxPaneId(7))
+        );
         assert_eq!(
             pane.connected.events.try_recv(),
             Some(SessionEvent::Output(Bytes::from_static(b"early-hello\r\n")))
@@ -2094,8 +2094,14 @@ mod tests {
             .expect("synced");
         let mut pane2 = panes.pop().expect("pane %2");
         let mut pane1 = panes.pop().expect("pane %1");
-        assert_eq!(pane1.tmux_pane, TmuxPaneId(1));
-        assert_eq!(pane2.tmux_pane, TmuxPaneId(2));
+        assert_eq!(
+            ctl.tmux_pane_for(pane1.pane_id).map(|(_, p)| p),
+            Some(TmuxPaneId(1))
+        );
+        assert_eq!(
+            ctl.tmux_pane_for(pane2.pane_id).map(|(_, p)| p),
+            Some(TmuxPaneId(2))
+        );
 
         // Flood pane %1 past its 4-chunk / 2048-byte limit.
         let chunk = "x".repeat(600);
@@ -2542,14 +2548,18 @@ mod tests {
         let lay1_after = with_checksum("80x24,0,0,1");
         let actions1 = ctl
             .feed_wire_bytes(format!("%layout-change @1 {lay1_after} {lay1_after} *\n").as_bytes());
-        let removed = actions1
+        let leaves = actions1
             .into_iter()
             .find_map(|a| match a {
-                TmuxUiAction::WindowSynced { removed_panes, .. } => Some(removed_panes),
+                TmuxUiAction::WindowSynced { layout, .. } => Some(layout.leaves()),
                 _ => None,
             })
             .expect("window @1 synced");
-        assert_eq!(removed, vec![old_p2]);
+        assert!(!leaves.contains(&old_p2), "the moved pane leaves @1's tab");
+        assert!(
+            !ctl.owns_local_pane(old_p2),
+            "no mirror of the old pane is kept"
+        );
     }
 
     /// Attach a one-pane window `%1` and return its `NewTmuxPane` (the attach replies are consumed
