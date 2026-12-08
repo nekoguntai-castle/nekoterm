@@ -1255,8 +1255,10 @@ mod tests {
                 .permissions()
                 .mode()
                 & 0o777;
-            assert_eq!(bm, 0o755);
-            assert_eq!(mm, 0o644);
+            // Created as 0755 and 0644, so under the developer's umask (not changed here).
+            let um = crate::platform::umask();
+            assert_eq!(bm, 0o755 & !um);
+            assert_eq!(mm, 0o644 & !um);
         }
     }
 

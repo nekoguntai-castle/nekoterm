@@ -1,8 +1,8 @@
 //! A pane's question and where it is shown.
 //!
 //! The questions a remote pane asks inside itself (a new or changed host key, a password, a key
-//! passphrase, a user name, a keyboard-interactive round, and the disconnect banner with
-//! Reconnect / Edit / Close) need a minimum size to be read. The rule (rc.5 #2):
+//! passphrase, a user name, a keyboard-interactive round, a security-key touch the SSH agent waits
+//! for, and the disconnect banner with Reconnect / Edit / Close) need a minimum size to be read. The rule (rc.5 #2):
 //!
 //! * A pane big enough for its question keeps it inside, as before.
 //! * A pane too small for it, that is the focused pane (the active pane of the active tab), shows
@@ -48,6 +48,8 @@ pub enum Kind {
     UserName,
     /// A keyboard-interactive round: the server's own question.
     ServerQuestion,
+    /// The SSH agent waits for a touch on a hardware security key (Esc cancels the connection).
+    SecurityKeyTouch,
     /// The session is down: Reconnect, Edit and retry, Close (and the edit form).
     Disconnected,
 }
@@ -62,6 +64,7 @@ impl Kind {
             Kind::Passphrase => "Key passphrase",
             Kind::UserName => "User name",
             Kind::ServerQuestion => "The server asks",
+            Kind::SecurityKeyTouch => "Touch your security key",
             Kind::Disconnected => "Disconnected",
         }
     }
@@ -75,6 +78,7 @@ impl Kind {
             Kind::Passphrase => "Key passphrase needed",
             Kind::UserName => "User name needed",
             Kind::ServerQuestion => "The server asks a question",
+            Kind::SecurityKeyTouch => "Security key touch needed",
             Kind::Disconnected => "Disconnected",
         }
     }
@@ -87,9 +91,11 @@ impl Kind {
     pub fn esc(self) -> Esc {
         match self {
             Kind::HostKeyNew | Kind::HostKeyChanged => Esc::Refuse,
-            Kind::Password | Kind::Passphrase | Kind::UserName | Kind::ServerQuestion => {
-                Esc::Cancel
-            }
+            Kind::Password
+            | Kind::Passphrase
+            | Kind::UserName
+            | Kind::ServerQuestion
+            | Kind::SecurityKeyTouch => Esc::Cancel,
             Kind::Disconnected => Esc::NotNow,
         }
     }
@@ -138,6 +144,14 @@ pub fn place_with(q: &Question, focused: bool, keyboard_in_panes: bool) -> Place
     } else {
         Place::Mark
     }
+}
+
+/// Does the pane show the "needs you" sign (its border, and its tab's attention mark when the tab
+/// is in the background)? A question too small for its pane always does. A security-key touch does
+/// even when it fits: unlike a prompt it does not hold the keyboard (`has_prompt`), so nothing else
+/// would tell the user that a pane they are not looking at waits for the key (audit 2 L6).
+pub fn needs_you(q: &Question) -> bool {
+    !q.fits || q.kind == Kind::SecurityKeyTouch
 }
 
 /// What a key typed in a pane does while its banner is set aside ("not now" in the dialog).
@@ -190,20 +204,44 @@ impl Gone {
     }
 }
 
+/// What a pane records as answered, for [`closed`]: the last prompt or banner question the user
+/// answered or cancelled themselves, and apart from it the last security-key touch that ended
+/// (touched at the key, refused or timed out by the agent, or cancelled). Two slots, so a touch
+/// that ends never overwrites a prompt or banner the user just answered (audit 2 L6).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Answered {
+    pub question: Option<QuestionId>,
+    pub touch: Option<QuestionId>,
+}
+
+impl Answered {
+    /// Only a prompt or banner record (the views that never wait for a touch).
+    pub fn of_question(question: Option<QuestionId>) -> Answered {
+        Answered {
+            question,
+            touch: None,
+        }
+    }
+
+    pub fn contains(&self, id: QuestionId) -> bool {
+        self.question == Some(id) || self.touch == Some(id)
+    }
+}
+
 /// The dialog showed question `shown`; it shows something else now (another question, or none).
-/// `pane_alive`: the pane still exists. `current`: the pane's open question now. `answered`: the
-/// last question of that pane the user answered or cancelled themselves. A toast is due when the
-/// question went away by itself; none when the user answered it, or when it is still open (it moved
-/// back into a pane that grew, or the pane lost the focus).
+/// `pane_alive`: the pane still exists. `current`: the pane's open question now. `answered`: what
+/// that pane records as answered ([`Answered`]). A toast is due when the question went away by
+/// itself; none when it was answered, or when it is still open (it moved back into a pane that
+/// grew, or the pane lost the focus).
 pub fn closed(
     shown: QuestionId,
     pane_alive: bool,
     current: Option<QuestionId>,
-    answered: Option<QuestionId>,
+    answered: Answered,
 ) -> Option<Gone> {
     if !pane_alive {
         Some(Gone::PaneClosed)
-    } else if current == Some(shown) || answered == Some(shown) {
+    } else if current == Some(shown) || answered.contains(shown) {
         None
     } else {
         Some(Gone::Withdrawn)
@@ -602,31 +640,53 @@ mod tests {
     fn a_stale_question_closes_the_dialog_with_a_toast() {
         let a = QuestionId::alloc();
         let b = QuestionId::alloc();
-        assert_eq!(closed(a, false, None, None), Some(Gone::PaneClosed));
+        let none = Answered::default();
+        let ans = |id| Answered::of_question(Some(id));
+        assert_eq!(closed(a, false, None, none), Some(Gone::PaneClosed));
         assert_eq!(
-            closed(a, false, None, Some(a)),
+            closed(a, false, None, ans(a)),
             Some(Gone::PaneClosed),
             "a closed pane always says so"
         );
-        assert_eq!(closed(a, true, None, None), Some(Gone::Withdrawn));
+        assert_eq!(closed(a, true, None, none), Some(Gone::Withdrawn));
         assert_eq!(
-            closed(a, true, Some(b), None),
+            closed(a, true, Some(b), none),
             Some(Gone::Withdrawn),
             "a new question in its place is not the one the dialog showed"
         );
-        assert_eq!(closed(a, true, None, Some(a)), None, "the user answered it");
+        assert_eq!(closed(a, true, None, ans(a)), None, "the user answered it");
         assert_eq!(
-            closed(a, true, Some(b), Some(a)),
+            closed(a, true, Some(b), ans(a)),
             None,
             "answered, and the next question (a retry) came"
         );
         assert_eq!(
-            closed(a, true, Some(a), None),
+            closed(a, true, Some(a), none),
             None,
             "still open: moved back into the pane, or the pane lost the focus"
         );
         let m = Gone::Withdrawn.message("pane 2, tester@host");
         assert!(m.contains("pane 2, tester@host") && m.contains("Nothing was answered"));
+    }
+
+    /// Audit 2 L6 review: a touch that ends is recorded apart from the banner or prompt the user
+    /// answered, so neither dialog closes with the "no longer open" toast because of the other.
+    #[test]
+    fn a_touch_ending_never_hides_the_answer_to_a_banner() {
+        let banner = QuestionId::alloc();
+        let touch = QuestionId::alloc();
+        let both = Answered {
+            question: Some(banner),
+            touch: Some(touch),
+        };
+        assert_eq!(
+            closed(banner, true, None, both),
+            None,
+            "the banner was answered"
+        );
+        assert_eq!(closed(touch, true, None, both), None, "the touch ended");
+        let other = QuestionId::alloc();
+        assert_eq!(closed(other, true, None, both), Some(Gone::Withdrawn));
     }
 
     #[test]
@@ -646,6 +706,7 @@ mod tests {
             Kind::Passphrase,
             Kind::UserName,
             Kind::ServerQuestion,
+            Kind::SecurityKeyTouch,
             Kind::Disconnected,
         ] {
             assert!(!k.title().is_empty() && !k.short().is_empty());
@@ -665,6 +726,36 @@ mod tests {
             assert_eq!(k.esc(), Esc::Cancel, "{k:?}");
         }
         assert_eq!(Kind::Disconnected.esc(), Esc::NotNow);
+    }
+
+    /// Audit 2 L6: a pane waiting for a security-key touch asks for the user even when the wait
+    /// fits inside it (a touch is not a prompt that holds the keyboard, so `has_prompt` does not
+    /// mark it): its border and its tab's attention mark come from this. Esc cancels it.
+    #[test]
+    fn a_security_key_touch_marks_its_pane_even_when_it_fits() {
+        let touch = |fits| Question {
+            id: QuestionId::alloc(),
+            kind: Kind::SecurityKeyTouch,
+            fits,
+            set_aside: false,
+        };
+        assert!(needs_you(&touch(true)), "a fitting touch wait still marks");
+        assert!(needs_you(&touch(false)));
+        // The other kinds are as before: marked only when too small (a prompt marks through
+        // `has_prompt`, the banner is not a call for attention).
+        for kind in [Kind::Password, Kind::HostKeyNew, Kind::Disconnected] {
+            let q = Question {
+                id: QuestionId::alloc(),
+                kind,
+                fits: true,
+                set_aside: false,
+            };
+            assert!(!needs_you(&q), "{kind:?}");
+            assert!(needs_you(&Question { fits: false, ..q }), "{kind:?}");
+        }
+        assert_eq!(Kind::SecurityKeyTouch.esc(), Esc::Cancel);
+        assert!(!Kind::SecurityKeyTouch.title().is_empty());
+        assert!(!Kind::SecurityKeyTouch.short().is_empty());
     }
 
     #[test]

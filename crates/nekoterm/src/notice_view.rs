@@ -8,6 +8,7 @@
 //! it was written out and bounded before it got here (`update::restore`), and is drawn as plain
 //! text, never as markup or a link.
 
+use crate::pane_origin::RestoreTarget;
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::widgets::{ButtonKind, button};
@@ -39,11 +40,37 @@ pub enum NoticeKind {
         record: TabRecord,
         error: Option<String>,
     },
+    /// A container shell, discovered host or listed shell from a restored workspace. Reconnect
+    /// rebuilds it from the structured target through the usual validators; a target that fails
+    /// them (`invalid`) offers only Close.
+    RestoredTarget {
+        target: RestoreTarget,
+        /// The tab title only; what the notice says comes from `target`.
+        label: String,
+        /// Why the target cannot be opened at all (failed the validators): only Close is offered.
+        invalid: Option<String>,
+        /// A message about the last Reconnect (the shell is gone, nothing could be placed):
+        /// Reconnect stays.
+        message: Option<String>,
+    },
     /// A placeholder for a bookmark in a saved layout that no longer exists.
     Unavailable {
         title: String,
         message: String,
     },
+}
+
+impl NoticeKind {
+    /// A placeholder for a restored target. A target that fails the validators the live paths
+    /// use is marked invalid now, so it never offers Reconnect.
+    pub fn restored_target(target: RestoreTarget, label: String) -> NoticeKind {
+        NoticeKind::RestoredTarget {
+            invalid: crate::pane_origin::check_target(&target).err(),
+            target,
+            label,
+            message: None,
+        }
+    }
 }
 
 pub enum NoticeEvent {
@@ -81,6 +108,9 @@ pub fn title_of(kind: &NoticeKind) -> String {
                 r.title.clone()
             }
         }
+        NoticeKind::RestoredTarget { label, .. } => {
+            crate::ui::display::title_text(label, "Restored session")
+        }
         NoticeKind::Unavailable { title, .. } => {
             crate::ui::display::title_text(title, "Unavailable")
         }
@@ -90,10 +120,12 @@ pub fn title_of(kind: &NoticeKind) -> String {
 /// What the Reconnect tab says about the session it stands for (no address is shown: it may be
 /// long, and the title already names it).
 pub fn describe(r: &TabRecord) -> &'static str {
-    match r.kind {
+    match &r.kind {
         TabKind::Local => "A local shell",
         TabKind::Bookmark { .. } => "A saved connection",
         TabKind::Quick { .. } => "A quick connect",
+        TabKind::Target { target } => target.kind().noun(),
+        TabKind::Unknown => "A saved session",
     }
 }
 
@@ -103,7 +135,9 @@ pub fn describe(r: &TabRecord) -> &'static str {
 pub fn address_of(r: &TabRecord) -> Option<String> {
     match &r.kind {
         TabKind::Quick { text } => Some(nekoterm_core::update::text::title(text, ADDRESS_MAX)),
-        TabKind::Local | TabKind::Bookmark { .. } => None,
+        TabKind::Local | TabKind::Bookmark { .. } | TabKind::Target { .. } | TabKind::Unknown => {
+            None
+        }
     }
 }
 
@@ -143,6 +177,18 @@ pub fn sanitize_unavailable(title: &str, message: &str) -> (String, String) {
     (
         crate::ui::display::title_text(title, "Unavailable"),
         crate::ui::display::message_text(message),
+    )
+}
+
+/// What a restored target placeholder says: what the pane was and that nothing was started.
+pub fn restored_target_text(target: &RestoreTarget, connecting: bool) -> String {
+    if connecting {
+        return "Connecting...".to_string();
+    }
+    format!(
+        "{} ({}) was open here. Nothing starts again by itself.",
+        target.kind().noun(),
+        crate::ui::display::message_text(&target.describe()),
     )
 }
 
@@ -196,7 +242,30 @@ impl NoticeView {
     pub fn record(&self) -> Option<&TabRecord> {
         match &self.kind {
             NoticeKind::Reconnect(r) | NoticeKind::SessionReconnect { record: r, .. } => Some(r),
-            NoticeKind::WhatsNew(_) | NoticeKind::Welcome | NoticeKind::Unavailable { .. } => None,
+            NoticeKind::WhatsNew(_)
+            | NoticeKind::Welcome
+            | NoticeKind::RestoredTarget { .. }
+            | NoticeKind::Unavailable { .. } => None,
+        }
+    }
+
+    /// The target a restored placeholder names, or None.
+    pub fn restored_target(&self) -> Option<(&RestoreTarget, &str)> {
+        match &self.kind {
+            NoticeKind::RestoredTarget { target, label, .. } => Some((target, label.as_str())),
+            _ => None,
+        }
+    }
+
+    /// The target Reconnect may rebuild: a restored placeholder that has not failed.
+    pub fn reconnectable_target(&self) -> Option<&RestoreTarget> {
+        match &self.kind {
+            NoticeKind::RestoredTarget {
+                target,
+                invalid: None,
+                ..
+            } => Some(target),
+            _ => None,
         }
     }
 
@@ -205,9 +274,13 @@ impl NoticeView {
     }
 
     pub fn set_reconnect_error(&mut self, error: Option<String>, cx: &mut Context<Self>) {
-        if let NoticeKind::SessionReconnect { error: slot, .. } = &mut self.kind {
-            *slot = error;
-            cx.notify();
+        match &mut self.kind {
+            NoticeKind::SessionReconnect { error: slot, .. }
+            | NoticeKind::RestoredTarget { message: slot, .. } => {
+                *slot = error;
+                cx.notify();
+            }
+            _ => {}
         }
     }
 
@@ -225,10 +298,10 @@ impl NoticeView {
     fn on_key(&mut self, ev: &KeyDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
         let m = ev.keystroke.modifiers;
         if !self.gate.is_busy()
-            && matches!(
+            && (matches!(
                 self.kind,
                 NoticeKind::Reconnect(_) | NoticeKind::SessionReconnect { .. }
-            )
+            ) || self.reconnectable_target().is_some())
             && enter_reconnects(&ev.keystroke.key, m.control, m.alt, m.shift, ev.is_held)
         {
             cx.stop_propagation();
@@ -487,6 +560,54 @@ impl Render for NoticeView {
                 }
                 col = col.child(row);
             }
+            NoticeKind::RestoredTarget {
+                target,
+                invalid,
+                message,
+                ..
+            } => {
+                let connecting = self.gate.is_busy();
+                col = col.child(div().text_size(px(20.0)).child(title_of(&self.kind)));
+                col = col.child(
+                    div()
+                        .text_color(hsla(p.text_dim))
+                        .child(restored_target_text(target, connecting)),
+                );
+                if let Some(err) = invalid.as_ref().or(message.as_ref()) {
+                    let clean = sanitize_reconnect_error(err);
+                    if !clean.is_empty() {
+                        col = col.child(div().text_color(hsla(p.danger)).child(clean));
+                    }
+                }
+                let mut row = div().flex().items_center().gap(px(8.0));
+                if invalid.is_none() {
+                    row = row.child(button(
+                        "restored-target-reconnect",
+                        if connecting {
+                            "Connecting..."
+                        } else {
+                            "Reconnect"
+                        },
+                        ButtonKind::Primary,
+                        !connecting,
+                        &p,
+                        cx.listener(|this, _e: &gpui::ClickEvent, _w, cx| {
+                            if !this.gate.is_busy() {
+                                cx.emit(NoticeEvent::Reconnect);
+                            }
+                        }),
+                    ));
+                }
+                row = row.child(button(
+                    "notice-restored-target-close",
+                    "Close pane",
+                    ButtonKind::Secondary,
+                    true,
+                    &p,
+                    cx.listener(|_this, _e: &gpui::ClickEvent, _w, cx| cx.emit(NoticeEvent::Close)),
+                ));
+                col = col.child(row);
+            }
             NoticeKind::Unavailable { title, message } => {
                 let (clean_title, clean_msg) = sanitize_unavailable(title, message);
                 col = col.child(div().text_size(px(20.0)).child(clean_title));
@@ -582,6 +703,53 @@ mod tests {
         };
         assert_eq!(title_of(&unavail), "missing");
         assert_eq!(title_of(&NoticeKind::Welcome), "Welcome");
+    }
+
+    #[test]
+    fn a_long_pod_name_does_not_cut_off_the_shell_and_the_context_note() {
+        let target = RestoreTarget::Kubernetes {
+            namespace: "production-payments".into(),
+            pod: "checkout-service-7d9f8b6c5d-x2x9z-with-a-long-generated-suffix".into(),
+            container: Some("app".into()),
+            shell: "/bin/bash".into(),
+        };
+        let text = restored_target_text(&target, false);
+        assert!(text.contains("/bin/bash"), "{text}");
+        assert!(text.contains("context"), "{text}");
+    }
+
+    #[test]
+    fn a_label_in_the_file_cannot_change_what_the_restored_notice_says() {
+        let target = RestoreTarget::Docker {
+            name: "web".into(),
+            shell: "/bin/sh".into(),
+        };
+        let real = restored_target_text(&target, false);
+        assert!(real.contains("web"));
+        // The same target under a label naming another container: the text is the same.
+        let kind = NoticeKind::restored_target(target.clone(), "docker: prod-db".into());
+        assert_eq!(title_of(&kind), "docker: prod-db");
+        assert_eq!(restored_target_text(&target, false), real);
+        assert!(!real.contains("prod-db"));
+        // A target that fails the validators is invalid (Close only); a good one is not.
+        let bad = NoticeKind::restored_target(
+            RestoreTarget::Docker {
+                name: "--privileged".into(),
+                shell: "/bin/sh".into(),
+            },
+            "x".into(),
+        );
+        assert!(matches!(
+            bad,
+            NoticeKind::RestoredTarget {
+                invalid: Some(_),
+                ..
+            }
+        ));
+        assert!(matches!(
+            kind,
+            NoticeKind::RestoredTarget { invalid: None, .. }
+        ));
     }
 
     #[test]

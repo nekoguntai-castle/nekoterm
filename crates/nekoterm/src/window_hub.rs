@@ -5425,6 +5425,96 @@ mod gpui_tests {
         });
     }
 
+    /// A recording SSH-like session that has the tmux gate (as local and SSH sessions do).
+    fn tmux_entry_rig(
+        cx: &mut TestAppContext,
+        mode: crate::tmux_ui::TmuxCcMode,
+        runs: usize,
+    ) -> (Vec<u8>, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
+        use crate::session::{EventSource, Session, SessionEvent};
+        use std::sync::{
+            Mutex,
+            mpsc::{Receiver, channel},
+        };
+
+        struct Recording(Arc<Mutex<Vec<u8>>>, crate::tmux_ui::TmuxAdapterControl);
+        impl Session for Recording {
+            fn write(&self, data: &[u8]) {
+                self.0.lock().unwrap().extend_from_slice(data);
+            }
+            fn resize(&self, _cols: u16, _rows: u16) {}
+            fn close(&self) {}
+            fn tmux(&self) -> Option<crate::tmux_ui::TmuxAdapterControl> {
+                Some(self.1.clone())
+            }
+        }
+        struct Events(Receiver<SessionEvent>);
+        impl EventSource for Events {
+            fn recv(&mut self) -> Option<SessionEvent> {
+                self.0.recv().ok()
+            }
+        }
+
+        let _store = setup_runtime(cx);
+        let win = open_win(cx);
+        let written = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let (_tx, rx) = channel();
+        let (ctl, _cmd_rx) = crate::tmux_ui::TmuxAdapterControl::new(true, mode, false);
+        let pane_ctl = ctl.clone();
+        let _ = win.update(cx, |root, window, cx| {
+            // The setting first, so the new view installs it; then the pane's own controller, as
+            // the settings-change path does for open panes.
+            root.set_tmux_mode_for_test(mode, cx);
+            root.add_ssh_tab_for_test(
+                crate::session::Connected {
+                    session: Arc::new(Recording(written.clone(), ctl)),
+                    events: Box::new(Events(rx)),
+                },
+                "tmux-entry".into(),
+                window,
+                cx,
+            );
+            pane_ctl.set_mode(mode);
+            for _ in 0..runs {
+                root.run_action_for_test(Action::OpenTmuxSession, window, cx);
+            }
+        });
+        cx.run_until_parked();
+        let sent = written.lock().unwrap().clone();
+        (sent, written)
+    }
+
+    #[gpui::test]
+    fn open_tmux_session_types_the_command_into_a_supported_pane(cx: &mut TestAppContext) {
+        let (sent, _) = tmux_entry_rig(cx, crate::tmux_ui::TmuxCcMode::Ask, 1);
+        let text = String::from_utf8_lossy(&sent).to_string();
+        assert!(
+            text.contains("tmux -CC new-session -A -s main"),
+            "the command must reach the session: {text:?}"
+        );
+        assert!(
+            text.ends_with('\r') || text.ends_with('\n'),
+            "the command must be followed by Enter: {text:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn a_second_open_while_tmux_is_starting_types_nothing_more(cx: &mut TestAppContext) {
+        let (sent, _) = tmux_entry_rig(cx, crate::tmux_ui::TmuxCcMode::Ask, 2);
+        let text = String::from_utf8_lossy(&sent).to_string();
+        assert_eq!(
+            text.matches("tmux -CC new-session").count(),
+            1,
+            "typed once, not twice: {text:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn open_tmux_session_writes_nothing_when_the_mode_is_off(cx: &mut TestAppContext) {
+        let (sent, _) = tmux_entry_rig(cx, crate::tmux_ui::TmuxCcMode::Off, 1);
+        assert!(sent.is_empty(), "nothing may be typed: {sent:?}");
+    }
+
     #[gpui::test]
     fn transfer_tab_to_window_accepts_floating_only_tab_and_rolls_back_on_dock_failure(
         cx: &mut TestAppContext,

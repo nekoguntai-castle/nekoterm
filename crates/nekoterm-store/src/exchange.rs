@@ -23,7 +23,7 @@ use crate::bookmarks::{
 use crate::crypto::{self, KdfParams};
 use crate::error::{Error, Result};
 use crate::layouts::{self, SavedLayout};
-use crate::model::{Bookmark, Extra, Group, JumpHost, Risk, Session};
+use crate::model::{Bookmark, Extra, Group, JumpHost, Proxy, Risk, Session};
 use crate::pinned_paths::{self, PinnedPath};
 use crate::quick_commands::{self, QuickCommand, QuickCommandInput};
 use crate::secrets::{
@@ -231,6 +231,23 @@ pub struct HostChange {
     pub new: String,
 }
 
+/// An imported bookmark that the import adds as a new bookmark although a bookmark already here
+/// goes to the same place (the same [`Session::destination_key`], reached through the same jump
+/// hosts and proxy, or RDP domain): importing it makes a second
+/// bookmark for that place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SameTarget {
+    /// The imported bookmark: its id and title in the file.
+    pub id: String,
+    pub title: String,
+    /// The bookmark already here that goes to the same place.
+    pub existing_id: String,
+    pub existing_title: String,
+    /// `user@host:port` both go to, as the bookmark already here writes it (not resolved through
+    /// ssh_config), for messages.
+    pub destination: String,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Counts {
     pub created: usize,
@@ -264,6 +281,9 @@ pub struct ImportReport {
     /// Bookmarks whose destination changes under Overwrite (old and new shown). Their saved
     /// secrets for the old destination are dropped, not sent to the new one.
     pub host_changes: Vec<HostChange>,
+    /// New bookmarks that go to the same place as a bookmark already here (matched against the
+    /// bookmarks as they were before this import), each naming that bookmark.
+    pub same_target: Vec<SameTarget>,
     /// Saved secrets that existed and were dropped because their destination changed.
     pub secrets_dropped: Vec<SecretKey>,
     /// Per-item detail, in document order.
@@ -325,8 +345,8 @@ impl ImportReport {
     }
 
     /// Do two reports describe the same effects? Compares everything a user is shown and confirms:
-    /// per-item results (without generated ids), counts, secrets, the risky and host-change lists
-    /// and the warnings; not the dry-run flag.
+    /// per-item results (without generated ids), counts, secrets, the risky, host-change and
+    /// same-place lists and the warnings; not the dry-run flag.
     pub fn same_effect(&self, other: &ImportReport) -> bool {
         let risky = |r: &ImportReport| {
             r.risky
@@ -345,6 +365,7 @@ impl ImportReport {
             && self.secrets_dropped == other.secrets_dropped
             && risky(self) == risky(other)
             && moves(self) == moves(other)
+            && self.same_target == other.same_target
             && self.warnings == other.warnings
     }
 
@@ -1222,6 +1243,24 @@ fn apply(
     let profile_ids = apply_profiles(tx, doc, opts, report, plan)?;
 
     // ---- bookmarks ----------------------------------------------------------
+    // The places the bookmarks already here go to, read before this import writes any: a new
+    // bookmark for one of them is reported (`same_target`) with the first bookmark found that also
+    // gets there the same way (see `same_route`). A stored row that cannot be read is left out of
+    // this check only (it must not make every import fail).
+    let mut saved_places: HashMap<String, Vec<Bookmark>> = HashMap::new();
+    {
+        let mut st = tx.prepare(
+            "SELECT data FROM bookmarks ORDER BY group_id, sort_order, title COLLATE NOCASE",
+        )?;
+        for data in st.query_map([], |r| r.get::<_, String>(0))? {
+            let Ok(old) = serde_json::from_str::<Bookmark>(&data?) else {
+                continue;
+            };
+            if let Some(key) = old.session.destination_key() {
+                saved_places.entry(key).or_default().push(old);
+            }
+        }
+    }
     // Pass 1: decide final ids so references between bookmarks can be remapped.
     let mut final_id: HashMap<String, String> = HashMap::new();
     let mut action: HashMap<usize, Action> = HashMap::new();
@@ -1345,6 +1384,24 @@ fn apply(
                 }
                 plan.bookmark_ids.insert(b.id.clone(), nb.id.clone());
                 report.record("bookmark", &nb.id, &nb.title, a);
+                // A new bookmark (not a copy the user asked for under Duplicate) for a place a
+                // bookmark already here goes to.
+                if a == Action::Created {
+                    let same = nb
+                        .session
+                        .destination_key()
+                        .and_then(|k| saved_places.get(&k))
+                        .and_then(|olds| olds.iter().find(|o| same_route(&o.session, &nb.session)));
+                    if let Some(old) = same {
+                        report.same_target.push(SameTarget {
+                            id: nb.id.clone(),
+                            title: nb.title.clone(),
+                            existing_id: old.id.clone(),
+                            existing_title: old.title.clone(),
+                            destination: written_destination(&old.session),
+                        });
+                    }
+                }
                 for what in nb.risks() {
                     report.risky.push(RiskyBookmark {
                         id: nb.id.clone(),
@@ -2231,6 +2288,59 @@ fn keybinding_details(
             "{} more keybindings are not listed one by one",
             total - MAX_KEYBINDING_DETAILS
         ));
+    }
+}
+
+/// Two sessions with the same [`Session::destination_key`] also get there the same way: SSH through
+/// the same jump hosts (inline ones by host, port and user, as the key compares; saved ones by
+/// bookmark id) and the same proxy; RDP in the same domain (case-insensitive). The same private
+/// address behind another bastion is another machine.
+fn same_route(a: &Session, b: &Session) -> bool {
+    let lower = |s: &str| s.trim().to_lowercase();
+    match (a, b) {
+        (Session::Ssh(x), Session::Ssh(y)) => {
+            let hop = |j: &JumpHost| match j {
+                JumpHost::Inline(h) => (String::new(), lower(&h.host), h.port, lower(&h.username)),
+                JumpHost::Bookmark { bookmark_id } => {
+                    (bookmark_id.clone(), String::new(), 0, String::new())
+                }
+            };
+            let proxy = |p: &Option<Proxy>| match p {
+                None => None,
+                Some(Proxy::Command { command }) => {
+                    Some(("command", command.clone(), 0, String::new()))
+                }
+                Some(p @ (Proxy::Socks5 { .. } | Proxy::Http { .. })) => {
+                    let kind = if matches!(p, Proxy::Socks5 { .. }) {
+                        "socks5"
+                    } else {
+                        "http"
+                    };
+                    p.endpoint()
+                        .map(|(h, port, u)| (kind, lower(h), port, lower(u.unwrap_or(""))))
+                }
+            };
+            x.jump_chain
+                .iter()
+                .map(hop)
+                .eq(y.jump_chain.iter().map(hop))
+                && proxy(&x.proxy) == proxy(&y.proxy)
+        }
+        (Session::Rdp(x), Session::Rdp(y)) => {
+            let domain = |d: &Option<String>| lower(d.as_deref().unwrap_or(""));
+            domain(&x.domain) == domain(&y.domain)
+        }
+        _ => true,
+    }
+}
+
+/// `user@host:port` of a session as its bookmark writes it (no ssh_config resolving): what
+/// [`same_route`] and the key compared, so a preview says what was matched and does not change
+/// when ssh_config does.
+fn written_destination(s: &Session) -> String {
+    match s {
+        Session::Ssh(x) => describe_destination(&x.host, x.port, &x.username),
+        other => describe_session_destination(other),
     }
 }
 

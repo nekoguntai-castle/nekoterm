@@ -96,30 +96,9 @@ pub fn relative_time(now_ms: i64, then_ms: i64) -> String {
 
 /// The place a session connects to, as one comparable string; `None` for a session with no
 /// network or device address (a local shell, a type this build does not know).
+/// (The store's [`Session::destination_key`], which the import preview uses too.)
 pub fn destination_of_session(s: &Session) -> Option<String> {
-    match s {
-        Session::Ssh(x) => Some(format!(
-            "ssh|{}|{}|{}",
-            x.host.to_lowercase(),
-            x.port,
-            x.username.to_lowercase()
-        )),
-        Session::Telnet(x) => Some(format!("telnet|{}|{}", x.host.to_lowercase(), x.port)),
-        Session::Serial(x) => Some(format!("serial|{}|{}", x.port.to_lowercase(), x.baud)),
-        Session::Rdp(x) => Some(format!(
-            "rdp|{}|{}|{}",
-            x.host.to_lowercase(),
-            x.port,
-            x.username.to_lowercase()
-        )),
-        Session::Vnc(x) => Some(format!(
-            "vnc|{}|{}|{}",
-            x.host.to_lowercase(),
-            x.port,
-            x.username.to_lowercase()
-        )),
-        Session::Local(_) | Session::Unknown(_) => None,
-    }
+    s.destination_key()
 }
 
 pub fn destination_of_bookmark(b: &Bookmark) -> Option<String> {
