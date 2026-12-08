@@ -6,8 +6,8 @@ use super::framebuffer::{
 };
 use super::{
     DisconnectReason, MAX_CLIPBOARD_BYTES, MAX_DESKTOP_NAME_LEN, RemoteDesktopCommand,
-    RemoteDesktopConfig, RemoteDesktopError, RemoteDesktopEvent, sanitize_clipboard, sanitize_text,
-    send_frame_updated,
+    RemoteDesktopConfig, RemoteDesktopError, RemoteDesktopEvent, ResizeOutcome, ResizeResult,
+    sanitize_clipboard, sanitize_text, send_frame_updated,
 };
 use des::Des;
 use des::cipher::{BlockCipherEncrypt, KeyInit, array::Array};
@@ -540,8 +540,16 @@ async fn handle_vnc_command<W: AsyncWrite + Unpin>(
                     .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
             }
         }
-        RemoteDesktopCommand::RequestResize { .. }
-        | RemoteDesktopCommand::SetClipboardEnabled(_) => {}
+        // VNC has no desktop resize; every request still gets its outcome.
+        RemoteDesktopCommand::RequestResize { width, height } => {
+            let _ = ev_tx
+                .send(RemoteDesktopEvent::ResizeOutcome(ResizeOutcome {
+                    asked: (width, height),
+                    result: ResizeResult::Unsupported,
+                }))
+                .await;
+        }
+        RemoteDesktopCommand::CancelResize | RemoteDesktopCommand::SetClipboardEnabled(_) => {}
     }
     Ok(true)
 }
@@ -1065,7 +1073,8 @@ mod tests {
                 RemoteDesktopEvent::Bell => got_bell = true,
                 RemoteDesktopEvent::ServerClipboard(s) => got_clip = Some(s),
                 RemoteDesktopEvent::Resized { .. }
-                | RemoteDesktopEvent::DynamicResizeSupported(_) => {}
+                | RemoteDesktopEvent::DynamicResizeSupported(_)
+                | RemoteDesktopEvent::ResizeOutcome(_) => {}
                 RemoteDesktopEvent::Disconnected(_) => break,
             }
             if got_connected && saw_8x8 && got_bell && got_clip.is_some() && !sent_pointer {

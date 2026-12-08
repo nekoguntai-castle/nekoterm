@@ -12,6 +12,12 @@
 
 use super::cliprdr::{SvcReassembler, chunk_svc_pdu};
 use crate::remote_desktop::framebuffer::{MAX_FB_HEIGHT, MAX_FB_PIXELS, MAX_FB_WIDTH};
+use crate::remote_desktop::{ResizeOutcome, ResizeResult};
+use std::time::{Duration, Instant};
+
+/// How long a sent monitor layout waits for the server's resize before the session stops
+/// waiting (`ResizeResult::NoAnswer`), so a server that ignores a layout cannot block later ones.
+pub const RESIZE_ANSWER_WAIT: Duration = Duration::from_secs(10);
 
 /// Static Virtual Channel name registered in `CS_NET`.
 pub const DRDYNVC_CHANNEL_NAME: [u8; 8] = *b"drdynvc\0";
@@ -79,6 +85,18 @@ pub struct DisplayControlActions {
     pub outbound_chunks: Vec<Vec<u8>>,
     /// Support state change to emit as `RemoteDesktopEvent::DynamicResizeSupported(bool)`.
     pub support_changed: Option<bool>,
+    /// A queued resize the channel reset dropped, to emit as `RemoteDesktopEvent::ResizeOutcome`.
+    pub resize_outcome: Option<ResizeOutcome>,
+}
+
+/// A monitor layout sent to the server and not yet answered by a reactivation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InFlight {
+    /// The aligned size in the layout.
+    size: (u16, u16),
+    /// What the UI asked for (the latest request that mapped to this size).
+    asked: (u16, u16),
+    sent_at: Instant,
 }
 
 /// Pure-Rust `drdynvc` + `MS-RDPEDISP` state machine.
@@ -93,7 +111,7 @@ pub struct DisplayControlState {
     supported: bool,
     max_area: usize,
     current_size: (u16, u16),
-    in_flight_size: Option<(u16, u16)>,
+    in_flight: Option<InFlight>,
     pending_resize: Option<(u16, u16)>,
 }
 
@@ -109,7 +127,7 @@ impl DisplayControlState {
             supported: false,
             max_area: MAX_FB_PIXELS,
             current_size: (initial_w, initial_h),
-            in_flight_size: None,
+            in_flight: None,
             pending_resize: None,
         }
     }
@@ -119,41 +137,102 @@ impl DisplayControlState {
     }
 
     /// Record a resize request that arrived while the session is in Deactivation-Reactivation.
-    pub fn queue_pending_resize(&mut self, w: u16, h: u16) {
-        self.pending_resize = Some((w, h));
+    /// Returns the outcome of the request it replaces, if any (`Superseded`).
+    pub fn queue_pending_resize(&mut self, w: u16, h: u16) -> Option<ResizeOutcome> {
+        self.pending_resize
+            .replace((w, h))
+            .map(|asked| ResizeOutcome {
+                asked,
+                result: ResizeResult::Superseded,
+            })
+    }
+
+    /// `RemoteDesktopCommand::CancelResize`: drop a queued request and stop waiting for one in
+    /// flight. Returns the outcome of the dropped queued request, if any (`Cancelled`).
+    pub fn cancel_resize(&mut self) -> Option<ResizeOutcome> {
+        self.in_flight = None;
+        self.pending_resize.take().map(|asked| ResizeOutcome {
+            asked,
+            result: ResizeResult::Cancelled,
+        })
+    }
+
+    /// When the layout in flight stops being waited for, if one is.
+    pub fn answer_deadline(&self) -> Option<Instant> {
+        self.in_flight.map(|f| f.sent_at + RESIZE_ANSWER_WAIT)
+    }
+
+    /// At `now`, stop waiting for a layout the server has not answered in `RESIZE_ANSWER_WAIT`.
+    pub fn expire_in_flight(&mut self, now: Instant) -> Option<ResizeOutcome> {
+        let f = self.in_flight?;
+        if now < f.sent_at + RESIZE_ANSWER_WAIT {
+            return None;
+        }
+        self.in_flight = None;
+        Some(ResizeOutcome {
+            asked: f.asked,
+            result: ResizeResult::NoAnswer { size: f.size },
+        })
     }
 
     /// Notify that the server finished a Deactivation-Reactivation resize to `(w, h)`.
-    /// Returns outbound chunks if a coalesced pending resize now needs to be sent.
-    pub fn on_resized(&mut self, w: u16, h: u16, view_only: bool) -> Vec<Vec<u8>> {
+    /// Returns outbound chunks and the outcome if a coalesced pending resize was handled now.
+    pub fn on_resized(
+        &mut self,
+        w: u16,
+        h: u16,
+        view_only: bool,
+        now: Instant,
+    ) -> (Vec<Vec<u8>>, Option<ResizeOutcome>) {
         self.current_size = (w, h);
-        self.in_flight_size = None;
+        self.in_flight = None;
         if let Some((pw, ph)) = self.pending_resize.take() {
-            return self.request_resize(pw, ph, view_only);
+            let (chunks, outcome) = self.request_resize(pw, ph, view_only, now);
+            return (chunks, Some(outcome));
         }
-        Vec::new()
+        (Vec::new(), None)
     }
 
     /// Request a desktop resize via `DISPLAYCONTROL_MONITOR_LAYOUT_PDU`.
     ///
-    /// Returns outbound SVC chunks, or an empty `Vec` if `view_only`, unsupported, or
-    /// deduplicated against the current/in-flight size.
-    pub fn request_resize(&mut self, w: u16, h: u16, view_only: bool) -> Vec<Vec<u8>> {
-        if view_only || !self.supported {
-            return Vec::new();
+    /// Returns outbound SVC chunks (empty unless sent) and what was done (`ResizeResult`).
+    pub fn request_resize(
+        &mut self,
+        w: u16,
+        h: u16,
+        view_only: bool,
+        now: Instant,
+    ) -> (Vec<Vec<u8>>, ResizeOutcome) {
+        let asked = (w, h);
+        let outcome = |result| ResizeOutcome { asked, result };
+        if view_only {
+            return (Vec::new(), outcome(ResizeResult::ViewOnly));
         }
-        let Some(chan_id) = self.display_channel_id else {
-            return Vec::new();
+        let (true, Some(chan_id)) = (self.supported, self.display_channel_id) else {
+            return (Vec::new(), outcome(ResizeResult::Unsupported));
         };
         let aligned = align_display_dimensions(w, h, self.max_area);
         if aligned == self.current_size {
-            self.in_flight_size = None;
-            return Vec::new();
+            self.in_flight = None;
+            return (
+                Vec::new(),
+                outcome(ResizeResult::AlreadyAtSize { size: aligned }),
+            );
         }
-        if Some(aligned) == self.in_flight_size {
-            return Vec::new();
+        if let Some(f) = self.in_flight.as_mut()
+            && f.size == aligned
+        {
+            f.asked = asked;
+            return (
+                Vec::new(),
+                outcome(ResizeResult::InFlight { size: aligned }),
+            );
         }
-        self.in_flight_size = Some(aligned);
+        self.in_flight = Some(InFlight {
+            size: aligned,
+            asked,
+            sent_at: now,
+        });
 
         // DISPLAYCONTROL_MONITOR_LAYOUT_PDU (56 bytes total)
         let mut body = Vec::with_capacity(56);
@@ -174,7 +253,10 @@ impl DisplayControlState {
         body.extend_from_slice(&100u32.to_le_bytes()); // DeviceScaleFactor
 
         let dvc_pdu = encode_dvc_data(chan_id, &body);
-        chunk_svc_pdu(&dvc_pdu, 0)
+        (
+            chunk_svc_pdu(&dvc_pdu, 0),
+            outcome(ResizeResult::Sent { size: aligned }),
+        )
     }
 
     /// Process an incoming MCS payload on the `drdynvc` Static Virtual Channel.
@@ -223,8 +305,12 @@ impl DisplayControlState {
                     self.dvc_reassembly.clear();
                     self.dvc_reassembling = false;
                     self.dvc_discard_remaining = 0;
-                    self.in_flight_size = None;
-                    self.pending_resize = None;
+                    self.in_flight = None;
+                    actions.resize_outcome =
+                        self.pending_resize.take().map(|asked| ResizeOutcome {
+                            asked,
+                            result: ResizeResult::Unsupported,
+                        });
                     if self.supported {
                         self.supported = false;
                         actions.support_changed = Some(false);
@@ -309,8 +395,12 @@ impl DisplayControlState {
                     self.dvc_reassembly.clear();
                     self.dvc_reassembling = false;
                     self.dvc_discard_remaining = 0;
-                    self.in_flight_size = None;
-                    self.pending_resize = None;
+                    self.in_flight = None;
+                    actions.resize_outcome =
+                        self.pending_resize.take().map(|asked| ResizeOutcome {
+                            asked,
+                            result: ResizeResult::Unsupported,
+                        });
                     let was_supported = self.supported;
                     self.supported = false;
                     // Echo DYNVC_CLOSE back per MS-RDPEDYC §2.2.4.
@@ -432,6 +522,137 @@ mod tests {
         chunk_svc_pdu(payload, 0).pop().unwrap()
     }
 
+    /// A state with Display Control open on DVC channel 4 and a `max_w` x `max_h` monitor limit.
+    fn supported_state(w: u16, h: u16, max_w: u32, max_h: u32) -> DisplayControlState {
+        let mut st = DisplayControlState::new(w, h);
+        let mut create = vec![DYNVC_CMD_CREATE << 4, 4];
+        create.extend_from_slice(DISPLAY_CONTROL_DVC_NAME.as_bytes());
+        create.push(0);
+        let _ = st.on_svc_pdu(&wrap_svc(&create));
+        let mut caps = Vec::new();
+        caps.extend_from_slice(&DISPLAYCONTROL_PDU_TYPE_CAPS.to_le_bytes());
+        caps.extend_from_slice(&20u32.to_le_bytes());
+        caps.extend_from_slice(&1u32.to_le_bytes());
+        caps.extend_from_slice(&max_w.to_le_bytes());
+        caps.extend_from_slice(&max_h.to_le_bytes());
+        let act = st.on_svc_pdu(&wrap_svc(&encode_dvc_data(4, &caps)));
+        assert_eq!(act.support_changed, Some(true));
+        st
+    }
+
+    fn result_of(r: (Vec<Vec<u8>>, ResizeOutcome)) -> (bool, ResizeResult) {
+        (!r.0.is_empty(), r.1.result)
+    }
+
+    /// Every `RequestResize` gets one outcome, and only `Sent` puts bytes on the wire.
+    #[test]
+    fn every_resize_request_reports_its_outcome() {
+        let t0 = Instant::now();
+        let mut fresh = DisplayControlState::new(1280, 720);
+        assert_eq!(
+            result_of(fresh.request_resize(1600, 900, false, t0)),
+            (false, ResizeResult::Unsupported)
+        );
+        let mut st = supported_state(1280, 720, 4096, 4096);
+        assert_eq!(
+            result_of(st.request_resize(1600, 900, true, t0)),
+            (false, ResizeResult::ViewOnly)
+        );
+        assert_eq!(
+            result_of(st.request_resize(1281, 720, false, t0)),
+            (false, ResizeResult::AlreadyAtSize { size: (1280, 720) })
+        );
+        let r = st.request_resize(1601, 900, false, t0);
+        assert_eq!(r.1.asked, (1601, 900));
+        assert_eq!(
+            result_of(r),
+            (true, ResizeResult::Sent { size: (1600, 900) })
+        );
+        assert_eq!(
+            result_of(st.request_resize(1600, 900, false, t0)),
+            (false, ResizeResult::InFlight { size: (1600, 900) })
+        );
+        // Queued during a reactivation: a newer request supersedes, cancel drops.
+        assert_eq!(st.queue_pending_resize(1400, 800), None);
+        assert_eq!(
+            st.queue_pending_resize(1500, 800),
+            Some(ResizeOutcome {
+                asked: (1400, 800),
+                result: ResizeResult::Superseded
+            })
+        );
+        let (chunks, follow) = st.on_resized(1600, 900, false, t0);
+        assert!(!chunks.is_empty());
+        assert_eq!(
+            follow,
+            Some(ResizeOutcome {
+                asked: (1500, 800),
+                result: ResizeResult::Sent { size: (1500, 800) }
+            })
+        );
+    }
+
+    #[test]
+    fn a_layout_without_an_answer_stops_being_waited_for() {
+        let t0 = Instant::now();
+        let mut st = supported_state(1280, 720, 4096, 4096);
+        assert_eq!(st.answer_deadline(), None);
+        assert!(!st.request_resize(1600, 900, false, t0).0.is_empty());
+        assert_eq!(st.answer_deadline(), Some(t0 + RESIZE_ANSWER_WAIT));
+        assert_eq!(st.expire_in_flight(t0 + RESIZE_ANSWER_WAIT / 2), None);
+        assert_eq!(
+            st.expire_in_flight(t0 + RESIZE_ANSWER_WAIT),
+            Some(ResizeOutcome {
+                asked: (1600, 900),
+                result: ResizeResult::NoAnswer { size: (1600, 900) }
+            })
+        );
+        assert_eq!(st.answer_deadline(), None);
+        // The same size can be asked for again (it is no longer "in flight").
+        assert!(!st.request_resize(1600, 900, false, t0).0.is_empty());
+    }
+
+    /// Review item 1 (core side): a pane larger than the server's area is scaled down; asking
+    /// for it again once the desktop is at the scaled size says so instead of sending nothing.
+    #[test]
+    fn an_area_scaled_request_at_the_scaled_size_reports_already_at_size() {
+        let t0 = Instant::now();
+        let mut st = supported_state(1280, 720, 1920, 1080);
+        let (chunks, o) = st.request_resize(4096, 2400, false, t0);
+        assert!(!chunks.is_empty());
+        let ResizeResult::Sent { size: a } = o.result else {
+            panic!("{o:?}");
+        };
+        assert_ne!(a, (4096, 2400));
+        let _ = st.on_resized(a.0, a.1, false, t0);
+        assert_eq!(
+            result_of(st.request_resize(4096, 2400, false, t0)),
+            (false, ResizeResult::AlreadyAtSize { size: a })
+        );
+    }
+
+    /// Review item 4: a cancel drops a resize queued during a reactivation, so it is not sent
+    /// when the reactivation ends, and stops waiting for one in flight.
+    #[test]
+    fn cancel_drops_a_queued_resize_and_the_one_in_flight() {
+        let t0 = Instant::now();
+        let mut st = supported_state(1280, 720, 4096, 4096);
+        assert!(!st.request_resize(1600, 900, false, t0).0.is_empty());
+        assert_eq!(st.queue_pending_resize(1400, 800), None);
+        assert_eq!(
+            st.cancel_resize(),
+            Some(ResizeOutcome {
+                asked: (1400, 800),
+                result: ResizeResult::Cancelled
+            })
+        );
+        assert_eq!(st.answer_deadline(), None);
+        assert_eq!(st.cancel_resize(), None);
+        let (chunks, follow) = st.on_resized(1280, 720, false, t0);
+        assert!(chunks.is_empty(), "nothing sent after the reactivation");
+        assert_eq!(follow, None);
+    }
+
     #[test]
     fn dimension_alignment_and_aspect_preserving_area_clamp() {
         // Below minimum clamped up
@@ -459,7 +680,11 @@ mod tests {
         let mut st = DisplayControlState::new(1280, 720);
 
         // Before caps, request_resize is a graceful no-op
-        assert!(st.request_resize(1600, 900, false).is_empty());
+        assert!(
+            st.request_resize(1600, 900, false, Instant::now())
+                .0
+                .is_empty()
+        );
 
         // 1. Server DYNVC_CAPS_VERSION v3 -> client responds v2
         let caps_req = [0x50u8, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00];
@@ -506,10 +731,14 @@ mod tests {
         assert!(st.is_supported());
 
         // 5. view_only suppresses resize
-        assert!(st.request_resize(1600, 900, true).is_empty());
+        assert!(
+            st.request_resize(1600, 900, true, Instant::now())
+                .0
+                .is_empty()
+        );
 
         // 6. Interactive resize sends DISPLAYCONTROL_MONITOR_LAYOUT_PDU and deduplicates
-        let chunks = st.request_resize(1601, 900, false);
+        let chunks = st.request_resize(1601, 900, false, Instant::now()).0;
         assert_eq!(chunks.len(), 1);
         // Verify width was aligned to 1600 inside MONITOR_LAYOUT_PDU
         let dvc_payload = &chunks[0][8..];
@@ -530,14 +759,22 @@ mod tests {
         );
 
         // Duplicate request while in-flight is deduplicated
-        assert!(st.request_resize(1600, 900, false).is_empty());
+        assert!(
+            st.request_resize(1600, 900, false, Instant::now())
+                .0
+                .is_empty()
+        );
 
         // 7. Server closes DisplayControl DVC -> emits DynamicResizeSupported(false)
         let close = [DYNVC_CMD_CLOSE << 4, 4];
         let act_close = st.on_svc_pdu(&wrap_svc(&close));
         assert_eq!(act_close.support_changed, Some(false));
         assert!(!st.is_supported());
-        assert!(st.request_resize(1400, 800, false).is_empty());
+        assert!(
+            st.request_resize(1400, 800, false, Instant::now())
+                .0
+                .is_empty()
+        );
     }
 
     #[test]
@@ -578,16 +815,28 @@ mod tests {
         assert_eq!(act_caps.support_changed, Some(true));
         assert!(st.is_supported());
 
-        // Request 1600x900, then request current_size (1280x720) -> clears in_flight_size so
+        // Request 1600x900, then request current_size (1280x720) -> clears the in-flight layout so
         // requesting 1600x900 again is NOT erroneously deduplicated!
-        assert!(!st.request_resize(1600, 900, false).is_empty());
-        assert!(st.request_resize(1280, 720, false).is_empty());
-        assert!(!st.request_resize(1600, 900, false).is_empty());
+        assert!(
+            !st.request_resize(1600, 900, false, Instant::now())
+                .0
+                .is_empty()
+        );
+        assert!(
+            st.request_resize(1280, 720, false, Instant::now())
+                .0
+                .is_empty()
+        );
+        assert!(
+            !st.request_resize(1600, 900, false, Instant::now())
+                .0
+                .is_empty()
+        );
 
         // Queue pending resize, then close -> pending_resize is cleared.
-        st.queue_pending_resize(1400, 800);
+        let _ = st.queue_pending_resize(1400, 800);
         let close = [DYNVC_CMD_CLOSE << 4, 9];
         let _ = st.on_svc_pdu(&wrap_svc(&close));
-        assert!(st.on_resized(1280, 720, false).is_empty());
+        assert!(st.on_resized(1280, 720, false, Instant::now()).0.is_empty());
     }
 }
