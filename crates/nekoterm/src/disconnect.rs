@@ -518,6 +518,21 @@ pub fn form_hint(has_bookmark: bool, private: bool) -> &'static str {
     }
 }
 
+/// The hint under the Remote Desktop form: what an edited retry keeps and drops.
+pub fn form_hint_rdp(has_bookmark: bool, private: bool) -> &'static str {
+    match (has_bookmark, private) {
+        (true, _) => {
+            "Enter retries in this tab. Keeps the security, clipboard and resize choices. The same host and port also keep the domain, an accepted self-signed certificate and a password typed in this tab; a new host or port drops those and sets Bidirectional clipboard to Manual. No saved password. The bookmark is not changed. R retries this edited target. Esc goes back."
+        }
+        (false, true) => {
+            "Enter retries in this tab. Keeps the security, clipboard and resize choices. The same host and port also keep the domain, an accepted self-signed certificate and a password typed in this tab; a new host or port drops those and sets Bidirectional clipboard to Manual. Nothing is saved for a private tab. R retries this edited target. Esc goes back."
+        }
+        (false, false) => {
+            "Enter retries in this tab. Keeps the security, clipboard and resize choices. The same host and port also keep the domain, an accepted self-signed certificate and a password typed in this tab; a new host or port drops those and sets Bidirectional clipboard to Manual. R retries this edited target. Esc goes back."
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -821,6 +836,11 @@ mod tests {
         assert!(form_hint(true, false).contains("bookmark is not changed"));
         assert!(form_hint(true, false).contains("same keys and route"));
         assert!(form_hint(false, true).contains("Nothing is saved"));
+        for (b, p) in [(true, false), (false, true), (false, false)] {
+            let h = form_hint_rdp(b, p);
+            assert!(!h.contains("keys and route"), "{h}");
+            assert!(h.contains("self-signed") && h.contains("domain"), "{h}");
+        }
     }
 
     #[test]
