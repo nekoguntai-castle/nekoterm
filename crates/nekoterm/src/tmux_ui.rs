@@ -6,13 +6,13 @@
 //! `EventSource`) with zero GPUI dependencies so every invariant is unit tested directly.
 
 use crate::session::{Connected, EventSource, Session, SessionEnd, SessionEvent};
-use crate::ui::display::tab_title_text;
+use crate::ui::display::{message_text, tab_title_text};
 use crate::ui::panes::{self, Axis, Layout, PaneId};
 use bytes::Bytes;
 use nekoterm_core::tmux_cc::{
-    CommandId, MAX_TMUX_PANES, TmuxClient, TmuxError, TmuxEvent, TmuxLayout, TmuxLayoutNode,
-    TmuxPaneId, TmuxPhase, TmuxSessionId, TmuxSplitAxis, TmuxWindowId, parse_layout,
-    unescape_octal,
+    CommandId, MAX_INFLIGHT_COMMANDS, MAX_SEND_KEYS_CHUNK_BYTES, MAX_TMUX_PANES, TmuxClient,
+    TmuxError, TmuxEvent, TmuxLayout, TmuxLayoutNode, TmuxPaneId, TmuxPhase, TmuxSessionId,
+    TmuxSplitAxis, TmuxWindowId, parse_layout, unescape_octal,
 };
 use nekoterm_store::settings::AppSettings;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -57,6 +57,13 @@ pub const CAPTURE_CHUNK_BYTES: usize = 16 * 1024;
 
 /// `pause-after` flow-control threshold in seconds sent on attach (`refresh-client -f pause-after=2`).
 pub const PAUSE_AFTER_SECS: u32 = 2;
+
+/// Bound on typed/pasted bytes waiting for a free in-flight slot, across all panes of one gateway.
+pub const MAX_PENDING_INPUT_BYTES: usize = 4 * 1024 * 1024;
+
+/// In-flight command slots typed input never takes, so user commands and flow-control `continue`
+/// always find room even while a large paste is draining.
+const INPUT_RESERVED_SLOTS: usize = 16;
 
 /// How NekoTerm handles `\x1bP1000p` (`tmux -CC`) control-mode entry in terminal output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -829,6 +836,10 @@ pub enum TmuxUiAction {
     },
     /// Serialized tmux control-mode commands to write to the gateway session.
     Outbound(Vec<u8>),
+    /// Typed or pasted bytes for `pane` were discarded because the pending-input queue was full.
+    InputDropped { pane: TmuxPaneId, bytes: usize },
+    /// A user-started tmux command failed (tmux `%error` reply, or it could not be queued).
+    CommandFailed { what: &'static str, message: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -836,6 +847,17 @@ enum InflightKind {
     FlowControl,
     ListWindows,
     CapturePane(TmuxPaneId),
+    /// A command the user started (split, kill, new/select window, resize); a `%error` reply is
+    /// reported as [`TmuxUiAction::CommandFailed`].
+    User {
+        what: &'static str,
+    },
+    /// A `send-keys` chunk of typed/pasted input for this pane; an `%error` reply drops the pane's
+    /// queued input and is reported once.
+    Input(TmuxPaneId),
+    /// The automatic `refresh-client -C :CxR` after a viewport change. Needs tmux 3.2+, so a
+    /// failure is reported once per gateway rather than per resize.
+    Resize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -876,6 +898,16 @@ pub struct TmuxController {
     /// Paused panes whose `refresh-client -A %id:continue` hit `TooManyInflightCommands` and must
     /// be retried as soon as any `CommandResponse` frees an in-flight slot.
     retry_continue: BTreeSet<TmuxPaneId>,
+    /// Typed/pasted bytes not yet turned into `send-keys` commands, in the order they were typed
+    /// (adjacent writes to the same pane are merged). Drained as in-flight slots free up.
+    input_queue: VecDeque<(TmuxPaneId, Vec<u8>)>,
+    /// Sum of the byte lengths in `input_queue`; bounded by [`MAX_PENDING_INPUT_BYTES`].
+    input_queued_bytes: usize,
+    /// Notices (dropped input, user commands that could not be queued) for `Root` to show; taken
+    /// by `feed_wire_bytes` (as actions) or [`Self::take_notices`].
+    notices: Vec<TmuxUiAction>,
+    /// Set once a resize `%error` has been reported (reset on attach).
+    resize_failure_reported: bool,
     applying_inbound_layout: bool,
     last_sent_size: HashMap<TmuxWindowId, (u16, u16)>,
     pending_resizes: HashMap<TmuxWindowId, PendingResize>,
@@ -909,6 +941,10 @@ impl TmuxController {
             paused_panes: BTreeSet::new(),
             continue_sent: HashSet::new(),
             retry_continue: BTreeSet::new(),
+            input_queue: VecDeque::new(),
+            input_queued_bytes: 0,
+            notices: Vec::new(),
+            resize_failure_reported: false,
             applying_inbound_layout: false,
             last_sent_size: HashMap::new(),
             pending_resizes: HashMap::new(),
@@ -988,6 +1024,9 @@ impl TmuxController {
                     self.paused_panes.clear();
                     self.continue_sent.clear();
                     self.retry_continue.clear();
+                    self.input_queue.clear();
+                    self.input_queued_bytes = 0;
+                    self.resize_failure_reported = false;
                     self.orphaned_panes.clear();
                     // Enable tmux 3.2+ flow control (`pause-after=2`) and query initial windows.
                     if let Ok(id) = self
@@ -1092,6 +1131,41 @@ impl TmuxController {
                     {
                         match kind {
                             InflightKind::FlowControl => {}
+                            InflightKind::Input(pane) => {
+                                if !ok {
+                                    // Later chunks of this pane's input would be out of order
+                                    // now: forget their tags (one notice) and drop what is queued.
+                                    self.inflight.retain(|_, k| *k != InflightKind::Input(pane));
+                                    let dropped = self.drop_pane_input(pane);
+                                    let mut message = error_reply_text(&lines);
+                                    if dropped > 0 {
+                                        message.push_str(&format!(
+                                            "; dropped {dropped} queued bytes for {pane}"
+                                        ));
+                                    }
+                                    actions.push(TmuxUiAction::CommandFailed {
+                                        what: "send keys",
+                                        message,
+                                    });
+                                }
+                            }
+                            InflightKind::Resize => {
+                                if !ok && !self.resize_failure_reported {
+                                    self.resize_failure_reported = true;
+                                    actions.push(TmuxUiAction::CommandFailed {
+                                        what: "resize",
+                                        message: error_reply_text(&lines),
+                                    });
+                                }
+                            }
+                            InflightKind::User { what } => {
+                                if !ok {
+                                    actions.push(TmuxUiAction::CommandFailed {
+                                        what,
+                                        message: error_reply_text(&lines),
+                                    });
+                                }
+                            }
                             InflightKind::ListWindows => {
                                 if ok {
                                     for line in &lines {
@@ -1135,6 +1209,7 @@ impl TmuxController {
                         }
                     }
                     self.flush_retry_continue();
+                    self.flush_input_queue();
                 }
                 TmuxEvent::Exited { reason } => {
                     let torn_down = self.teardown(SessionEnd::Exited(0));
@@ -1158,10 +1233,16 @@ impl TmuxController {
             }
         }
 
+        actions.append(&mut self.notices);
         if self.client.has_outbound() {
             actions.push(TmuxUiAction::Outbound(self.client.take_outbound()));
         }
         actions
+    }
+
+    /// Take notices (dropped input, failed user commands) raised outside `feed_wire_bytes`.
+    pub fn take_notices(&mut self) -> Vec<TmuxUiAction> {
+        std::mem::take(&mut self.notices)
     }
 
     /// Drain queued commands from virtual panes (`SendKeys` and `PaneDrained`) and return outbound
@@ -1171,7 +1252,7 @@ impl TmuxController {
             match cmd {
                 TmuxPaneCmd::SendKeys { pane, data } => {
                     if self.client.is_active() && self.pane_to_local.contains_key(&pane) {
-                        let _ = self.client.send_keys(pane, &data);
+                        self.enqueue_input(pane, data);
                     }
                 }
                 TmuxPaneCmd::PaneDrained(pane) => {
@@ -1179,6 +1260,7 @@ impl TmuxController {
                 }
             }
         }
+        self.flush_input_queue();
         if self.client.has_outbound() {
             self.client.take_outbound()
         } else {
@@ -1244,8 +1326,12 @@ impl TmuxController {
             if self.last_sent_size.get(&window) == Some(&(cols, rows)) {
                 continue;
             }
-            if self.client.refresh_window_size(window, cols, rows).is_ok() {
+            let res = self.client.refresh_window_size(window, cols, rows);
+            if res.is_ok() {
                 self.last_sent_size.insert(window, (cols, rows));
+            }
+            if let Ok(id) = res {
+                self.inflight.insert(id, InflightKind::Resize);
             }
         }
         if self.client.has_outbound() {
@@ -1260,7 +1346,8 @@ impl TmuxController {
         if !self.client.is_active() {
             return Vec::new();
         }
-        let _ = self.client.split_window(pane, axis);
+        let res = self.client.split_window(pane, axis);
+        self.track_user_command("split pane", res);
         self.client.take_outbound()
     }
 
@@ -1269,7 +1356,8 @@ impl TmuxController {
         if !self.client.is_active() {
             return Vec::new();
         }
-        let _ = self.client.kill_pane(pane);
+        let res = self.client.kill_pane(pane);
+        self.track_user_command("kill pane", res);
         self.client.take_outbound()
     }
 
@@ -1278,7 +1366,8 @@ impl TmuxController {
         if !self.client.is_active() {
             return Vec::new();
         }
-        let _ = self.client.new_window();
+        let res = self.client.new_window();
+        self.track_user_command("new window", res);
         self.client.take_outbound()
     }
 
@@ -1287,7 +1376,8 @@ impl TmuxController {
         if !self.client.is_active() {
             return Vec::new();
         }
-        let _ = self.client.select_window(window);
+        let res = self.client.select_window(window);
+        self.track_user_command("select window", res);
         self.client.take_outbound()
     }
 
@@ -1313,6 +1403,105 @@ impl TmuxController {
             other => SessionEnd::Lost(other.describe()),
         };
         self.teardown(mapped_end)
+    }
+
+    /// Report dropped input; several drops for one pane before the next toast fold into one.
+    fn note_input_dropped(&mut self, pane: TmuxPaneId, bytes: usize) {
+        for a in &mut self.notices {
+            if let TmuxUiAction::InputDropped { pane: p, bytes: b } = a
+                && *p == pane
+            {
+                *b += bytes;
+                return;
+            }
+        }
+        self.notices
+            .push(TmuxUiAction::InputDropped { pane, bytes });
+    }
+
+    /// Remove every queued entry of `pane`; returns the bytes removed.
+    fn drop_pane_input(&mut self, pane: TmuxPaneId) -> usize {
+        let mut removed = 0;
+        self.input_queue.retain(|(p, buf)| {
+            if *p == pane {
+                removed += buf.len();
+                false
+            } else {
+                true
+            }
+        });
+        self.input_queued_bytes -= removed;
+        removed
+    }
+
+    /// Record a user-started command: remember it so a `%error` reply is reported, or report at
+    /// once that it could not even be queued.
+    fn track_user_command(&mut self, what: &'static str, res: Result<CommandId, TmuxError>) {
+        match res {
+            Ok(id) => {
+                self.inflight.insert(id, InflightKind::User { what });
+            }
+            Err(e) => self.notices.push(TmuxUiAction::CommandFailed {
+                what,
+                message: message_text(&e.to_string()),
+            }),
+        }
+    }
+
+    /// Append typed/pasted bytes to the pending-input queue (merging with the last entry when it
+    /// is the same pane). Over [`MAX_PENDING_INPUT_BYTES`] the write is dropped whole and reported.
+    fn enqueue_input(&mut self, pane: TmuxPaneId, data: Vec<u8>) {
+        if data.is_empty() {
+            return;
+        }
+        if self.input_queued_bytes.saturating_add(data.len()) > MAX_PENDING_INPUT_BYTES {
+            self.note_input_dropped(pane, data.len());
+            return;
+        }
+        self.input_queued_bytes += data.len();
+        match self.input_queue.back_mut() {
+            Some((p, buf)) if *p == pane => buf.extend_from_slice(&data),
+            _ => self.input_queue.push_back((pane, data)),
+        }
+    }
+
+    /// Turn queued input into `send-keys` commands for as many free in-flight slots as there are
+    /// (keeping [`INPUT_RESERVED_SLOTS`] free for user commands and flow control), front first so
+    /// byte order across and within panes is exactly the typing order. A partly sent entry keeps its
+    /// remainder at the front.
+    fn flush_input_queue(&mut self) {
+        while self.client.is_active() {
+            let used = self.client.pending_command_count();
+            let free = MAX_INFLIGHT_COMMANDS
+                .saturating_sub(INPUT_RESERVED_SLOTS)
+                .saturating_sub(used);
+            if free == 0 {
+                return;
+            }
+            let Some((pane, mut buf)) = self.input_queue.pop_front() else {
+                return;
+            };
+            if !self.pane_to_local.contains_key(&pane) {
+                // The pane is gone: its pending bytes have nowhere to go.
+                self.input_queued_bytes -= buf.len();
+                self.note_input_dropped(pane, buf.len());
+                continue;
+            }
+            let take = escape_safe_split(&buf, free * MAX_SEND_KEYS_CHUNK_BYTES);
+            let rest = buf.split_off(take);
+            let Ok(ids) = self.client.send_keys(pane, &buf) else {
+                buf.extend_from_slice(&rest);
+                self.input_queue.push_front((pane, buf));
+                return;
+            };
+            for id in ids {
+                self.inflight.insert(id, InflightKind::Input(pane));
+            }
+            self.input_queued_bytes -= take;
+            if !rest.is_empty() {
+                self.input_queue.push_front((pane, rest));
+            }
+        }
     }
 
     fn try_send_continue(&mut self, pane: TmuxPaneId) {
@@ -1360,6 +1549,11 @@ impl TmuxController {
     }
 
     fn reset_windows_for_session_switch(&mut self, end: SessionEnd) -> Vec<TmuxTeardownWindow> {
+        // Typed bytes still waiting belonged to the old session: say so (teardown clears the
+        // queue first, so detaching or closing stays silent).
+        for (pane, buf) in std::mem::take(&mut self.input_queue) {
+            self.note_input_dropped(pane, buf.len());
+        }
         for ch in self.channels.values() {
             ch.close_with(end.clone());
         }
@@ -1397,6 +1591,8 @@ impl TmuxController {
         self.paused_panes.clear();
         self.continue_sent.clear();
         self.retry_continue.clear();
+        self.input_queue.clear();
+        self.input_queued_bytes = 0;
         self.applying_inbound_layout = false;
         self.last_sent_size.clear();
         self.pending_resizes.clear();
@@ -1406,6 +1602,8 @@ impl TmuxController {
     /// Close every virtual `PaneChannel` with `end` and clear all controller maps so zero zombie
     /// panes or dangling `PaneId`s remain.
     pub fn teardown(&mut self, end: SessionEnd) -> Vec<TmuxTeardownWindow> {
+        self.input_queue.clear();
+        self.input_queued_bytes = 0;
         let torn_down = self.reset_windows_for_session_switch(end);
         self.current_session = None;
         self.inflight.clear();
@@ -1586,6 +1784,41 @@ impl TmuxController {
             tab_id,
             pane_ids,
         })
+    }
+}
+
+/// How many of the first `max` bytes of `buf` to send now. A whole buffer that fits goes as is;
+/// otherwise the cut backs off to before a trailing ESC or unfinished CSI (`ESC [` + parameter
+/// bytes), so an escape sequence such as a bracketed-paste marker is not split across round trips.
+fn escape_safe_split(buf: &[u8], max: usize) -> usize {
+    if buf.len() <= max {
+        return buf.len();
+    }
+    let head = &buf[..max];
+    let from = head.len().saturating_sub(32);
+    if let Some(esc) = head[from..].iter().rposition(|&b| b == 0x1b) {
+        let esc = from + esc;
+        let tail = &head[esc + 1..];
+        let unfinished = match tail.first() {
+            None => true,
+            Some(b'[') => tail[1..].iter().all(|b| (0x20..=0x3f).contains(b)),
+            _ => false,
+        };
+        if unfinished && esc > 0 {
+            return esc;
+        }
+    }
+    max
+}
+
+/// Text of a `%error` reply for display: tmux's lines joined, control characters and bidi marks
+/// stripped and the length capped (server text is untrusted).
+fn error_reply_text(lines: &[String]) -> String {
+    let clean = message_text(&lines.join(" "));
+    if clean.is_empty() {
+        "tmux returned an error".to_string()
+    } else {
+        clean
     }
 }
 
@@ -2234,5 +2467,334 @@ mod tests {
             })
             .expect("window @1 synced");
         assert_eq!(removed, vec![old_p2]);
+    }
+
+    /// Attach a one-pane window `%1` and return its `NewTmuxPane` (the attach replies are consumed
+    /// so the in-flight queue starts empty).
+    fn attach_one_pane() -> (TmuxController, NewTmuxPane) {
+        let mut ctl = TmuxController::new(None);
+        let lay1 = with_checksum("80x24,0,0,1");
+        let init = format!("\x1bP1000p%layout-change @1 {lay1} {lay1} *\n");
+        let actions = ctl.feed_wire_bytes(init.as_bytes());
+        let pane = actions
+            .into_iter()
+            .find_map(|a| match a {
+                TmuxUiAction::WindowSynced { added_panes, .. } => Some(added_panes),
+                _ => None,
+            })
+            .expect("synced")
+            .pop()
+            .expect("pane %1");
+        // Answer every attach-time command (refresh-client, list-windows, capture-pane).
+        let mut replies = String::new();
+        for n in 0..ctl.client.pending_command_count() {
+            replies.push_str(&format!("%begin {n} {n} 1\n%end {n} {n} 1\n"));
+        }
+        let _ = ctl.feed_wire_bytes(replies.as_bytes());
+        assert_eq!(ctl.client.pending_command_count(), 0);
+        (ctl, pane)
+    }
+
+    /// Decode the bytes carried by every `send-keys -H -t %<pane>` line in `wire`, in order.
+    fn decode_send_keys(wire: &str, pane: &str) -> Vec<u8> {
+        let prefix = format!("send-keys -H -t {pane}");
+        let mut out = Vec::new();
+        for line in wire.lines() {
+            if let Some(rest) = line.strip_prefix(&prefix) {
+                for hex in rest.split_whitespace() {
+                    out.push(u8::from_str_radix(hex, 16).expect("hex byte"));
+                }
+            }
+        }
+        out
+    }
+
+    /// Answer every in-flight command with `%begin/%end` until the controller goes idle, and
+    /// collect all send-keys bytes emitted along the way (starting with `first`).
+    fn pump_until_idle(ctl: &mut TmuxController, first: Vec<u8>, pane: &str) -> Vec<u8> {
+        let mut got = decode_send_keys(&String::from_utf8_lossy(&first), pane);
+        let mut n = 1000u32;
+        for _ in 0..10_000 {
+            let pending = ctl.client.pending_command_count();
+            if pending == 0 {
+                break;
+            }
+            let mut replies = String::new();
+            for _ in 0..pending {
+                n += 1;
+                replies.push_str(&format!("%begin {n} {n} 1\n%end {n} {n} 1\n"));
+            }
+            let mut wire = Vec::new();
+            for a in ctl.feed_wire_bytes(replies.as_bytes()) {
+                if let TmuxUiAction::Outbound(b) = a {
+                    wire.extend_from_slice(&b);
+                }
+            }
+            got.extend(decode_send_keys(&String::from_utf8_lossy(&wire), pane));
+        }
+        got
+    }
+
+    #[test]
+    fn large_paste_beyond_inflight_cap_is_queued_not_dropped() {
+        let (mut ctl, pane) = attach_one_pane();
+        // 80 KiB needs 320 send-keys chunks, more than MAX_INFLIGHT_COMMANDS (256).
+        let paste: Vec<u8> = (0..80 * 1024).map(|i| (i % 251) as u8).collect();
+        pane.connected.session.write(&paste);
+        let first = ctl.drain_pane_cmds();
+        assert!(!first.is_empty());
+        let got = pump_until_idle(&mut ctl, first, "%1");
+        assert_eq!(got.len(), paste.len(), "every byte must go out");
+        assert!(got == paste, "bytes must go out in order");
+        assert!(ctl.take_notices().is_empty());
+    }
+
+    #[test]
+    fn typing_while_queue_is_backed_up_keeps_byte_order() {
+        let (mut ctl, pane) = attach_one_pane();
+        let mut want = Vec::new();
+        for i in 0..40u8 {
+            let chunk = vec![i; 4000];
+            pane.connected.session.write(&chunk);
+            want.extend_from_slice(&chunk);
+        }
+        let first = ctl.drain_pane_cmds();
+        let got = pump_until_idle(&mut ctl, first, "%1");
+        assert!(got == want, "typed bytes must keep their order");
+    }
+
+    #[test]
+    fn input_beyond_queue_bound_is_dropped_with_explicit_action() {
+        let (mut ctl, pane) = attach_one_pane();
+        let big = vec![b'x'; MAX_PENDING_INPUT_BYTES / 2 + 1];
+        pane.connected.session.write(&big);
+        pane.connected.session.write(&big);
+        let _ = ctl.drain_pane_cmds();
+        let dropped: Vec<_> = ctl
+            .take_notices()
+            .iter()
+            .filter_map(|a| match a {
+                TmuxUiAction::InputDropped { pane, bytes } => Some((*pane, *bytes)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dropped, vec![(TmuxPaneId(1), big.len())]);
+    }
+
+    #[test]
+    fn split_window_error_reply_surfaces_command_failed() {
+        let (mut ctl, _pane) = attach_one_pane();
+        let out = ctl.split_window(TmuxPaneId(1), TmuxSplitAxis::Horizontal);
+        assert!(String::from_utf8_lossy(&out).starts_with("split-window"));
+        let actions = ctl.feed_wire_bytes(
+            b"%begin 9 9 1\ncreate pane failed: \x1b[31mno space\x07 for new pane\n%error 9 9 1\n",
+        );
+        let failed: Vec<_> = actions
+            .iter()
+            .filter_map(|a| match a {
+                TmuxUiAction::CommandFailed { what, message } => Some((*what, message.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failed.len(), 1, "one CommandFailed expected");
+        assert_eq!(failed[0].0, "split pane");
+        assert!(failed[0].1.contains("no space"));
+        assert!(
+            !failed[0].1.chars().any(char::is_control),
+            "{:?}",
+            failed[0].1
+        );
+    }
+
+    #[test]
+    fn user_command_ok_reply_is_silent_and_unqueueable_command_is_reported() {
+        let (mut ctl, _pane) = attach_one_pane();
+        let _ = ctl.kill_pane(TmuxPaneId(1));
+        let actions = ctl.feed_wire_bytes(b"%begin 9 9 1\n%end 9 9 1\n");
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, TmuxUiAction::CommandFailed { .. }))
+        );
+        // Fill the in-flight queue so the next command cannot even be queued.
+        for _ in 0..MAX_INFLIGHT_COMMANDS {
+            let _ = ctl.client.send_keys(TmuxPaneId(1), b"a");
+        }
+        let _ = ctl.client.take_outbound();
+        let out = ctl.new_window();
+        assert!(out.is_empty());
+        assert!(ctl.take_notices().iter().any(|a| matches!(
+            a,
+            TmuxUiAction::CommandFailed {
+                what: "new window",
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn send_keys_error_reply_reports_once_and_clears_that_panes_queue() {
+        let (mut ctl, pane) = attach_one_pane();
+        let paste = vec![b'p'; 80 * 1024];
+        pane.connected.session.write(&paste);
+        let _ = ctl.drain_pane_cmds();
+        assert!(ctl.input_queued_bytes > 0, "a remainder must be queued");
+        // The first send-keys is the oldest in-flight command; fail it, then the next one too.
+        let actions = ctl.feed_wire_bytes(
+            b"%begin 1 1 1\ncan't find pane: %1\n%error 1 1 1\n%begin 2 2 1\nagain\n%error 2 2 1\n",
+        );
+        let failed: Vec<_> = actions
+            .iter()
+            .filter_map(|a| match a {
+                TmuxUiAction::CommandFailed { what, message } => Some((*what, message.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failed.len(), 1, "one notice per pane: {failed:?}");
+        assert_eq!(failed[0].0, "send keys");
+        assert!(failed[0].1.contains("dropped"), "{:?}", failed[0].1);
+        assert_eq!(ctl.input_queued_bytes, 0);
+        assert!(ctl.input_queue.is_empty());
+    }
+
+    #[test]
+    fn resize_error_replies_report_once_per_gateway() {
+        let (mut ctl, _pane) = attach_one_pane();
+        let t0 = Instant::now();
+        for (cols, t) in [(100u16, 0u64), (110, 1), (120, 2)] {
+            assert!(ctl.request_resize(TmuxWindowId(1), cols, 30, t0));
+            let due = t0 + RESIZE_DEBOUNCE + Duration::from_millis(t);
+            assert!(!ctl.flush_due_resizes(due).is_empty());
+        }
+        let mut failures = 0;
+        for n in 20..23 {
+            let wire = format!("%begin {n} {n} 1\nunknown flag\n%error {n} {n} 1\n");
+            failures += ctl
+                .feed_wire_bytes(wire.as_bytes())
+                .iter()
+                .filter(|a| matches!(a, TmuxUiAction::CommandFailed { what: "resize", .. }))
+                .count();
+        }
+        assert_eq!(failures, 1, "resize failures toast once per gateway");
+    }
+
+    #[test]
+    fn queued_input_lost_to_a_dead_pane_or_session_switch_is_reported() {
+        // Dead pane: the window closes while input is still queued.
+        let (mut ctl, pane) = attach_one_pane();
+        let paste = vec![b'd'; 80 * 1024];
+        pane.connected.session.write(&paste);
+        let first = ctl.drain_pane_cmds();
+        let sent = decode_send_keys(&String::from_utf8_lossy(&first), "%1").len();
+        let _ = ctl.feed_wire_bytes(b"%window-close @1\n");
+        let mut dropped = 0;
+        let mut sent_after = 0;
+        let mut replies = String::new();
+        for n in 0..300 {
+            replies.push_str(&format!("%begin {n} {n} 1\n%end {n} {n} 1\n"));
+        }
+        for a in ctl.feed_wire_bytes(replies.as_bytes()) {
+            match a {
+                TmuxUiAction::InputDropped { bytes, .. } => dropped += bytes,
+                TmuxUiAction::Outbound(b) => {
+                    sent_after += decode_send_keys(&String::from_utf8_lossy(&b), "%1").len()
+                }
+                _ => {}
+            }
+        }
+        assert!(dropped > 0, "dead-pane drop must be reported");
+        assert_eq!(sent + sent_after + dropped, paste.len());
+
+        // Session switch.
+        let (mut ctl, pane) = attach_one_pane();
+        let _ = ctl.feed_wire_bytes(b"%session-changed $1 one\n");
+        pane.connected.session.write(&paste);
+        let first = ctl.drain_pane_cmds();
+        let sent = decode_send_keys(&String::from_utf8_lossy(&first), "%1").len();
+        let actions = ctl.feed_wire_bytes(b"%session-changed $2 two\n");
+        let dropped: usize = actions
+            .iter()
+            .filter_map(|a| match a {
+                TmuxUiAction::InputDropped { bytes, .. } => Some(*bytes),
+                _ => None,
+            })
+            .sum();
+        assert_eq!(sent + dropped, paste.len());
+    }
+
+    #[test]
+    fn repeated_drops_for_one_pane_fold_into_one_notice() {
+        let (mut ctl, pane) = attach_one_pane();
+        let big = vec![b'x'; MAX_PENDING_INPUT_BYTES];
+        pane.connected.session.write(&big);
+        pane.connected.session.write(b"a");
+        pane.connected.session.write(b"bc");
+        let _ = ctl.drain_pane_cmds();
+        let dropped: Vec<_> = ctl
+            .take_notices()
+            .into_iter()
+            .filter_map(|a| match a {
+                TmuxUiAction::InputDropped { bytes, .. } => Some(bytes),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dropped, vec![3]);
+    }
+
+    #[test]
+    fn reserved_slots_keep_user_commands_and_continue_working_during_a_paste() {
+        let (mut ctl, pane) = attach_one_pane();
+        pane.connected.session.write(&vec![b'z'; 80 * 1024]);
+        let _ = ctl.drain_pane_cmds();
+        // The paste has used every slot input may take.
+        assert_eq!(
+            ctl.client.pending_command_count(),
+            MAX_INFLIGHT_COMMANDS - INPUT_RESERVED_SLOTS
+        );
+        let split = ctl.split_window(TmuxPaneId(1), TmuxSplitAxis::Horizontal);
+        assert!(String::from_utf8_lossy(&split).starts_with("split-window"));
+        let actions = ctl.feed_wire_bytes(b"%pause %1\n");
+        let out: String = actions
+            .iter()
+            .filter_map(|a| match a {
+                TmuxUiAction::Outbound(b) => Some(String::from_utf8_lossy(b).into_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(out.contains("refresh-client -A %1:continue"), "{out:?}");
+        assert!(ctl.take_notices().is_empty());
+        assert!(ctl.retry_continue.is_empty());
+    }
+
+    #[test]
+    fn escape_sequence_is_not_cut_across_a_round_trip() {
+        let (mut ctl, pane) = attach_one_pane();
+        let room = (MAX_INFLIGHT_COMMANDS - INPUT_RESERVED_SLOTS) * MAX_SEND_KEYS_CHUNK_BYTES;
+        // A bracketed-paste start marker straddling the first flush boundary.
+        let mut paste = vec![b'a'; room - 3];
+        paste.extend_from_slice(b"\x1b[200~");
+        paste.extend_from_slice(&[b'b'; 100]);
+        pane.connected.session.write(&paste);
+        let first = ctl.drain_pane_cmds();
+        let first_bytes = decode_send_keys(&String::from_utf8_lossy(&first), "%1");
+        assert_eq!(first_bytes.len(), room - 3, "cut backs off to before ESC");
+        assert!(first_bytes.iter().all(|&b| b == b'a'));
+        let rest = pump_until_idle(&mut ctl, Vec::new(), "%1");
+        let mut all = first_bytes;
+        all.extend(rest);
+        assert!(all == paste);
+    }
+
+    #[test]
+    fn escape_safe_split_cases() {
+        assert_eq!(escape_safe_split(b"abcdef", 10), 6);
+        assert_eq!(escape_safe_split(b"abc\x1bdef", 4), 3);
+        assert_eq!(escape_safe_split(b"abc\x1b[2;0def", 7), 3);
+        assert_eq!(escape_safe_split(b"abc\x1b[200~def", 9), 9);
+        assert_eq!(
+            escape_safe_split(b"\x1b[20abc", 3),
+            3,
+            "always makes progress"
+        );
     }
 }
