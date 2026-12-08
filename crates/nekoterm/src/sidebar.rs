@@ -908,6 +908,8 @@ pub struct Sidebar {
     /// When and where a click outside last closed the "+" menu: a click on "+" itself closes it,
     /// and must not open it again straight away.
     add_menu_dismissed: Option<(std::time::Instant, Point<Pixels>)>,
+    /// Where the header's "+" was last painted: the menu opens under it.
+    add_btn_bounds: Rc<Cell<Bounds<Pixels>>>,
     hint: Option<DropHint>,
     /// The Recent connections section is expanded.
     recent_open: bool,
@@ -992,6 +994,7 @@ impl Sidebar {
             list_bounds: Rc::new(Cell::new(Bounds::default())),
             menu: None,
             add_menu_dismissed: None,
+            add_btn_bounds: Rc::new(Cell::new(Bounds::default())),
             hint: None,
             recent_open: true,
             recent_timer: None,
@@ -1650,18 +1653,22 @@ impl Sidebar {
 
     /// The header's "+" menu: New bookmark and New group (in the selected group, as the old
     /// header buttons did). Quick connect and finding hosts are in the tab bar's "+" menu.
-    fn open_add_menu(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_add_menu(&mut self, click: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let button = self.add_btn_bounds.get();
+        // The click that closed the open menu (a mouse-down on "+", outside the menu) opens
+        // nothing: the second click on "+" closes it.
+        if let Some((when, pos)) = self.add_menu_dismissed.take()
+            && add_menu_click_closed_it(when.elapsed(), pos, button)
+        {
+            return;
+        }
         if matches!(self.menu, Some((_, MenuTarget::Add, _))) {
             self.menu = None;
             window.focus(&self.focus);
             cx.notify();
             return;
         }
-        if let Some((when, pos)) = self.add_menu_dismissed.take()
-            && add_menu_click_closed_it(when.elapsed(), pos, at)
-        {
-            return;
-        }
+        let at = add_menu_anchor(button, click);
         let items = add_menu_items();
         let p = palette::current(cx);
         let menu = cx.new(|cx| ContextMenu::new(items, at, p, cx));
@@ -3402,9 +3409,17 @@ impl Render for Sidebar {
             .p(px(6.0))
             .child(search_box)
             .child(with_tooltip(
-                header_btn("sb-add", "+", false).on_click(cx.listener(
-                    |s, e: &ClickEvent, window, cx| s.open_add_menu(e.position(), window, cx),
-                )),
+                header_btn("sb-add", "+", false)
+                    .relative()
+                    .child({
+                        let cell = self.add_btn_bounds.clone();
+                        canvas(move |b, _w, _cx| cell.set(b), |_, _, _, _| {})
+                            .absolute()
+                            .size_full()
+                    })
+                    .on_click(cx.listener(|s, e: &ClickEvent, window, cx| {
+                        s.open_add_menu(e.position(), window, cx)
+                    })),
                 "New bookmark or group",
                 p,
             ));
@@ -5057,27 +5072,45 @@ mod tests {
         vcx.update(|w, _| w.refresh());
         vcx.run_until_parked();
         let plus = vcx.debug_bounds("sb-add").expect("sb-add laid out");
-        let click = |vcx: &mut gpui::VisualTestContext| {
-            vcx.simulate_mouse_move(plus.center(), None, gpui::Modifiers::default());
-            vcx.simulate_mouse_down(plus.center(), MouseButton::Left, gpui::Modifiers::default());
-            vcx.simulate_mouse_up(plus.center(), MouseButton::Left, gpui::Modifiers::default());
+        let requests = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let counter = requests.clone();
+        vcx.update(|_, cx| {
+            cx.subscribe(&sb, move |_, _: &AppRequest, _| {
+                counter.set(counter.get() + 1)
+            })
+            .detach()
+        });
+        let click = |vcx: &mut gpui::VisualTestContext, at: gpui::Point<Pixels>| {
+            vcx.simulate_mouse_move(at, None, gpui::Modifiers::default());
+            vcx.simulate_mouse_down(at, MouseButton::Left, gpui::Modifiers::default());
+            vcx.simulate_mouse_up(at, MouseButton::Left, gpui::Modifiers::default());
             vcx.run_until_parked();
             vcx.update(|w, _| w.refresh());
             vcx.run_until_parked();
         };
-        click(vcx);
+        click(vcx, plus.center());
         assert!(
             sb.read_with(vcx, |s, _| matches!(s.menu, Some((_, MenuTarget::Add, _)))),
             "a click on + opens its menu"
         );
-        // A second click on "+" closes it rather than opening it again.
-        click(vcx);
+        let before = requests.get();
+        // A second click on "+", on its lower right corner (where a menu opened at the pointer
+        // would have covered it), closes it rather than opening it again or choosing an item.
+        click(
+            vcx,
+            gpui::point(plus.right() - px(2.0), plus.bottom() - px(2.0)),
+        );
+        assert_eq!(
+            requests.get(),
+            before,
+            "the second click chose no menu item"
+        );
         assert!(
             sb.read_with(vcx, |s, _| s.menu.is_none()),
             "a second click closes it"
         );
         // And a third opens it again.
-        click(vcx);
+        click(vcx, plus.center());
         assert!(sb.read_with(vcx, |s, _| matches!(s.menu, Some((_, MenuTarget::Add, _)))));
     }
 }
@@ -5090,12 +5123,21 @@ fn add_menu_items() -> Vec<MenuItem> {
     ]
 }
 
-/// A click on "+" at `at` that comes right after a click outside the open "+" menu at `pos`
-/// (`elapsed` ago) is that same click: it closed the menu and opens nothing.
-fn add_menu_click_closed_it(elapsed: Duration, pos: Point<Pixels>, at: Point<Pixels>) -> bool {
-    elapsed < Duration::from_millis(500)
-        && (pos.x - at.x).abs() <= px(8.0)
-        && (pos.y - at.y).abs() <= px(8.0)
+/// The open "+" menu was closed by a mouse-down at `pos`, `elapsed` ago. When that mouse-down was
+/// on the "+" itself (`button`), the click on "+" that follows is the same click: it closed the
+/// menu and opens nothing. A mouse-down elsewhere, or long ago, says nothing about this click.
+fn add_menu_click_closed_it(elapsed: Duration, pos: Point<Pixels>, button: Bounds<Pixels>) -> bool {
+    elapsed < Duration::from_millis(1500) && button.size.width > px(0.0) && button.contains(&pos)
+}
+
+/// Where the "+" menu opens: under the button, its left edges lined up, so the menu never covers
+/// the "+" (a second click must reach it). Before the button was painted: at the click.
+fn add_menu_anchor(button: Bounds<Pixels>, click: Point<Pixels>) -> Point<Pixels> {
+    if button.size.width > px(0.0) {
+        gpui::point(button.left(), button.bottom() + px(2.0))
+    } else {
+        click
+    }
 }
 
 /// The empty-sidebar tip about the Files button; the key is the one bound now (none: not named).
@@ -5158,7 +5200,7 @@ fn quick_connect_recent_empty_text(key: Option<&str>) -> String {
 #[cfg(test)]
 mod files_tip_tests {
     use super::{
-        add_menu_click_closed_it, add_menu_items, files_tip, next_age_tick,
+        add_menu_anchor, add_menu_click_closed_it, add_menu_items, files_tip, next_age_tick,
         quick_connect_empty_tip, quick_connect_recent_empty_text,
     };
     use gpui::px;
@@ -5275,24 +5317,46 @@ mod files_tip_tests {
 
     #[test]
     fn a_click_on_plus_right_after_closing_its_menu_opens_nothing() {
-        let at = gpui::point(px(200.0), px(20.0));
-        let near = gpui::point(px(203.0), px(22.0));
-        let far = gpui::point(px(100.0), px(300.0));
-        assert!(add_menu_click_closed_it(
-            Duration::from_millis(30),
-            near,
-            at
-        ));
+        let button = gpui::Bounds::new(
+            gpui::point(px(200.0), px(6.0)),
+            gpui::size(px(18.0), px(26.0)),
+        );
+        // Anywhere on the button, the right half included.
+        let left_part = gpui::point(px(202.0), px(10.0));
+        let right_part = gpui::point(px(216.0), px(30.0));
+        let elsewhere = gpui::point(px(100.0), px(300.0));
+        let quick = Duration::from_millis(30);
+        assert!(add_menu_click_closed_it(quick, left_part, button));
+        assert!(add_menu_click_closed_it(quick, right_part, button));
+        assert!(!add_menu_click_closed_it(quick, elsewhere, button));
         assert!(!add_menu_click_closed_it(
-            Duration::from_millis(30),
-            far,
-            at
+            Duration::from_secs(3),
+            right_part,
+            button
         ));
+        // Not painted yet: no bounds, nothing is swallowed.
         assert!(!add_menu_click_closed_it(
-            Duration::from_millis(900),
-            near,
-            at
+            quick,
+            left_part,
+            gpui::Bounds::default()
         ));
+    }
+
+    #[test]
+    fn the_plus_menu_opens_under_the_button_never_over_it() {
+        let button = gpui::Bounds::new(
+            gpui::point(px(200.0), px(6.0)),
+            gpui::size(px(18.0), px(26.0)),
+        );
+        let click = gpui::point(px(214.0), px(20.0));
+        let at = add_menu_anchor(button, click);
+        assert_eq!(at.x, button.left());
+        assert!(
+            at.y >= button.bottom(),
+            "menu top {:?} over the button {button:?}",
+            at.y
+        );
+        assert_eq!(add_menu_anchor(gpui::Bounds::default(), click), click);
     }
 }
 
