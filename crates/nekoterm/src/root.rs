@@ -71,6 +71,8 @@ pub use look::WindowStatus;
 mod quick;
 mod strip;
 mod tab_menu;
+#[cfg(all(test, not(windows)))]
+mod tab_move_tests;
 mod tmux;
 mod toolbar;
 
@@ -6587,7 +6589,7 @@ impl Root {
             return;
         }
         if self.tmux_gateways.contains_key(&id) {
-            self.detach_tmux_gateway(id, window, cx);
+            self.detach_tmux_gateway(id, tmux::TmuxEnd::GatewayClosed, window, cx);
         }
         if self.ws.pane(id).is_some()
             && let Some(t) = back_to
@@ -6849,7 +6851,10 @@ impl Root {
         Option<crate::ui::panes::Layout>,
         std::collections::HashMap<PaneId, f32>,
     )> {
-        if self.closing_window || !self.modals.is_empty() || self.is_tmux_tab(tab_id) {
+        // The same refusal as the move itself (`tab_move`): the overlay never offers a drop that
+        // would be refused.
+        if self.closing_window || !self.modals.is_empty() || self.tab_move_refusal(tab_id).is_some()
+        {
             return None;
         }
         let idx = self.ws.tab_index_by_id(tab_id)?;
@@ -6962,7 +6967,7 @@ impl Root {
             self.asked_in_window = None;
         }
         // The Files view's records of these panes, and the docked browsers of hosts that have no
-        // pane left here, go along (`tab_move`): before `reap_docks` below would close them.
+        // pane left here, go along (`tab_move`).
         let files = self.take_moved_files(&moved_ids, &detached, window, cx);
         self.sync_unlock_dialog(window, cx);
         let quick_saves = self.quick_saves.take_entries(&moved_ids);
@@ -7000,7 +7005,8 @@ impl Root {
         }
 
         if !self.ws.is_empty() {
-            self.reap_docks(window, cx);
+            // No `reap_docks` here: a move is not a close, so it never closes or asks about a
+            // browser (`take_moved_files` decided the fate of the moved hosts' ones).
             if !preview_survives_close(old_idx, old_active) && self.preview.take().is_some() {
                 self.note_preview_dropped(cx);
                 self.refresh_palette(window, cx);
@@ -7193,6 +7199,17 @@ impl Root {
     #[cfg(all(test, not(windows)))]
     pub(crate) fn toasts_entity_id_for_test(&self) -> gpui::EntityId {
         self.toasts.entity_id()
+    }
+
+    /// The texts of the toasts this window shows now, oldest first.
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn toast_texts_for_test(&self, cx: &gpui::App) -> Vec<String> {
+        self.toasts
+            .read(cx)
+            .items()
+            .iter()
+            .map(|t| t.text.clone())
+            .collect()
     }
 
     #[cfg(all(test, not(windows)))]
@@ -17563,13 +17580,15 @@ fn take_moved_asks<T>(
     moved
 }
 
-/// What the Files view kept for a tab's panes, and the docked browsers that go with it, when the
-/// tab moves to another window (`tab_move`; `Root::take_moved_files`, `Root::adopt_moved_files`).
+/// What the Files view kept for a tab's panes, the docked browsers that go with it, and what the
+/// strips held for them, when the tab moves to another window (`tab_move`;
+/// `Root::take_moved_files`, `Root::adopt_moved_files`).
 pub(crate) struct MovedFiles {
     places: Vec<((PaneId, files_toggle::HostKey), crate::files::Place)>,
     follow_hosts: Vec<(PaneId, String)>,
     follow_seen: Vec<(PaneId, crate::files_follow::Seen<PaneId>)>,
     docks: Vec<left::Dock>,
+    strip: crate::transfer_strip_view::MovedStrip,
 }
 
 /// The pending questions that travel with a tab to another window.

@@ -1092,6 +1092,13 @@ impl FilesView {
         self.board.add(row);
     }
 
+    /// The folder shown, as if a listing of it had come.
+    #[cfg(all(test, not(windows)))]
+    pub fn set_cwd_for_test(&mut self, path: &str) {
+        self.cwd = RemotePath::new(path.as_bytes().to_vec());
+        self.pending_cwd = None;
+    }
+
     /// The routes of the transfers that still run (for the count on the rail).
     pub fn running_routes(&self) -> Vec<StripRoute> {
         self.board
