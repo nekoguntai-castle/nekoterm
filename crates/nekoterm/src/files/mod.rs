@@ -2261,7 +2261,7 @@ impl FilesView {
                 listing.contains_raw(raw)
             });
         self.preview.note_listing_row(&self.cwd, |raw| {
-            let e = listing.at(listing.row_of(raw)?)?;
+            let e = listing.entry_by_raw(raw)?;
             Some(preview_model::FileStamp {
                 size: e.size,
                 mtime: e.mtime,
@@ -3360,13 +3360,13 @@ impl FilesView {
             return;
         }
         let raw = active.raw_name.clone();
-        if let Some(entry) = self
-            .listing
-            .row_of(&raw)
-            .and_then(|r| self.listing.at(r))
-            .cloned()
-        {
-            self.start_preview_entry(entry, cx);
+        match self.listing.entry_by_raw(&raw).cloned() {
+            Some(entry) => self.start_preview_entry(entry, cx),
+            None => self.toast(
+                ToastLevel::Warning,
+                "The file is not in the listing any more, so it cannot be reloaded.".into(),
+                cx,
+            ),
         }
     }
 
@@ -3380,8 +3380,14 @@ impl FilesView {
         let Some(text) = self.preview.active().and_then(|a| a.copy_text()) else {
             return;
         };
+        let stale = self.preview.is_stale();
         cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.toast(ToastLevel::Info, "Preview copied.".into(), cx);
+        let msg = if stale {
+            "Preview copied as shown; the file has changed since."
+        } else {
+            "Preview copied."
+        };
+        self.toast(ToastLevel::Info, msg.into(), cx);
     }
 
     fn download_previewed(&mut self, cx: &mut Context<Self>) {
@@ -7606,6 +7612,60 @@ mod tests {
 mod focus_tests {
     use super::*;
     use gpui::{Keystroke, Modifiers, TestAppContext, VisualTestContext, size};
+
+    /// A completed listing whose row for the previewed file changed marks the preview stale,
+    /// even when a filter or the hidden-file setting leaves that row out of the drawn rows.
+    #[gpui::test]
+    fn a_changed_row_through_list_finished_marks_the_preview_stale(cx: &mut TestAppContext) {
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx): (_, &mut VisualTestContext) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
+        cx.update(|_window, cx| {
+            view.update(cx, |v, cx| {
+                v.cwd = RemotePath::from("/srv");
+                let entry = |mtime| {
+                    FileEntry::new(b".a.txt".to_vec(), FileType::File, Some(10), mtime, None)
+                };
+                let gn = v.listing.begin(false);
+                v.listing.batch(gn, vec![entry(Some(1))]);
+                v.listing.finish(gn, 0);
+                let seq = v.preview.begin_load(
+                    RemotePath::from("/srv"),
+                    RemotePath::from("/srv/.a.txt"),
+                    b".a.txt".to_vec(),
+                    FileType::File,
+                    ".a.txt".into(),
+                    v.attach_epoch,
+                    v.nav_epoch,
+                );
+                assert!(v.preview.accept_result_stamped(
+                    seq,
+                    v.attach_epoch,
+                    v.nav_epoch,
+                    v.attach_epoch,
+                    v.nav_epoch,
+                    preview::PreviewContent::Error("x".into()),
+                    Some(preview_model::FileStamp {
+                        size: Some(10),
+                        mtime: Some(1),
+                    }),
+                ));
+                // Same row again: still current. Hidden, so not among the drawn rows.
+                let gn = v.listing.begin(true);
+                v.listing.batch(gn, vec![entry(Some(1))]);
+                v.listing.finish(gn, 0);
+                v.list_finished(cx);
+                assert_eq!(v.listing.row_of(b".a.txt"), None);
+                assert!(!v.preview.is_stale());
+                // The file changed on the server.
+                let gn = v.listing.begin(true);
+                v.listing.batch(gn, vec![entry(Some(2))]);
+                v.listing.finish(gn, 0);
+                v.list_finished(cx);
+                assert!(v.preview.is_stale());
+            });
+        });
+    }
 
     /// Every field the Files view can hold the keyboard in is listed in `handles` (see the same
     /// test of the local browser).
