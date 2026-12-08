@@ -14,6 +14,7 @@
 use crate::tab_activity::Activity;
 use crate::tab_mark::{fnv1a, hsl};
 use crate::ui::palette::{Palette, hsla};
+use crate::ui::panes::PaneId;
 use crate::ui::tabs::{TMUX_ROW_HEIGHT, TMUX_STRIP_HEIGHT};
 use gpui::{
     App, ClickEvent, InteractiveElement, IntoElement, MouseButton, ParentElement,
@@ -78,6 +79,8 @@ pub struct WindowItem {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Session {
     pub gateway_tab: u64,
+    /// The gateway pane that speaks for the session (what "+" asks for a new window).
+    pub gateway_pane: PaneId,
     pub title: String,
     /// The palette entry, fixed when the session attached (renames and a late name never change it).
     pub color_index: usize,
@@ -119,6 +122,7 @@ pub struct RowItem {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SecondRow {
     pub gateway_tab: u64,
+    pub gateway_pane: PaneId,
     pub color_index: usize,
     /// "Overview" first, then the windows.
     pub items: Vec<RowItem>,
@@ -201,6 +205,7 @@ pub fn build_rows(tab_ids: &[u64], active: usize, sessions: &[Session]) -> Rows 
             let active_item = items.iter().position(|it| it.tab_id == active_id);
             rows.second = active_item.map(|active| SecondRow {
                 gateway_tab: s.gateway_tab,
+                gateway_pane: s.gateway_pane,
                 color_index: *color_index,
                 items,
                 active,
@@ -319,6 +324,23 @@ pub fn record_last(last: &mut std::collections::HashMap<u64, u64>, rows: &Rows, 
     }
 }
 
+/// The windows of a session in the order its tab row lists them. `owned` are every tab the
+/// session shows as a window (whether or not the controller's summary has them yet), `summary`
+/// the summary's tabs in tmux order. Summary order first, the others after, by tab id: a tab
+/// the summary lacks (not yet listed, or just closed) is still a window, so it is never shown
+/// as a tab of the main row.
+pub fn order_window_tabs(owned: &[u64], summary: &[u64]) -> Vec<u64> {
+    let mut out: Vec<u64> = summary
+        .iter()
+        .copied()
+        .filter(|t| owned.contains(t))
+        .collect();
+    let mut rest: Vec<u64> = owned.iter().copied().filter(|t| !out.contains(t)).collect();
+    rest.sort_unstable();
+    out.extend(rest);
+    out
+}
+
 /// The sort key of a window: its tmux index while known (those not yet known come after, by id).
 pub fn window_sort_key(index: Option<u32>, window_id: u64) -> (u32, u64) {
     (index.unwrap_or(u32::MAX), window_id)
@@ -403,7 +425,7 @@ pub fn second_row_view(
                     .id(("tmux-row-attention", tid))
                     .flex_none()
                     .text_color(hsla(p.warn))
-                    .child("{25cf}")
+                    .child("\u{25cf}")
                     .tooltip(crate::ui::tooltip::chrome_tooltip(
                         crate::ui::tabs::ATTENTION_TIP,
                         p,
@@ -498,6 +520,7 @@ mod tests {
     fn session(gateway_tab: u64, windows: &[(u64, &str)]) -> Session {
         Session {
             gateway_tab,
+            gateway_pane: PaneId::alloc(),
             title: format!("main \u{b7} web-01 #{gateway_tab}"),
             color_index: session_palette_index(&session_identity(
                 "web-01",
@@ -532,6 +555,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_second_row_carries_the_gateway_pane_of_the_session_shown() {
+        let (a, b) = (session(2, &[(3, "1 x")]), session(5, &[(6, "1 y")]));
+        let (pane_a, pane_b) = (a.gateway_pane, b.gateway_pane);
+        assert_ne!(pane_a, pane_b);
+        let ids = [1, 2, 3, 5, 6];
+        let sessions = [a, b];
+        let on_a = build_rows(&ids, 2, &sessions).second.expect("row");
+        let on_b = build_rows(&ids, 4, &sessions).second.expect("row");
+        assert_eq!(on_a.gateway_pane, pane_a);
+        assert_eq!(on_b.gateway_pane, pane_b);
+    }
+
+    #[test]
+    fn a_window_tab_the_summary_lacks_is_still_a_window_and_comes_last() {
+        // 9 and 4 are listed (in tmux order); 7 and 8 are tabs of the session not in the summary.
+        assert_eq!(order_window_tabs(&[4, 7, 8, 9], &[9, 4]), vec![9, 4, 7, 8]);
+        // A summary entry that is no window of this session is ignored.
+        assert_eq!(order_window_tabs(&[4], &[2, 4]), vec![4]);
+        assert_eq!(order_window_tabs(&[], &[1]), Vec::<u64>::new());
+    }
     #[test]
     fn no_sessions_means_no_change_and_no_second_row() {
         let rows = build_rows(&TABS, 3, &[]);
@@ -831,6 +875,7 @@ mod tests {
         // The row's items carry each window's own marks.
         let s = vec![Session {
             gateway_tab: 2,
+            gateway_pane: PaneId::alloc(),
             title: "t".into(),
             color_index: 0,
             windows: vec![
