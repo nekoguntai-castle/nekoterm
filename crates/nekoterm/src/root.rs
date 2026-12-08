@@ -547,10 +547,47 @@ pub struct OpenFailure {
     pub newer_version: bool,
 }
 
+/// One SSH pane or docked browser of the window as the Files Prod locks read it
+/// (`Root::files_lock_tabs`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FilesLockTab {
+    pane: PaneId,
+    /// The tab's name as the strip shows it (empty for a docked browser).
+    tab: String,
+    host: files_toggle::HostKey,
+}
+
 enum Phase {
     Opening,
     Ready,
     Failed(OpenFailure),
+}
+
+/// The first start-up window's own work: the update-restart tabs, the opt-in restore of the last
+/// session, and What's new or Welcome. It reads the store, so it waits for it: `open_initial`
+/// leaves it `Waiting` and it runs once, the first time the store is open (`take_when_ready`),
+/// also when the store failed first and opened later (audit 2 G8). Which window is the first
+/// start-up window is decided then (`window_hub::take_startup_restore`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartWork {
+    /// Start-up requests were opened; the rest waits for the store. `asked`: the start asked for
+    /// something (a link, `--bookmark`, `ssh` ...), so no restore and no Welcome.
+    Waiting { asked: bool },
+    /// Done, or this window has none (a window made for a moved tab).
+    Settled,
+}
+
+impl StartWork {
+    /// The waiting work, once, when the store is open; nothing otherwise.
+    fn take_when_ready(&mut self, store_ready: bool) -> Option<bool> {
+        match *self {
+            StartWork::Waiting { asked } if store_ready => {
+                *self = StartWork::Settled;
+                Some(asked)
+            }
+            _ => None,
+        }
+    }
 }
 
 pub(crate) struct Opened {
@@ -661,6 +698,10 @@ enum Dest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Placement {
     NewTab,
+    /// A new tab after the others that is not shown and takes no keyboard: start-up work that
+    /// arrives late (the store opened after the window), while the user may be typing in a tab
+    /// that is already there.
+    NewTabBehind,
     Split {
         target: PaneId,
         axis: Axis,
@@ -1212,10 +1253,11 @@ pub struct Root {
     /// The bottom dock's height as the user set it (`ui.bottom_height`); drawn fitted to the
     /// window (`left_panel::bottom_height`), never written back smaller by a short window.
     bottom_height: f32,
-    /// Was the bottom dock drawn with some height at the last drawing? A dock whose views a very
-    /// short window draws at 0 px holds nothing on screen (`view_on_screen`). True until the
-    /// first drawing.
-    bottom_drawn: bool,
+    /// The window's content size as the window last reported it (at creation and at each bounds
+    /// change, `observe_window_bounds`): an input, never written by `render`. Whether the bottom
+    /// dock is drawn is worked out from it and the panel state (`bottom_drawn`) by readers that
+    /// have no `Window` at hand (audit 2 H6).
+    viewport: gpui::Size<gpui::Pixels>,
     /// The read generation at which the last `ui.bottom_height` write landed, and how many are
     /// in flight: a reload read before it (an older value) does not put the height back.
     bottom_written_gen: Option<u64>,
@@ -1418,11 +1460,17 @@ pub struct Root {
     profile_existed: bool,
     /// Tabs saved before an in-app update restart, taken from `Opened`.
     pending_restore: (Option<std::path::PathBuf>, crate::update::restore::Taken),
+    /// The window's tabs the Files Prod locks were last derived from (`files_lock_tabs`):
+    /// written only by `sync_files_prod_locks`, compared after every change of this window
+    /// (`observe_self`), so a tab closing, leaving, arriving, renamed or moved re-derives them.
+    files_lock_seen: Vec<FilesLockTab>,
     /// Cached saved layouts for the `+` new-tab menu and startup layout lookup.
     layouts: Vec<nekoterm_store::layouts::SavedLayout>,
     /// True once `open_initial` has run so debounced session saves never overwrite startup state
     /// before it is read.
     startup_restored: bool,
+    /// The first start-up window's own work, which needs the store (`StartWork`).
+    start_work: StartWork,
     session_save_gen: u64,
     sync_check_task: Option<Task<()>>,
     /// The one-time shell integration hint's checks (`shell_hint`); ends once it is shown.
@@ -1887,7 +1935,7 @@ impl Root {
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             right_width: DEFAULT_SIDEBAR_WIDTH,
             bottom_height: crate::left_panel::BOTTOM_DEFAULT_H,
-            bottom_drawn: true,
+            viewport: window.viewport_size(),
             bottom_written_gen: None,
             bottom_pending_writes: 0,
             ai_panel: ai_panel.clone(),
@@ -1985,8 +2033,10 @@ impl Root {
             temporary: false,
             profile_existed: false,
             pending_restore: (None, crate::update::restore::Taken::NoFile),
+            files_lock_seen: Vec::new(),
             layouts: Vec::new(),
             startup_restored: false,
+            start_work: StartWork::Settled,
             session_save_gen: 0,
             update: update.clone(),
             update_dialog: None,
@@ -2060,6 +2110,14 @@ impl Root {
         ));
         root._subs
             .push(cx.observe_global::<crate::sync_auto::SyncAutoGlobal>(|_this, cx| cx.notify()));
+        // One place for every change of the window's tabs (close, leave, arrive, rename, a pane
+        // moved between tabs): each ends in a notify of the root, and the Files Prod locks are
+        // derived again when the tabs they depend on differ (audit 2 K8).
+        root._subs.push(cx.observe_self(|this, cx| {
+            if this.files_lock_tabs(cx) != this.files_lock_seen {
+                this.sync_files_prod_locks(cx);
+            }
+        }));
         root._sidebar_sub = Some(cx.subscribe_in(
             &sidebar,
             window,
@@ -2103,6 +2161,7 @@ impl Root {
         // on Windows the check in `render` alone left it hidden; the cause was not found there).
         root._subs
             .push(cx.observe_window_bounds(window, |this, window, cx| {
+                this.viewport = window.viewport_size();
                 crate::window_hub::update_window_bounds(window, cx);
                 this.schedule_main_bounds_save(window, cx);
                 this.apply_sidebar_shown(window, cx);
@@ -2510,6 +2569,10 @@ impl Root {
     pub(crate) fn on_runtime_store_ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.apply_runtime_store_ready(window, cx);
         self.open_initial(window, cx);
+        // The start-up work of a window that opened before the store did (`StartWork`).
+        if let Some((kind, at)) = self.run_start_work(true, window, cx) {
+            self.open_notice_tab_at(kind, at, window, cx);
+        }
         self.pump_external(window, cx);
         self.finish_deferred_only_dir_fallback(window, cx);
     }
@@ -2661,29 +2724,8 @@ impl Root {
                 .all(|i| matches!(i, Initial::Open(crate::deep_link::Open::Dir(_))));
         self.only_dir_initial = only_dirs && !self.services_ready();
         self.open_requests(initial, window, cx);
-        // Only the very first startup window restores update-restart tabs / startup restore and
-        // opens "What's new".
-        let startup_restore = crate::window_hub::take_startup_restore(cx);
-        let is_first_startup_window = startup_restore.is_some();
-        let reopened_update = if let Some(restore) = startup_restore {
-            self.pending_restore = restore;
-            self.reopen_after_update(window, cx)
-        } else {
-            false
-        };
-        // Opt-in startup restore (D3): runs only on the first startup window when no CLI target
-        // and no update-restore tabs opened.
-        if is_first_startup_window && self.ws.is_empty() && !asked && !reopened_update {
-            self.restore_on_startup(window, cx);
-        }
-        let whats_new = if is_first_startup_window {
-            self.whats_new_for_start(cx)
-        } else {
-            None
-        };
-        let show_welcome = is_first_startup_window
-            && whats_new.is_none()
-            && self.welcome_for_start(asked, reopened_update, cx);
+        self.start_work = StartWork::Waiting { asked };
+        let notice = self.run_start_work(false, window, cx).map(|(kind, _)| kind);
         // Always taken, so a prefetched shell the settings do not allow is killed right away.
         let prefetched = take_prefetched_shell();
         if Self::should_open_default_after_initial(
@@ -2705,12 +2747,51 @@ impl Root {
             );
         }
         // Last, so it is the tab in front: the notes of the version now running, or first-run welcome.
-        if let Some(w) = whats_new {
-            self.open_notice_tab(NoticeKind::WhatsNew(w), window, cx);
-        } else if show_welcome {
-            self.open_notice_tab(NoticeKind::Welcome, window, cx);
+        if let Some(kind) = notice {
+            self.open_notice_tab(kind, window, cx);
         }
         self.startup_restored = true;
+    }
+
+    /// The first start-up window's work (`StartWork`), when the store is open and only once:
+    /// restores update-restart tabs and the last session, and returns the notice tab to open
+    /// (What's new, else Welcome). Nothing while the store is not open: it stays waiting.
+    fn run_start_work(
+        &mut self,
+        late: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(NoticeKind, Placement)> {
+        let asked = self.start_work.take_when_ready(self.services_ready())?;
+        // Only one window does it: the oldest live window still waiting for it
+        // (`window_hub::gets_start_work`).
+        let restore = crate::window_hub::take_startup_restore_for(self.window_id, cx)?;
+        self.pending_restore = restore;
+        // Work that comes `late` (the store opened after the window) into a window that already
+        // has a tab goes in behind it: the user may be typing there (audit 2 G8 review). At the
+        // window's opening nobody is typing yet, and the notice is the tab in front.
+        let at = if late && !self.ws.is_empty() {
+            Placement::NewTabBehind
+        } else {
+            Placement::NewTab
+        };
+        let reopened_update = self.reopen_after_update(at, window, cx);
+        // Opt-in startup restore (D3): runs only on the first startup window when no CLI target
+        // and no update-restore tabs opened (and no default tab yet: a store that opened late
+        // finds the window's default tab already there, and adds nothing to it).
+        if self.ws.is_empty() && !asked && !reopened_update {
+            self.restore_on_startup(window, cx);
+        }
+        if let Some(w) = self.whats_new_for_start(cx) {
+            return Some((NoticeKind::WhatsNew(w), at));
+        }
+        self.welcome_for_start(asked, reopened_update, cx)
+            .then_some((NoticeKind::Welcome, at))
+    }
+
+    /// Is this window's start-up work still waiting for the store (`StartWork`)?
+    pub(crate) fn start_work_waiting(&self) -> bool {
+        matches!(self.start_work, StartWork::Waiting { .. })
     }
 
     /// Whether `open_initial` should open a fallback default local tab after processing `initial`.
@@ -2769,7 +2850,12 @@ impl Root {
     /// creation fails. Nothing connects: a saved or quick connection becomes a Reconnect tab; a
     /// plain local shell starts fresh (it is no connection, holds no secret and asks nothing).
     /// Returns `true` if `update-restore.json` restored tabs.
-    fn reopen_after_update(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn reopen_after_update(
+        &mut self,
+        at: Placement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         use crate::update::restore::{self, TabKind, Taken};
         let (dir, taken) = std::mem::replace(&mut self.pending_restore, (None, Taken::NoFile));
         // A temporary profile writes nothing and reads nothing; a store that did not open leaves
@@ -2806,13 +2892,14 @@ impl Root {
             match rec.kind {
                 TabKind::Local => {
                     let before = self.ws.tabs.len();
-                    self.new_local_with(
+                    self.new_local_at(
                         None,
                         None,
                         Layers::default(),
                         None,
                         None,
                         None,
+                        at,
                         window,
                         cx,
                     );
@@ -2825,7 +2912,7 @@ impl Root {
                 TabKind::Target { target } => {
                     let name = rec.name.clone();
                     let kind = NoticeKind::restored_target(target, rec.title.clone());
-                    let pane = self.open_notice_tab(kind, window, cx);
+                    let pane = self.open_notice_tab_at(kind, at, window, cx);
                     if let (Some(n), Some(pane)) = (name, pane) {
                         self.name_tab_of_pane(pane, &n, window, cx);
                     }
@@ -2833,7 +2920,7 @@ impl Root {
                 _ => {
                     // The Reconnect tab carries the name; it moves to the tab that replaces it.
                     let name = rec.name.clone();
-                    let pane = self.open_notice_tab(NoticeKind::Reconnect(rec), window, cx);
+                    let pane = self.open_notice_tab_at(NoticeKind::Reconnect(rec), at, window, cx);
                     if let (Some(n), Some(pane)) = (name, pane) {
                         self.name_tab_of_pane(pane, &n, window, cx);
                     }
@@ -3415,10 +3502,19 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<PaneId> {
+        self.open_notice_tab_at(kind, Placement::NewTab, window, cx)
+    }
+
+    fn open_notice_tab_at(
+        &mut self,
+        kind: NoticeKind,
+        at: Placement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PaneId> {
         let id = PaneId::alloc();
         let state = self.build_notice_entry(id, kind, window, cx);
-        self.push_state_tab(id, state, Placement::NewTab, window, cx)
-            .then_some(id)
+        self.push_state_tab(id, state, at, window, cx).then_some(id)
     }
 
     /// Enter (or the button) on a Reconnect tab or SessionReconnect pane: open that session the
@@ -4228,19 +4324,38 @@ impl Root {
     /// Height the bottom dock would take if `sidebar_visible` were true (0 when no bottom dock is
     /// configured or the window is too short to draw it).
     pub(crate) fn bottom_fit_height(&self, window: &Window) -> f32 {
+        self.bottom_fit_height_in(window.viewport_size())
+    }
+
+    /// [`Self::bottom_fit_height`] for a window whose content is `viewport` large.
+    fn bottom_fit_height_in(&self, viewport: gpui::Size<gpui::Pixels>) -> f32 {
         if self.panel.sides.bottom.is_none() {
             return 0.0;
         }
         let ins = self.rail_insets();
-        let room = self.body_rect(window).h - ins.top - ins.bottom - crate::ui::split::GRIP_WIDTH;
+        let room =
+            self.body_rect_in(viewport).h - ins.top - ins.bottom - crate::ui::split::GRIP_WIDTH;
         crate::left_panel::bottom_height(self.bottom_height, room)
     }
 
     pub(crate) fn bottom_drawn_height(&self, window: &Window) -> f32 {
+        self.bottom_drawn_height_in(window.viewport_size())
+    }
+
+    /// The one rule for the bottom dock's drawn height: what `render` draws, and what
+    /// [`Self::bottom_drawn`] tells readers without a `Window`.
+    fn bottom_drawn_height_in(&self, viewport: gpui::Size<gpui::Pixels>) -> f32 {
         if !self.sidebar_visible {
             return 0.0;
         }
-        self.bottom_fit_height(window)
+        self.bottom_fit_height_in(viewport)
+    }
+
+    /// Is the bottom dock drawn with some height? A dock a very short window draws at 0 px holds
+    /// nothing on screen (`view_on_screen`). Worked out now from the panel state and the window
+    /// size last reported, so a change is seen before the next drawing (audit 2 H6).
+    pub(crate) fn bottom_drawn(&self) -> bool {
+        self.bottom_drawn_height_in(self.viewport) > 0.0
     }
 
     /// Where the bottom dock runs across the window (window x, from and to): between a toolbar
@@ -4564,7 +4679,7 @@ impl Root {
         }
         let title = state.title.clone();
         let idx = match at {
-            Placement::NewTab => {
+            Placement::NewTab | Placement::NewTabBehind => {
                 let tab_id = panes::alloc_tab_id();
                 self.ws.push_tab(tab_id, title, id, state)
             }
@@ -4587,6 +4702,19 @@ impl Root {
         };
         match at {
             Placement::NewTab => self.select(idx, window, cx),
+            Placement::NewTabBehind => {
+                if self.ws.tabs.len() == 1 {
+                    // Nothing was there to stay in front of.
+                    self.select(idx, window, cx);
+                } else {
+                    // The tab in front and the keyboard stay where they are.
+                    self.sync_pane_visibility(cx);
+                    self.sync_prod_firewalls(cx);
+                    self.sync_files_prod_locks(cx);
+                    self.refresh_titles(window, cx);
+                    self.apply_sizes(window, cx);
+                }
+            }
             Placement::Dock => {}
             Placement::Split { .. } => {
                 if panes::split_shows_tab(self.ws.active, idx) {
@@ -9891,7 +10019,7 @@ impl Root {
                     (window.viewport_size().width - px(220.0)).max(px(16.0)),
                     px(TAB_BAR_HEIGHT),
                 );
-                self.open_shell_menu(anchor, window, cx);
+                self.open_shell_menu(gpui::Bounds::default(), anchor, window, cx);
             }
             Action::CloseTab => self.request_close_tab(self.ws.active, window, cx),
             Action::MoveTab { direction } => {
@@ -12505,37 +12633,77 @@ impl Root {
         }
     }
 
+    /// The window's tabs as the Files Prod locks depend on them: each SSH pane (with its tab's
+    /// name as the strip shows it and its host) and each docked browser (with its host).
+    fn files_lock_tabs(&self, cx: &gpui::App) -> Vec<FilesLockTab> {
+        let mut out: Vec<FilesLockTab> = self
+            .ws
+            .panes()
+            .filter_map(|(id, ps)| match &ps.view {
+                Pane::Ssh(v) => Some(FilesLockTab {
+                    pane: id,
+                    tab: self.strip_name_of(id, ps),
+                    host: v.read(cx).host_key(),
+                }),
+                _ => None,
+            })
+            .chain(self.docks.iter().map(|d| FilesLockTab {
+                pane: d.id,
+                tab: String::new(),
+                host: d.host.clone(),
+            }))
+            .collect();
+        out.sort_by_key(|t| t.pane);
+        out
+    }
+
+    /// The name the tab strip shows for the tab holding `pane` (its name, else its label).
+    fn strip_name_of(&self, pane: PaneId, ps: &PaneState) -> String {
+        self.ws
+            .tab_index_of(pane)
+            .and_then(|i| self.ws.tabs.get(i))
+            .map(|t| t.title.clone())
+            .unwrap_or_else(|| ps.title.clone())
+    }
+
     /// Sync SFTP Prod-Lock onto every standalone and docked `FilesView` in this window.
     /// For docked views, Production status is the union of `Dock::state` and every open SSH pane
     /// sharing `Dock::host` (fail-safe).
     pub(super) fn sync_files_prod_locks(&mut self, cx: &mut Context<Self>) {
+        self.files_lock_seen = self.files_lock_tabs(cx);
         let lock_on = crate::prod_shield::sftp_lock_enabled(&self.settings);
-        let mut host_is_prod: HashMap<files_toggle::HostKey, bool> = HashMap::new();
-        let mut standalone: Vec<(Entity<crate::files::FilesView>, bool)> = Vec::new();
+        // The open SSH tabs per host, with their tab labels: a docked browser's lock follows
+        // them and names the one that made it Production (`files::files_prod_lock`).
+        let mut by_host: HashMap<
+            files_toggle::HostKey,
+            Vec<(String, crate::prod_shield::PaneEnv)>,
+        > = HashMap::new();
+        let mut locks: Vec<(
+            Entity<crate::files::FilesView>,
+            Option<crate::files::ProdLockInfo>,
+        )> = Vec::new();
         for (id, ps) in self.ws.panes() {
-            let is_prod = self.pane_state_env_label(id, ps, cx).is_production;
+            let env = self.pane_state_env_label(id, ps, cx);
             if let Pane::Ssh(v) = &ps.view {
-                let host = v.read(cx).host_key();
-                if is_prod {
-                    host_is_prod.insert(host, true);
-                }
                 if let Some(f) = v.read(cx).files_view() {
-                    standalone.push((f, lock_on && is_prod));
+                    locks.push((f, crate::files::files_prod_lock(lock_on, &env, &[])));
                 }
+                // Named as the tab strip shows its tab (the tab's name, else its label).
+                let tab = self.strip_name_of(id, ps);
+                by_host
+                    .entry(v.read(cx).host_key())
+                    .or_default()
+                    .push((tab, env));
             }
         }
-        let mut docked: Vec<(Entity<crate::files::FilesView>, bool)> = Vec::new();
         for d in &self.docks {
-            let dock_prod = self.pane_state_env_label(d.id, &d.state, cx).is_production
-                || host_is_prod.get(&d.host).copied().unwrap_or(false);
+            let own = self.pane_state_env_label(d.id, &d.state, cx);
+            let same_host = by_host.get(&d.host).map(Vec::as_slice).unwrap_or(&[]);
             if let Some(f) = d.state.view.files(cx) {
-                docked.push((f, lock_on && dock_prod));
+                locks.push((f, crate::files::files_prod_lock(lock_on, &own, same_host)));
             }
         }
-        for (f, locked) in standalone.into_iter().chain(docked) {
-            let info = locked.then(|| crate::files::ProdLockInfo {
-                label: "Production".into(),
-            });
+        for (f, info) in locks {
             f.update(cx, |v, cx| v.set_prod_lock(info, cx));
         }
     }
@@ -13848,7 +14016,10 @@ impl Root {
         // the history (the source pane's entry stands).
         let split_source = match at {
             Placement::Split { target, .. } => Some(target),
-            Placement::NewTab | Placement::Dock | Placement::ReplaceInPlace(_) => None,
+            Placement::NewTab
+            | Placement::NewTabBehind
+            | Placement::Dock
+            | Placement::ReplaceInPlace(_) => None,
         };
         if split_source.is_some() {
             write = None;
@@ -17404,7 +17575,6 @@ impl Render for Root {
                 // terminal window: a view's own window draws that view alone
                 // (`view_window_content`).
                 let bottom_h = self.bottom_drawn_height(window);
-                self.bottom_drawn = bottom_h > 0.0;
                 if bottom_h <= 0.0 {
                     // Not drawn: no drop bands left from an earlier layout.
                     self.zone_bands[crate::left_panel::Side::Bottom.index()]
@@ -23094,6 +23264,54 @@ mod gpui_tests {
         assert_eq!(span, None, "no band over a drawn dock");
     }
 
+    /// Audit 2 H6: whether the bottom dock is drawn was a flag written by `render` and read by
+    /// the keyboard and Files-key decisions, so between a change and the next drawing they saw
+    /// the old answer. It is worked out from the state it comes from, at once.
+    #[gpui::test]
+    fn the_bottom_dock_is_on_screen_as_soon_as_it_is_set(cx: &mut TestAppContext) {
+        use crate::left_panel::{PanelMode, Sides, View};
+        let (root, cx) = open_test_root(cx);
+        let sides = |bottom: Option<PanelMode>| {
+            Sides {
+                left: Some(PanelMode::FILES),
+                right: None,
+                bottom,
+            }
+            .normalized()
+        };
+        cx.update(|window, app| root.update(app, |r, cx| r.set_sides(sides(None), window, cx)));
+        bottom_refresh(cx);
+        // In one go, with no drawing in between: docked along the bottom of a tall window is
+        // on screen, and taken away again is not.
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                r.set_sides(sides(Some(PanelMode::LOCAL_FILES)), window, cx);
+                assert!(
+                    r.view_on_screen(View::LocalFiles),
+                    "on screen right after it is docked"
+                );
+            })
+        });
+        bottom_refresh(cx);
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                r.set_sides(sides(None), window, cx);
+                assert!(!r.view_on_screen(View::LocalFiles));
+                r.set_sides(sides(Some(PanelMode::LOCAL_FILES)), window, cx);
+                assert!(r.view_on_screen(View::LocalFiles));
+            })
+        });
+        // A window too short for the dock: not on screen, also before it is drawn again.
+        cx.simulate_resize(size(px(1000.0), px(170.0)));
+        cx.update(|window, app| {
+            root.update(app, |r, cx| {
+                r.set_sides(sides(None), window, cx);
+                r.set_sides(sides(Some(PanelMode::LOCAL_FILES)), window, cx);
+                assert!(!r.view_on_screen(View::LocalFiles), "too short to draw it");
+            })
+        });
+    }
+
     /// Review finding: a dock a very short window draws at 0 px still counted as on screen, so
     /// This computer's strip went under a list that was not drawn. Not drawn: not on screen, and
     /// its strip goes under the Server list.
@@ -24839,5 +25057,93 @@ mod fleet_diff_root_tests {
             extract_host_token("db-replica-02.internal").as_deref(),
             Some("db-replica-02.internal")
         );
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod start_notice_tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext};
+
+    fn notice_titles(root: &Entity<Root>, cx: &mut VisualTestContext) -> Vec<String> {
+        root.read_with(cx, |r, cx| {
+            r.ws.panes()
+                .filter(|(_, ps)| matches!(ps.view, Pane::Notice(_)))
+                .map(|(_, ps)| ps.view.title(cx))
+                .collect()
+        })
+    }
+
+    /// Audit 2 G8: the first window opened while the store had failed (busy, locked, being
+    /// retried) used up "the first start-up window" and the Welcome decision with it, so a
+    /// store that opened later never showed Welcome (or What's new). The decision waits for the
+    /// store: pending while it is not open, decided once when it is.
+    #[gpui::test]
+    fn welcome_waits_for_a_store_that_opens_late(cx: &mut TestAppContext) {
+        cx.update(|app| {
+            crate::window_hub::ensure_runtime(app);
+            crate::window_hub::on_store_opened(
+                Err(OpenFailure {
+                    path: std::path::PathBuf::from("/nonexistent/nekoterm.db"),
+                    message: "the database is busy".into(),
+                    newer_version: false,
+                }),
+                app,
+            );
+        });
+        let (root, vcx): (_, &mut VisualTestContext) =
+            cx.add_window_view(|w, cx| Root::new(w, cx, Vec::new(), true));
+        vcx.run_until_parked();
+        assert!(
+            notice_titles(&root, vcx).is_empty(),
+            "no Welcome while the store is not open"
+        );
+        // The window got its default shell meanwhile: the user may be typing in it.
+        let front = root.read_with(vcx, |r, _| r.ws.tabs.get(r.ws.active).map(|t| t.id));
+        assert!(front.is_some(), "the window has its default tab");
+
+        // The store opens (a fresh profile): the window hears it as the hub tells every window.
+        let store = Store::open_in_memory().expect("store");
+        let settings = store.settings().unwrap_or_default();
+        let themes = store
+            .list_themes()
+            .unwrap_or_else(|_| nekoterm_store::theme::builtin_themes());
+        vcx.update(|window, app| {
+            crate::window_hub::on_store_opened(
+                Ok(Opened {
+                    store,
+                    settings,
+                    themes,
+                    profiles: Vec::new(),
+                    layouts: Vec::new(),
+                    trust_key: Arc::new(binding_trust::TrustKey::ephemeral()),
+                    sftp_resume_key: None,
+                    profile_existed: false,
+                    restore: (None, crate::update::restore::Taken::NoFile),
+                }),
+                app,
+            );
+            if !root.read(app).services_ready() {
+                root.update(app, |r, cx| r.on_runtime_store_ready(window, cx));
+            }
+        });
+        vcx.run_until_parked();
+        assert_eq!(notice_titles(&root, vcx), ["Welcome"]);
+        // Added behind: the tab in front and the keyboard stay with the shell (audit 2 G8 review).
+        root.read_with(vcx, |r, _| {
+            assert_eq!(
+                r.ws.tabs.get(r.ws.active).map(|t| t.id),
+                front,
+                "the late Welcome tab does not take the front"
+            );
+            assert_eq!(r.ws.tabs.len(), 2);
+        });
+
+        // Decided once: the store saying it is ready again opens nothing more.
+        vcx.update(|window, app| {
+            root.update(app, |r, cx| r.on_runtime_store_ready(window, cx));
+        });
+        vcx.run_until_parked();
+        assert_eq!(notice_titles(&root, vcx), ["Welcome"]);
     }
 }

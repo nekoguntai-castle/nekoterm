@@ -611,9 +611,14 @@ pub fn tab_strip(
                     }),
             );
     }
+    // Where "+" was painted: the menu opens under it and a second click on it closes the menu
+    // (`menu::toggle_click_closed_menu`, the same rule as the bookmarks header's "+").
+    let new_bounds: std::rc::Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>> = Default::default();
+    let (new_bounds_l, new_bounds_r) = (new_bounds.clone(), new_bounds.clone());
     let mut new_btn = div()
         .id("tab-new")
         .debug_selector(|| "tab-new".to_string())
+        .relative()
         .flex_none()
         .flex()
         .items_center()
@@ -625,17 +630,29 @@ pub fn tab_strip(
         .text_color(hsla(if new_hl { p.accent_fg } else { p.text_dim }))
         .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
         .child("+")
+        .child(
+            gpui::canvas(move |b, _, _| new_bounds.set(b), |_, _, _, _| {})
+                .absolute()
+                .size_full(),
+        )
         .tooltip(crate::ui::tooltip::chrome_tooltip(hooks.new_tip.clone(), p))
         // One "+" for everything new (the owner: a "+" that opened a shell beside a chevron that
         // did more was a miss). Left or right click opens the menu: "New tab" (selected, so
         // Enter takes it), the shells, Quick connect, Containers, Discover hosts, layouts.
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |ev: &ClickEvent, w, cx| {
-            new_menu_left(gpui::point(ev.position().x, px(TAB_BAR_HEIGHT)), w, cx);
+            // The press, not the release: a click made of the press that closed the menu
+            // opens nothing (`menu::toggle_click_closed_menu`).
+            new_menu_left(
+                new_bounds_l.get(),
+                crate::ui::menu::press_position(ev),
+                w,
+                cx,
+            );
             cx.stop_propagation();
         })
         .on_mouse_down(MouseButton::Right, move |ev, w, cx| {
-            new_menu_right(ev.position, w, cx);
+            new_menu_right(new_bounds_r.get(), ev.position, w, cx);
             cx.stop_propagation();
         })
         .on_drag_move::<tab_drag::PaneDrag>(move |ev, window, cx| {

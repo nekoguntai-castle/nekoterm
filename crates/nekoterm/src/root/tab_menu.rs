@@ -387,8 +387,8 @@ impl Root {
             on_menu: Rc::new(move |id, at, window, cx| {
                 c.update(cx, |r, cx| r.open_tab_menu(id, at, window, cx))
             }),
-            on_new_menu: Rc::new(move |at, window, cx| {
-                e_new.update(cx, |r, cx| r.open_shell_menu(at, window, cx))
+            on_new_menu: Rc::new(move |button, at, window, cx| {
+                e_new.update(cx, |r, cx| r.open_shell_menu(button, at, window, cx))
             }),
             // The "+" opens the menu; the new-tab key is shown on its first item.
             new_tip: "New tab or connection".into(),
@@ -769,7 +769,7 @@ impl Root {
 
     /// Give the tab `tab_id` the name `answer`. An empty answer, or one equal to the tab's
     /// automatic label (or a "…" cut of it), restores the automatic label (`name_to_store`).
-    fn set_tab_name(
+    pub(super) fn set_tab_name(
         &mut self,
         tab_id: u64,
         answer: &str,
@@ -1117,12 +1117,15 @@ impl Root {
         cx.notify();
     }
 
-    /// Open the new-tab shell picker menu at `at`, never blocking the UI thread.
-    /// If the menu is already open (or was just dismissed by clicking the `▾` toggle), closes it
-    /// instead of re-opening.
+    /// Open the new-tab menu for a click whose press went down at `click` on the "+" painted at
+    /// `button` (empty bounds:
+    /// not from the button, the menu opens at `click`), never blocking the UI thread. If the menu
+    /// is already open, or the click on "+" is the one that just closed it, closes it instead of
+    /// re-opening: the same rule as the bookmarks header's "+" (`menu::toggle_click_closed_menu`).
     pub(super) fn open_shell_menu(
         &mut self,
-        at: Point<gpui::Pixels>,
+        button: gpui::Bounds<gpui::Pixels>,
+        click: Point<gpui::Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1134,12 +1137,11 @@ impl Root {
             return;
         }
         if let Some((when, pos)) = self.shell_menu_dismissed.take()
-            && when.elapsed() < std::time::Duration::from_millis(500)
-            && (pos.x - at.x).abs() <= px(24.0)
-            && (pos.y - at.y).abs() <= px(32.0)
+            && crate::ui::menu::toggle_click_closed_menu(when.elapsed(), pos, click, button)
         {
             return;
         }
+        let at = crate::ui::menu::menu_anchor_under(button, click);
         if self.focus_state(window, cx).blocks_content() {
             return;
         }
@@ -1752,7 +1754,12 @@ mod gpui_tests {
         // Open shell menu while discovered_shells is empty (uses fallback profile).
         root.update_in(vcx, |r, window, cx| {
             r.shells_discovering = true;
-            r.open_shell_menu(gpui::point(gpui::px(200.0), gpui::px(30.0)), window, cx);
+            r.open_shell_menu(
+                gpui::Bounds::default(),
+                gpui::point(gpui::px(200.0), gpui::px(30.0)),
+                window,
+                cx,
+            );
         });
         let initial_len = root.read_with(vcx, |r, _| match &r.active_menu {
             Some(ActiveMenu::Shell(sm)) => sm.plan.profiles.len(),

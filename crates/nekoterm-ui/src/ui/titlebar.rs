@@ -825,7 +825,7 @@ mod visual_tests {
                 on_pane_new_drop: Rc::new(|_, _, _| {}),
                 on_pane_dock_drop: Rc::new(|_, _, _| {}),
                 on_menu: Rc::new(|_, _, _, _| {}),
-                on_new_menu: Rc::new(|_, _, _| {}),
+                on_new_menu: Rc::new(|_, _, _, _| {}),
                 on_rename: Rc::new(|_, _, _| {}),
                 on_picker: Rc::new(|_, _, _| {}),
                 new_tip: "New tab".into(),

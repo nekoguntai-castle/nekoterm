@@ -51,9 +51,22 @@ pub fn hooks_banner() -> Option<&'static str> {
 pub const KEY_LAST_CHECK: &str = "update.last_check";
 /// Settings row with the version the user chose to skip (`X.Y.Z`).
 pub const KEY_SKIPPED: &str = "update.skipped_version";
-/// Settings row with the version an installer was started for. At the next start, a running version
-/// lower than it means the update did not happen (the app never sees the installer's exit code).
+/// Settings row with the version an installer was started for and the executable that started it
+/// (`state::PendingRow`). At the next start of that executable, a running version lower than it
+/// means the update did not happen (the app never sees the installer's exit code). Another
+/// executable sharing the data folder (a portable exe beside an installed one) leaves it alone.
 pub const KEY_PENDING: &str = "update.pending_version";
+
+/// The running executable's full path as the pending-update row records it: resolved
+/// (`canonicalize`) when it can be, so a link or a relative start names the same file.
+fn this_exe() -> Option<String> {
+    let raw = std::env::current_exe().ok()?;
+    let canonical = std::fs::canonicalize(&raw).ok();
+    Some(state::exe_path_text(
+        &raw.to_string_lossy(),
+        canonical.as_ref().map(|c| c.to_string_lossy()).as_deref(),
+    ))
+}
 
 /// What the controller asks of the root.
 pub enum UpdateEvent {
@@ -306,9 +319,18 @@ impl UpdateController {
         let Some(running) = self.m.running() else {
             return;
         };
-        let stored = s.extra.get(KEY_PENDING).map(|v| v.as_str().unwrap_or(""));
-        match state::pending_outcome(stored, &running) {
-            state::Pending::Nothing => return,
+        let this = this_exe();
+        let Some(read) = s.extra.get(KEY_PENDING).cloned() else {
+            return;
+        };
+        match state::pending_outcome(
+            Some(&read),
+            &running,
+            this.as_deref(),
+            cfg!(windows),
+            now_secs(),
+        ) {
+            state::Pending::Nothing | state::Pending::NotMine => return,
             state::Pending::ClearSilently => {}
             state::Pending::NotInstalled(v) => {
                 let mut text = format!(
@@ -320,9 +342,10 @@ impl UpdateController {
                 cx.emit(UpdateEvent::Toast(ToastLevel::Warning, text));
             }
         }
+        // Only the row acted on: one another executable wrote since stays.
         self.store_write(
-            |s| {
-                s.extra.remove(KEY_PENDING);
+            move |s| {
+                state::remove_pending_if_same(&mut s.extra, KEY_PENDING, &read);
             },
             cx,
         );
@@ -772,7 +795,13 @@ impl UpdateController {
         let services = app::services(cx);
         if let Some(svc) = &services
             && let Err(e) = svc.store().update_settings(|s| {
-                s.extra.insert(KEY_PENDING.into(), version.clone().into());
+                // The row names this executable too: only it reports on the update (audit 2 L11).
+                let row = state::PendingRow {
+                    version: version.clone(),
+                    exe: this_exe(),
+                    written: now_secs(),
+                };
+                s.extra.insert(KEY_PENDING.into(), row.to_value());
             })
         {
             eprintln!("nekoterm: could not store the pending update: {e}");

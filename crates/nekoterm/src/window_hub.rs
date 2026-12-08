@@ -396,6 +396,45 @@ pub fn init_for_test(store: Store, cx: &mut App) {
     on_store_opened(Ok(opened), cx);
 }
 
+/// Which window does the first start's work (update-restart tabs, the opt-in restore, What's
+/// new or Welcome): the oldest live window still waiting for it. `order` is the live windows in
+/// creation order; a window not in it yet (being made) is the youngest. Stated here, so it does
+/// not depend on the order windows hear that the store opened (audit 2 G8 review).
+pub fn gets_start_work<I: Copy + PartialEq>(
+    me: I,
+    order: &[I],
+    waiting: impl Fn(I) -> bool,
+) -> bool {
+    order
+        .iter()
+        .copied()
+        .take_while(|&id| id != me)
+        .all(|id| !waiting(id))
+}
+
+/// [`take_startup_restore`] for window `me`, by the rule of [`gets_start_work`]. `me`'s own root
+/// is being updated by the caller and is not read.
+pub fn take_startup_restore_for(
+    me: WindowId,
+    cx: &mut App,
+) -> Option<(Option<PathBuf>, crate::update::restore::Taken)> {
+    let windows = live_windows(cx);
+    let order: Vec<WindowId> = windows.iter().map(|(id, _, _)| *id).collect();
+    let waiting: Vec<WindowId> = windows
+        .iter()
+        .filter(|(id, _, _)| *id != me)
+        .filter(|(_, _, root)| {
+            root.upgrade()
+                .is_some_and(|r| r.read(cx).start_work_waiting())
+        })
+        .map(|(id, _, _)| *id)
+        .collect();
+    if !gets_start_work(me, &order, |id| waiting.contains(&id)) {
+        return None;
+    }
+    take_startup_restore(cx)
+}
+
 /// Take the startup restore snapshot once for the very first window only.
 pub fn take_startup_restore(
     cx: &mut App,
@@ -4339,6 +4378,24 @@ pub fn clear_finished_in_other_windows(excluding: WindowId, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
+    /// Audit 2 G8 review: the first start's work goes to the oldest live window still waiting
+    /// for it, whichever window hears first that the store opened.
+    #[test]
+    fn the_oldest_waiting_window_gets_the_start_work() {
+        let order = [1u32, 2, 3];
+        let all = |_: u32| true;
+        assert!(gets_start_work(1, &order, all));
+        assert!(!gets_start_work(2, &order, all), "1 is older and waiting");
+        assert!(!gets_start_work(3, &order, all));
+        // The oldest is not waiting (a window made for a moved tab): the next one gets it.
+        let not_first = |id: u32| id != 1;
+        assert!(gets_start_work(2, &order, not_first));
+        // A window being made (not listed yet) is the youngest.
+        assert!(!gets_start_work(9, &order, not_first));
+        assert!(gets_start_work(9, &order, |_| false));
+        assert!(gets_start_work(9, &[], all), "the very first window");
+    }
+
     use super::*;
 
     #[test]
