@@ -271,3 +271,40 @@ fn a_session_alone_is_the_only_tab_for_tear_off(cx: &mut TestAppContext) {
         assert!(r.can_tear_off_tab(g.tab_id));
     });
 }
+
+#[gpui::test]
+fn detaching_shows_the_notices_the_gateway_had_not_shown_yet(cx: &mut TestAppContext) {
+    let (root, cx) = test_root(cx);
+    root.update_in(cx, |r, window, cx| {
+        let g = add_gateway_tab(r, "g", window, cx);
+        attach(r, &g, window, cx);
+        // Input too big for tmux's queue is dropped, and that is a notice the controller keeps
+        // until somebody shows it.
+        let virtual_pane = *r.tmux_virtual_panes.keys().next().expect("a virtual pane");
+        let term =
+            r.ws.pane(virtual_pane)
+                .and_then(|ps| ps.view.terminal(cx))
+                .expect("terminal");
+        term.read(cx)
+            .send(&vec![b'x'; crate::tmux_ui::MAX_PENDING_INPUT_BYTES + 1]);
+        let _ = r
+            .tmux_gateways
+            .get_mut(&g.id)
+            .expect("gateway")
+            .controller
+            .drain_pane_cmds();
+        assert!(r.toasts.read(cx).items().is_empty());
+        r.detach_tmux_gateway(g.id, window, cx);
+        let shown: Vec<String> = r
+            .toasts
+            .read(cx)
+            .items()
+            .iter()
+            .map(|t| t.text.clone())
+            .collect();
+        assert!(
+            shown.iter().any(|t| t.contains("dropped")),
+            "toasts after detach: {shown:?}"
+        );
+    });
+}
