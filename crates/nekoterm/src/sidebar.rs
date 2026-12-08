@@ -20,7 +20,7 @@ use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toast::ToastLevel;
 use crate::ui::tooltip::with_tooltip;
 use crate::ui::tree::{
-    DropTarget, FlatRow, RowKind, TreeAction, TreeNode, drop_target, flatten, tree_key,
+    DropTarget, Expansion, FlatRow, RowKind, TreeAction, TreeNode, drop_target, tree_key,
 };
 use crate::ui::widgets::{ButtonKind, button};
 use gpui::{
@@ -588,13 +588,14 @@ pub fn filter_set(ids: &[String]) -> HashSet<String> {
     ids.iter().cloned().collect()
 }
 
-/// Flatten the tree into the visible rows.
+/// Flatten the tree into the visible rows (the sidebar itself goes through `Expansion::rows`).
+#[cfg(test)]
 pub fn rebuild_rows(
     nodes: &[TreeNode],
     expanded: &HashSet<String>,
     filter: Option<&HashSet<String>>,
 ) -> Vec<FlatRow> {
-    flatten(nodes, expanded, filter)
+    crate::ui::tree::flatten(nodes, expanded, filter)
 }
 
 /// The selected key after the rows changed. A row the user chose stays selected while it is
@@ -875,7 +876,8 @@ pub struct Sidebar {
     /// Counts the trees applied, so what is worked out from the tree can tell it changed.
     tree_gen: u64,
     load_gen: u64,
-    expanded: HashSet<String>,
+    /// The folders' expansion: the user's own (saved) and the search's forced view of it.
+    expansion: Expansion,
     expanded_initialised: bool,
     expanded_save_gen: u64,
     query: String,
@@ -975,7 +977,7 @@ impl Sidebar {
             loaded: None,
             tree_gen: 0,
             load_gen: 0,
-            expanded: HashSet::new(),
+            expansion: Expansion::default(),
             expanded_initialised: false,
             expanded_save_gen: 0,
             query: String::new(),
@@ -1110,9 +1112,11 @@ impl Sidebar {
                             this.expanded_initialised = true;
                             let s = settings(cx);
                             if s.extra.contains_key(ui_keys::EXPANDED_GROUPS) {
-                                this.expanded = extra_strings(&s, ui_keys::EXPANDED_GROUPS)
-                                    .into_iter()
-                                    .collect();
+                                this.expansion.set_user(
+                                    extra_strings(&s, ui_keys::EXPANDED_GROUPS)
+                                        .into_iter()
+                                        .collect(),
+                                );
                             }
                         }
                         this.tree_gen += 1;
@@ -1218,7 +1222,7 @@ impl Sidebar {
             self.protocol_filter,
             self.tag_filter.as_deref(),
         );
-        let rows = rebuild_rows(&nodes, &self.expanded, eff_filter.as_ref());
+        let rows = self.expansion.rows(&nodes, eff_filter.as_ref());
         // The automatic pick follows the first row only while a search is replacing the rows it
         // was picked from; once the result is applied (or with no search running: a reload, a
         // sort or filter change) it is an ordinary selection.
@@ -1301,7 +1305,7 @@ impl Sidebar {
                 if g != this.expanded_save_gen {
                     return;
                 }
-                let mut keys: Vec<String> = this.expanded.iter().cloned().collect();
+                let mut keys: Vec<String> = this.expansion.user().iter().cloned().collect();
                 keys.sort();
                 with_store(
                     cx,
@@ -1370,12 +1374,9 @@ impl Sidebar {
 
     fn toggle(&mut self, key: &str, open: Option<bool>, cx: &mut Context<Self>) {
         crate::stats::trace("sidebar-toggle");
-        let is_open = self.expanded.contains(key);
-        let want = open.unwrap_or(!is_open);
-        if want {
-            self.expanded.insert(key.to_string());
-        } else {
-            self.expanded.remove(key);
+        match open {
+            Some(want) => self.expansion.set(key, want),
+            None => self.expansion.toggle(key),
         }
         self.rebuild(cx);
         self.save_expanded_later(cx);
@@ -1783,7 +1784,7 @@ impl Sidebar {
                         move |svc| svc.store().create_group(&name, p2.as_deref()),
                         move |s, _g, cx| {
                             if let Some(p) = parent {
-                                s.expanded.insert(p);
+                                s.expansion.set(&p, true);
                                 s.save_expanded_later(cx);
                             }
                             s.changed(cx);
@@ -2178,7 +2179,7 @@ impl Sidebar {
         };
         let plan = plan_drop(&l.nodes, &dragged, &hint.target, current_parent.as_deref());
         if let Some(p) = &hint.target.parent {
-            self.expanded.insert(p.clone());
+            self.expansion.set(p, true);
             self.save_expanded_later(cx);
         }
         self.store_op(
