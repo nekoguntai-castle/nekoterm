@@ -179,6 +179,10 @@ impl SettingInfo {
                     "ui.discovery_aws_profile" | "ui.discovery_aws_region"
                 ) {
                     check_aws_identifier_or_empty(s)
+                } else if self.key == "ui.panel_memory" {
+                    // The app reads the word itself and ignores one it cannot read; here only
+                    // its shape: short, printable ASCII.
+                    s.len() <= 512 && s.bytes().all(|b| b.is_ascii_graphic())
                 } else {
                     true
                 }
@@ -2212,6 +2216,14 @@ static REGISTRY: &[SettingInfo] = &[
         "Height of the bottom dock when views are docked there; a window too short for it draws it lower",
     ),
     row(
+        "ui.panel_memory",
+        Kind::Text,
+        DefaultValue::Absent(&DefaultValue::Text("")),
+        None,
+        "Panel memory",
+        "Internal, versioned: where the Files icon hid the file views, the file views closed by the user, each view's last side, and the widths the sides had before they were widened for two places side by side. Written with the sides; anything this version cannot read counts as nothing remembered",
+    ),
+    row(
         "ui.files_follow_terminal",
         Kind::Bool,
         DefaultValue::Absent(&DefaultValue::Bool(false)),
@@ -2817,6 +2829,16 @@ mod search_reset_tests {
         // which comes first in the registry: the title match wins.
         let k = keys("vault");
         assert_eq!(k, vec!["auto_lock_minutes", "secret_backend"]);
+    }
+
+    #[test]
+    fn panel_memory_accepts_only_a_short_printable_word() {
+        let i = find("ui.panel_memory").expect("registered");
+        assert!(i.check_value(&json!("v1;s=LLLLLL;c=0;h=0;a=sss;k=-,-,-,-,-,-;w=-,-")));
+        assert!(i.check_value(&json!("")));
+        assert!(!i.check_value(&json!(3)));
+        assert!(!i.check_value(&json!("a b")));
+        assert!(!i.check_value(&json!("x".repeat(513))));
     }
 
     #[test]
