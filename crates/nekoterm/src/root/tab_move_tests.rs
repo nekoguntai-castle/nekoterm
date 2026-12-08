@@ -605,7 +605,7 @@ fn a_tmux_gateway_tab_move_is_refused_with_one_toast(cx: &mut TestAppContext) {
     attach_tmux(rig.w1, p1, cx);
     let before = cx.read(|app| {
         let r1 = rig.w1.entity(app).expect("r1").read(app);
-        assert_eq!(r1.tmux_virtual_tabs.len(), 1, "one tmux tab");
+        assert_eq!(r1.tmux_tab_count(), 1, "one tmux tab");
         r1.tab_ids_for_test()
     });
     let n = toasts(rig.w1, cx).len();
@@ -622,7 +622,7 @@ fn a_tmux_gateway_tab_move_is_refused_with_one_toast(cx: &mut TestAppContext) {
     cx.read(|app| {
         let r1 = rig.w1.entity(app).expect("r1").read(app);
         assert_eq!(r1.tab_ids_for_test(), before, "nothing left the window");
-        assert_eq!(r1.tmux_virtual_tabs.len(), 1, "its tmux tab is still there");
+        assert_eq!(r1.tmux_tab_count(), 1, "its tmux tab is still there");
         assert!(r1.tmux_gateways.contains_key(&p1));
         let r2 = rig.w2.entity(app).expect("r2").read(app);
         assert!(!r2.tab_ids_for_test().contains(&t1));
@@ -697,7 +697,7 @@ fn detach_says_so_once(cx: &mut TestAppContext) {
     assert!(said[n].starts_with("tmux detached"), "{said:?}");
     cx.read(|app| {
         let r1 = rig.w1.entity(app).expect("r1").read(app);
-        assert!(r1.tmux_virtual_tabs.is_empty());
+        assert!(r1.tmux_tab_count() == 0);
     });
 }
 
@@ -759,7 +759,7 @@ fn closing_the_gateway_tab_says_so_once(cx: &mut TestAppContext) {
     assert!(tmux[0].contains("closed"), "{said:?}");
     cx.read(|app| {
         let r1 = rig.w1.entity(app).expect("r1").read(app);
-        assert!(r1.tmux_gateways.is_empty() && r1.tmux_virtual_tabs.is_empty());
+        assert!(r1.tmux_gateways.is_empty() && r1.tmux_tab_count() == 0);
     });
 }
 
@@ -849,4 +849,137 @@ fn a_connection_lost_while_attaching_says_tmux_did_not_attach(cx: &mut TestAppCo
     let said = toasts(rig.w1, cx);
     assert_eq!(said.len(), n + 1, "{said:?}");
     assert!(said[n].contains("did not attach"), "{said:?}");
+}
+
+/// Close the only tmux tab here while tmux's in-flight queue is full, so its kill is owed.
+fn close_tmux_tab_with_kill_owed(w: WindowHandle<Root>, gateway: PaneId, cx: &mut TestAppContext) {
+    w.update(cx, |r, window, cx| {
+        let gw = r.tmux_gateways.get_mut(&gateway).expect("gateway");
+        for _ in 0..nekoterm_core::tmux_cc::MAX_INFLIGHT_COMMANDS {
+            let _ = gw.controller.split_window(
+                nekoterm_core::tmux_cc::TmuxPaneId(0),
+                nekoterm_core::tmux_cc::TmuxSplitAxis::Horizontal,
+            );
+        }
+        let _ = gw.controller.take_notices();
+        let tab =
+            r.ws.tabs
+                .iter()
+                .map(|t| t.id)
+                .find(|&t| r.is_tmux_tab(t))
+                .expect("tmux tab");
+        let idx = r.ws.tab_index_by_id(tab).expect("tab index");
+        r.close_tab(idx, window, cx);
+        assert_eq!(r.tmux_tab_count(), 0);
+    })
+    .expect("close tmux tab");
+    cx.run_until_parked();
+}
+
+/// Item 13 with item 12: a Detach after a tmux tab was closed here but its kill never reached
+/// tmux says the end once, and separately that the window was not closed on the server.
+#[gpui::test]
+fn detach_with_an_unsent_close_says_the_end_once_and_the_unsent_close_once(
+    cx: &mut TestAppContext,
+) {
+    let mut rig = rig(cx);
+    let (_t1, p1, _) = ssh_tab(&mut rig, 1, cx);
+    attach_tmux(rig.w1, p1, cx);
+    close_tmux_tab_with_kill_owed(rig.w1, p1, cx);
+    let n = toasts(rig.w1, cx).len();
+    rig.w1
+        .update(cx, |r, window, cx| {
+            r.detach_tmux_gateway(p1, tmux::TmuxEnd::Detached, window, cx)
+        })
+        .expect("detach");
+    cx.run_until_parked();
+    let said = toasts(rig.w1, cx);
+    assert_eq!(said.len(), n + 2, "{said:?}");
+    let ends = said[n..]
+        .iter()
+        .filter(|t| t.starts_with("tmux detached"))
+        .count();
+    let unsent = said[n..]
+        .iter()
+        .filter(|t| t.contains("not closed on the server"))
+        .count();
+    assert_eq!((ends, unsent), (1, 1), "{said:?}");
+}
+
+/// With nothing unsent, the same Detach says only the end (the unsent-closes notice is not a
+/// second end toast).
+#[gpui::test]
+fn detach_without_unsent_closes_says_only_the_end(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (_t1, p1, _) = ssh_tab(&mut rig, 1, cx);
+    attach_tmux(rig.w1, p1, cx);
+    rig.w1
+        .update(cx, |r, window, cx| {
+            let tab =
+                r.ws.tabs
+                    .iter()
+                    .map(|t| t.id)
+                    .find(|&t| r.is_tmux_tab(t))
+                    .expect("tmux tab");
+            let idx = r.ws.tab_index_by_id(tab).expect("tab index");
+            r.close_tab(idx, window, cx);
+        })
+        .expect("close tmux tab");
+    let n = toasts(rig.w1, cx).len();
+    rig.w1
+        .update(cx, |r, window, cx| {
+            r.detach_tmux_gateway(p1, tmux::TmuxEnd::Detached, window, cx)
+        })
+        .expect("detach");
+    cx.run_until_parked();
+    let said = toasts(rig.w1, cx);
+    assert_eq!(said.len(), n + 1, "{said:?}");
+    assert!(said[n].starts_with("tmux detached"), "{said:?}");
+}
+
+/// A closing window says nothing about tmux, unsent closes included.
+#[gpui::test]
+fn a_closing_window_says_nothing_about_unsent_closes(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (_t1, p1, _) = ssh_tab(&mut rig, 1, cx);
+    attach_tmux(rig.w1, p1, cx);
+    close_tmux_tab_with_kill_owed(rig.w1, p1, cx);
+    let n = toasts(rig.w1, cx).len();
+    rig.w1
+        .update(cx, |r, _window, cx| {
+            let _waits = r.begin_window_shutdown(cx);
+        })
+        .expect("shutdown");
+    cx.run_until_parked();
+    let said = toasts(rig.w1, cx);
+    assert_eq!(said.len(), n, "{said:?}");
+}
+
+/// The two move rules agree where both apply: a tmux tab may neither leave the window
+/// (`tab_move_refusal`) nor be docked into another tab (`tmux_refuses_move`); a tab hosting an
+/// attached gateway may not leave the window but its pane may move inside it.
+#[gpui::test]
+fn the_two_move_rules_agree_on_tmux_tabs(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (t1, p1, _) = ssh_tab(&mut rig, 1, cx);
+    attach_tmux(rig.w1, p1, cx);
+    cx.read(|app| {
+        let r = rig.w1.entity(app).expect("r1").read(app);
+        let tmux_tab =
+            r.ws.tabs
+                .iter()
+                .map(|t| t.id)
+                .find(|&t| r.is_tmux_tab(t))
+                .expect("tmux tab");
+        assert!(r.tab_move_refusal(tmux_tab).is_some());
+        assert!(r.tmux_refuses_move(&[], &[tmux_tab]));
+        assert!(
+            r.tab_move_refusal(t1).is_some(),
+            "a gateway tab stays in its window"
+        );
+        assert!(
+            !r.tmux_refuses_move(&[p1], &[t1]),
+            "inside the window a gateway pane may move"
+        );
+    });
 }
