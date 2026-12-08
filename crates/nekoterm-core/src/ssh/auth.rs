@@ -461,8 +461,16 @@ impl std::fmt::Display for SignerError {
     }
 }
 
+/// One security-key touch at a time in this process. The agent signs one request at a time, so a
+/// second connection asking for a touch while another waits would show its own touch request and
+/// run its own timeout while the key is still busy with the first. It waits here instead, saying
+/// nothing, and asks (and starts its timeout) only when its turn comes. Waiting is cancel-safe:
+/// dropping the sign future while it waits leaves the turn to the others.
+static SECURITY_KEY_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Wraps an SSH agent signer to emit [`Progress::SecurityKeyTouch`] / [`Progress::SecurityKeyDone`]
-/// and pause the connection [`Deadline`] while waiting for physical user presence on FIDO2 keys.
+/// and pause the connection [`Deadline`] while waiting for physical user presence on FIDO2 keys
+/// (and for its turn, [`SECURITY_KEY_TURN`]).
 struct NotifyingSigner<'a> {
     agent: &'a mut DynAgent,
     deadline: Deadline,
@@ -470,6 +478,8 @@ struct NotifyingSigner<'a> {
     hop: Hop,
     comment: String,
     touch_timeout: Duration,
+    /// Whose turn it is to ask for a touch: [`SECURITY_KEY_TURN`] (tests give their own).
+    turn: &'a tokio::sync::Mutex<()>,
 }
 
 impl russh::Signer for NotifyingSigner<'_> {
@@ -492,29 +502,32 @@ impl russh::Signer for NotifyingSigner<'_> {
             };
             let fingerprint = pk.fingerprint(russh::keys::HashAlg::Sha256).to_string();
             let comment = Untrusted::line(&self.comment, MAX_NAME_CHARS);
-            self.prompter.progress(Progress::SecurityKeyTouch {
-                hop: self.hop.clone(),
-                key_type,
-                fingerprint,
-                comment,
-            });
-            let _guard = TouchGuard {
-                prompter: self.prompter,
-                hop: self.hop.clone(),
-            };
             let limit = self.touch_timeout;
             let deadline = self.deadline.clone();
-            match deadline
-                .asking(tokio::time::timeout(
-                    limit,
-                    self.agent.auth_sign(key, hash_alg, to_sign),
-                ))
+            // The connection's clock stands still while this waits for its turn and for the touch.
+            deadline
+                .asking(async {
+                    // Declared first, dropped last: `Done` is sent before the turn is passed on.
+                    let _turn = self.turn.lock().await;
+                    self.prompter.progress(Progress::SecurityKeyTouch {
+                        hop: self.hop.clone(),
+                        key_type,
+                        fingerprint,
+                        comment,
+                    });
+                    let _guard = TouchGuard {
+                        prompter: self.prompter,
+                        hop: self.hop.clone(),
+                    };
+                    match tokio::time::timeout(limit, self.agent.auth_sign(key, hash_alg, to_sign))
+                        .await
+                    {
+                        Ok(Ok(sig)) => Ok(sig),
+                        Ok(Err(e)) => Err(SignerError::Agent(e)),
+                        Err(_) => Err(SignerError::TouchTimeout(limit)),
+                    }
+                })
                 .await
-            {
-                Ok(Ok(sig)) => Ok(sig),
-                Ok(Err(e)) => Err(SignerError::Agent(e)),
-                Err(_) => Err(SignerError::TouchTimeout(limit)),
-            }
         } else {
             self.agent
                 .auth_sign(key, hash_alg, to_sign)
@@ -582,6 +595,7 @@ async fn try_agent(
                 hop: ctx.hop.clone(),
                 comment: id.comment().to_string(),
                 touch_timeout: SECURITY_KEY_TOUCH_TIMEOUT,
+                turn: &SECURITY_KEY_TURN,
             };
             let res = match id.clone() {
                 AgentIdentity::PublicKey { key, .. } => {
@@ -1344,6 +1358,7 @@ mod tests {
             hop: test_hop(),
             comment: id.comment().to_string(),
             touch_timeout: Duration::from_secs(5),
+            turn: &tokio::sync::Mutex::const_new(()),
         };
 
         let to_sign = b"session-transcript".to_vec();
@@ -1408,6 +1423,7 @@ mod tests {
             hop: test_hop(),
             comment: ids[0].comment().to_string(),
             touch_timeout: Duration::from_secs(5),
+            turn: &tokio::sync::Mutex::const_new(()),
         };
         let _ = signer
             .auth_sign(&ids[0], None, b"data".to_vec())
@@ -1446,6 +1462,7 @@ mod tests {
             hop: test_hop(),
             comment: "slow-key".into(),
             touch_timeout: Duration::from_millis(60),
+            turn: &tokio::sync::Mutex::const_new(()),
         };
         let err = signer
             .auth_sign(&ids[0], None, b"data".to_vec())
@@ -1482,6 +1499,7 @@ mod tests {
                 hop: test_hop(),
                 comment: "cancel-key".into(),
                 touch_timeout: Duration::from_secs(60),
+                turn: &tokio::sync::Mutex::const_new(()),
             };
             let fut = signer2.auth_sign(&ids2[0], None, b"data".to_vec());
             let _ = tokio::time::timeout(Duration::from_millis(50), fut).await;
@@ -1490,6 +1508,189 @@ mod tests {
         assert_eq!(events2.len(), 2, "{events2:?}");
         assert!(events2[0].starts_with("touch:sk-ssh-ed25519@openssh.com:"));
         assert_eq!(events2[1], "done");
+    }
+
+    /// A mock agent with one security key that answers its sign request `delay` after it arrives,
+    /// recording when the request came in.
+    fn slow_sk_agent(
+        key_byte: u8,
+        delay: Duration,
+        asked_at: std::sync::Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
+    ) -> tokio::io::DuplexStream {
+        let (client_stream, mut server_stream) = tokio::io::duplex(4096);
+        let key_blob = encode_sk_ed25519_pubkey_blob(&[key_byte; 32], "ssh:");
+        tokio::spawn(async move {
+            let _ = read_agent_frame(&mut server_stream).await;
+            write_agent_frame(&mut server_stream, &build_identities_answer(&key_blob, "k")).await;
+            if read_agent_frame(&mut server_stream).await.is_none() {
+                return;
+            }
+            *asked_at
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(tokio::time::Instant::now());
+            tokio::time::sleep(delay).await;
+            write_agent_frame(
+                &mut server_stream,
+                &build_sk_sign_response(&[0xAB; 64], 1, 1),
+            )
+            .await;
+            std::future::pending::<()>().await;
+        });
+        client_stream
+    }
+
+    /// Audit 2 L6: the agent signs one request at a time, so two panes asking for a touch at once
+    /// must take turns: the second pane says nothing and its touch timeout does not start until the
+    /// first touch is over (before, both asked at once and the second's 60 s ran while the key was
+    /// busy with the first). A pane waiting for its turn can be cancelled and leaves the turn free.
+    #[tokio::test]
+    async fn security_key_touches_take_turns_and_the_second_clock_starts_at_its_turn() {
+        use russh::Signer;
+        use std::sync::{Arc, Mutex};
+
+        // The process-wide turn in production; this test's own, so other tests do not wait on it.
+        let turn = tokio::sync::Mutex::new(());
+        let first_asked = Arc::new(Mutex::new(None));
+        let second_asked = Arc::new(Mutex::new(None));
+        // The first touch takes 300 ms; the second 100 ms once asked, with a 200 ms limit: it
+        // succeeds only if its clock starts at its turn, not when it was requested.
+        let mut agent1: DynAgent = AgentClient::connect(slow_sk_agent(
+            0x11,
+            Duration::from_millis(300),
+            first_asked.clone(),
+        ))
+        .dynamic();
+        let mut agent2: DynAgent = AgentClient::connect(slow_sk_agent(
+            0x22,
+            Duration::from_millis(100),
+            second_asked.clone(),
+        ))
+        .dynamic();
+        let ids1 = agent1.request_identities().await.expect("identities 1");
+        let ids2 = agent2.request_identities().await.expect("identities 2");
+        let fp1 = ids1[0]
+            .public_key()
+            .fingerprint(russh::keys::HashAlg::Sha256)
+            .to_string();
+        let prompter = RecordingPrompter::new();
+        let mut s1 = NotifyingSigner {
+            agent: &mut agent1,
+            deadline: Deadline::new(Duration::from_secs(5)),
+            prompter: &prompter,
+            hop: test_hop(),
+            comment: "one".into(),
+            touch_timeout: Duration::from_secs(5),
+            turn: &turn,
+        };
+        let mut s2 = NotifyingSigner {
+            agent: &mut agent2,
+            deadline: Deadline::new(Duration::from_secs(5)),
+            prompter: &prompter,
+            hop: test_hop(),
+            comment: "two".into(),
+            touch_timeout: Duration::from_millis(200),
+            turn: &turn,
+        };
+        let first = s1.auth_sign(&ids1[0], None, b"one".to_vec());
+        let second = async {
+            // Ask a moment after the first, so the first has the turn.
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            s2.auth_sign(&ids2[0], None, b"two".to_vec()).await
+        };
+        let (r1, r2) = tokio::join!(first, second);
+        r1.expect("first touch");
+        r2.expect("the second's clock starts at its turn");
+        let events = prompter.events();
+        assert_eq!(events.len(), 4, "{events:?}");
+        assert!(events[0].contains(&fp1), "{events:?}");
+        assert_eq!(events[1], "done", "one touch at a time: {events:?}");
+        assert!(events[2].starts_with("touch:") && !events[2].contains(&fp1));
+        assert_eq!(events[3], "done");
+        let t1 = first_asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .expect("first asked");
+        let t2 = second_asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .expect("second asked");
+        assert!(
+            t2 >= t1 + Duration::from_millis(300),
+            "the second request reaches its agent only after the first touch"
+        );
+
+        // A pane waiting for its turn is cancelled (its future dropped): it said nothing, and the
+        // turn is free for the next one.
+        let holder_asked = Arc::new(Mutex::new(None));
+        let mut agent3: DynAgent = AgentClient::connect(slow_sk_agent(
+            0x33,
+            Duration::from_millis(200),
+            holder_asked,
+        ))
+        .dynamic();
+        let mut agent4: DynAgent = AgentClient::connect(slow_sk_agent(
+            0x44,
+            Duration::from_millis(10),
+            Arc::new(Mutex::new(None)),
+        ))
+        .dynamic();
+        let ids3 = agent3.request_identities().await.expect("identities 3");
+        let ids4 = agent4.request_identities().await.expect("identities 4");
+        let holder_prompter = RecordingPrompter::new();
+        let waiter_prompter = RecordingPrompter::new();
+        let mut holder = NotifyingSigner {
+            agent: &mut agent3,
+            deadline: Deadline::new(Duration::from_secs(5)),
+            prompter: &holder_prompter,
+            hop: test_hop(),
+            comment: "holder".into(),
+            touch_timeout: Duration::from_secs(5),
+            turn: &turn,
+        };
+        let held = holder.auth_sign(&ids3[0], None, b"h".to_vec());
+        let cancelled = async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let mut waiter = NotifyingSigner {
+                agent: &mut agent4,
+                deadline: Deadline::new(Duration::from_secs(5)),
+                prompter: &waiter_prompter,
+                hop: test_hop(),
+                comment: "waiter".into(),
+                touch_timeout: Duration::from_secs(5),
+                turn: &turn,
+            };
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                waiter.auth_sign(&ids4[0], None, b"w".to_vec()),
+            )
+            .await
+            .is_err()
+        };
+        let (held, was_cancelled) = tokio::join!(held, cancelled);
+        held.expect("holder touch");
+        assert!(was_cancelled, "the waiter was still waiting for its turn");
+        assert!(
+            waiter_prompter.events().is_empty(),
+            "a pane waiting for its turn shows no touch request: {:?}",
+            waiter_prompter.events()
+        );
+        let mut next = NotifyingSigner {
+            agent: &mut agent4,
+            deadline: Deadline::new(Duration::from_secs(5)),
+            prompter: &waiter_prompter,
+            hop: test_hop(),
+            comment: "next".into(),
+            touch_timeout: Duration::from_secs(5),
+            turn: &turn,
+        };
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            next.auth_sign(&ids4[0], None, b"n".to_vec()),
+        )
+        .await
+        .expect("the turn was released")
+        .expect("next touch");
     }
 
     #[test]

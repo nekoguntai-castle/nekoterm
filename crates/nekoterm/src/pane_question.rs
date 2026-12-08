@@ -204,20 +204,44 @@ impl Gone {
     }
 }
 
+/// What a pane records as answered, for [`closed`]: the last prompt or banner question the user
+/// answered or cancelled themselves, and apart from it the last security-key touch that ended
+/// (touched at the key, refused or timed out by the agent, or cancelled). Two slots, so a touch
+/// that ends never overwrites a prompt or banner the user just answered (audit 2 L6).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Answered {
+    pub question: Option<QuestionId>,
+    pub touch: Option<QuestionId>,
+}
+
+impl Answered {
+    /// Only a prompt or banner record (the views that never wait for a touch).
+    pub fn of_question(question: Option<QuestionId>) -> Answered {
+        Answered {
+            question,
+            touch: None,
+        }
+    }
+
+    pub fn contains(&self, id: QuestionId) -> bool {
+        self.question == Some(id) || self.touch == Some(id)
+    }
+}
+
 /// The dialog showed question `shown`; it shows something else now (another question, or none).
-/// `pane_alive`: the pane still exists. `current`: the pane's open question now. `answered`: the
-/// last question of that pane the user answered or cancelled themselves. A toast is due when the
-/// question went away by itself; none when the user answered it, or when it is still open (it moved
-/// back into a pane that grew, or the pane lost the focus).
+/// `pane_alive`: the pane still exists. `current`: the pane's open question now. `answered`: what
+/// that pane records as answered ([`Answered`]). A toast is due when the question went away by
+/// itself; none when it was answered, or when it is still open (it moved back into a pane that
+/// grew, or the pane lost the focus).
 pub fn closed(
     shown: QuestionId,
     pane_alive: bool,
     current: Option<QuestionId>,
-    answered: Option<QuestionId>,
+    answered: Answered,
 ) -> Option<Gone> {
     if !pane_alive {
         Some(Gone::PaneClosed)
-    } else if current == Some(shown) || answered == Some(shown) {
+    } else if current == Some(shown) || answered.contains(shown) {
         None
     } else {
         Some(Gone::Withdrawn)
@@ -616,31 +640,53 @@ mod tests {
     fn a_stale_question_closes_the_dialog_with_a_toast() {
         let a = QuestionId::alloc();
         let b = QuestionId::alloc();
-        assert_eq!(closed(a, false, None, None), Some(Gone::PaneClosed));
+        let none = Answered::default();
+        let ans = |id| Answered::of_question(Some(id));
+        assert_eq!(closed(a, false, None, none), Some(Gone::PaneClosed));
         assert_eq!(
-            closed(a, false, None, Some(a)),
+            closed(a, false, None, ans(a)),
             Some(Gone::PaneClosed),
             "a closed pane always says so"
         );
-        assert_eq!(closed(a, true, None, None), Some(Gone::Withdrawn));
+        assert_eq!(closed(a, true, None, none), Some(Gone::Withdrawn));
         assert_eq!(
-            closed(a, true, Some(b), None),
+            closed(a, true, Some(b), none),
             Some(Gone::Withdrawn),
             "a new question in its place is not the one the dialog showed"
         );
-        assert_eq!(closed(a, true, None, Some(a)), None, "the user answered it");
+        assert_eq!(closed(a, true, None, ans(a)), None, "the user answered it");
         assert_eq!(
-            closed(a, true, Some(b), Some(a)),
+            closed(a, true, Some(b), ans(a)),
             None,
             "answered, and the next question (a retry) came"
         );
         assert_eq!(
-            closed(a, true, Some(a), None),
+            closed(a, true, Some(a), none),
             None,
             "still open: moved back into the pane, or the pane lost the focus"
         );
         let m = Gone::Withdrawn.message("pane 2, tester@host");
         assert!(m.contains("pane 2, tester@host") && m.contains("Nothing was answered"));
+    }
+
+    /// Audit 2 L6 review: a touch that ends is recorded apart from the banner or prompt the user
+    /// answered, so neither dialog closes with the "no longer open" toast because of the other.
+    #[test]
+    fn a_touch_ending_never_hides_the_answer_to_a_banner() {
+        let banner = QuestionId::alloc();
+        let touch = QuestionId::alloc();
+        let both = Answered {
+            question: Some(banner),
+            touch: Some(touch),
+        };
+        assert_eq!(
+            closed(banner, true, None, both),
+            None,
+            "the banner was answered"
+        );
+        assert_eq!(closed(touch, true, None, both), None, "the touch ended");
+        let other = QuestionId::alloc();
+        assert_eq!(closed(other, true, None, both), Some(Gone::Withdrawn));
     }
 
     #[test]
