@@ -194,7 +194,10 @@ impl Pane {
         match self {
             Pane::Local(v) => {
                 let tv = v.read(cx);
-                tv.session_live() && !tv.inband_blocks_batch() && !tv.is_observe()
+                tv.session_live()
+                    && !tv.inband_blocks_batch()
+                    && !tv.tmux_blocks_input()
+                    && !tv.is_observe()
             }
             Pane::Ssh(v) => {
                 let s = v.read(cx);
@@ -202,7 +205,10 @@ impl Pane {
                     && !s.is_observe()
                     && s.terminal_view().is_some_and(|t| {
                         let tv = t.read(cx);
-                        tv.session_live() && !tv.inband_blocks_batch() && !tv.is_observe()
+                        tv.session_live()
+                            && !tv.inband_blocks_batch()
+                            && !tv.tmux_blocks_input()
+                            && !tv.is_observe()
                     })
             }
             Pane::Stream(v) => {
@@ -211,7 +217,10 @@ impl Pane {
                     && !s.is_observe()
                     && s.terminal_view().is_some_and(|t| {
                         let tv = t.read(cx);
-                        tv.session_live() && !tv.inband_blocks_batch() && !tv.is_observe()
+                        tv.session_live()
+                            && !tv.inband_blocks_batch()
+                            && !tv.tmux_blocks_input()
+                            && !tv.is_observe()
                     })
             }
             Pane::RemoteDesktop(_) | Pane::Notice(_) => false,
@@ -1598,6 +1607,7 @@ fn prefetch_usable(s: &AppSettings) -> bool {
         .is_none_or(|x| x.trim().is_empty())
         && s.default_shell_args.is_empty()
         && crate::inband_ui::enabled(s)
+        && crate::tmux_ui::mode(s) == crate::tmux_ui::TmuxCcMode::Ask
 }
 
 /// The prefetched value if it is usable; otherwise it is dropped here and there is none.
@@ -3457,7 +3467,7 @@ impl Root {
                 // The tab's own name goes with its origin pane (each pane comes back as a tab).
                 let name = tab.name.as_deref().filter(|_| Some(id) == origin);
                 let Some(ps) = self.ws.pane(id) else { continue };
-                if ps.private {
+                if ps.private || self.tmux_virtual_panes.contains_key(&id) {
                     continue;
                 }
                 let files = match &ps.view {
@@ -6719,6 +6729,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Vec<futures::channel::oneshot::Receiver<bool>> {
         self.closing_window = true;
+        self.detach_all_tmux_gateways_for_shutdown(cx);
         // Its panes leave the roster; the other windows' chips follow.
         crate::share_chip::forget_window(self.window_id.as_u64(), cx);
         cx.refresh_windows();
@@ -6757,6 +6768,7 @@ impl Root {
     pub(crate) fn can_tear_off_tab(&self, tab_id: u64) -> bool {
         !self.closing_window
             && self.modals.is_empty()
+            && !self.is_tmux_tab(tab_id)
             && self.ws.tabs.len() > 1
             && self.ws.tab_index_by_id(tab_id).is_some()
     }
@@ -6769,7 +6781,7 @@ impl Root {
         Option<crate::ui::panes::Layout>,
         std::collections::HashMap<PaneId, f32>,
     )> {
-        if self.closing_window || !self.modals.is_empty() {
+        if self.closing_window || !self.modals.is_empty() || self.is_tmux_tab(tab_id) {
             return None;
         }
         let idx = self.ws.tab_index_by_id(tab_id)?;
@@ -6821,6 +6833,9 @@ impl Root {
         let Some(to) = self.ws.tab_index_of(target) else {
             return false;
         };
+        if self.is_tmux_pane(target) || self.is_tmux_tab(self.ws.tabs[to].id) {
+            return false;
+        }
         let Some(mut layout) = self.ws.tabs[to].layout.clone() else {
             return false;
         };
@@ -6844,9 +6859,12 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<(crate::window_hub::TabTransferBundle, Option<String>)> {
-        if self.closing_window || !self.modals.is_empty() {
+        if self.closing_window || !self.modals.is_empty() || self.is_tmux_tab(tab_id) {
             return None;
         }
+        // Moving a gateway tab to another window detaches its tmux control session cleanly first
+        // so its virtual tabs in this window do not become orphaned across windows.
+        self.detach_tmux_gateways_in_tab(tab_id, window, cx);
         let old_idx = self.ws.tab_index_by_id(tab_id)?;
         let old_active = self.ws.active;
         let mut detached = self.ws.take_tab(old_idx)?;
@@ -11233,11 +11251,16 @@ impl Root {
         self.all_panes()
     }
 
-    /// The panes that can receive typing now (live, at their terminal, not opted out of broadcast).
+    /// The panes that can receive typing now (live, at their terminal, not opted out of broadcast,
+    /// and not an active `tmux -CC` gateway whose stdin carries control-mode commands).
     fn eligible_panes(&self, cx: &gpui::App) -> Vec<PaneId> {
         self.ws
             .panes()
-            .filter(|(_, p)| p.view.at_terminal(cx) && !p.broadcast_opt_out)
+            .filter(|(id, p)| {
+                !self.tmux_gateways.contains_key(id)
+                    && p.view.at_terminal(cx)
+                    && !p.broadcast_opt_out
+            })
             .map(|(id, _)| id)
             .collect()
     }
@@ -17971,6 +17994,11 @@ mod tests {
         let mut s = AppSettings::default();
         crate::inband_ui::set_enabled(&mut s, false);
         assert!(!prefetch_usable(&s));
+        let mut s = AppSettings::default();
+        crate::tmux_ui::set_mode(&mut s, crate::tmux_ui::TmuxCcMode::Off);
+        assert!(!prefetch_usable(&s));
+        crate::tmux_ui::set_mode(&mut s, crate::tmux_ui::TmuxCcMode::Auto);
+        assert!(!prefetch_usable(&s));
     }
 
     #[test]
@@ -23520,6 +23548,21 @@ mod inband_root_tests {
             assert!(ws.pane(p1).expect("p1").view.at_terminal(app));
             assert_eq!(count_active_inband_transfers(&ws, &ids, app), 0);
             assert_eq!(InbandPaneState::close_warning_for_count(0), None);
+
+            // Active tmux control mode excludes gateway pane from at_terminal / broadcast.
+            tv1.read(app)
+                .tmux_control()
+                .expect("tmux ctl")
+                .set_active(true);
+            assert!(
+                !ws.pane(p1).expect("p1").view.at_terminal(app),
+                "active tmux gateway must be excluded from at_terminal / broadcast"
+            );
+            tv1.read(app)
+                .tmux_control()
+                .expect("tmux ctl")
+                .set_active(false);
+            assert!(ws.pane(p1).expect("p1").view.at_terminal(app));
 
             // Offered excludes pane from broadcast/quick commands.
             tv1.update(app, |tv, cx| {

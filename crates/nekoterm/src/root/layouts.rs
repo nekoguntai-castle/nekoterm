@@ -564,9 +564,12 @@ impl Root {
 
         let tab_id = panes::alloc_tab_id();
         let tab_title = crate::ui::display::title_text(layout_name, "Layout");
-        let idx =
+        let Some(idx) =
             self.ws
-                .push_layout_tab(tab_id, tab_title.clone(), Some(tab_title), layout, entries);
+                .push_layout_tab(tab_id, tab_title.clone(), Some(tab_title), layout, entries)
+        else {
+            return false;
+        };
         self.select(idx, window, cx);
         self.apply_sizes(window, cx);
         self.apply_to_panes(window, cx);
@@ -665,9 +668,12 @@ impl Root {
         }
 
         let tab_id = panes::alloc_tab_id();
-        let idx = self
+        let Some(idx) = self
             .ws
-            .push_layout_tab(tab_id, tab.title, tab.name, layout, entries);
+            .push_layout_tab(tab_id, tab.title, tab.name, layout, entries)
+        else {
+            return false;
+        };
         self.select(idx, window, cx);
         self.apply_sizes(window, cx);
         self.apply_to_panes(window, cx);

@@ -10,8 +10,9 @@ use crate::ui::display::tab_title_text;
 use crate::ui::panes::{self, Axis, Layout, PaneId};
 use bytes::Bytes;
 use nekoterm_core::tmux_cc::{
-    CommandId, MAX_TMUX_PANES, TmuxClient, TmuxEvent, TmuxLayout, TmuxLayoutNode, TmuxPaneId,
-    TmuxPhase, TmuxSplitAxis, TmuxWindowId, parse_layout, unescape_octal,
+    CommandId, MAX_TMUX_PANES, TmuxClient, TmuxError, TmuxEvent, TmuxLayout, TmuxLayoutNode,
+    TmuxPaneId, TmuxPhase, TmuxSessionId, TmuxSplitAxis, TmuxWindowId, parse_layout,
+    unescape_octal,
 };
 use nekoterm_store::settings::AppSettings;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -47,8 +48,12 @@ pub const RESIZE_DEBOUNCE: Duration = Duration::from_millis(150);
 /// Number of scrollback lines requested during initial `capture-pane -p -e -C` hydration.
 pub const CAPTURE_HISTORY_LINES: u32 = 500;
 
-/// Maximum unescaped bytes hydrated from a single `capture-pane` response.
-pub const MAX_CAPTURE_BYTES: usize = 512 * 1024;
+/// Maximum unescaped bytes hydrated from a single `capture-pane` response (matches
+/// [`PANE_CHANNEL_MAX_BYTES`] so hydrated scrollback is never silently dropped).
+pub const MAX_CAPTURE_BYTES: usize = PANE_CHANNEL_MAX_BYTES;
+
+/// Maximum chunk size written to [`PaneChannel`] when flushing hydrated capture or buffered tails.
+pub const CAPTURE_CHUNK_BYTES: usize = 16 * 1024;
 
 /// `pause-after` flow-control threshold in seconds sent on attach (`refresh-client -f pause-after=2`).
 pub const PAUSE_AFTER_SECS: u32 = 2;
@@ -647,28 +652,74 @@ pub fn parse_list_windows_line(line: &str) -> Option<ListedWindow> {
 }
 
 /// Unescape octal `capture-pane -p -e -C` response lines into terminal output bytes, trimming
-/// trailing empty lines and enforcing a hard `max_bytes` cap.
+/// trailing empty lines and keeping the most recent (trailing) lines within `max_bytes`.
 pub fn unescape_capture_lines(lines: &[String], max_bytes: usize) -> Vec<u8> {
+    if max_bytes == 0 {
+        return Vec::new();
+    }
     let last_non_empty = lines.iter().rposition(|l| !l.is_empty());
     let Some(end_idx) = last_non_empty else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    for (idx, line) in lines[..=end_idx].iter().enumerate() {
-        if out.len() >= max_bytes {
-            break;
-        }
+    // Walk backwards from the live bottom line so oversized scrollback trims the oldest history
+    // rather than dropping the active screen.
+    let mut kept_rev: Vec<Vec<u8>> = Vec::new();
+    let mut total_bytes = 0usize;
+    for line in lines[..=end_idx].iter().rev() {
+        let sep = if kept_rev.is_empty() { 0 } else { 2 };
         let decoded = unescape_octal(line.as_bytes());
-        let rem = max_bytes.saturating_sub(out.len());
-        if decoded.len() >= rem {
-            out.extend_from_slice(&decoded[..rem]);
+        let need = decoded.len().saturating_add(sep);
+        if total_bytes.saturating_add(need) <= max_bytes {
+            total_bytes = total_bytes.saturating_add(need);
+            kept_rev.push(decoded);
+        } else {
+            if kept_rev.is_empty() {
+                let start = decoded.len().saturating_sub(max_bytes);
+                kept_rev.push(decoded[start..].to_vec());
+                total_bytes = kept_rev[0].len();
+            }
             break;
-        }
-        out.extend_from_slice(&decoded);
-        if idx < end_idx && out.len().saturating_add(2) <= max_bytes {
-            out.extend_from_slice(b"\r\n");
         }
     }
+    let mut out = Vec::with_capacity(total_bytes);
+    for (idx, line_bytes) in kept_rev.into_iter().rev().enumerate() {
+        if idx > 0 {
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(&line_bytes);
+    }
+    out
+}
+
+fn push_chunked(ch: &PaneChannel, bytes: &[u8]) {
+    for chunk in bytes.chunks(CAPTURE_CHUNK_BYTES) {
+        if ch.try_push_output(Bytes::copy_from_slice(chunk)) == PushOutcome::Closed {
+            break;
+        }
+    }
+}
+
+fn push_bounded_tail(buf: &mut VecDeque<u8>, data: &[u8], cap: usize) {
+    if data.is_empty() || cap == 0 {
+        return;
+    }
+    if data.len() >= cap {
+        buf.clear();
+        buf.extend(&data[data.len() - cap..]);
+    } else {
+        let overflow = buf.len().saturating_add(data.len()).saturating_sub(cap);
+        if overflow > 0 {
+            buf.drain(..overflow);
+        }
+        buf.extend(data);
+    }
+}
+
+fn deque_to_vec(buf: VecDeque<u8>) -> Vec<u8> {
+    let (a, b) = buf.as_slices();
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    out.extend_from_slice(a);
+    out.extend_from_slice(b);
     out
 }
 
@@ -735,8 +786,10 @@ impl TmuxInheritedSecurity {
 pub enum TmuxUiAction {
     /// Control mode entered (`\x1bP1000p`).
     Entered,
-    /// Session metadata updated (`%session-changed`).
-    SessionChanged,
+    /// Session metadata updated (`%session-changed`). When switching to a different tmux session,
+    /// `torn_down` carries the old session's windows/panes for `Root` to close before the new
+    /// session's `list-windows` reply arrives.
+    SessionChanged { torn_down: Vec<TmuxTeardownWindow> },
     /// A tmux window was added or its layout changed; `Root` creates or updates its native tab.
     WindowSynced {
         window: TmuxWindowId,
@@ -788,18 +841,30 @@ pub struct TmuxController {
     client: TmuxClient,
     cmd_tx: TmuxPaneCmdTx,
     cmd_rx: Receiver<TmuxPaneCmd>,
+    current_session: Option<TmuxSessionId>,
     window_to_tab: HashMap<TmuxWindowId, u64>,
     tab_to_window: HashMap<u64, TmuxWindowId>,
     window_names: HashMap<TmuxWindowId, String>,
     window_panes: HashMap<TmuxWindowId, Vec<TmuxPaneId>>,
+    /// Local `PaneId`s whose tmux pane moved to another window before the old window's own
+    /// `%layout-change` / `%window-close` arrived; drained on the old window's next update/close.
+    orphaned_panes: HashMap<TmuxWindowId, Vec<PaneId>>,
     pane_to_local: HashMap<TmuxPaneId, PaneId>,
     local_to_pane: HashMap<PaneId, (TmuxWindowId, TmuxPaneId)>,
     channels: HashMap<TmuxPaneId, Arc<PaneChannel>>,
     pre_layout: PreLayoutBuffer,
     inflight: HashMap<CommandId, InflightKind>,
     hydrated_panes: HashSet<TmuxPaneId>,
+    /// Live `%output` buffered while `InflightKind::CapturePane(pane)` is in flight so it flushes
+    /// strictly after captured scrollback (never out of order).
+    hydrating_tails: HashMap<TmuxPaneId, VecDeque<u8>>,
+    /// Pre-layout bytes held as fallback only if `CapturePane(pane)` fails (`%error`).
+    hydrating_pre_fallback: HashMap<TmuxPaneId, Bytes>,
     paused_panes: BTreeSet<TmuxPaneId>,
     continue_sent: HashSet<TmuxPaneId>,
+    /// Paused panes whose `refresh-client -A %id:continue` hit `TooManyInflightCommands` and must
+    /// be retried as soon as any `CommandResponse` frees an in-flight slot.
+    retry_continue: BTreeSet<TmuxPaneId>,
     applying_inbound_layout: bool,
     last_sent_size: HashMap<TmuxWindowId, (u16, u16)>,
     pending_resizes: HashMap<TmuxWindowId, PendingResize>,
@@ -816,18 +881,23 @@ impl TmuxController {
             client: TmuxClient::new(),
             cmd_tx: TmuxPaneCmdTx { tx, wake },
             cmd_rx,
+            current_session: None,
             window_to_tab: HashMap::new(),
             tab_to_window: HashMap::new(),
             window_names: HashMap::new(),
             window_panes: HashMap::new(),
+            orphaned_panes: HashMap::new(),
             pane_to_local: HashMap::new(),
             local_to_pane: HashMap::new(),
             channels: HashMap::new(),
             pre_layout: PreLayoutBuffer::new(),
             inflight: HashMap::new(),
             hydrated_panes: HashSet::new(),
+            hydrating_tails: HashMap::new(),
+            hydrating_pre_fallback: HashMap::new(),
             paused_panes: BTreeSet::new(),
             continue_sent: HashSet::new(),
+            retry_continue: BTreeSet::new(),
             applying_inbound_layout: false,
             last_sent_size: HashMap::new(),
             pending_resizes: HashMap::new(),
@@ -899,10 +969,15 @@ impl TmuxController {
         for ev in out.events {
             match ev {
                 TmuxEvent::Entered => {
+                    self.current_session = None;
                     self.inflight.clear();
                     self.hydrated_panes.clear();
+                    self.hydrating_tails.clear();
+                    self.hydrating_pre_fallback.clear();
                     self.paused_panes.clear();
                     self.continue_sent.clear();
+                    self.retry_continue.clear();
+                    self.orphaned_panes.clear();
                     // Enable tmux 3.2+ flow control (`pause-after=2`) and query initial windows.
                     if let Ok(id) = self
                         .client
@@ -915,11 +990,25 @@ impl TmuxController {
                     }
                     actions.push(TmuxUiAction::Entered);
                 }
-                TmuxEvent::SessionChanged { .. } => {
-                    actions.push(TmuxUiAction::SessionChanged);
+                TmuxEvent::SessionChanged { session, .. } => {
+                    let torn_down = if self.current_session.is_some()
+                        && self.current_session != Some(session)
+                    {
+                        let torn = self.reset_windows_for_session_switch(SessionEnd::Exited(0));
+                        if let Ok(id) = self.client.list_windows() {
+                            self.inflight.insert(id, InflightKind::ListWindows);
+                        }
+                        torn
+                    } else {
+                        Vec::new()
+                    };
+                    self.current_session = Some(session);
+                    actions.push(TmuxUiAction::SessionChanged { torn_down });
                 }
                 TmuxEvent::Output { pane, data } | TmuxEvent::ExtendedOutput { pane, data, .. } => {
-                    if let Some(ch) = self.channels.get(&pane) {
+                    if let Some(tail) = self.hydrating_tails.get_mut(&pane) {
+                        push_bounded_tail(tail, &data, MAX_PRE_LAYOUT_BYTES_PER_PANE);
+                    } else if let Some(ch) = self.channels.get(&pane) {
                         let _ = ch.try_push_output(Bytes::from(data));
                     } else {
                         self.pre_layout.push(pane, &data);
@@ -974,13 +1063,14 @@ impl TmuxController {
                         .channels
                         .get(&pane)
                         .is_none_or(|ch| ch.mark_server_paused());
-                    if ready_now && self.continue_sent.insert(pane) {
-                        let _ = self.client.continue_pane(pane);
+                    if ready_now {
+                        self.try_send_continue(pane);
                     }
                 }
                 TmuxEvent::Continue(pane) => {
                     self.paused_panes.remove(&pane);
                     self.continue_sent.remove(&pane);
+                    self.retry_continue.remove(&pane);
                     if let Some(ch) = self.channels.get(&pane) {
                         ch.clear_server_paused();
                     }
@@ -988,35 +1078,52 @@ impl TmuxController {
                 TmuxEvent::CommandResponse { id, ok, lines } => {
                     if let Some(cmd_id) = id
                         && let Some(kind) = self.inflight.remove(&cmd_id)
-                        && ok
                     {
                         match kind {
                             InflightKind::FlowControl => {}
                             InflightKind::ListWindows => {
-                                for line in &lines {
-                                    if let Some(listed) = parse_list_windows_line(line) {
-                                        self.window_names.insert(listed.window, listed.name);
-                                        if let Some(sync) = self.apply_window_layout(
-                                            listed.window,
-                                            &listed.layout,
-                                            listed.active,
-                                            true,
-                                        ) {
-                                            actions.push(sync);
+                                if ok {
+                                    for line in &lines {
+                                        if let Some(listed) = parse_list_windows_line(line) {
+                                            self.window_names.insert(listed.window, listed.name);
+                                            if let Some(sync) = self.apply_window_layout(
+                                                listed.window,
+                                                &listed.layout,
+                                                listed.active,
+                                                true,
+                                            ) {
+                                                actions.push(sync);
+                                            }
                                         }
                                     }
                                 }
                             }
                             InflightKind::CapturePane(pane) => {
+                                let tail = self.hydrating_tails.remove(&pane);
+                                let pre_fallback = self.hydrating_pre_fallback.remove(&pane);
                                 if let Some(ch) = self.channels.get(&pane) {
-                                    let bytes = unescape_capture_lines(&lines, MAX_CAPTURE_BYTES);
-                                    if !bytes.is_empty() {
-                                        let _ = ch.try_push_output(Bytes::from(bytes));
+                                    let tail_bytes = tail.map(deque_to_vec).unwrap_or_default();
+                                    if ok {
+                                        // Cap captured scrollback so capture + live tail always fit
+                                        // inside the pane channel's byte budget without drops.
+                                        let capture_budget =
+                                            MAX_CAPTURE_BYTES.saturating_sub(tail_bytes.len());
+                                        let capture_bytes =
+                                            unescape_capture_lines(&lines, capture_budget);
+                                        if !capture_bytes.is_empty() {
+                                            push_chunked(ch, &capture_bytes);
+                                        }
+                                    } else if let Some(pre) = pre_fallback {
+                                        push_chunked(ch, &pre);
+                                    }
+                                    if !tail_bytes.is_empty() {
+                                        push_chunked(ch, &tail_bytes);
                                     }
                                 }
                             }
                         }
                     }
+                    self.flush_retry_continue();
                 }
                 TmuxEvent::Exited { reason } => {
                     let torn_down = self.teardown(SessionEnd::Exited(0));
@@ -1057,12 +1164,7 @@ impl TmuxController {
                     }
                 }
                 TmuxPaneCmd::PaneDrained(pane) => {
-                    if self.client.is_active()
-                        && self.paused_panes.contains(&pane)
-                        && self.continue_sent.insert(pane)
-                    {
-                        let _ = self.client.continue_pane(pane);
-                    }
+                    self.try_send_continue(pane);
                 }
             }
         }
@@ -1202,21 +1304,66 @@ impl TmuxController {
         self.teardown(mapped_end)
     }
 
-    /// Close every virtual `PaneChannel` with `end` and clear all controller maps so zero zombie
-    /// panes or dangling `PaneId`s remain.
-    pub fn teardown(&mut self, end: SessionEnd) -> Vec<TmuxTeardownWindow> {
+    fn try_send_continue(&mut self, pane: TmuxPaneId) {
+        if !self.client.is_active()
+            || !self.paused_panes.contains(&pane)
+            || self.continue_sent.contains(&pane)
+        {
+            return;
+        }
+        match self.client.continue_pane(pane) {
+            Ok(_) => {
+                self.continue_sent.insert(pane);
+                self.retry_continue.remove(&pane);
+            }
+            Err(TmuxError::TooManyInflightCommands { .. }) => {
+                self.retry_continue.insert(pane);
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn flush_retry_continue(&mut self) {
+        if self.retry_continue.is_empty() || !self.client.is_active() {
+            return;
+        }
+        let pending: Vec<TmuxPaneId> = self.retry_continue.iter().copied().collect();
+        for pane in pending {
+            if !self.paused_panes.contains(&pane) || self.continue_sent.contains(&pane) {
+                self.retry_continue.remove(&pane);
+                continue;
+            }
+            match self.client.continue_pane(pane) {
+                Ok(_) => {
+                    self.continue_sent.insert(pane);
+                    self.retry_continue.remove(&pane);
+                }
+                Err(TmuxError::TooManyInflightCommands { .. }) => {
+                    break;
+                }
+                Err(_) => {
+                    self.retry_continue.remove(&pane);
+                }
+            }
+        }
+    }
+
+    fn reset_windows_for_session_switch(&mut self, end: SessionEnd) -> Vec<TmuxTeardownWindow> {
         for ch in self.channels.values() {
             ch.close_with(end.clone());
         }
         let mut torn_down = Vec::with_capacity(self.window_to_tab.len());
         for (window, tab_id) in self.window_to_tab.drain() {
-            let pane_ids = self
+            let mut pane_ids: Vec<PaneId> = self
                 .window_panes
                 .remove(&window)
                 .unwrap_or_default()
                 .into_iter()
                 .filter_map(|tp| self.pane_to_local.get(&tp).copied())
                 .collect();
+            if let Some(orphans) = self.orphaned_panes.remove(&window) {
+                pane_ids.extend(orphans);
+            }
             torn_down.push(TmuxTeardownWindow {
                 window,
                 tab_id,
@@ -1226,17 +1373,31 @@ impl TmuxController {
         self.tab_to_window.clear();
         self.window_names.clear();
         self.window_panes.clear();
+        self.orphaned_panes.clear();
         self.pane_to_local.clear();
         self.local_to_pane.clear();
         self.channels.clear();
         self.pre_layout.clear();
-        self.inflight.clear();
+        self.inflight
+            .retain(|_, kind| matches!(kind, InflightKind::FlowControl));
         self.hydrated_panes.clear();
+        self.hydrating_tails.clear();
+        self.hydrating_pre_fallback.clear();
         self.paused_panes.clear();
         self.continue_sent.clear();
+        self.retry_continue.clear();
         self.applying_inbound_layout = false;
         self.last_sent_size.clear();
         self.pending_resizes.clear();
+        torn_down
+    }
+
+    /// Close every virtual `PaneChannel` with `end` and clear all controller maps so zero zombie
+    /// panes or dangling `PaneId`s remain.
+    pub fn teardown(&mut self, end: SessionEnd) -> Vec<TmuxTeardownWindow> {
+        let torn_down = self.reset_windows_for_session_switch(end);
+        self.current_session = None;
+        self.inflight.clear();
         self.client.reset();
         torn_down
     }
@@ -1256,9 +1417,10 @@ impl TmuxController {
         let new_tmux_panes = parsed.pane_ids();
         let new_set: HashSet<TmuxPaneId> = new_tmux_panes.iter().copied().collect();
 
-        // Remove panes that left this window's layout.
+        // Remove panes that left this window's layout (including any orphaned local ids whose tmux
+        // pane already moved to another window before this window's `%layout-change` arrived).
         let old_panes = self.window_panes.get(&window).cloned().unwrap_or_default();
-        let mut removed_panes = Vec::new();
+        let mut removed_panes = self.orphaned_panes.remove(&window).unwrap_or_default();
         for old_tp in old_panes {
             if !new_set.contains(&old_tp) {
                 if let Some(ch) = self.channels.remove(&old_tp) {
@@ -1270,13 +1432,44 @@ impl TmuxController {
                 }
                 self.paused_panes.remove(&old_tp);
                 self.continue_sent.remove(&old_tp);
+                self.retry_continue.remove(&old_tp);
                 self.hydrated_panes.remove(&old_tp);
+                self.hydrating_tails.remove(&old_tp);
+                self.hydrating_pre_fallback.remove(&old_tp);
             }
         }
 
         // Create channels and virtual sessions for newly introduced panes.
         let mut added_panes = Vec::new();
         for &tp in &new_tmux_panes {
+            let mut moved_from_other_window = false;
+            if let Some(&existing_local) = self.pane_to_local.get(&tp)
+                && let Some(&(old_win, _)) = self.local_to_pane.get(&existing_local)
+                && old_win != window
+            {
+                // Cross-window pane move (`join-pane`/`move-pane`): detach the old local pane so
+                // this window allocates a fresh unique `PaneId` and two tabs never share a leaf.
+                moved_from_other_window = true;
+                if let Some(ch) = self.channels.remove(&tp) {
+                    ch.close_with(SessionEnd::Exited(0));
+                }
+                self.pane_to_local.remove(&tp);
+                self.local_to_pane.remove(&existing_local);
+                self.paused_panes.remove(&tp);
+                self.continue_sent.remove(&tp);
+                self.retry_continue.remove(&tp);
+                self.hydrated_panes.remove(&tp);
+                self.hydrating_tails.remove(&tp);
+                self.hydrating_pre_fallback.remove(&tp);
+                if let Some(old_list) = self.window_panes.get_mut(&old_win) {
+                    old_list.retain(|&p| p != tp);
+                }
+                self.orphaned_panes
+                    .entry(old_win)
+                    .or_default()
+                    .push(existing_local);
+            }
+
             if !self.pane_to_local.contains_key(&tp) {
                 let local_id = PaneId::alloc();
                 let ch = match self.channel_cap_override {
@@ -1285,8 +1478,21 @@ impl TmuxController {
                     }
                     None => PaneChannel::new(tp, self.cmd_tx.clone()),
                 };
-                if let Some(pre) = self.pre_layout.take(tp) {
-                    let _ = ch.try_push_output(pre);
+                let pre = self.pre_layout.take(tp);
+                let mut started_capture = false;
+                if (hydrate_new_panes || moved_from_other_window)
+                    && self.hydrated_panes.insert(tp)
+                    && let Ok(cmd_id) = self.client.capture_pane(tp, CAPTURE_HISTORY_LINES)
+                {
+                    self.inflight.insert(cmd_id, InflightKind::CapturePane(tp));
+                    self.hydrating_tails.insert(tp, VecDeque::new());
+                    if let Some(pre_bytes) = pre.clone() {
+                        self.hydrating_pre_fallback.insert(tp, pre_bytes);
+                    }
+                    started_capture = true;
+                }
+                if !started_capture && let Some(pre_bytes) = pre {
+                    push_chunked(&ch, &pre_bytes);
                 }
                 let session = Arc::new(TmuxPaneSession {
                     pane_id: tp,
@@ -1305,13 +1511,6 @@ impl TmuxController {
                     pane_id: local_id,
                     connected: Connected { session, events },
                 });
-
-                if hydrate_new_panes
-                    && self.hydrated_panes.insert(tp)
-                    && let Ok(cmd_id) = self.client.capture_pane(tp, CAPTURE_HISTORY_LINES)
-                {
-                    self.inflight.insert(cmd_id, InflightKind::CapturePane(tp));
-                }
             } else if let Some(&local_id) = self.pane_to_local.get(&tp) {
                 self.local_to_pane.insert(local_id, (window, tp));
             }
@@ -1319,12 +1518,11 @@ impl TmuxController {
 
         self.window_panes.insert(window, new_tmux_panes);
 
-        // Record the window dimensions tmux just reported if no user resize is pending so we never
-        // echo an identical `refresh-client -C` back after applying the layout.
-        if !self.pending_resizes.contains_key(&window) {
-            self.last_sent_size
-                .insert(window, (parsed.root.width(), parsed.root.height()));
-        }
+        // Seed `last_sent_size` on first layout only so server-clamped `%layout-change` echoes
+        // never overwrite a user-requested dimension and trigger resize oscillation loops.
+        self.last_sent_size
+            .entry(window)
+            .or_insert((parsed.root.width(), parsed.root.height()));
 
         let layout = tmux_layout_to_panes_layout(&parsed.root, &self.pane_to_local)?;
         let name = self
@@ -1355,7 +1553,8 @@ impl TmuxController {
         self.last_sent_size.remove(&window);
         self.pending_resizes.remove(&window);
         let tpanes = self.window_panes.remove(&window).unwrap_or_default();
-        let mut pane_ids = Vec::with_capacity(tpanes.len());
+        let mut pane_ids = self.orphaned_panes.remove(&window).unwrap_or_default();
+        pane_ids.reserve(tpanes.len());
         for tp in tpanes {
             if let Some(ch) = self.channels.remove(&tp) {
                 ch.close_with(end.clone());
@@ -1366,7 +1565,10 @@ impl TmuxController {
             }
             self.paused_panes.remove(&tp);
             self.continue_sent.remove(&tp);
+            self.retry_continue.remove(&tp);
             self.hydrated_panes.remove(&tp);
+            self.hydrating_tails.remove(&tp);
+            self.hydrating_pre_fallback.remove(&tp);
         }
         Some(TmuxTeardownWindow {
             window,
@@ -1745,5 +1947,281 @@ mod tests {
         assert!(sec.is_production);
         assert_eq!(sec.env_label.as_deref(), Some("production"));
         assert!(sec.observe);
+    }
+
+    #[test]
+    fn large_capture_pane_never_drops_and_live_output_during_capture_flushes_in_order() {
+        let mut ctl = TmuxController::new(None);
+        let _ = ctl.feed_wire_bytes(b"\x1bP1000p");
+
+        // Pre-layout output arrives before list-windows creates %5; on ok capture it must be
+        // superseded by capture-pane rather than duplicated ahead of scrollback.
+        let lay5 = with_checksum("80x24,0,0,5");
+        let list_reply = format!(
+            "%output %5 stale-pre\n%begin 1 1 0\n%end 1 1 0\n%begin 2 2 1\n%end 2 2 1\n%begin 3 3 1\n@1 1 {lay5} work\n%end 3 3 1\n"
+        );
+        let actions = ctl.feed_wire_bytes(list_reply.as_bytes());
+        let mut pane5 = actions
+            .into_iter()
+            .find_map(|a| match a {
+                TmuxUiAction::WindowSynced {
+                    mut added_panes, ..
+                } => added_panes.pop(),
+                _ => None,
+            })
+            .expect("pane %5");
+
+        // Live %output arrives WHILE capture-pane is still in flight -> must buffer, NOT deliver yet.
+        let _ = ctl.feed_wire_bytes(b"%output %5 LIVE_AFTER_CAPTURE\n");
+        assert_eq!(
+            pane5.connected.events.try_recv(),
+            None,
+            "live %output must wait for in-flight capture-pane so screen order is preserved"
+        );
+
+        // Send a > 300 KiB capture-pane response (exceeding PANE_CHANNEL_MAX_BYTES = 256 KiB).
+        let mut cap = String::from("%begin 4 4 1\n");
+        for i in 0..3500 {
+            cap.push_str(&format!("line-{i:04}-"));
+            cap.push_str(&"a".repeat(90));
+            cap.push('\n');
+        }
+        cap.push_str("BOTTOM_PROMPT$\n%end 4 4 1\n");
+        let _ = ctl.feed_wire_bytes(cap.as_bytes());
+
+        // Drain all chunks from pane5 and verify:
+        // 1. Captured bytes fit inside PANE_CHANNEL_MAX_BYTES without silent 100% drop.
+        // 2. Trailing live screen ("BOTTOM_PROMPT$") is preserved, NOT truncated away.
+        // 3. Stale pre-layout bytes were discarded on successful capture.
+        // 4. Live output ("LIVE_AFTER_CAPTURE") appears strictly AFTER "BOTTOM_PROMPT$".
+        let mut received = Vec::new();
+        while let Some(SessionEvent::Output(b)) = pane5.connected.events.try_recv() {
+            received.extend_from_slice(&b);
+        }
+        let text = String::from_utf8_lossy(&received);
+        assert!(
+            !text.is_empty(),
+            "oversized capture-pane must never drop 100%"
+        );
+        assert!(
+            received.len() <= PANE_CHANNEL_MAX_BYTES,
+            "capture + tail must stay within channel byte budget"
+        );
+        assert!(
+            !text.contains("stale-pre"),
+            "pre-layout bytes must be discarded when capture-pane succeeds"
+        );
+        let prompt_pos = text
+            .find("BOTTOM_PROMPT$")
+            .expect("trailing live screen must be preserved");
+        let live_pos = text
+            .find("LIVE_AFTER_CAPTURE")
+            .expect("live %output arriving during capture RTT must be delivered");
+        assert!(
+            live_pos > prompt_pos,
+            "live %output must flush strictly AFTER captured scrollback"
+        );
+    }
+
+    #[test]
+    fn failed_capture_pane_falls_back_to_pre_layout_and_live_tail() {
+        let mut ctl = TmuxController::new(None);
+        let _ = ctl.feed_wire_bytes(b"\x1bP1000p");
+        let lay5 = with_checksum("80x24,0,0,5");
+        let list_reply = format!(
+            "%output %5 pre-buf\n%begin 1 1 0\n%end 1 1 0\n%begin 2 2 1\n%end 2 2 1\n%begin 3 3 1\n@1 1 {lay5} work\n%end 3 3 1\n"
+        );
+        let actions = ctl.feed_wire_bytes(list_reply.as_bytes());
+        let mut pane5 = actions
+            .into_iter()
+            .find_map(|a| match a {
+                TmuxUiAction::WindowSynced {
+                    mut added_panes, ..
+                } => added_panes.pop(),
+                _ => None,
+            })
+            .expect("pane %5");
+
+        let _ = ctl.feed_wire_bytes(b"%output %5 -live-tail\n");
+        let _ = ctl.feed_wire_bytes(b"%begin 4 4 1\ncapture failed\n%error 4 4 1\n");
+
+        let mut received = Vec::new();
+        while let Some(SessionEvent::Output(b)) = pane5.connected.events.try_recv() {
+            received.extend_from_slice(&b);
+        }
+        assert_eq!(received, b"pre-buf-live-tail");
+
+        // Subsequent live output flows directly again (hydrating_tails entry was removed).
+        let _ = ctl.feed_wire_bytes(b"%output %5 -next\n");
+        assert_eq!(
+            pane5.connected.events.try_recv(),
+            Some(SessionEvent::Output(Bytes::from_static(b"-next")))
+        );
+    }
+
+    #[test]
+    fn flow_control_retries_continue_after_too_many_inflight_commands() {
+        let mut ctl = TmuxController::new(None);
+        let lay1 = with_checksum("80x24,0,0,1");
+        let init = format!("\x1bP1000p%layout-change @1 {lay1} {lay1} *\n");
+        let _ = ctl.feed_wire_bytes(init.as_bytes());
+
+        // Fill the client's 256 in-flight command queue completely (2 commands already queued on attach).
+        for _ in 0..260 {
+            let _ = ctl.client.send_keys(TmuxPaneId(1), b"a");
+        }
+        let _ = ctl.client.take_outbound();
+        assert_eq!(
+            ctl.client.continue_pane(TmuxPaneId(1)),
+            Err(TmuxError::TooManyInflightCommands { limit: 256 })
+        );
+
+        // Server sends %pause %1 while in-flight queue is full -> must queue retry, NOT mark continue_sent!
+        let actions = ctl.feed_wire_bytes(b"%pause %1\n");
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, TmuxUiAction::Outbound(_))),
+            "cannot emit continue while in-flight queue is full"
+        );
+        assert!(!ctl.continue_sent.contains(&TmuxPaneId(1)));
+        assert!(ctl.retry_continue.contains(&TmuxPaneId(1)));
+
+        // One CommandResponse frees an in-flight slot -> retry_continue flushes `refresh-client -A %1:continue`.
+        let actions = ctl.feed_wire_bytes(b"%begin 1 1 0\n%end 1 1 0\n%begin 2 2 1\n%end 2 2 1\n");
+        let outbound = actions
+            .into_iter()
+            .find_map(|a| match a {
+                TmuxUiAction::Outbound(b) => Some(String::from_utf8_lossy(&b).into_owned()),
+                _ => None,
+            })
+            .expect("continue must flush once an in-flight command completes");
+        assert_eq!(outbound, "refresh-client -A %1:continue\n");
+        assert!(ctl.continue_sent.contains(&TmuxPaneId(1)));
+        assert!(!ctl.retry_continue.contains(&TmuxPaneId(1)));
+    }
+
+    #[test]
+    fn clamped_layout_echo_does_not_oscillate_and_staggered_multi_window_resizes_keep_deadline() {
+        let mut ctl = TmuxController::new(None);
+        let t0 = Instant::now();
+        let lay1 = with_checksum("80x24,0,0,1");
+        let lay2 = with_checksum("80x24,0,0,2");
+        let init = format!(
+            "\x1bP1000p%layout-change @1 {lay1} {lay1} *\n%layout-change @2 {lay2} {lay2} -\n"
+        );
+        let _ = ctl.feed_wire_bytes(init.as_bytes());
+
+        // User resizes @1 to 120x40 at t0, and @2 to 100x30 at t0 + 80ms.
+        assert!(ctl.request_resize(TmuxWindowId(1), 120, 40, t0));
+        assert!(ctl.request_resize(TmuxWindowId(2), 100, 30, t0 + Duration::from_millis(80)));
+
+        // At t0 + 150ms, @1 flushes while @2's deadline remains pending in `next_resize_deadline`.
+        let out1 = ctl.flush_due_resizes(t0 + RESIZE_DEBOUNCE);
+        assert_eq!(
+            String::from_utf8_lossy(&out1),
+            "refresh-client -C @1:120x40\n"
+        );
+        assert_eq!(
+            ctl.next_resize_deadline(),
+            Some(t0 + Duration::from_millis(80) + RESIZE_DEBOUNCE),
+            "later window's deadline must stay scheduled for timer re-arming"
+        );
+
+        // Server clamps @1 to 80x40 (e.g. smaller co-attached client) and echoes %layout-change.
+        let clamped = with_checksum("80x40,0,0,1");
+        let _ =
+            ctl.feed_wire_bytes(format!("%layout-change @1 {clamped} {clamped} *\n").as_bytes());
+        // Next layout pass still sees our viewport is 120x40 -> must NOT re-send 120x40!
+        assert!(
+            !ctl.request_resize(TmuxWindowId(1), 120, 40, t0 + Duration::from_millis(200)),
+            "clamped server echo must not overwrite last_sent_size and cause resize oscillation"
+        );
+
+        // At t0 + 230ms, @2 flushes cleanly and no deadline remains.
+        let out2 = ctl.flush_due_resizes(t0 + Duration::from_millis(230));
+        assert_eq!(
+            String::from_utf8_lossy(&out2),
+            "refresh-client -C @2:100x30\n"
+        );
+        assert_eq!(ctl.next_resize_deadline(), None);
+    }
+
+    #[test]
+    fn session_changed_switch_tears_down_old_windows_and_lists_new_session() {
+        let mut ctl = TmuxController::new(None);
+        let lay1 = with_checksum("80x24,0,0,1");
+        let init =
+            format!("\x1bP1000p%session-changed $0 alpha\n%layout-change @1 {lay1} {lay1} *\n");
+        let _ = ctl.feed_wire_bytes(init.as_bytes());
+        assert_eq!(ctl.all_virtual_tab_ids().len(), 1);
+
+        // Switching to session $1 tears down @1 cleanly and sends list-windows for $1.
+        let actions = ctl.feed_wire_bytes(b"%session-changed $1 beta\n");
+        let mut torn_count = 0;
+        let mut listed = false;
+        for a in actions {
+            match a {
+                TmuxUiAction::SessionChanged { torn_down } => torn_count = torn_down.len(),
+                TmuxUiAction::Outbound(b)
+                    if String::from_utf8_lossy(&b).contains("list-windows -F") =>
+                {
+                    listed = true;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(torn_count, 1, "old session windows must be torn down");
+        assert!(listed, "session switch must re-query list-windows");
+        assert!(ctl.all_virtual_tab_ids().is_empty());
+        assert!(ctl.is_active(), "session switch keeps control mode active");
+    }
+
+    #[test]
+    fn cross_window_pane_move_allocates_unique_local_pane_and_cleans_old_window() {
+        let mut ctl = TmuxController::new(None);
+        let lay1 = with_checksum("160x24,0,0{80x24,0,0,1,79x24,81,0,2}");
+        let lay2 = with_checksum("80x24,0,0,3");
+        let init = format!(
+            "\x1bP1000p%layout-change @1 {lay1} {lay1} *\n%layout-change @2 {lay2} {lay2} -\n"
+        );
+        let _ = ctl.feed_wire_bytes(init.as_bytes());
+        let old_p2 = ctl.pane_to_local[&TmuxPaneId(2)];
+
+        // `%2` moves from `@1` into `@2` (`join-pane`) and `@2`'s layout-change arrives BEFORE `@1`'s.
+        let lay2_moved = with_checksum("160x24,0,0{80x24,0,0,3,79x24,81,0,2}");
+        let actions2 = ctl
+            .feed_wire_bytes(format!("%layout-change @2 {lay2_moved} {lay2_moved} -\n").as_bytes());
+        let mut new_p2 = None;
+        for a in actions2 {
+            if let TmuxUiAction::WindowSynced {
+                layout,
+                added_panes,
+                ..
+            } = a
+            {
+                assert!(layout.check().is_ok());
+                assert!(
+                    !layout.leaves().contains(&old_p2),
+                    "must not duplicate old PaneId"
+                );
+                new_p2 = added_panes.first().map(|p| p.pane_id);
+            }
+        }
+        let new_p2 = new_p2.expect("moved pane must allocate a fresh local PaneId");
+        assert_ne!(new_p2, old_p2);
+
+        // Now `@1`'s layout-change arrives without `%2` -> `@1` removes `old_p2` cleanly.
+        let lay1_after = with_checksum("80x24,0,0,1");
+        let actions1 = ctl
+            .feed_wire_bytes(format!("%layout-change @1 {lay1_after} {lay1_after} *\n").as_bytes());
+        let removed = actions1
+            .into_iter()
+            .find_map(|a| match a {
+                TmuxUiAction::WindowSynced { removed_panes, .. } => Some(removed_panes),
+                _ => None,
+            })
+            .expect("window @1 synced");
+        assert_eq!(removed, vec![old_p2]);
     }
 }
