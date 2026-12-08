@@ -320,8 +320,8 @@ fn file_manager_command(dir: &Path) -> std::process::Command {
     #[cfg(not(target_os = "macos"))]
     let prog = "xdg-open";
     let arg = guard_dash_arg(dir);
-    let mut cmd = std::process::Command::new(prog);
-    cmd.arg(&arg).env_remove(crate::spec::AI_API_KEY_ENV);
+    let mut cmd = crate::platform::child_command(prog);
+    cmd.arg(&arg);
     cmd
 }
 
@@ -336,7 +336,7 @@ fn editor_command(path: &Path) -> std::process::Command {
     let arg = guard_dash_arg(path);
     #[cfg(target_os = "macos")]
     let mut cmd = {
-        let mut c = std::process::Command::new("open");
+        let mut c = crate::platform::child_command("open");
         c.arg("-t");
         c
     };
@@ -347,14 +347,14 @@ fn editor_command(path: &Path) -> std::process::Command {
         if let Some((prog, args)) =
             super::linux_editor_command(visual.as_deref(), editor.as_deref())
         {
-            let mut c = std::process::Command::new(prog);
+            let mut c = crate::platform::child_command(prog);
             c.args(args);
             c
         } else {
-            std::process::Command::new("xdg-open")
+            crate::platform::child_command("xdg-open")
         }
     };
-    cmd.arg(&arg).env_remove(crate::spec::AI_API_KEY_ENV);
+    cmd.arg(&arg);
     cmd
 }
 
@@ -894,7 +894,7 @@ mod tests {
 
 #[cfg(feature = "ssh")]
 pub(super) fn shell_command(line: &str) -> Result<tokio::process::Command, String> {
-    let mut c = tokio::process::Command::new("sh");
+    let mut c = tokio::process::Command::from(crate::platform::child_command("sh"));
     c.arg("-c").arg(line);
     // Its own process group, so the whole tree can be signalled (see `ChildGuard`). There is no
     // controlling terminal to fight over in a GUI program; a proxy that prompts on /dev/tty
