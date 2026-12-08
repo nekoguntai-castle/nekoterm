@@ -762,6 +762,7 @@ impl LocalView {
             }
             // The server side's commands (and local write commands when disabled at Drives).
             A::TogglePinCurrent
+            | A::TogglePreview
             | A::Upload
             | A::UploadFolder
             | A::Download

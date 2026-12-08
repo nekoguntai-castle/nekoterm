@@ -2476,7 +2476,34 @@ impl Root {
             }
             bar = bar.child(pin_btn);
         }
-        let compare_avail_w = if pin_shown { panel_w - 25.0 } else { panel_w };
+        let preview_shown = crate::files::preview::show_docked_preview_button(remote, panel_w);
+        if preview_shown {
+            let preview_tip = if s.preview_will_close {
+                "Close Quick Preview (Space)"
+            } else if s.preview_open {
+                "Preview selected file (Space)"
+            } else {
+                "Quick Preview (Space)"
+            };
+            let mut preview_btn = self.bar_button(
+                "files-bar-preview",
+                icons::PREVIEW,
+                preview_tip,
+                s.preview,
+                BarAction::TogglePreview,
+                side,
+                cx,
+            );
+            if s.preview_open {
+                preview_btn = preview_btn
+                    .bg(hsla(p.selected))
+                    .border_1()
+                    .border_color(hsla(p.accent));
+            }
+            bar = bar.child(preview_btn);
+        }
+        let compare_avail_w =
+            panel_w - if pin_shown { 25.0 } else { 0.0 } - if preview_shown { 25.0 } else { 0.0 };
         bar.child(self.bar_button(
             "files-bar-upload",
             icons::UPLOAD,
@@ -2548,6 +2575,20 @@ impl Root {
         let s = self.bar_state(side, cx);
         let mut items = Vec::new();
         if side == Which::Remote {
+            items.push(
+                MenuItem::new(
+                    "bar-preview",
+                    if s.preview_will_close {
+                        "\u{2713} Close Quick Preview"
+                    } else if s.preview_open {
+                        "Preview selected file"
+                    } else {
+                        "Quick Preview"
+                    },
+                )
+                .shortcut("Space")
+                .enabled(s.preview),
+            );
             items.push(MenuItem::new("bar-upload-folder", "Upload folder...").enabled(s.upload));
             let pin_label = if s.pin_private {
                 "Pinned folders disabled (Private)"
@@ -2705,6 +2746,7 @@ impl Root {
             return;
         }
         let a = match id {
+            "bar-preview" => BarAction::TogglePreview,
             "bar-upload-folder" => BarAction::UploadFolder,
             "bar-pin" => BarAction::TogglePinCurrent,
             "bar-rename" => BarAction::Rename,

@@ -284,6 +284,18 @@ pub enum Progress {
     },
     /// Something local the user should know (an ignored known_hosts line, ...).
     Warning(String),
+    /// A FIDO2 hardware security key requires physical user presence (touch/tap).
+    /// `comment` is untrusted text from the SSH agent, sanitised via [`Untrusted::line`].
+    SecurityKeyTouch {
+        hop: Hop,
+        key_type: String,
+        fingerprint: String,
+        comment: Untrusted,
+    },
+    /// The security key touch wait has finished (signed, refused, timed out, or cancelled).
+    SecurityKeyDone {
+        hop: Hop,
+    },
     Connected,
 }
 

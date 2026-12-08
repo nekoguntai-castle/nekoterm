@@ -240,6 +240,8 @@ impl Prompter for Script {
                 self.warnings.lock().unwrap().push(w.clone());
                 format!("warning {w}")
             }
+            Progress::SecurityKeyTouch { key_type, .. } => format!("sk-touch {key_type}"),
+            Progress::SecurityKeyDone { .. } => "sk-done".into(),
             Progress::Connected => "connected".into(),
         };
         self.stages.lock().unwrap().push(s);

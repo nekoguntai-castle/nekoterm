@@ -272,17 +272,9 @@ pub fn check_dimensions(w: u32, h: u32) -> Result<(), String> {
 
 /// Size the picture is kept at: scaled down so the longest side is at most `max_side`
 /// (clamped to `[MIN_TEXTURE_SIDE, TEXTURE_SIDE]`).
+#[cfg(test)]
 pub fn texture_size_for(w: u32, h: u32, max_side: u32) -> (u32, u32) {
-    let cap = max_side.clamp(MIN_TEXTURE_SIDE, TEXTURE_SIDE);
-    let longest = w.max(h);
-    if longest <= cap {
-        return (w, h);
-    }
-    let s = f64::from(cap) / f64::from(longest);
-    (
-        ((f64::from(w) * s).round() as u32).max(1),
-        ((f64::from(h) * s).round() as u32).max(1),
-    )
+    scale_to_cap(w, h, max_side.clamp(MIN_TEXTURE_SIDE, TEXTURE_SIDE))
 }
 
 /// Size the picture is kept at: scaled down so the longest side is at most [`TEXTURE_SIDE`].
@@ -296,20 +288,28 @@ fn format_ok(f: image::ImageFormat) -> bool {
     matches!(f, F::Png | F::Jpeg | F::WebP | F::Gif | F::Bmp)
 }
 
-fn header_limits() -> image::Limits {
+fn header_limits_for(max_alloc: u64) -> image::Limits {
     let mut limits = image::Limits::default();
     limits.max_image_width = None;
     limits.max_image_height = None;
-    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    limits.max_alloc = Some(max_alloc);
+    limits
+}
+
+fn header_limits() -> image::Limits {
+    header_limits_for(MAX_DECODE_BYTES)
+}
+
+fn decode_limits_for(max_alloc: u64) -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
+    limits.max_alloc = Some(max_alloc);
     limits
 }
 
 fn decode_limits() -> image::Limits {
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_SIDE);
-    limits.max_image_height = Some(MAX_SIDE);
-    limits.max_alloc = Some(MAX_DECODE_BYTES);
-    limits
+    decode_limits_for(MAX_DECODE_BYTES)
 }
 
 /// Open `path` once and validate size, magic-byte format, and header dimensions without
@@ -380,6 +380,87 @@ pub fn check_file(path: &Path) -> Result<(u32, u32), String> {
 // Decoding
 // ---------------------------------------------------------------------------
 
+/// A decoded raster image converted to BGRA for GPUI rendering.
+pub(crate) struct DecodedImage {
+    pub image: Arc<RenderImage>,
+    /// Source dimensions reported by the decoded frame before any downscale.
+    pub source_size: (u32, u32),
+    /// Dimensions kept in memory after optional downscale.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub size: (u32, u32),
+    /// Whether the source picture exceeded `max_side` and had to be downscaled.
+    pub downscaled: bool,
+}
+
+fn scale_to_cap(w: u32, h: u32, cap: u32) -> (u32, u32) {
+    let longest = w.max(h);
+    if longest <= cap {
+        return (w, h);
+    }
+    let s = f64::from(cap) / f64::from(longest);
+    (
+        ((f64::from(w) * s).round() as u32).max(1),
+        ((f64::from(h) * s).round() as u32).max(1),
+    )
+}
+
+fn decode_with_reader<R: std::io::BufRead + std::io::Seek>(
+    reader: R,
+    format: image::ImageFormat,
+    cap: u32,
+    limits: image::Limits,
+) -> Result<DecodedImage, String> {
+    let mut decoder = image::ImageReader::with_format(reader, format);
+    decoder.limits(limits);
+    let img = decoder
+        .decode()
+        .map_err(|_| "The picture is damaged, too large or not supported.".to_string())?;
+    let mut rgba = img.into_rgba8();
+    let (ow, oh) = (rgba.width(), rgba.height());
+    let (tw, th) = scale_to_cap(ow, oh, cap);
+    let downscaled = (tw, th) != (ow, oh);
+    if downscaled {
+        rgba = image::imageops::resize(&rgba, tw, th, image::imageops::FilterType::Triangle);
+    }
+    for px in rgba.pixels_mut() {
+        px.0.swap(0, 2);
+    }
+    let frame = image::Frame::new(rgba);
+    Ok(DecodedImage {
+        image: Arc::new(RenderImage::new(vec![frame])),
+        source_size: (ow, oh),
+        size: (tw, th),
+        downscaled,
+    })
+}
+
+/// Validate magic bytes and header dimensions, decode within `max_alloc`, downscale to fit
+/// `max_side` (clamped to `[1, TEXTURE_SIDE]`), and convert to BGRA for GPUI. Runs off the UI
+/// thread; an animated GIF decodes its first frame.
+pub(crate) fn decode_bytes(
+    bytes: &[u8],
+    max_side: u32,
+    max_alloc: u64,
+) -> Result<DecodedImage, String> {
+    let format = match image::guess_format(bytes) {
+        Ok(f) if format_ok(f) => f,
+        _ => return Err("That is not a PNG, JPEG, WebP, GIF or BMP picture.".into()),
+    };
+    let mut header = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    header.limits(header_limits_for(max_alloc));
+    let (w, h) = header
+        .into_dimensions()
+        .map_err(|_| "The picture is damaged or not supported.".to_string())?;
+    check_dimensions(w, h)?;
+    let cap = max_side.clamp(1, TEXTURE_SIDE);
+    decode_with_reader(
+        std::io::Cursor::new(bytes),
+        format,
+        cap,
+        decode_limits_for(max_alloc),
+    )
+}
+
 pub struct Loaded {
     pub image: Arc<RenderImage>,
     /// The size kept in memory (after scaling down).
@@ -395,30 +476,15 @@ pub struct Loaded {
 /// Runs off the main thread; a GIF shows its first frame.
 pub fn load(path: &Path, max_side: Option<u32>) -> Result<Loaded, String> {
     let (file, format, _) = open_checked(path)?;
-    let mut reader = image::ImageReader::with_format(std::io::BufReader::new(file), format);
-    reader.limits(decode_limits());
-    let img = reader
-        .decode()
-        .map_err(|_| "The picture is damaged, too large or not supported.".to_string())?;
-    let mut rgba = img.into_rgba8();
     let cap = max_side
         .unwrap_or(TEXTURE_SIDE)
         .clamp(MIN_TEXTURE_SIDE, TEXTURE_SIDE);
-    let (ow, oh) = (rgba.width(), rgba.height());
-    let (tw, th) = texture_size_for(ow, oh, cap);
-    let downscaled = (tw, th) != (ow, oh);
-    if downscaled {
-        rgba = image::imageops::resize(&rgba, tw, th, image::imageops::FilterType::Triangle);
-    }
-    for px in rgba.pixels_mut() {
-        px.0.swap(0, 2);
-    }
-    let frame = image::Frame::new(rgba);
+    let decoded = decode_with_reader(std::io::BufReader::new(file), format, cap, decode_limits())?;
     Ok(Loaded {
-        image: Arc::new(RenderImage::new(vec![frame])),
-        size: (tw, th),
+        image: decoded.image,
+        size: decoded.size,
         max_side: cap,
-        downscaled,
+        downscaled: decoded.downscaled,
     })
 }
 
@@ -1607,5 +1673,34 @@ mod tests {
         );
         assert!(stored);
         assert!(matches!(c.lookup_for(&q, 3840), Lookup::Ready));
+    }
+
+    #[test]
+    fn decode_bytes_decodes_png_downscales_and_refuses_non_raster() {
+        let mut png = Vec::new();
+        let img = image::RgbaImage::from_pixel(16, 8, image::Rgba([255, 0, 0, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+
+        let decoded = decode_bytes(&png, 1920, 16 * 1024 * 1024).unwrap();
+        assert_eq!(decoded.source_size, (16, 8));
+        assert_eq!(decoded.size, (16, 8));
+        assert!(!decoded.downscaled);
+
+        let scaled = decode_bytes(&png, 8, 16 * 1024 * 1024).unwrap();
+        assert_eq!(scaled.source_size, (16, 8));
+        assert_eq!(scaled.size, (8, 4));
+        assert!(scaled.downscaled);
+
+        assert!(
+            decode_bytes(
+                b"<svg xmlns='http://www.w3.org/2000/svg'/>",
+                1920,
+                16 * 1024 * 1024
+            )
+            .is_err()
+        );
+        assert!(decode_bytes(b"not an image", 1920, 16 * 1024 * 1024).is_err());
     }
 }
