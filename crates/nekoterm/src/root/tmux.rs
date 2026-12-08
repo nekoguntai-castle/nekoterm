@@ -103,7 +103,7 @@ pub(super) enum OpenTmuxPlan {
 /// Everything [`open_tmux_plan`] decides from.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct OpenTmuxFacts {
-    /// A virtual tmux pane or tab, a gateway, or an active controller.
+    /// A virtual tmux pane or tab, a tab that hosts a gateway, or an active controller.
     pub is_tmux: bool,
     /// A local or SSH terminal (with the tmux gate).
     pub supports_tmux: bool,
@@ -224,11 +224,18 @@ pub(super) fn inherited_layers_for_virtual(
 impl Root {
     /// What the entry would do for `pane` right now.
     fn tmux_entry_plan(&self, pane: PaneId, cx: &gpui::App) -> OpenTmuxPlan {
+        // A window's tab, or a tab where a gateway (in any phase) runs in another pane: a second
+        // gateway there would show its windows as plain tabs.
         let in_tmux_tab = self
             .ws
             .tab_index_of(pane)
             .and_then(|i| self.ws.tabs.get(i))
-            .is_some_and(|t| self.is_tmux_tab(t.id));
+            .is_some_and(|t| {
+                self.is_tmux_tab(t.id)
+                    || t.all_panes()
+                        .iter()
+                        .any(|p| self.tmux_gateways.contains_key(p))
+            });
         let terminal = self.ws.pane(pane).and_then(|p| p.view.terminal(cx));
         let control = terminal.as_ref().and_then(|t| t.read(cx).tmux_control());
         let is_tmux = self.is_tmux_pane(pane)

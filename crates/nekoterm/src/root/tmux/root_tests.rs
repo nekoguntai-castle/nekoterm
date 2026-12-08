@@ -1002,3 +1002,38 @@ fn moving_a_plain_tab_to_another_window_shows_its_main_row_neighbour(cx: &mut Te
         );
     });
 }
+
+#[gpui::test]
+fn a_tab_that_hosts_a_gateway_never_offers_to_open_another_session(cx: &mut TestAppContext) {
+    let (root, cx) = test_root(cx);
+    root.update_in(cx, |r, window, cx| {
+        let (plain, _) = add_plain_tab(r, "plain", window, cx);
+        assert_ne!(
+            r.tmux_entry_plan(plain, cx),
+            OpenTmuxPlan::AlreadyTmux,
+            "a tab without tmux is not refused for that"
+        );
+        let g = add_gateway_tab(r, "g", window, cx);
+        // A plain shell split next to the gateway pane, shown (the tab's active pane).
+        let shell = add_gateway_at(
+            r,
+            "shell",
+            Placement::Split {
+                target: g.id,
+                axis: Axis::Vertical,
+            },
+            window,
+            cx,
+        );
+        assert_eq!(shell.tab_id, g.tab_id);
+        assert_ne!(r.tmux_entry_plan(shell.id, cx), OpenTmuxPlan::AlreadyTmux);
+        // The offer to attach is on the gateway pane: any phase of the gateway counts.
+        r.on_tmux_adapter_msg(g.id, TmuxAdapterMsg::Offer, window, cx);
+        assert_eq!(r.tmux_entry_plan(shell.id, cx), OpenTmuxPlan::AlreadyTmux);
+        attach(r, &g, window, cx);
+        assert_eq!(r.tmux_entry_plan(shell.id, cx), OpenTmuxPlan::AlreadyTmux);
+        let idx = r.ws.tab_index_by_id(g.tab_id).expect("tab");
+        assert!(!r.tab_offers_tmux_entry(idx, cx));
+        assert!(!r.pane_offers_tmux_entry(shell.id, cx));
+    });
+}
