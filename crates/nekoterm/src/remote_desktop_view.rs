@@ -1906,18 +1906,6 @@ impl RemoteDesktopView {
         cx.notify();
     }
 
-    fn auto_resize_on(&self) -> bool {
-        self.toggles.auto_resize
-    }
-
-    fn view_only_on(&self) -> bool {
-        self.toggles.view_only
-    }
-
-    fn scale_fit_on(&self) -> bool {
-        self.toggles.scale_to_fit
-    }
-
     fn auto_resize_chip_enabled(&self) -> bool {
         self.is_connected() && self.resize.is_supported() && !self.toggles.view_only
     }
@@ -4210,7 +4198,11 @@ mod gpui_tests {
                 v.toggle_auto_resize(cx);
                 v.set_view_only(true, cx);
                 v.toggle_scale(cx);
-                let shown = (v.auto_resize_on(), v.view_only_on(), v.scale_fit_on());
+                let shown = (
+                    v.toggles.auto_resize,
+                    v.toggles.view_only,
+                    v.toggles.scale_to_fit,
+                );
                 assert_eq!(shown, (false, true, false));
 
                 // Reconnect through the bookmark: a fresh plan with the bookmark's values.
@@ -4222,7 +4214,11 @@ mod gpui_tests {
                     cx,
                 );
                 assert_eq!(
-                    (v.auto_resize_on(), v.view_only_on(), v.scale_fit_on()),
+                    (
+                        v.toggles.auto_resize,
+                        v.toggles.view_only,
+                        v.toggles.scale_to_fit
+                    ),
                     shown,
                     "bookmark reconnect"
                 );
@@ -4231,7 +4227,11 @@ mod gpui_tests {
                 v.phase = Phase::Down(Reason::Refused);
                 v.restart_same(window, cx);
                 assert_eq!(
-                    (v.auto_resize_on(), v.view_only_on(), v.scale_fit_on()),
+                    (
+                        v.toggles.auto_resize,
+                        v.toggles.view_only,
+                        v.toggles.scale_to_fit
+                    ),
                     shown,
                     "same-plan reconnect"
                 );
@@ -4251,7 +4251,11 @@ mod gpui_tests {
                 ));
                 v.submit_edit(window, cx);
                 assert_eq!(
-                    (v.auto_resize_on(), v.view_only_on(), v.scale_fit_on()),
+                    (
+                        v.toggles.auto_resize,
+                        v.toggles.view_only,
+                        v.toggles.scale_to_fit
+                    ),
                     shown,
                     "edit and retry"
                 );
@@ -4268,7 +4272,7 @@ mod gpui_tests {
         cx.update_window(win, |_, window, cx| {
             view.update(cx, |v, cx| {
                 v.toggle_auto_resize(cx);
-                assert!(!v.auto_resize_on());
+                assert!(!v.toggles.auto_resize);
                 v.phase = Phase::Down(Reason::Refused);
                 v.restart_same(window, cx);
                 let mut rx = connect_loopback(v, (800, 600));
@@ -4277,7 +4281,7 @@ mod gpui_tests {
                 assert!(v.auto_resize_chip_enabled(), "chip usable after reconnect");
                 assert!(resize_requests(&mut rx).is_empty());
                 v.toggle_auto_resize(cx);
-                assert!(v.auto_resize_on());
+                assert!(v.toggles.auto_resize);
                 drop(rx);
             });
         })
