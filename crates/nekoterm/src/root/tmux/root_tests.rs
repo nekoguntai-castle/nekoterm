@@ -980,3 +980,25 @@ fn a_window_made_by_another_client_takes_the_view_only_inside_its_own_session(
         assert_eq!(active_id(r), s1.windows[3].tab_id);
     });
 }
+
+#[gpui::test]
+fn moving_a_plain_tab_to_another_window_shows_its_main_row_neighbour(cx: &mut TestAppContext) {
+    let (root, cx) = test_root(cx);
+    root.update_in(cx, |r, window, cx| {
+        // Workspace [G, w1, A, w2, B], A shown.
+        let g = add_gateway_tab(r, "g", window, cx);
+        attach(r, &g, window, cx);
+        let (_, a) = add_plain_tab(r, "a", window, cx);
+        add_tmux_window(r, &g, 2, window, cx);
+        let (_, b) = add_plain_tab(r, "b", window, cx);
+        let a_idx = r.ws.tab_index_by_id(a).expect("a");
+        r.select(a_idx, window, cx);
+        let moved = r.detach_tab_for_transfer(a, window, cx);
+        assert!(moved.is_some(), "the tab was taken out of this window");
+        assert_eq!(
+            active_id(r),
+            b,
+            "the main-row neighbour, not a hidden window"
+        );
+    });
+}

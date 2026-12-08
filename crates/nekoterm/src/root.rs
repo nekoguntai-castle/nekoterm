@@ -6953,6 +6953,12 @@ impl Root {
         self.detach_tmux_gateways_in_tab(tab_id, window, cx);
         let old_idx = self.ws.tab_index_by_id(tab_id)?;
         let old_active = self.ws.active;
+        // The tab to show when this one is shown now and leaves: its neighbour in the main row (or
+        // in its session's second row), so a hidden window tab is never picked by its place among
+        // the workspace's tabs. Closing a tab chooses the same way.
+        let successor = (old_idx == old_active)
+            .then(|| self.tmux_successor_after_close(&[tab_id]))
+            .flatten();
         let mut detached = self.ws.take_tab(old_idx)?;
         self.sync_share_roster(cx);
         let moved_ids: Vec<PaneId> = detached.tab.all_panes();
@@ -7022,7 +7028,10 @@ impl Root {
                 self.note_preview_dropped(cx);
                 self.refresh_palette(window, cx);
             }
-            self.select(self.ws.active, window, cx);
+            let to = successor
+                .and_then(|id| self.ws.tab_index_by_id(id))
+                .unwrap_or(self.ws.active);
+            self.select(to, window, cx);
             self.schedule_session_save(cx);
         } else {
             self.prune_orphaned_pending_drop_uploads(cx);
