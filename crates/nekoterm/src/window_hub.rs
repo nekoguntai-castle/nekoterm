@@ -1332,10 +1332,11 @@ fn on_store_opened_with_temp(r: Result<Opened, OpenFailure>, temporary: bool, cx
 }
 
 /// Reload settings, themes, and profiles once off-thread, then apply to `AppRuntime` and every
-/// live window.
-pub fn reload_all(full: bool, profile_change: Option<ProfileChange>, cx: &mut App) {
+/// live window. Returns the reload's generation (`None` without a store): a reload with this
+/// generation or a later one is read after this call.
+pub fn reload_all(full: bool, profile_change: Option<ProfileChange>, cx: &mut App) -> Option<u64> {
     let Some(svc) = app::services(cx) else {
-        return;
+        return None;
     };
     let generation = cx.update_global::<AppRuntime, _>(|rt, _| {
         rt.read_gen += 1;
@@ -1373,6 +1374,7 @@ pub fn reload_all(full: bool, profile_change: Option<ProfileChange>, cx: &mut Ap
         });
     })
     .detach();
+    Some(generation)
 }
 
 fn apply_reloaded(

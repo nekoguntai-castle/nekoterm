@@ -2427,6 +2427,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         self.phase = Phase::Failed(f);
+        self.toolbar_store_gone();
         self.open_initial(window, cx);
         self.pump_external(window, cx);
         cx.notify();

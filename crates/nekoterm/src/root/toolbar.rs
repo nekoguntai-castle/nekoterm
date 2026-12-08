@@ -20,22 +20,109 @@ use nekoterm_store::toolbar::{
 };
 use std::collections::{HashMap, HashSet};
 
+/// A one-step toolbar edit (a right-click menu choice, the toggle). It is kept as the edit itself
+/// until its write starts, so it applies to what the writes before it really left, not to a
+/// guess made when it was asked (an editor Done before it may still be withdrawn or refused).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum ToolbarStep {
+    Toggle,
+    Hide,
+    LabelMode(ToolbarLabelMode),
+}
+
+impl ToolbarStep {
+    fn apply(self, c: &mut ToolbarConfig) {
+        match self {
+            ToolbarStep::Toggle => {
+                c.position = match c.position {
+                    ToolbarPosition::Hidden => ToolbarPosition::Top,
+                    ToolbarPosition::Top => ToolbarPosition::Hidden,
+                }
+            }
+            ToolbarStep::Hide => c.position = ToolbarPosition::Hidden,
+            ToolbarStep::LabelMode(m) => c.label_mode = m,
+        }
+    }
+}
+
+/// What a toolbar write asks for.
+#[derive(Clone)]
+enum ToolbarChange {
+    /// A one-step edit; its `opened` and `mine` are worked out when its write starts.
+    Step(ToolbarStep),
+    /// A change from `opened` to `mine` worked out by the asker (the customize editor's Done, or
+    /// the answer to its "changed elsewhere" question).
+    Edit {
+        opened: ToolbarConfig,
+        mine: ToolbarConfig,
+    },
+}
+
 /// One toolbar write waiting for its turn (see `Root::commit_toolbar`).
 #[derive(Clone)]
 pub(super) struct ToolbarCommit {
-    opened: ToolbarConfig,
-    mine: ToolbarConfig,
+    change: ToolbarChange,
     trust_records: Vec<String>,
     pick: Pick,
     /// The customize editor this is the Done of.
     editor: Option<gpui::EntityId>,
 }
 
+impl ToolbarCommit {
+    /// What this write makes of `base`.
+    fn mine_over(&self, base: &ToolbarConfig) -> ToolbarConfig {
+        match &self.change {
+            ToolbarChange::Step(step) => {
+                let mut c = base.clone();
+                step.apply(&mut c);
+                c
+            }
+            ToolbarChange::Edit { mine, .. } => mine.clone(),
+        }
+    }
+
+    /// Start this write over `base` (what the writes before it left).
+    fn start(self, base: &ToolbarConfig) -> ToolbarRun {
+        let (opened, mine) = match self.change {
+            ToolbarChange::Step(step) => {
+                let mut mine = base.clone();
+                step.apply(&mut mine);
+                (base.clone(), mine)
+            }
+            ToolbarChange::Edit { opened, mine } => (opened, mine),
+        };
+        ToolbarRun {
+            opened,
+            mine,
+            trust_records: self.trust_records,
+            pick: self.pick,
+            editor: self.editor,
+        }
+    }
+}
+
+/// A toolbar write that has started: what it changes from and to is fixed.
+#[derive(Clone)]
+pub(super) struct ToolbarRun {
+    opened: ToolbarConfig,
+    mine: ToolbarConfig,
+    trust_records: Vec<String>,
+    pick: Pick,
+    editor: Option<gpui::EntityId>,
+}
+
+/// What one toolbar write stored, read back inside the same settings transaction: the toolbar
+/// and the binding trust records together, so a button it trusted is shown with its trust.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct StoredToolbar {
+    config: ToolbarConfig,
+    trust_records: Vec<String>,
+}
+
 /// How a toolbar write ended (see `Root::commit_toolbar`).
 enum ToolbarSave {
-    /// Written: the toolbar stored by this write (the store's settings event brings it to every
-    /// window).
-    Saved(ToolbarConfig),
+    /// Written: what this write stored (the store's settings event brings it to every window).
+    Saved(StoredToolbar),
     /// Fields changed on both sides; nothing written.
     Ask(Vec<String>),
     /// The merged toolbar is not valid; nothing written. A customize editor stays open so it can
@@ -46,14 +133,14 @@ enum ToolbarSave {
     NoStore,
 }
 
-/// The toolbar this window last stored, until a settings reload that carries it (or anything
-/// newer) lands.
+/// A stored toolbar this window shows until the settings reload it asked for lands.
 #[derive(Clone, Debug, PartialEq)]
-struct StoredToolbar {
-    config: ToolbarConfig,
-    /// The settings read generation when the write was known committed: any reload numbered
-    /// above it was read after the commit.
-    after_gen: u64,
+struct AwaitingReload {
+    stored: StoredToolbar,
+    /// The generation of the settings reload requested right after the commit. A reload with
+    /// this generation or a later one was requested after the commit, so it was read after it;
+    /// one always comes, also for a write that changed nothing.
+    clear_at: u64,
 }
 
 /// This window's own toolbar writes: queued, running, and stored but not yet reloaded. It is the
@@ -63,43 +150,43 @@ struct StoredToolbar {
 pub(super) struct ToolbarWrites {
     /// The writes, one at a time in the order asked.
     queue: crate::edit_merge::Serial<ToolbarCommit>,
-    /// The `mine` of the write running now (`None` when the queue is idle).
+    /// The `mine` of the write running now (`None` when none runs).
     running: Option<ToolbarConfig>,
-    /// The latest toolbar one of these writes stored, until the reload carrying it lands.
-    stored: Option<StoredToolbar>,
+    /// The latest toolbar one of these writes stored, until the reload it asked for lands.
+    awaiting: Option<AwaitingReload>,
 }
 
 impl ToolbarWrites {
-    /// Ask for `job`; returns it when it may start now.
-    fn ask(&mut self, job: ToolbarCommit) -> Option<ToolbarCommit> {
-        let mine = job.mine.clone();
-        let start = self.queue.push(job);
-        if start.is_some() {
-            self.running = Some(mine);
-        }
-        start
+    /// Ask for `job`; returns it, started, when it may start now. `current` is the toolbar the
+    /// window's settings copy holds.
+    fn ask(&mut self, job: ToolbarCommit, current: &ToolbarConfig) -> Option<ToolbarRun> {
+        let start = self.queue.push(job)?;
+        Some(self.start(start, current))
     }
 
-    /// The running write ended; `saved` is what it stored, if it stored. `read_gen` is the
-    /// settings read generation now and `current` the toolbar this window's settings hold.
-    /// Returns the next write to start.
+    fn start(&mut self, job: ToolbarCommit, current: &ToolbarConfig) -> ToolbarRun {
+        // Nothing runs now: the writes before this one have ended, and what they stored is
+        // `awaiting` until its reload lands.
+        let base = self.awaiting.as_ref().map_or(current, |a| &a.stored.config);
+        let run = job.start(base);
+        self.running = Some(run.mine.clone());
+        run
+    }
+
+    /// The running write ended. `saved` is what it stored and the generation of the reload
+    /// requested after the commit (`None`: nothing stored, or no reload could be requested).
+    /// Returns the next write, started.
     fn finish(
         &mut self,
-        saved: Option<ToolbarConfig>,
-        read_gen: u64,
+        saved: Option<(StoredToolbar, u64)>,
         current: &ToolbarConfig,
-    ) -> Option<ToolbarCommit> {
-        if let Some(config) = saved {
-            self.stored = Some(StoredToolbar {
-                config,
-                after_gen: read_gen,
-            });
+    ) -> Option<ToolbarRun> {
+        if let Some((stored, clear_at)) = saved {
+            self.awaiting = Some(AwaitingReload { stored, clear_at });
         }
-        let next = self.queue.finish();
-        self.running = next.as_ref().map(|j| j.mine.clone());
-        // A write that changed nothing sends no settings event: the window may already hold it.
-        self.reload_landed(None, current);
-        next
+        self.running = None;
+        let next = self.queue.finish()?;
+        Some(self.start(next, current))
     }
 
     /// Drop the waiting writes that match `drop`.
@@ -107,39 +194,54 @@ impl ToolbarWrites {
         self.queue.forget_waiting(drop);
     }
 
-    /// A settings reload landed (`generation`, when it has one) and the window now holds
-    /// `current`. The stored toolbar is forgotten once the reload is known to carry it: read
-    /// after the commit, or holding the same toolbar. Returns whether it was forgotten.
-    fn reload_landed(&mut self, generation: Option<u64>, current: &ToolbarConfig) -> bool {
-        let carried = self
-            .stored
+    /// A settings reload with `generation` was applied in this window. Returns whether the
+    /// stored toolbar was forgotten (the reload, or a later one, carries it or something newer).
+    fn reload_landed(&mut self, generation: u64) -> bool {
+        let done = self
+            .awaiting
             .as_ref()
-            .is_some_and(|s| generation.is_some_and(|g| g > s.after_gen) || s.config == *current);
-        if carried {
-            self.stored = None;
+            .is_some_and(|a| generation >= a.clear_at);
+        if done {
+            self.awaiting = None;
         }
-        carried
+        done
     }
 
-    /// What a new one-step edit starts from: what the last queued or running write asks for,
-    /// else what was stored and has not reloaded yet. `None`: the window's settings are current.
-    fn base(&self) -> Option<&ToolbarConfig> {
+    /// The store is gone (the error screen): no reload will come, and the settings copy is all
+    /// there is.
+    fn store_gone(&mut self) {
+        self.awaiting = None;
+    }
+
+    /// What a new edit starts from: what the running write asks for, else what was stored and
+    /// has not reloaded yet, else `current` (the settings copy); then each waiting write over it.
+    fn base(&self, current: &ToolbarConfig) -> ToolbarConfig {
+        let start = self
+            .running
+            .as_ref()
+            .or(self.awaiting.as_ref().map(|a| &a.stored.config))
+            .unwrap_or(current);
         self.queue
-            .last_waiting()
-            .map(|j| &j.mine)
-            .or(self.running.as_ref())
-            .or(self.stored.as_ref().map(|s| &s.config))
+            .waiting()
+            .fold(start.clone(), |b, j| j.mine_over(&b))
     }
 
     /// The toolbar stored by this window and not yet reloaded: shown in place of the settings
     /// copy, which is behind the store until the reload lands. Never a value not yet stored.
     fn shown(&self) -> Option<&ToolbarConfig> {
-        self.stored.as_ref().map(|s| &s.config)
+        self.awaiting.as_ref().map(|a| &a.stored.config)
+    }
+
+    /// The trust records stored with `shown` (by the same transaction).
+    fn trust_records(&self) -> Option<&[String]> {
+        self.awaiting
+            .as_ref()
+            .map(|a| a.stored.trust_records.as_slice())
     }
 
     #[cfg(test)]
     fn is_idle(&self) -> bool {
-        self.running.is_none() && self.stored.is_none()
+        self.running.is_none() && self.awaiting.is_none() && self.queue.waiting().next().is_none()
     }
 }
 
@@ -191,18 +293,31 @@ impl Root {
     /// What a one-step edit or a customize editor starts from: what this window's own queued,
     /// running or not yet reloaded writes make the toolbar, else the settings copy.
     fn toolbar_edit_base(&self) -> ToolbarConfig {
-        match self.toolbar_writes.base() {
-            Some(c) => c.clone(),
-            None => self.toolbar_config(),
+        self.toolbar_writes.base(&self.toolbar_config())
+    }
+
+    /// The binding trust records that go with the toolbar shown: those stored by the same write
+    /// while it is shown ahead of its reload, else the settings copy's.
+    pub(super) fn toolbar_trust_records(&self) -> Vec<String> {
+        match self.toolbar_writes.trust_records() {
+            Some(r) => r.to_vec(),
+            None => binding_trust::records(&self.settings),
         }
     }
 
-    /// A settings reload landed in this window (see `Root::on_global_reloaded`). Returns whether
-    /// the toolbar shown changed because a stored-not-reloaded toolbar was forgotten.
+    /// A settings reload with `generation` was applied in this window (see
+    /// `Root::on_global_reloaded`). Returns whether the toolbar shown changed.
     pub(super) fn toolbar_reload_landed(&mut self, generation: Option<u64>) -> bool {
+        let Some(g) = generation else {
+            return false;
+        };
         let before = self.shown_toolbar();
-        let current = self.toolbar_config();
-        self.toolbar_writes.reload_landed(generation, &current) && before != current
+        self.toolbar_writes.reload_landed(g) && before != self.shown_toolbar()
+    }
+
+    /// The store is gone (the error screen): no reload will come for a stored toolbar.
+    pub(super) fn toolbar_store_gone(&mut self) {
+        self.toolbar_writes.store_gone();
     }
 
     pub(super) fn toolbar_visible(&self) -> bool {
@@ -383,36 +498,33 @@ impl Root {
         Some(self.attach_toolbar_height_measure(bar, cx))
     }
 
-    /// A one-step change to the toolbar (a menu choice, the toggle): `edit` is applied to what
-    /// this window's own earlier edits make the toolbar (`Root::toolbar_edit_base`), so a quick
-    /// second click builds on the first one. The change is merged into what is stored (so a
-    /// toolbar another window changed meanwhile keeps those changes) and written. Nothing is
-    /// shown before the write commits; once it has, this window shows the toolbar it stored until
-    /// the store's settings event brings it back in the settings reload, and every other window
-    /// takes it from that reload. A write that fails changes nothing shown and says so.
-    fn edit_toolbar(
-        &mut self,
-        edit: impl FnOnce(&mut ToolbarConfig),
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let opened = self.toolbar_edit_base();
-        let mut mine = opened.clone();
-        edit(&mut mine);
-        self.commit_toolbar(opened, mine, Vec::new(), Pick::Mine, None, window, cx);
+    /// A one-step change to the toolbar (a menu choice, the toggle). It is queued as the step
+    /// itself and applied, when its write starts, to what this window's earlier writes left
+    /// (`ToolbarWrites`), so a quick second click builds on the first one. The change is merged
+    /// into what is stored (so a toolbar another window changed meanwhile keeps those changes) and
+    /// written. Nothing is shown before the write commits; once it has, this window shows the
+    /// toolbar it stored until the settings reload it asked for lands, and every other window
+    /// takes it from the reload. A write that fails changes nothing shown and says so.
+    fn edit_toolbar(&mut self, step: ToolbarStep, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_toolbar(
+            ToolbarChange::Step(step),
+            Vec::new(),
+            Pick::Mine,
+            None,
+            window,
+            cx,
+        );
     }
 
-    /// Ask for `mine` (a change from `opened`) to be laid over the toolbar stored now, inside the
-    /// settings write. Commits run one at a time in the order they were asked
-    /// (`ToolbarWrites`), so a quick second change can never be overtaken by the first one's
-    /// write. With `Pick::Ask`, a field changed on both sides writes nothing and the user is
-    /// asked. `editor` is the customize editor this is the Done of: it stays open until the save
-    /// is settled, and only that editor is closed by the result.
-    #[allow(clippy::too_many_arguments)]
+    /// Ask for `change` to be laid over the toolbar stored now, inside the settings write.
+    /// Commits run one at a time in the order they were asked (`ToolbarWrites`), so a quick
+    /// second change can never be overtaken by the first one's write. With `Pick::Ask`, a field
+    /// changed on both sides writes nothing and the user is asked. `editor` is the customize
+    /// editor this is the Done of: it stays open until the save is settled, and only that editor
+    /// is closed by the result.
     fn commit_toolbar(
         &mut self,
-        opened: ToolbarConfig,
-        mine: ToolbarConfig,
+        change: ToolbarChange,
         trust_records: Vec<String>,
         pick: Pick,
         editor: Option<gpui::EntityId>,
@@ -427,14 +539,14 @@ impl Root {
             self.toolbar_saving = Some(id);
         }
         let job = ToolbarCommit {
-            opened,
-            mine,
+            change,
             trust_records,
             pick,
             editor,
         };
-        if let Some(job) = self.toolbar_writes.ask(job) {
-            self.run_toolbar_commit(job, window, cx);
+        let current = self.toolbar_config();
+        if let Some(run) = self.toolbar_writes.ask(job, &current) {
+            self.run_toolbar_commit(run, window, cx);
         }
     }
 
@@ -444,22 +556,17 @@ impl Root {
             .is_some_and(|(e, _)| e.entity_id() == id)
     }
 
-    fn run_toolbar_commit(
-        &mut self,
-        job: ToolbarCommit,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn run_toolbar_commit(&mut self, run: ToolbarRun, window: &mut Window, cx: &mut Context<Self>) {
         let Some(svc) = app::services(cx) else {
             // No store (the error screen): nothing is written, so nothing changes.
-            self.toolbar_commit_done(job, Ok(ToolbarSave::NoStore), window, cx);
+            self.toolbar_commit_done(run, Ok(ToolbarSave::NoStore), window, cx);
             return;
         };
         let (o, m, recs, pick) = (
-            job.opened.clone(),
-            job.mine.clone(),
-            job.trust_records.clone(),
-            job.pick,
+            run.opened.clone(),
+            run.mine.clone(),
+            run.trust_records.clone(),
+            run.pick,
         );
         app::bg_in(
             window,
@@ -479,37 +586,43 @@ impl Root {
                     }
                     toolbar::save_to_settings(st, &merged.value);
                     binding_trust::apply(st, &recs);
-                    // Read back the way every window reads it.
-                    out = Some(ToolbarSave::Saved(toolbar::load_from_settings(st)));
+                    // Read back the way every window reads them: the toolbar and its trust.
+                    out = Some(ToolbarSave::Saved(StoredToolbar {
+                        config: toolbar::load_from_settings(st),
+                        trust_records: binding_trust::records(st),
+                    }));
                 });
                 // The closure runs whenever the update succeeds, so `out` is always set here.
                 r.map(|_| out.unwrap_or_else(|| ToolbarSave::Invalid("it was not written".into())))
             },
-            move |root, r, window, cx| root.toolbar_commit_done(job, r, window, cx),
+            move |root, r, window, cx| root.toolbar_commit_done(run, r, window, cx),
         );
     }
 
     fn toolbar_commit_done(
         &mut self,
-        job: ToolbarCommit,
+        run: ToolbarRun,
         r: Result<ToolbarSave, nekoterm_store::Error>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let editor_here = job.editor.is_some_and(|id| self.is_toolbar_editor(id));
-        if job.editor.is_some() && self.toolbar_saving == job.editor {
+        let editor_here = run.editor.is_some_and(|id| self.is_toolbar_editor(id));
+        if run.editor.is_some() && self.toolbar_saving == run.editor {
             self.toolbar_saving = None;
         }
-        // Settle this write first: what is shown, and what the next edit starts from.
+        // Settle this write first: what is shown, and what the next edit starts from. A write
+        // that committed asks for a settings reload of its own; the stored toolbar is shown
+        // until that reload (or a later one) lands. Without one (no store any more) it is not
+        // kept: nothing would end it.
         let saved = match &r {
-            Ok(ToolbarSave::Saved(c)) => Some(c.clone()),
+            Ok(ToolbarSave::Saved(st)) => {
+                crate::window_hub::reload_all(true, None, cx).map(|g| (st.clone(), g))
+            }
             _ => None,
         };
         let shown_before = self.shown_toolbar();
         let current = self.toolbar_config();
-        let next =
-            self.toolbar_writes
-                .finish(saved, crate::window_hub::current_read_gen(cx), &current);
+        let next = self.toolbar_writes.finish(saved, &current);
         let mut resize = self.shown_toolbar() != shown_before;
         match r {
             Ok(ToolbarSave::Saved(_)) => {
@@ -522,7 +635,7 @@ impl Root {
             }
             Ok(ToolbarSave::Ask(fields)) => {
                 if editor_here {
-                    self.ask_toolbar_conflict(fields, job, window, cx);
+                    self.ask_toolbar_conflict(fields, run, window, cx);
                 }
             }
             Ok(ToolbarSave::Invalid(why)) => {
@@ -572,7 +685,7 @@ impl Root {
     fn ask_toolbar_conflict(
         &mut self,
         fields: Vec<String>,
-        job: ToolbarCommit,
+        run: ToolbarRun,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -583,7 +696,7 @@ impl Root {
             .join(", ");
         let this = cx.entity();
         let alt_this = this.clone();
-        let alt_job = job.clone();
+        let alt_run = run.clone();
         let spec = app::ConfirmSpec {
             title: "Toolbar changed elsewhere".into(),
             message: format!(
@@ -599,51 +712,47 @@ impl Root {
             alt: Some(app::ConfirmAlt {
                 label: "Use the stored ones".into(),
                 then: Rc::new(move |window, cx| {
-                    let j = alt_job.clone();
+                    let j = alt_run.clone();
                     alt_this.update(cx, |root, cx| {
-                        root.commit_toolbar(
-                            j.opened,
-                            j.mine,
-                            j.trust_records,
-                            Pick::Stored,
-                            j.editor,
-                            window,
-                            cx,
-                        )
+                        root.answer_toolbar_conflict(j, Pick::Stored, window, cx)
                     });
                 }),
             }),
             details: Vec::new(),
             require_phrase: None,
             then: Rc::new(move |window, cx| {
-                let j = job.clone();
+                let j = run.clone();
                 this.update(cx, |root, cx| {
-                    root.commit_toolbar(
-                        j.opened,
-                        j.mine,
-                        j.trust_records,
-                        Pick::Mine,
-                        j.editor,
-                        window,
-                        cx,
-                    )
+                    root.answer_toolbar_conflict(j, Pick::Mine, window, cx)
                 });
             }),
         };
         self.open_dialog(DialogKind::Confirm(spec), window, cx);
     }
 
-    pub(super) fn toggle_toolbar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.edit_toolbar(
-            |c| {
-                c.position = match c.position {
-                    ToolbarPosition::Hidden => ToolbarPosition::Top,
-                    ToolbarPosition::Top => ToolbarPosition::Hidden,
-                }
+    /// The answer to "Toolbar changed elsewhere": the same change again, with `pick`.
+    fn answer_toolbar_conflict(
+        &mut self,
+        run: ToolbarRun,
+        pick: Pick,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_toolbar(
+            ToolbarChange::Edit {
+                opened: run.opened,
+                mine: run.mine,
             },
+            run.trust_records,
+            pick,
+            run.editor,
             window,
             cx,
         );
+    }
+
+    pub(super) fn toggle_toolbar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit_toolbar(ToolbarStep::Toggle, window, cx);
     }
 
     pub(super) fn open_toolbar_editor(
@@ -720,8 +829,10 @@ impl Root {
                     // elsewhere in the same parts is a question, and Cancel must still work.
                     let opened = ed.read(cx).original().clone();
                     this.commit_toolbar(
-                        opened,
-                        config.clone(),
+                        ToolbarChange::Edit {
+                            opened,
+                            mine: config.clone(),
+                        },
                         recs,
                         Pick::Ask,
                         Some(ed.entity_id()),
@@ -841,20 +952,28 @@ impl Root {
                 match id.as_str() {
                     "customize" => this.open_toolbar_editor(None, window, cx),
                     "icons" => {
-                        this.edit_toolbar(|c| c.label_mode = ToolbarLabelMode::Icons, window, cx);
+                        this.edit_toolbar(
+                            ToolbarStep::LabelMode(ToolbarLabelMode::Icons),
+                            window,
+                            cx,
+                        );
                     }
                     "both" => {
                         this.edit_toolbar(
-                            |c| c.label_mode = ToolbarLabelMode::IconsAndLabels,
+                            ToolbarStep::LabelMode(ToolbarLabelMode::IconsAndLabels),
                             window,
                             cx,
                         );
                     }
                     "labels" => {
-                        this.edit_toolbar(|c| c.label_mode = ToolbarLabelMode::Labels, window, cx);
+                        this.edit_toolbar(
+                            ToolbarStep::LabelMode(ToolbarLabelMode::Labels),
+                            window,
+                            cx,
+                        );
                     }
                     "hide" => {
-                        this.edit_toolbar(|c| c.position = ToolbarPosition::Hidden, window, cx);
+                        this.edit_toolbar(ToolbarStep::Hide, window, cx);
                     }
                     _ => {}
                 }
@@ -953,7 +1072,7 @@ impl Root {
                 });
                 if rec
                     .as_ref()
-                    .is_some_and(|r| binding_trust::records(&self.settings).contains(r))
+                    .is_some_and(|r| self.toolbar_trust_records().contains(r))
                 {
                     self.toggle_broadcast(scope, window, cx);
                     return;
@@ -1020,7 +1139,7 @@ impl Root {
         };
         let fp = svc.trust_key().send_text_fingerprint(&text, enter);
         let rec = binding_trust::toolbar_record(&act, &fp);
-        if binding_trust::records(&self.settings).contains(&rec) {
+        if self.toolbar_trust_records().contains(&rec) {
             self.run_send_text(text, enter, false, false, window, cx);
         } else {
             self.confirm_and_send_text(text, enter, Some(rec), false, window, cx);
@@ -1111,7 +1230,7 @@ impl Root {
             return;
         }
         self.shortcut_lookups.insert(pending_key.clone());
-        let records = binding_trust::records(&self.settings);
+        let records = self.toolbar_trust_records();
         let lookup_id = id.clone();
         app::bg_in(
             window,
@@ -1199,7 +1318,7 @@ impl Root {
             return;
         }
         self.shortcut_lookups.insert(pending_key.clone());
-        let records = binding_trust::records(&self.settings);
+        let records = self.toolbar_trust_records();
         let want = id.clone();
         app::bg_in(
             window,
@@ -2026,7 +2145,8 @@ mod tests {
         });
     }
 
-    /// A write that fails leaves nothing behind for the next click to build on.
+    /// A write that fails while the next click waits behind it leaves nothing behind for that
+    /// click to build on: the store refuses the first write (icons only) and takes the second.
     #[gpui::test]
     fn failed_toolbar_write_between_two_clicks_leaves_no_stale_base(cx: &mut gpui::TestAppContext) {
         let (root, cx) = test_root(cx);
@@ -2034,33 +2154,165 @@ mod tests {
         svc.store()
             .with_raw_for_tests(|c| {
                 c.execute_batch(
-                    "CREATE TRIGGER refuse_settings_insert BEFORE INSERT ON settings \
+                    "CREATE TRIGGER refuse_icons_insert BEFORE INSERT ON settings \
+                     WHEN NEW.key = 'ui.toolbar' AND NEW.value LIKE '%\"icons\"%' \
                      BEGIN SELECT RAISE(ABORT, 'refused'); END; \
-                     CREATE TRIGGER refuse_settings_update BEFORE UPDATE ON settings \
+                     CREATE TRIGGER refuse_icons_update BEFORE UPDATE ON settings \
+                     WHEN NEW.key = 'ui.toolbar' AND NEW.value LIKE '%\"icons\"%' \
                      BEGIN SELECT RAISE(ABORT, 'refused'); END;",
                 )
             })
             .expect("install refusing triggers");
+        // Both asked before either is written: the second waits behind the first.
+        choose_from_toolbar_menu(&root, "icons", cx);
         run_root_action(&root, Action::ToggleToolbar, cx);
         cx.run_until_parked();
-        assert_eq!(stored_toolbar(cx).position, ToolbarPosition::Hidden);
+        let stored = stored_toolbar(cx);
+        assert_eq!(stored.position, ToolbarPosition::Top);
+        assert_eq!(stored.label_mode, ToolbarLabelMode::IconsAndLabels);
         root.read_with(cx, |r, _| {
-            assert!(r.toolbar_writes.is_idle(), "a failed write leaves no base");
+            assert!(r.toolbar_writes.is_idle(), "nothing left once reloaded");
+            assert_eq!(r.shown_toolbar(), stored);
         });
+    }
 
-        svc.store()
-            .with_raw_for_tests(|c| {
-                c.execute_batch(
-                    "DROP TRIGGER refuse_settings_insert; DROP TRIGGER refuse_settings_update;",
-                )
-            })
-            .expect("drop refusing triggers");
-        run_root_action(&root, Action::ToggleToolbar, cx);
+    /// A write that commits asks for a settings reload of its own, so the toolbar it stored is
+    /// shown until a reload read after the commit lands, and one always comes.
+    #[gpui::test]
+    fn a_committed_toolbar_write_asks_for_its_own_reload(cx: &mut gpui::TestAppContext) {
+        let (root, cx) = test_root(cx);
+        let win = cx.window_handle();
+        cx.update_window(win, |_, window, cx| {
+            root.update(cx, |r, cx| {
+                let hidden = r.toolbar_config();
+                let mut top = hidden.clone();
+                top.position = ToolbarPosition::Top;
+                let job = ToolbarCommit {
+                    change: ToolbarChange::Step(ToolbarStep::Toggle),
+                    trust_records: Vec::new(),
+                    pick: Pick::Mine,
+                    editor: None,
+                };
+                let run = r.toolbar_writes.ask(job, &hidden).expect("starts now");
+                assert_eq!(run.mine, top);
+                let before = crate::window_hub::current_read_gen(cx);
+                let stored = StoredToolbar {
+                    config: top.clone(),
+                    trust_records: Vec::new(),
+                };
+                r.toolbar_commit_done(run, Ok(ToolbarSave::Saved(stored)), window, cx);
+                assert!(
+                    crate::window_hub::current_read_gen(cx) > before,
+                    "the commit asks for a reload"
+                );
+                assert_eq!(r.shown_toolbar(), top);
+            });
+        })
+        .unwrap();
         cx.run_until_parked();
-        assert_eq!(stored_toolbar(cx).position, ToolbarPosition::Top);
         root.read_with(cx, |r, _| {
-            assert_eq!(r.toolbar_config().position, ToolbarPosition::Top);
+            assert!(
+                r.toolbar_writes.is_idle(),
+                "the reload it asked for ends the wait"
+            );
         });
+    }
+
+    /// A button the Done trusted runs without asking again while the window shows the stored
+    /// toolbar ahead of the reload: the trust stored by the same write comes with it.
+    #[gpui::test]
+    fn a_button_trusted_by_the_stored_write_runs_before_the_reload(cx: &mut gpui::TestAppContext) {
+        let (root, cx) = test_root(cx);
+        let win = cx.window_handle();
+        cx.update_window(win, |_, window, cx| {
+            root.update(cx, |r, cx| {
+                let act = Action::SendText {
+                    text: "uname -a".into(),
+                    enter: true,
+                };
+                let svc = app::services(cx).expect("services");
+                let fp = svc.trust_key().send_text_fingerprint("uname -a", true);
+                let rec = binding_trust::toolbar_record(&act, &fp);
+                let opened = r.toolbar_config();
+                let mut mine = opened.clone();
+                mine.position = ToolbarPosition::Top;
+                mine.add_item(
+                    nekoterm_store::toolbar::ToolbarItem {
+                        id: "st".into(),
+                        kind: ToolbarItemKind::Button {
+                            action: act.text(),
+                            icon: None,
+                            label: Some("Uname".into()),
+                            tooltip: None,
+                        },
+                    },
+                    None,
+                );
+                let job = ToolbarCommit {
+                    change: ToolbarChange::Edit {
+                        opened: opened.clone(),
+                        mine: mine.clone(),
+                    },
+                    trust_records: vec![rec.clone()],
+                    pick: Pick::Ask,
+                    editor: None,
+                };
+                let run = r.toolbar_writes.ask(job, &opened).expect("starts now");
+                // What the transaction stored: the toolbar and, with it, the trust record.
+                let stored = StoredToolbar {
+                    config: mine,
+                    trust_records: vec![rec.clone()],
+                };
+                r.toolbar_commit_done(run, Ok(ToolbarSave::Saved(stored)), window, cx);
+                r.run_toolbar_action(act, window, cx);
+                assert!(
+                    !r.modals
+                        .iter()
+                        .any(|m| matches!(m.role, ModalRole::ShortcutTrust(_))),
+                    "the button was trusted by the write that stored it"
+                );
+            });
+        })
+        .unwrap();
+    }
+
+    /// An editor Done withdrawn by Cancel is not what a one-step edit queued behind it, or an
+    /// editor opened after, starts from.
+    #[gpui::test]
+    fn a_cancelled_done_is_not_the_base_of_an_edit_queued_behind_it(cx: &mut gpui::TestAppContext) {
+        let (root, cx) = test_root(cx);
+        run_root_action(&root, Action::CustomizeToolbar, cx);
+        cx.run_until_parked();
+        let ed = root
+            .read_with(cx, |r, _| r.toolbar_editor.as_ref().map(|(e, _)| e.clone()))
+            .expect("toolbar editor open");
+        // A toggle runs; the Done waits behind it; a second toggle waits behind the Done.
+        run_root_action(&root, Action::ToggleToolbar, cx);
+        let mut mine = ed.read_with(cx, |e, _| e.config().clone());
+        mine.label_mode = ToolbarLabelMode::Icons;
+        ed.update(cx, |_, cx| {
+            cx.emit(ToolbarEditorEvent::Done {
+                config: mine,
+                trusted_external: Vec::new(),
+            })
+        });
+        run_root_action(&root, Action::ToggleToolbar, cx);
+        ed.update(cx, |e, cx| e.emit_cancel(cx));
+        run_root_action(&root, Action::CustomizeToolbar, cx);
+        cx.run_until_parked();
+        let ed = root
+            .read_with(cx, |r, _| r.toolbar_editor.as_ref().map(|(e, _)| e.clone()))
+            .expect("toolbar editor open again");
+        ed.read_with(cx, |e, _| {
+            assert_eq!(
+                e.original().label_mode,
+                ToolbarLabelMode::IconsAndLabels,
+                "the cancelled Done's change is not the base"
+            );
+        });
+        let stored = stored_toolbar(cx);
+        assert_eq!(stored.label_mode, ToolbarLabelMode::IconsAndLabels);
+        assert_eq!(stored.position, ToolbarPosition::Hidden);
     }
 
     /// Customize opened while this window's menu change is still being written starts from that
@@ -2244,7 +2496,10 @@ mod apply_on_commit_tests {
     }
 
     /// The window code writes a toolbar into settings in one place only: inside the store's
-    /// settings update in `run_toolbar_commit`.
+    /// settings update in `run_toolbar_commit`. A source scan, not a proof: it reads the listed
+    /// files (a new file under `root/` must be added here) up to their first test module, and
+    /// looks for the toolbar writer and the toolbar's settings key by name. The behaviour tests
+    /// are the real guard.
     #[test]
     fn the_window_writes_a_toolbar_into_settings_only_inside_the_store_update() {
         let files = [
@@ -2260,7 +2515,12 @@ mod apply_on_commit_tests {
             ("root/tmux.rs", include_str!("tmux.rs")),
             ("root/toolbar.rs", include_str!("toolbar.rs")),
         ];
-        let needle = concat!("save_to", "_settings(");
+        let needles = [
+            concat!("save_to", "_settings("),
+            concat!("toolbar::SETTING", "_KEY"),
+            concat!("ui_keys::", "TOOLBAR"),
+            concat!("\"ui.", "toolbar\""),
+        ];
         let mut found = Vec::new();
         for (name, src) in files {
             // Code before the first test module only.
@@ -2273,8 +2533,10 @@ mod apply_on_commit_tests {
             .min()
             .unwrap_or(src.len());
             let code = &src[..end];
-            for (at, _) in code.match_indices(needle) {
-                found.push((name, at, code));
+            for needle in needles {
+                for (at, _) in code.match_indices(needle) {
+                    found.push((name, at, code));
+                }
             }
         }
         assert_eq!(
@@ -2289,8 +2551,16 @@ mod apply_on_commit_tests {
         let update = before
             .rfind("update_settings(|st|")
             .expect("inside a store update");
+        // No function starts between the update and the write (comments do not count).
+        let starts_fn = before[update..].lines().any(|l| {
+            let l = l.trim_start();
+            !l.starts_with("//")
+                && ["fn ", "pub fn ", "pub(super) fn ", "pub(crate) fn "]
+                    .iter()
+                    .any(|p| l.starts_with(p))
+        });
         assert!(
-            !before[update..].contains("fn "),
+            !starts_fn,
             "the toolbar write is not inside the store's settings update"
         );
     }
@@ -2308,52 +2578,139 @@ mod writes_tests {
         }
     }
 
-    fn job(opened: &ToolbarConfig, mine: &ToolbarConfig, editor: bool) -> ToolbarCommit {
+    fn step(s: ToolbarStep) -> ToolbarCommit {
         ToolbarCommit {
-            opened: opened.clone(),
-            mine: mine.clone(),
+            change: ToolbarChange::Step(s),
             trust_records: Vec::new(),
-            pick: if editor { Pick::Ask } else { Pick::Mine },
+            pick: Pick::Mine,
             editor: None,
+        }
+    }
+
+    fn done(opened: &ToolbarConfig, mine: &ToolbarConfig, editor: u64) -> ToolbarCommit {
+        ToolbarCommit {
+            change: ToolbarChange::Edit {
+                opened: opened.clone(),
+                mine: mine.clone(),
+            },
+            trust_records: Vec::new(),
+            pick: Pick::Ask,
+            editor: Some(gpui::EntityId::from(editor)),
+        }
+    }
+
+    fn stored(c: &ToolbarConfig) -> StoredToolbar {
+        StoredToolbar {
+            config: c.clone(),
+            trust_records: Vec::new(),
         }
     }
 
     const HIDDEN: ToolbarPosition = ToolbarPosition::Hidden;
     const TOP: ToolbarPosition = ToolbarPosition::Top;
     const BOTH: ToolbarLabelMode = ToolbarLabelMode::IconsAndLabels;
+    const ICONS: ToolbarLabelMode = ToolbarLabelMode::Icons;
 
     #[test]
-    fn a_second_edit_builds_on_the_first_one_until_it_is_reloaded() {
+    fn a_second_toggle_builds_on_the_first_one() {
         let hidden = cfg(HIDDEN, BOTH);
         let top = cfg(TOP, BOTH);
         let mut w = ToolbarWrites::default();
-        assert_eq!(w.base(), None);
-        assert!(w.ask(job(&hidden, &top, false)).is_some());
-        assert_eq!(w.base(), Some(&top));
-        assert!(w.ask(job(&top, &hidden, false)).is_none(), "waits its turn");
-        assert_eq!(w.base(), Some(&hidden));
+        assert_eq!(w.base(&hidden), hidden);
+        let a = w
+            .ask(step(ToolbarStep::Toggle), &hidden)
+            .expect("starts now");
+        assert_eq!((&a.opened, &a.mine), (&hidden, &top));
+        assert_eq!(w.base(&hidden), top);
+        assert!(
+            w.ask(step(ToolbarStep::Toggle), &hidden).is_none(),
+            "waits its turn"
+        );
+        assert_eq!(w.base(&hidden), hidden);
         assert_eq!(w.shown(), None, "nothing is shown before it is stored");
 
-        // The first is stored; the second starts. The window still holds the old settings.
-        let next = w.finish(Some(top.clone()), 7, &hidden);
-        assert!(next.is_some());
+        // A is stored and asked for reload 5; B starts from what A stored.
+        let b = w
+            .finish(Some((stored(&top), 5)), &hidden)
+            .expect("B starts");
+        assert_eq!((&b.opened, &b.mine), (&top, &hidden));
         assert_eq!(w.shown(), Some(&top));
-        assert_eq!(w.base(), Some(&hidden));
+    }
 
-        // The second is stored too; the first one's reload (read before it) changes nothing.
-        assert!(w.finish(Some(hidden.clone()), 8, &hidden).is_none());
-        assert!(w.is_idle(), "the window already holds what was stored");
+    /// Toggle A (to Top) and B (back to Hidden): once B is stored, the reload A asked for, which
+    /// may carry Top, does not end the wait, so the bar does not flash; B's own reload does.
+    #[test]
+    fn an_intermediate_reload_does_not_end_the_wait_for_the_last_write() {
+        let hidden = cfg(HIDDEN, BOTH);
+        let top = cfg(TOP, BOTH);
+        let mut w = ToolbarWrites::default();
+        w.ask(step(ToolbarStep::Toggle), &hidden);
+        w.ask(step(ToolbarStep::Toggle), &hidden);
+        assert!(w.finish(Some((stored(&top), 5)), &hidden).is_some());
+        // B stored and asked for reload 6; the window's settings copy is still the old Hidden,
+        // equal to what B stored, and that ends nothing.
+        assert!(w.finish(Some((stored(&hidden), 6)), &hidden).is_none());
+        assert_eq!(w.shown(), Some(&hidden));
+        // Reload 5 (read after A, maybe before B) lands holding Top: still Hidden shown.
+        assert!(!w.reload_landed(5));
+        assert_eq!(w.shown(), Some(&hidden));
+        assert!(w.reload_landed(6));
+        assert!(w.is_idle());
+    }
+
+    /// Another writer's change carried by reloads numbered before ours ends nothing early, and
+    /// the wait still ends: the reload this window asked for always comes, whatever it holds.
+    #[test]
+    fn a_foreign_change_before_the_commit_point_does_not_leave_the_stored_toolbar_stuck() {
+        let hidden = cfg(HIDDEN, BOTH);
+        let top = cfg(TOP, BOTH);
+        let mut w = ToolbarWrites::default();
+        w.ask(step(ToolbarStep::Toggle), &hidden);
+        w.finish(Some((stored(&top), 7)), &hidden);
+        // Reload 6 (requested before the commit) holds another window's change: not ours yet.
+        assert!(!w.reload_landed(6));
+        assert_eq!(w.shown(), Some(&top));
+        // Reload 7 holds ours and anything newer: the settings copy is the truth now.
+        assert!(w.reload_landed(7));
+        assert_eq!(w.shown(), None);
+    }
+
+    /// A later reload superseding the requested one (the requested one is then never applied)
+    /// ends the wait too.
+    #[test]
+    fn a_later_reload_ends_the_wait() {
+        let hidden = cfg(HIDDEN, BOTH);
+        let top = cfg(TOP, BOTH);
+        let mut w = ToolbarWrites::default();
+        w.ask(step(ToolbarStep::Toggle), &hidden);
+        w.finish(Some((stored(&top), 7)), &hidden);
+        assert!(w.reload_landed(9));
+        assert!(w.is_idle());
+    }
+
+    /// A write that changed nothing sends no settings event, but still asked for its reload.
+    #[test]
+    fn a_write_that_changed_nothing_ends_with_its_own_reload() {
+        let hidden = cfg(HIDDEN, BOTH);
+        let mut w = ToolbarWrites::default();
+        let run = w
+            .ask(step(ToolbarStep::LabelMode(BOTH)), &hidden)
+            .expect("starts now");
+        assert_eq!(run.opened, run.mine);
+        w.finish(Some((stored(&hidden), 3)), &hidden);
+        assert_eq!(w.shown(), Some(&hidden));
+        assert!(w.reload_landed(3));
+        assert!(w.is_idle());
     }
 
     #[test]
     fn a_failed_last_write_leaves_no_base() {
         let hidden = cfg(HIDDEN, BOTH);
-        let top = cfg(TOP, BOTH);
         let mut w = ToolbarWrites::default();
-        assert!(w.ask(job(&hidden, &top, false)).is_some());
-        assert!(w.finish(None, 3, &hidden).is_none());
+        assert!(w.ask(step(ToolbarStep::Toggle), &hidden).is_some());
+        assert!(w.finish(None, &hidden).is_none());
         assert!(w.is_idle());
-        assert_eq!(w.base(), None);
+        assert_eq!(w.base(&hidden), hidden);
         assert_eq!(w.shown(), None);
     }
 
@@ -2361,45 +2718,84 @@ mod writes_tests {
     fn a_failed_write_after_a_stored_one_keeps_the_stored_one_until_its_reload() {
         let hidden = cfg(HIDDEN, BOTH);
         let top = cfg(TOP, BOTH);
-        let labels = cfg(TOP, ToolbarLabelMode::Labels);
         let mut w = ToolbarWrites::default();
-        w.ask(job(&hidden, &top, false));
-        w.ask(job(&top, &labels, false));
-        assert!(w.finish(Some(top.clone()), 4, &hidden).is_some());
-        assert!(w.finish(None, 4, &hidden).is_none());
-        assert_eq!(w.base(), Some(&top));
+        w.ask(step(ToolbarStep::Toggle), &hidden);
+        w.ask(step(ToolbarStep::LabelMode(ICONS)), &hidden);
+        assert!(w.finish(Some((stored(&top), 4)), &hidden).is_some());
+        assert!(w.finish(None, &hidden).is_none());
+        assert_eq!(w.base(&hidden), top);
         assert_eq!(w.shown(), Some(&top));
-        // A reload read before the write (not numbered above it) holding something else keeps it.
-        assert!(!w.reload_landed(Some(4), &hidden));
-        assert_eq!(w.shown(), Some(&top));
-        // One read after the write is the truth, whatever it holds.
-        assert!(w.reload_landed(Some(5), &labels));
+        assert!(w.reload_landed(4));
         assert!(w.is_idle());
     }
 
+    /// A one-step edit queued behind an editor Done is applied, when it starts, to what was
+    /// really stored before it: a withdrawn Done is not part of it.
     #[test]
-    fn a_reload_holding_the_stored_toolbar_ends_the_wait_whatever_its_number() {
+    fn a_withdrawn_done_is_not_the_base_of_a_step_behind_it() {
         let hidden = cfg(HIDDEN, BOTH);
         let top = cfg(TOP, BOTH);
+        let edited = cfg(TOP, ICONS);
         let mut w = ToolbarWrites::default();
-        w.ask(job(&hidden, &top, false));
-        w.finish(Some(top.clone()), 9, &hidden);
-        assert!(w.reload_landed(Some(9), &top));
-        assert!(w.is_idle());
-    }
-
-    #[test]
-    fn a_withdrawn_editor_write_is_no_longer_the_base() {
-        let hidden = cfg(HIDDEN, BOTH);
-        let top = cfg(TOP, BOTH);
-        let edited = cfg(TOP, ToolbarLabelMode::Icons);
-        let mut w = ToolbarWrites::default();
-        w.ask(job(&hidden, &top, false));
-        let mut e = job(&top, &edited, true);
-        e.editor = Some(gpui::EntityId::from(1u64));
-        assert!(w.ask(e).is_none());
-        assert_eq!(w.base(), Some(&edited));
+        w.ask(step(ToolbarStep::Toggle), &hidden);
+        assert!(w.ask(done(&top, &edited, 1), &hidden).is_none());
+        assert!(w.ask(step(ToolbarStep::Hide), &hidden).is_none());
+        assert_eq!(w.base(&hidden), cfg(HIDDEN, ICONS));
         w.forget_waiting(|j| j.editor.is_some());
-        assert_eq!(w.base(), Some(&top));
+        assert_eq!(w.base(&hidden), hidden, "the Done's label is gone");
+        let t = w
+            .finish(Some((stored(&top), 2)), &hidden)
+            .expect("the step starts");
+        assert_eq!((&t.opened, &t.mine), (&top, &hidden));
+        assert_eq!(w.base(&hidden), hidden);
+    }
+
+    /// Same for a Done that comes back with a question (nothing written): the step behind it
+    /// starts from what was stored, not from the Done's change.
+    #[test]
+    fn a_step_behind_a_refused_done_starts_from_what_was_stored() {
+        let hidden = cfg(HIDDEN, BOTH);
+        let edited = cfg(TOP, ICONS);
+        let mut w = ToolbarWrites::default();
+        let e = w
+            .ask(done(&hidden, &edited, 1), &hidden)
+            .expect("starts now");
+        assert_eq!(e.mine, edited);
+        w.ask(step(ToolbarStep::Toggle), &hidden);
+        let t = w.finish(None, &hidden).expect("the step starts");
+        assert_eq!((&t.opened, &t.mine), (&hidden, &cfg(TOP, BOTH)));
+    }
+
+    #[test]
+    fn the_stored_trust_records_go_with_the_stored_toolbar() {
+        let hidden = cfg(HIDDEN, BOTH);
+        let top = cfg(TOP, BOTH);
+        let mut w = ToolbarWrites::default();
+        assert_eq!(w.trust_records(), None);
+        w.ask(step(ToolbarStep::Toggle), &hidden);
+        let st = StoredToolbar {
+            config: top.clone(),
+            trust_records: vec!["toolbar send_text fp".into()],
+        };
+        w.finish(Some((st, 2)), &hidden);
+        assert_eq!(
+            w.trust_records(),
+            Some(&["toolbar send_text fp".to_string()][..])
+        );
+        assert!(w.reload_landed(2));
+        assert_eq!(w.trust_records(), None);
+    }
+
+    /// The store gone (error screen): no reload comes, so the stored toolbar is dropped.
+    #[test]
+    fn the_store_going_away_ends_the_wait() {
+        let hidden = cfg(HIDDEN, BOTH);
+        let top = cfg(TOP, BOTH);
+        let mut w = ToolbarWrites::default();
+        w.ask(step(ToolbarStep::Toggle), &hidden);
+        w.finish(Some((stored(&top), 2)), &hidden);
+        w.store_gone();
+        assert!(w.is_idle());
+        assert_eq!(w.shown(), None);
     }
 }

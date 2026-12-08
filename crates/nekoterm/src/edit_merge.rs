@@ -456,9 +456,9 @@ impl<T> Serial<T> {
         self.waiting.retain(|j| !drop(j));
     }
 
-    /// The job asked last that has not started yet.
-    pub fn last_waiting(&self) -> Option<&T> {
-        self.waiting.back()
+    /// The jobs that have not started, oldest first.
+    pub fn waiting(&self) -> impl Iterator<Item = &T> {
+        self.waiting.iter()
     }
 }
 
