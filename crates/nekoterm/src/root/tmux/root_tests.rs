@@ -1079,3 +1079,88 @@ fn one_session_entry_is_the_last_tab_for_docked_transfers_and_the_close_question
         assert!(!r.has_active_docked_transfers_on_last_tab(cx));
     });
 }
+
+#[gpui::test]
+fn no_resize_for_the_uncorrected_height_is_written_when_the_second_row_appears(
+    cx: &mut TestAppContext,
+) {
+    let (root, cx) = test_root(cx);
+    root.update_in(cx, |r, window, cx| {
+        add_plain_tab(r, "plain", window, cx);
+    });
+    cx.run_until_parked();
+    // The row appears in the same frame as the window sync; what the debounce would write at the
+    // end of that frame (before any paint measured the area again) is what is looked at.
+    let (g, due_now) = root.update_in(cx, |r, window, cx| {
+        let g = add_gateway_tab(r, "g", window, cx);
+        attach(r, &g, window, cx);
+        r.apply_sizes_public(window, cx);
+        // The debounce reads the real clock.
+        std::thread::sleep(crate::tmux_ui::RESIZE_DEBOUNCE * 2);
+        let out = r
+            .tmux_gateways
+            .get_mut(&g.id)
+            .map(|gw| gw.controller.flush_due_resizes(std::time::Instant::now()))
+            .unwrap_or_default();
+        (g, String::from_utf8_lossy(&out).into_owned())
+    });
+    cx.run_until_parked();
+    let final_grid = root.read_with(cx, |r, cx| {
+        let tab = first_window_of(r, g.tab_id);
+        let idx = r.ws.tab_index_by_id(tab).expect("tab");
+        r.ws.pane(r.ws.tabs[idx].active)
+            .and_then(|p| p.view.terminal(cx))
+            .and_then(|t| t.read(cx).grid_size())
+            .expect("grid")
+    });
+    let line = due_now
+        .lines()
+        .find_map(|l| l.strip_prefix("refresh-client -C @1:"))
+        .expect("a resize was due for the shown window");
+    assert_eq!(
+        line,
+        format!("{}x{}", final_grid.0, final_grid.1),
+        "the size written is the one for the area under the second row"
+    );
+}
+
+#[gpui::test]
+fn toggling_the_second_row_away_and_back_before_a_paint_keeps_the_measured_height(
+    cx: &mut TestAppContext,
+) {
+    let (root, cx) = test_root(cx);
+    let (plain_idx, session_idx) = root.update_in(cx, |r, window, cx| {
+        let (_, plain) = add_plain_tab(r, "plain", window, cx);
+        let g = add_gateway_tab(r, "g", window, cx);
+        attach(r, &g, window, cx);
+        (
+            r.ws.tab_index_by_id(plain).expect("plain"),
+            r.ws.tab_index_by_id(g.tab_id).expect("gateway"),
+        )
+    });
+    cx.run_until_parked();
+    let start = root
+        .read_with(cx, |r, _| r.measured_for_test())
+        .expect("measured");
+    root.update_in(cx, |r, window, cx| {
+        r.select(plain_idx, window, cx);
+        assert_eq!(r.tmux_row_height(), 0.0);
+        r.apply_sizes_public(window, cx);
+        let mid = r.measured_for_test().expect("kept, corrected");
+        assert!(
+            (mid.h - start.h - crate::ui::tabs::TMUX_ROW_HEIGHT).abs() < 0.5,
+            "the area took the row's height back: {} then {}",
+            start.h,
+            mid.h
+        );
+        r.select(session_idx, window, cx);
+        r.apply_sizes_public(window, cx);
+        let back = r.measured_for_test().expect("kept, corrected");
+        assert!(
+            (back.h - start.h).abs() < 0.5,
+            "back where it started: {} then {}",
+            start.h,
+            back.h
+        );
+    });
+}
