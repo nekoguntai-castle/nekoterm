@@ -253,3 +253,21 @@ fn close_others_on_a_session_entry_keeps_the_window_shown(cx: &mut TestAppContex
         assert_eq!(r.tmux_last_window.get(&g.tab_id), Some(&w2));
     });
 }
+
+#[gpui::test]
+fn a_session_alone_is_the_only_tab_for_tear_off(cx: &mut TestAppContext) {
+    let (root, cx) = test_root(cx);
+    root.update_in(cx, |r, window, cx| {
+        let g = add_gateway_tab(r, "g", window, cx);
+        attach(r, &g, window, cx);
+        add_tmux_window(r, &g, 2, window, cx);
+        assert_eq!(r.ws.tabs.len(), 3, "gateway and two windows");
+        assert_eq!(r.main_row_tab_ids(), vec![g.tab_id]);
+        assert!(
+            !r.can_tear_off_tab(g.tab_id),
+            "one main-row entry is the only tab"
+        );
+        add_plain_tab(r, "p", window, cx);
+        assert!(r.can_tear_off_tab(g.tab_id));
+    });
+}
