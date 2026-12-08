@@ -5,6 +5,7 @@ use crate::layouts_ui::{
     self, CaptureSource, StartupRestoreMode, layout_security_details, startup_layout_id,
     template_to_quick_text,
 };
+use crate::pane_origin::{LocalOrigin, OriginRecord};
 use crate::session_restore::{
     self, RestoredPaneKind, RestoredTab, SessionLeafSource, SessionWindow, StartupAction,
 };
@@ -47,20 +48,15 @@ impl Root {
         match &ps.view {
             Pane::Notice(_) => CaptureSource::Notice,
             Pane::Ssh(v) if v.read(cx).is_files_pane() => CaptureSource::Files,
-            Pane::Local(v) => {
-                if let Some(id) = ps.live_bookmark_id(cx) {
-                    CaptureSource::Bookmark {
-                        bookmark_id: id.to_string(),
-                        fallback_label: ps.open_label.clone(),
-                    }
-                } else {
-                    let cwd = v
-                        .read(cx)
-                        .start_dir()
-                        .map(|d| d.into_path().to_string_lossy().into_owned());
-                    CaptureSource::Local { cwd }
-                }
-            }
+            Pane::Local(_) => match ps.local_origin_record(cx) {
+                Some(OriginRecord::Bookmark { id, label }) => CaptureSource::Bookmark {
+                    bookmark_id: id,
+                    fallback_label: label,
+                },
+                Some(OriginRecord::Local { cwd }) => CaptureSource::Local { cwd },
+                // A container, discovered host or listed shell has no template to open it again.
+                Some(OriginRecord::Target { .. }) | None => CaptureSource::Notice,
+            },
             Pane::Ssh(_) | Pane::Stream(_) | Pane::RemoteDesktop(_) => {
                 if let Some(id) = ps.live_bookmark_id(cx) {
                     CaptureSource::Bookmark {
@@ -104,18 +100,25 @@ impl Root {
             return SessionLeafSource::Private;
         }
         match &ps.view {
-            Pane::Notice(v) => match v.read(cx).record() {
-                Some(r) => SessionLeafSource::Reconnect(r.clone()),
-                None => SessionLeafSource::WhatsNew,
+            Pane::Notice(v) => match (v.read(cx).record(), v.read(cx).restored_target()) {
+                (Some(r), _) => SessionLeafSource::Reconnect(r.clone()),
+                (None, Some((kind, label))) => SessionLeafSource::Target {
+                    kind,
+                    label: label.to_string(),
+                },
+                (None, None) => SessionLeafSource::WhatsNew,
             },
             Pane::Ssh(v) if v.read(cx).is_files_pane() => SessionLeafSource::Files,
-            Pane::Local(v) => {
-                let cwd = v
-                    .read(cx)
-                    .start_dir()
-                    .map(|d| d.into_path().to_string_lossy().into_owned());
-                SessionLeafSource::Local { cwd }
-            }
+            Pane::Local(_) => match ps.local_origin_record(cx) {
+                Some(OriginRecord::Bookmark { id, label }) => {
+                    SessionLeafSource::Bookmark { id, label }
+                }
+                Some(OriginRecord::Target { kind, label }) => {
+                    SessionLeafSource::Target { kind, label }
+                }
+                Some(OriginRecord::Local { cwd }) => SessionLeafSource::Local { cwd },
+                None => SessionLeafSource::WhatsNew,
+            },
             Pane::Ssh(_) | Pane::Stream(_) | Pane::RemoteDesktop(_) => {
                 if let Some(id) = ps.live_bookmark_id(cx) {
                     SessionLeafSource::Bookmark {
@@ -429,6 +432,7 @@ impl Root {
                         None,
                         None,
                         None,
+                        LocalOrigin::DefaultShell,
                         window,
                         cx,
                     )
@@ -625,6 +629,7 @@ impl Root {
                         None,
                         None,
                         valid_cwd,
+                        LocalOrigin::DefaultShell,
                         window,
                         cx,
                     )
@@ -646,6 +651,12 @@ impl Root {
                         cx,
                     )
                 }
+                RestoredPaneKind::Target { kind, label } => self.build_notice_entry(
+                    pane_id,
+                    NoticeKind::RestoredTarget { kind, label },
+                    window,
+                    cx,
+                ),
                 RestoredPaneKind::Quick { text, label } => {
                     let rec =
                         TabRecord::new(TabKind::Quick { text }, &label).unwrap_or(TabRecord {

@@ -49,6 +49,18 @@ pub(super) fn gateway_tab_title(host_label: &str) -> String {
     format!("tmux gateway \u{00b7} {clean}")
 }
 
+/// The `(open_label, title)` a gateway pane has once control mode is entered. The title says it is
+/// a gateway; `open_label` is what the pane was opened as (session restore and a reconnect write
+/// it down), so it never changes: a restored tab must not be called "tmux gateway".
+pub(super) fn gateway_entered_labels(open_label: &str, host_label: &str) -> (String, String) {
+    (open_label.to_string(), gateway_tab_title(host_label))
+}
+
+/// The `(open_label, title)` a gateway pane goes back to when control mode ends.
+pub(super) fn gateway_left_labels(open_label: &str, host_label: &str) -> (String, String) {
+    (open_label.to_string(), host_label.to_string())
+}
+
 /// Build the inherited [`Layers`] for a virtual tmux pane so Prod Shield `env_label`, profile,
 /// folder, tint, and overrides carry over from the gateway pane even if the gateway closes later.
 pub(super) fn inherited_layers_for_virtual(
@@ -789,12 +801,11 @@ impl Root {
         for action in actions {
             match action {
                 TmuxUiAction::Entered => {
-                    if let Some(gw) = self.tmux_gateways.get(&gateway_id) {
-                        let gw_title = gateway_tab_title(&gw.host_label);
-                        if let Some(ps) = self.ws.pane_mut(gateway_id) {
-                            ps.open_label = gw_title.clone();
-                            ps.title = gw_title;
-                        }
+                    if let Some(gw) = self.tmux_gateways.get(&gateway_id)
+                        && let Some(ps) = self.ws.pane_mut(gateway_id)
+                    {
+                        (ps.open_label, ps.title) =
+                            gateway_entered_labels(&ps.open_label, &gw.host_label);
                     }
                     need_title_refresh = true;
                 }
@@ -996,6 +1007,7 @@ impl Root {
                     activity: Default::default(),
                     history_target: None,
                     broadcast_opt_out: false,
+                    origin: LocalOrigin::DefaultShell,
                     _sub: Some(sub),
                 },
             ));
@@ -1133,8 +1145,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         if let Some(ps) = self.ws.pane_mut(gateway_id) {
-            ps.open_label = orig_label.to_string();
-            ps.title = orig_label.to_string();
+            (ps.open_label, ps.title) = gateway_left_labels(&ps.open_label, orig_label);
         }
         self.refresh_titles(window, cx);
     }
@@ -1143,6 +1154,15 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gateway_label_is_not_saved_as_the_tmux_title() {
+        let (open, title) = gateway_entered_labels("prod-web", "prod-web");
+        assert_eq!(open, "prod-web", "session restore writes open_label");
+        assert_eq!(title, "tmux gateway \u{00b7} prod-web");
+        let (open, title) = gateway_left_labels(&open, "prod-web");
+        assert_eq!((open.as_str(), title.as_str()), ("prod-web", "prod-web"));
+    }
 
     #[test]
     fn gateway_tab_title_sanitizes_untrusted_host_text() {

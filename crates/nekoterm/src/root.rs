@@ -25,6 +25,7 @@ use crate::files::board;
 use crate::files_toggle;
 use crate::notice_view::{NoticeEvent, NoticeKind, NoticeView, WelcomeAction};
 use crate::palette_view::CommandPalette;
+use crate::pane_origin::{self, LocalOrigin, OriginRecord};
 use crate::quick_connect::{QuickConnect, QuickEvent};
 use crate::quick_form;
 use crate::quick_save;
@@ -409,6 +410,9 @@ pub(crate) struct PaneState {
     /// Per-pane broadcast opt-out: excluded from `eligible_panes`; turning on ejects immediately,
     /// turning off never auto-rejoins an in-flight broadcast.
     broadcast_opt_out: bool,
+    /// What opened this pane when it is a local PTY pane (`pane_origin`): the one thing session
+    /// restore, the update restart and layout capture read to say what the pane was.
+    origin: LocalOrigin,
     /// The subscription to the view's events. Its closure captures the pane id, never a tab.
     _sub: Option<Subscription>,
 }
@@ -451,6 +455,24 @@ impl PaneState {
     /// The view owns the edited flag, so ask it rather than trusting the copy in `bookmark_id`.
     fn live_bookmark_id(&self, cx: &gpui::App) -> Option<&str> {
         live_bookmark(self.bookmark_id.as_deref(), self.is_edited(cx))
+    }
+
+    /// What a local pane was, for every way a pane is written down (session restore, the update
+    /// restart, saved layouts). `None` for panes that are not local PTY panes.
+    fn local_origin_record(&self, cx: &gpui::App) -> Option<OriginRecord> {
+        let Pane::Local(v) = &self.view else {
+            return None;
+        };
+        let cwd = v
+            .read(cx)
+            .start_dir()
+            .map(|d| d.into_path().to_string_lossy().into_owned());
+        Some(pane_origin::origin_record(
+            &self.origin,
+            self.live_bookmark_id(cx),
+            &self.open_label,
+            cwd,
+        ))
     }
 
     /// The quick-connect text this pane was opened from, unless "Edit and retry" retargeted it.
@@ -2866,6 +2888,7 @@ impl Root {
             activity: Default::default(),
             history_target: None,
             broadcast_opt_out: false,
+            origin: LocalOrigin::DefaultShell,
             _sub: Some(sub),
         }
     }
@@ -3480,10 +3503,15 @@ impl Root {
                     Pane::Ssh(v) => v.read(cx).is_files_pane(),
                     _ => false,
                 };
+                // A container, discovered host or listed shell has no address to open again.
+                let local = ps.local_origin_record(cx);
+                if matches!(local, Some(OriginRecord::Target { .. })) {
+                    continue;
+                }
                 out.extend(record_for(&LivePane {
                     private: ps.private,
                     files,
-                    plain_local: matches!(ps.view, Pane::Local(_)) && ps.bookmark_id.is_none(),
+                    plain_local: matches!(local, Some(OriginRecord::Local { .. })),
                     bookmark_id: ps.live_bookmark_id(cx),
                     quick_text: ps.live_quick_text(cx),
                     // Never the live terminal title: a program sets that, and it can hold a
@@ -4310,6 +4338,7 @@ impl Root {
             activity: Default::default(),
             history_target,
             broadcast_opt_out: false,
+            origin: LocalOrigin::DefaultShell,
             _sub: Some(sub),
         };
         self.push_state_tab(id, state, at, window, cx)
@@ -4427,6 +4456,9 @@ impl Root {
             None,
             None,
             start_dir,
+            LocalOrigin::ShellProfile {
+                name: profile.name.clone(),
+            },
             Placement::NewTab,
             window,
             cx,
@@ -4485,6 +4517,7 @@ impl Root {
         log_overrides: Option<nekoterm_store::model::LogOverrides>,
         prefetched: Option<Connected>,
         start_dir: Option<std::path::PathBuf>,
+        origin: LocalOrigin,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> PaneState {
@@ -4544,6 +4577,7 @@ impl Root {
             log_overrides,
             prefetched,
             launch,
+            origin,
             window,
             cx,
         )
@@ -4565,6 +4599,7 @@ impl Root {
             }
         };
         let (exec, args, cwd, env) = (base_spec.exec, base_spec.args, base_spec.cwd, base_spec.env);
+        let title_for_origin = title.clone();
         let launch = LocalLaunch {
             spec: Arc::new(move |c, r| nekoterm_core::SpawnSpec {
                 exec: exec.clone(),
@@ -4585,6 +4620,9 @@ impl Root {
             None,
             None,
             launch,
+            LocalOrigin::Container {
+                target: title_for_origin,
+            },
             Placement::NewTab,
             window,
             cx,
@@ -4620,6 +4658,7 @@ impl Root {
         } else {
             Some(nekoterm_core::shell::ShellKind::Posix)
         };
+        let origin_target = tab_title.clone();
         let (exec, args, cwd, env) = (base_spec.exec, base_spec.args, base_spec.cwd, base_spec.env);
         let launch = LocalLaunch {
             spec: Arc::new(move |c, r| nekoterm_core::SpawnSpec {
@@ -4641,6 +4680,9 @@ impl Root {
             None,
             None,
             launch,
+            LocalOrigin::Discovered {
+                target: origin_target,
+            },
             Placement::NewTab,
             window,
             cx,
@@ -4659,12 +4701,13 @@ impl Root {
         log_overrides: Option<nekoterm_store::model::LogOverrides>,
         prefetched: Option<Connected>,
         launch: LocalLaunch,
+        origin: LocalOrigin,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> PaneState {
         let meta = LogMeta {
             overrides: log_overrides,
-            host: "local".into(),
+            host: origin.log_host(),
             kind,
             title: title.clone(),
             stopped: false,
@@ -4694,6 +4737,7 @@ impl Root {
             activity: Default::default(),
             history_target: None,
             broadcast_opt_out: false,
+            origin,
             _sub: Some(sub),
         }
     }
@@ -4708,6 +4752,7 @@ impl Root {
         log_overrides: Option<nekoterm_store::model::LogOverrides>,
         prefetched: Option<Connected>,
         launch: LocalLaunch,
+        origin: LocalOrigin,
         at: Placement,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -4724,6 +4769,7 @@ impl Root {
             log_overrides,
             prefetched,
             launch,
+            origin,
             window,
             cx,
         );
@@ -4752,6 +4798,7 @@ impl Root {
             log_overrides,
             prefetched,
             start_dir,
+            LocalOrigin::DefaultShell,
             at,
             window,
             cx,
@@ -4768,6 +4815,7 @@ impl Root {
         log_overrides: Option<nekoterm_store::model::LogOverrides>,
         prefetched: Option<Connected>,
         start_dir: Option<std::path::PathBuf>,
+        origin: LocalOrigin,
         at: Placement,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -4784,6 +4832,7 @@ impl Root {
             log_overrides,
             prefetched,
             start_dir,
+            origin,
             window,
             cx,
         );
@@ -4885,6 +4934,7 @@ impl Root {
             activity: Default::default(),
             history_target,
             broadcast_opt_out: false,
+            origin: LocalOrigin::DefaultShell,
             _sub: Some(sub),
         }
     }
@@ -4996,6 +5046,7 @@ impl Root {
             activity: Default::default(),
             history_target,
             broadcast_opt_out: false,
+            origin: LocalOrigin::DefaultShell,
             _sub: Some(sub),
         }
     }
@@ -5099,6 +5150,7 @@ impl Root {
             activity: Default::default(),
             history_target,
             broadcast_opt_out: false,
+            origin: LocalOrigin::DefaultShell,
             _sub: Some(sub),
         }
     }
@@ -19178,6 +19230,7 @@ mod tests {
                         activity: Default::default(),
                         history_target: None,
                         broadcast_opt_out: false,
+                        origin: LocalOrigin::DefaultShell,
                         _sub: Some(dock_sub),
                     },
                 });
@@ -19359,6 +19412,7 @@ mod tests {
                     activity: Default::default(),
                     history_target: None,
                     broadcast_opt_out: false,
+                    origin: LocalOrigin::DefaultShell,
                     _sub: Some(sub),
                 };
                 r.ws.push_tab(1, "local".into(), pid, ps);
@@ -20983,6 +21037,7 @@ mod gpui_tests {
                         activity: Default::default(),
                         history_target: None,
                         broadcast_opt_out: false,
+                        origin: LocalOrigin::DefaultShell,
                         _sub: None,
                     },
                 });
@@ -23362,6 +23417,7 @@ mod gpui_tests {
                         activity: Default::default(),
                         history_target: None,
                         broadcast_opt_out: false,
+                        origin: LocalOrigin::DefaultShell,
                         _sub: None,
                     },
                 });
@@ -23609,6 +23665,7 @@ mod inband_root_tests {
                 activity: Default::default(),
                 history_target: None,
                 broadcast_opt_out: false,
+                origin: LocalOrigin::DefaultShell,
                 _sub: Some(sub),
             };
             let mut ws: Workspace<PaneState> = Workspace::default();
