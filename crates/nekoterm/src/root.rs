@@ -16602,8 +16602,7 @@ impl Render for Root {
                 );
             self.tab_tear_off_hint.set(tear);
         }
-        let (t_sel, t_close, t_new, t_new_win, t_side, t_set, t_ov, t_win_close) = (
-            this.clone(),
+        let (t_sel, t_close, t_new_win, t_side, t_set, t_ov, t_win_close) = (
             this.clone(),
             this.clone(),
             this.clone(),
@@ -16688,7 +16687,6 @@ impl Render for Root {
                         }
                     })
                 },
-                move |window, cx| t_new.update(cx, |r, cx| r.new_local_tab(window, cx)),
                 &tab_hooks,
                 &self.tab_scroll,
                 self.tab_overflow,

@@ -11,7 +11,7 @@ use crate::ui::tab_number;
 use crate::ui::tiles::Dir;
 use gpui::{Point, WindowId};
 
-/// The open shell-picker menu (`tab-new-menu` or right-click on `+`): holds the profile
+/// The open "+" menu (a click on the tab bar's `+`, or `new_tab_with_shell`): holds the profile
 /// snapshot it was built from so an async refresh cannot shift indices underneath a click.
 pub(super) struct ShellMenu {
     plan: crate::shell_picker::ShellMenuPlan,
@@ -390,7 +390,8 @@ impl Root {
             on_new_menu: Rc::new(move |at, window, cx| {
                 e_new.update(cx, |r, cx| r.open_shell_menu(at, window, cx))
             }),
-            new_tip: crate::discover::action_tip(&self.keymap, "New tab", &Action::NewTab),
+            // The "+" opens the menu; the new-tab key is shown on its first item.
+            new_tip: "New tab or connection".into(),
             close_tip: crate::discover::action_tip(&self.keymap, "Close tab", &Action::CloseTab),
         }
     }
@@ -1093,8 +1094,8 @@ impl Root {
         }
         let layouts = self.layouts.clone();
         if let Some(ActiveMenu::Shell(sm)) = &mut self.active_menu {
-            let qc_tip = self.keymap.label(&Action::QuickConnect);
-            let new_plan = crate::shell_picker::build_menu(&profiles, qc_tip.as_deref());
+            let keys = crate::shell_picker::MenuKeys::from_labels(|a| self.keymap.label(a));
+            let new_plan = crate::shell_picker::build_menu(&profiles, &keys);
             if sm.plan != new_plan {
                 let mut items = new_plan.items.clone();
                 append_layout_items(&mut items, &layouts);
@@ -1139,8 +1140,8 @@ impl Root {
         } else {
             &self.discovered_shells[..]
         };
-        let qc_tip = self.keymap.label(&Action::QuickConnect);
-        let plan = crate::shell_picker::build_menu(profiles, qc_tip.as_deref());
+        let keys = crate::shell_picker::MenuKeys::from_labels(|a| self.keymap.label(a));
+        let plan = crate::shell_picker::build_menu(profiles, &keys);
         let mut items = plan.items.clone();
         append_layout_items(&mut items, &self.layouts);
         let menu = cx.new(|cx| ContextMenu::new(items, at, self.palette, cx));
@@ -1205,9 +1206,18 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if id == crate::shell_picker::QUICK_CONNECT_ID {
-            self.open_quick_connect(None, window, cx);
-            return;
+        match id {
+            crate::shell_picker::NEW_TAB_ID => return self.new_local_tab(window, cx),
+            crate::shell_picker::QUICK_CONNECT_ID => {
+                return self.open_quick_connect(None, window, cx);
+            }
+            crate::shell_picker::CONTAINERS_ID => {
+                return self.run_action(Action::Containers, window, cx);
+            }
+            crate::shell_picker::DISCOVER_HOSTS_ID => {
+                return self.run_action(Action::DiscoverHosts, window, cx);
+            }
+            _ => {}
         }
         if id == "save_current" {
             self.save_tab_as_layout(None, window, cx);
@@ -1769,9 +1779,7 @@ mod gpui_tests {
     }
 
     #[gpui::test]
-    fn clicking_chevron_while_shell_menu_is_open_closes_instead_of_reopening(
-        cx: &mut TestAppContext,
-    ) {
+    fn clicking_plus_while_shell_menu_is_open_closes_instead_of_reopening(cx: &mut TestAppContext) {
         let (root, vcx): (_, &mut VisualTestContext) = cx.add_window_view(Root::new_for_test);
         vcx.update(|w, _| w.activate_window());
         vcx.simulate_resize(size(gpui::px(800.0), gpui::px(600.0)));
@@ -1779,19 +1787,17 @@ mod gpui_tests {
         vcx.update(|w, _| w.refresh());
         vcx.run_until_parked();
 
-        let chev = vcx
-            .debug_bounds("tab-new-menu")
-            .expect("tab-new-menu rendered");
+        let plus = vcx.debug_bounds("tab-new").expect("tab-new rendered");
 
         // First click opens shell_menu.
-        vcx.simulate_mouse_move(chev.center(), None, gpui::Modifiers::default());
+        vcx.simulate_mouse_move(plus.center(), None, gpui::Modifiers::default());
         vcx.simulate_mouse_down(
-            chev.center(),
+            plus.center(),
             gpui::MouseButton::Left,
             gpui::Modifiers::default(),
         );
         vcx.simulate_mouse_up(
-            chev.center(),
+            plus.center(),
             gpui::MouseButton::Left,
             gpui::Modifiers::default(),
         );
@@ -1803,28 +1809,28 @@ mod gpui_tests {
             Some(ActiveMenu::Shell(_))
         )));
 
-        // Second click on chevron toggles it closed rather than reopening.
+        // Second click on + toggles it closed rather than reopening.
         vcx.simulate_mouse_down(
-            chev.center(),
+            plus.center(),
             gpui::MouseButton::Left,
             gpui::Modifiers::default(),
         );
         vcx.simulate_mouse_up(
-            chev.center(),
+            plus.center(),
             gpui::MouseButton::Left,
             gpui::Modifiers::default(),
         );
         vcx.run_until_parked();
         assert!(root.read_with(vcx, |r, _| r.active_menu.is_none()));
 
-        // Third click on chevron re-opens it.
+        // Third click on + re-opens it.
         vcx.simulate_mouse_down(
-            chev.center(),
+            plus.center(),
             gpui::MouseButton::Left,
             gpui::Modifiers::default(),
         );
         vcx.simulate_mouse_up(
-            chev.center(),
+            plus.center(),
             gpui::MouseButton::Left,
             gpui::Modifiers::default(),
         );

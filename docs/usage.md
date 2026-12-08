@@ -10,7 +10,8 @@ Back to the [README](../README.md). Links and command-line forms are in
 | --- | --- |
 | Ctrl+Shift+T / Ctrl+Shift+W | new local tab / close the pane (the tab, when it has one pane; a whole tab: its × button, its right-click menu or the palette) |
 | Ctrl+Shift+N | new window |
-| Ctrl+Shift+G (also the `>_` button at the top of the sidebar, and the palette) | quick connect: SSH, Telnet or Serial; see "Quick connect" below |
+| Ctrl+Shift+G (also "Quick connect..." in the tab bar's `+` menu, and the palette) | quick connect: SSH, Telnet or Serial; see "Quick connect" below |
+| `+` at the end of the tab bar | one menu for everything new: "New tab" (the default shell, selected, so `+` then Enter is a plain tab), the other shells and WSL distributions, Quick connect, Containers (Docker / Kubernetes), Discover hosts (Tailscale / Cloud / VMs), saved layouts. The new-tab key still opens the default shell straight away; a pane dropped on `+` becomes a tab |
 | Ctrl+Tab / Ctrl+Shift+Tab | next / previous tab |
 | Ctrl+Alt+1 to Ctrl+Alt+8, Ctrl+Alt+9 | switch to the tab with that number (shown at the start of the tab; setting "Show tab numbers"); 9 is always the last tab. Rebindable in Settings, Keybindings |
 | Ctrl+Alt+PageUp / Ctrl+Alt+PageDown | move the tab left / right (also in the tab's right-click menu and the palette); drag a tab along the strip to move it, or onto the terminal area to dock it as a split beside the pane under the pointer (left, right, top or bottom half; you drag a tab from the strip onto the content of the tab that is shown, not onto another tab in the strip); Esc cancels the drag |
@@ -28,6 +29,7 @@ Back to the [README](../README.md). Links and command-line forms are in
 | Ctrl+Shift+B | toggle the sidebar (width is draggable and remembered) |
 | Ctrl+Shift+E / Ctrl+Shift+L | focus the bookmark list / the search box |
 | Ctrl+Shift+O | new bookmark |
+| top of the bookmark list | the search box, with the filter button (≡) inside it on the right (filter by protocol or tag, and sort; lit while a filter or sort is on), and `+` with New bookmark and New group (both in the selected group). Quick connect and finding hosts are in the tab bar's `+` menu |
 | Ctrl+, | settings (fonts, theme, cursor, scrollback, keybindings, secrets) |
 | Ctrl+Shift+P | command palette: every action with its shortcut (also the command button in the tab bar). A dim line at its bottom names the key that opens it and that Esc closes it (only "Esc closes" when no key opens it; the line is left out when the window is too short for it and a few rows) |
 | Ctrl+Shift+/ (Ctrl+?) | keyboard shortcuts sheet (also the keyboard button in the tab bar and the palette entry "Keyboard shortcuts"). F1 is left to full-screen programs (htop, mc, vim help); you can bind F1 to "Keyboard shortcuts" in Settings, Keybindings |
@@ -58,7 +60,7 @@ Turn it off with **Show activity on background tabs** in Settings, Window (on by
 
 ## Quick connect
 
-You do not need a bookmark to connect. Ctrl+Shift+G, the `>_` button at the top of the sidebar (next to `+`), the "Quick connect"
+You do not need a bookmark to connect. Ctrl+Shift+G, "Quick connect..." in the tab bar's `+` menu, the "Quick connect"
 button of the empty sidebar and the palette entry "Quick connect (SSH, telnet, serial)" open the quick-connect bar under the tab
 strip. The first row takes an address; the second row has the fields:
 

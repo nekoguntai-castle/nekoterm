@@ -24,10 +24,10 @@ use crate::ui::tree::{
 };
 use crate::ui::widgets::{ButtonKind, button};
 use gpui::{
-    AnyElement, AppContext, Bounds, Context, DragMoveEvent, Entity, EventEmitter, FocusHandle,
-    Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels,
-    Point, Render, StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle,
-    Window, canvas, div, px,
+    AnyElement, AppContext, Bounds, ClickEvent, Context, DragMoveEvent, Entity, EventEmitter,
+    FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    ParentElement, Pixels, Point, Render, StatefulInteractiveElement, Styled, Subscription,
+    UniformListScrollHandle, Window, canvas, div, px,
 };
 use nekoterm_store::layouts::SavedLayout;
 use nekoterm_store::model::{GroupNode, Tree};
@@ -829,6 +829,8 @@ struct Loaded {
 
 #[derive(Clone)]
 enum MenuTarget {
+    /// The header's "+": a new bookmark or group in the selection.
+    Add,
     Bookmark(String),
     Group(String),
     SshConfig(nekoterm_core::ssh::HostSummary),
@@ -903,6 +905,9 @@ pub struct Sidebar {
     scroll: UniformListScrollHandle,
     list_bounds: Rc<Cell<Bounds<Pixels>>>,
     menu: Option<(Entity<ContextMenu>, MenuTarget, Subscription)>,
+    /// When and where a click outside last closed the "+" menu: a click on "+" itself closes it,
+    /// and must not open it again straight away.
+    add_menu_dismissed: Option<(std::time::Instant, Point<Pixels>)>,
     hint: Option<DropHint>,
     /// The Recent connections section is expanded.
     recent_open: bool,
@@ -935,8 +940,12 @@ impl Focusable for Sidebar {
 
 impl Sidebar {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Sidebar {
-        let search =
-            cx.new(|cx| TextField::new("sidebar-search", cx).placeholder("Search bookmarks"));
+        let search = cx.new(|cx| {
+            TextField::new("sidebar-search", cx)
+                .placeholder("Search bookmarks")
+                // Room on the right for the filter button drawn inside the box.
+                .with_padding(6.0, 26.0)
+        });
         let sub = cx.subscribe_in(
             &search,
             window,
@@ -982,6 +991,7 @@ impl Sidebar {
             scroll: UniformListScrollHandle::new(),
             list_bounds: Rc::new(Cell::new(Bounds::default())),
             menu: None,
+            add_menu_dismissed: None,
             hint: None,
             recent_open: true,
             recent_timer: None,
@@ -1638,6 +1648,47 @@ impl Sidebar {
         cx.notify();
     }
 
+    /// The header's "+" menu: New bookmark and New group (in the selected group, as the old
+    /// header buttons did). Quick connect and finding hosts are in the tab bar's "+" menu.
+    fn open_add_menu(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.menu, Some((_, MenuTarget::Add, _))) {
+            self.menu = None;
+            window.focus(&self.focus);
+            cx.notify();
+            return;
+        }
+        if let Some((when, pos)) = self.add_menu_dismissed.take()
+            && add_menu_click_closed_it(when.elapsed(), pos, at)
+        {
+            return;
+        }
+        let items = add_menu_items();
+        let p = palette::current(cx);
+        let menu = cx.new(|cx| ContextMenu::new(items, at, p, cx));
+        let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
+            let target = this.menu.as_ref().map(|m| m.1.clone());
+            this.menu = None;
+            let restore = match ev {
+                MenuEvent::Chosen(_) => true,
+                MenuEvent::Dismissed => {
+                    if let Some(pos) = m.read(cx).dismissed_outside_at() {
+                        this.add_menu_dismissed = Some((std::time::Instant::now(), pos));
+                    }
+                    crate::ui::focus::restore_after_dismiss(window.focused(cx), m.focus_handle(cx))
+                }
+            };
+            if restore {
+                window.focus(&this.focus);
+            }
+            if let (MenuEvent::Chosen(id), Some(t)) = (ev, target) {
+                this.menu_chosen(id, t, window, cx);
+            }
+            cx.notify();
+        });
+        self.menu = Some((menu, MenuTarget::Add, sub));
+        cx.notify();
+    }
+
     fn menu_chosen(
         &mut self,
         id: &str,
@@ -1678,6 +1729,8 @@ impl Sidebar {
             ("down", t) => self.move_step(t, 1, cx),
             ("delete", MenuTarget::Bookmark(b)) => self.delete_prompt(&b, cx),
             ("delete", MenuTarget::Group(g)) => self.delete_prompt(&g, cx),
+            ("add_bookmark", MenuTarget::Add) => self.new_bookmark_in_selection(cx),
+            ("add_group", MenuTarget::Add) => self.new_group_prompt(None, cx),
             ("ssh_connect", MenuTarget::SshConfig(h)) => {
                 cx.emit(AppRequest::ConnectQuick(h.alias));
             }
@@ -1932,7 +1985,7 @@ impl Sidebar {
                     ),
                 }
             }
-            MenuTarget::SshConfig(_) => {}
+            MenuTarget::SshConfig(_) | MenuTarget::Add => {}
         }
     }
 
@@ -2013,7 +2066,7 @@ impl Sidebar {
                 ),
                 _ => return,
             },
-            MenuTarget::SshConfig(_) => return,
+            MenuTarget::SshConfig(_) | MenuTarget::Add => return,
         };
         let mut options = vec![SelectOption::new("", "(top level)")];
         options.extend(
@@ -2040,7 +2093,7 @@ impl Sidebar {
                             |s, _, cx| s.changed(cx),
                         );
                     }
-                    MenuTarget::SshConfig(_) => {}
+                    MenuTarget::SshConfig(_) | MenuTarget::Add => {}
                 });
             });
         let p = palette::current(cx);
@@ -3251,16 +3304,6 @@ impl Render for Sidebar {
             return root;
         }
 
-        let quick_tip = cx
-            .try_global::<crate::app::KeymapGlobal>()
-            .map(|k| {
-                crate::discover::action_tip(
-                    &k.0,
-                    "Quick connect",
-                    &crate::actions::Action::QuickConnect,
-                )
-            })
-            .unwrap_or_else(|| "Quick connect".to_string());
         let header_btn = |id: &'static str, label: &'static str, active: bool| {
             let (bg, fg, border) = if active {
                 (p.accent, p.accent_text, p.accent)
@@ -3293,52 +3336,76 @@ impl Render for Sidebar {
                 .child(label)
         };
         let filter_active = self.show_filter_bar() || self.sort_mode != SortMode::Manual;
+        // The header is the search box (with the filter button inside it) and one "+". Quick
+        // connect, containers and host discovery are in the tab bar's "+" menu: this panel is
+        // for the saved bookmarks.
+        let filter_btn = {
+            let fg = if filter_active {
+                p.accent_fg
+            } else {
+                p.text_dim
+            };
+            let mut b = div()
+                .id("sb-filter-toggle")
+                .debug_selector(|| "sb-filter-toggle".to_string())
+                .flex_none()
+                .w(px(20.0))
+                .h(px(20.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(3.0))
+                .text_size(px(13.0))
+                .text_color(hsla(fg))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
+                .child("\u{2261}")
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|s, _e, _w, cx| {
+                    cx.stop_propagation();
+                    s.toggle_filter_bar(cx);
+                }));
+            if filter_active {
+                b = b.bg(crate::ui::palette::hsla_a(p.accent, 0.18));
+            }
+            with_tooltip(
+                b,
+                if filter_active {
+                    "Filter & sort bookmarks (on)"
+                } else {
+                    "Filter & sort bookmarks"
+                },
+                p,
+            )
+        };
+        let search_box = div()
+            .debug_selector(|| "sb-search-box".to_string())
+            .flex_1()
+            .min_w(px(0.0))
+            .relative()
+            .child(self.search.clone())
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right(px(3.0))
+                    .flex()
+                    .items_center()
+                    .child(filter_btn),
+            );
         let header = div()
             .flex()
             .flex_row()
             .items_center()
             .gap(px(3.0))
             .p(px(6.0))
-            .child(div().flex_1().min_w(px(0.0)).child(self.search.clone()))
+            .child(search_box)
             .child(with_tooltip(
-                header_btn("sb-filter-toggle", "\u{2261}", filter_active)
-                    .on_click(cx.listener(|s, _e, _w, cx| s.toggle_filter_bar(cx))),
-                "Filter & sort bookmarks",
-                p,
-            ))
-            .child(with_tooltip(
-                header_btn("sb-containers", "\u{2b21}", false).on_click(cx.listener(
-                    |_s, _e, _w, cx| cx.emit(AppRequest::Run(crate::actions::Action::Containers)),
+                header_btn("sb-add", "+", false).on_click(cx.listener(
+                    |s, e: &ClickEvent, window, cx| s.open_add_menu(e.position(), window, cx),
                 )),
-                "Containers (Docker / Kubernetes)",
-                p,
-            ))
-            .child(with_tooltip(
-                header_btn("sb-discover-hosts", "\u{25ce}", false).on_click(cx.listener(
-                    |_s, _e, _w, cx| {
-                        cx.emit(AppRequest::Run(crate::actions::Action::DiscoverHosts))
-                    },
-                )),
-                "Discover hosts (Tailscale / Cloud / VMs)",
-                p,
-            ))
-            .child(with_tooltip(
-                header_btn("sb-quick-connect", ">_", false).on_click(cx.listener(
-                    |_s, _e, _w, cx| cx.emit(AppRequest::Run(crate::actions::Action::QuickConnect)),
-                )),
-                quick_tip,
-                p,
-            ))
-            .child(with_tooltip(
-                header_btn("sb-new-bookmark", "+", false)
-                    .on_click(cx.listener(|s, _e, _w, cx| s.new_bookmark_in_selection(cx))),
-                "New bookmark",
-                p,
-            ))
-            .child(with_tooltip(
-                header_btn("sb-new-group", "\u{25a3}", false)
-                    .on_click(cx.listener(|s, _e, _w, cx| s.new_group_prompt(None, cx))),
-                "New group",
+                "New bookmark or group",
                 p,
             ));
 
@@ -4910,12 +4977,33 @@ mod tests {
             vcx.run_until_parked();
             let sb_bounds = vcx.debug_bounds("sidebar").expect("sidebar debug bounds");
             let mut prev_right: Option<Pixels> = None;
-            for id in [
-                "sb-filter-toggle",
+            // The header is the search box and one "+"; the filter button sits inside the box.
+            let search = vcx
+                .debug_bounds("sb-search-box")
+                .unwrap_or_else(|| panic!("search box missing at width {width}"));
+            let filter = vcx
+                .debug_bounds("sb-filter-toggle")
+                .unwrap_or_else(|| panic!("filter button missing at width {width}"));
+            assert!(
+                filter.left() >= search.left()
+                    && filter.right() <= search.right() + px(0.5)
+                    && filter.top() >= search.top() - px(0.5)
+                    && filter.bottom() <= search.bottom() + px(0.5),
+                "filter button not inside the search box at {width}: {filter:?} in {search:?}"
+            );
+            for gone in [
+                "sb-containers",
+                "sb-discover-hosts",
                 "sb-quick-connect",
                 "sb-new-bookmark",
                 "sb-new-group",
             ] {
+                assert!(
+                    vcx.debug_bounds(gone).is_none(),
+                    "{gone} should no longer be in the header"
+                );
+            }
+            for id in ["sb-search-box", "sb-add"] {
                 let b = vcx
                     .debug_bounds(id)
                     .unwrap_or_else(|| panic!("{id} missing at width {width}"));
@@ -4942,6 +5030,72 @@ mod tests {
             );
         }
     }
+
+    #[cfg(all(test, not(windows)))]
+    #[gpui::test]
+    fn gpui_sidebar_plus_opens_new_bookmark_and_group_menu_and_toggles(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let services = crate::app::Services::new(store);
+        let themes = Arc::new(nekoterm_store::theme::builtin_themes());
+        let palette = Palette::from_theme(&themes[0]);
+        cx.update(|cx| {
+            cx.set_global(services);
+            cx.set_global(crate::app::SettingsGlobal(Arc::new(
+                nekoterm_store::settings::AppSettings::default(),
+            )));
+            cx.set_global(crate::app::ThemesGlobal(themes));
+            cx.set_global(palette);
+            cx.set_global(crate::app::ProfilesGlobal(Arc::new(Vec::new())));
+            cx.set_global(crate::app::KeymapGlobal(Default::default()));
+        });
+        let (sb, vcx): (Entity<Sidebar>, &mut gpui::VisualTestContext) =
+            cx.add_window_view(Sidebar::new);
+        vcx.simulate_resize(gpui::size(px(260.0), px(480.0)));
+        vcx.run_until_parked();
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+        let plus = vcx.debug_bounds("sb-add").expect("sb-add laid out");
+        let click = |vcx: &mut gpui::VisualTestContext| {
+            vcx.simulate_mouse_move(plus.center(), None, gpui::Modifiers::default());
+            vcx.simulate_mouse_down(plus.center(), MouseButton::Left, gpui::Modifiers::default());
+            vcx.simulate_mouse_up(plus.center(), MouseButton::Left, gpui::Modifiers::default());
+            vcx.run_until_parked();
+            vcx.update(|w, _| w.refresh());
+            vcx.run_until_parked();
+        };
+        click(vcx);
+        assert!(
+            sb.read_with(vcx, |s, _| matches!(s.menu, Some((_, MenuTarget::Add, _)))),
+            "a click on + opens its menu"
+        );
+        // A second click on "+" closes it rather than opening it again.
+        click(vcx);
+        assert!(
+            sb.read_with(vcx, |s, _| s.menu.is_none()),
+            "a second click closes it"
+        );
+        // And a third opens it again.
+        click(vcx);
+        assert!(sb.read_with(vcx, |s, _| matches!(s.menu, Some((_, MenuTarget::Add, _)))));
+    }
+}
+
+/// What the header's "+" offers.
+fn add_menu_items() -> Vec<MenuItem> {
+    vec![
+        MenuItem::new("add_bookmark", "New bookmark..."),
+        MenuItem::new("add_group", "New group..."),
+    ]
+}
+
+/// A click on "+" at `at` that comes right after a click outside the open "+" menu at `pos`
+/// (`elapsed` ago) is that same click: it closed the menu and opens nothing.
+fn add_menu_click_closed_it(elapsed: Duration, pos: Point<Pixels>, at: Point<Pixels>) -> bool {
+    elapsed < Duration::from_millis(500)
+        && (pos.x - at.x).abs() <= px(8.0)
+        && (pos.y - at.y).abs() <= px(8.0)
 }
 
 /// The empty-sidebar tip about the Files button; the key is the one bound now (none: not named).
@@ -5004,8 +5158,10 @@ fn quick_connect_recent_empty_text(key: Option<&str>) -> String {
 #[cfg(test)]
 mod files_tip_tests {
     use super::{
-        files_tip, next_age_tick, quick_connect_empty_tip, quick_connect_recent_empty_text,
+        add_menu_click_closed_it, add_menu_items, files_tip, next_age_tick,
+        quick_connect_empty_tip, quick_connect_recent_empty_text,
     };
+    use gpui::px;
     use std::time::Duration;
 
     #[test]
@@ -5109,6 +5265,34 @@ mod files_tip_tests {
         assert!(!quick_connect_empty_tip(None).contains('('));
         assert!(quick_connect_empty_tip(None).contains("SSH, telnet, serial, RDP or VNC"));
         assert!(!quick_connect_recent_empty_text(None).contains('('));
+    }
+
+    #[test]
+    fn add_menu_offers_new_bookmark_and_group_only() {
+        let ids: Vec<String> = add_menu_items().into_iter().map(|i| i.id).collect();
+        assert_eq!(ids, ["add_bookmark", "add_group"]);
+    }
+
+    #[test]
+    fn a_click_on_plus_right_after_closing_its_menu_opens_nothing() {
+        let at = gpui::point(px(200.0), px(20.0));
+        let near = gpui::point(px(203.0), px(22.0));
+        let far = gpui::point(px(100.0), px(300.0));
+        assert!(add_menu_click_closed_it(
+            Duration::from_millis(30),
+            near,
+            at
+        ));
+        assert!(!add_menu_click_closed_it(
+            Duration::from_millis(30),
+            far,
+            at
+        ));
+        assert!(!add_menu_click_closed_it(
+            Duration::from_millis(900),
+            near,
+            at
+        ));
     }
 }
 
