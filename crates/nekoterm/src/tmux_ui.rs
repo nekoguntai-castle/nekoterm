@@ -1393,6 +1393,9 @@ impl TmuxController {
                     }
                 }
                 TmuxEvent::WindowAdd(window) => {
+                    // A window that left the session and is back (moved or linked again) is open
+                    // again: this add is newer than its close.
+                    self.closed_windows.remove(&window);
                     self.window_names
                         .entry(window)
                         .or_insert_with(|| window.to_string());
@@ -1553,6 +1556,11 @@ impl TmuxController {
                                 if ok {
                                     for line in &lines {
                                         if let Some(listed) = parse_list_windows_line(line) {
+                                            // A window tmux has closed since the listing was
+                                            // sent never comes back, and leaves nothing behind.
+                                            if self.closed_windows.contains(&listed.window) {
+                                                continue;
+                                            }
                                             self.window_names.insert(listed.window, listed.name);
                                             self.window_indexes.insert(listed.window, listed.index);
                                             if listed.active {
@@ -1562,11 +1570,8 @@ impl TmuxController {
                                             // `%layout-change`; the list only gives it its index
                                             // and name. A window with no tab gets it here: tmux
                                             // sends no `%layout-change` for a `new-window` that
-                                            // already has the client's size. A window tmux has
-                                            // closed since never comes back.
-                                            if self.window_to_tab.contains_key(&listed.window)
-                                                || self.closed_windows.contains(&listed.window)
-                                            {
+                                            // already has the client's size.
+                                            if self.window_to_tab.contains_key(&listed.window) {
                                                 continue;
                                             }
                                             if let Some(sync) = self.apply_window_layout(
@@ -3836,6 +3841,38 @@ mod tests {
             "only the open window gets a tab"
         );
         assert_eq!(ctl.tab_count(), 1);
+        assert!(
+            !ctl.window_indexes.contains_key(&TmuxWindowId(1)),
+            "the stale answer leaves nothing behind for the closed window"
+        );
+    }
+
+    #[test]
+    fn a_window_that_left_the_session_and_came_back_gets_its_tab_again() {
+        let (mut ctl, _pane) = attach_one_pane();
+        let (lay1, lay2) = (lay("80x24,0,0,1"), lay("80x24,0,0,2"));
+        // Window @2 arrives and gets its tab.
+        ctl.feed_wire_bytes(b"%window-add @2\n");
+        let both = format!("%begin 70 70 1\n@1 1 0 {lay1} one\n@2 0 1 {lay2} two\n%end 70 70 1\n");
+        ctl.feed_wire_bytes(both.as_bytes());
+        assert_eq!(ctl.tab_count(), 2);
+        // It is moved to another session: closed here.
+        ctl.feed_wire_bytes(b"%window-close @2\n");
+        let one = format!("%begin 71 71 1\n@1 1 0 {lay1} one\n%end 71 71 1\n");
+        ctl.feed_wire_bytes(one.as_bytes());
+        assert_eq!(ctl.tab_count(), 1);
+        // A stale answer must not leave anything behind for the closed window.
+        assert!(!ctl.window_names.contains_key(&TmuxWindowId(2)));
+        // It is moved back: the same window id is added again, at a size that brings no
+        // `%layout-change`, so only the listing can give it its tab.
+        ctl.feed_wire_bytes(b"%window-add @2\n");
+        let both = format!("%begin 72 72 1\n@1 1 0 {lay1} one\n@2 0 1 {lay2} two\n%end 72 72 1\n");
+        let got = synced(ctl.feed_wire_bytes(both.as_bytes()));
+        assert!(
+            got.iter().any(|(w, ..)| *w == TmuxWindowId(2)),
+            "the window that came back gets a tab"
+        );
+        assert_eq!(ctl.tab_count(), 2);
     }
 
     #[test]
