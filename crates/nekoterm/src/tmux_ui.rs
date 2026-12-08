@@ -1223,6 +1223,26 @@ impl TmuxController {
                                             if listed.active {
                                                 self.listed_active = Some(listed.window);
                                             }
+                                            // `new-window` announces only `%window-add`; no
+                                            // `%layout-change` follows when the window already
+                                            // has the client's size. The list is where its
+                                            // layout first shows, so a window with no tab yet
+                                            // (and still open as far as events say) gets it here.
+                                            if !self.window_to_tab.contains_key(&listed.window)
+                                                && self
+                                                    .client
+                                                    .state()
+                                                    .windows
+                                                    .contains_key(&listed.window)
+                                                && let Some(sync) = self.apply_window_layout(
+                                                    listed.window,
+                                                    &listed.layout,
+                                                    listed.active,
+                                                    true,
+                                                )
+                                            {
+                                                actions.push(sync);
+                                            }
                                         }
                                     }
                                     actions.push(TmuxUiAction::ActiveWindowChanged);
@@ -1274,6 +1294,7 @@ impl TmuxController {
                 TmuxEvent::UnlinkedWindowAdd(_)
                 | TmuxEvent::UnlinkedWindowClose(_)
                 | TmuxEvent::UnlinkedWindowRenamed { .. }
+                | TmuxEvent::SessionRenamed { .. }
                 | TmuxEvent::SessionsChanged => {}
             }
         }
@@ -1935,6 +1956,110 @@ mod tests {
         // Its answer has not come: a further change does not ask again until it does.
         assert_eq!(lists(ctl.feed_wire_bytes(b"%window-add @4\n")), 0);
     }
+    /// A controller attached to session `$0 work` with window `@1` (current, index 0) listed and
+    /// every attach-time command answered.
+    fn attached_with_one_window() -> TmuxController {
+        let mut ctl = TmuxController::new(None);
+        let lay = with_checksum("80x24,0,0,5");
+        let _ = ctl.feed_wire_bytes(b"\x1bP1000p");
+        let init = format!(
+            "%begin 1 1 0\n%end 1 1 0\n%session-changed $0 work\n%begin 2 2 1\n%end 2 2 1\n%begin 3 3 1\n@1 1 0 {lay} a\n%end 3 3 1\n"
+        );
+        let _ = ctl.feed_wire_bytes(init.as_bytes());
+        assert_eq!(ctl.all_virtual_tab_ids().len(), 1);
+        // The capture-pane for the listed window's pane is still unanswered: answer it.
+        let mut replies = String::new();
+        for n in 10..10 + ctl.client.pending_command_count() {
+            replies.push_str(&format!("%begin {n} {n} 1\n%end {n} {n} 1\n"));
+        }
+        let _ = ctl.feed_wire_bytes(replies.as_bytes());
+        assert_eq!(ctl.client.pending_command_count(), 0);
+        ctl
+    }
+
+    fn synced_windows(actions: &[TmuxUiAction]) -> Vec<TmuxWindowId> {
+        actions
+            .iter()
+            .filter_map(|a| match a {
+                TmuxUiAction::WindowSynced { window, .. } => Some(*window),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_window_added_by_tmux_gets_its_tab_from_the_refresh_reply() {
+        let mut ctl = attached_with_one_window();
+        let (lay1, lay2) = (with_checksum("80x24,0,0,5"), with_checksum("80x24,0,0,6"));
+        // `new-window` announces only `%window-add` (no `%layout-change` follows).
+        let _ = ctl.feed_wire_bytes(b"%window-add @2\n");
+        let reply = format!("%begin 4 4 1\n@1 0 0 {lay1} a\n@2 1 1 {lay2} b\n%end 4 4 1\n");
+        let actions = ctl.feed_wire_bytes(reply.as_bytes());
+        assert_eq!(synced_windows(&actions), vec![TmuxWindowId(2)]);
+        assert_eq!(ctl.all_virtual_tab_ids().len(), 2);
+        // A later layout-change for the same window reuses its tab.
+        let before = ctl.all_virtual_tab_ids();
+        let _ = ctl.feed_wire_bytes(format!("%layout-change @2 {lay2} {lay2} *\n").as_bytes());
+        assert_eq!(ctl.all_virtual_tab_ids(), before);
+    }
+
+    #[test]
+    fn the_refresh_reply_updates_indexes_and_order_without_duplicating_tabs() {
+        let mut ctl = attached_with_one_window();
+        let (lay1, lay2) = (with_checksum("80x24,0,0,5"), with_checksum("80x24,0,0,6"));
+        let _ = ctl.feed_wire_bytes(b"%window-add @2\n");
+        // @2 was created first in index order (tmux renumbered), @1 moved to index 1.
+        let reply = format!("%begin 4 4 1\n@2 0 0 {lay2} b\n@1 1 1 {lay1} a\n%end 4 4 1\n");
+        let actions = ctl.feed_wire_bytes(reply.as_bytes());
+        assert_eq!(synced_windows(&actions), vec![TmuxWindowId(2)]);
+        let order: Vec<(u64, Option<u32>)> = ctl
+            .gateway_summary()
+            .windows
+            .iter()
+            .map(|w| (w.window.as_u64(), w.index))
+            .collect();
+        assert_eq!(order, vec![(2, Some(0)), (1, Some(1))]);
+        assert_eq!(ctl.all_virtual_tab_ids().len(), 2);
+    }
+
+    #[test]
+    fn a_stale_refresh_reply_after_a_session_switch_is_ignored() {
+        let mut ctl = attached_with_one_window();
+        let lay2 = with_checksum("80x24,0,0,6");
+        let out = ctl.feed_wire_bytes(b"%window-add @2\n");
+        assert!(out.iter().any(|a| matches!(a, TmuxUiAction::Outbound(_))));
+        // The session switches before the refresh is answered.
+        let _ = ctl.feed_wire_bytes(b"%session-changed $1 other\n");
+        assert!(ctl.all_virtual_tab_ids().is_empty());
+        let reply = format!("%begin 4 4 1\n@2 1 0 {lay2} b\n%end 4 4 1\n");
+        let actions = ctl.feed_wire_bytes(reply.as_bytes());
+        assert!(synced_windows(&actions).is_empty());
+        assert!(ctl.all_virtual_tab_ids().is_empty());
+    }
+
+    #[test]
+    fn a_refresh_reply_for_a_window_tmux_already_closed_makes_no_tab() {
+        let mut ctl = attached_with_one_window();
+        let lay2 = with_checksum("80x24,0,0,6");
+        let _ = ctl.feed_wire_bytes(b"%window-add @2\n%window-close @2\n");
+        let reply = format!("%begin 4 4 1\n@2 1 0 {lay2} b\n%end 4 4 1\n");
+        let actions = ctl.feed_wire_bytes(reply.as_bytes());
+        assert!(synced_windows(&actions).is_empty());
+        assert_eq!(ctl.all_virtual_tab_ids().len(), 1);
+    }
+
+    #[test]
+    fn the_summary_follows_a_session_rename_of_the_attached_session_only() {
+        let mut ctl = attached_with_one_window();
+        assert_eq!(ctl.gateway_summary().session_name.as_deref(), Some("work"));
+        let _ = ctl.feed_wire_bytes(b"%session-renamed $5 other\n");
+        assert_eq!(ctl.gateway_summary().session_name.as_deref(), Some("work"));
+        let _ = ctl.feed_wire_bytes(b"%session-renamed $0 build\n");
+        assert_eq!(ctl.gateway_summary().session_name.as_deref(), Some("build"));
+        let _ = ctl.feed_wire_bytes(b"%session-renamed $0\n%session-renamed zz yy\n");
+        assert_eq!(ctl.gateway_summary().session_name.as_deref(), Some("build"));
+    }
+
     #[test]
     fn a_listed_window_carries_its_tmux_index() {
         let lay = with_checksum("80x24,0,0,5");
