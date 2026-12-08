@@ -23,8 +23,31 @@ impl OpenedFrom {
         super::live_bookmark(self.id.as_deref(), edited)
     }
 
-    /// A quick connect was saved as this bookmark: the pane belongs to it from now on.
-    pub(crate) fn adopt(&mut self, id: String) {
+    /// A quick connect was saved as this bookmark: the pane belongs to it from now on, unless
+    /// the pane was edited (`edited`: the view's own flag; it is connected somewhere else than the
+    /// address that was saved). Says whether it was adopted: only then may the caller take
+    /// anything else (layers, fingerprint) from the bookmark.
+    #[must_use]
+    pub(crate) fn adopt(&mut self, id: String, edited: bool) -> bool {
+        if edited {
+            return false;
+        }
         self.id = Some(id);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OpenedFrom;
+
+    #[test]
+    fn an_edited_pane_does_not_adopt_a_bookmark() {
+        let mut o = OpenedFrom::new(None);
+        assert!(!o.adopt("bm".into(), true));
+        assert_eq!(o.live(false), None);
+        assert!(o.adopt("bm".into(), false));
+        assert_eq!(o.live(false), Some("bm"));
+        assert_eq!(o.live(true), None);
     }
 }

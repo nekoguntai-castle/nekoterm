@@ -183,6 +183,26 @@ pub struct SshStart {
     /// An explicit live lease to reuse (e.g. opening Files from an active X11 SSH pane).
     /// Consumed once by [`SshView::start_connect`] and never retained across reconnects.
     pub reuse_lease: Option<SharedSshLease>,
+    /// How many times "Edit and retry" pointed this start elsewhere; part of its
+    /// [`ConnectionIdentity`]. Only [`SshStart::retarget`] moves it (the count is private).
+    pub retargets: Retargets,
+}
+
+/// The "Edit and retry" count of an [`SshStart`]. Made as `Default` (none); only
+/// [`SshStart::retarget`] counts one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Retargets(u32);
+
+/// What an SSH pane is connected as, for what is learned from its shell (the Follow home): the
+/// target it logs in to and its "Edit and retry" count. It changes when the pane is pointed
+/// somewhere else ("Edit and retry", a login name typed for a target without one, a reconnect
+/// to a bookmark whose address changed). It does not change when a quick connect is saved as a
+/// bookmark (the session stays where it is) or on a reconnect to the same target. Limit: jump
+/// hosts and proxy are not part of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectionIdentity {
+    dest: Destination,
+    retargets: Retargets,
 }
 
 impl SshStart {
@@ -244,6 +264,16 @@ impl SshStart {
         self.force_new_connection = true;
         self.reuse_lease = None;
         self.label = format!("{}@{}", t.user, t.host);
+        self.retargets = Retargets(self.retargets.0.wrapping_add(1));
+    }
+
+    /// What this start connects as (see [`ConnectionIdentity`]).
+    pub fn connection_identity(&self) -> ConnectionIdentity {
+        let t = &self.opts.target;
+        ConnectionIdentity {
+            dest: Destination::new(&t.host, t.port, &t.user),
+            retargets: self.retargets,
+        }
     }
 
     /// The user name typed for a target that asked for one: log in as `name`, and the label names
@@ -293,6 +323,7 @@ impl SshStart {
             degraded_secrets: false,
             force_new_connection: false,
             reuse_lease: None,
+            retargets: Default::default(),
         })
     }
 }
@@ -1708,6 +1739,7 @@ impl SshView {
             degraded_secrets: false,
             force_new_connection: false,
             reuse_lease: None,
+            retargets: Default::default(),
         };
         let theme = Arc::new(Theme::from_store(
             &nekoterm_store::theme::builtin_themes()[0],
@@ -2103,6 +2135,7 @@ impl SshView {
             degraded_secrets: false,
             force_new_connection: false,
             reuse_lease: None,
+            retargets: Default::default(),
         };
         let queue = nekoterm_core::ssh::sftp::TransferQueue::new(Default::default()).expect("q");
         let files_view = cx.new(|cx| FilesView::new(host.into(), queue, false, None, cx));
@@ -2137,6 +2170,7 @@ impl SshView {
             degraded_secrets: false,
             force_new_connection: false,
             reuse_lease: None,
+            retargets: Default::default(),
         };
         let mut v = SshView {
             ssh_conn: None,
@@ -3024,11 +3058,9 @@ impl SshView {
         host_key_for(&self.start, self.down_state.edited())
     }
 
-    /// What this pane is connected as now: its host for the Files toggle and its target. Both
-    /// change when "Edit and retry" points the pane elsewhere; a reconnect to the same target
-    /// keeps them.
+    /// What this pane is connected as now (see [`ConnectionIdentity`]).
     pub fn connection_identity(&self) -> ConnectionIdentity {
-        (self.host_key(), self.current_target())
+        self.start.connection_identity()
     }
 
     pub(crate) fn files_destination(&self) -> Option<Destination> {
@@ -5807,9 +5839,6 @@ pub fn offer_matches_login(saved: &Destination, login: &Destination) -> bool {
     saved == login
 }
 
-/// What an SSH pane is connected as (`SshView::connection_identity`).
-pub type ConnectionIdentity = (crate::files_toggle::HostKey, Destination);
-
 /// Host identity of an SSH pane for the Files toggle: its bookmark while pointing at the bookmark,
 /// or its concrete target once retargeted via "Edit and retry" (or when opened without a bookmark).
 fn host_key_for(start: &SshStart, edited: bool) -> crate::files_toggle::HostKey {
@@ -6272,6 +6301,43 @@ mod tests {
         assert_eq!(s.agent_forwarding, crate::agent_fwd::Plan::QUICK);
         assert!(s.destination.is_none(), "no saved password, no save offer");
         assert_eq!(s.label, "eve@new.example");
+    }
+
+    #[test]
+    fn the_connection_identity_changes_only_when_the_target_does() {
+        let s = loaded_start(Strict::Ask);
+        let id = s.connection_identity();
+        // A reconnect to the same target runs the same start again.
+        assert_eq!(s.clone().connection_identity(), id);
+        // Saving a quick connect as a bookmark (what `SshView::adopt_bookmark` writes on the
+        // start) moves nothing.
+        let mut adopted = s.clone();
+        adopted.bookmark_id = Some("bm-saved".into());
+        adopted.destination = Some(Destination::new(
+            &s.opts.target.host,
+            s.opts.target.port,
+            &s.opts.target.user,
+        ));
+        assert_eq!(adopted.connection_identity(), id);
+        // Edit and retry to another host is another connection.
+        let mut e = s.clone();
+        e.retarget(&edited());
+        assert_ne!(e.connection_identity(), id);
+        // So is Edit and retry to the very same address: what the shell said before is not
+        // known to be true of the new session.
+        let mut same = s.clone();
+        same.retarget(&crate::disconnect::Target {
+            host: s.opts.target.host.clone(),
+            port: s.opts.target.port,
+            user: s.opts.target.user.clone(),
+        });
+        assert_ne!(same.connection_identity(), id);
+        assert_ne!(same.connection_identity(), e.connection_identity());
+        // A login name typed for a target without one is a new login (it is typed before the
+        // shell runs, so nothing learned is lost).
+        let mut u = s.clone();
+        u.set_user("someone-else");
+        assert_ne!(u.connection_identity(), id);
     }
 
     #[test]
@@ -6930,6 +6996,7 @@ mod tests {
             degraded_secrets: false,
             force_new_connection: false,
             reuse_lease: None,
+            retargets: Default::default(),
         };
         let (view, cx) = cx.add_window_view(|window, cx| {
             SshView::new(
@@ -8157,6 +8224,7 @@ mod forward_end_tests {
             degraded_secrets: false,
             force_new_connection: false,
             reuse_lease: None,
+            retargets: Default::default(),
         };
         let (view, cx) = cx.add_window_view(|_, cx| {
             let files_view =

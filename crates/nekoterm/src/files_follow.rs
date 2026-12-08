@@ -170,8 +170,12 @@ impl<P: Eq + std::hash::Hash + Clone, C: PartialEq + Clone> Followed<P, C> {
             last: None,
         });
         if r.conn != *conn {
-            r.conn = conn.clone();
-            r.home = None;
+            // Another connection: nothing learned on the old one holds (home and last look).
+            *r = Record {
+                conn: conn.clone(),
+                home: None,
+                last: None,
+            };
         }
         r
     }
@@ -192,8 +196,11 @@ impl<P: Eq + std::hash::Hash + Clone, C: PartialEq + Clone> Followed<P, C> {
     }
 
     /// The last look acted on for `pane` on the connection `conn`.
-    pub fn last(&self, pane: &P, _conn: &C) -> Option<&Seen<P>> {
-        self.by_pane.get(pane).and_then(|r| r.last.as_ref())
+    pub fn last(&self, pane: &P, conn: &C) -> Option<&Seen<P>> {
+        self.by_pane
+            .get(pane)
+            .filter(|r| r.conn == *conn)
+            .and_then(|r| r.last.as_ref())
     }
 
     /// Note the look acted on (its pane, connected as `conn`).
