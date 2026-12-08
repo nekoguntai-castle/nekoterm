@@ -803,3 +803,115 @@ fn rdp_and_vnc_bookmarks_crud_binding_and_export_import() {
         SecretRead::Value(ref x) if x.expose() == "rdp-pw-1"
     ));
 }
+
+/// A bookmark already here for `deploy@prod.example.com:22` (ssh), with a fixed id.
+fn seed_prod(s: &Store) -> Bookmark {
+    let mut b = Bookmark::ssh("Prod", "Prod.Example.com", "deploy");
+    b.id = "mine".into();
+    if let Session::Ssh(x) = &mut b.session {
+        x.port = 22;
+    }
+    s.create_bookmark(b).unwrap()
+}
+
+/// What another program's export (other ids, other titles) holds for the same machines.
+fn same_place_doc() -> String {
+    doc_of(json!([
+        {"id": "imp-a", "title": "prod (from PuTTY)", "session": {"type": "ssh", "host": "prod.example.com", "port": 22, "username": "Deploy"}},
+        {"id": "imp-b", "title": "prod other port", "session": {"type": "ssh", "host": "prod.example.com", "port": 2222, "username": "deploy"}},
+        {"id": "imp-c", "title": "prod telnet", "session": {"type": "telnet", "host": "prod.example.com", "port": 22}},
+    ]))
+}
+
+#[test]
+fn an_imported_bookmark_for_a_place_already_saved_is_flagged_with_the_bookmark_it_repeats() {
+    let s = Store::open_in_memory().unwrap();
+    seed_prod(&s);
+    let dry = s
+        .import_json(
+            &same_place_doc(),
+            &ImportOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    // Only the one that goes to the same protocol, host, port and user is flagged, and it names
+    // the bookmark already here.
+    let flagged: Vec<(&str, &str, &str, &str)> = dry
+        .same_target
+        .iter()
+        .map(|x| {
+            (
+                x.id.as_str(),
+                x.title.as_str(),
+                x.existing_id.as_str(),
+                x.existing_title.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        flagged,
+        vec![("imp-a", "prod (from PuTTY)", "mine", "Prod")],
+        "{:?}",
+        dry.same_target
+    );
+    assert_eq!(dry.same_target[0].destination, "deploy@Prod.Example.com:22");
+    assert_eq!(
+        dry.bookmarks.created, 3,
+        "flagging decides nothing by itself"
+    );
+    // The real run reports what the preview showed.
+    let real = s
+        .import_json(
+            &same_place_doc(),
+            &ImportOptions {
+                expect: Some(&dry),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(real.same_target, dry.same_target);
+    // Importing the same file again: those ids exist now and are skipped, so nothing is flagged.
+    let again = s
+        .import_json(
+            &same_place_doc(),
+            &ImportOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(again.same_target.is_empty(), "{:?}", again.same_target);
+}
+
+#[test]
+fn a_same_place_list_that_changed_since_the_preview_is_not_applied() {
+    // The bookmark it repeated was deleted after the preview: the preview's warning is stale.
+    let s = Store::open_in_memory().unwrap();
+    seed_prod(&s);
+    let dry_run = |dry_run, expect| ImportOptions {
+        dry_run,
+        expect,
+        ..Default::default()
+    };
+    let preview = s
+        .import_json(&same_place_doc(), &dry_run(true, None))
+        .unwrap();
+    assert_eq!(preview.same_target.len(), 1);
+    s.delete_bookmark("mine").unwrap();
+    let r = s.import_json(&same_place_doc(), &dry_run(false, Some(&preview)));
+    assert!(matches!(r, Err(Error::ImportChanged)), "{r:?}");
+    assert_eq!(s.count_bookmarks().unwrap(), 0, "rolled back");
+
+    // A bookmark for that place was saved after a preview that flagged nothing.
+    let t = Store::open_in_memory().unwrap();
+    let preview = t
+        .import_json(&same_place_doc(), &dry_run(true, None))
+        .unwrap();
+    assert!(preview.same_target.is_empty());
+    seed_prod(&t);
+    let r = t.import_json(&same_place_doc(), &dry_run(false, Some(&preview)));
+    assert!(matches!(r, Err(Error::ImportChanged)), "{r:?}");
+    assert_eq!(t.count_bookmarks().unwrap(), 1, "rolled back");
+}

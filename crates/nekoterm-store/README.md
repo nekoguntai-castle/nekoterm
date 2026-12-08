@@ -578,6 +578,13 @@ anything in. Before any insert or update:
   hosts) whose host, port or user changes under Overwrite, old and new; `secrets_dropped` the saved
   secrets removed for that reason. `needs_confirmation()` is true when either list is non-empty;
   a front end must show both and ask for an explicit extra confirmation.
+* **A new bookmark for a place already saved is listed.** `ImportReport::same_target` has one
+  entry for every bookmark the import creates whose `Session::destination_key` (protocol, host,
+  port, user; the key Recent and "Save as bookmark" use) matches a bookmark already here, read
+  before the import writes any, naming that bookmark. Ids differ between programs and formats, so
+  this is how the same machine imported from two exports shows up. It decides nothing (the
+  bookmark is still created); the front end shows it before Import, and `same_effect` compares
+  it, so a list that changed since the preview is not applied.
 * **Saved secrets are bound to their destination** (see Secrets): an Overwrite that moves a
   bookmark or hop deletes the secrets of the old place, in the vault in the same transaction and,
   through `ImportOptions::secrets`, in an external store (a keychain handle must be passed for

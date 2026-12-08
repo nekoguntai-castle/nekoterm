@@ -231,6 +231,21 @@ pub struct HostChange {
     pub new: String,
 }
 
+/// An imported bookmark that the import adds as a new bookmark although a bookmark already here
+/// goes to the same place (the same [`Session::destination_key`]): importing it makes a second
+/// bookmark for that place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SameTarget {
+    /// The imported bookmark: its id and title in the file.
+    pub id: String,
+    pub title: String,
+    /// The bookmark already here that goes to the same place.
+    pub existing_id: String,
+    pub existing_title: String,
+    /// `user@host:port` both go to, for messages.
+    pub destination: String,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Counts {
     pub created: usize,
@@ -264,6 +279,9 @@ pub struct ImportReport {
     /// Bookmarks whose destination changes under Overwrite (old and new shown). Their saved
     /// secrets for the old destination are dropped, not sent to the new one.
     pub host_changes: Vec<HostChange>,
+    /// New bookmarks that go to the same place as a bookmark already here (matched against the
+    /// bookmarks as they were before this import), each naming that bookmark.
+    pub same_target: Vec<SameTarget>,
     /// Saved secrets that existed and were dropped because their destination changed.
     pub secrets_dropped: Vec<SecretKey>,
     /// Per-item detail, in document order.
@@ -325,8 +343,8 @@ impl ImportReport {
     }
 
     /// Do two reports describe the same effects? Compares everything a user is shown and confirms:
-    /// per-item results (without generated ids), counts, secrets, the risky and host-change lists
-    /// and the warnings; not the dry-run flag.
+    /// per-item results (without generated ids), counts, secrets, the risky, host-change and
+    /// same-place lists and the warnings; not the dry-run flag.
     pub fn same_effect(&self, other: &ImportReport) -> bool {
         let risky = |r: &ImportReport| {
             r.risky
@@ -345,6 +363,7 @@ impl ImportReport {
             && self.secrets_dropped == other.secrets_dropped
             && risky(self) == risky(other)
             && moves(self) == moves(other)
+            && self.same_target == other.same_target
             && self.warnings == other.warnings
     }
 
@@ -1222,6 +1241,14 @@ fn apply(
     let profile_ids = apply_profiles(tx, doc, opts, report, plan)?;
 
     // ---- bookmarks ----------------------------------------------------------
+    // The places the bookmarks already here go to, read before this import writes any: a new
+    // bookmark for one of them is reported (`same_target`) with the first bookmark found for it.
+    let mut saved_places: HashMap<String, Bookmark> = HashMap::new();
+    for old in crate::bookmarks::list_bookmarks_on(tx)? {
+        if let Some(key) = old.session.destination_key() {
+            saved_places.entry(key).or_insert(old);
+        }
+    }
     // Pass 1: decide final ids so references between bookmarks can be remapped.
     let mut final_id: HashMap<String, String> = HashMap::new();
     let mut action: HashMap<usize, Action> = HashMap::new();
@@ -1345,6 +1372,23 @@ fn apply(
                 }
                 plan.bookmark_ids.insert(b.id.clone(), nb.id.clone());
                 report.record("bookmark", &nb.id, &nb.title, a);
+                // A new bookmark (not a copy the user asked for under Duplicate) for a place a
+                // bookmark already here goes to.
+                if a == Action::Created {
+                    let same = nb
+                        .session
+                        .destination_key()
+                        .and_then(|k| saved_places.get(&k));
+                    if let Some(old) = same {
+                        report.same_target.push(SameTarget {
+                            id: nb.id.clone(),
+                            title: nb.title.clone(),
+                            existing_id: old.id.clone(),
+                            existing_title: old.title.clone(),
+                            destination: describe_session_destination(&old.session),
+                        });
+                    }
+                }
                 for what in nb.risks() {
                     report.risky.push(RiskyBookmark {
                         id: nb.id.clone(),

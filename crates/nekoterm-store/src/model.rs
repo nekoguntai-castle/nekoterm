@@ -610,6 +610,35 @@ impl Session {
                 .to_string(),
         }
     }
+    /// The place a session connects to, as one comparable string (protocol, host and port, and the
+    /// user where the protocol has one; host and user compared case-insensitively); `None` for a
+    /// session with no network or device address (a local shell, a type this build does not know).
+    /// Two bookmarks with the same key go to the same place.
+    pub fn destination_key(&self) -> Option<String> {
+        match self {
+            Session::Ssh(x) => Some(format!(
+                "ssh|{}|{}|{}",
+                x.host.to_lowercase(),
+                x.port,
+                x.username.to_lowercase()
+            )),
+            Session::Telnet(x) => Some(format!("telnet|{}|{}", x.host.to_lowercase(), x.port)),
+            Session::Serial(x) => Some(format!("serial|{}|{}", x.port.to_lowercase(), x.baud)),
+            Session::Rdp(x) => Some(format!(
+                "rdp|{}|{}|{}",
+                x.host.to_lowercase(),
+                x.port,
+                x.username.to_lowercase()
+            )),
+            Session::Vnc(x) => Some(format!(
+                "vnc|{}|{}|{}",
+                x.host.to_lowercase(),
+                x.port,
+                x.username.to_lowercase()
+            )),
+            Session::Local(_) | Session::Unknown(_) => None,
+        }
+    }
     pub fn kind(&self) -> Option<SessionKind> {
         match self {
             Session::Local(_) => Some(SessionKind::Local),
