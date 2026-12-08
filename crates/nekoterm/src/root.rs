@@ -6820,6 +6820,10 @@ impl Root {
             );
             return;
         }
+        if let Some(why) = self.tab_move_refusal(tab_id) {
+            self.toast(ToastLevel::Info, why.message().into(), cx);
+            return;
+        }
         if !self.can_tear_off_tab(tab_id) {
             return;
         }
@@ -6832,7 +6836,7 @@ impl Root {
     pub(crate) fn can_tear_off_tab(&self, tab_id: u64) -> bool {
         !self.closing_window
             && self.modals.is_empty()
-            && !self.is_tmux_tab(tab_id)
+            && self.tab_move_refusal(tab_id).is_none()
             && self.ws.tabs.len() > 1
             && self.ws.tab_index_by_id(tab_id).is_some()
     }
@@ -6923,12 +6927,10 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<(crate::window_hub::TabTransferBundle, Option<String>)> {
-        if self.closing_window || !self.modals.is_empty() || self.is_tmux_tab(tab_id) {
+        if self.closing_window || !self.modals.is_empty() || self.tab_move_refusal(tab_id).is_some()
+        {
             return None;
         }
-        // Moving a gateway tab to another window detaches its tmux control session cleanly first
-        // so its virtual tabs in this window do not become orphaned across windows.
-        self.detach_tmux_gateways_in_tab(tab_id, window, cx);
         let old_idx = self.ws.tab_index_by_id(tab_id)?;
         let old_active = self.ws.active;
         let mut detached = self.ws.take_tab(old_idx)?;
@@ -6959,6 +6961,9 @@ impl Root {
         {
             self.asked_in_window = None;
         }
+        // The Files view's records of these panes, and the docked browsers of hosts that have no
+        // pane left here, go along (`tab_move`): before `reap_docks` below would close them.
+        let files = self.take_moved_files(&moved_ids, &detached, window, cx);
         self.sync_unlock_dialog(window, cx);
         let quick_saves = self.quick_saves.take_entries(&moved_ids);
 
@@ -7011,6 +7016,7 @@ impl Root {
                 detached,
                 quick_saves,
                 asks: moved_asks,
+                files,
             },
             pending_toast,
         ))
@@ -7063,12 +7069,14 @@ impl Root {
                 detached: rolled_back,
                 quick_saves: bundle.quick_saves,
                 asks: bundle.asks,
+                files: bundle.files,
             }));
         }
         let recheck = self.quick_saves.insert_entries(bundle.quick_saves);
         for id in recheck {
             self.quick_established(id, cx);
         }
+        self.adopt_moved_files(bundle.files, window, cx);
         self.x11_asks.extend(bundle.asks.x11);
         self.agent_fwd_asks.extend(bundle.asks.agent_fwd);
         if dock.is_none() {
@@ -17549,6 +17557,15 @@ fn take_moved_asks<T>(
     }
     *queue = kept;
     moved
+}
+
+/// What the Files view kept for a tab's panes, and the docked browsers that go with it, when the
+/// tab moves to another window (`tab_move`; `Root::take_moved_files`, `Root::adopt_moved_files`).
+pub(crate) struct MovedFiles {
+    places: Vec<((PaneId, files_toggle::HostKey), crate::files::Place)>,
+    follow_hosts: Vec<(PaneId, String)>,
+    follow_seen: Vec<(PaneId, crate::files_follow::Seen<PaneId>)>,
+    docks: Vec<left::Dock>,
 }
 
 /// The pending questions that travel with a tab to another window.

@@ -2054,6 +2054,144 @@ impl Root {
         may_look
     }
 
+    /// A tab left for another window (`tab_move`; its panes `moved`, already out of `self.ws`):
+    /// take what the Files view kept for its panes, and the docked browser of each host that has
+    /// no pane left here. A browser that goes is not closed: its listing, transfers and owner go
+    /// with it, and nothing is asked.
+    pub(super) fn take_moved_files(
+        &mut self,
+        moved: &[PaneId],
+        tab: &crate::ui::panes::DetachedTab<PaneState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> MovedFiles {
+        let ssh_hosts =
+            |panes: &mut dyn Iterator<Item = &PaneState>| -> Vec<files_toggle::HostKey> {
+                panes
+                    .filter_map(|p| match &p.view {
+                        Pane::Ssh(v) => Some(v.read(cx).host_key()),
+                        _ => None,
+                    })
+                    .collect()
+            };
+        let staying = ssh_hosts(&mut self.ws.panes().map(|(_, p)| p));
+        let leaving = ssh_hosts(&mut tab.panes.iter().map(|(_, p)| p));
+        let mut docks = Vec::new();
+        let mut had_focus = false;
+        let mut i = 0;
+        while i < self.docks.len() {
+            let host = &self.docks[i].host;
+            match crate::tab_move::dock_on_move(staying.contains(host), leaving.contains(host)) {
+                crate::tab_move::DockOnMove::Travel => {
+                    had_focus |= Self::dock_entry_has_focus(&self.docks[i], window, cx);
+                    let mut d = self.docks.remove(i);
+                    // Its events go to the window it lands in from now on.
+                    d.state._sub = None;
+                    self.pending.drop_pane(d.id);
+                    docks.push(d);
+                }
+                crate::tab_move::DockOnMove::Stay | crate::tab_move::DockOnMove::Reap => i += 1,
+            }
+        }
+        if !docks.is_empty() {
+            if had_focus {
+                self.intent = Some(Intent::ActivePane);
+            }
+            self.sync_share_roster(cx);
+            self.notify_transfers_changed(cx);
+        }
+        MovedFiles {
+            places: self.places.take_panes(moved),
+            follow_hosts: moved
+                .iter()
+                .filter_map(|id| self.follow_hosts.remove_entry(id))
+                .collect(),
+            follow_seen: moved
+                .iter()
+                .filter_map(|id| self.follow_seen.remove_entry(id))
+                .collect(),
+            docks,
+        }
+    }
+
+    /// A tab came from another window with what the Files view kept for it (`take_moved_files`).
+    /// A browser that came along is docked here, unless this window has its own for that host:
+    /// then that one stays and the one that came is closed (`tab_move::dock_arrival`; a busy one
+    /// was refused before the move).
+    pub(super) fn adopt_moved_files(
+        &mut self,
+        files: MovedFiles,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.places.absorb(files.places);
+        self.follow_hosts.extend(files.follow_hosts);
+        self.follow_seen.extend(files.follow_seen);
+        if files.docks.is_empty() {
+            return;
+        }
+        for mut d in files.docks {
+            match crate::tab_move::dock_arrival(self.dock_at(&d.host).is_some()) {
+                crate::tab_move::DockArrival::Install => {
+                    d.state._sub = Some(self.subscribe_pane(d.id, &d.state.view, None, window, cx));
+                    let id = d.id;
+                    self.docks.push(d);
+                    self.sync_dock_list_route(id, cx);
+                }
+                crate::tab_move::DockArrival::Retire => self.retire_dock(d, window, cx),
+            }
+        }
+        self.sync_share_roster(cx);
+        self.sync_files_prod_locks(cx);
+        self.notify_transfers_changed(cx);
+    }
+
+    /// The docked browsers that would go along with `tab_id` if it moved now (`take_moved_files`),
+    /// each with whether its transfers are running.
+    pub(crate) fn travelling_docks(
+        &self,
+        tab_id: u64,
+        cx: &gpui::App,
+    ) -> Vec<(files_toggle::HostKey, bool)> {
+        let Some(idx) = self.ws.tab_index_by_id(tab_id) else {
+            return Vec::new();
+        };
+        let in_tab = self.ws.tabs[idx].all_panes();
+        let host_of = |p: &PaneState| match &p.view {
+            Pane::Ssh(v) => Some(v.read(cx).host_key()),
+            _ => None,
+        };
+        let (mut staying, mut leaving) = (Vec::new(), Vec::new());
+        for (id, p) in self.ws.panes() {
+            if let Some(h) = host_of(p) {
+                if in_tab.contains(&id) {
+                    leaving.push(h);
+                } else {
+                    staying.push(h);
+                }
+            }
+        }
+        self.docks
+            .iter()
+            .filter(|d| {
+                crate::tab_move::dock_on_move(staying.contains(&d.host), leaving.contains(&d.host))
+                    == crate::tab_move::DockOnMove::Travel
+            })
+            .map(|d| (d.host.clone(), self.transfers_note(&[d.id], cx).is_some()))
+            .collect()
+    }
+
+    /// Would a tab bringing these browsers (`travelling_docks` of the other window) be refused
+    /// here (`tab_move::dock_arrival_refusal`)?
+    pub(crate) fn dock_arrival_refusal(
+        &self,
+        arriving: &[(files_toggle::HostKey, bool)],
+    ) -> Option<crate::tab_move::Refused> {
+        arriving.iter().find_map(|(host, busy)| {
+            crate::tab_move::dock_arrival_refusal(self.dock_at(host).is_some(), *busy)
+        })
+    }
+
     /// Drop what is kept per pane for panes that are gone (and places of a pane whose host is not
     /// the one it was kept for).
     fn prune_pane_records(&mut self, cx: &gpui::App) {
