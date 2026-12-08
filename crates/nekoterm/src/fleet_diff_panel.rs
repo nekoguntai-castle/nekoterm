@@ -436,12 +436,14 @@ impl FleetDiffPanel {
             .child(label)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_host_row(
         &self,
         entry: &PaneEntry,
         kind: PaneClusterKind,
         selected: bool,
         is_baseline_override: bool,
+        round_open: bool,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -546,8 +548,15 @@ impl FleetDiffPanel {
                     row = row.child(badge(format!("exit {code}"), bg, fg));
                 }
             }
+            PaneOutcome::Unfinished { .. } => {
+                row = row.child(badge("not finished", p.text_dim, text_on(p.text_dim)));
+            }
             PaneOutcome::Pending | PaneOutcome::Running { .. } => {
-                row = row.child(badge("…", p.warn, text_on(p.warn)));
+                row = row.child(badge(
+                    if round_open { "…" } else { "no end yet" },
+                    p.warn,
+                    text_on(p.warn),
+                ));
             }
             PaneOutcome::NoIntegration => {
                 row = row.child(badge("no osc", p.raised, p.text_dim));
@@ -738,11 +747,18 @@ impl FleetDiffPanel {
                         .child("This session disconnected before finishing the command."),
                 );
             }
+            PaneOutcome::Unfinished { why } => {
+                body = body.child(div().text_color(hsla(p.text_dim)).child(why.label()));
+            }
             PaneOutcome::Pending | PaneOutcome::Running { .. } => {
                 body = body.child(
                     div()
                         .text_color(hsla(p.text_dim))
-                        .child("Waiting for command to finish…"),
+                        .child(if round.is_open() {
+                            "Waiting for command to finish…"
+                        } else {
+                            "Broadcast stopped; no end reported yet for this command."
+                        }),
                 );
             }
             PaneOutcome::PartialIntegration { exit_code } => {
@@ -1200,6 +1216,7 @@ impl Render for FleetDiffPanel {
                         kind,
                         entry.pane_id == selected_pid,
                         round.baseline_override == Some(entry.pane_id),
+                        round.is_open(),
                         &p,
                         cx,
                     ));
