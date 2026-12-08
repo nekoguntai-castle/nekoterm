@@ -996,8 +996,9 @@ impl TmuxController {
         self.client.state().active_window.or(self.listed_active)
     }
 
-    /// How many commands wait for tmux's reply (tests answer them the way tmux does).
-    #[cfg(test)]
+    /// How many commands wait for tmux's reply (the Root tests, which do not build on Windows, answer
+    /// them the way tmux does).
+    #[cfg(all(test, not(windows)))]
     pub fn pending_commands_for_test(&self) -> usize {
         self.client.pending_command_count()
     }
