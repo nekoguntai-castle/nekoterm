@@ -1755,8 +1755,11 @@ impl Root {
         let mut active_removed = false;
         let old_active = self.ws.active;
         let prev_active_pane = self.ws.active_pane_id();
-        // Where to land when the shown window is among those closing: the neighbouring window of
-        // its session while the session is still drawn, else the session's gateway (Overview).
+        // Where to land when the shown window is among those closing. While the session is still
+        // drawn (a window closed, or the session switched), the neighbouring window of it. When
+        // the session itself ended (its gateway is out of `tmux_gateways` already: tmux exited,
+        // the connection dropped, a detach), its windows are plain tabs to the rows, so the
+        // session's own gateway tab, where its status is, comes first when it still exists.
         let closing: Vec<u64> = windows.iter().map(|w| w.tab_id).collect();
         let successor = self
             .ws
@@ -1767,8 +1770,17 @@ impl Root {
                 if !closing.contains(&active) {
                     return None;
                 }
-                self.tmux_successor_after_close(&closing)
-                    .or_else(|| self.tmux_gateway_tab_id_for_virtual_tab(active))
+                let session_ended = self
+                    .tmux_virtual_tabs
+                    .get(&active)
+                    .is_some_and(|(g, _)| !self.tmux_gateways.contains_key(g));
+                if session_ended {
+                    self.tmux_gateway_tab_id_for_virtual_tab(active)
+                        .or_else(|| self.tmux_successor_after_close(&closing))
+                } else {
+                    self.tmux_successor_after_close(&closing)
+                        .or_else(|| self.tmux_gateway_tab_id_for_virtual_tab(active))
+                }
             });
         for w in windows {
             self.tmux_virtual_tabs.remove(&w.tab_id);
