@@ -155,12 +155,6 @@ case; off by default) and **.\*** (the query is a regular expression; off by def
 * A regular expression that does not compile shows "Not a valid pattern". The bar is shown per pane; with a full-screen program
   (alternate screen) only that screen is searched.
 
-## tmux sessions (control mode)
-
-When a tab runs `tmux -CC`, NekoTerm shows the session as one tab in the main row (the gateway tab) and, while that session is selected, a second row with its Overview and one tab per tmux window, followed by "+" for a new window. The windows are not in the main row, and the tab number keys, next and previous tab, Move tab and the Close other tabs commands count a session once. Next and Previous tmux window step through the second row.
-
-Known limit: tmux does not announce `swap-window` or other reordering, so after one the second row's order and its index labels are corrected at the next window add, close or window change, not at once.
-
 ## Closing a pane or tab
 
 With "Ask before closing tabs, panes or windows with running sessions" on (the default), closing a pane, a tab or the window
@@ -196,6 +190,30 @@ Right click in a terminal opens a menu (arrow keys, Enter and Esc work; it close
 The server's files are in the Server view of the left panel (its icon in the rail), this computer's in the This computer view. The action `open_files` (Ctrl+Shift+Y by default, also in the command palette, the right-click menu and a bookmark's menu in the sidebar) opens the Files pane for the active SSH pane's host, or moves the keyboard to it when the tab already has one; pressing the key again inside the Files pane closes it and returns the keyboard to the terminal. The tab bar has no Files button (it did up to rc.7; the rail icon replaced it). Notices (failed forwards, a refused saved password) sit at the top right of the pane, over the terminal's first lines. The left panel hides itself when the window is narrower than 900 logical pixels; open it with the ☰ button or Ctrl+Shift+B (in a wide window your show or hide is remembered; in a narrow one it only opens or closes the panel for now and the remembered choice stays as it was).
 
 The pane that is active in a tab with several panes has a border; it is drawn in the accent colour only while the keyboard is in the panes, and in a quieter colour while the sidebar, a dialog, the palette or the quick-connect bar has the keyboard.
+
+## tmux sessions as tabs
+
+NekoTerm can show a tmux session as native tabs instead of tmux's own screen. It works in local shell tabs and SSH tabs, and needs tmux 3.2 or newer, installed on the machine where the shell runs (on Windows, for example, a WSL tab; PowerShell and cmd tabs have no tmux).
+
+To start, do one of these in a local or SSH tab:
+
+* Open the command palette and run **Open tmux session as tabs**.
+* Right-click the tab and choose **Open tmux session as tabs**, or right-click the terminal and choose it there.
+* Type `tmux -CC` yourself (the entries above type `tmux -CC new-session -A -s main` for you, which attaches to the session called `main` or creates it; the command goes only to the current pane, never to a broadcast group).
+
+What happens next:
+
+* A banner asks **Attach native tabs** or **Detach / Keep raw**. Choosing Attach turns the tab you typed in into the session's tab: its title is the session and the host, and a "tmux" badge gives the number of windows. Each tmux split becomes a split pane.
+* While that session is selected, a second row appears under the tab row. It holds **Overview** (the connection, the window list and a **Detach tmux** button), one item per tmux window in tmux's order, labelled with the window's index and name, and **+** for a new window. A thin strip in the session's colour runs along the top of the second row and along the top edge of the session's tab, so you can see which session the row belongs to.
+* The windows are not in the main tab row. The tab number keys, next and previous tab, Move tab, Close other tabs and Close tabs to the right count a session once and never close its windows one by one. **Next tmux window** and **Previous tmux window** (command palette; no default keys, action names `next_tmux_window` and `previous_tmux_window`) step through the second row.
+* Clicking a session's tab shows the window it showed last.
+* Closing a window in the second row closes that tmux window. Detaching, or closing the session's tab, leaves the session running, and you can attach again later.
+
+Known limit: tmux does not announce `swap-window` or other reordering, so after one the second row's order and index labels are corrected at the next window add, close or window change, not at once.
+
+The setting is Settings, Terminal, **tmux control mode**: *Off* (never offered; the menu entries say so and do nothing), *Ask* (the banner above, the default) or *Auto* (attach at once).
+
+The entry does nothing, and says why, in a tab that is already a tmux session or is still starting one, in a tab where you chose Keep raw and tmux is still running, in a tab where a program is running (when shell integration can tell), at a password prompt, and in telnet, serial and remote desktop tabs. It has no default key; its keyboard action name is `open_tmux_session`.
 
 ## SSH
 

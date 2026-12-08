@@ -90,6 +90,8 @@ pub struct MenuState {
     pub url: Option<String>,
     /// The pane is an SSH shell (so "Open files" has a host to open).
     pub ssh: bool,
+    /// "Open tmux session as tabs" applies: a local or SSH terminal that is not already tmux.
+    pub tmux_entry: bool,
     /// A plain split of this pane opens another session to the same host (`tab_label::split_target`):
     /// the entries say so.
     pub same_host: bool,
@@ -165,6 +167,7 @@ pub enum Cmd {
     ClosePane,
     OpenFiles,
     PortForwards,
+    OpenTmuxSession,
     CopyLastOutput,
     SelectCommandOutput,
     CopyCommandOutput,
@@ -192,6 +195,7 @@ const IDS: &[(&str, Cmd)] = &[
     ("close_pane", Cmd::ClosePane),
     ("open_files", Cmd::OpenFiles),
     ("port_forwards", Cmd::PortForwards),
+    ("open_tmux_session", Cmd::OpenTmuxSession),
     ("copy_last_output", Cmd::CopyLastOutput),
     ("select_command_output", Cmd::SelectCommandOutput),
     ("copy_command_output", Cmd::CopyCommandOutput),
@@ -298,6 +302,12 @@ pub fn items(st: &MenuState) -> Vec<MenuItem> {
         if st.ssh {
             v.push(MenuItem::new("open_files", "Open files for this host"));
             v.push(MenuItem::new("port_forwards", "Port forwards..."));
+        }
+        if st.tmux_entry {
+            v.push(MenuItem::new(
+                "open_tmux_session",
+                "Open tmux session as tabs",
+            ));
         }
         if st.has_block {
             v.push(MenuItem::new("select_command_output", "Select command output").separator());
@@ -778,6 +788,7 @@ mod tests {
             selection: selection.map(str::to_string),
             url: url.map(str::to_string),
             ssh,
+            tmux_entry: false,
             same_host: false,
             panes: 1,
             zoomed: false,
@@ -837,6 +848,28 @@ mod tests {
             entry(&s, "split_down").map(|i| i.label),
             Some("Split down (same host)".into())
         );
+    }
+
+    #[test]
+    fn open_tmux_session_shows_only_where_it_applies() {
+        let off = st(None, None, false);
+        assert!(!ids(&off).contains(&"open_tmux_session".to_string()));
+        let on = MenuState {
+            tmux_entry: true,
+            ..off
+        };
+        let v = ids(&on);
+        let at = v
+            .iter()
+            .position(|i| i == "open_tmux_session")
+            .expect("offered");
+        assert!(v[..at].contains(&"split_down".to_string()));
+        // Not with a selection: that menu is for text.
+        let sel = MenuState {
+            tmux_entry: true,
+            ..st(Some("x"), None, false)
+        };
+        assert!(!ids(&sel).contains(&"open_tmux_session".to_string()));
     }
 
     #[test]
@@ -1024,6 +1057,10 @@ mod tests {
             st(Some("x"), Some("https://a.b"), true),
             st(None, Some("https://a.b"), true),
             st(None, None, false),
+            MenuState {
+                tmux_entry: true,
+                ..st(None, None, false)
+            },
             MenuState {
                 panes: 2,
                 has_block: true,

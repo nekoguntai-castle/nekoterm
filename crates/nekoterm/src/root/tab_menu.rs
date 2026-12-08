@@ -929,7 +929,7 @@ impl Root {
             crate::window_hub::other_windows(window.window_handle().window_id(), cx).len();
         let (can_reconnect, can_duplicate) = self.tab_menu_caps(idx, cx);
         let (place, entries) = menu_geometry(&self.tmux_rows(), idx, self.ws.tabs.len());
-        let items = menu_items(
+        let mut items = menu_items(
             place,
             entries,
             other_windows,
@@ -937,6 +937,14 @@ impl Root {
             can_duplicate,
             &self.keymap,
         );
+        if self.tab_offers_tmux_entry(idx, cx)
+            && let Some(at) = items.iter().position(|i| i.id == "save_layout")
+        {
+            items.insert(
+                at,
+                MenuItem::new("open_tmux_session", "Open tmux session as tabs"),
+            );
+        }
         self.show_tab_popup(TabMenuKind::Tab(tab_id), items, at, window, cx);
     }
 
@@ -1066,6 +1074,11 @@ impl Root {
             "save_layout" => self.save_tab_as_layout(Some(idx), window, cx),
             "duplicate" => self.duplicate_tab(idx, window, cx),
             "reconnect" => self.reconnect_tab(idx, window, cx),
+            "open_tmux_session" => {
+                if let Some(pane) = self.ws.tabs.get(idx).map(|t| t.active) {
+                    self.open_tmux_session_in(pane, Some(idx), window, cx);
+                }
+            }
             "close" => self.request_close_tab(idx, window, cx),
             "close_others" => {
                 let ids: Vec<u64> = self.ws.tabs.iter().map(|t| t.id).collect();
