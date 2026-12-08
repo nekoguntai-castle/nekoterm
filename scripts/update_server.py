@@ -6,7 +6,7 @@
 Serves the files made by `cargo test -p nekoterm-core --test update_fixture -- --ignored`:
   /repos/nekoguntai-castle/nekoterm/releases/latest        -> DIR/api.json
   /repos/nekoguntai-castle/nekoterm/releases?per_page=30   -> [DIR/api.json]  (the release-candidate channel)
-  /nekoguntai-castle/nekoterm/releases/download/v0.2.0/F   -> DIR/<scenario>/F
+  /nekoguntai-castle/nekoterm/releases/download/v9.9.0/F   -> DIR/<scenario>/F
 where <scenario> is the text in DIR/scenario ("good" or "bad"), read on every request; "norelease" makes
 releases/latest answer 404 and the release list answer [] (as GitHub does with no published release).
 Every request is appended to DIR/requests.log as "<path> UA=<user-agent> HEADERS=<names>".
@@ -19,7 +19,7 @@ PORT = int(sys.argv[1])
 ROOT = os.path.abspath(sys.argv[2])
 API = "/repos/nekoguntai-castle/nekoterm/releases/latest"
 LIST = "/repos/nekoguntai-castle/nekoterm/releases?per_page=30"
-DL = "/nekoguntai-castle/nekoterm/releases/download/v0.2.0/"
+DL = "/nekoguntai-castle/nekoterm/releases/download/v9.9.0/"
 
 
 class H(http.server.BaseHTTPRequestHandler):

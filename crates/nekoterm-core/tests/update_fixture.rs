@@ -18,7 +18,7 @@ fn write_update_fixture() {
     std::fs::create_dir_all(dir.join("good")).expect("dir");
     std::fs::create_dir_all(dir.join("bad")).expect("dir");
     let kp = minisign::KeyPair::generate_unencrypted_keypair().expect("keypair");
-    let name = "NekoTerm-Setup-0.2.0-x64.exe";
+    let name = "NekoTerm-Setup-9.9.0-x64.exe";
     let data: Vec<u8> = (0..300_000usize)
         .map(|i| (i.wrapping_mul(31) ^ (i >> 7)) as u8)
         .collect();
@@ -26,7 +26,7 @@ fn write_update_fixture() {
         Some(&kp.pk),
         &kp.sk,
         &data[..],
-        Some(&format!("file:{name} version:0.2.0")),
+        Some(&format!("file:{name} version:9.9.0")),
         None,
     )
     .expect("sign")
@@ -38,12 +38,12 @@ fn write_update_fixture() {
         std::fs::write(dir.join(d).join(format!("{name}.minisig")), &sig).expect("write");
     }
     std::fs::write(dir.join("pub.txt"), kp.pk.to_base64()).expect("write");
-    let tag = "v0.2.0";
+    let tag = "v9.9.0";
     let url = |n: &str| format!("{base}/nekoguntai-castle/nekoterm/releases/download/{tag}/{n}");
     let notes = "Fixes and changes.\n\u{1b}[31mred escape\u{1b}[0m\nreversed \u{202e}gnp.exe\u{200b} end\nlast line";
     let doc = serde_json::json!({
         "tag_name": tag, "draft": false, "prerelease": false,
-        "name": "Release 0.2.0 \u{202e}test",
+        "name": "Release 9.9.0 \u{202e}test",
         "body": notes,
         "assets": [
             {"name": name, "size": data.len(), "browser_download_url": url(name)},
