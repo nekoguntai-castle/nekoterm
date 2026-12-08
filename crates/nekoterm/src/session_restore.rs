@@ -1235,6 +1235,7 @@ mod tests {
         let tree = capture_tab(&Layout::Leaf(PaneId::alloc()), "t", None, &|_| {
             SessionLeafSource::Target {
                 target: RestoreTarget::Docker {
+                    context: None,
                     name: "web".into(),
                     shell: "/bin/sh".into(),
                 },
@@ -1248,6 +1249,7 @@ mod tests {
             back.tabs[0].tree,
             RestoredNode::Leaf(RestoredPaneKind::Target {
                 target: RestoreTarget::Docker {
+                    context: None,
                     name: "web".into(),
                     shell: "/bin/sh".into(),
                 },

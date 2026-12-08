@@ -22,7 +22,7 @@
 //! * A restored folder that can no longer be listed falls back to its parent, up to the root, then
 //!   the home folder once (`restore_fallback`), with the reason shown.
 //! * Records of panes that are gone are dropped when a pane or tab closes. Nothing is saved to
-//!   disk.
+//!   disk. A tab moved to another window takes the records of its panes along (`tab_move`).
 
 use nekoterm_core::ssh::sftp::RemotePath;
 use std::collections::HashMap;
@@ -141,6 +141,24 @@ impl<P: Copy + Eq + Hash, H: Clone + Eq + Hash, T> Places<P, H, T> {
         self.map
             .retain(|(p, h), _| live.iter().any(|(lp, lh)| lp == p && lh == h));
         before - self.map.len()
+    }
+
+    /// Take out the records of `panes` (a tab moving to another window takes them along).
+    pub fn take_panes(&mut self, panes: &[P]) -> Vec<((P, H), T)> {
+        let keys: Vec<(P, H)> = self
+            .map
+            .keys()
+            .filter(|(p, _)| panes.contains(p))
+            .cloned()
+            .collect();
+        keys.into_iter()
+            .filter_map(|k| self.map.remove_entry(&k))
+            .collect()
+    }
+
+    /// Add records taken from another window's `Places`.
+    pub fn absorb(&mut self, records: Vec<((P, H), T)>) {
+        self.map.extend(records);
     }
 
     #[cfg(test)]
@@ -311,5 +329,24 @@ mod tests {
         assert!(!p.has(3, &"c"));
         assert_eq!(p.retain_live(&[]), 1);
         assert_eq!(p.len(), 0);
+    }
+
+    #[test]
+    fn records_of_moved_panes_go_to_the_other_window() {
+        // Review finding H3: a tab moved to another window lost its Server view places (the old
+        // window dropped them as panes that were gone).
+        let mut here: Places<u32, &str, &str> = Places::default();
+        here.save(1, "a", "/a1");
+        here.save(2, "a", "/a2");
+        here.save(3, "b", "/b3");
+        let mut moved = here.take_panes(&[2, 3]);
+        moved.sort();
+        assert_eq!(moved, vec![((2, "a"), "/a2"), ((3, "b"), "/b3")]);
+        assert_eq!(here.len(), 1);
+        assert!(here.has(1, &"a"));
+        let mut there: Places<u32, &str, &str> = Places::default();
+        there.absorb(moved);
+        assert_eq!(there.get(2, &"a"), Some(&"/a2"));
+        assert_eq!(there.get(3, &"b"), Some(&"/b3"));
     }
 }
