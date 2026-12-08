@@ -830,6 +830,8 @@ pub enum TmuxUiAction {
     WindowClosed { tab_id: u64, pane_ids: Vec<PaneId> },
     /// Active tmux window changed (`%session-window-changed`).
     ActiveWindowChanged,
+    /// The attached session was renamed (`%session-renamed`): what shows its name must repaint.
+    SessionRenamed,
     /// Control mode exited cleanly (`%exit` or ST `\x1b\\`).
     Exited {
         reason: Option<String>,
@@ -1303,8 +1305,13 @@ impl TmuxController {
                 TmuxEvent::UnlinkedWindowAdd(_)
                 | TmuxEvent::UnlinkedWindowClose(_)
                 | TmuxEvent::UnlinkedWindowRenamed { .. }
-                | TmuxEvent::SessionRenamed { .. }
                 | TmuxEvent::SessionsChanged => {}
+                TmuxEvent::SessionRenamed { session, .. } => {
+                    // The notification covers every session on the server; only ours is shown.
+                    if self.session_id() == Some(session) {
+                        actions.push(TmuxUiAction::SessionRenamed);
+                    }
+                }
             }
         }
 
@@ -2069,6 +2076,19 @@ mod tests {
         assert_eq!(ctl.gateway_summary().session_name.as_deref(), Some("build"));
         let _ = ctl.feed_wire_bytes(b"%session-renamed $0\n%session-renamed zz yy\n");
         assert_eq!(ctl.gateway_summary().session_name.as_deref(), Some("build"));
+    }
+
+    #[test]
+    fn renaming_the_attached_session_asks_for_a_repaint_and_another_one_does_not() {
+        let mut ctl = attached_with_one_window();
+        let renamed = |a: &[TmuxUiAction]| {
+            a.iter()
+                .filter(|a| matches!(a, TmuxUiAction::SessionRenamed))
+                .count()
+        };
+        assert_eq!(renamed(&ctl.feed_wire_bytes(b"%session-renamed $0 x\n")), 1);
+        assert_eq!(ctl.session_name().as_deref(), Some("x"));
+        assert_eq!(renamed(&ctl.feed_wire_bytes(b"%session-renamed $5 y\n")), 0);
     }
 
     #[test]
