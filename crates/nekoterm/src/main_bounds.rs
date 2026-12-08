@@ -208,11 +208,60 @@ pub fn commit_if_newer<E>(
 pub struct OpeningBounds {
     pub bounds: MainWindowBounds,
     pub display: Option<usize>,
+    /// The sanitized rectangle as stored, before fitting. Differs from `bounds.rect` when the
+    /// display was too small for it (see `FittedRestore`).
+    pub stored: Rect,
+}
+
+/// A restored window whose stored rectangle did not fit its display. While the window still has
+/// the fitted rectangle, saving writes the stored one back, so a launch on a small display does
+/// not lose the size chosen on a big one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FittedRestore {
+    pub stored: Rect,
+    pub fitted: Rect,
+}
+
+impl FittedRestore {
+    /// `Some` only when fitting changed the rectangle.
+    pub fn of(opening: &OpeningBounds) -> Option<Self> {
+        (opening.stored != opening.bounds.rect).then_some(Self {
+            stored: opening.stored,
+            fitted: opening.bounds.rect,
+        })
+    }
+
+    /// What to save for `captured`: the stored rectangle while the window is still at the fitted
+    /// one (the maximized flag is the captured one), else `captured`. The second value is false
+    /// once the person moved or resized the window, when the restore record should be dropped.
+    pub fn to_save(restore: Option<Self>, captured: MainWindowBounds) -> (MainWindowBounds, bool) {
+        match restore {
+            Some(f) if f.fitted == captured.rect => (
+                MainWindowBounds {
+                    rect: f.stored,
+                    maximized: captured.maximized,
+                },
+                true,
+            ),
+            _ => (captured, false),
+        }
+    }
 }
 
 /// Height reserved at the bottom of a display for a taskbar or dock, which gpui does not report
 /// (it only gives the full display rectangle).
 pub const SCREEN_SLACK: f32 = 48.0;
+
+/// The part of `display` a window may use: all of it, less `SCREEN_SLACK` at the bottom when the
+/// display is tall enough to keep the minimum height afterwards.
+fn usable(display: Rect) -> Rect {
+    let h = if display.h - SCREEN_SLACK >= MIN_WINDOW_HEIGHT {
+        display.h - SCREEN_SLACK
+    } else {
+        display.h
+    };
+    Rect { h, ..display }
+}
 
 /// Place `rect` inside `display`: size limited to the display (but never below the minimum window
 /// size), origin moved so the whole window lies inside it.
@@ -221,13 +270,9 @@ pub const SCREEN_SLACK: f32 = 48.0;
 /// the display's origin. The bottom `SCREEN_SLACK` pixels are left free when the display is tall
 /// enough to keep the minimum height afterwards.
 pub fn fit_to_display(rect: Rect, display: Rect) -> Rect {
-    let usable_h = if display.h - SCREEN_SLACK >= MIN_WINDOW_HEIGHT {
-        display.h - SCREEN_SLACK
-    } else {
-        display.h
-    };
-    let w = rect.w.min(display.w).max(MIN_WINDOW_WIDTH);
-    let h = rect.h.min(usable_h).max(MIN_WINDOW_HEIGHT);
+    let area = usable(display);
+    let w = rect.w.min(area.w).max(MIN_WINDOW_WIDTH);
+    let h = rect.h.min(area.h).max(MIN_WINDOW_HEIGHT);
     let place = |pos: f32, len: f32, start: f32, extent: f32| {
         let max = start + extent - len;
         if max <= start {
@@ -237,8 +282,8 @@ pub fn fit_to_display(rect: Rect, display: Rect) -> Rect {
         }
     };
     Rect {
-        x: place(rect.x, w, display.x, display.w),
-        y: place(rect.y, h, display.y, usable_h),
+        x: place(rect.x, w, area.x, area.w),
+        y: place(rect.y, h, area.y, area.h),
         w,
         h,
     }
@@ -264,6 +309,7 @@ pub fn resolve_opening_bounds(
                 maximized: b.maximized,
             },
             display: None,
+            stored: rect,
         });
     }
     let index = resolve_opening_display_index(rect, displays)?;
@@ -273,23 +319,31 @@ pub fn resolve_opening_bounds(
             maximized: b.maximized,
         },
         display: Some(index),
+        stored: rect,
     })
 }
 
-/// Bounds for a window cascaded from `source` (an existing window's rectangle): shifted by `offset`
-/// on both axes, then fitted to the display that hosts the shifted window, or else the display that
-/// hosts `source`. With no display information the shifted rectangle is returned as is.
+/// Bounds for a window cascaded from `source` (an existing window's rectangle), on the display
+/// that hosts `source` (else the one hosting the shifted window). The size is capped so that
+/// `offset` still shows after fitting (a maximized source would otherwise land exactly on top),
+/// then the rectangle is shifted by `offset` on both axes and fitted to the display. With no
+/// display information the shifted rectangle is returned as is.
 pub fn cascade_bounds(source: Rect, offset: f32, displays: &[Rect]) -> (Rect, Option<usize>) {
-    let shifted = Rect {
+    let mut shifted = Rect {
         x: source.x + offset,
         y: source.y + offset,
         w: source.w.max(MIN_WINDOW_WIDTH),
         h: source.h.max(MIN_WINDOW_HEIGHT),
     };
-    let index = resolve_opening_display_index(shifted, displays)
-        .or_else(|| resolve_opening_display_index(source, displays));
+    let index = resolve_opening_display_index(source, displays)
+        .or_else(|| resolve_opening_display_index(shifted, displays));
     match index {
-        Some(i) => (fit_to_display(shifted, displays[i]), Some(i)),
+        Some(i) => {
+            let area = usable(displays[i]);
+            shifted.w = shifted.w.min(area.w - offset);
+            shifted.h = shifted.h.min(area.h - offset);
+            (fit_to_display(shifted, displays[i]), Some(i))
+        }
         None => (shifted, None),
     }
 }
@@ -531,6 +585,55 @@ mod tests {
         // No display information: the shifted rectangle as is.
         let (c, idx) = cascade_bounds(r(100.0, 100.0, 1000.0, 600.0), 28.0, &[]);
         assert_eq!((c, idx), (r(128.0, 128.0, 1000.0, 600.0), None));
+    }
+
+    #[test]
+    fn cascade_keeps_the_source_display_index_on_a_secondary_display() {
+        let primary = r(0.0, 0.0, 1920.0, 1080.0);
+        let right = r(1920.0, 0.0, 2560.0, 1440.0);
+        let (c, idx) = cascade_bounds(r(2000.0, 100.0, 1200.0, 800.0), 28.0, &[primary, right]);
+        assert_eq!(idx, Some(1));
+        assert_eq!(c, r(2028.0, 128.0, 1200.0, 800.0));
+        // Near the right edge of the secondary display: stays on it.
+        let (c, idx) = cascade_bounds(r(3300.0, 100.0, 1100.0, 800.0), 28.0, &[primary, right]);
+        assert_eq!(idx, Some(1));
+        assert!(inside(c, right), "{c:?}");
+    }
+
+    #[test]
+    fn cascade_from_a_full_display_window_keeps_the_offset() {
+        let display = r(0.0, 0.0, 1920.0, 1080.0);
+        let source = r(0.0, 0.0, 1920.0, 1080.0);
+        let (c, _) = cascade_bounds(source, 28.0, &[display]);
+        assert!(inside(c, display), "{c:?}");
+        assert_eq!((c.x, c.y), (28.0, 28.0), "{c:?}");
+    }
+
+    #[test]
+    fn fitted_restore_saves_the_stored_rect_until_the_window_changes() {
+        let display = r(0.0, 0.0, 1920.0, 1080.0);
+        let stored = MainWindowBounds::new(r(100.0, 80.0, 2400.0, 1400.0), false);
+        let o = resolve_opening_bounds(stored, &[display]).expect("restores");
+        let restore = FittedRestore::of(&o);
+        assert!(restore.is_some());
+
+        // Still at the fitted rectangle: the big stored size is kept (maximized is the captured one).
+        let at_fitted = MainWindowBounds {
+            rect: o.bounds.rect,
+            maximized: true,
+        };
+        let (saved, keep) = FittedRestore::to_save(restore, at_fitted);
+        assert_eq!(saved.rect, o.stored);
+        assert!(saved.maximized && keep);
+
+        // Moved by the person: saved as captured, record dropped.
+        let moved = MainWindowBounds::new(r(10.0, 10.0, 800.0, 600.0), false).unwrap();
+        assert_eq!(FittedRestore::to_save(restore, moved), (moved, false));
+
+        // Nothing was fitted: no record.
+        let fits = MainWindowBounds::new(r(100.0, 80.0, 1200.0, 750.0), false);
+        let o = resolve_opening_bounds(fits, &[display]).expect("restores");
+        assert_eq!(FittedRestore::of(&o), None);
     }
 
     #[test]
