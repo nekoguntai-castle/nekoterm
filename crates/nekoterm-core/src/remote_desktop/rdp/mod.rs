@@ -4419,6 +4419,107 @@ mod tests {
         let _ = srv.await;
     }
 
+    /// Handshake against a mock server that assigns `svc_ids` in SC_NET; returns the first event.
+    async fn connect_with_svc_ids(
+        svc_ids: &'static [u16],
+        clipboard_mode: RdpClipboardMode,
+    ) -> Result<RemoteDesktopEvent, RemoteDesktopError> {
+        let (srv_stream, cli_stream) = tokio::io::duplex(64 * 1024);
+        let (srv_r, mut srv_w) = tokio::io::split(srv_stream);
+        let (cli_r, cli_w) = tokio::io::split(cli_stream);
+        let srv = tokio::spawn(async move {
+            let mut srv_r = BufReader::new(srv_r);
+            let _ = read_pdu(&mut srv_r).await.ok()?;
+            srv_w
+                .write_all(&build_mcs_connect_response(1003, svc_ids))
+                .await
+                .ok()?;
+            let _ = read_pdu(&mut srv_r).await.ok()?;
+            let _ = read_pdu(&mut srv_r).await.ok()?;
+            srv_w
+                .write_all(&wrap_x224_data(&[MCS_ATTACH_USER_CFM, 0x00, 0x00, 0x05]).unwrap())
+                .await
+                .ok()?;
+            let mut joins = vec![1006u16, 1003u16];
+            for &id in svc_ids {
+                if id != 0 && !joins.contains(&id) {
+                    joins.push(id);
+                }
+            }
+            for chan in joins {
+                let _ = read_pdu(&mut srv_r).await.ok()?;
+                let mut cfm = vec![MCS_CHANNEL_JOIN_CFM, 0x00, 0x00, 0x05];
+                cfm.extend_from_slice(&chan.to_be_bytes());
+                cfm.extend_from_slice(&chan.to_be_bytes());
+                srv_w.write_all(&wrap_x224_data(&cfm).unwrap()).await.ok()?;
+            }
+            let _ = read_pdu(&mut srv_r).await.ok()?;
+            let da = build_demand_active_pdu(26, 0x0001_0001);
+            srv_w.write_all(&wrap_mcs_send_data_ind(&da)).await.ok()?;
+            for _ in 0..5 {
+                let _ = read_pdu(&mut srv_r).await.ok()?;
+            }
+            // Keep the connection open until the client goes away.
+            let _ = read_pdu(&mut srv_r).await;
+            Some(())
+        });
+        let fb = Arc::new(Mutex::new(Framebuffer::new(64, 64).unwrap()));
+        let (cmd_tx, cmd_rx) = mpsc::channel(8);
+        let (ev_tx, mut ev_rx) = mpsc::channel(8);
+        let cli = tokio::spawn(run_after_transport(
+            RemoteDesktopConfig {
+                width: 64,
+                height: 64,
+                clipboard_mode,
+                ..Default::default()
+            },
+            true,
+            BufReader::new(cli_r),
+            cli_w,
+            fb,
+            cmd_rx,
+            ev_tx,
+        ));
+        let out = tokio::select! {
+            ev = ev_rx.recv() => ev.ok_or_else(|| RemoteDesktopError::Protocol("no event".into())),
+            res = cli => match res {
+                Ok(Err(e)) => Err(e),
+                _ => Err(RemoteDesktopError::Protocol("session ended".into())),
+            },
+        };
+        let _ = cmd_tx.send(RemoteDesktopCommand::Disconnect).await;
+        srv.abort();
+        out
+    }
+
+    /// Review item 2: `drdynvc` is always asked for, so a server that gives it an unusable channel
+    /// id means "no Display Control", never a refused connection.
+    #[tokio::test]
+    async fn an_unusable_drdynvc_channel_id_does_not_refuse_the_connection() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            // Channel id 0 for drdynvc (no clipboard requested).
+            let ev = connect_with_svc_ids(&[0], RdpClipboardMode::Off).await;
+            assert!(
+                matches!(ev, Ok(RemoteDesktopEvent::Connected { .. })),
+                "id 0: {ev:?}"
+            );
+            // drdynvc colliding with cliprdr.
+            let ev = connect_with_svc_ids(&[1004, 1004], RdpClipboardMode::Manual).await;
+            assert!(
+                matches!(ev, Ok(RemoteDesktopEvent::Connected { .. })),
+                "colliding: {ev:?}"
+            );
+            // drdynvc colliding with the I/O channel.
+            let ev = connect_with_svc_ids(&[1003], RdpClipboardMode::Off).await;
+            assert!(
+                matches!(ev, Ok(RemoteDesktopEvent::Connected { .. })),
+                "io collision: {ev:?}"
+            );
+        })
+        .await
+        .expect("timed out");
+    }
+
     #[tokio::test]
     async fn cancel_safe_pdu_reader_survives_split_demand_active_with_interleaved_commands() {
         tokio::time::timeout(Duration::from_secs(5), async {
