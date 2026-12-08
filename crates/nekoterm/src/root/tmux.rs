@@ -49,6 +49,13 @@ pub(super) fn gateway_tab_title(host_label: &str) -> String {
     format!("tmux gateway \u{00b7} {clean}")
 }
 
+/// The label a pane is written down with (session restore, the update restart, saved layouts):
+/// what it was opened as. While tmux control mode is attached the pane's own `open_label` is the
+/// gateway title (the tab shows it), so the gateway's recorded host label stands in for it.
+pub(super) fn saved_pane_label<'a>(open_label: &'a str, gateway_host: Option<&'a str>) -> &'a str {
+    gateway_host.unwrap_or(open_label)
+}
+
 /// Build the inherited [`Layers`] for a virtual tmux pane so Prod Shield `env_label`, profile,
 /// folder, tint, and overrides carry over from the gateway pane even if the gateway closes later.
 pub(super) fn inherited_layers_for_virtual(
@@ -834,12 +841,12 @@ impl Root {
         for action in actions {
             match action {
                 TmuxUiAction::Entered => {
-                    if let Some(gw) = self.tmux_gateways.get(&gateway_id) {
+                    if let Some(gw) = self.tmux_gateways.get(&gateway_id)
+                        && let Some(ps) = self.ws.pane_mut(gateway_id)
+                    {
                         let gw_title = gateway_tab_title(&gw.host_label);
-                        if let Some(ps) = self.ws.pane_mut(gateway_id) {
-                            ps.open_label = gw_title.clone();
-                            ps.title = gw_title;
-                        }
+                        ps.open_label = gw_title.clone();
+                        ps.title = gw_title;
                     }
                     need_title_refresh = true;
                 }
@@ -1045,6 +1052,7 @@ impl Root {
                     activity: Default::default(),
                     history_target: None,
                     broadcast_opt_out: false,
+                    origin: LocalOrigin::DefaultShell,
                     _sub: Some(sub),
                 },
             ));
@@ -1192,6 +1200,16 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gateway_label_is_not_saved_as_the_tmux_title() {
+        // Attached: the pane open_label is the gateway title (the tab shows it, and
+        // `refresh_titles` derives the title from it); what is written down is the host label.
+        let open_label = gateway_tab_title("prod-web");
+        assert_eq!(open_label, "tmux gateway \u{00b7} prod-web");
+        assert_eq!(saved_pane_label(&open_label, Some("prod-web")), "prod-web");
+        assert_eq!(saved_pane_label("prod-web", None), "prod-web");
+    }
 
     #[test]
     fn gateway_tab_title_sanitizes_untrusted_host_text() {
