@@ -29,7 +29,7 @@ Back to the [README](../README.md). Links and command-line forms are in
 | Ctrl+Shift+B | toggle the sidebar (width is draggable and remembered) |
 | Ctrl+Shift+E / Ctrl+Shift+L | focus the bookmark list / the search box |
 | Ctrl+Shift+O | new bookmark |
-| top of the bookmark list | the search box, with the filter button (≡) inside it on the right (filter by protocol or tag, and sort; lit while a filter or sort is on), and `+` with New bookmark and New group (both in the selected group). Quick connect and finding hosts are in the tab bar's `+` menu |
+| top of the bookmark list | the search box, with the filter button (≡) inside it on the right (filter by protocol or tag, and sort; lit while a filter or sort is on), and `+` with New bookmark and New group. Each item names where it puts what it makes: "New bookmark in Prod..." (the folder of the selected row, also when that row is scrolled away or was picked in a search) or "New bookmark (top level)...", and "New group (top level)...". Quick connect and finding hosts are in the tab bar's `+` menu |
 | Ctrl+, | settings (fonts, theme, cursor, scrollback, keybindings, secrets) |
 | Ctrl+Shift+P | command palette: every action with its shortcut (also the command button in the tab bar). A dim line at its bottom names the key that opens it and that Esc closes it (only "Esc closes" when no key opens it; the line is left out when the window is too short for it and a few rows) |
 | Ctrl+Shift+/ (Ctrl+?) | keyboard shortcuts sheet (also the keyboard button in the tab bar and the palette entry "Keyboard shortcuts"). F1 is left to full-screen programs (htop, mc, vim help); you can bind F1 to "Keyboard shortcuts" in Settings, Keybindings |
