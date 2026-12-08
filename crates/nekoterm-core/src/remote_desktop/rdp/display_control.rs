@@ -631,6 +631,19 @@ mod tests {
         );
     }
 
+    /// Review 2 item 2: a reactivation to another size than the layout in flight (the answer to
+    /// an earlier layout, or the server's own) keeps waiting for it.
+    #[test]
+    fn a_resize_to_another_size_keeps_the_layout_in_flight() {
+        let t0 = Instant::now();
+        let mut st = supported_state(1280, 720, 4096, 4096);
+        assert!(!st.request_resize(1600, 900, false, t0).0.is_empty());
+        let _ = st.on_resized(1400, 800, false, t0);
+        assert_eq!(st.answer_deadline(), Some(t0 + RESIZE_ANSWER_WAIT));
+        let _ = st.on_resized(1600, 900, false, t0);
+        assert_eq!(st.answer_deadline(), None);
+    }
+
     /// Review item 4: a cancel drops a resize queued during a reactivation, so it is not sent
     /// when the reactivation ends, and stops waiting for one in flight.
     #[test]

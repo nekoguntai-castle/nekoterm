@@ -3341,6 +3341,42 @@ mod tests {
         );
     }
 
+    /// Review 2 item 1: an outcome for an earlier request of the same size must not end the
+    /// current one (pane A -> B -> A while the session had A queued: it reports `Superseded`
+    /// for the first A).
+    #[test]
+    fn resize_state_an_outcome_for_an_earlier_same_size_request_is_ignored() {
+        let (a, b) = ((1600, 1000), (1400, 900));
+        let mut r = supported();
+        assert_eq!(r.want(Some(a), (800, 600), true), Some(a));
+        assert!(r.fire(a, (800, 600)));
+        assert_eq!(r.want(Some(b), (800, 600), true), Some(b));
+        assert_eq!(r.want(Some(a), (800, 600), true), Some(a));
+        assert!(r.fire(a, (800, 600)));
+        let current = r;
+        // The session replaced its queued first A with the second A.
+        r.outcome(out(a, ResizeResult::Superseded));
+        assert_eq!(r, current, "the second request is still waiting");
+    }
+
+    /// Review 2 item 2: the server's answer to an earlier layout does not end the wait for a
+    /// newer one, nor decline the newer pane size.
+    #[test]
+    fn resize_state_an_answer_to_an_earlier_layout_does_not_end_a_newer_one() {
+        let (a, b) = ((1600, 1000), (1400, 900));
+        let mut r = supported();
+        request(&mut r, a, (800, 600), a);
+        assert_eq!(r.want(Some(b), (800, 600), true), Some(b));
+        assert!(r.fire(b, (800, 600)));
+        r.outcome(out(b, ResizeResult::Sent { size: b }));
+        let waiting = r;
+        // The server's resize to A (the answer to the first layout) arrives.
+        r.resized((800, 600), a);
+        assert_eq!(r, waiting, "still waiting for B");
+        r.resized(a, b);
+        assert_eq!(r, ResizeState::Idle { declined: None });
+    }
+
     /// Review item 3: a reactivation to the same size is not a server-initiated resize.
     #[test]
     fn resize_state_a_same_size_reactivation_keeps_the_decline() {
@@ -4588,6 +4624,45 @@ mod gpui_tests {
             })
         })
         .unwrap();
+        let mut cmds = Vec::new();
+        while let Ok(c) = rx.try_recv() {
+            cmds.push(c);
+        }
+        assert_eq!(cmds, vec![RemoteDesktopCommand::CancelResize]);
+    }
+
+    /// Review 2 item 3: a cancel the full command channel refused is owed and goes out on the
+    /// next tick, so the session does not keep a resize the user turned off.
+    #[gpui::test]
+    fn a_cancel_the_channel_refused_is_sent_later(cx: &mut gpui::TestAppContext) {
+        let mut plan = test_plan(RemoteDesktopProtocol::Rdp, None);
+        plan.username = String::new();
+        plan.domain = None;
+        let (view, win) = open_test_view(cx, plan);
+        let mut rx = cx
+            .update_window(win, |_, _window, cx| {
+                view.update(cx, |v, cx| {
+                    let rx = connect_loopback(v, (640, 480));
+                    let _ = v.handle_core_event(CoreEvent::DynamicResizeSupported(true), cx);
+                    // Fill the command channel.
+                    if let Some(sess) = &v.session {
+                        while sess.try_send(RemoteDesktopCommand::SetClipboardEnabled(false)) {}
+                    }
+                    v.toggle_auto_resize(cx);
+                    assert!(!v.toggles.auto_resize);
+                    rx
+                })
+            })
+            .unwrap();
+        let mut cmds = Vec::new();
+        while let Ok(c) = rx.try_recv() {
+            cmds.push(c);
+        }
+        assert!(!cmds.contains(&RemoteDesktopCommand::CancelResize));
+        // The next tick (a render) sends it.
+        cx.update_window(win, |_, _window, cx| view.update(cx, |_, cx| cx.notify()))
+            .unwrap();
+        cx.run_until_parked();
         let mut cmds = Vec::new();
         while let Ok(c) = rx.try_recv() {
             cmds.push(c);
