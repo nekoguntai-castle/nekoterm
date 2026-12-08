@@ -1158,6 +1158,12 @@ impl FilesView {
         self.dialog_for_test = Some(id);
     }
 
+    /// The Prod lock as it was last set (`set_prod_lock`).
+    #[cfg(all(test, not(windows)))]
+    pub fn prod_lock_for_test(&self) -> Option<&ProdLockInfo> {
+        self.prod_lock.as_ref()
+    }
+
     /// The folder shown, as if a listing of it had come.
     #[cfg(all(test, not(windows)))]
     pub fn set_cwd_for_test(&mut self, path: &str) {
