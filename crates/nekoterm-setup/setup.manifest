@@ -3,7 +3,7 @@
      button labels (TaskDialogIndirect, looked up at run time: without this manifest Setup falls back to a plain Yes/No box).
      asInvoker: Setup never asks for administrator rights. -->
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="castle.nekoguntai.NekoTermSetup" version="0.1.1.0" processorArchitecture="*"/>
+  <assemblyIdentity type="win32" name="castle.nekoguntai.NekoTermSetup" version="0.2.0.0" processorArchitecture="*"/>
   <description>NekoTerm Setup</description>
   <dependency>
     <dependentAssembly>
