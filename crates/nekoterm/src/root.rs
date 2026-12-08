@@ -97,6 +97,12 @@ pub(crate) enum Pane {
     Notice(Entity<NoticeView>),
 }
 
+/// The "needs you" mark of a pane asking `q` (`Pane::needs_you`): the rule of
+/// `pane_question::needs_you`, so a security-key touch marks its pane even when it fits.
+fn pane_needs_you(q: Option<crate::pane_question::Question>) -> bool {
+    q.is_some_and(|q| crate::pane_question::needs_you(&q))
+}
+
 impl Pane {
     fn title(&self, cx: &gpui::App) -> String {
         match self {
@@ -292,8 +298,7 @@ impl Pane {
     /// The pane's "needs you" mark (and its tab's attention mark): a question too small for this
     /// pane, or a security-key touch it waits for (`pane_question::needs_you`).
     fn needs_you(&self, cx: &gpui::App) -> bool {
-        self.question(cx)
-            .is_some_and(|q| crate::pane_question::needs_you(&q))
+        pane_needs_you(self.question(cx))
     }
     /// The handle the window's dialog for this pane's question tracks.
     fn dialog_focus(&self, cx: &gpui::App) -> Option<FocusHandle> {
@@ -322,13 +327,14 @@ impl Pane {
             Pane::Local(_) | Pane::Notice(_) => Vec::new(),
         }
     }
-    /// The last question of this pane the user answered or cancelled.
-    fn answered(&self, cx: &gpui::App) -> Option<crate::pane_question::QuestionId> {
+    /// What this pane records as answered (`pane_question::Answered`).
+    fn answered(&self, cx: &gpui::App) -> crate::pane_question::Answered {
+        use crate::pane_question::Answered;
         match self {
             Pane::Ssh(v) => v.read(cx).answered(),
-            Pane::Stream(v) => v.read(cx).answered(),
-            Pane::RemoteDesktop(v) => v.read(cx).answered(),
-            Pane::Local(_) | Pane::Notice(_) => None,
+            Pane::Stream(v) => Answered::of_question(v.read(cx).answered()),
+            Pane::RemoteDesktop(v) => Answered::of_question(v.read(cx).answered()),
+            Pane::Local(_) | Pane::Notice(_) => Answered::default(),
         }
     }
     /// The body of the window's dialog for question `id` of this pane (None: not open any more).
@@ -11209,7 +11215,7 @@ impl Root {
         if let Some((pane, id, name)) = self.asked_in_window.take() {
             let ps = self.ws.pane(pane);
             let current = ps.and_then(|p| p.view.question(cx)).map(|q| q.id);
-            let answered = ps.and_then(|p| p.view.answered(cx));
+            let answered = ps.map(|p| p.view.answered(cx)).unwrap_or_default();
             if let Some(g) = crate::pane_question::closed(id, ps.is_some(), current, answered) {
                 let text = g.message(&name);
                 let this = cx.entity();
@@ -17612,6 +17618,28 @@ fn paste_targets_for(src: PaneId, broadcast: bool, receivers: Vec<PaneId>) -> Ve
 
 #[cfg(test)]
 mod tests {
+    /// Audit 2 L6: the pane mark and the tab attention mark come from `pane_needs_you`; a pane
+    /// waiting for a security-key touch is marked even when the touch fits inside it (a rule of
+    /// `!q.fits` alone left it unmarked).
+    #[test]
+    fn a_pane_waiting_for_a_touch_is_marked_even_when_it_fits() {
+        use crate::pane_question::{Kind, Question, QuestionId};
+        let q = |kind, fits| {
+            Some(Question {
+                id: QuestionId::alloc(),
+                kind,
+                fits,
+                set_aside: false,
+            })
+        };
+        assert!(super::pane_needs_you(q(Kind::SecurityKeyTouch, true)));
+        assert!(super::pane_needs_you(q(Kind::SecurityKeyTouch, false)));
+        assert!(super::pane_needs_you(q(Kind::Password, false)));
+        assert!(!super::pane_needs_you(q(Kind::Password, true)));
+        assert!(!super::pane_needs_you(q(Kind::Disconnected, true)));
+        assert!(!super::pane_needs_you(None));
+    }
+
     #[test]
     fn asks_of_moved_panes_move_and_the_others_stay_in_order() {
         use std::collections::VecDeque;

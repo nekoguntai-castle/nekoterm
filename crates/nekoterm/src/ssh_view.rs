@@ -1077,6 +1077,10 @@ pub struct SshView {
     prompt: Option<Prompt>,
     /// Active FIDO2 hardware security key touch prompt; cleared on done/connected/cancel/down.
     touch_waiting: Option<TouchPromptState>,
+    /// The last touch question that ended (touched, refused or timed out at the agent, or
+    /// cancelled). Apart from `down_state.answered`, so a touch ending never overwrites the prompt
+    /// or banner the user answered (`pane_question::Answered`).
+    touch_answered: Option<QuestionId>,
     term: Option<Entity<TerminalView>>,
     /// The emulator of the last session that showed output: the next session starts from its text
     /// (see `history`).
@@ -1760,6 +1764,7 @@ impl SshView {
             log: std::collections::VecDeque::new(),
             prompt: None,
             touch_waiting: None,
+            touch_answered: None,
             term: None,
             _term_sub: None,
             observe: false,
@@ -1849,6 +1854,7 @@ impl SshView {
             log: std::collections::VecDeque::new(),
             prompt: None,
             touch_waiting: None,
+            touch_answered: None,
             term: None,
             _term_sub: None,
             observe: false,
@@ -1930,6 +1936,7 @@ impl SshView {
             log: std::collections::VecDeque::new(),
             prompt: None,
             touch_waiting: None,
+            touch_answered: None,
             term: None,
             _term_sub: None,
             observe: false,
@@ -2059,6 +2066,7 @@ impl SshView {
             log: std::collections::VecDeque::new(),
             prompt: None,
             touch_waiting: None,
+            touch_answered: None,
             term: None,
             _term_sub: None,
             observe: false,
@@ -2186,6 +2194,7 @@ impl SshView {
             log: std::collections::VecDeque::new(),
             prompt: None,
             touch_waiting: None,
+            touch_answered: None,
             term: None,
             _term_sub: None,
             observe: false,
@@ -4180,7 +4189,7 @@ impl SshView {
                 if matches!(p, Progress::SecurityKeyDone { .. })
                     && let Some(touch) = self.touch_id()
                 {
-                    self.down_state.answered = Some(touch);
+                    self.touch_answered = Some(touch);
                 }
                 apply_touch_progress(&mut self.touch_waiting, &p);
                 if progress_is_interactive(&p) {
@@ -4682,7 +4691,7 @@ impl SshView {
     fn cancel_connect(&mut self, cx: &mut Context<Self>) {
         // Cancelling while the agent waits for a touch is the user's answer to that question.
         if let Some(touch) = self.touch_id() {
-            self.down_state.answered = Some(touch);
+            self.touch_answered = Some(touch);
         }
         self.touch_waiting = None;
         self.stop_agent_fwd_on_end();
@@ -5579,9 +5588,13 @@ impl SshView {
         v
     }
 
-    /// The last question the user answered or cancelled here.
-    pub fn answered(&self) -> Option<QuestionId> {
-        self.down_state.answered
+    /// What this pane records as answered: the last prompt or banner the user answered or
+    /// cancelled here, and apart from it the last touch question that ended.
+    pub fn answered(&self) -> crate::pane_question::Answered {
+        crate::pane_question::Answered {
+            question: self.down_state.answered,
+            touch: self.touch_answered,
+        }
     }
 
     /// The body of the window's dialog for question `id`: the same box (or banner) the pane draws,
@@ -8574,6 +8587,9 @@ mod touch_view_tests {
             if let Some(mut p) = v.prompt.take() {
                 p.finish(false, cx);
             }
+            // A banner (or prompt) the user answered earlier stays recorded.
+            let earlier = QuestionId::alloc();
+            v.down_state.answered = Some(earlier);
             v.set_state(State::Authenticating);
             v.on_msg(UiMsg::Progress(touch_progress()), cx);
             let q = v.question(cx).expect("the pane asks for a touch");
@@ -8584,7 +8600,66 @@ mod touch_view_tests {
                 cx,
             );
             assert!(v.question(cx).is_none());
-            assert_eq!(v.answered(), Some(q.id));
+            let answered = v.answered();
+            assert_eq!(answered.touch, Some(q.id));
+            assert_eq!(
+                answered.question,
+                Some(earlier),
+                "a touch ending does not overwrite the answered banner"
+            );
+        });
+    }
+
+    /// Audit 2 L6 review: Esc in the window's dialog acts only on the touch question it was
+    /// opened for. After a second touch request (a retry, the next hop) the old dialog's Esc does
+    /// nothing; Esc for the current one cancels the connection.
+    #[gpui::test]
+    fn esc_in_the_touch_dialog_cancels_only_the_current_touch(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            SshView::new_with_prompt_for_test("prod.example", window, cx)
+        });
+        let esc = KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                modifiers: gpui::Modifiers::default(),
+                key: "escape".into(),
+                key_char: None,
+            },
+            is_held: false,
+        };
+        let (old, current) = view.update(cx, |v, cx| {
+            if let Some(mut p) = v.prompt.take() {
+                p.finish(false, cx);
+            }
+            v.set_state(State::Authenticating);
+            v.on_msg(UiMsg::Progress(touch_progress()), cx);
+            let old = v.question(cx).expect("first touch").id;
+            v.on_msg(UiMsg::Progress(touch_progress()), cx);
+            let current = v.question(cx).expect("second touch").id;
+            assert_ne!(old, current);
+            (old, current)
+        });
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| v.window_key(old, &esc, window, cx));
+        });
+        view.update(cx, |v, cx| {
+            assert!(
+                matches!(v.state, State::Authenticating),
+                "Esc for the old touch question does nothing: {:?}",
+                v.state
+            );
+            assert_eq!(v.question(cx).map(|q| q.id), Some(current));
+        });
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| v.window_key(current, &esc, window, cx));
+        });
+        view.update(cx, |v, cx| {
+            assert!(
+                matches!(v.state, State::Failed(Reason::Cancelled)),
+                "{:?}",
+                v.state
+            );
+            assert!(v.question(cx).map(|q| q.kind) != Some(Kind::SecurityKeyTouch));
+            assert_eq!(v.answered().touch, Some(current));
         });
     }
 }
