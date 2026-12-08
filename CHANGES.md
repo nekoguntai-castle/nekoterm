@@ -5,6 +5,35 @@ section of its own version in a "What's new" tab, once, the first time it runs a
 and the notes of a release are taken from the same section. One heading per version, `## ` and
 the version exactly as `nekoterm --version` prints it; plain lines and `- ` bullets only.
 
+## 0.2.0-rc.1
+
+First release candidate for v0.2.0: full RDP NLA/clipboard/resize, Live Broadcast Fleet Diff, native tmux -CC control mode, SFTP inline quick-preview, FIDO2 hardware security keys, and dynamic host discovery.
+
+RDP security, clipboard, and dynamic resize
+- Native pure-Rust CredSSP/NLA authentication (NTLMv2 with MIC and channel bindings, refusing NTLMv1 and weak ciphers) alongside TLS-only mode.
+- Bidirectional text clipboard synchronization (CLIPRDR) with Off, Manual, and Bidirectional modes; Private tabs clamp to Manual and View-Only blocks outbound clipboard.
+- Dynamic desktop resize (DisplayControl DVC) with debounced resize requests and clean Deactivation-Reactivation handling.
+
+Live Broadcast Fleet Diff
+- Captures OSC 133 command output across broadcast panes, normalizes timestamps, IPs, hostnames, and whitespace, clusters identical hosts into a majority baseline, and highlights outlier panes with OUTLIER pills.
+- Resizable bottom Fleet Diff drawer with side-by-side/unified diff view, normalization toggles, Broadcast Bar live pill, and three-layer hidden-input and Private-pane redaction.
+
+Native tmux -CC control mode
+- Pure-Rust tmux control-mode engine and native workspace integration: remote tmux windows open as native tabs and split panes with tmux 3.2+ flow control, initial scrollback hydration, debounced resize, and graceful detach on close.
+- Machine-local tmux control mode setting (Off, Ask, or Auto, defaulting to Ask) on Settings > Terminal, gateway tab isolation while active, and automatic Prod Shield environment and Private inheritance.
+
+SFTP inline quick-preview
+- Press Space (or click Preview) on a remote file in the Files pane to inspect text, syntax-highlighted source code, pretty-printed JSON, hex dumps, or raster images inline with zero temporary files on disk.
+- Bounded in-memory reads (256 KiB text, 4 MiB images, 10 s timeout) with symlink-safe regular-file checks and full Private and Prod-Lock read-only support.
+
+FIDO2 hardware security keys
+- Supports sk-ssh-ed25519 and sk-ecdsa hardware security keys through the SSH agent, with a live physical-touch callout banner and a 60-second touch window that pauses connect timeouts.
+- Bookmark editor inspects selected key files off-thread to show a FIDO2 security key badge and warn if offering keys from the SSH agent is disabled.
+
+Dynamic host discovery
+- Discover Hosts dialog (sidebar button and Command Palette) queries Tailscale peers, local VMs (WSL, Multipass, Lima), and strictly opt-in AWS EC2 and SSM instances for one-click connect or bookmark creation.
+- Six machine-local discovery toggles and AWS profile/region controls on Settings > Connections (never imported or exported).
+
 ## 0.1.1
 
 Safety and switching release for NekoTerm: active Production guardrails, previewed competitor importers, first-run onboarding, and v0.1.0 follow-ups.
