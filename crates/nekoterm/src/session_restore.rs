@@ -13,7 +13,7 @@
 //!   ignored cleanly without breaking startup.
 
 use crate::layouts_ui::StartupRestoreMode;
-use crate::pane_origin::TargetKind;
+use crate::pane_origin::RestoreTarget;
 use crate::ui::panes::{Axis, Layout, PaneId};
 use crate::update::restore::{TabKind, TabRecord};
 use nekoterm_core::update::text;
@@ -59,7 +59,7 @@ pub enum RestoredPaneKind {
     /// A container shell, discovered host or listed shell: nothing a file can start again, so
     /// it comes back as a placeholder that names it.
     Target {
-        kind: TargetKind,
+        target: RestoreTarget,
         #[serde(default)]
         label: String,
     },
@@ -117,10 +117,21 @@ pub enum SessionLeafSource {
     Private,
     Files,
     WhatsNew,
-    Local { cwd: Option<String> },
-    Bookmark { id: String, label: String },
-    Quick { text: String, label: String },
-    Target { kind: TargetKind, label: String },
+    Local {
+        cwd: Option<String>,
+    },
+    Bookmark {
+        id: String,
+        label: String,
+    },
+    Quick {
+        text: String,
+        label: String,
+    },
+    Target {
+        target: RestoreTarget,
+        label: String,
+    },
     Reconnect(TabRecord),
 }
 
@@ -166,8 +177,8 @@ fn clean_pane_kind(kind: RestoredPaneKind) -> Option<RestoredPaneKind> {
                 label: text::title(&label, TITLE_MAX),
             })
         }
-        RestoredPaneKind::Target { kind, label } => Some(RestoredPaneKind::Target {
-            kind,
+        RestoredPaneKind::Target { target, label } => Some(RestoredPaneKind::Target {
+            target,
             label: text::title(&label, TITLE_MAX),
         }),
     }
@@ -314,9 +325,9 @@ pub fn capture_tab(
                         label: text::title(&label, TITLE_MAX),
                     })
                 }),
-                SessionLeafSource::Target { kind, label } => {
+                SessionLeafSource::Target { target, label } => {
                     Some(RestoredNode::Leaf(RestoredPaneKind::Target {
-                        kind,
+                        target,
                         label: text::title(&label, TITLE_MAX),
                     }))
                 }
@@ -1086,7 +1097,10 @@ mod tests {
     fn a_target_pane_round_trips_as_a_target() {
         let tree = capture_tab(&Layout::Leaf(PaneId::alloc()), "t", None, &|_| {
             SessionLeafSource::Target {
-                kind: TargetKind::Container,
+                target: RestoreTarget::Docker {
+                    name: "web".into(),
+                    shell: "/bin/sh".into(),
+                },
                 label: "docker: web".into(),
             }
         })
@@ -1096,7 +1110,10 @@ mod tests {
         assert_eq!(
             back.tabs[0].tree,
             RestoredNode::Leaf(RestoredPaneKind::Target {
-                kind: TargetKind::Container,
+                target: RestoreTarget::Docker {
+                    name: "web".into(),
+                    shell: "/bin/sh".into(),
+                },
                 label: "docker: web".into()
             })
         );

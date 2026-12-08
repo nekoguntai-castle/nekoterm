@@ -3372,6 +3372,14 @@ impl Root {
     /// inside its existing split tree.
     fn reconnect_restored(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
         use crate::update::restore::TabKind;
+        let target = self.ws.pane(id).and_then(|p| match &p.view {
+            Pane::Notice(v) => v.read(cx).reconnectable_target().cloned(),
+            _ => None,
+        });
+        if let Some(target) = target {
+            self.reconnect_target(id, target, window, cx);
+            return;
+        }
         let info = self.ws.pane(id).and_then(|p| match &p.view {
             Pane::Notice(v) => {
                 let vr = v.read(cx);
@@ -3444,6 +3452,81 @@ impl Root {
                     }
                 }
             }
+        }
+    }
+
+    /// Reconnect on a restored container, discovered-host or shell-list placeholder. The command is
+    /// rebuilt from the structured target by the same builders and validators the live paths
+    /// use; one that fails them says why and stays a placeholder with only Close.
+    fn reconnect_target(
+        &mut self,
+        id: PaneId,
+        target: crate::pane_origin::RestoreTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::pane_origin::RestoreTarget;
+        let allowed = match self.ws.pane(id).map(|p| &p.view) {
+            Some(Pane::Notice(v)) => v.update(cx, |v, cx| v.begin_reconnect(cx)),
+            _ => false,
+        };
+        if !allowed {
+            return;
+        }
+        let at = Placement::ReplaceInPlace(id);
+        if let RestoreTarget::ShellProfile { id: profile_id } = target {
+            // The shell list is probed off the UI thread, as the new tab menu does.
+            app::bg_in(
+                window,
+                cx,
+                nekoterm_core::shell::discover,
+                move |this, profiles, window, cx| {
+                    if this.ws.pane(id).is_none() {
+                        return;
+                    }
+                    let Some(profile) = profiles.into_iter().find(|p| p.id == profile_id) else {
+                        this.fail_target_reconnect(
+                            id,
+                            format!("The shell \"{profile_id}\" is not available any more."),
+                            cx,
+                        );
+                        return;
+                    };
+                    if this
+                        .open_profile_at(&profile, None, Placement::ReplaceInPlace(id), window, cx)
+                        .is_none()
+                    {
+                        this.fail_target_reconnect(id, "The shell could not be opened.".into(), cx);
+                    }
+                },
+            );
+            return;
+        }
+        let result = if let Some(a) = target.attach_target() {
+            self.attach_container_at(&a, at, window, cx)
+        } else if let Some(c) = target.host_connect() {
+            self.open_discovered_local_at(String::new(), &c, at, window, cx)
+        } else {
+            Err("This target is not valid, so it cannot be opened.".to_string())
+        };
+        match result {
+            Ok(Some(_)) => {}
+            Ok(None) => self.fail_target_reconnect(id, "It could not be opened here.".into(), cx),
+            Err(e) => self.fail_target_reconnect(id, e, cx),
+        }
+    }
+
+    /// A restored target's Reconnect failed: the placeholder says why and offers only Close.
+    fn fail_target_reconnect(&mut self, id: PaneId, msg: String, cx: &mut Context<Self>) {
+        let view = self.ws.pane(id).and_then(|p| match &p.view {
+            Pane::Notice(v) => Some(v.clone()),
+            _ => None,
+        });
+        if let Some(v) = view {
+            v.update(cx, |v, cx| {
+                v.end_reconnect(cx);
+                v.set_reconnect_error(Some(msg), cx);
+            });
         }
     }
 
@@ -4447,6 +4530,18 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let start_dir = self.start_dir_for_new_shell(cx);
+        self.open_profile_at(profile, start_dir, Placement::NewTab, window, cx);
+    }
+
+    /// A shell from the shell list at `at`. The new pane's id, or None when it could not be placed.
+    fn open_profile_at(
+        &mut self,
+        profile: &nekoterm_core::shell::ShellProfile,
+        start_dir: Option<std::path::PathBuf>,
+        at: Placement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PaneId> {
         let local = crate::shell_picker::local_session_for(profile);
         self.new_local_at_with_kind(
             Some(local),
@@ -4457,12 +4552,13 @@ impl Root {
             None,
             start_dir,
             LocalOrigin::ShellProfile {
+                id: profile.id.clone(),
                 name: profile.name.clone(),
             },
-            Placement::NewTab,
+            at,
             window,
             cx,
-        );
+        )
     }
 
     /// Where a new local shell opened from the active pane starts, when the setting is on: the
@@ -4590,16 +4686,27 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (base_spec, title) = match nekoterm_core::containers::attach_spawn_spec(&target, 80, 24)
-        {
-            Ok(pair) => pair,
-            Err(e) => {
-                self.toast(ToastLevel::Error, e.to_string(), cx);
-                return;
-            }
+        if let Err(e) = self.attach_container_at(&target, Placement::NewTab, window, cx) {
+            self.toast(ToastLevel::Error, e, cx);
+        }
+    }
+
+    /// Attach a container shell at `at` (a restored placeholder's place, or a new tab). `Err`:
+    /// the target did not pass the attach validators and nothing was started.
+    fn attach_container_at(
+        &mut self,
+        target: &nekoterm_core::containers::AttachTarget,
+        at: Placement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<PaneId>, String> {
+        let (base_spec, title) = nekoterm_core::containers::attach_spawn_spec(target, 80, 24)
+            .map_err(|e| e.to_string())?;
+        let origin = LocalOrigin::Container {
+            target: crate::pane_origin::RestoreTarget::from_attach(target),
+            title: title.clone(),
         };
         let (exec, args, cwd, env) = (base_spec.exec, base_spec.args, base_spec.cwd, base_spec.env);
-        let title_for_origin = title.clone();
         let launch = LocalLaunch {
             spec: Arc::new(move |c, r| nekoterm_core::SpawnSpec {
                 exec: exec.clone(),
@@ -4612,7 +4719,7 @@ impl Root {
             post_input: None,
             shell_kind: Some(nekoterm_core::shell::ShellKind::Posix),
         };
-        self.open_local_launch_at(
+        Ok(self.open_local_launch_at(
             title,
             "container",
             None,
@@ -4620,13 +4727,11 @@ impl Root {
             None,
             None,
             launch,
-            LocalOrigin::Container {
-                target: title_for_origin,
-            },
-            Placement::NewTab,
+            origin,
+            at,
             window,
             cx,
-        );
+        ))
     }
 
     /// Open a new local PTY tab for a discovered local VM or AWS SSM host.
@@ -4637,14 +4742,29 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Err(e) =
+            self.open_discovered_local_at(title, &connect, Placement::NewTab, window, cx)
+        {
+            self.toast(ToastLevel::Error, e, cx);
+        }
+    }
+
+    /// Open a discovered host at `at`. `Err`: the connect did not pass the discovery allow-list
+    /// and nothing was started.
+    fn open_discovered_local_at(
+        &mut self,
+        title: String,
+        connect: &nekoterm_core::host_discovery::HostConnect,
+        at: Placement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<PaneId>, String> {
         let (base_spec, fallback_title) =
-            match nekoterm_core::host_discovery::local_spawn_spec(&connect, 80, 24) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    self.toast(ToastLevel::Error, e.to_string(), cx);
-                    return;
-                }
-            };
+            nekoterm_core::host_discovery::local_spawn_spec(connect, 80, 24)
+                .map_err(|e| e.to_string())?;
+        let target = crate::pane_origin::RestoreTarget::from_connect(connect).ok_or_else(|| {
+            "this host cannot be opened again from a saved description".to_string()
+        })?;
         let tab_title = {
             let clean = nekoterm_core::host_discovery::sanitize_text(&title, 64);
             if clean.is_empty() {
@@ -4658,7 +4778,10 @@ impl Root {
         } else {
             Some(nekoterm_core::shell::ShellKind::Posix)
         };
-        let origin_target = tab_title.clone();
+        let origin = LocalOrigin::Discovered {
+            target,
+            title: tab_title.clone(),
+        };
         let (exec, args, cwd, env) = (base_spec.exec, base_spec.args, base_spec.cwd, base_spec.env);
         let launch = LocalLaunch {
             spec: Arc::new(move |c, r| nekoterm_core::SpawnSpec {
@@ -4672,7 +4795,7 @@ impl Root {
             post_input: None,
             shell_kind,
         };
-        self.open_local_launch_at(
+        Ok(self.open_local_launch_at(
             tab_title,
             "discovered",
             None,
@@ -4680,13 +4803,11 @@ impl Root {
             None,
             None,
             launch,
-            LocalOrigin::Discovered {
-                target: origin_target,
-            },
-            Placement::NewTab,
+            origin,
+            at,
             window,
             cx,
-        );
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]

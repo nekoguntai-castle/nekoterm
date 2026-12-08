@@ -8,7 +8,7 @@
 //! it was written out and bounded before it got here (`update::restore`), and is drawn as plain
 //! text, never as markup or a link.
 
-use crate::pane_origin::TargetKind;
+use crate::pane_origin::RestoreTarget;
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::widgets::{ButtonKind, button};
@@ -40,11 +40,13 @@ pub enum NoticeKind {
         record: TabRecord,
         error: Option<String>,
     },
-    /// A container shell, discovered host or listed shell from a restored workspace. Nothing a
-    /// file holds can start it again, so it only names the target and says where to open it.
+    /// A container shell, discovered host or listed shell from a restored workspace. Reconnect
+    /// rebuilds it from the structured target through the usual validators; a target that fails
+    /// them (`error`) offers only Close.
     RestoredTarget {
-        kind: TargetKind,
+        target: RestoreTarget,
         label: String,
+        error: Option<String>,
     },
     /// A placeholder for a bookmark in a saved layout that no longer exists.
     Unavailable {
@@ -156,13 +158,15 @@ pub fn sanitize_unavailable(title: &str, message: &str) -> (String, String) {
     )
 }
 
-/// What a restored target placeholder says: what the pane was, that nothing was started, where to open it.
-pub fn restored_target_text(kind: TargetKind, label: &str) -> String {
+/// What a restored target placeholder says: what the pane was and that nothing was started.
+pub fn restored_target_text(target: &RestoreTarget, label: &str, connecting: bool) -> String {
+    if connecting {
+        return "Connecting...".to_string();
+    }
     format!(
-        "{} ({}) was open here. Nothing starts again by itself. {}",
-        kind.noun(),
+        "{} ({}) was open here. Nothing starts again by itself.",
+        target.kind().noun(),
         crate::ui::display::title_text(label, "unnamed"),
-        kind.hint()
     )
 }
 
@@ -224,9 +228,21 @@ impl NoticeView {
     }
 
     /// The target a restored placeholder names, or None.
-    pub fn restored_target(&self) -> Option<(TargetKind, &str)> {
+    pub fn restored_target(&self) -> Option<(&RestoreTarget, &str)> {
         match &self.kind {
-            NoticeKind::RestoredTarget { kind, label } => Some((*kind, label.as_str())),
+            NoticeKind::RestoredTarget { target, label, .. } => Some((target, label.as_str())),
+            _ => None,
+        }
+    }
+
+    /// The target Reconnect may rebuild: a restored placeholder that has not failed.
+    pub fn reconnectable_target(&self) -> Option<&RestoreTarget> {
+        match &self.kind {
+            NoticeKind::RestoredTarget {
+                target,
+                error: None,
+                ..
+            } => Some(target),
             _ => None,
         }
     }
@@ -236,9 +252,13 @@ impl NoticeView {
     }
 
     pub fn set_reconnect_error(&mut self, error: Option<String>, cx: &mut Context<Self>) {
-        if let NoticeKind::SessionReconnect { error: slot, .. } = &mut self.kind {
-            *slot = error;
-            cx.notify();
+        match &mut self.kind {
+            NoticeKind::SessionReconnect { error: slot, .. }
+            | NoticeKind::RestoredTarget { error: slot, .. } => {
+                *slot = error;
+                cx.notify();
+            }
+            _ => {}
         }
     }
 
@@ -256,10 +276,10 @@ impl NoticeView {
     fn on_key(&mut self, ev: &KeyDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
         let m = ev.keystroke.modifiers;
         if !self.gate.is_busy()
-            && matches!(
+            && (matches!(
                 self.kind,
                 NoticeKind::Reconnect(_) | NoticeKind::SessionReconnect { .. }
-            )
+            ) || self.reconnectable_target().is_some())
             && enter_reconnects(&ev.keystroke.key, m.control, m.alt, m.shift, ev.is_held)
         {
             cx.stop_propagation();
@@ -518,21 +538,52 @@ impl Render for NoticeView {
                 }
                 col = col.child(row);
             }
-            NoticeKind::RestoredTarget { kind, label } => {
+            NoticeKind::RestoredTarget {
+                target,
+                label,
+                error,
+            } => {
+                let connecting = self.gate.is_busy();
                 col = col.child(div().text_size(px(20.0)).child(title_of(&self.kind)));
                 col = col.child(
                     div()
                         .text_color(hsla(p.text_dim))
-                        .child(restored_target_text(*kind, label)),
+                        .child(restored_target_text(target, label, connecting)),
                 );
-                col = col.child(div().flex().gap(px(8.0)).child(button(
+                if let Some(err) = error {
+                    let clean = sanitize_reconnect_error(err);
+                    if !clean.is_empty() {
+                        col = col.child(div().text_color(hsla(p.danger)).child(clean));
+                    }
+                }
+                let mut row = div().flex().items_center().gap(px(8.0));
+                if error.is_none() {
+                    row = row.child(button(
+                        "restored-target-reconnect",
+                        if connecting {
+                            "Connecting..."
+                        } else {
+                            "Reconnect"
+                        },
+                        ButtonKind::Primary,
+                        !connecting,
+                        &p,
+                        cx.listener(|this, _e: &gpui::ClickEvent, _w, cx| {
+                            if !this.gate.is_busy() {
+                                cx.emit(NoticeEvent::Reconnect);
+                            }
+                        }),
+                    ));
+                }
+                row = row.child(button(
                     "notice-restored-target-close",
                     "Close pane",
                     ButtonKind::Secondary,
                     true,
                     &p,
                     cx.listener(|_this, _e: &gpui::ClickEvent, _w, cx| cx.emit(NoticeEvent::Close)),
-                )));
+                ));
+                col = col.child(row);
             }
             NoticeKind::Unavailable { title, message } => {
                 let (clean_title, clean_msg) = sanitize_unavailable(title, message);
