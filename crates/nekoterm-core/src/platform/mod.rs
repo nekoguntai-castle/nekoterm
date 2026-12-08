@@ -354,6 +354,22 @@ pub(crate) async fn connect_x11_socket(path: &Path) -> std::io::Result<Box<dyn L
     os::connect_x11_socket(path).await
 }
 
+/// Open a regular file for reading without blocking on a FIFO or device (uses `O_NONBLOCK` on
+/// Unix) and verify post-open via `f.metadata()?.is_file()` that the opened handle is a regular
+/// file (preventing open-time TOCTOU swaps to FIFOs, sockets, devices, or directories).
+#[cfg(feature = "ssh")]
+pub(crate) fn open_regular_readonly(path: &Path) -> std::io::Result<std::fs::File> {
+    let f = os::open_nonblocking(path)?;
+    let meta = f.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(f)
+}
+
 /// Read a small regular file for the X authority machinery: opened without blocking, `fstat`ed
 /// (a FIFO, a device or a directory is an error, not a hang), larger than `max` bytes is an error,
 /// and read into a buffer allocated at its final size so that no unzeroed copy of the contents is
