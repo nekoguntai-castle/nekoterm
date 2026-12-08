@@ -19,7 +19,8 @@
 //!   [`TransferEvent::OfferExpired`] and the output is shown the same way.
 //! * Offer storms are bounded. After an offer was declined (without aborting the remote) or
 //!   expired, no new offer is made until `quiet_after_decline` has passed without a chunk that
-//!   contains a signature, and the rest of the held output is shown without being scanned for
+//!   contains a signature (the first such signature sends one [`InbandEvent::OfferHeld`] so the
+//!   GUI can say why no offer came), and the rest of the held output is shown without being scanned for
 //!   offers. At most one unanswered offer per `min_offer_interval`; signatures in between are
 //!   ordinary output. Detection can also be paused for the session. A burst of output is
 //!   therefore never held for longer than one offer timeout in total.
@@ -73,6 +74,21 @@ pub enum InbandEvent {
     /// A control did not apply to the current state and was ignored. Not final: the offer or
     /// transfer it was aimed at, if any, is unchanged.
     ControlIgnored(ControlIgnored),
+    /// A transfer signature arrived within the quiet period after a declined or expired offer
+    /// ([`InbandOptions::quiet_after_decline`]) and was shown as ordinary output, without an
+    /// offer. Sent once per quiet period (more signatures in it extend it silently), so the GUI
+    /// can say why no offer came. `quiet` is the period's length.
+    OfferHeld {
+        quiet: Duration,
+    },
+}
+
+/// The quiet period after a declined or expired offer: no offers until `until`, and whether
+/// [`InbandEvent::OfferHeld`] was already sent for it.
+#[derive(Debug, Clone, Copy)]
+struct Quiet {
+    until: Instant,
+    told: bool,
 }
 
 /// Which control was ignored.
@@ -314,8 +330,8 @@ struct Task {
     detect_on: bool,
     /// The link is down or starting over: no offer may start until it is up again.
     link_down: bool,
-    /// No offers until this moment (extended by every chunk with a signature in it).
-    suppress_until: Option<Instant>,
+    /// The quiet period (extended by every chunk with a signature in it).
+    quiet: Option<Quiet>,
     /// When the last unanswered offer was made.
     last_offer: Option<Instant>,
     wtx: Option<mpsc::UnboundedSender<(u64, u64, Bytes)>>,
@@ -444,7 +460,7 @@ impl Task {
             ids,
             detect_on,
             link_down: false,
-            suppress_until: None,
+            quiet: None,
             last_offer: None,
             wtx: None,
             epoch: Arc::new(AtomicU64::new(0)),
@@ -884,14 +900,20 @@ impl Task {
         let Some(trig) = scan.trigger else { return };
         let mut held = trig.pending.clone();
         held.extend_from_slice(&b[trig.offset..]);
-        let suppressed = self.suppress_until.is_some_and(|u| now < u);
+        let suppressed = self.quiet.is_some_and(|q| now < q.until);
         let limited = self
             .last_offer
             .is_some_and(|t| now < t + self.opts.min_offer_interval);
         if suppressed || limited {
             // A storm, or a repeat so soon that nobody could have answered: ordinary output.
-            if suppressed {
-                self.suppress_until = Some(now + self.opts.quiet_after_decline);
+            let mut tell = false;
+            if let Some(q) = self.quiet.as_mut().filter(|_| suppressed) {
+                q.until = now + self.opts.quiet_after_decline;
+                tell = !std::mem::replace(&mut q.told, true);
+            }
+            if tell {
+                let quiet = self.opts.quiet_after_decline;
+                self.emit(InbandEvent::OfferHeld { quiet }).await;
             }
             self.reset_detector();
             self.emit_data(Bytes::from(held)).await;
@@ -1013,7 +1035,10 @@ impl Task {
         };
         self.emit_tev(id, ev).await;
         if matches!(how, OfferEnd::Decline | OfferEnd::Expire) {
-            self.suppress_until = Some(tnow() + self.opts.quiet_after_decline);
+            self.quiet = Some(Quiet {
+                until: tnow() + self.opts.quiet_after_decline,
+                told: false,
+            });
         }
         let sig_len = if trig.protocol == Protocol::Trzsz {
             19
@@ -1055,7 +1080,7 @@ impl Task {
             Cmd::Detect(on) => {
                 self.detect_on = on;
                 if on {
-                    self.suppress_until = None;
+                    self.quiet = None;
                     self.last_offer = None;
                 } else {
                     let held = self.det.flush();
