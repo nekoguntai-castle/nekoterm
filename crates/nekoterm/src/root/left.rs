@@ -443,7 +443,7 @@ impl Root {
                 .unwrap_or(false);
             if on != self.follow_terminal {
                 self.follow_terminal = on;
-                self.follow_seen.clear();
+                self.follow.forget_looks();
             }
         }
         self.ensure_local(window, cx);
@@ -862,7 +862,7 @@ impl Root {
         id: PaneId,
         view: Pane,
         title: String,
-        bookmark_id: Option<String>,
+        opened_from: OpenedFrom,
         layers: Layers,
         log: LogMeta,
         sub: Subscription,
@@ -918,7 +918,7 @@ impl Root {
             view,
             title: title.clone(),
             osc: String::new(),
-            bookmark_id,
+            opened_from,
             fingerprint: None,
             layers,
             log,
@@ -2118,8 +2118,7 @@ impl Root {
             .collect();
         self.places.retain_live(&live);
         let alive = |id: &PaneId| live.iter().any(|(l, _)| l == id);
-        self.follow_seen.retain(|id, _| alive(id));
-        self.follow_hosts.retain(|id, _| alive(id));
+        self.follow.retain(alive);
         for d in &mut self.docks {
             if d.owner.is_some_and(|(o, _)| !alive(&o)) {
                 d.owner = None;
@@ -2132,20 +2131,31 @@ impl Root {
     /// What the active tab's terminal reports now, when the active pane is an SSH session. A
     /// report from another host than the pane's own server (a nested `ssh`) counts as no folder.
     fn terminal_look(&mut self, cx: &gpui::App) -> Option<crate::files_follow::Seen<PaneId>> {
+        self.terminal_look_on(cx).map(|(seen, _)| seen)
+    }
+
+    /// `terminal_look` with the connection the pane is on now.
+    fn terminal_look_on(
+        &mut self,
+        cx: &gpui::App,
+    ) -> Option<(
+        crate::files_follow::Seen<PaneId>,
+        crate::ssh_view::ConnectionIdentity,
+    )> {
         let (id, ps) = self.ws.active_pane()?;
-        let dir = match &ps.view {
-            Pane::Ssh(v) => v.read(cx).terminal_reported_dir(cx),
+        let (dir, conn) = match &ps.view {
+            Pane::Ssh(v) => {
+                let v = v.read(cx);
+                (v.terminal_reported_dir(cx), v.connection_identity())
+            }
             _ => return None,
         };
         let folder = dir.and_then(|(host, path)| {
-            let mut home = self.follow_hosts.get(&id).cloned();
-            let ok = crate::files_follow::accept_host(&mut home, host.as_deref());
-            if let Some(h) = home {
-                self.follow_hosts.insert(id, h);
-            }
-            ok.then_some(path)
+            self.follow
+                .accept(&id, &conn, host.as_deref())
+                .then_some(path)
         });
-        Some(crate::files_follow::Seen { pane: id, folder })
+        Some((crate::files_follow::Seen { pane: id, folder }, conn))
     }
 
     /// The facts about the docked remote browser of the active tab's host.
@@ -2193,25 +2203,25 @@ impl Root {
         // First the terminal's own place, so following acts on the place of the terminal in front.
         let may_look = self.server_place_check(cx);
         if !self.follow_terminal {
-            self.follow_seen.clear();
+            self.follow.forget_looks();
             return;
         }
         if !may_look {
             return;
         }
-        let Some(now) = self.terminal_look(cx) else {
+        let Some((now, conn)) = self.terminal_look_on(cx) else {
             return;
         };
         let (mut facts, cwd) = self.follow_browser_facts(cx);
         facts.cwd = cwd.as_deref();
         let browser = crate::files_follow::browser_state(facts);
-        match crate::files_follow::decide(self.follow_seen.get(&now.pane), &now, browser) {
+        match crate::files_follow::decide(self.follow.last(&now.pane, &conn), &now, browser) {
             Follow::Wait => {}
             Follow::Idle => {
-                self.follow_seen.insert(now.pane, now);
+                self.follow.note(&conn, now);
             }
             Follow::Go(path) => {
-                self.follow_seen.insert(now.pane, now);
+                self.follow.note(&conn, now);
                 if let Some((_, f)) = self.shown_remote(cx) {
                     f.update(cx, |v, cx| {
                         v.go(
@@ -2228,7 +2238,7 @@ impl Root {
     /// terminal's folder at once.
     pub(super) fn toggle_follow_terminal(&mut self, cx: &mut Context<Self>) {
         self.follow_terminal = !self.follow_terminal;
-        self.follow_seen.clear();
+        self.follow.forget_looks();
         let on = self.follow_terminal;
         self.follow_pending_writes = self.follow_pending_writes.saturating_add(1);
         app::with_store(

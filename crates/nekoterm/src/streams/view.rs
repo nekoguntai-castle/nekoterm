@@ -1375,6 +1375,12 @@ impl StreamView {
         self.start(StartKind::Edited, window, cx);
     }
 
+    /// Test hook: the session ended (the connection was lost).
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn end_for_test(&mut self) {
+        self.ended = Some(SessionEnd::Lost("test".into()));
+    }
+
     /// Test hook: retarget this tab as "Edit and retry" does (marks the tab down first).
     #[cfg(all(test, not(windows)))]
     pub(crate) fn edit_target_for_test(
