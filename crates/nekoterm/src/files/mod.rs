@@ -442,6 +442,7 @@ enum Msg {
         attach_epoch: u64,
         nav_epoch: u64,
         content: preview::PreviewContent,
+        stamp: Option<preview_model::FileStamp>,
     },
 }
 
@@ -2230,14 +2231,16 @@ impl FilesView {
                 attach_epoch,
                 nav_epoch,
                 content,
+                stamp,
             } => {
-                if self.preview.accept_result(
+                if self.preview.accept_result_stamped(
                     seq,
                     attach_epoch,
                     nav_epoch,
                     self.attach_epoch,
                     self.nav_epoch,
                     content,
+                    stamp,
                 ) {
                     cx.notify();
                 }
@@ -2257,6 +2260,13 @@ impl FilesView {
             .close_if_missing_in_dir(&self.cwd, listing.capped, listing.stopped, |raw| {
                 listing.contains_raw(raw)
             });
+        self.preview.note_listing_row(&self.cwd, |raw| {
+            let e = listing.entry_by_raw(raw)?;
+            Some(preview_model::FileStamp {
+                size: e.size,
+                mtime: e.mtime,
+            })
+        });
         // For the end-to-end scripts: the text a name that is not plain is drawn as.
         if crate::stats::enabled() {
             for r in (0..self.listing.len()).take(2_000) {
@@ -3317,12 +3327,13 @@ impl FilesView {
         );
         let tx = self.tx.clone();
         match runtime::spawn(async move {
-            let content = preview::fetch_and_prepare(client, path, display_name).await;
+            let (content, stamp) = preview::fetch_and_prepare(client, path, display_name).await;
             let _ = tx.unbounded_send(Msg::PreviewLoaded {
                 seq,
                 attach_epoch,
                 nav_epoch,
                 content,
+                stamp,
             });
         }) {
             Ok(handle) => self.preview.set_task(handle),
@@ -3340,6 +3351,25 @@ impl FilesView {
         cx.notify();
     }
 
+    /// Fetch the previewed file again (the "Changed since opened" Reload action).
+    fn reload_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(active) = self.preview.active() else {
+            return;
+        };
+        if active.dir != self.cwd {
+            return;
+        }
+        let raw = active.raw_name.clone();
+        match self.listing.entry_by_raw(&raw).cloned() {
+            Some(entry) => self.start_preview_entry(entry, cx),
+            None => self.toast(
+                ToastLevel::Warning,
+                "The file is not in the listing any more, so it cannot be reloaded.".into(),
+                cx,
+            ),
+        }
+    }
+
     fn close_preview(&mut self, cx: &mut Context<Self>) {
         if self.preview.close() {
             cx.notify();
@@ -3350,8 +3380,14 @@ impl FilesView {
         let Some(text) = self.preview.active().and_then(|a| a.copy_text()) else {
             return;
         };
+        let stale = self.preview.is_stale();
         cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.toast(ToastLevel::Info, "Preview copied.".into(), cx);
+        let msg = if stale {
+            "Preview copied as shown; the file has changed since."
+        } else {
+            "Preview copied."
+        };
+        self.toast(ToastLevel::Info, msg.into(), cx);
     }
 
     fn download_previewed(&mut self, cx: &mut Context<Self>) {
@@ -3361,8 +3397,18 @@ impl FilesView {
         let Some(active) = self.preview.active() else {
             return;
         };
+        // The download always fetches the file as it is now, not the older text on screen.
+        let stale = active.is_stale();
         let from = active.dir.clone();
         let items = vec![(active.raw_name.clone(), active.entry_kind)];
+        if stale {
+            self.toast(
+                ToastLevel::Info,
+                "The file changed since the preview opened; the download is the current version."
+                    .into(),
+                cx,
+            );
+        }
         let route = self.list_route;
         self.pick_folder(
             "Download here",
@@ -7137,6 +7183,7 @@ impl Render for FilesView {
             let me_hex = me.clone();
             let me_copy = me.clone();
             let me_dl = me.clone();
+            let me_reload = me.clone();
             let me_close = me.clone();
             let me_text = me.clone();
             let me_hex_rows = me.clone();
@@ -7167,6 +7214,9 @@ impl Render for FilesView {
                     }),
                     on_download: Rc::new(move |_, _, cx| {
                         me_dl.update(cx, |v, cx| v.download_previewed(cx));
+                    }),
+                    on_reload: Rc::new(move |_, _, cx| {
+                        me_reload.update(cx, |v, cx| v.reload_preview(cx));
                     }),
                     on_close: Rc::new(move |_, _, cx| {
                         me_close.update(cx, |v, cx| v.close_preview(cx));
@@ -7562,6 +7612,60 @@ mod tests {
 mod focus_tests {
     use super::*;
     use gpui::{Keystroke, Modifiers, TestAppContext, VisualTestContext, size};
+
+    /// A completed listing whose row for the previewed file changed marks the preview stale,
+    /// even when a filter or the hidden-file setting leaves that row out of the drawn rows.
+    #[gpui::test]
+    fn a_changed_row_through_list_finished_marks_the_preview_stale(cx: &mut TestAppContext) {
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx): (_, &mut VisualTestContext) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
+        cx.update(|_window, cx| {
+            view.update(cx, |v, cx| {
+                v.cwd = RemotePath::from("/srv");
+                let entry = |mtime| {
+                    FileEntry::new(b".a.txt".to_vec(), FileType::File, Some(10), mtime, None)
+                };
+                let gn = v.listing.begin(false);
+                v.listing.batch(gn, vec![entry(Some(1))]);
+                v.listing.finish(gn, 0);
+                let seq = v.preview.begin_load(
+                    RemotePath::from("/srv"),
+                    RemotePath::from("/srv/.a.txt"),
+                    b".a.txt".to_vec(),
+                    FileType::File,
+                    ".a.txt".into(),
+                    v.attach_epoch,
+                    v.nav_epoch,
+                );
+                assert!(v.preview.accept_result_stamped(
+                    seq,
+                    v.attach_epoch,
+                    v.nav_epoch,
+                    v.attach_epoch,
+                    v.nav_epoch,
+                    preview::PreviewContent::Error("x".into()),
+                    Some(preview_model::FileStamp {
+                        size: Some(10),
+                        mtime: Some(1),
+                    }),
+                ));
+                // Same row again: still current. Hidden, so not among the drawn rows.
+                let gn = v.listing.begin(true);
+                v.listing.batch(gn, vec![entry(Some(1))]);
+                v.listing.finish(gn, 0);
+                v.list_finished(cx);
+                assert_eq!(v.listing.row_of(b".a.txt"), None);
+                assert!(!v.preview.is_stale());
+                // The file changed on the server.
+                let gn = v.listing.begin(true);
+                v.listing.batch(gn, vec![entry(Some(2))]);
+                v.listing.finish(gn, 0);
+                v.list_finished(cx);
+                assert!(v.preview.is_stale());
+            });
+        });
+    }
 
     /// Every field the Files view can hold the keyboard in is listed in `handles` (see the same
     /// test of the local browser).
