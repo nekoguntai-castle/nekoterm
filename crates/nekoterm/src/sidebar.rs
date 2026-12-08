@@ -935,8 +935,7 @@ impl Focusable for Sidebar {
 
 impl Sidebar {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Sidebar {
-        let search =
-            cx.new(|cx| TextField::new("sidebar-search", cx).placeholder("Search bookmarks"));
+        let search = cx.new(|cx| TextField::new("sidebar-search", cx).placeholder("Search…"));
         let sub = cx.subscribe_in(
             &search,
             window,
@@ -3272,7 +3271,7 @@ impl Render for Sidebar {
                 .debug_selector(move || id.to_string())
                 .flex_none()
                 .h(px(26.0))
-                .px(px(5.0))
+                .px(px(4.0))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -3297,7 +3296,7 @@ impl Render for Sidebar {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(3.0))
+            .gap(px(2.0))
             .p(px(6.0))
             .child(div().flex_1().min_w(px(0.0)).child(self.search.clone()))
             .child(with_tooltip(

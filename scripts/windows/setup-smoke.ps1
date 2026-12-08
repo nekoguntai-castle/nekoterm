@@ -469,13 +469,13 @@ try {
     if (-not $app.WaitForExit(6000)) { try { $app.Kill($true) } catch { } }
     Stop-Procs $inst
 
-    # 5d. a pid that is not running: carry on at once (no wait) and install the real upgrade 0.1.2 -> 0.1.3
+    # 5d. a pid that is not running: carry on at once (no wait) and install the real upgrade 9.9.2 -> 9.9.3
     $gp = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList '-NoProfile', '-Command', 'exit 0' -PassThru -Wait
     $gonePid = $gp.Id; $gp.Dispose(); [GC]::Collect(); [GC]::WaitForPendingFinalizers()
     $t0 = [DateTime]::UtcNow
     $r = Invoke-Setup $setupD (@('/S', "/dir=$inst", "/waitpid=$gonePid") + $hooks) $envData
     $dt = ([DateTime]::UtcNow - $t0).TotalMilliseconds
-    Check 'waitpid with a pid that is not running: no wait, upgrades 0.1.2 -> 0.1.3 (exit 0), nothing started' {
+    Check 'waitpid with a pid that is not running: no wait, upgrades 9.9.2 -> 9.9.3 (exit 0), nothing started' {
         $k = Get-ItemProperty -LiteralPath $regPath
         if ($r.Code -eq 0 -and $r.Log -match 'is not running|has exited' -and $dt -lt 10000 -and $k.DisplayVersion -eq '9.9.3-smoke' -and @(Get-Procs $inst).Count -eq 0) { "exit 0 in $([math]::Round($dt)) ms" } else { throw "exit $($r.Code) in $([math]::Round($dt)) ms, version $($k.DisplayVersion): $($r.Log)" }
     } | Out-Null
