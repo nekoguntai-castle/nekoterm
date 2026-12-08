@@ -339,6 +339,35 @@ pub fn saved_match<'a>(
     })
 }
 
+/// The text of one source's line in the Sources list for an `Ok` or `Error` status (a `Disabled`
+/// line is built in `render`). An AWS line names the context the listing ran in, when known.
+pub fn source_line(
+    source: HostSource,
+    status: &SourceStatus,
+    count: usize,
+    aws: Option<&host_discovery::aws::AwsContext>,
+) -> String {
+    let context = match (aws, source) {
+        (Some(ctx), HostSource::AwsEc2 | HostSource::AwsSsm) => {
+            format!(" ({})", aws_context_label(ctx))
+        }
+        _ => String::new(),
+    };
+    match status {
+        SourceStatus::Ok => format!(
+            "{}: {} {}{context}",
+            source.label(),
+            count,
+            if count == 1 { "host" } else { "hosts" },
+        ),
+        SourceStatus::Error(err) => {
+            format!("{}: {}{context}", source.label(), display_text(err, 160))
+        }
+        SourceStatus::Unavailable(why) => format!("{}: {}", source.label(), display_text(why, 120)),
+        SourceStatus::Disabled => format!("{}: disabled", source.label()),
+    }
+}
+
 /// How the dialog names the AWS context a listing ran in.
 pub fn aws_context_label(ctx: &host_discovery::aws::AwsContext) -> String {
     let profile = match &ctx.profile {
@@ -423,6 +452,12 @@ impl HostDiscoveryDialog {
                 }
             },
         );
+    }
+
+    /// Titles of the bookmarks the marks are derived from (tests in other modules).
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn saved_titles(&self) -> Vec<String> {
+        self.saved.iter().map(|s| s.title.clone()).collect()
     }
 
     fn apply_saved(&mut self, generation: u64, bookmarks: &[Bookmark], cx: &mut Context<Self>) {
@@ -650,17 +685,7 @@ impl Render for HostDiscoveryDialog {
                     let count = snap.hosts.iter().filter(|h| h.source == *source).count();
                     let (summary, color, show_settings) = match status {
                         SourceStatus::Ok => (
-                            format!(
-                                "{}: {} {}{}",
-                                source.label(),
-                                count,
-                                if count == 1 { "host" } else { "hosts" },
-                                match (&snap.aws, source) {
-                                    (Some(ctx), HostSource::AwsEc2 | HostSource::AwsSsm) =>
-                                        format!(" ({})", aws_context_label(ctx)),
-                                    _ => String::new(),
-                                }
-                            ),
+                            source_line(*source, status, count, snap.aws.as_ref()),
                             p.text_dim,
                             false,
                         ),
@@ -693,8 +718,8 @@ impl Render for HostDiscoveryDialog {
                             p.text_dim,
                             false,
                         ),
-                        SourceStatus::Error(err) => (
-                            format!("{}: {}", source.label(), display_text(err, 160)),
+                        SourceStatus::Error(_) => (
+                            source_line(*source, status, count, snap.aws.as_ref()),
                             p.warn,
                             false,
                         ),
@@ -1118,6 +1143,48 @@ mod tests {
         assert!(saved_match(ssm, &saved_bookmarks(&[other_account])).is_none());
         // An SSH bookmark never matches a local command and the other way round.
         assert!(saved_match(web, &saved_bookmarks(&[ssm_bm])).is_none());
+    }
+
+    #[test]
+    fn aws_source_lines_name_the_context_on_success_and_on_error() {
+        use nekoterm_core::host_discovery::aws::AwsContext;
+        let ctx = AwsContext {
+            profile: Some("team-a".into()),
+            region: Some("eu-west-1".into()),
+        };
+        assert_eq!(
+            source_line(HostSource::AwsEc2, &SourceStatus::Ok, 2, Some(&ctx)),
+            "AWS EC2: 2 hosts (profile team-a, region eu-west-1)"
+        );
+        // The error is about this context, so the line must say which one.
+        assert_eq!(
+            source_line(
+                HostSource::AwsSsm,
+                &SourceStatus::Error("AccessDenied".into()),
+                0,
+                Some(&ctx)
+            ),
+            "AWS SSM: AccessDenied (profile team-a, region eu-west-1)"
+        );
+        // Not resolved (bad setting or variable): nothing to name. Other sources never.
+        assert_eq!(
+            source_line(
+                HostSource::AwsSsm,
+                &SourceStatus::Error("bad".into()),
+                0,
+                None
+            ),
+            "AWS SSM: bad"
+        );
+        assert_eq!(
+            source_line(
+                HostSource::Tailscale,
+                &SourceStatus::Error("down".into()),
+                0,
+                Some(&ctx)
+            ),
+            "Tailscale: down"
+        );
     }
 
     #[test]

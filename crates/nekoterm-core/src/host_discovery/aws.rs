@@ -6,7 +6,7 @@
 use super::{
     AWS_TIMEOUT, DiscoveredHost, DiscoveryConfig, HostConnect, HostSource, MAX_ITEMS,
     MAX_TAGS_PER_HOST, RunOutcome, SourceStatus, run_bounded_cmd, sanitize_text, sort_hosts,
-    validate_aws_instance_id, validate_aws_name, validate_host_or_ip,
+    validate_aws_cli_value, validate_aws_instance_id, validate_host_or_ip,
 };
 use serde::Deserialize;
 
@@ -85,20 +85,21 @@ pub fn normalize_aws_options(
 ) -> Result<(Option<String>, Option<String>), String> {
     let profile = match profile.map(str::trim).filter(|s| !s.is_empty()) {
         None => None,
-        Some(p) if validate_aws_name(p) => Some(p.to_string()),
+        Some(p) if validate_aws_cli_value(p) => Some(p.to_string()),
         Some(_) => {
             return Err(
-                "invalid AWS profile name (use letters, digits, `.`, `_`, `-`; no leading `-`)"
+                "invalid AWS profile name (no spaces or control characters, no leading `-`, at most 128 characters)"
                     .into(),
             );
         }
     };
     let region = match region.map(str::trim).filter(|s| !s.is_empty()) {
         None => None,
-        Some(r) if validate_aws_name(r) => Some(r.to_string()),
+        Some(r) if validate_aws_cli_value(r) => Some(r.to_string()),
         Some(_) => {
             return Err(
-                "invalid AWS region (use letters, digits, `.`, `_`, `-`; no leading `-`)".into(),
+                "invalid AWS region (no spaces or control characters, no leading `-`, at most 128 characters)"
+                    .into(),
             );
         }
     };
@@ -107,8 +108,9 @@ pub fn normalize_aws_options(
 
 /// The AWS profile and region one discovery refresh lists with, resolved once per refresh.
 ///
-/// An empty setting falls back to the launch environment (`AWS_PROFILE` / `AWS_DEFAULT_PROFILE`,
-/// `AWS_REGION` / `AWS_DEFAULT_REGION`) the way the AWS CLI would, but the value found is then
+/// An empty setting falls back to the launch environment (`AWS_PROFILE`, then
+/// `AWS_DEFAULT_PROFILE`; `AWS_REGION`, then `AWS_DEFAULT_REGION`: the order of the AWS CLI v2
+/// config chain; an empty variable is skipped here), but the value found is then
 /// passed explicitly as `--profile` / `--region` to the listing and to every `ssm start-session`
 /// built from it, so a host is connected (or saved) with exactly the context it was listed with,
 /// whatever the environment is later. `None` means the CLI's own default (the `default` profile,
@@ -136,26 +138,41 @@ impl AwsContext {
 }
 
 /// Resolve the [`AwsContext`] for one refresh: the setting when given, else the environment
-/// variable the AWS CLI would read (`env` is `std::env::var` in the app, a map in tests).
+/// variable the AWS CLI would read (`env` is `std::env::var` in the app, a map in tests). A bad
+/// environment value is refused with the variable's name, never passed on.
 pub fn resolve_aws_context(
     profile_setting: Option<&str>,
     region_setting: Option<&str>,
     env: impl Fn(&str) -> Option<String>,
 ) -> Result<AwsContext, String> {
-    let from_env = |keys: [&str; 2]| {
-        keys.iter().find_map(|k| {
+    let from_env = |keys: [&str; 2], what: &str| -> Result<Option<String>, String> {
+        let Some((key, value)) = keys.iter().find_map(|k| {
             env(k)
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
-        })
+                .map(|v| (*k, v))
+        }) else {
+            return Ok(None);
+        };
+        if validate_aws_cli_value(&value) {
+            Ok(Some(value))
+        } else {
+            Err(format!("{key} from the environment is not a valid {what}"))
+        }
     };
     let set = |s: Option<&str>| {
         s.map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
     };
-    let profile = set(profile_setting).or_else(|| from_env(["AWS_PROFILE", "AWS_DEFAULT_PROFILE"]));
-    let region = set(region_setting).or_else(|| from_env(["AWS_REGION", "AWS_DEFAULT_REGION"]));
+    let profile = match set(profile_setting) {
+        Some(p) => Some(p),
+        None => from_env(["AWS_PROFILE", "AWS_DEFAULT_PROFILE"], "profile name")?,
+    };
+    let region = match set(region_setting) {
+        Some(r) => Some(r),
+        None => from_env(["AWS_REGION", "AWS_DEFAULT_REGION"], "region")?,
+    };
     let (profile, region) = normalize_aws_options(profile.as_deref(), region.as_deref())?;
     Ok(AwsContext { profile, region })
 }
@@ -521,7 +538,7 @@ mod tests {
             aws_ec2: true,
             aws_ssm: false,
             aws_profile: Some("prod".into()),
-            aws_region: Some("us-east-1;id".into()),
+            aws_region: Some("us east-1".into()),
             ..Default::default()
         };
         let (st, _) = discover_ec2(&bad_region);
@@ -706,6 +723,62 @@ mod tests {
         // An environment value that is not a valid name is refused, not passed on.
         let bad = resolve_aws_context(None, None, env_of(&[("AWS_PROFILE", "-x")]));
         assert!(matches!(bad, Err(ref m) if m.contains("profile")));
+    }
+
+    #[test]
+    fn env_profile_names_the_cli_accepts_reach_listing_and_connect() {
+        // SSO and role profiles are often named like this; no shell is involved, so they pass.
+        let long = "p".repeat(100);
+        for profile in ["user@corp", "team/admin", "acct:ro", long.as_str()] {
+            let env = move |k: &str| (k == "AWS_PROFILE").then(|| profile.to_string());
+            let ctx = resolve_aws_context(None, None, env).expect("accepted");
+            assert_eq!(ctx.profile.as_deref(), Some(profile));
+            let args = build_ssm_start_session_args(
+                "mi-0123456789abcdef",
+                ctx.profile.as_deref(),
+                ctx.region.as_deref(),
+            )
+            .expect("start-session args");
+            let connect = HostConnect::LocalPty {
+                program: "aws".into(),
+                args,
+            };
+            assert!(super::super::local_spawn_spec(&connect, 80, 24).is_ok());
+        }
+        let too_long = "p".repeat(129);
+        let env = move |k: &str| (k == "AWS_PROFILE").then(|| too_long.clone());
+        assert!(resolve_aws_context(None, None, env).is_err());
+    }
+
+    #[test]
+    fn a_bad_environment_value_is_named_in_the_error() {
+        let err = resolve_aws_context(None, None, env_of(&[("AWS_PROFILE", "bad name")]))
+            .expect_err("whitespace refused");
+        assert_eq!(
+            err,
+            "AWS_PROFILE from the environment is not a valid profile name"
+        );
+        let err = resolve_aws_context(None, None, env_of(&[("AWS_DEFAULT_REGION", "-x")]))
+            .expect_err("leading dash refused");
+        assert_eq!(
+            err,
+            "AWS_DEFAULT_REGION from the environment is not a valid region"
+        );
+    }
+
+    #[test]
+    fn aws_profile_and_aws_region_win_over_the_default_variables() {
+        // Same order as the AWS CLI v2 config chain (AWS_PROFILE, then AWS_DEFAULT_PROFILE;
+        // AWS_REGION, then AWS_DEFAULT_REGION).
+        let env = env_of(&[
+            ("AWS_DEFAULT_PROFILE", "older"),
+            ("AWS_PROFILE", "newer"),
+            ("AWS_DEFAULT_REGION", "us-east-1"),
+            ("AWS_REGION", "eu-west-1"),
+        ]);
+        let ctx = resolve_aws_context(None, None, env).unwrap();
+        assert_eq!(ctx.profile.as_deref(), Some("newer"));
+        assert_eq!(ctx.region.as_deref(), Some("eu-west-1"));
     }
 
     #[test]

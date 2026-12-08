@@ -2458,6 +2458,7 @@ impl Root {
         self.sidebar.update(cx, |s, cx| s.reload(cx));
         self.quick_drawer.update(cx, |q, cx| q.reload(cx));
         self.refresh_toolbar_refs(cx);
+        self.reload_discovery_saved_marks(cx);
     }
 
     pub(crate) fn on_runtime_store_ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2506,6 +2507,14 @@ impl Root {
         self.revalidate_offers(cx);
         self.refresh_tints(window, cx);
         self.refresh_toolbar_refs(cx);
+        self.reload_discovery_saved_marks(cx);
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    /// Reload the saved marks of an open host discovery dialog: on every bookmarks change and when
+    /// the store becomes ready (a dialog opened before that found no store to load from).
+    fn reload_discovery_saved_marks(&self, cx: &mut Context<Self>) {
         for m in &self.modals {
             if let Ok(d) = m
                 .view
@@ -2515,8 +2524,6 @@ impl Root {
                 d.update(cx, |d, cx| d.reload_saved(cx));
             }
         }
-        self.sync_focus(window, cx);
-        cx.notify();
     }
 
     fn reload_all_files_pins(&self, cx: &mut Context<Self>) {
@@ -19084,6 +19091,56 @@ mod tests {
             let shrunk = r.ws.tabs[1].floating_pane(p2).unwrap().rect;
             assert!((shrunk.w - 0.50).abs() < 1e-5);
         });
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    async fn store_ready_reloads_the_saved_marks_of_an_open_discovery_dialog(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = Store::open_in_memory().expect("mem");
+        let (root, cx) = cx.add_window_view(|w, cx| Root::new_in_memory_for_test(store, w, cx));
+        cx.update(|w, app| {
+            root.update(app, |r, cx| r.open_dialog(DialogKind::HostDiscovery, w, cx));
+        });
+        cx.run_until_parked();
+        // A bookmark the open dialog has not loaded, as when it was opened before the store was
+        // ready (its load then found no store and nothing asked again).
+        cx.update(|_, app| {
+            let bm = nekoterm_store::Bookmark::new(
+                "saved box",
+                nekoterm_store::Session::Ssh(nekoterm_store::model::SshSession {
+                    host: "100.64.0.5".into(),
+                    port: 22,
+                    ..Default::default()
+                }),
+            );
+            crate::app::services(app)
+                .expect("services")
+                .store()
+                .create_bookmark(bm)
+                .expect("bookmark");
+        });
+        let dialog = root.read_with(cx, |r, _| {
+            r.modals
+                .iter()
+                .find_map(|m| {
+                    m.view
+                        .clone()
+                        .downcast::<crate::host_discovery_ui::HostDiscoveryDialog>()
+                        .ok()
+                })
+                .expect("discovery dialog open")
+        });
+        assert!(dialog.read_with(cx, |d, _| d.saved_titles()).is_empty());
+
+        cx.update(|w, app| root.update(app, |r, cx| r.apply_runtime_store_ready(w, cx)));
+        cx.run_until_parked();
+        assert_eq!(
+            dialog.read_with(cx, |d, _| d.saved_titles()),
+            vec!["saved box".to_string()],
+            "the store becoming ready must load the open dialog's saved marks"
+        );
     }
 
     #[cfg(not(windows))]
