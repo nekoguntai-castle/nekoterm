@@ -131,6 +131,7 @@ fn catalog_group_for_action(a: &Action) -> CatalogGroup {
         | Action::ToggleBroadcast { .. }
         | Action::StopBroadcast
         | Action::ToggleFleetDiff
+        | Action::OpenTmuxSession
         | Action::ToggleObserveMode
         | Action::ToggleQuickCommands
         | Action::RunQuickCommand { .. }

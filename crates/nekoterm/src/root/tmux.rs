@@ -15,6 +15,145 @@ use futures::StreamExt as _;
 use nekoterm_core::tmux_cc::{TmuxPaneId, TmuxSplitAxis, TmuxWindowId};
 use nekoterm_store::Color;
 
+/// The command typed into a local or SSH terminal to start tmux in control mode. `-A` attaches to
+/// the session `main` when it exists and makes it otherwise, so repeating the action is harmless.
+pub(super) const OPEN_TMUX_COMMAND: &str = "tmux -CC new-session -A -s main";
+
+/// How long a typed start command counts as "starting" before the entry may be used again. The
+/// banner (or, in Auto mode, the first control bytes) normally arrives within a second or two;
+/// if tmux is missing nothing arrives, and the entry must not stay blocked.
+pub(super) const START_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Per-pane memory of what the entry did, so a second use cannot type into a tmux that is still
+/// starting or still running raw. Pure: callers pass the time.
+#[derive(Default)]
+pub(super) struct TmuxEntryTracker {
+    starting: HashMap<PaneId, std::time::Instant>,
+    declined: std::collections::HashSet<PaneId>,
+}
+
+impl TmuxEntryTracker {
+    /// The command was typed into `pane` at `now`.
+    pub(super) fn start(&mut self, pane: PaneId, now: std::time::Instant) {
+        self.starting.insert(pane, now);
+    }
+
+    /// Is a start in flight (typed less than [`START_WINDOW`] ago, nothing reported since)?
+    pub(super) fn is_starting(&self, pane: PaneId, now: std::time::Instant) -> bool {
+        self.starting
+            .get(&pane)
+            .is_some_and(|at| now.saturating_duration_since(*at) < START_WINDOW)
+    }
+
+    /// The pane's adapter offered control mode: the start arrived, and any older decline is stale
+    /// (tmux was started again).
+    pub(super) fn on_offer(&mut self, pane: PaneId) {
+        self.starting.remove(&pane);
+        self.declined.remove(&pane);
+    }
+
+    /// Control-mode bytes arrived (an Auto attach, or the answer to an offer).
+    pub(super) fn on_wire(&mut self, pane: PaneId) {
+        self.starting.remove(&pane);
+    }
+
+    /// The user chose "Detach / Keep raw": tmux keeps running raw in the pane.
+    pub(super) fn on_declined(&mut self, pane: PaneId) {
+        self.starting.remove(&pane);
+        self.declined.insert(pane);
+    }
+
+    pub(super) fn is_declined(&self, pane: PaneId) -> bool {
+        self.declined.contains(&pane)
+    }
+
+    /// Control mode ended or an offer was dismissed without an answer.
+    pub(super) fn on_ended(&mut self, pane: PaneId) {
+        self.starting.remove(&pane);
+        self.declined.remove(&pane);
+    }
+
+    /// The pane closed.
+    pub(super) fn forget(&mut self, pane: PaneId) {
+        self.on_ended(pane);
+    }
+}
+
+/// What "Open tmux session as tabs" does for one pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OpenTmuxPlan {
+    /// The pane or its tab already belongs to a tmux session: say so, do nothing.
+    AlreadyTmux,
+    /// Not a local or SSH terminal: say so, do nothing.
+    Unsupported,
+    /// The pane's tmux mode is Off: the control text would fill the tab, so do nothing.
+    ModeOff,
+    /// The command was just typed and tmux has not answered yet.
+    Starting,
+    /// The user kept the raw view; tmux control mode is still running raw in the pane.
+    StillRunning,
+    /// The pane cannot take text now (password prompt, ended, observe mode ...).
+    NotReady(crate::quick_run::Gate),
+    /// Shell integration says a command is running in the pane.
+    Busy,
+    /// Type the command into this pane only.
+    Send,
+}
+
+/// Everything [`open_tmux_plan`] decides from.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct OpenTmuxFacts {
+    /// A virtual tmux pane or tab, a gateway, or an active controller.
+    pub is_tmux: bool,
+    /// A local or SSH terminal (with the tmux gate).
+    pub supports_tmux: bool,
+    /// The pane's own controller mode.
+    pub mode: crate::tmux_ui::TmuxCcMode,
+    pub starting: bool,
+    pub declined: bool,
+    /// Shell integration knows a command is running (never true without integration).
+    pub busy: bool,
+    pub gate: crate::quick_run::Gate,
+}
+
+/// Pick the outcome. The order is the order of the checks: what the pane is, then the setting,
+/// then what the entry itself did before, then the pane's state.
+pub(super) fn open_tmux_plan(f: &OpenTmuxFacts) -> OpenTmuxPlan {
+    use crate::quick_run::Gate;
+    if f.is_tmux {
+        OpenTmuxPlan::AlreadyTmux
+    } else if !f.supports_tmux {
+        OpenTmuxPlan::Unsupported
+    } else if f.mode == crate::tmux_ui::TmuxCcMode::Off {
+        OpenTmuxPlan::ModeOff
+    } else if f.starting {
+        OpenTmuxPlan::Starting
+    } else if f.declined {
+        OpenTmuxPlan::StillRunning
+    } else if f.gate != Gate::Ready {
+        OpenTmuxPlan::NotReady(f.gate)
+    } else if f.busy {
+        OpenTmuxPlan::Busy
+    } else {
+        OpenTmuxPlan::Send
+    }
+}
+
+/// Why a pane that cannot take text is refused (the same reasons `run_send_text` gives).
+pub(super) fn gate_refusal(gate: crate::quick_run::Gate) -> &'static str {
+    use crate::quick_run::Gate;
+    match gate {
+        Gate::Hidden => "tmux was not started: the program in this pane is asking for a password.",
+        Gate::AppPrompt => {
+            "tmux was not started: this pane is showing a prompt that needs an answer first."
+        }
+        Gate::ObserveMode => "tmux was not started: this pane is in Observe mode (read-only).",
+        Gate::NotAtTerminal | Gate::Ready => {
+            "tmux was not started: this pane has ended or is not at its terminal yet."
+        }
+    }
+}
+
 /// Lifecycle phase of a `tmux -CC` gateway tab in `Root`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TmuxGatewayPhase {
@@ -80,6 +219,116 @@ pub(super) fn inherited_layers_for_virtual(
 }
 
 impl Root {
+    /// What the entry would do for `pane` right now.
+    fn tmux_entry_plan(&self, pane: PaneId, cx: &gpui::App) -> OpenTmuxPlan {
+        let in_tmux_tab = self
+            .ws
+            .tab_index_of(pane)
+            .and_then(|i| self.ws.tabs.get(i))
+            .is_some_and(|t| self.is_tmux_tab(t.id));
+        let terminal = self.ws.pane(pane).and_then(|p| p.view.terminal(cx));
+        let control = terminal.as_ref().and_then(|t| t.read(cx).tmux_control());
+        let is_tmux = self.is_tmux_pane(pane)
+            || self.tmux_gateways.contains_key(&pane)
+            || in_tmux_tab
+            || control.as_ref().is_some_and(|c| c.is_active());
+        // Telnet and serial panes carry a control handle too (always Off), so the pane kind
+        // decides: only local shells and SSH terminals can start tmux control mode.
+        let supports_tmux = self
+            .ws
+            .pane(pane)
+            .is_some_and(|p| matches!(p.view, Pane::Local(_) | Pane::Ssh(_)))
+            && control.is_some();
+        open_tmux_plan(&OpenTmuxFacts {
+            is_tmux,
+            supports_tmux,
+            // The pane's own controller: it follows Settings live and is what the gate obeys.
+            mode: control
+                .as_ref()
+                .map_or(crate::tmux_ui::mode(&self.settings), |c| c.mode()),
+            starting: self.tmux_entry.is_starting(pane, std::time::Instant::now()),
+            declined: self.tmux_entry.is_declined(pane),
+            busy: terminal.is_some_and(|t| t.read(cx).command_is_running()),
+            gate: self.quick_gate(pane, cx),
+        })
+    }
+
+    /// Whether the tab at `idx` offers "Open tmux session as tabs": its shown pane is a local or
+    /// SSH terminal that can take text and is not tmux (the entry then explains anything else).
+    pub(super) fn tab_offers_tmux_entry(&self, idx: usize, cx: &gpui::App) -> bool {
+        self.ws
+            .tabs
+            .get(idx)
+            .is_some_and(|t| self.pane_offers_tmux_entry(t.active, cx))
+    }
+
+    /// Whether the right-click menu of `pane` offers "Open tmux session as tabs".
+    pub(super) fn pane_offers_tmux_entry(&self, pane: PaneId, cx: &gpui::App) -> bool {
+        !matches!(
+            self.tmux_entry_plan(pane, cx),
+            OpenTmuxPlan::AlreadyTmux | OpenTmuxPlan::Unsupported | OpenTmuxPlan::NotReady(_)
+        )
+    }
+
+    /// `Action::OpenTmuxSession`: start tmux control mode in the active pane.
+    pub(super) fn open_tmux_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pane) = self.ws.active_pane_id() else {
+            self.toast(
+                ToastLevel::Info,
+                "There is no pane to start tmux in.".into(),
+                cx,
+            );
+            return;
+        };
+        self.open_tmux_session_in(pane, None, window, cx);
+    }
+
+    /// Start tmux control mode in `pane`. With `show_tab` (the tab menu) that tab is brought
+    /// forward only when the command is going to be typed; a refusal leaves the view alone.
+    ///
+    /// The command goes to this one pane, never to a broadcast group: it starts a session that
+    /// belongs to this pane's connection, and the other receivers (telnet, serial, tmux panes,
+    /// other windows) cannot take it. The refusals that matter for typing (password prompt, ended
+    /// pane, Observe mode) are the pane's `quick_gate`.
+    pub(super) fn open_tmux_session_in(
+        &mut self,
+        pane: PaneId,
+        show_tab: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (level, msg) = match self.tmux_entry_plan(pane, cx) {
+            OpenTmuxPlan::AlreadyTmux => (ToastLevel::Info, "This tab is already a tmux session."),
+            OpenTmuxPlan::Starting => (ToastLevel::Info, "tmux is starting in this tab."),
+            OpenTmuxPlan::StillRunning => (
+                ToastLevel::Info,
+                "tmux is still running in this tab. Exit it first.",
+            ),
+            OpenTmuxPlan::Unsupported => (
+                ToastLevel::Info,
+                "tmux sessions open in local and SSH terminal tabs.",
+            ),
+            OpenTmuxPlan::ModeOff => (
+                ToastLevel::Warning,
+                "tmux control mode is off. Turn it on in Settings > Terminal.",
+            ),
+            OpenTmuxPlan::NotReady(gate) => (ToastLevel::Info, gate_refusal(gate)),
+            OpenTmuxPlan::Busy => (
+                ToastLevel::Info,
+                "Finish the running program first, then try again.",
+            ),
+            OpenTmuxPlan::Send => {
+                if let Some(idx) = show_tab {
+                    self.select(idx, window, cx);
+                }
+                self.tmux_entry.start(pane, std::time::Instant::now());
+                self.deliver_send_text(OPEN_TMUX_COMMAND, true, &[pane], 0, window, cx);
+                return;
+            }
+        };
+        self.toast(level, msg.into(), cx);
+    }
+
     /// True if `tab_id` is a native virtual tab mirrored from a `tmux -CC` window.
     pub(super) fn is_tmux_tab(&self, tab_id: u64) -> bool {
         self.tmux_virtual_tabs.contains_key(&tab_id)
@@ -625,10 +874,12 @@ impl Root {
         }
         match msg {
             TmuxAdapterMsg::Offer => {
+                self.tmux_entry.on_offer(gateway_id);
                 self.ensure_tmux_gateway(gateway_id, TmuxGatewayPhase::Asking, cx);
                 cx.notify();
             }
             TmuxAdapterMsg::OfferDismissed => {
+                self.tmux_entry.on_ended(gateway_id);
                 // Clean up both `Asking` and `Attaching` (if the user clicked Attach right as the
                 // pending offer ended before any `WireBytes` arrived).
                 let can_dismiss = self
@@ -642,6 +893,7 @@ impl Root {
                 }
             }
             TmuxAdapterMsg::WireBytes(bytes) => {
+                self.tmux_entry.on_wire(gateway_id);
                 self.ensure_tmux_gateway(gateway_id, TmuxGatewayPhase::Attached, cx);
                 let actions = self
                     .tmux_gateways
@@ -652,6 +904,7 @@ impl Root {
                 self.apply_tmux_actions(gateway_id, actions, window, cx);
             }
             TmuxAdapterMsg::ControlEnded => {
+                self.tmux_entry.on_ended(gateway_id);
                 if let Some(gw) = self.tmux_gateways.get_mut(&gateway_id)
                     && matches!(
                         gw.phase,
@@ -696,6 +949,7 @@ impl Root {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.tmux_entry.on_declined(gateway_id);
         self.tmux_gateways.remove(&gateway_id);
         if let Some(ps) = self.ws.pane(gateway_id)
             && let Some(tv) = ps.view.terminal(cx)
@@ -1581,6 +1835,156 @@ mod root_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tmux_ui::TmuxCcMode;
+
+    use crate::quick_run::Gate;
+    use std::time::{Duration, Instant};
+
+    fn facts() -> OpenTmuxFacts {
+        OpenTmuxFacts {
+            is_tmux: false,
+            supports_tmux: true,
+            mode: TmuxCcMode::Ask,
+            starting: false,
+            declined: false,
+            busy: false,
+            gate: Gate::Ready,
+        }
+    }
+
+    #[test]
+    fn open_session_plan_covers_every_outcome_in_order() {
+        use OpenTmuxPlan::*;
+        assert_eq!(open_tmux_plan(&facts()), Send);
+        assert_eq!(
+            open_tmux_plan(&OpenTmuxFacts {
+                mode: TmuxCcMode::Auto,
+                ..facts()
+            }),
+            Send
+        );
+        // Already tmux wins over everything else.
+        let everything_else = OpenTmuxFacts {
+            is_tmux: true,
+            supports_tmux: false,
+            mode: TmuxCcMode::Off,
+            starting: true,
+            declined: true,
+            busy: true,
+            gate: Gate::Hidden,
+        };
+        assert_eq!(open_tmux_plan(&everything_else), AlreadyTmux);
+        // Not a local or SSH terminal: refused whatever else is true.
+        let f = OpenTmuxFacts {
+            supports_tmux: false,
+            mode: TmuxCcMode::Off,
+            starting: true,
+            declined: true,
+            busy: true,
+            gate: Gate::Hidden,
+            ..facts()
+        };
+        assert_eq!(open_tmux_plan(&f), Unsupported);
+        // Setting Off: typing would fill the tab with control text.
+        let f = OpenTmuxFacts {
+            mode: TmuxCcMode::Off,
+            starting: true,
+            ..facts()
+        };
+        assert_eq!(open_tmux_plan(&f), ModeOff);
+        // In flight, then declined (tmux still runs raw), then pane state.
+        let f = OpenTmuxFacts {
+            starting: true,
+            declined: true,
+            busy: true,
+            ..facts()
+        };
+        assert_eq!(open_tmux_plan(&f), Starting);
+        let f = OpenTmuxFacts {
+            declined: true,
+            busy: true,
+            gate: Gate::AppPrompt,
+            ..facts()
+        };
+        assert_eq!(open_tmux_plan(&f), StillRunning);
+        let f = OpenTmuxFacts {
+            busy: true,
+            gate: Gate::Hidden,
+            ..facts()
+        };
+        assert_eq!(open_tmux_plan(&f), NotReady(Gate::Hidden));
+        for gate in [
+            Gate::Hidden,
+            Gate::AppPrompt,
+            Gate::ObserveMode,
+            Gate::NotAtTerminal,
+        ] {
+            let f = OpenTmuxFacts { gate, ..facts() };
+            assert_eq!(open_tmux_plan(&f), NotReady(gate));
+            assert!(!gate_refusal(gate).is_empty());
+        }
+        let f = OpenTmuxFacts {
+            busy: true,
+            ..facts()
+        };
+        assert_eq!(open_tmux_plan(&f), Busy);
+    }
+
+    #[test]
+    fn a_start_in_flight_expires_and_ends_with_the_offer_or_the_attach() {
+        let pane = PaneId::alloc();
+        let other = PaneId::alloc();
+        let t0 = Instant::now();
+        let mut t = TmuxEntryTracker::default();
+        assert!(!t.is_starting(pane, t0));
+        t.start(pane, t0);
+        assert!(t.is_starting(pane, t0));
+        assert!(!t.is_starting(other, t0), "per pane");
+        assert!(t.is_starting(pane, t0 + START_WINDOW - Duration::from_millis(1)));
+        assert!(!t.is_starting(pane, t0 + START_WINDOW), "expires");
+        // An offer, the first attach bytes, a dismissed offer or the end each stop the wait.
+        t.start(pane, t0);
+        t.on_offer(pane);
+        assert!(!t.is_starting(pane, t0));
+        t.start(pane, t0);
+        t.on_wire(pane);
+        assert!(!t.is_starting(pane, t0));
+        t.start(pane, t0);
+        t.on_ended(pane);
+        assert!(!t.is_starting(pane, t0));
+        t.start(pane, t0);
+        t.forget(pane);
+        assert!(!t.is_starting(pane, t0));
+    }
+
+    #[test]
+    fn a_declined_offer_is_remembered_until_the_control_mode_ends_or_the_pane_closes() {
+        let pane = PaneId::alloc();
+        let other = PaneId::alloc();
+        let t0 = Instant::now();
+        let mut t = TmuxEntryTracker::default();
+        t.start(pane, t0);
+        t.on_declined(pane);
+        assert!(t.is_declined(pane));
+        assert!(!t.is_starting(pane, t0), "a decline ends the wait");
+        assert!(!t.is_declined(other), "per pane");
+        // Time alone does not clear it: tmux keeps running raw in the pane.
+        assert!(t.is_declined(pane));
+        t.on_ended(pane);
+        assert!(!t.is_declined(pane));
+        t.on_declined(pane);
+        t.forget(pane);
+        assert!(!t.is_declined(pane));
+        // A fresh offer means tmux was started again: the old decline is stale.
+        t.on_declined(pane);
+        t.on_offer(pane);
+        assert!(!t.is_declined(pane));
+    }
+
+    #[test]
+    fn open_session_command_is_the_documented_one() {
+        assert_eq!(OPEN_TMUX_COMMAND, "tmux -CC new-session -A -s main");
+    }
 
     #[test]
     fn select_window_is_sent_only_when_tmux_current_window_is_known_and_another() {

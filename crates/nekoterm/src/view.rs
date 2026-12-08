@@ -1145,6 +1145,20 @@ impl TerminalView {
         )
     }
 
+    /// Shell integration says a command is running in this terminal (a command started and no
+    /// new prompt followed). False without integration: an unmarked shell looks like an idle one.
+    pub fn command_is_running(&self) -> bool {
+        let Some(t) = self.lifecycle.terminal() else {
+            return false;
+        };
+        t.shared
+            .shell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .prompt_state()
+            == crate::close_ask::Prompt::Busy
+    }
+
     /// Closing this local pane needs the "still has a running session" question unless the OS
     /// says the shell is idle (`close_ask`): the shell in its own foreground (on Windows an answer
     /// up to 250 ms old, `win_foreground::CACHE_TTL`; elsewhere read now), no other program it
