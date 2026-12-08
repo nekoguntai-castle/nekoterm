@@ -1744,7 +1744,7 @@ impl Sidebar {
         // The click that closed the open menu (a mouse-down on "+", outside the menu) opens
         // nothing: the second click on "+" closes it.
         if let Some((when, pos)) = self.add_menu_dismissed.take()
-            && crate::ui::menu::toggle_click_closed_menu(when.elapsed(), pos, button)
+            && crate::ui::menu::toggle_click_closed_menu(when.elapsed(), pos, click, button)
         {
             return;
         }
@@ -3521,7 +3521,7 @@ impl Render for Sidebar {
                             .size_full()
                     })
                     .on_click(cx.listener(|s, e: &ClickEvent, window, cx| {
-                        s.open_add_menu(e.position(), window, cx)
+                        s.open_add_menu(crate::ui::menu::press_position(e), window, cx)
                     })),
                 "New bookmark or group",
                 p,

@@ -134,17 +134,30 @@ impl MenuNav {
 /// The one rule for a "+" button that opens a menu and closes it on a second click (the tab bar's
 /// "+" and the bookmarks header's "+"). The open menu was closed by a mouse-down at `pos`,
 /// `elapsed` ago. When that mouse-down was on the button itself (`button`), the click on the
-/// button that follows is the same click: it closed the menu and opens nothing. A mouse-down
-/// elsewhere, or long ago, says nothing about this click. A button not painted yet (no size)
-/// swallows nothing.
+/// button made of that same press (`press`: where this click's button went down,
+/// [`press_position`]) closed the menu and opens nothing. A press that never became a click
+/// (dragged off the button before its release) swallows no later click: that one has its own
+/// press. A mouse-down elsewhere, or long ago, says nothing about this click. A button not
+/// painted yet (no size) swallows nothing.
 pub fn toggle_click_closed_menu(
     elapsed: std::time::Duration,
     pos: Point<Pixels>,
+    press: Point<Pixels>,
     button: gpui::Bounds<Pixels>,
 ) -> bool {
     elapsed < std::time::Duration::from_millis(1500)
         && button.size.width > px(0.0)
         && button.contains(&pos)
+        && press == pos
+}
+
+/// Where the press of a click went down (a mouse click), or where a keyboard click points: what
+/// [`toggle_click_closed_menu`] compares with the press that closed a menu.
+pub fn press_position(e: &gpui::ClickEvent) -> Point<Pixels> {
+    match e {
+        gpui::ClickEvent::Mouse(m) => m.down.position,
+        gpui::ClickEvent::Keyboard(_) => e.position(),
+    }
 }
 
 /// Where a "+" button's menu opens: under the button, its left edges lined up, so the menu never
@@ -537,17 +550,26 @@ mod tests {
         let right_part = point(px(216.0), px(30.0));
         let elsewhere = point(px(100.0), px(300.0));
         let quick = Duration::from_millis(30);
-        assert!(toggle_click_closed_menu(quick, left_part, button));
-        assert!(toggle_click_closed_menu(quick, right_part, button));
+        // The click made of the press that closed the menu (its button went down there).
+        assert!(toggle_click_closed_menu(
+            quick, left_part, left_part, button
+        ));
+        assert!(toggle_click_closed_menu(
+            quick, right_part, right_part, button
+        ));
         // A slow second click (over the old 500 ms of the tab bar's rule) is still the same one.
         assert!(toggle_click_closed_menu(
             Duration::from_millis(800),
             right_part,
+            right_part,
             button
         ));
-        assert!(!toggle_click_closed_menu(quick, elsewhere, button));
+        assert!(!toggle_click_closed_menu(
+            quick, elsewhere, elsewhere, button
+        ));
         assert!(!toggle_click_closed_menu(
             Duration::from_secs(3),
+            right_part,
             right_part,
             button
         ));
@@ -555,7 +577,25 @@ mod tests {
         assert!(!toggle_click_closed_menu(
             quick,
             left_part,
+            left_part,
             gpui::Bounds::default()
+        ));
+    }
+
+    #[test]
+    fn a_closing_press_that_never_became_a_click_swallows_no_later_click() {
+        // Audit 2 J7 review: the press on "+" that closed the menu was dragged off before its
+        // release, so no click came of it. The next real click on "+" (its own press, elsewhere
+        // on the button) opens the menu.
+        use std::time::Duration;
+        let button = gpui::Bounds::new(point(px(200.0), px(6.0)), size(px(18.0), px(26.0)));
+        let closing = point(px(202.0), px(10.0));
+        let later = point(px(210.0), px(20.0));
+        assert!(!toggle_click_closed_menu(
+            Duration::from_millis(400),
+            closing,
+            later,
+            button
         ));
     }
 

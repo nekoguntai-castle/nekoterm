@@ -1117,7 +1117,8 @@ impl Root {
         cx.notify();
     }
 
-    /// Open the new-tab menu for a click at `click` on the "+" painted at `button` (empty bounds:
+    /// Open the new-tab menu for a click whose press went down at `click` on the "+" painted at
+    /// `button` (empty bounds:
     /// not from the button, the menu opens at `click`), never blocking the UI thread. If the menu
     /// is already open, or the click on "+" is the one that just closed it, closes it instead of
     /// re-opening: the same rule as the bookmarks header's "+" (`menu::toggle_click_closed_menu`).
@@ -1136,7 +1137,7 @@ impl Root {
             return;
         }
         if let Some((when, pos)) = self.shell_menu_dismissed.take()
-            && crate::ui::menu::toggle_click_closed_menu(when.elapsed(), pos, button)
+            && crate::ui::menu::toggle_click_closed_menu(when.elapsed(), pos, click, button)
         {
             return;
         }

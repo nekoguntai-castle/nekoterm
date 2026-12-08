@@ -641,7 +641,14 @@ pub fn tab_strip(
         // Enter takes it), the shells, Quick connect, Containers, Discover hosts, layouts.
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |ev: &ClickEvent, w, cx| {
-            new_menu_left(new_bounds_l.get(), ev.position(), w, cx);
+            // The press, not the release: a click made of the press that closed the menu
+            // opens nothing (`menu::toggle_click_closed_menu`).
+            new_menu_left(
+                new_bounds_l.get(),
+                crate::ui::menu::press_position(ev),
+                w,
+                cx,
+            );
             cx.stop_propagation();
         })
         .on_mouse_down(MouseButton::Right, move |ev, w, cx| {
