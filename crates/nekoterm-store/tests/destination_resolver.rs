@@ -213,3 +213,41 @@ fn the_resolver_is_told_when_it_runs_inside_a_store_transaction() {
     );
     set_destination_resolver(None);
 }
+
+#[test]
+fn the_import_preview_names_the_same_place_as_written_and_an_ssh_config_change_does_not_void_it() {
+    let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let target = Arc::new(Mutex::new("10.0.0.1".to_string()));
+    let t = target.clone();
+    set_destination_resolver(Some(Arc::new(move |host: &str, port: u16, user: &str| {
+        if host == "box" {
+            (t.lock().expect("lock").clone(), port, user.to_string())
+        } else {
+            (host.to_string(), port, user.to_string())
+        }
+    })));
+    let s = Store::open_in_memory().expect("store");
+    let mut b = Bookmark::ssh("box", "box", "deploy");
+    if let Session::Ssh(x) = &mut b.session {
+        x.port = 22;
+    }
+    s.create_bookmark(b).expect("bookmark");
+    let doc = serde_json::json!({"format": "nekoterm-export", "version": 1, "exported_at": 1, "app": "x",
+        "bookmarks": [{"id": "imp-box", "title": "box again", "session": {"type": "ssh", "host": "box", "port": 22, "username": "deploy"}}]})
+    .to_string();
+    let opts = |dry_run, expect| nekoterm_store::exchange::ImportOptions {
+        dry_run,
+        expect,
+        ..Default::default()
+    };
+    let preview = s.import_json(&doc, &opts(true, None)).expect("preview");
+    assert_eq!(preview.same_target.len(), 1);
+    // What was compared (the host as written), not what ssh_config makes of it today.
+    assert_eq!(preview.same_target[0].destination, "deploy@box:22");
+    // ssh_config now points `box` elsewhere: the same bookmarks match, so the import still applies.
+    *target.lock().expect("lock") = "10.0.0.2".to_string();
+    let applied = s.import_json(&doc, &opts(false, Some(&preview)));
+    set_destination_resolver(None);
+    let applied = applied.expect("applies as previewed");
+    assert_eq!(applied.same_target, preview.same_target);
+}
