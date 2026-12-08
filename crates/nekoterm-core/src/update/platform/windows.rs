@@ -81,7 +81,7 @@ pub(super) fn start_installer(path: &Path) -> io::Result<()> {
     let loc = installed_location()
         .ok_or_else(|| invalid("this NekoTerm is not an installed one".to_string()))?;
     let args = super::installer_args(&loc, std::process::id()).map_err(invalid)?;
-    std::process::Command::new(path)
+    crate::platform::child_command(path)
         .args(args)
         .spawn()
         .map(|_child| ())
