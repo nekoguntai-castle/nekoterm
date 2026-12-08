@@ -8414,10 +8414,18 @@ impl Root {
                 });
             }
             AppRequest::SaveQuickAsBookmark(text) => self.save_quick_as_bookmark(text, window, cx),
-            AppRequest::ConnectQuick(text) => self.connect_recent(text, window, cx),
+            AppRequest::ConnectQuick(text) => {
+                if let Some(id) = source {
+                    self.remove_modal(id, window, cx);
+                }
+                self.connect_recent(text, window, cx);
+            }
             AppRequest::AttachContainer(target) => self.attach_container(target, window, cx),
             AppRequest::OpenDiscoveredLocal { title, connect } => {
-                self.open_discovered_local(title, connect, window, cx)
+                if let Some(id) = source {
+                    self.remove_modal(id, window, cx);
+                }
+                self.open_discovered_local(title, connect, window, cx);
             }
             AppRequest::OpenShellProfile(profile) => {
                 self.new_local_tab_with_profile(&profile, window, cx)

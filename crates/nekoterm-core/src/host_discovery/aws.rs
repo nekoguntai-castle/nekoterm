@@ -138,10 +138,10 @@ pub fn parse_ec2_instances(stdout: &str) -> Result<Vec<DiscoveredHost>, String> 
         .map_err(|e| sanitize_text(&format!("invalid EC2 JSON: {e}"), 200))?;
 
     let mut hosts = Vec::new();
-    for res in parsed.reservations {
+    'outer: for res in parsed.reservations {
         for inst in res.instances {
             if hosts.len() >= MAX_ITEMS {
-                break;
+                break 'outer;
             }
             let Some(raw_id) = inst.instance_id.as_deref() else {
                 continue;

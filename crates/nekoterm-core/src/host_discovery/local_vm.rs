@@ -43,7 +43,6 @@ struct LimaInstanceJson {
 pub fn parse_wsl_verbose(raw_bytes: &[u8]) -> Vec<DiscoveredHost> {
     let text = crate::shell::decode_wsl_output(raw_bytes);
     let mut hosts = Vec::new();
-    let mut skipped_header = false;
 
     for raw_line in text.lines() {
         if hosts.len() >= MAX_ITEMS {
@@ -59,38 +58,28 @@ pub fn parse_wsl_verbose(raw_bytes: &[u8]) -> Vec<DiscoveredHost> {
             None => (false, line),
         };
         let cols: Vec<&str> = rest.split_whitespace().collect();
-        if cols.len() < 2 {
+        // Every real `wsl -l -v` row has `<name> <state...> <version>` where `<version>`
+        // is 1–2 ASCII digits (e.g. `1` or `2`). Requiring this rejects headers (even
+        // localized) and multi-line non-table prose when no distributions are installed.
+        if cols.len() < 3 {
             continue;
         }
-        // Skip the table header (`NAME STATE VERSION`, possibly localized): the last
-        // column of a data row is the numeric WSL version (1 or 2).
-        if !skipped_header
-            && !is_default
-            && cols
-                .last()
-                .is_some_and(|v| !v.chars().all(|c| c.is_ascii_digit()))
+        let Some(&version_raw) = cols.last() else {
+            continue;
+        };
+        if !(1..=2).contains(&version_raw.len()) || !version_raw.bytes().all(|b| b.is_ascii_digit())
         {
-            skipped_header = true;
             continue;
         }
-        skipped_header = true;
 
         let name = cols[0];
         if name.starts_with("docker-desktop") || !validate_vm_name(name) {
             continue;
         }
-        let state = sanitize_text(cols[1], 32);
-        let version = cols
-            .get(2)
-            .map(|v| sanitize_text(v, 8))
-            .filter(|v| !v.is_empty());
+        let state = sanitize_text(&cols[1..cols.len() - 1].join(" "), 48);
         let online = state.eq_ignore_ascii_case("running");
 
-        let mut detail_parts = Vec::new();
-        match version {
-            Some(v) => detail_parts.push(format!("WSL {v}")),
-            None => detail_parts.push("WSL".into()),
-        }
+        let mut detail_parts = vec![format!("WSL {version_raw}")];
         if !state.is_empty() {
             detail_parts.push(state);
         }
@@ -408,6 +397,29 @@ mod tests {
         assert!(!hosts[1].online);
         assert_eq!(hosts[1].detail, "WSL 2 \u{b7} Stopped");
         assert_eq!(hosts[1].tags, vec!["wsl"]);
+    }
+
+    #[test]
+    fn parses_wsl_multi_word_localized_state_and_ignores_multiline_prose() {
+        let localized = "\
+  NAME                   STATUS           VERSION\r\n\
+* Ubuntu-24.04           Wird ausgeführt  2\r\n\
+  Debian                 Angehalten       1\r\n";
+        let hosts = parse_wsl_verbose(&utf16le(localized, true));
+        assert_eq!(hosts.len(), 2);
+        assert_eq!(hosts[0].name, "Debian");
+        assert_eq!(hosts[0].detail, "WSL 1 \u{b7} Angehalten");
+        assert_eq!(hosts[1].name, "Ubuntu-24.04");
+        assert_eq!(hosts[1].detail, "WSL 2 \u{b7} Wird ausgeführt");
+        assert_eq!(hosts[1].tags, vec!["wsl", "default"]);
+
+        let prose = "\
+Windows Subsystem for Linux has no installed distributions.\r\n\
+Use 'wsl.exe --list --online' to list available distributions\r\n\
+and 'wsl.exe --install <Distro>' to install.\r\n\
+Distributions can also be installed by visiting the Microsoft Store:\r\n\
+https://aka.ms/wslstore\r\n";
+        assert!(parse_wsl_verbose(&utf16le(prose, true)).is_empty());
     }
 
     #[test]
