@@ -1027,8 +1027,9 @@ impl Root {
             "duplicate" => self.duplicate_tab(idx, window, cx),
             "reconnect" => self.reconnect_tab(idx, window, cx),
             "open_tmux_session" => {
-                self.select(idx, window, cx);
-                self.open_tmux_session(window, cx);
+                if let Some(pane) = self.ws.tabs.get(idx).map(|t| t.active) {
+                    self.open_tmux_session_in(pane, Some(idx), window, cx);
+                }
             }
             "close" => self.request_close_tab(idx, window, cx),
             "close_others" => {
