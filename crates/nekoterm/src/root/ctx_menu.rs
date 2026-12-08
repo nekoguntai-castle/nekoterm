@@ -40,6 +40,7 @@ impl Root {
         let Some(ps) = self.ws.pane(pane) else { return };
         // The same predicate as the Files button (a running shell, in a pane that has one).
         let ssh = matches!(&ps.view, Pane::Ssh(v) if v.read(cx).files_available());
+        let tmux_entry = self.pane_offers_tmux_entry(pane, cx);
         let same_host = crate::tab_label::splits_to_same_host(&ps.split_source(cx));
         let tab = self.ws.tabs.get(self.ws.active);
         let recording = ps
@@ -52,6 +53,7 @@ impl Root {
             selection: req.selection,
             url: req.url,
             ssh,
+            tmux_entry,
             same_host,
             panes: tab.map_or(1, |t| t.pane_count()),
             zoomed: tab.is_some_and(|t| t.zoomed.is_some()),
@@ -211,6 +213,7 @@ impl Root {
             Cmd::FloatPane => self.run_action(Action::ToggleFloatPane, window, cx),
             Cmd::OpenFiles => self.open_files(None, window, cx),
             Cmd::PortForwards => self.run_action(Action::PortForwards, window, cx),
+            Cmd::OpenTmuxSession => self.run_action(Action::OpenTmuxSession, window, cx),
             Cmd::CopyLastOutput => self.run_action(Action::CopyLastOutput, window, cx),
             Cmd::SelectCommandOutput => {
                 if let (Some(t), Some(line)) = (terminal, block_prompt_line) {
