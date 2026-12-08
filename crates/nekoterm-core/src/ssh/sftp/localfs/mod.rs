@@ -385,7 +385,7 @@ pub(crate) fn set_file_mode(file: &File, mode: u32) -> io::Result<()> {
 
 /// The process umask (permission bits a new file will not get); 0 where there is none.
 pub(crate) fn umask() -> u32 {
-    os::umask()
+    crate::platform::umask()
 }
 
 /// The bytes a local file name is sent as: raw on Unix, UTF-8 (lossy) on Windows.

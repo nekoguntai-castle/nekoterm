@@ -646,6 +646,13 @@ pub(crate) async fn connect_agent_stream(
 
 // -------------------------------------------------------------- file security
 
+/// The process umask (permission bits a new file will not get); 0 where there is none (Windows).
+/// Tests that check the mode of a file the code created compute what they expect from it, so
+/// they hold under any developer's umask without changing it.
+pub fn umask() -> u32 {
+    os::umask()
+}
+
 /// Make `opts` create files readable by the owner only (0600 on Unix; a no-op on Windows,
 /// where the caller follows up with [`restrict_file`]).
 pub fn private_file(opts: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
