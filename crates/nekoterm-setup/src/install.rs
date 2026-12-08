@@ -910,13 +910,9 @@ fn with_ext(p: &Path, ext: &str) -> PathBuf {
 
 /// What `/purge` would delete: the data folder and the file names in it. Checked before anything is removed.
 fn purge_plan() -> Result<Option<(PathBuf, Vec<String>)>, String> {
-    let dd = match std::env::var_os("NEKOTERM_DATA_DIR") {
-        Some(v) if !v.is_empty() => PathBuf::from(v),
-        _ => match std::env::var_os("APPDATA") {
-            Some(a) if !a.is_empty() => PathBuf::from(a).join("nekoterm"),
-            _ => return Err("cannot find the data folder (APPDATA is not set)".into()),
-        },
-    };
+    // The app's own rule (`nekoterm-store/src/data_dir_rule.rs`), with the same platform folder.
+    let dd = crate::data_dir_rule::data_dir_from_env(dirs::data_dir())
+        .ok_or_else(|| "cannot find the data folder".to_string())?;
     let ok_shape = dd.is_absolute()
         && dd.components().count() >= 3
         && !dd

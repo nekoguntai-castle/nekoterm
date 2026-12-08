@@ -3,6 +3,11 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod cli;
+// The data folder rule of the app's store, the same file (standard library only), so `/purge`
+// removes the folder the app uses and not a copy of the rule that could drift (audit 2 L11).
+#[path = "../../nekoterm-store/src/data_dir_rule.rs"]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod data_dir_rule;
 mod os_reg;
 mod payload;
 mod plain;

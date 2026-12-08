@@ -34,8 +34,15 @@ into the app. The full rules (what is checked, the accepted hosts, the exact sig
   This part is compiled for Windows ARM64 and x64 but **has not been run on Windows**.
   The installer is started as `NekoTerm-Setup-<v>-<arch>.exe /S /dir=<InstallLocation> /waitpid=<pid> /relaunch` after the quit
   questions (it waits 60 s for the app to exit, upgrades in place and relaunches). The app never sees its exit code (0 installed, 1 failed and rolled back, 2 bad command line, 3 NekoTerm still
-  running, 4 timed out waiting; log `%TEMP%\NekoTerm-Setup.log`), so the version is stored first (`update.pending_version`); if the next
-  start runs a lower version, one notice says the update was not installed and where the log is. The row is written right before the
+  running, 4 timed out waiting; log `%TEMP%\NekoTerm-Setup.log`), so the version is stored first (`update.pending_version`), with the
+  path of the executable that started it and when (`PendingRow`: one value, `{"version", "exe", "written"}`); if the next start of
+  that same executable runs a lower version, one notice says the update was not installed and where the log is. Another executable
+  sharing the data folder (a portable exe beside the installed one) leaves the row alone and says nothing (`Pending::NotMine`). The
+  path is the resolved one (Linux's `<path> (deleted)` for a binary replaced while it ran is recorded as `<path>`); on Windows it is
+  compared without regard to case, `/` or `\`, the `\\?\` prefix and a trailing separator. A row whose executable could not be told
+  (`exe: null`), or a bare version written by an older build, is reported once by whichever executable starts next. A row older than
+  30 days (`PENDING_ROW_DAYS`) is cleared without a notice, so one whose executable is gone does not stay. The start removes only
+  the row it read: one another executable wrote meanwhile stays. The row is written right before the
   start and removed again if the start fails. A second Install within 70 s of a successful start does not start a second installer (the
   guard starts only after a start that worked). All of this is one state machine (`crates/nekoterm/src/update/state.rs`: Idle, Checking,
   Downloading, ready = Idle with a verified file, Quitting, Started) with unit-tested transitions.
@@ -113,6 +120,8 @@ NekoTerm keeps one setting row, `last_run_version` (machine-local, no control in
 - A stored value that does not parse counts as missing. A development build whose version does not parse never opens the tab. A temporary profile and a store that did not open neither read nor write it.
 
 The tab opens in front of the restored tabs, once. Close it with Ctrl+Shift+W.
+
+**A store that opens late.** The decision (and the Welcome tab's, and the update-restart tabs) belongs to the first start-up window, and it waits for the store: a window that opened while the store could not be opened yet (busy, being retried) makes it when the store opens, once (`StartWork` in `root.rs`). The window that does it is the oldest open window still waiting for it (`window_hub::gets_start_work`), whichever window hears first that the store opened. Such a window already has its default tab, where the user may be typing: the What's new or Welcome tab and the update-restart tabs are then added behind it (`Placement::NewTabBehind`), and the tab in front and the keyboard stay where they are. The opt-in restore of the last session is not added to that window.
 
 ### Reopened tabs (only after an update installed from inside the app)
 

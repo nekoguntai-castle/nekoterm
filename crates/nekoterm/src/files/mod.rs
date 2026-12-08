@@ -513,10 +513,65 @@ struct Restoring {
     note: Option<String>,
 }
 
-/// Metadata when SFTP Prod-Lock is active for this Files view.
+/// Why the SFTP Prod lock is on for a Files view: shown with the lock, so a lock that follows
+/// another tab is not a mystery (audit 2 K8).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProdLockReason {
+    /// The browser's own tab (its bookmark, folder or profile) carries the Production label.
+    OwnTab { label: String },
+    /// Another open SSH tab to the same host carries it: the files are the same, so the docked
+    /// browser locks too (fail-safe). `tab` is that tab's label as the tab bar shows it.
+    SameHostTab { label: String, tab: String },
+}
+
+/// The SFTP Prod lock of a Files view, with its reason ([`files_prod_lock`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProdLockInfo {
-    pub label: String,
+    pub reason: ProdLockReason,
+}
+
+impl ProdLockInfo {
+    /// The line shown beside the lock badge.
+    pub fn reason_text(&self) -> String {
+        match &self.reason {
+            ProdLockReason::OwnTab { label } => format!("This tab is marked {label}"),
+            ProdLockReason::SameHostTab { label, tab } => {
+                format!("Another tab to this host (\"{tab}\") is marked {label}")
+            }
+        }
+    }
+}
+
+/// The one rule for a Files view's Prod lock: off when the setting is off; else on when the
+/// view's own tab is Production, or (docked browsers) when one of `same_host` (the other open SSH
+/// tabs to its host, with their tab labels) is. The reason names which.
+pub fn files_prod_lock(
+    lock_on: bool,
+    own: &crate::prod_shield::PaneEnv,
+    same_host: &[(String, crate::prod_shield::PaneEnv)],
+) -> Option<ProdLockInfo> {
+    if !lock_on {
+        return None;
+    }
+    let label = |e: &crate::prod_shield::PaneEnv| {
+        e.label_name
+            .clone()
+            .unwrap_or_else(|| "Production".to_string())
+    };
+    if own.is_production {
+        return Some(ProdLockInfo {
+            reason: ProdLockReason::OwnTab { label: label(own) },
+        });
+    }
+    same_host
+        .iter()
+        .find(|(_, e)| e.is_production)
+        .map(|(tab, e)| ProdLockInfo {
+            reason: ProdLockReason::SameHostTab {
+                label: label(e),
+                tab: tab.clone(),
+            },
+        })
 }
 
 pub struct FilesView {
@@ -582,6 +637,9 @@ pub struct FilesView {
     /// The window this view was last drawn in: a conflict question waits for that window's dialogs,
     /// not for another window's. Identity only; set when the view is drawn.
     host_window: Option<gpui::WindowId>,
+    /// Tests: a dialog counted as open (`open_dialog_entities`) without building one.
+    #[cfg(all(test, not(windows)))]
+    dialog_for_test: Option<gpui::EntityId>,
     private: bool,
     edits: edit::EditManager,
     edit_watch: Option<Task<()>>,
@@ -786,6 +844,8 @@ impl FilesView {
             edit_conflict_seq: HashMap::new(),
             conflict_retry: false,
             host_window: None,
+            #[cfg(all(test, not(windows)))]
+            dialog_for_test: None,
             private,
             edits,
             edit_watch: None,
@@ -1090,6 +1150,25 @@ impl FilesView {
     #[cfg(all(test, not(windows)))]
     pub fn add_row_for_test(&mut self, row: Row) {
         self.board.add(row);
+    }
+
+    /// Count `id` as an open dialog of this view (`open_dialog_entities`).
+    #[cfg(all(test, not(windows)))]
+    pub fn set_dialog_open_for_test(&mut self, id: gpui::EntityId) {
+        self.dialog_for_test = Some(id);
+    }
+
+    /// The Prod lock as it was last set (`set_prod_lock`).
+    #[cfg(all(test, not(windows)))]
+    pub fn prod_lock_for_test(&self) -> Option<&ProdLockInfo> {
+        self.prod_lock.as_ref()
+    }
+
+    /// The folder shown, as if a listing of it had come.
+    #[cfg(all(test, not(windows)))]
+    pub fn set_cwd_for_test(&mut self, path: &str) {
+        self.cwd = RemotePath::new(path.as_bytes().to_vec());
+        self.pending_cwd = None;
     }
 
     /// The routes of the transfers that still run (for the count on the rail).
@@ -1606,6 +1685,8 @@ impl FilesView {
         for (d, _) in self.edit_conflict_dialogs.values() {
             ids.push(d.entity_id());
         }
+        #[cfg(all(test, not(windows)))]
+        ids.extend(self.dialog_for_test);
         ids
     }
 
@@ -6766,12 +6847,12 @@ impl Render for FilesView {
             .px(px(6.0))
             .py(px(4.0))
             .flex_none();
-        if self.prod_lock.is_some() {
+        if let Some(lock) = &self.prod_lock {
             nav = nav.child(
                 div()
                     .id("files-prod-lock-badge")
                     .tooltip(crate::ui::tooltip::tooltip(
-                        "Prod Shield SFTP lock is active on this Production host",
+                        format!("Prod Shield SFTP lock: {}", lock.reason_text()),
                         p,
                     ))
                     .child(crate::ui::widgets::badge(
@@ -7132,7 +7213,7 @@ impl Render for FilesView {
             // Docked: one path line; the buttons are the panel's shared toolbar.
             Some(head) => {
                 let mut v = view.overflow_hidden().child(head);
-                if self.prod_lock.is_some() {
+                if let Some(lock) = &self.prod_lock {
                     v = v.child(
                         div()
                             .id("files-dock-prod-lock")
@@ -7155,7 +7236,10 @@ impl Render for FilesView {
                                 div()
                                     .text_size(px(11.0))
                                     .text_color(hsla(p.danger))
-                                    .child("Production host"),
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .child(lock.reason_text()),
                             ),
                     );
                 }
@@ -7388,6 +7472,48 @@ impl Drop for FilesView {
             self.slot.close();
             self.queue.cancel_all();
         }
+    }
+}
+
+#[cfg(test)]
+mod prod_lock_tests {
+    use super::*;
+    use crate::prod_shield::PaneEnv;
+
+    fn prod(name: &str) -> PaneEnv {
+        PaneEnv {
+            is_production: true,
+            label_id: Some("production".into()),
+            label_name: Some(name.into()),
+        }
+    }
+
+    #[test]
+    fn the_prod_lock_names_its_reason() {
+        // Audit 2 K8: a docked browser locks because another tab to the same host is
+        // Production; the lock says so, naming that tab, instead of a bare "Production host".
+        let others = vec![
+            ("web dev".to_string(), PaneEnv::NONE),
+            ("web prod".to_string(), prod("Prod")),
+        ];
+        let lock = files_prod_lock(true, &PaneEnv::NONE, &others).expect("locked");
+        assert_eq!(
+            lock.reason,
+            ProdLockReason::SameHostTab {
+                label: "Prod".into(),
+                tab: "web prod".into(),
+            }
+        );
+        assert_eq!(
+            lock.reason_text(),
+            "Another tab to this host (\"web prod\") is marked Prod"
+        );
+        // Its own label wins, and says so.
+        let own = files_prod_lock(true, &prod("Live"), &others).expect("locked");
+        assert_eq!(own.reason_text(), "This tab is marked Live");
+        // No Production anywhere, or the setting off: no lock.
+        assert_eq!(files_prod_lock(true, &PaneEnv::NONE, &others[..1]), None);
+        assert_eq!(files_prod_lock(false, &prod("Prod"), &others), None);
     }
 }
 

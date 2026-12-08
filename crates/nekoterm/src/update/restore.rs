@@ -666,6 +666,7 @@ mod tests {
     #[test]
     fn a_target_pane_survives_an_update_restart_as_a_target_record() {
         let t = RestoreTarget::Docker {
+            context: None,
             name: "web".into(),
             shell: "/bin/sh".into(),
         };

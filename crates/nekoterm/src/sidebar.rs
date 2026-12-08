@@ -752,6 +752,54 @@ pub fn new_item_group(info: Option<&NodeInfo>, key: Option<&str>) -> Option<Stri
     }
 }
 
+/// Where the header's "+ > New bookmark" puts the new bookmark: the folder of the selected row
+/// (which may be scrolled away or a search pick), or the top level. Decided once, when the menu
+/// opens, by [`new_bookmark_place`]; the menu's label ([`add_menu_items`]) and the action both
+/// read this value, so what the menu says is where the bookmark goes (audit 2 J8).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NewBookmarkPlace {
+    /// The folder's id; None: the top level.
+    pub group_id: Option<String>,
+    /// The folder's name as the sidebar shows it (None at the top level).
+    pub group_name: Option<String>,
+}
+
+/// The one rule for [`NewBookmarkPlace`]: the selected row's folder ([`new_item_group`]) with its
+/// name. A selection whose row is gone, or a folder the index no longer has, is the top level.
+pub fn new_bookmark_place<'a>(
+    selected: Option<&str>,
+    info: impl Fn(&str) -> Option<&'a NodeInfo>,
+) -> NewBookmarkPlace {
+    let group_id = new_item_group(selected.and_then(&info), selected);
+    let group_name = group_id.as_deref().and_then(|g| match info(g) {
+        Some(NodeInfo::Group { name, .. }) => Some(name.clone()),
+        _ => None,
+    });
+    match group_name {
+        Some(name) => NewBookmarkPlace {
+            group_id,
+            group_name: Some(name),
+        },
+        None => NewBookmarkPlace::default(),
+    }
+}
+
+/// Does `place` still say what is there: its folder exists, under the name the menu shows (the
+/// top level always does)? A menu naming a place that does not is closed on reload, and the
+/// action drops a folder that is gone (audit 2 J8 review).
+pub fn place_still_holds<'a>(
+    place: &NewBookmarkPlace,
+    info: impl Fn(&str) -> Option<&'a NodeInfo>,
+) -> bool {
+    match place.group_id.as_deref() {
+        None => true,
+        Some(g) => matches!(
+            info(g),
+            Some(NodeInfo::Group { name, .. }) if Some(name) == place.group_name.as_ref()
+        ),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Dragged {
     Bookmark(String),
@@ -879,8 +927,9 @@ struct Loaded {
 
 #[derive(Clone)]
 enum MenuTarget {
-    /// The header's "+": a new bookmark or group in the selection.
-    Add,
+    /// The header's "+": a new bookmark in the place the menu names (fixed when it opened), or
+    /// a new top-level group.
+    Add(NewBookmarkPlace),
     Bookmark(String),
     Group(String),
     SshConfig(nekoterm_core::ssh::HostSummary),
@@ -1185,6 +1234,14 @@ impl Sidebar {
                             ssh_hosts,
                         });
                         this.rebuild(cx);
+                        // An open "+" menu naming a folder that is gone or renamed is closed:
+                        // its label and its action must still agree with the folders there are.
+                        if let Some((_, MenuTarget::Add(place), _)) = &this.menu
+                            && !place_still_holds(place, |k| this.info(k))
+                        {
+                            this.menu = None;
+                            cx.notify();
+                        }
                         this.schedule_recent_tick(cx);
                         if !this.query.is_empty() {
                             this.run_search(cx);
@@ -1812,18 +1869,21 @@ impl Sidebar {
         // The click that closed the open menu (a mouse-down on "+", outside the menu) opens
         // nothing: the second click on "+" closes it.
         if let Some((when, pos)) = self.add_menu_dismissed.take()
-            && add_menu_click_closed_it(when.elapsed(), pos, button)
+            && crate::ui::menu::toggle_click_closed_menu(when.elapsed(), pos, click, button)
         {
             return;
         }
-        if matches!(self.menu, Some((_, MenuTarget::Add, _))) {
+        if matches!(self.menu, Some((_, MenuTarget::Add(_), _))) {
             self.menu = None;
             window.focus(&self.focus);
             cx.notify();
             return;
         }
-        let at = add_menu_anchor(button, click);
-        let items = add_menu_items();
+        let at = crate::ui::menu::menu_anchor_under(button, click);
+        // Where "New bookmark" goes is fixed now and named in the menu; choosing it uses this
+        // value, not the selection at the time of the click.
+        let place = self.new_bookmark_place();
+        let items = add_menu_items(&place);
         let p = palette::current(cx);
         let menu = cx.new(|cx| ContextMenu::new(items, at, p, cx));
         let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
@@ -1846,7 +1906,7 @@ impl Sidebar {
             }
             cx.notify();
         });
-        self.menu = Some((menu, MenuTarget::Add, sub));
+        self.menu = Some((menu, MenuTarget::Add(place), sub));
         cx.notify();
     }
 
@@ -1890,8 +1950,8 @@ impl Sidebar {
             ("down", t) => self.move_step(t, 1, cx),
             ("delete", MenuTarget::Bookmark(b)) => self.delete_prompt(&b, cx),
             ("delete", MenuTarget::Group(g)) => self.delete_prompt(&g, cx),
-            ("add_bookmark", MenuTarget::Add) => self.new_bookmark_in_selection(cx),
-            ("add_group", MenuTarget::Add) => self.new_group_prompt(None, cx),
+            ("add_bookmark", MenuTarget::Add(place)) => self.new_bookmark_in(place, cx),
+            ("add_group", MenuTarget::Add(_)) => self.new_group_prompt(None, cx),
             ("ssh_connect", MenuTarget::SshConfig(h)) => {
                 cx.emit(AppRequest::ConnectQuick(h.alias));
             }
@@ -1906,11 +1966,23 @@ impl Sidebar {
 
     // --------------------------------------------------------------- operations
 
+    /// Where a new bookmark made from the selection goes ([`new_bookmark_place`]).
+    fn new_bookmark_place(&self) -> NewBookmarkPlace {
+        new_bookmark_place(self.selected_key.as_deref(), |k| self.info(k))
+    }
+
     pub fn new_bookmark_in_selection(&mut self, cx: &mut Context<Self>) {
-        let key = self.selected_key.clone();
-        let group = new_item_group(key.as_deref().and_then(|k| self.info(k)), key.as_deref());
+        let place = self.new_bookmark_place();
+        self.new_bookmark_in(place, cx);
+    }
+
+    fn new_bookmark_in(&mut self, place: NewBookmarkPlace, cx: &mut Context<Self>) {
+        // A folder deleted since the place was fixed is not offered to the editor.
+        let group_id = place
+            .group_id
+            .filter(|g| matches!(self.info(g), Some(NodeInfo::Group { .. })));
         cx.emit(AppRequest::Open(DialogKind::Editor(EditTarget::New {
-            group_id: group,
+            group_id,
             prefill: None,
         })));
     }
@@ -2147,7 +2219,7 @@ impl Sidebar {
                     ),
                 }
             }
-            MenuTarget::SshConfig(_) | MenuTarget::Add => {}
+            MenuTarget::SshConfig(_) | MenuTarget::Add(_) => {}
         }
     }
 
@@ -2228,7 +2300,7 @@ impl Sidebar {
                 ),
                 _ => return,
             },
-            MenuTarget::SshConfig(_) | MenuTarget::Add => return,
+            MenuTarget::SshConfig(_) | MenuTarget::Add(_) => return,
         };
         let mut options = vec![SelectOption::new("", "(top level)")];
         options.extend(
@@ -2255,7 +2327,7 @@ impl Sidebar {
                             |s, _, cx| s.changed(cx),
                         );
                     }
-                    MenuTarget::SshConfig(_) | MenuTarget::Add => {}
+                    MenuTarget::SshConfig(_) | MenuTarget::Add(_) => {}
                 });
             });
         let p = palette::current(cx);
@@ -3574,7 +3646,7 @@ impl Render for Sidebar {
                             .size_full()
                     })
                     .on_click(cx.listener(|s, e: &ClickEvent, window, cx| {
-                        s.open_add_menu(e.position(), window, cx)
+                        s.open_add_menu(crate::ui::menu::press_position(e), window, cx)
                     })),
                 "New bookmark or group",
                 p,
@@ -4316,6 +4388,36 @@ mod tests {
         );
         assert_eq!(new_item_group(index.get("b4"), Some("b4")), None);
         assert_eq!(new_item_group(None, None), None);
+    }
+
+    #[test]
+    fn add_menu_names_the_folder_a_new_bookmark_goes_to() {
+        // Audit 2 J8: the "+" menu's "New bookmark" goes into the selected row's folder, which
+        // may be off-screen or a search pick. The label names that folder, and the label and
+        // the action read the same place.
+        let (_, index) = build_nodes(sample());
+        let label_for = |sel: Option<&str>| {
+            let place = new_bookmark_place(sel, |k| index.get(k));
+            let items = add_menu_items(&place);
+            items[0].label.clone()
+        };
+        assert_eq!(label_for(Some("b3")), "New bookmark in name-g1a...");
+        assert_eq!(label_for(Some("g2")), "New bookmark in name-g2...");
+        assert_eq!(label_for(Some("b4")), "New bookmark (top level)...");
+        assert_eq!(label_for(None), "New bookmark (top level)...");
+        // A stale selection (the row is gone) is the top level, not a missing folder.
+        assert_eq!(label_for(Some("gone")), "New bookmark (top level)...");
+        // The action reads the same place: the folder the label names.
+        assert_eq!(
+            new_bookmark_place(Some("b3"), |k| index.get(k)),
+            NewBookmarkPlace {
+                group_id: Some("g1a".into()),
+                group_name: Some("name-g1a".into()),
+            }
+        );
+        // "New group" says where it goes too: always the top level.
+        let items = add_menu_items(&NewBookmarkPlace::default());
+        assert_eq!(items[1].label, "New group (top level)...");
     }
 
     #[test]
@@ -5222,6 +5324,87 @@ mod tests {
         }
     }
 
+    /// Audit 2 J8 review: the "+" menu names the folder it fixed when it opened. When that
+    /// folder is deleted (or renamed) while the menu is open (sync, another window, an import),
+    /// the reload closes the menu, so no label names a folder that is not there; and a place
+    /// whose folder is gone makes a bookmark at the top level, never in a deleted folder.
+    #[cfg(all(test, not(windows)))]
+    #[gpui::test]
+    fn gpui_sidebar_plus_menu_does_not_outlive_its_folder(cx: &mut gpui::TestAppContext) {
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let prod = store.create_group("Prod", None).unwrap();
+        let services = crate::app::Services::new(store.clone());
+        let themes = Arc::new(nekoterm_store::theme::builtin_themes());
+        let palette = Palette::from_theme(&themes[0]);
+        cx.update(|cx| {
+            cx.set_global(services);
+            cx.set_global(crate::app::SettingsGlobal(Arc::new(
+                nekoterm_store::settings::AppSettings::default(),
+            )));
+            cx.set_global(crate::app::ThemesGlobal(themes));
+            cx.set_global(palette);
+            cx.set_global(crate::app::ProfilesGlobal(Arc::new(Vec::new())));
+            cx.set_global(crate::app::KeymapGlobal(Default::default()));
+        });
+        let (sb, vcx): (Entity<Sidebar>, &mut gpui::VisualTestContext) =
+            cx.add_window_view(Sidebar::new);
+        vcx.simulate_resize(gpui::size(px(260.0), px(480.0)));
+        vcx.run_until_parked();
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+        let made: std::rc::Rc<std::cell::RefCell<Vec<Option<String>>>> = Default::default();
+        let sink = made.clone();
+        vcx.update(|_, cx| {
+            cx.subscribe(&sb, move |_, ev: &AppRequest, _| {
+                if let AppRequest::Open(DialogKind::Editor(EditTarget::New { group_id, .. })) = ev {
+                    sink.borrow_mut().push(group_id.clone());
+                }
+            })
+            .detach()
+        });
+        let gid = prod.id.clone();
+        vcx.update(|w, cx| {
+            sb.update(cx, |s, cx| {
+                s.selected_key = Some(gid.clone());
+                s.open_add_menu(gpui::point(px(10.0), px(10.0)), w, cx);
+            })
+        });
+        vcx.run_until_parked();
+        let place = sb.read_with(vcx, |s, _| match &s.menu {
+            Some((_, MenuTarget::Add(p), _)) => Some(p.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            place.and_then(|p| p.group_name).as_deref(),
+            Some("Prod"),
+            "the menu names Prod"
+        );
+        // Prod is deleted elsewhere while the menu is open; the sidebar reloads.
+        store
+            .delete_group(&prod.id, nekoterm_store::model::DeleteMode::Reparent)
+            .unwrap();
+        vcx.update(|_, cx| sb.update(cx, |s, cx| s.reload(cx)));
+        vcx.run_until_parked();
+        assert!(
+            sb.read_with(vcx, |s, _| s.menu.is_none()),
+            "a menu naming a folder that is gone is closed"
+        );
+        // The action itself checks the place against the folders there are now.
+        vcx.update(|_, cx| {
+            sb.update(cx, |s, cx| {
+                s.new_bookmark_in(
+                    NewBookmarkPlace {
+                        group_id: Some(gid.clone()),
+                        group_name: Some("Prod".into()),
+                    },
+                    cx,
+                )
+            })
+        });
+        vcx.run_until_parked();
+        assert_eq!(made.borrow().as_slice(), [None], "made at the top level");
+    }
+
     #[cfg(all(test, not(windows)))]
     #[gpui::test]
     fn gpui_sidebar_plus_opens_new_bookmark_and_group_menu_and_toggles(
@@ -5266,7 +5449,10 @@ mod tests {
         };
         click(vcx, plus.center());
         assert!(
-            sb.read_with(vcx, |s, _| matches!(s.menu, Some((_, MenuTarget::Add, _)))),
+            sb.read_with(vcx, |s, _| matches!(
+                s.menu,
+                Some((_, MenuTarget::Add(_), _))
+            )),
             "a click on + opens its menu"
         );
         let before = requests.get();
@@ -5287,33 +5473,24 @@ mod tests {
         );
         // And a third opens it again.
         click(vcx, plus.center());
-        assert!(sb.read_with(vcx, |s, _| matches!(s.menu, Some((_, MenuTarget::Add, _)))));
+        assert!(sb.read_with(vcx, |s, _| matches!(
+            s.menu,
+            Some((_, MenuTarget::Add(_), _))
+        )));
     }
 }
 
-/// What the header's "+" offers.
-fn add_menu_items() -> Vec<MenuItem> {
+/// What the header's "+" offers. Each item names where it puts what it makes: the bookmark in
+/// `place` (from [`new_bookmark_place`], the same value the action uses), a group at the top level.
+fn add_menu_items(place: &NewBookmarkPlace) -> Vec<MenuItem> {
+    let bookmark = match &place.group_name {
+        Some(name) => format!("New bookmark in {name}..."),
+        None => "New bookmark (top level)...".to_string(),
+    };
     vec![
-        MenuItem::new("add_bookmark", "New bookmark..."),
-        MenuItem::new("add_group", "New group..."),
+        MenuItem::new("add_bookmark", bookmark),
+        MenuItem::new("add_group", "New group (top level)..."),
     ]
-}
-
-/// The open "+" menu was closed by a mouse-down at `pos`, `elapsed` ago. When that mouse-down was
-/// on the "+" itself (`button`), the click on "+" that follows is the same click: it closed the
-/// menu and opens nothing. A mouse-down elsewhere, or long ago, says nothing about this click.
-fn add_menu_click_closed_it(elapsed: Duration, pos: Point<Pixels>, button: Bounds<Pixels>) -> bool {
-    elapsed < Duration::from_millis(1500) && button.size.width > px(0.0) && button.contains(&pos)
-}
-
-/// Where the "+" menu opens: under the button, its left edges lined up, so the menu never covers
-/// the "+" (a second click must reach it). Before the button was painted: at the click.
-fn add_menu_anchor(button: Bounds<Pixels>, click: Point<Pixels>) -> Point<Pixels> {
-    if button.size.width > px(0.0) {
-        gpui::point(button.left(), button.bottom() + px(2.0))
-    } else {
-        click
-    }
 }
 
 /// The empty-sidebar tip about the Files button; the key is the one bound now (none: not named).
@@ -5376,10 +5553,9 @@ fn quick_connect_recent_empty_text(key: Option<&str>) -> String {
 #[cfg(test)]
 mod files_tip_tests {
     use super::{
-        add_menu_anchor, add_menu_click_closed_it, add_menu_items, files_tip, next_age_tick,
-        quick_connect_empty_tip, quick_connect_recent_empty_text,
+        add_menu_items, files_tip, next_age_tick, quick_connect_empty_tip,
+        quick_connect_recent_empty_text,
     };
-    use gpui::px;
     use std::time::Duration;
 
     #[test]
@@ -5487,52 +5663,11 @@ mod files_tip_tests {
 
     #[test]
     fn add_menu_offers_new_bookmark_and_group_only() {
-        let ids: Vec<String> = add_menu_items().into_iter().map(|i| i.id).collect();
+        let ids: Vec<String> = add_menu_items(&super::NewBookmarkPlace::default())
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
         assert_eq!(ids, ["add_bookmark", "add_group"]);
-    }
-
-    #[test]
-    fn a_click_on_plus_right_after_closing_its_menu_opens_nothing() {
-        let button = gpui::Bounds::new(
-            gpui::point(px(200.0), px(6.0)),
-            gpui::size(px(18.0), px(26.0)),
-        );
-        // Anywhere on the button, the right half included.
-        let left_part = gpui::point(px(202.0), px(10.0));
-        let right_part = gpui::point(px(216.0), px(30.0));
-        let elsewhere = gpui::point(px(100.0), px(300.0));
-        let quick = Duration::from_millis(30);
-        assert!(add_menu_click_closed_it(quick, left_part, button));
-        assert!(add_menu_click_closed_it(quick, right_part, button));
-        assert!(!add_menu_click_closed_it(quick, elsewhere, button));
-        assert!(!add_menu_click_closed_it(
-            Duration::from_secs(3),
-            right_part,
-            button
-        ));
-        // Not painted yet: no bounds, nothing is swallowed.
-        assert!(!add_menu_click_closed_it(
-            quick,
-            left_part,
-            gpui::Bounds::default()
-        ));
-    }
-
-    #[test]
-    fn the_plus_menu_opens_under_the_button_never_over_it() {
-        let button = gpui::Bounds::new(
-            gpui::point(px(200.0), px(6.0)),
-            gpui::size(px(18.0), px(26.0)),
-        );
-        let click = gpui::point(px(214.0), px(20.0));
-        let at = add_menu_anchor(button, click);
-        assert_eq!(at.x, button.left());
-        assert!(
-            at.y >= button.bottom(),
-            "menu top {:?} over the button {button:?}",
-            at.y
-        );
-        assert_eq!(add_menu_anchor(gpui::Bounds::default(), click), click);
     }
 }
 

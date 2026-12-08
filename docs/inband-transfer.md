@@ -44,7 +44,12 @@ SessionEvent::Data --> Detector --> ordinary output (same Bytes, no copy) --> GU
   `InbandEvent::ControlIgnored`. A timeout is `OfferExpired`, not a cancel by the user.
 * **An offer storm is bounded.** Detection is suppressed after a decline or timeout (for the held rest and for a quiet period without
   signatures), offers are rate limited, and detection can be paused per session: output is never held for more than one offer
-  timeout per burst.
+  timeout per burst. The quiet period lasts until `quiet_after_decline` (5 s) passes with no signature: each signature in it is shown
+  as output and starts the period again. The first one in a period puts one notice in the pane ("... No offer is made until 5 s pass
+  with no transfer starting; then start it again to be asked."), so the raw bytes are explained. A signature dropped only by the rate
+  limit (within `min_offer_interval`, 2 s, of the last offer, outside a quiet period) is shown as output with no notice: that limit is
+  for repeats sent faster than anyone could answer (a storm), where one notice per repeat would be noise and the offer just made
+  is already on screen.
 * **Errors shrink ZMODEM subpackets.** After a ZRPOS the sender halves its subpacket (down to 128 bytes), goes
   stop-and-wait for four subpackets and grows again; this keeps a damaged pipe from amplifying traffic 60-fold
   (measured in the lossy tests before the change). A ZRPOS restart also drops what the driver still has queued (stale data

@@ -11,6 +11,9 @@ that check passes. The installed `uninstall.exe` is the stub alone (no payload).
 
 - `payload.rs`: trailer, SHA-256, zip reader, safe names (portable; unit-tested on Linux).
 - `cli.rs`: command line (portable; unit-tested).
+- `data_dir_rule`: the data folder `/purge` removes. Not a copy: `main.rs` includes the store's own
+  `nekoterm-store/src/data_dir_rule.rs` by path (standard library only), called with `dirs::data_dir()`
+  as the store calls it, so both name one folder (`NEKOTERM_DATA_DIR`, else `%APPDATA%\nekoterm`).
 - `install.rs`, `sys.rs`: install, upgrade, uninstall; registry, shortcuts, process check, dialogs (`cfg(windows)`).
 
 Flags: `/S` silent, `/uninstall`, `/dir=<path>`, `/desktop` (desktop shortcut, off by default), `/purge`
