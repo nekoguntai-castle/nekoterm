@@ -53,6 +53,8 @@ pub fn group_of(a: &Action) -> Group {
         | Action::CycleTab { .. }
         | Action::MoveTab { .. }
         | Action::SwitchToTab { .. }
+        | Action::NextTmuxWindow
+        | Action::PreviousTmuxWindow
         | Action::RenameTab
         | Action::SaveLayout
         | Action::OpenLayout { .. } => Group::Tabs,

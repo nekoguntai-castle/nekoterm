@@ -254,6 +254,11 @@ pub enum Action {
     StopBroadcast,
     /// Show or hide the bottom broadcast Fleet Diff drawer.
     ToggleFleetDiff,
+    /// Show the next window of the active tmux session (its second row, Overview included). Does
+    /// nothing outside a session.
+    NextTmuxWindow,
+    /// Show the previous window of the active tmux session.
+    PreviousTmuxWindow,
     /// Scroll the active pane to the previous prompt (shell integration: needs a shell that sends
     /// OSC 133 marks).
     PreviousPrompt,
@@ -1013,6 +1018,11 @@ pub const KINDS: &[KindInfo] = &[
         &["ctrl-shift-f5"],
     ),
     plain("toggle_fleet_diff", "Toggle broadcast Fleet Diff", &[]),
+    // No default keys: Ctrl+Alt+Page Up / Down are Move tab, Alt+Shift+Page Up / Down the prompt
+    // jumps and Ctrl+Alt+Shift+Page Up / Down the panel tabs; the Ctrl+arrow and Alt+arrow
+    // families belong to the shell. Run them from the command palette or bind keys in Settings.
+    plain("next_tmux_window", "Next tmux window", &[]),
+    plain("previous_tmux_window", "Previous tmux window", &[]),
     // Alt+Shift+Page Up / Down: the page keys say "back / forward", and Alt+Shift is the family
     // the pane commands use. Checked free: no other default uses them, `terminal_use` does not
     // flag them (only Alt+letter and Ctrl+navigation are), desktop environments do not take them,
@@ -1605,6 +1615,8 @@ impl Action {
             ),
             Action::StopBroadcast => ("stop_broadcast", vec![]),
             Action::ToggleFleetDiff => ("toggle_fleet_diff", vec![]),
+            Action::NextTmuxWindow => ("next_tmux_window", vec![]),
+            Action::PreviousTmuxWindow => ("previous_tmux_window", vec![]),
             Action::PreviousPrompt => ("previous_prompt", vec![]),
             Action::NextPrompt => ("next_prompt", vec![]),
             Action::CopyLastOutput => ("copy_last_output", vec![]),
@@ -2047,6 +2059,8 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         },
         "stop_broadcast" => Action::StopBroadcast,
         "toggle_fleet_diff" => Action::ToggleFleetDiff,
+        "next_tmux_window" => Action::NextTmuxWindow,
+        "previous_tmux_window" => Action::PreviousTmuxWindow,
         "previous_prompt" => Action::PreviousPrompt,
         "next_prompt" => Action::NextPrompt,
         "copy_last_output" => Action::CopyLastOutput,
@@ -4303,9 +4317,11 @@ mod tests {
                 Action::ToggleObserveMode => 87,
                 Action::ToggleFleetDiff => 88,
                 Action::DiscoverHosts => 89,
+                Action::NextTmuxWindow => 90,
+                Action::PreviousTmuxWindow => 91,
             }
         }
-        const VARIANTS: usize = 90;
+        const VARIANTS: usize = 92;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -4659,6 +4675,8 @@ mod tests {
                 | Action::SnapPane { .. }
                 | Action::StopBroadcast
                 | Action::ToggleFleetDiff
+                | Action::NextTmuxWindow
+                | Action::PreviousTmuxWindow
                 | Action::PreviousPrompt
                 | Action::NextPrompt
                 | Action::CopyLastOutput

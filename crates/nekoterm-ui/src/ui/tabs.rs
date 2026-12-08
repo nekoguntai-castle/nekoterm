@@ -9,6 +9,11 @@ use gpui::{
 };
 
 pub const TAB_BAR_HEIGHT: f32 = 30.0;
+/// The second row of a tmux session (`tmux_rows`): a little lower than the main row, with the
+/// session's coloured strip along its top edge counted in.
+pub const TMUX_ROW_HEIGHT: f32 = 26.0;
+/// The coloured strip along the top edge of a session's main-row tab and of its second row.
+pub const TMUX_STRIP_HEIGHT: f32 = 3.0;
 /// The width a tab starts from, the least it shrinks to (then the strip scrolls) and the most it
 /// grows to when there is room.
 pub const TAB_BASIS: f32 = 160.0;
@@ -101,6 +106,12 @@ pub struct TabSpec {
     pub zoomed: bool,
     /// Native virtual tab mirrored from a `tmux -CC` window: renders a compact `"tmux"` badge.
     pub tmux: bool,
+    /// The entry of a tmux session in the main row (its gateway tab): a `"tmux · N"` badge and a
+    /// strip in the session's colour along the top edge, whether or not the tab is active.
+    pub session: Option<SessionSpec>,
+    /// The tab's place among the workspace's tabs: the slot a drag over it means. The strip may
+    /// leave tabs out (a session's windows), so this is not its place in the strip.
+    pub slot: usize,
     /// Output or a bell in a pane of the tab while it was not on screen (`tab_activity`): a small
     /// dot or bell after the badges. On the tab on screen only while it is zoomed and a pane hidden
     /// by the zoom has activity.
@@ -113,6 +124,15 @@ pub struct TabSpec {
     pub mark: crate::tab_mark::Mark,
     /// Some pane of the tab is a private quick connect (`SshStart::private`): the tab is tinted, has the mask icon and a small "Private" marker.
     pub private: bool,
+}
+
+/// What a tmux session's main-row entry shows besides its title.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionSpec {
+    /// How many tmux windows the session has (the badge says it in words, never by colour alone).
+    pub windows: usize,
+    /// The session's strip colour (`tmux_rows::session_color`), the same as its second row's.
+    pub color: nekoterm_store::Color,
 }
 
 /// The muted purple that marks a private tab (readable on dark and light themes because only a
@@ -280,6 +300,9 @@ pub fn tab_strip(
         .h_full()
         .overflow_x_scroll()
         .track_scroll(scroll);
+    // Drag slots are places among the workspace's tabs (the strip may leave some out): a drop
+    // after the last tab shown lands right after it.
+    let slot_len = tabs.last().map_or(0, |t| t.slot + 1);
     for (i, t) in tabs.iter().enumerate() {
         let is_active = i == active;
         let (sel, close, mid) = (on_select.clone(), on_close.clone(), on_close.clone());
@@ -438,7 +461,11 @@ pub fn tab_strip(
                     .child("Private"),
             );
         }
-        if t.tmux {
+        if t.tmux || t.session.is_some() {
+            let badge = match &t.session {
+                Some(s) => format!("tmux \u{b7} {}", s.windows),
+                None => "tmux".to_string(),
+            };
             tab = tab.child(
                 div()
                     .id(("tab-tmux", tid))
@@ -449,7 +476,20 @@ pub fn tab_strip(
                     .border_color(hsla(p.accent))
                     .text_size(px(10.0))
                     .text_color(hsla(p.accent_fg))
-                    .child("tmux"),
+                    .child(badge),
+            );
+        }
+        if let Some(s) = &t.session {
+            // The session's colour, along the top edge, active or not; the left mark bar and the
+            // underline are untouched.
+            tab = tab.relative().child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(TMUX_STRIP_HEIGHT))
+                    .bg(hsla(s.color)),
             );
         }
         if t.zoomed {
@@ -490,11 +530,11 @@ pub fn tab_strip(
             tab_id: tid,
             title: t.title.clone(),
         };
-        row = row.child(tab_drag::attach_tab(tab, i, tabs.len(), drag, hooks, &p));
+        row = row.child(tab_drag::attach_tab(tab, t.slot, slot_len, drag, hooks, &p));
     }
     let row = tab_drag::attach_row(
         row.child(crate::ui::titlebar::attach_drag_region(
-            tab_drag::trailing_space(tabs.len(), hooks),
+            tab_drag::trailing_space(slot_len, hooks),
             hooks.titlebar,
         )),
         hooks,
@@ -740,6 +780,8 @@ mod tint_precedence_tests {
             attention: false,
             zoomed: false,
             tmux: false,
+            session: None,
+            slot: 0,
             activity: Default::default(),
             tint,
             mark: crate::tab_mark::Mark::NONE,
@@ -914,6 +956,8 @@ mod reveal_tests {
             attention,
             zoomed: false,
             tmux: false,
+            session: None,
+            slot: 0,
             activity,
             tint: None,
             mark: crate::tab_mark::Mark::NONE,

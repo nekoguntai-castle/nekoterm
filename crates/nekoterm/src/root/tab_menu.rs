@@ -931,7 +931,7 @@ impl Root {
         if self.focus_state(window, cx).blocks_content() || self.ws.tabs.is_empty() {
             return;
         }
-        let specs = self.tab_specs(cx);
+        let specs = self.picker_specs(cx);
         let items = crate::ui::tabs::tab_picker_items(&specs, self.ws.active);
         self.show_tab_popup(TabMenuKind::Picker, items, at, window, cx);
     }

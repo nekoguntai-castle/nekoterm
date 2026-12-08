@@ -32,6 +32,7 @@ pub mod text_buffer;
 pub mod text_field;
 pub mod tiles;
 pub mod titlebar;
+pub mod tmux_rows;
 pub mod toast;
 pub mod toolbar;
 pub mod tooltip;

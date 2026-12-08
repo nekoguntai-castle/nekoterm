@@ -44,7 +44,7 @@ use crate::ui::palette::{Palette, hsla, hsla_a};
 use crate::ui::panes::{self, Axis, PaneEntry, PaneId, TabFate, Workspace};
 use crate::ui::split::splitter_handle;
 use crate::ui::tab_drag::{FloatDragGhost, FloatMoveDrag, FloatResizeDrag, PaneDrag, PaneGhost};
-use crate::ui::tabs::{TAB_BAR_HEIGHT, TabSpec, next_tab, tab_strip};
+use crate::ui::tabs::{TAB_BAR_HEIGHT, TabSpec, tab_strip};
 use crate::ui::tiles::{self, Rect, SplitDirection};
 use crate::ui::toast::{ToastHost, ToastLevel};
 use crate::view::{LocalLaunch, TermSettings, TerminalView, ViewEvent, estimate_grid_for};
@@ -1192,6 +1192,9 @@ pub struct Root {
     tmux_virtual_panes: HashMap<PaneId, tmux::TmuxVirtualPane>,
     /// Native virtual tab ids mirrored from `tmux -CC` windows -> `(gateway_pane_id, tmux_window_id)`.
     tmux_virtual_tabs: HashMap<u64, (PaneId, nekoterm_core::tmux_cc::TmuxWindowId)>,
+    /// The window tab last shown for each tmux session, by gateway tab id: what a click on the
+    /// session's main-row entry shows. Checked against the session's windows when used.
+    tmux_last_window: HashMap<u64, u64>,
     /// What each side shows and how it is split (remembered in the settings).
     panel: crate::left_panel::Docking,
     /// Remote browsers docked in the left panel, one per host (`root/left.rs`).
@@ -1855,6 +1858,7 @@ impl Root {
             tmux_gateways: HashMap::new(),
             tmux_virtual_panes: HashMap::new(),
             tmux_virtual_tabs: HashMap::new(),
+            tmux_last_window: HashMap::new(),
             panel: Default::default(),
             docks: Vec::new(),
             dock_opening: HashMap::new(),
@@ -4071,7 +4075,7 @@ impl Root {
         let (l, r) = self.drawn_side_widths(window);
         let t = crate::rail_place::tile_rect(
             (f32::from(vp.width), f32::from(vp.height)),
-            TAB_BAR_HEIGHT + self.toolbar_height(),
+            TAB_BAR_HEIGHT + self.tmux_row_height() + self.toolbar_height(),
             self.status_bar_height() + self.bottom_taken(window) + self.fleet_diff_taken(window),
             self.rail_insets(),
             l,
@@ -6365,6 +6369,7 @@ impl Root {
         self.cancel_pane_drag(window, cx);
         let was = self.ws.active;
         self.ws.active = idx;
+        self.note_tmux_selection();
         self.sync_pane_visibility(cx);
         if was != idx
             && let Some(prev) = self.ws.tabs.get(was)
@@ -7649,10 +7654,11 @@ impl Root {
     }
 
     fn cycle(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let n = self.ws.tabs.len();
-        if n > 1 {
-            let next = next_tab(self.ws.active, n, delta);
-            self.select(next, window, cx);
+        // Steps through the main row: a tmux session counts once, its windows are not stops.
+        let rows = self.tmux_rows();
+        if let Some(pos) = crate::ui::tmux_rows::step_main(&rows, delta) {
+            let id = self.ws.tabs[rows.main[pos].tab_index].id;
+            self.select_main_entry(id, window, cx);
         }
     }
 
@@ -9588,10 +9594,15 @@ impl Root {
             ),
             // A position with no tab does nothing (`select` ignores it).
             Action::SwitchToTab { index } => {
-                if let Some(i) = crate::ui::tab_number::target(index, self.ws.tabs.len()) {
-                    self.select(i, window, cx)
+                // The place in the main row: a tmux session is one place.
+                let rows = self.tmux_rows();
+                if let Some(pos) = crate::ui::tab_number::target(index, rows.main.len()) {
+                    let id = self.ws.tabs[rows.main[pos].tab_index].id;
+                    self.select_main_entry(id, window, cx)
                 }
             }
+            Action::NextTmuxWindow => self.step_tmux_window(1, window, cx),
+            Action::PreviousTmuxWindow => self.step_tmux_window(-1, window, cx),
             Action::OpenBookmark { id } => {
                 self.connect_bookmark(id, Dest::ActiveIfDead, window, cx)
             }
@@ -13243,6 +13254,12 @@ impl Root {
             .active_pane()
             .and_then(|(_, ps)| ps.view.terminal(cx))
             .is_some_and(|v| !v.read(cx).session_live());
+        // A tmux window is listed as "<session> › <window>".
+        let listed: HashMap<u64, String> = self
+            .picker_specs(cx)
+            .into_iter()
+            .map(|s| (s.id, s.title))
+            .collect();
         let tab_entries: Vec<crate::palette_view::TabEntry> = self
             .ws
             .tabs
@@ -13251,7 +13268,10 @@ impl Root {
             .map(|(i, t)| crate::palette_view::TabEntry {
                 tab_id: t.id,
                 index: i,
-                title: t.title.clone(),
+                title: listed
+                    .get(&t.id)
+                    .cloned()
+                    .unwrap_or_else(|| t.title.clone()),
                 protocol: self.tab_protocol(t, cx),
             })
             .collect();
@@ -16140,7 +16160,10 @@ impl Root {
         let Some(active) = self.ws.tabs.get(self.ws.active).map(|t| t.id) else {
             return;
         };
-        let seen = (active, self.ws.active, self.ws.tabs.len());
+        // The strip shows the main row only: a session's windows are not in it.
+        let rows = self.tmux_rows();
+        let main_active = rows.active_main.unwrap_or(0);
+        let seen = (active, main_active, rows.main.len());
         if self.tab_seen != seen {
             self.tab_seen = seen;
             self.tab_reveal = TAB_REVEAL_FRAMES;
@@ -16159,7 +16182,7 @@ impl Root {
         // The strip's children are the tabs, then the drop space: the previous frame matches the
         // current tabs when exactly n + 1 children were laid out.
         let fresh = h.bounds_for_item(n).is_some() && h.bounds_for_item(n + 1).is_none();
-        let Some(item) = h.bounds_for_item(self.ws.active).filter(|_| fresh) else {
+        let Some(item) = h.bounds_for_item(main_active).filter(|_| fresh) else {
             cx.notify();
             return;
         };
@@ -16458,6 +16481,8 @@ impl Root {
                     }),
                     zoomed: t.zoom_indicator().is_some(),
                     tmux: self.is_tmux_tab(t.id),
+                    session: None,
+                    slot: i,
                     activity: {
                         let mut max = crate::tab_activity::Activity::None;
                         t.for_each_pane(|id| {
@@ -16553,7 +16578,7 @@ impl Render for Root {
             t.set_palette(p);
             t.set_top(crate::ui::toast::toast_top(
                 keychain_waiting,
-                self.toolbar_height(),
+                self.toolbar_height() + self.tmux_row_height(),
             ));
         });
         self.settle_activity();
@@ -16564,7 +16589,7 @@ impl Render for Root {
             let fleet = self.fleet_summary(cx);
             self.widgets_panel.update(cx, |w, _| w.set_fleet(fleet));
         }
-        let specs = self.tab_specs(cx);
+        let (specs, main_active, tmux_second) = self.main_row_specs(cx);
         let this = cx.entity();
         self.reveal_active_tab(cx);
         let titlebar_layout =
@@ -16668,16 +16693,15 @@ impl Render for Root {
             .child(div().flex_1().min_w(px(0.0)).h_full().child(tab_strip(
                 "tabs",
                 &specs,
-                self.ws.active,
+                main_active,
                 false,
                 &p,
                 move |id, window, cx| {
                     t_sel.update(cx, |r, cx| {
-                        if let Some(i) = r.ws.tab_index_by_id(id) {
-                            r.select(i, window, cx);
-                            // A click on a tab that is partly hidden brings it fully into view.
-                            r.tab_reveal = TAB_REVEAL_FRAMES;
-                        }
+                        // A tmux session's entry shows the window it showed last.
+                        r.select_main_entry(id, window, cx);
+                        // A click on a tab that is partly hidden brings it fully into view.
+                        r.tab_reveal = TAB_REVEAL_FRAMES;
                     })
                 },
                 move |id, window, cx| {
@@ -17374,6 +17398,36 @@ impl Render for Root {
             }))
             .child(activity_capture)
             .child(tab_bar);
+        // The second row of a tmux session, right under the main row.
+        if let Some((row, strip)) = &tmux_second {
+            let (r_sel, r_close, r_new) = (this.clone(), this.clone(), this.clone());
+            let gateway_tab = row.gateway_tab;
+            root = root.child(crate::ui::tmux_rows::second_row_view(
+                row,
+                *strip,
+                &p,
+                move |id, window, cx| {
+                    r_sel.update(cx, |r, cx| {
+                        r.select_tmux_tab(id, window, cx);
+                        cx.notify();
+                    })
+                },
+                move |id, window, cx| {
+                    r_close.update(cx, |r, cx| {
+                        if let Some(i) = r.ws.tab_index_by_id(id) {
+                            r.request_close_tab(i, window, cx);
+                        }
+                    })
+                },
+                move |_window, cx| {
+                    r_new.update(cx, |r, cx| {
+                        if let Some(gw) = r.tmux_gateway_pane_of_tab(gateway_tab) {
+                            r.tmux_new_window(gw, cx);
+                        }
+                    })
+                },
+            ));
+        }
         if let Some(bar) = self.render_global_toolbar(&p, cx) {
             root = root.child(bar);
         }
@@ -17441,7 +17495,10 @@ impl Render for Root {
                 div()
                     .id("keychain-wait")
                     .absolute()
-                    .top(px(TAB_BAR_HEIGHT + self.toolbar_height() + 8.0))
+                    .top(px(TAB_BAR_HEIGHT
+                        + self.tmux_row_height()
+                        + self.toolbar_height()
+                        + 8.0))
                     .left_0()
                     .w_full()
                     .flex()
