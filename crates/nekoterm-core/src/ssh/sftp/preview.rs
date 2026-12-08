@@ -70,6 +70,8 @@ pub enum PreviewFetch {
         bytes: Vec<u8>,
         truncated: bool,
         total_size: Option<u64>,
+        /// Size the server's `fstat` reported (not enlarged by what was read), for change checks.
+        stat_size: Option<u64>,
         mtime: Option<u32>,
         is_symlink: bool,
     },
@@ -78,6 +80,7 @@ pub enum PreviewFetch {
         format: RasterImageFormat,
         bytes: Vec<u8>,
         total_size: u64,
+        stat_size: Option<u64>,
         mtime: Option<u32>,
         is_symlink: bool,
     },
@@ -267,6 +270,7 @@ async fn read_open_file(
             format,
             bytes: buf,
             total_size,
+            stat_size: fstat.size,
             mtime: fstat.mtime,
             is_symlink,
         });
@@ -297,6 +301,7 @@ async fn read_open_file(
         bytes: buf,
         truncated,
         total_size,
+        stat_size: fstat.size,
         mtime: fstat.mtime,
         is_symlink,
     })
@@ -503,6 +508,7 @@ mod tests {
                 bytes: data,
                 truncated: false,
                 total_size: Some(21),
+                stat_size: Some(21),
                 mtime: Some(1_700_000_000),
                 is_symlink: false,
             }
@@ -539,6 +545,7 @@ mod tests {
                 bytes: vec![b'x'; 128],
                 truncated: true,
                 total_size: Some(500),
+                stat_size: Some(500),
                 mtime: Some(1_700_000_000),
                 is_symlink: false,
             }
@@ -572,6 +579,7 @@ mod tests {
                 bytes: data.clone(),
                 truncated: false,
                 total_size: Some(data.len() as u64),
+                stat_size: Some(0),
                 mtime: Some(1_700_000_000),
                 is_symlink: false,
             }
@@ -608,6 +616,7 @@ mod tests {
                 format: RasterImageFormat::Png,
                 bytes: png,
                 total_size: 72,
+                stat_size: Some(72),
                 mtime: Some(1_700_000_000),
                 is_symlink: false,
             }
@@ -768,6 +777,7 @@ mod tests {
                 bytes: b"good".to_vec(),
                 truncated: false,
                 total_size: Some(4),
+                stat_size: Some(4),
                 mtime: Some(1_700_000_000),
                 is_symlink: true,
             }
