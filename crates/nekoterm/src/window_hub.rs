@@ -204,6 +204,11 @@ struct LiveWindow {
     bounds: Bounds<gpui::Pixels>,
     last_valid_bounds: Option<MainWindowBounds>,
     bounds_saved_on_close: bool,
+    /// The window opened at a stored place that did not fit its display (item 11): while it is
+    /// still at the fitted rectangle, both saves of its place (the session's and the app-wide
+    /// key) write the stored one. The one owner of that record; the first move or resize ends
+    /// it (`cache_live_main_bounds`, `unfit_for_save`).
+    fitted: Option<FittedRestore>,
 }
 
 /// App-global runtime state stored as a GPUI `Global`.
@@ -238,7 +243,9 @@ pub struct AppRuntime {
     pub non_interactive: bool,
     main_bounds: MainBoundsState,
     /// Set while the restored first window still has the rectangle fitted to a small display.
-    fitted_restore: Option<FittedRestore>,
+    /// Where the first window of the session to restore was (read before the first window
+    /// opens; taken by it).
+    startup_place: Option<MainWindowBounds>,
     main_bounds_commit_seq: Arc<std::sync::Mutex<u64>>,
     pub sync_auto: crate::sync_auto::AutoSyncGuard,
     sync_dialog_windows: HashMap<WindowId, usize>,
@@ -285,7 +292,7 @@ impl Default for AppRuntime {
             startup_custom_titlebar: true,
             non_interactive: false,
             main_bounds: MainBoundsState::default(),
-            fitted_restore: None,
+            startup_place: None,
             main_bounds_commit_seq: Arc::new(std::sync::Mutex::new(0)),
             sync_auto: crate::sync_auto::AutoSyncGuard::default(),
             sync_dialog_windows: HashMap::new(),
@@ -330,6 +337,7 @@ pub fn ensure_runtime(cx: &mut App) {
 pub fn init_with_startup(
     custom_titlebar: bool,
     startup_main_bounds: Option<MainWindowBounds>,
+    startup_place: Option<MainWindowBounds>,
     non_interactive: bool,
     cx: &mut App,
 ) {
@@ -338,6 +346,7 @@ pub fn init_with_startup(
         rt.startup_custom_titlebar = custom_titlebar;
         rt.non_interactive = non_interactive;
         rt.main_bounds.seed_startup_peek(startup_main_bounds);
+        rt.startup_place = startup_place;
     });
     watch_keychain(cx);
     start_store_open(cx);
@@ -353,7 +362,7 @@ pub fn is_non_interactive(cx: &App) -> bool {
 /// Initialize the app runtime from `main`, recording the startup title bar preference and
 /// starting keychain watch and store open.
 pub fn init_with_titlebar(custom_titlebar: bool, cx: &mut App) {
-    init_with_startup(custom_titlebar, None, false, cx);
+    init_with_startup(custom_titlebar, None, None, false, cx);
 }
 
 #[allow(dead_code)]
@@ -589,6 +598,7 @@ pub fn register_window(window: &Window, root: WeakEntity<Root>, cx: &mut App) {
                 bounds,
                 last_valid_bounds: None,
                 bounds_saved_on_close: false,
+                fitted: None,
             },
         );
     });
@@ -681,7 +691,7 @@ pub fn prune_closed_windows(cx: &mut App) {
                 removed.last_valid_bounds,
                 rt.main_bounds.value,
             ) {
-                lost_bounds = Some(b);
+                lost_bounds = Some(FittedRestore::to_save(removed.fitted, b).0);
             }
         }
         let sync_resumed = sync_resumed && rt.manual_apply_in_flight == 0;
@@ -758,16 +768,12 @@ pub fn open_new_window(initial: Vec<Initial>, cx: &mut App) -> Option<WindowHand
         let s = d.bounds().size;
         (f32::from(s.width), f32::from(s.height))
     });
-    let (window_bounds, display_id) = if let Some(active) = active_window_handle(cx) {
-        let mut bounds = Bounds::centered(None, first_window_size(screen), cx);
-        let mut display_id = None;
-        if let Ok(b) = active.update(cx, |_, window, _| window.bounds()) {
-            (bounds, display_id) = cascaded_bounds(b, cx);
-        }
-        (WindowBounds::Windowed(bounds), display_id)
-    } else {
-        opening_main_window_bounds(screen, cx)
+    // A window of a restored session opens at its own place (J1); see `opening_bounds`.
+    let restored_place = match initial.as_slice() {
+        [Initial::RestoredWindow(w)] => w.place(),
+        _ => None,
     };
+    let (window_bounds, display_id, fitted) = opening_bounds(restored_place, screen, cx);
     let custom_titlebar = effective_custom_titlebar(cx);
     let os = crate::ui::titlebar::TitlebarOs::current();
     let opened = cx.open_window(
@@ -783,6 +789,13 @@ pub fn open_new_window(initial: Vec<Initial>, cx: &mut App) -> Option<WindowHand
     );
     match opened {
         Ok(h) => {
+            if fitted.is_some() {
+                cx.update_global::<AppRuntime, _>(|rt, _| {
+                    if let Some(w) = rt.windows.get_mut(&h.window_id()) {
+                        w.fitted = fitted;
+                    }
+                });
+            }
             let _ = h.update(cx, |_, window, _| window.activate_window());
             Some(h)
         }
@@ -818,27 +831,67 @@ fn cascaded_bounds(
     )
 }
 
+/// Where a window opens, for every window: a restored window at its own `place` (J1), fitted to
+/// the display that hosts it (`main_bounds::resolve_opening_bounds`, as every restored window);
+/// a place on no connected display, or none, opens as a new window does: cascaded from the
+/// window used last, or the first window where `opening_main_window_bounds` says. Also the
+/// fitting record, kept by the window (`LiveWindow::fitted`).
+fn opening_bounds(
+    place: Option<MainWindowBounds>,
+    screen: Option<(f32, f32)>,
+    cx: &mut App,
+) -> (WindowBounds, Option<gpui::DisplayId>, Option<FittedRestore>) {
+    if let Some(r) = place.and_then(|p| fitted_opening(p, cx)) {
+        return r;
+    }
+    if let Some(active) = active_window_handle(cx) {
+        let mut bounds = Bounds::centered(None, first_window_size(screen), cx);
+        let mut display_id = None;
+        if let Ok(b) = active.update(cx, |_, window, _| window.bounds()) {
+            (bounds, display_id) = cascaded_bounds(b, cx);
+        }
+        return (WindowBounds::Windowed(bounds), display_id, None);
+    }
+    opening_main_window_bounds(screen, cx)
+}
+
+/// `place` fitted to the display that hosts it, with the display's id and the fitting record;
+/// None when it meets no display.
+fn fitted_opening(
+    place: MainWindowBounds,
+    cx: &App,
+) -> Option<(WindowBounds, Option<gpui::DisplayId>, Option<FittedRestore>)> {
+    let displays = cx.displays();
+    let o = crate::main_bounds::resolve_opening_bounds(Some(place), &display_rects(cx))?;
+    Some((
+        o.bounds.to_gpui(),
+        o.display.and_then(|i| displays.get(i).map(|d| d.id())),
+        FittedRestore::of(&o),
+    ))
+}
+
+/// The first window's bounds: where the first window of the session being restored was
+/// (`AppRuntime::startup_place`, J1), else the app-wide `ui.main_window_bounds`, which means
+/// only "where a brand-new first window opens"; each fitted to a display, and the next one
+/// tried when it meets none; else centered.
 fn opening_main_window_bounds(
     screen: Option<(f32, f32)>,
     cx: &mut App,
-) -> (WindowBounds, Option<gpui::DisplayId>) {
-    let stored = cx
-        .try_global::<AppRuntime>()
-        .and_then(|rt| rt.main_bounds.value);
-    let displays = cx.displays();
-    let rects = display_rects(cx);
-    if let Some(restored) = crate::main_bounds::resolve_opening_bounds(stored, &rects) {
-        let display_id = restored
-            .display
-            .and_then(|idx| displays.get(idx).map(|d| d.id()));
-        let fitted = FittedRestore::of(&restored);
-        if cx.try_global::<AppRuntime>().is_some() {
-            cx.update_global::<AppRuntime, _>(|rt, _| rt.fitted_restore = fitted);
-        }
-        return (restored.bounds.to_gpui(), display_id);
+) -> (WindowBounds, Option<gpui::DisplayId>, Option<FittedRestore>) {
+    let (session, stored) = if cx.try_global::<AppRuntime>().is_some() {
+        cx.update_global::<AppRuntime, _>(|rt, _| (rt.startup_place.take(), rt.main_bounds.value))
+    } else {
+        (None, None)
+    };
+    if let Some(r) = session
+        .and_then(|p| fitted_opening(p, cx))
+        .or_else(|| stored.and_then(|p| fitted_opening(p, cx)))
+    {
+        return r;
     }
     (
         WindowBounds::Windowed(Bounds::centered(None, first_window_size(screen), cx)),
+        None,
         None,
     )
 }
@@ -873,16 +926,17 @@ pub(crate) fn cache_live_main_bounds(id: WindowId, bounds: MainWindowBounds, cx:
     cx.update_global::<AppRuntime, _>(|rt, _| {
         if let Some(w) = rt.windows.get_mut(&id) {
             w.last_valid_bounds = Some(bounds);
+            w.fitted = FittedRestore::after_capture(w.fitted, bounds);
         }
     });
 }
 
 /// Record a settled, debounced terminal window bounds change and schedule the single-writer pump.
-pub(crate) fn save_main_bounds_debounced(bounds: MainWindowBounds, cx: &mut App) {
+pub(crate) fn save_main_bounds_debounced(id: WindowId, bounds: MainWindowBounds, cx: &mut App) {
     if !can_persist_main_bounds(cx) || cx.try_global::<AppRuntime>().is_none() {
         return;
     }
-    let bounds = unfit_for_save(bounds, cx);
+    let bounds = unfit_for_save(id, bounds, cx);
     let changed = cx.update_global::<AppRuntime, _>(|rt, _| rt.main_bounds.record_change(bounds));
     if changed {
         pump_main_bounds(cx);
@@ -923,6 +977,7 @@ pub(crate) fn save_window_main_bounds_now(window: &Window, settled: bool, cx: &m
         });
     }
     if should_persist && let Some(bounds) = candidate {
+        let bounds = unfit_for_save(id, bounds, cx);
         save_main_bounds_now_sync(bounds, cx);
     }
 }
@@ -973,27 +1028,29 @@ pub fn save_all_main_bounds_now(cx: &mut App) {
         }),
     };
     if let Some(bounds) = candidate {
+        let bounds = unfit_for_save(id, bounds, cx);
         save_main_bounds_now_sync(bounds, cx);
     }
 }
 
-/// What to write for `captured`: the stored rectangle while a window restored on a smaller display
-/// still has the fitted one (`FittedRestore`); the record is dropped once the window changes.
-fn unfit_for_save(captured: MainWindowBounds, cx: &mut App) -> MainWindowBounds {
+/// What to write for window `id` at `captured`: the stored rectangle while the window opened at
+/// a stored place that did not fit its display still has the fitted one (`LiveWindow::fitted`,
+/// the record the session save uses too); the record is dropped once the window changes.
+fn unfit_for_save(id: WindowId, captured: MainWindowBounds, cx: &mut App) -> MainWindowBounds {
     cx.update_global::<AppRuntime, _>(|rt, _| {
-        let (save, keep) = FittedRestore::to_save(rt.fitted_restore, captured);
-        if !keep {
-            rt.fitted_restore = None;
-        }
-        save
+        let Some(w) = rt.windows.get_mut(&id) else {
+            return captured;
+        };
+        w.fitted = FittedRestore::after_capture(w.fitted, captured);
+        FittedRestore::to_save(w.fitted, captured).0
     })
 }
 
+/// Write `bounds` (already unfitted by the caller: `unfit_for_save`) as the app-wide key now.
 fn save_main_bounds_now_sync(bounds: MainWindowBounds, cx: &mut App) {
     if !can_persist_main_bounds(cx) || cx.try_global::<AppRuntime>().is_none() {
         return;
     }
-    let bounds = unfit_for_save(bounds, cx);
     let Some(svc) = app::services(cx) else {
         return;
     };
@@ -1088,6 +1145,260 @@ fn pump_main_bounds(cx: &mut App) {
         });
     })
     .detach();
+}
+
+// ---------------------------------------------------------------- the panel (app-wide)
+
+/// The panel layout and what the panel remembers with it: one value for the whole app
+/// ([`crate::left_panel::AppPanel`], the owner's decision 1), kept here with its one writer.
+/// `commit_seq` orders the writes (the quit's write is never overwritten by an older one still
+/// in flight).
+#[derive(Default)]
+struct PanelGlobal {
+    hub: crate::left_panel::PanelHub,
+    commit_seq: Arc<std::sync::Mutex<u64>>,
+}
+
+impl Global for PanelGlobal {}
+
+fn with_panel<R>(cx: &mut App, f: impl FnOnce(&mut PanelGlobal) -> R) -> R {
+    if cx.try_global::<PanelGlobal>().is_none() {
+        cx.set_global(PanelGlobal::default());
+    }
+    cx.update_global::<PanelGlobal, _>(|g, _| f(g))
+}
+
+/// The app's panel value and its version (None before the settings were read).
+pub(crate) fn panel(cx: &App) -> Option<(crate::left_panel::AppPanel, u64)> {
+    cx.try_global::<PanelGlobal>().and_then(|g| g.hub.value())
+}
+
+/// A terminal window read the settings (`read_gen`: the generation the read started at; None:
+/// the settings the app holds, as a new window reads them): the layout and memory in them are
+/// taken when the hub takes the read ([`crate::left_panel::PanelHub::on_read`]); every window
+/// then follows the value. A write that waits (one that failed before) is tried again.
+pub(crate) fn panel_on_read(
+    stored: crate::left_panel::Docking,
+    memory: Option<crate::left_panel::PanelMemory>,
+    read_gen: Option<u64>,
+    cx: &mut App,
+) {
+    let changed = with_panel(cx, |g| g.hub.on_read(stored, memory, read_gen));
+    if changed {
+        panel_follow_later(cx);
+    }
+    pump_panel(cx);
+}
+
+/// A terminal window changed its copy of the panel from `before` to `after`, and asks for the
+/// sides' widths in `widths` to be saved with it: the change is applied to the app's value part
+/// by part (never the window's whole copy), which is saved; every other window follows it
+/// (deferred: this runs inside a window's update). Refused before the first read (a window does
+/// not send one then: `Root::panel_or_later`).
+pub(crate) fn panel_change(
+    before: crate::left_panel::AppPanel,
+    after: crate::left_panel::AppPanel,
+    widths: [Option<f32>; 2],
+    cx: &mut App,
+) -> bool {
+    let changed = with_panel(cx, |g| g.hub.change(before, after, widths));
+    if changed {
+        panel_follow_later(cx);
+    }
+    pump_panel(cx);
+    changed
+}
+
+/// An operation on the app's panel value (`f` applied to what it holds, never a window's copy):
+/// saved, and every window follows.
+pub(crate) fn panel_update(
+    f: impl FnOnce(crate::left_panel::AppPanel) -> crate::left_panel::AppPanel,
+    cx: &mut App,
+) {
+    let Some((cur, _)) = panel(cx) else {
+        return;
+    };
+    panel_change(cur, f(cur), [None, None], cx);
+}
+
+/// Write the panel value again although it did not change (a layout read in an old form).
+pub(crate) fn panel_write_again(cx: &mut App) {
+    with_panel(cx, |g| g.hub.write_again());
+    pump_panel(cx);
+}
+
+/// Every terminal window whose copy is of another version follows the app's value.
+fn panel_follow_later(cx: &mut App) {
+    crate::view_window::later(
+        |cx| {
+            if is_quitting(cx) {
+                return;
+            }
+            for (_, h, root) in live_roots(cx) {
+                let _ = h.update(cx, |_, window, cx| {
+                    if let Some(r) = root.upgrade() {
+                        r.update(cx, |r, cx| r.panel_follow(window, cx));
+                    }
+                });
+            }
+        },
+        cx,
+    );
+}
+
+/// Ask for a settings reload after a write of ours landed: its generation, the first one whose
+/// read carries the write (a read asked for after the write cannot predate it). Without the
+/// runtime (tests of one view), the next generation.
+pub(crate) fn reload_after_write(cx: &mut App) -> u64 {
+    if cx.try_global::<AppRuntime>().is_some()
+        && app::services(cx).is_some()
+        && let Some(g) = reload_all(false, None, cx)
+    {
+        return g;
+    }
+    current_read_gen(cx) + 1
+}
+
+/// The panel the settings `st` hold (the views in windows: `floats`), read as the hub reads it
+/// over `disk` (a memory that is not there or does not read is derived as at a load).
+fn held_panel(
+    st: &nekoterm_store::settings::AppSettings,
+    disk: crate::left_panel::AppPanel,
+    floats: crate::left_panel::Floats,
+) -> crate::left_panel::AppPanel {
+    use crate::left_panel::{Docking, PanelMemory, keys};
+    let s = |k: &str| st.extra.get(k).and_then(|v| v.as_str()).map(str::to_string);
+    let f = |k: &str| st.extra.get(k).and_then(|v| v.as_f64());
+    let stored = Docking::from_settings_using(s, f, |_| floats);
+    let memory = s(keys::MEMORY)
+        .as_deref()
+        .and_then(|w| PanelMemory::parse(w, stored.sides));
+    disk.read(stored, memory)
+}
+
+/// Do panel write `w` in one settings update, if no newer write was committed (`commit_seq`):
+/// what the settings hold is read in the update and only the parts `w` changes are applied to
+/// it ([`crate::left_panel::PanelWrite::onto`]: a part an import changed meanwhile stays). Then
+/// every panel key (the views in windows left out of the sides, as their own list says), the
+/// memory, the retired keys' removal and the widths are written.
+fn write_panel(
+    svc: &Services,
+    commit_seq: &std::sync::Mutex<u64>,
+    w: crate::left_panel::PanelWrite,
+    floats: crate::left_panel::Floats,
+) -> Result<(), String> {
+    use crate::left_panel::keys;
+    let width_keys = [app::ui_keys::SIDEBAR_WIDTH, keys::RIGHT_WIDTH];
+    crate::main_bounds::commit_if_newer(commit_seq, w.seq, || {
+        svc.store()
+            .update_settings(|st| {
+                let next = w.onto(held_panel(st, w.disk, floats));
+                let mut kept = next.layout;
+                kept.floats = floats;
+                for (k, v) in kept.to_settings() {
+                    match v {
+                        Some(v) => {
+                            st.extra.insert(k.to_string(), v);
+                        }
+                        None => {
+                            st.extra.remove(k);
+                        }
+                    }
+                }
+                let memory = next.memory.to_setting(floats.strip(next.layout.sides));
+                st.extra.insert(keys::MEMORY.to_string(), memory.into());
+                for k in crate::left_panel::keys_retired() {
+                    st.extra.remove(k);
+                }
+                for (k, w) in width_keys.into_iter().zip(w.widths) {
+                    if let Some(w) = w {
+                        st.extra.insert(k.to_string(), serde_json::json!(w));
+                    }
+                }
+            })
+            .map(|_| ())
+    })
+    .map(|_| ())
+    .map_err(|e| app::describe_store_error(&e))
+}
+
+/// The panel's one writer: one write at a time, of the latest value. A write that fails asks for
+/// one retry ([`crate::left_panel::PanelWriteDone::retry_in`]: 2 s, then 30 s once the user was
+/// told, at `PANEL_WRITE_TRIES` failures in a row); changes made until it is due wait with the
+/// rest and start no write. Nothing starts once the app quits (`flush_panel_now` writes then).
+fn pump_panel(cx: &mut App) {
+    if is_quitting(cx) {
+        return;
+    }
+    let Some(svc) = app::services(cx) else {
+        return;
+    };
+    let Some((w, commit_seq)) =
+        with_panel(cx, |g| Some((g.hub.start_write()?, g.commit_seq.clone())))
+    else {
+        return;
+    };
+    let floats = crate::view_window::floats(cx);
+    let write = cx
+        .background_executor()
+        .spawn(async move { write_panel(&svc, &commit_seq, w, floats) });
+    cx.spawn(async move |cx| {
+        let res = write.await;
+        let _ = cx.update(|cx| {
+            let fresh = if res.is_ok() {
+                reload_after_write(cx)
+            } else {
+                0
+            };
+            let done = with_panel(cx, |g| g.hub.write_done(&w, res.is_ok(), fresh));
+            if let Err(why) = &res {
+                eprintln!("nekoterm: could not save the panel layout: {why}");
+                if done.tell {
+                    toast_active(
+                        ToastLevel::Warning,
+                        format!(
+                            "The panel layout could not be saved: {why} It is tried again, and kept until it is saved."
+                        ),
+                        cx,
+                    );
+                }
+            }
+            if let Some(wait) = done.retry_in {
+                cx.spawn(async move |cx| {
+                    cx.background_executor().timer(wait).await;
+                    let _ = cx.update(|cx| {
+                        with_panel(cx, |g| g.hub.retry_due());
+                        pump_panel(cx);
+                    });
+                })
+                .detach();
+            } else {
+                pump_panel(cx);
+            }
+        });
+    })
+    .detach();
+}
+
+/// At quit: write the panel value now if anything waits or is in flight (numbered after every
+/// write started, so an older one still in flight cannot land over it). This write runs on the
+/// UI thread, the one exception to "nothing blocks the UI thread on SQLite" with the main
+/// window's bounds (`save_all_main_bounds_now`): the app is quitting and must not exit first.
+fn flush_panel_now(cx: &mut App) {
+    let Some(svc) = app::services(cx) else {
+        return;
+    };
+    let Some((w, commit_seq)) =
+        with_panel(cx, |g| Some((g.hub.take_for_quit()?, g.commit_seq.clone())))
+    else {
+        return;
+    };
+    let floats = crate::view_window::floats(cx);
+    let ok = write_panel(&svc, &commit_seq, w, floats);
+    if let Err(why) = &ok {
+        eprintln!("nekoterm: could not save the panel layout at quit: {why}");
+    }
+    with_panel(cx, |g| g.hub.write_done(&w, ok.is_ok(), 0));
 }
 
 /// Deliver a single-instance / deep-link handoff: opens a new window when `req.new_window` is set,
@@ -2011,7 +2322,7 @@ pub fn session_save_action(final_write: bool, cx: &App) -> crate::session_restor
     }
     let mut any_ready = false;
     let mut windows = Vec::new();
-    for (_, _, root) in live_windows(cx) {
+    for (id, _, root) in live_windows(cx) {
         let Some(root) = root.upgrade() else {
             continue;
         };
@@ -2020,13 +2331,26 @@ pub fn session_save_action(final_write: bool, cx: &App) -> crate::session_restor
             continue;
         }
         any_ready = true;
-        windows.extend(root.session_window(cx));
+        // Each window's own place goes with its tabs (J1).
+        windows.extend(root.session_window(cx).map(|mut w| {
+            w.bounds = session_place(rt, id).map(MainWindowBounds::to_text);
+            w
+        }));
     }
     plan_save(
         StartupRestoreMode::from_settings(&rt.settings) == StartupRestoreMode::LastSession,
         any_ready.then_some(windows),
         final_write,
     )
+}
+
+/// Where window `id` is, as its session snapshot keeps it: its last settled place (cached on
+/// every move and resize), or, while it is still at a rectangle fitted to a smaller display, the
+/// place it was restored to (`FittedRestore`).
+fn session_place(rt: &AppRuntime, id: WindowId) -> Option<MainWindowBounds> {
+    let w = rt.windows.get(&id)?;
+    let b = w.last_valid_bounds?;
+    Some(FittedRestore::to_save(w.fitted, b).0)
 }
 
 /// Write `session-restore.json` right away with every open window (app quit).
@@ -2093,6 +2417,16 @@ pub fn quit_now_all(install: bool, cx: &mut App) {
     // write yet, and a background write could be cut off by the exit).
     crate::view_window::save_all_bounds_now(cx);
     save_all_main_bounds_now(cx);
+    // Changes not on disk yet (a write that failed or is still on its way): the panel's and
+    // each window's open folders.
+    flush_panel_now(cx);
+    for (_, handle, _) in live_windows(cx) {
+        let _ = handle.update(cx, |view, _, cx| {
+            if let Ok(root) = view.downcast::<Root>() {
+                root.update(cx, |r, cx| r.flush_folders_now(cx));
+            }
+        });
+    }
     for (_, handle, _) in live_windows(cx) {
         let _ = handle.update(cx, |view, _, cx| {
             if let Ok(root) = view.downcast::<Root>() {
@@ -4398,6 +4732,65 @@ mod tests {
 
     use super::*;
 
+    /// Second review of item 14, finding 2: a panel write applies only its own change to what
+    /// the store holds. An import changed the right side after the hub's last read; the write of
+    /// a divider keeps it (it used to write the hub's whole value over it).
+    #[test]
+    fn a_panel_write_keeps_what_an_import_changed_meanwhile() {
+        use crate::left_panel::{AppPanel, Docking, Floats, PanelMode, PanelWrite, Sides, View};
+        let store = nekoterm_store::Store::open_in_memory().expect("store");
+        let svc = Services::new(store.clone());
+        let disk = AppPanel::new(
+            Docking {
+                sides: Sides {
+                    left: Some(PanelMode::BOOKMARKS),
+                    right: None,
+                    bottom: None,
+                },
+                ..Docking::default()
+            },
+            Default::default(),
+        );
+        let put = |d: Docking| {
+            store
+                .update_settings(|st| {
+                    for (k, v) in d.to_settings() {
+                        match v {
+                            Some(v) => {
+                                st.extra.insert(k.to_string(), v);
+                            }
+                            None => {
+                                st.extra.remove(k);
+                            }
+                        }
+                    }
+                })
+                .expect("stored");
+        };
+        // The import: the right side shows History.
+        let mut imported = disk.layout;
+        imported.sides.right = Some(PanelMode::alone(View::Transfers));
+        put(imported);
+        let mut value = disk;
+        value.layout.split = 0.42;
+        let w = PanelWrite {
+            seq: 1,
+            value,
+            disk,
+            widths: [None, None],
+            again: false,
+        };
+        let commit = std::sync::Mutex::new(0);
+        write_panel(&svc, &commit, w, Floats::NONE).expect("written");
+        let st = store.settings().expect("settings");
+        let back = held_panel(&st, disk, Floats::NONE);
+        assert_eq!(back.layout.sides, imported.sides, "the import stays");
+        assert!(
+            (back.layout.split - 0.42).abs() < 1e-6,
+            "the write's change"
+        );
+    }
+
     #[test]
     fn registry_tracks_order_numbers_active_fallback_and_other_windows() {
         let mut reg = RegistryModel::default();
@@ -4604,6 +4997,137 @@ mod gpui_tests {
             .expect("open window");
         cx.run_until_parked();
         h
+    }
+
+    /// Review findings 2 and 6 of item 14. A restored window whose place meets no display opens
+    /// as a new window does, on a display, never at the raw place. A restored window that sits
+    /// at the rectangle fitted to a smaller display saves its stored place in both saves (the
+    /// session's and the app-wide key) until it is moved or resized; once moved, the record is
+    /// gone, also when it is sized back to the fitted rectangle.
+    #[gpui::test]
+    fn a_restored_window_is_on_a_display_and_its_fitted_record_has_one_owner(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::session_restore::SessionWindow;
+        setup_runtime(cx);
+        let open_at = |bounds: &str, cx: &mut TestAppContext| {
+            let w = SessionWindow {
+                active: 0,
+                tabs: Vec::new(),
+                bounds: Some(bounds.into()),
+            };
+            let h = cx
+                .update(|app| open_new_window(vec![Initial::RestoredWindow(Box::new(w))], app))
+                .expect("open window");
+            cx.run_until_parked();
+            h
+        };
+        let display = cx.update(|app| {
+            crate::view_window::rect_of(app.primary_display().expect("a display").bounds())
+        });
+        let drawn_of = |h: WindowHandle<Root>, cx: &mut TestAppContext| {
+            h.update(cx, |_, window, _| {
+                crate::view_window::rect_of(window.bounds())
+            })
+            .expect("window")
+        };
+        let first = open_at("40,30,700,500", cx);
+        let _ = first;
+        // On no display.
+        let lost = open_at("100000,100000,700,500", cx);
+        let d = drawn_of(lost, cx);
+        assert!(
+            d.x >= display.x && d.x < display.x + display.w && d.y >= display.y,
+            "{d:?} is on the display {display:?}"
+        );
+        // Too big: fitted. An extra window, active at quit: the app-wide key gets the stored
+        // place, not the fitted rectangle.
+        let big = format!("0,0,{},{}", display.w + 500.0, display.h + 400.0);
+        let h = open_at(&big, cx);
+        let fitted = drawn_of(h, cx);
+        let _ = h.update(cx, |_, window, cx| {
+            save_window_main_bounds_now(window, true, cx)
+        });
+        cx.update(|app| {
+            let rt = app.global::<AppRuntime>();
+            let v = rt.main_bounds.value.expect("saved");
+            assert_eq!(v.to_text(), big, "the app-wide key keeps the stored place");
+        });
+        // Moved, then sized back to the fitted rectangle: the record is gone in both saves.
+        let id = h.window_id();
+        cx.update(|app| {
+            let moved = crate::view_window::Rect {
+                x: fitted.x + 10.0,
+                ..fitted
+            };
+            cache_live_main_bounds(
+                id,
+                crate::main_bounds::MainWindowBounds::new(moved, false).unwrap(),
+                app,
+            );
+            let back = crate::main_bounds::MainWindowBounds::new(fitted, false).unwrap();
+            cache_live_main_bounds(id, back, app);
+            let rt = app.global::<AppRuntime>();
+            assert_eq!(
+                session_place(rt, id),
+                Some(back),
+                "the session keeps where it is"
+            );
+        });
+    }
+
+    /// J1: a window of a restored session opens at its own place, fitted to the display as
+    /// every restored window is (`resolve_opening_bounds`), and its session snapshot keeps that
+    /// place (the stored one while it still has the fitted rectangle).
+    #[gpui::test]
+    fn a_restored_window_opens_at_its_own_place_and_keeps_it(cx: &mut TestAppContext) {
+        use crate::session_restore::SessionWindow;
+        setup_runtime(cx);
+        let open_at = |bounds: &str, cx: &mut TestAppContext| {
+            let w = SessionWindow {
+                active: 0,
+                tabs: Vec::new(),
+                bounds: Some(bounds.into()),
+            };
+            let h = cx
+                .update(|app| open_new_window(vec![Initial::RestoredWindow(Box::new(w))], app))
+                .expect("open window");
+            cx.run_until_parked();
+            h
+        };
+        let display = cx.update(|app| {
+            crate::view_window::rect_of(app.primary_display().expect("a display").bounds())
+        });
+        let place = crate::main_bounds::MainWindowBounds::parse("40,30,700,500").unwrap();
+        let fits = crate::main_bounds::resolve_opening_bounds(Some(place), &[display])
+            .expect("fits")
+            .bounds
+            .rect;
+        let h = open_at("40,30,700,500", cx);
+        let drawn = h
+            .update(cx, |_, window, _| {
+                crate::view_window::rect_of(window.bounds())
+            })
+            .expect("window");
+        assert_eq!((drawn.x, drawn.y), (fits.x, fits.y));
+        assert_eq!((drawn.w, drawn.h), (fits.w, fits.h));
+        // Too big for the display: fitted, and its session place stays the stored one.
+        let big = format!("0,0,{},{}", display.w + 500.0, display.h + 400.0);
+        let h = open_at(&big, cx);
+        let drawn = h
+            .update(cx, |_, window, _| {
+                crate::view_window::rect_of(window.bounds())
+            })
+            .expect("window");
+        assert!(drawn.w <= display.w && drawn.h <= display.h, "{drawn:?}");
+        let id = h.window_id();
+        cx.update(|app| {
+            let captured = crate::main_bounds::MainWindowBounds::new(drawn, false).unwrap();
+            cache_live_main_bounds(id, captured, app);
+            let rt = app.global::<AppRuntime>();
+            let kept = session_place(rt, id).expect("a place");
+            assert_eq!(kept.to_text(), big);
+        });
     }
 
     #[gpui::test]

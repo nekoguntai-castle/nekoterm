@@ -590,6 +590,39 @@ pub fn recents_for<E>(
     Ok((fetch_quick(n)?, fetch_bookmarks(recent::LIMIT)?, true))
 }
 
+/// Write folder changes onto the set the settings hold, in one settings update.
+/// Write folder changes `ops` (write `batch`) onto the set the settings hold, in one update, if
+/// no later write of this window was committed (`commit`: the quit's write is never overwritten
+/// by an older one still in flight).
+fn write_folder_ops(
+    svc: &crate::app::Services,
+    commit: &std::sync::Mutex<u64>,
+    batch: u64,
+    ops: &[(String, bool)],
+) -> Result<(), String> {
+    crate::main_bounds::commit_if_newer(commit, batch, || {
+        svc.store()
+            .update_settings(|st| {
+                let now = extra_strings(st, ui_keys::EXPANDED_GROUPS);
+                let next = crate::folder_open::apply_ops(now, ops);
+                st.extra.insert(
+                    ui_keys::EXPANDED_GROUPS.to_string(),
+                    serde_json::json!(next),
+                );
+            })
+            .map(|_| ())
+    })
+    .map(|_| ())
+    .map_err(|e| describe_store_error(&e))
+}
+
+/// The open folders the settings hold (None: the key is absent, none open).
+fn stored_folders(s: &nekoterm_store::settings::AppSettings) -> Option<Vec<String>> {
+    s.extra
+        .contains_key(ui_keys::EXPANDED_GROUPS)
+        .then(|| extra_strings(s, ui_keys::EXPANDED_GROUPS))
+}
+
 pub fn filter_set(ids: &[String]) -> HashSet<String> {
     ids.iter().cloned().collect()
 }
@@ -941,8 +974,16 @@ pub struct Sidebar {
     /// Counts the trees applied, so what is worked out from the tree can tell it changed.
     tree_gen: u64,
     load_gen: u64,
-    /// The folders' expansion: the user's own (saved) and the search's forced view of it.
+    /// The folders' expansion as shown: the user's own (`Expansion::user`, always set from
+    /// `folders.shown()`, never changed on its own) and the search's forced view of it.
     expansion: Expansion,
+    /// Which folders are open, app-wide, and this window's changes on top: the one owner of the
+    /// open set (`folder_open::FolderOpen`: written as per-folder changes, never the whole set).
+    folders: crate::folder_open::FolderOpen,
+    /// Numbers the writes of folder changes.
+    folders_batch: u64,
+    /// The last folder write committed (`write_folder_ops`).
+    folders_commit: Arc<std::sync::Mutex<u64>>,
     expanded_initialised: bool,
     expanded_save_gen: u64,
     query: String,
@@ -1044,6 +1085,9 @@ impl Sidebar {
             tree_gen: 0,
             load_gen: 0,
             expansion: Expansion::default(),
+            folders: Default::default(),
+            folders_batch: 0,
+            folders_commit: Default::default(),
             expanded_initialised: false,
             expanded_save_gen: 0,
             query: String::new(),
@@ -1177,13 +1221,8 @@ impl Sidebar {
                         if !this.expanded_initialised {
                             this.expanded_initialised = true;
                             let s = settings(cx);
-                            if s.extra.contains_key(ui_keys::EXPANDED_GROUPS) {
-                                this.expansion.set_user(
-                                    extra_strings(&s, ui_keys::EXPANDED_GROUPS)
-                                        .into_iter()
-                                        .collect(),
-                                );
-                            }
+                            this.folders.on_read(stored_folders(&s), None);
+                            this.expansion.set_user(this.folders.shown());
                         }
                         this.tree_gen += 1;
                         this.loaded = Some(Loaded {
@@ -1378,6 +1417,40 @@ impl Sidebar {
         );
     }
 
+    /// The user opens or closes folder `key` here, as shown. When that changes the user's own
+    /// expansion, it is a change of that folder (`folder_open::FolderOpen`), written by
+    /// `save_expanded_later` onto what the settings hold; closing a folder only a search opened
+    /// changes nothing saved (`Expansion::set` false) and sends nothing, so it can never close
+    /// the folder on disk that another window opened. True when there is a change to write.
+    fn set_folder_open(&mut self, key: &str, open: bool) -> bool {
+        let changed = self.expansion.set(key, open);
+        if changed {
+            self.folders.set(key, open);
+        }
+        self.expansion.set_user(self.folders.shown());
+        changed
+    }
+
+    /// The settings were read again (`read_gen`: the generation the read started at): the open
+    /// folders follow what they hold (another window's changes), with this window's changes the
+    /// read does not carry yet kept on top.
+    pub fn on_settings(
+        &mut self,
+        s: &nekoterm_store::settings::AppSettings,
+        read_gen: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.expanded_initialised {
+            return;
+        }
+        if self.folders.on_read(stored_folders(s), read_gen) {
+            self.expansion.set_user(self.folders.shown());
+            self.rebuild(cx);
+        }
+    }
+
+    /// Write this window's folder changes (never its whole set: each change is applied to the
+    /// set the settings hold in the same update, so other windows' changes stay).
     fn save_expanded_later(&mut self, cx: &mut Context<Self>) {
         self.expanded_save_gen += 1;
         let g = self.expanded_save_gen;
@@ -1387,19 +1460,71 @@ impl Sidebar {
                 if g != this.expanded_save_gen {
                     return;
                 }
-                let mut keys: Vec<String> = this.expansion.user().iter().cloned().collect();
-                keys.sort();
+                this.folders_batch += 1;
+                let batch = this.folders_batch;
+                let ops = this.folders.take_batch(batch);
+                if ops.is_empty() {
+                    return;
+                }
+                let commit = this.folders_commit.clone();
                 with_store(
                     cx,
-                    move |svc| {
-                        svc.store()
-                            .set_setting_raw(ui_keys::EXPANDED_GROUPS, serde_json::json!(keys))
+                    move |svc| write_folder_ops(svc, &commit, batch, &ops),
+                    move |this: &mut Sidebar, r, cx| {
+                        let res = r.unwrap_or_else(|| Err("no store".to_string()));
+                        // The first read that carries the write: the one asked for now.
+                        let fresh = if res.is_ok() {
+                            crate::window_hub::reload_after_write(cx)
+                        } else {
+                            0
+                        };
+                        let ok_now = res.is_ok();
+                        let failures = this.folders.landed(batch, ok_now, fresh);
+                        if let Err(why) = res {
+                            eprintln!("nekoterm: could not save the open folders: {why}");
+                            if failures == crate::folder_open::WRITE_TRIES {
+                                this.toast(
+                                    cx,
+                                    ToastLevel::Warning,
+                                    format!(
+                                        "Which folders are open could not be saved: {why} It is tried again."
+                                    ),
+                                );
+                            }
+                        }
+                        // Changes made while it was in flight go now; a failed write is sent again
+                        // by itself (and at quit).
+                        if ok_now && this.folders.waiting() {
+                            this.save_expanded_later(cx);
+                        } else if let Some(wait) = this.folders.retry_delay() {
+                            cx.spawn(async move |this, cx| {
+                                cx.background_executor().timer(wait).await;
+                                let _ = this.update(cx, |this, cx| this.save_expanded_later(cx));
+                            })
+                            .detach();
+                        }
                     },
-                    |_this: &mut Sidebar, _r, _cx| {},
                 );
             });
         })
         .detach();
+    }
+
+    /// At quit: this window's folder changes not on disk yet are written now (one settings
+    /// update, the changes applied to what the settings hold).
+    pub fn flush_folders_now(&mut self, cx: &gpui::App) {
+        let Some(svc) = crate::app::services(cx) else {
+            return;
+        };
+        self.folders_batch += 1;
+        let batch = self.folders_batch;
+        let ops = self.folders.take_for_quit(batch);
+        if ops.is_empty() {
+            return;
+        }
+        if let Err(why) = write_folder_ops(&svc, &self.folders_commit, batch, &ops) {
+            eprintln!("nekoterm: could not save the open folders at quit: {why}");
+        }
     }
 
     // ------------------------------------------------------------- helpers
@@ -1456,10 +1581,10 @@ impl Sidebar {
 
     fn toggle(&mut self, key: &str, open: Option<bool>, cx: &mut Context<Self>) {
         crate::stats::trace("sidebar-toggle");
-        let changed = match open {
-            Some(want) => self.expansion.set(key, want),
-            None => self.expansion.toggle(key),
-        };
+        // As shown (a folder only a search opened counts as open): closing it changes nothing
+        // saved, so nothing is written (`set_folder_open`).
+        let want = open.unwrap_or_else(|| !self.expansion.open(key).is_open());
+        let changed = self.set_folder_open(key, want);
         self.rebuild(cx);
         // Closing a search-forced folder changes nothing saved: no write of this window's copy.
         if changed {
@@ -1884,7 +2009,7 @@ impl Sidebar {
                         move |svc| svc.store().create_group(&name, p2.as_deref()),
                         move |s, _g, cx| {
                             if let Some(p) = parent
-                                && s.expansion.set(&p, true)
+                                && s.set_folder_open(&p, true)
                             {
                                 s.save_expanded_later(cx);
                             }
@@ -2280,7 +2405,7 @@ impl Sidebar {
         };
         let plan = plan_drop(&l.nodes, &dragged, &hint.target, current_parent.as_deref());
         if let Some(p) = &hint.target.parent
-            && self.expansion.set(p, true)
+            && self.set_folder_open(p, true)
         {
             self.save_expanded_later(cx);
         }
@@ -5927,6 +6052,117 @@ mod gpui_tests {
         sb.read_with(vcx, |s, _| {
             assert_eq!(s.rows.len(), 1);
             assert_eq!(s.selected_key, None, "hidden choice is dropped, not moved");
+        });
+    }
+
+    /// Two windows open different folders (J4): each one's change is written as a change of
+    /// that folder, not as the window's whole set, so both survive in the settings.
+    #[gpui::test]
+    fn two_windows_opening_different_folders_both_survive(cx: &mut TestAppContext) {
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let services = crate::app::Services::new(store.clone());
+        let themes = Arc::new(nekoterm_store::theme::builtin_themes());
+        let palette = Palette::from_theme(&themes[0]);
+        cx.update(|cx| {
+            cx.set_global(services);
+            cx.set_global(crate::app::SettingsGlobal(Arc::new(
+                nekoterm_store::settings::AppSettings::default(),
+            )));
+            cx.set_global(crate::app::ThemesGlobal(themes));
+            cx.set_global(palette);
+            cx.set_global(crate::app::ProfilesGlobal(Arc::new(Vec::new())));
+            cx.set_global(crate::app::KeymapGlobal(Default::default()));
+        });
+        let w1 = cx.add_window(Sidebar::new);
+        let w2 = cx.add_window(Sidebar::new);
+        cx.run_until_parked();
+        let stored = || {
+            let s = store.settings().expect("settings");
+            let mut v = crate::app::extra_strings(&s, ui_keys::EXPANDED_GROUPS);
+            v.sort();
+            v
+        };
+        let _ = w1.update(cx, |s, _, cx| s.toggle("folder-a", Some(true), cx));
+        let _ = w2.update(cx, |s, _, cx| s.toggle("folder-b", Some(true), cx));
+        cx.executor().advance_clock(EXPANDED_SAVE_DELAY * 2);
+        cx.run_until_parked();
+        assert_eq!(
+            stored(),
+            vec!["folder-a", "folder-b"],
+            "no last writer wins"
+        );
+        // Window 2 closes folder b and window 1 opens folder c: again both changes stay, and
+        // folder a (window 2 never saw it opened) is not closed by window 2's write.
+        let _ = w2.update(cx, |s, _, cx| s.toggle("folder-b", Some(false), cx));
+        let _ = w1.update(cx, |s, _, cx| s.toggle("folder-c", Some(true), cx));
+        cx.executor().advance_clock(EXPANDED_SAVE_DELAY * 2);
+        cx.run_until_parked();
+        assert_eq!(stored(), vec!["folder-a", "folder-c"]);
+        // Every window follows the settings read that comes after the writes.
+        let s = store.settings().expect("settings");
+        for w in [w1, w2] {
+            let _ = w.update(cx, |sb, _, cx| {
+                sb.on_settings(&s, Some(1), cx);
+                let mut open: Vec<String> = sb.expansion.user().iter().cloned().collect();
+                open.sort();
+                assert_eq!(open, vec!["folder-a", "folder-c"]);
+            });
+        }
+    }
+
+    /// Item 14 with item 17: window 1 opens a folder; window 2, which has not read that yet,
+    /// shows the folder only because a search forced it open, and the user closes it there.
+    /// That changes nothing saved: no "closed" change is written, so window 1's folder stays
+    /// open on disk, and window 2 follows it once the search ends.
+    #[gpui::test]
+    fn closing_a_search_forced_folder_never_closes_another_windows_folder(cx: &mut TestAppContext) {
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let g = store.create_group("servers", None).unwrap().id;
+        let mut b = nekoterm_store::Bookmark::ssh("beta", "10.0.0.2", "ops");
+        b.group_id = Some(g.clone());
+        store.create_bookmark(b).unwrap();
+        let services = crate::app::Services::new(store.clone());
+        let themes = Arc::new(nekoterm_store::theme::builtin_themes());
+        let palette = Palette::from_theme(&themes[0]);
+        cx.update(|cx| {
+            cx.set_global(services);
+            cx.set_global(crate::app::SettingsGlobal(Arc::new(
+                nekoterm_store::settings::AppSettings::default(),
+            )));
+            cx.set_global(crate::app::ThemesGlobal(themes));
+            cx.set_global(palette);
+            cx.set_global(crate::app::ProfilesGlobal(Arc::new(Vec::new())));
+            cx.set_global(crate::app::KeymapGlobal(Default::default()));
+        });
+        let w1 = cx.add_window(Sidebar::new);
+        let w2 = cx.add_window(Sidebar::new);
+        cx.run_until_parked();
+        let stored = || {
+            let s = store.settings().expect("settings");
+            crate::app::extra_strings(&s, ui_keys::EXPANDED_GROUPS)
+        };
+        let _ = w1.update(cx, |s, _, cx| s.toggle(&g, Some(true), cx));
+        cx.executor().advance_clock(EXPANDED_SAVE_DELAY * 2);
+        cx.run_until_parked();
+        assert_eq!(stored(), vec![g.clone()]);
+        let _ = w2.update(cx, |s, _, cx| {
+            s.search.update(cx, |f, cx| f.set_text("beta", cx));
+            s.query_changed(cx);
+        });
+        cx.run_until_parked();
+        let _ = w2.update(cx, |s, _, cx| {
+            assert!(s.expansion.open(&g).is_open(), "forced open by the search");
+            assert!(!s.expansion.user().contains(&g));
+            s.toggle(&g, None, cx);
+            assert!(!s.expansion.open(&g).is_open(), "closed on screen");
+        });
+        cx.executor().advance_clock(EXPANDED_SAVE_DELAY * 2);
+        cx.run_until_parked();
+        assert_eq!(stored(), vec![g.clone()], "window 1's folder stays open");
+        let s = store.settings().expect("settings");
+        let _ = w2.update(cx, |sb, _, cx| {
+            sb.on_settings(&s, Some(1), cx);
+            assert!(sb.expansion.user().contains(&g), "window 2 follows");
         });
     }
 }

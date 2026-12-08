@@ -41,6 +41,7 @@ mod files_follow;
 mod files_place;
 mod files_toggle;
 mod fleet_diff_panel;
+mod folder_open;
 mod forwards_dialog;
 mod forwards_ui;
 mod host_discovery_ui;
@@ -361,6 +362,14 @@ pub fn run() -> std::process::ExitCode {
     let startup_main_bounds = nekoterm_store::settings::peek_extra_str(main_bounds::KEY)
         .as_deref()
         .and_then(main_bounds::MainWindowBounds::parse);
+    // The first window of a session that will be restored opens where that window was (each
+    // window's place is in the session snapshot; the key above is only where a brand-new first
+    // window opens).
+    let startup_place = if initial.is_empty() && selftest_dir.is_none() {
+        session_restore::startup_first_place()
+    } else {
+        None
+    };
 
     // Open the store while gpui starts and the window is created (see `root::prefetch_store`).
     root::prefetch_store();
@@ -403,6 +412,7 @@ pub fn run() -> std::process::ExitCode {
         window_hub::init_with_startup(
             custom_titlebar,
             startup_main_bounds,
+            startup_place,
             selftest_dir.is_some(),
             cx,
         );
