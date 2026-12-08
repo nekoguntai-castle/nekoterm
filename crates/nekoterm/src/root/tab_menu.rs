@@ -480,7 +480,7 @@ impl Root {
         window: &Window,
         cx: &gpui::App,
     ) -> bool {
-        if src == dst {
+        if src == dst || self.is_tmux_pane(src) || self.is_tmux_pane(dst) {
             return false;
         }
         match zone {
@@ -505,7 +505,11 @@ impl Root {
         self.pane_drag_hover = None;
         self.float_drag = None;
         self.snap_preview = None;
-        if self.focus_state(window, cx).blocks_content() || !self.modals.is_empty() {
+        if self.focus_state(window, cx).blocks_content()
+            || !self.modals.is_empty()
+            || self.is_tmux_pane(pane)
+            || self.is_tmux_tab(tab_id)
+        {
             cx.notify();
             return;
         }
@@ -524,7 +528,10 @@ impl Root {
         self.pane_drag_hover = None;
         self.float_drag = None;
         self.snap_preview = None;
-        if self.focus_state(window, cx).blocks_content() || !self.modals.is_empty() {
+        if self.focus_state(window, cx).blocks_content()
+            || !self.modals.is_empty()
+            || self.is_tmux_pane(pane)
+        {
             cx.notify();
             return;
         }
@@ -545,7 +552,11 @@ impl Root {
             cx.notify();
             return;
         };
-        if self.focus_state(window, cx).blocks_content() || !self.modals.is_empty() {
+        if self.focus_state(window, cx).blocks_content()
+            || !self.modals.is_empty()
+            || self.is_tmux_pane(src)
+            || self.is_tmux_pane(dst)
+        {
             cx.notify();
             return;
         }
@@ -615,7 +626,13 @@ impl Root {
         window: &Window,
         cx: &gpui::App,
     ) -> bool {
+        if self.is_tmux_pane(pane) {
+            return false;
+        }
         if drag.source_window == window.window_handle().window_id() {
+            if self.is_tmux_tab(drag.tab_id) {
+                return false;
+            }
             let heads = self.dock_headers(cx);
             let header = |p: PaneId| heads.get(&p).copied().unwrap_or(0.0);
             self.ws
@@ -652,6 +669,9 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.is_tmux_tab(id) || self.is_tmux_pane(pane) {
+            return false;
+        }
         let area = self.tile_box(window);
         let heads = self.dock_headers(cx);
         let header = |p: PaneId| heads.get(&p).copied().unwrap_or(0.0);
@@ -1429,8 +1449,10 @@ impl Root {
         {
             self.select(keep_idx, window, cx);
         }
+        let protected_gateway_tab = self.tmux_gateway_tab_id_for_virtual_tab(keep_tab_id);
         for &tid in tab_ids.iter().rev() {
             if tid != keep_tab_id
+                && Some(tid) != protected_gateway_tab
                 && let Some(i) = self.ws.tab_index_by_id(tid)
             {
                 self.close_tab(i, window, cx);

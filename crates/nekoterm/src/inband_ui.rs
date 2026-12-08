@@ -1883,6 +1883,11 @@ impl TerminalView {
         if self.is_observe() {
             return Err("Observe mode is on (read-only). Turn off Observe mode to transfer files.");
         }
+        if self.tmux_blocks_input() {
+            return Err(
+                "tmux control mode is active on this gateway. Detach tmux before transferring files.",
+            );
+        }
         if !self.is_running() || self.inband_control().is_none() {
             return Err("There is no live terminal session in this pane.");
         }
@@ -1906,6 +1911,9 @@ impl TerminalView {
     pub fn accept_inband_receive(&mut self, cx: &mut Context<Self>) {
         if self.is_observe() {
             self.emit_observe_blocked_notice(cx);
+            return;
+        }
+        if self.tmux_blocks_input() {
             return;
         }
         let shared = self.terminal().map(|t| t.shared.clone());
@@ -1963,6 +1971,9 @@ impl TerminalView {
             self.emit_observe_blocked_notice(cx);
             return;
         }
+        if self.tmux_blocks_input() {
+            return;
+        }
         let shared = self.terminal().map(|t| t.shared.clone());
         let Some(ctl) = self.inband_control() else {
             return;
@@ -2008,6 +2019,9 @@ impl TerminalView {
     pub fn accept_inband_send_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         if self.is_observe() {
             self.emit_observe_blocked_notice(cx);
+            return;
+        }
+        if self.tmux_blocks_input() {
             return;
         }
         let Some(ctl) = self.inband_control() else {
@@ -4803,5 +4817,65 @@ mod gpui_tests {
             String::from_utf8_lossy(&byte.written_snapshot()).contains("ok"),
             "typing should work after Esc closes picker"
         );
+    }
+
+    #[gpui::test]
+    fn tmux_control_mode_blocks_user_input_and_manual_inband_but_allows_gateway_send(
+        cx: &mut TestAppContext,
+    ) {
+        let (term, byte, tx, cx) = rig(cx);
+
+        cx.update(|window, app| {
+            let h = term.read(app).focus_handle(app);
+            window.focus(&h);
+        });
+        redraw(cx);
+        let _ = byte.take_written();
+
+        // Enter tmux control mode (Ask mode by default) via `\x1bP1000p`.
+        tx.try_send(CoreEvent::Data(Bytes::from_static(
+            b"\x1bP1000p%begin 1 1 0\n%end 1 1 0\n",
+        )))
+        .expect("send dcs");
+        wait_until(cx, |cx| {
+            cx.update(|_, app| term.read(app).tmux_blocks_input())
+        });
+
+        // User typing, paste, broadcast receive_typed, quick-command run_text, and manual in-band
+        // must all be blocked so raw input never corrupts tmux control-mode stdin.
+        cx.simulate_keystrokes("abc");
+        cx.update(|window, app| {
+            window.dispatch_keystroke(Keystroke::parse("enter").expect("enter"), app);
+        });
+        redraw(cx);
+        cx.update(|_, app| {
+            term.update(app, |v, cx| {
+                assert!(!v.paste_text("pasted", cx));
+                v.receive_typed(
+                    &crate::view::Typed::Text {
+                        text: "broadcast".into(),
+                        hidden: false,
+                    },
+                    cx,
+                );
+                v.run_text("quick", true, cx);
+                assert!(
+                    v.open_inband_picker(Direction::Download, cx).is_err(),
+                    "manual in-band picker must be rejected while tmux owns the gateway"
+                );
+            });
+        });
+        redraw(cx);
+        assert!(
+            byte.written_snapshot().is_empty(),
+            "no user input or manual in-band bytes may leak into tmux gateway stdin: {:?}",
+            byte.written_snapshot()
+        );
+
+        // `TerminalView::send` must stay open so `Root::write_tmux_gateway` can write commands.
+        cx.update(|_, app| {
+            term.read(app).send(b"detach-client\n");
+        });
+        assert_eq!(byte.written_snapshot(), b"detach-client\n");
     }
 }

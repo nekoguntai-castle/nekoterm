@@ -1290,7 +1290,7 @@ impl TerminalView {
                 cx.emit(ViewEvent::Notice(term_drop::ON_SERVER_NOTICE.into()));
             }
             (crate::files::drag::Place::Remote(dir), Outcome::PasteRemotePaths) => {
-                if !self.session_live() || self.inband_blocks_input() {
+                if !self.session_live() || self.inband_blocks_input() || self.tmux_blocks_input() {
                     return;
                 }
                 if self.input_hidden() {
@@ -1322,7 +1322,7 @@ impl TerminalView {
         }
         match self.drop_kind {
             DropTargetKind::SshRemote => {
-                if !self.session_live() || self.inband_blocks_input() {
+                if !self.session_live() || self.inband_blocks_input() || self.tmux_blocks_input() {
                     return;
                 }
                 cx.emit(ViewEvent::ExternalDrop(dropped));
@@ -1334,7 +1334,7 @@ impl TerminalView {
                     ));
                     return;
                 }
-                if self.inband_blocks_input() {
+                if self.inband_blocks_input() || self.tmux_blocks_input() {
                     return;
                 }
                 if self.input_hidden() {
@@ -1565,7 +1565,11 @@ impl TerminalView {
     /// Send a submit keystroke that was held by Prod Shield and explicitly confirmed by the user.
     /// Re-verifies liveness, Observe mode, and `input_hidden()` right before writing.
     pub fn send_approved_submit(&mut self, submit: &SubmitKey, cx: &mut Context<Self>) -> bool {
-        if !self.session_live() || self.inband_blocks_input() || self.observe || self.input_hidden()
+        if !self.session_live()
+            || self.inband_blocks_input()
+            || self.tmux_blocks_input()
+            || self.observe
+            || self.input_hidden()
         {
             return false;
         }
@@ -1579,7 +1583,11 @@ impl TerminalView {
         submit: &SubmitKey,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.session_live() || self.inband_blocks_input() || self.observe {
+        if !self.session_live()
+            || self.inband_blocks_input()
+            || self.tmux_blocks_input()
+            || self.observe
+        {
             return false;
         }
         self.send_key(&submit.key, submit.key_char.as_deref(), submit.mods, cx)
@@ -1931,6 +1939,13 @@ impl TerminalView {
     /// Return the attached `tmux -CC` stream adapter control handle, if any.
     pub fn tmux_control(&self) -> Option<crate::tmux_ui::TmuxAdapterControl> {
         self.lifecycle.terminal().and_then(|t| t.session.tmux())
+    }
+
+    /// True while `tmux -CC` control mode owns this terminal's byte stream (waiting for user
+    /// confirmation in `Ask` mode or attached). Blocks direct user typing, IME, paste, mouse,
+    /// drag-drop, and manual in-band transfers so raw input never corrupts control-mode stdin.
+    pub fn tmux_blocks_input(&self) -> bool {
+        self.tmux_control().is_some_and(|t| t.is_active())
     }
 
     /// A view on an already connected session (SSH), started at `cols` x `rows`.
@@ -2738,6 +2753,7 @@ impl TerminalView {
         if text.is_empty()
             || !self.session_live()
             || self.inband_blocks_input()
+            || self.tmux_blocks_input()
             || !crate::ui::focus::terminal_accepts_input(window, cx)
         {
             return;
@@ -2845,7 +2861,11 @@ impl TerminalView {
     /// Typing another pane received under broadcast. Encoded with this terminal's own modes; a
     /// pane that ended or has no session ignores it. Never re-emitted (no echo between panes).
     pub fn receive_typed(&mut self, typed: &Typed, cx: &mut Context<Self>) {
-        if self.observe || !self.session_live() || self.inband_blocks_batch() {
+        if self.observe
+            || !self.session_live()
+            || self.inband_blocks_batch()
+            || self.tmux_blocks_input()
+        {
             return;
         }
         match typed {
@@ -2864,7 +2884,11 @@ impl TerminalView {
 
     /// Paste `text` into this session with this terminal's bracketed-paste mode.
     pub fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
-        if self.observe || !self.session_live() || self.inband_blocks_input() {
+        if self.observe
+            || !self.session_live()
+            || self.inband_blocks_input()
+            || self.tmux_blocks_input()
+        {
             return false;
         }
         let Some(s) = self.lifecycle.running() else {
@@ -2878,7 +2902,11 @@ impl TerminalView {
     /// Send a quick command: the text as a paste (this terminal's bracketed-paste mode), then
     /// Enter when asked. An ended pane ignores it; the host checked the pane was ready.
     pub fn run_text(&mut self, text: &str, enter: bool, cx: &mut Context<Self>) {
-        if self.observe || !self.session_live() || self.inband_blocks_batch() {
+        if self.observe
+            || !self.session_live()
+            || self.inband_blocks_batch()
+            || self.tmux_blocks_input()
+        {
             return;
         }
         self.paste_text(&quick_text_bytes(text), cx);
@@ -2916,6 +2944,10 @@ impl TerminalView {
                     _ => {}
                 }
             }
+            cx.stop_propagation();
+            return;
+        }
+        if self.tmux_blocks_input() {
             cx.stop_propagation();
             return;
         }
@@ -3328,7 +3360,7 @@ impl TerminalView {
             self.emit_observe_blocked_notice(cx);
             return;
         }
-        if !self.session_live() || self.inband_blocks_input() {
+        if !self.session_live() || self.inband_blocks_input() || self.tmux_blocks_input() {
             return;
         }
         let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
@@ -3345,7 +3377,7 @@ impl TerminalView {
 
     /// Send one mouse report to the application. Returns whether anything was sent.
     fn send_report(&mut self, kind: Kind, pos: Point<Pixels>, m: &gpui::Modifiers) -> bool {
-        if self.observe || self.inband_blocks_input() {
+        if self.observe || self.inband_blocks_input() || self.tmux_blocks_input() {
             return false;
         }
         let Some(l) = self.layout() else {
@@ -3405,6 +3437,7 @@ impl TerminalView {
             Wheel::Arrows { app_cursor } => {
                 if !self.observe
                     && !self.inband_blocks_input()
+                    && !self.tmux_blocks_input()
                     && let Some(s) = self.lifecycle.running()
                 {
                     let seq = mouse::wheel_arrow(up, app_cursor);
@@ -3916,6 +3949,7 @@ impl EntityInputHandler for TerminalView {
         }
         let marked = (!new_text.is_empty()
             && !self.inband_blocks_input()
+            && !self.tmux_blocks_input()
             && crate::ui::focus::terminal_accepts_input(window, cx))
         .then(|| new_text.to_string());
         if let Some(s) = self.lifecycle.running_mut() {
@@ -4075,6 +4109,7 @@ impl Render for TerminalView {
             );
         let can_drop_external = self.session_live()
             && !self.inband_blocks_input()
+            && !self.tmux_blocks_input()
             && crate::ui::focus::terminal_accepts_click(window, cx);
         if !can_drop_external {
             self.external_drag_hover = crate::term_drop::Hover::NotOver;

@@ -18,7 +18,7 @@ use crate::tmux_ui::{
 use bytes::Bytes;
 use nekoterm_core::inband::{InbandControl, InbandEvent, InbandOptions, TransferEvent, TransferId};
 use nekoterm_core::stream::{self, ByteSession, SessionState, Signal, StateChange, TryWriteError};
-use nekoterm_core::tmux_cc::{DCS_START, Parser as TmuxFrameParser};
+use nekoterm_core::tmux_cc::{DCS_START, Parser as TmuxFrameParser, TmuxError, TmuxEvent};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
@@ -295,6 +295,25 @@ enum TmuxGatePhase {
     Attached,
     /// Detach requested by user; swallowing remaining control lines until `%exit`/ST (bounded).
     DrainingDetach { drained: usize },
+    /// Immediately after `%exit\n`: absorbing at most 2 bytes of optional trailing ST (`\x1b\\`)
+    /// across chunk boundaries before returning to `Passthrough`.
+    DrainingOptionalSt { saw_esc: bool },
+}
+
+/// Outcome of stepping control-mode wire bytes line-by-line through [`TmuxFrameParser`].
+enum ControlStepExit {
+    /// Entire slice stayed inside control mode.
+    StillInControl,
+    /// Exited via `%exit\n`; bytes `0..end` belong to control mode, optional `\x1b\\` may follow at `end..`.
+    ExitedNeedsOptionalSt { end: usize },
+    /// Exited via standalone ST (`\x1b\\`); bytes `0..end` belong to control mode, passthrough resumes at `end..`.
+    ExitedAtSt { end: usize },
+    /// Aborted due to fatal framing/DoS limit; bytes `0..end` belong to control mode, followed by `tail_passthrough` + `rest_start..`.
+    Aborted {
+        end: usize,
+        tail_passthrough: Vec<u8>,
+        rest_start: usize,
+    },
 }
 
 /// Coordinates `tmux -CC` DCS detection and strict mutual exclusion with in-band file transfers.
@@ -304,6 +323,8 @@ struct TmuxStreamGate {
     cmd_open: bool,
     phase: TmuxGatePhase,
     frame_parser: TmuxFrameParser,
+    line_at_start: bool,
+    prev_saw_esc_at_line_start: bool,
     pending_wire: Vec<u8>,
     inband_active: Option<TransferId>,
     inband_paused_by_tmux: bool,
@@ -317,6 +338,8 @@ impl TmuxStreamGate {
             cmd_open: true,
             phase: TmuxGatePhase::Passthrough { dcs_matched: 0 },
             frame_parser: TmuxFrameParser::new(),
+            line_at_start: true,
+            prev_saw_esc_at_line_start: false,
             pending_wire: Vec::new(),
             inband_active: None,
             inband_paused_by_tmux: false,
@@ -324,7 +347,91 @@ impl TmuxStreamGate {
     }
 
     fn is_tmux_owning(&self) -> bool {
-        !matches!(self.phase, TmuxGatePhase::Passthrough { .. })
+        !matches!(
+            self.phase,
+            TmuxGatePhase::Passthrough { .. } | TmuxGatePhase::DrainingOptionalSt { .. }
+        )
+    }
+
+    /// True when the `Ask` confirmation buffer has reached [`MAX_ASK_BUFFER_BYTES`] and upstream
+    /// reads from `self.rx` must pause (lossless backpressure) until the user answers.
+    fn is_ask_buffer_full(&self) -> bool {
+        self.phase == TmuxGatePhase::PendingConfirm
+            && self.pending_wire.len() >= MAX_ASK_BUFFER_BYTES
+    }
+
+    fn reset_frame_parser(&mut self) {
+        self.frame_parser.reset();
+        self.line_at_start = true;
+        self.prev_saw_esc_at_line_start = false;
+    }
+
+    /// Feed control-mode bytes one line (or ST prefix) at a time into `self.frame_parser` so
+    /// `%exit`, standalone `\x1b\\`, fatal abort, and same-chunk re-entry split at the exact byte.
+    fn step_control_bytes(&mut self, data: &[u8]) -> ControlStepExit {
+        let mut pos = 0usize;
+        while pos < data.len() {
+            let step_end = if self.line_at_start && data[pos] == 0x1b {
+                if pos + 1 < data.len() && data[pos + 1] == b'\\' {
+                    pos + 2
+                } else {
+                    pos + 1
+                }
+            } else if self.prev_saw_esc_at_line_start && data[pos] == b'\\' {
+                pos + 1
+            } else {
+                match memchr::memchr(b'\n', &data[pos..]) {
+                    Some(off) => pos + off + 1,
+                    None => data.len(),
+                }
+            };
+            let slice = &data[pos..step_end];
+            let was_line_start = self.line_at_start;
+            let was_esc = self.prev_saw_esc_at_line_start;
+            if was_line_start && slice == b"\x1b" {
+                self.prev_saw_esc_at_line_start = true;
+                self.line_at_start = false;
+            } else {
+                self.prev_saw_esc_at_line_start = false;
+                self.line_at_start = slice.ends_with(b"\n");
+            }
+
+            let parsed = self.frame_parser.feed(slice);
+            let saw_exit = parsed
+                .events
+                .iter()
+                .any(|e| matches!(e, TmuxEvent::Exited { .. }));
+            let saw_abort = parsed.events.iter().any(|e| {
+                matches!(
+                    e,
+                    TmuxEvent::ProtocolError(
+                        TmuxError::LineTooLong { .. }
+                            | TmuxError::ResponseTooLong { .. }
+                            | TmuxError::ResponseTooLarge { .. }
+                    )
+                )
+            });
+
+            if saw_abort {
+                let end = step_end.saturating_sub(parsed.passthrough.len());
+                return ControlStepExit::Aborted {
+                    end,
+                    tail_passthrough: parsed.passthrough,
+                    rest_start: step_end,
+                };
+            }
+            if saw_exit {
+                let ended_by_st =
+                    (was_line_start && slice == b"\x1b\\") || (was_esc && slice == b"\\");
+                return if ended_by_st {
+                    ControlStepExit::ExitedAtSt { end: step_end }
+                } else {
+                    ControlStepExit::ExitedNeedsOptionalSt { end: step_end }
+                };
+            }
+            pos = step_end;
+        }
+        ControlStepExit::StillInControl
     }
 
     fn pause_inband_for_tmux(&mut self, inband: Option<&InbandControl>) {
@@ -380,7 +487,7 @@ impl TmuxStreamGate {
             TmuxGateCmd::KeepRaw => {
                 if self.phase == TmuxGatePhase::PendingConfirm {
                     let raw = std::mem::take(&mut self.pending_wire);
-                    self.frame_parser.reset();
+                    self.reset_frame_parser();
                     self.phase = TmuxGatePhase::Passthrough { dcs_matched: 0 };
                     self.release_inband_from_tmux(inband);
                     if !raw.is_empty() {
@@ -393,18 +500,20 @@ impl TmuxStreamGate {
                     if self.frame_parser.is_control_mode() {
                         self.phase = TmuxGatePhase::DrainingDetach { drained: 0 };
                     } else {
-                        self.frame_parser.reset();
+                        self.reset_frame_parser();
                         self.phase = TmuxGatePhase::Passthrough { dcs_matched: 0 };
                         self.release_inband_from_tmux(inband);
                     }
                 }
                 TmuxGatePhase::PendingConfirm => {
                     self.pending_wire.clear();
-                    self.frame_parser.reset();
+                    self.reset_frame_parser();
                     self.phase = TmuxGatePhase::Passthrough { dcs_matched: 0 };
                     self.release_inband_from_tmux(inband);
                 }
-                TmuxGatePhase::Passthrough { .. } | TmuxGatePhase::DrainingDetach { .. } => {}
+                TmuxGatePhase::Passthrough { .. }
+                | TmuxGatePhase::DrainingDetach { .. }
+                | TmuxGatePhase::DrainingOptionalSt { .. } => {}
             },
         }
     }
@@ -463,15 +572,23 @@ impl TmuxStreamGate {
         match self.phase {
             TmuxGatePhase::PendingConfirm => {
                 self.pending_wire.clear();
-                self.frame_parser.reset();
+                self.reset_frame_parser();
                 self.phase = TmuxGatePhase::Passthrough { dcs_matched: 0 };
                 self.release_inband_from_tmux(inband);
                 out.push_back(SessionEvent::Tmux(TmuxAdapterMsg::OfferDismissed));
             }
             TmuxGatePhase::Attached | TmuxGatePhase::DrainingDetach { .. } => {
-                self.frame_parser.reset();
+                self.reset_frame_parser();
                 self.phase = TmuxGatePhase::Passthrough { dcs_matched: 0 };
                 self.release_inband_from_tmux(inband);
+            }
+            TmuxGatePhase::DrainingOptionalSt { saw_esc } => {
+                self.reset_frame_parser();
+                self.phase = TmuxGatePhase::Passthrough { dcs_matched: 0 };
+                self.release_inband_from_tmux(inband);
+                if saw_esc {
+                    out.push_back(SessionEvent::Output(Bytes::from_static(b"\x1b")));
+                }
             }
             TmuxGatePhase::Passthrough { .. } => {}
         }
@@ -498,26 +615,16 @@ impl TmuxStreamGate {
                 self.scan_passthrough(data, mode, out, inband);
             }
             TmuxGatePhase::PendingConfirm => {
-                self.feed_pending_confirm(&data, out, inband);
+                self.feed_pending_confirm(data, out, inband);
             }
             TmuxGatePhase::Attached => {
-                self.feed_attached(data, out, inband);
+                self.feed_attached(data, None, out, inband);
             }
             TmuxGatePhase::DrainingDetach { drained } => {
-                let parsed = self.frame_parser.feed(&data);
-                let next_drained = drained.saturating_add(data.len());
-                if !self.frame_parser.is_control_mode() || next_drained >= MAX_DETACH_DRAIN_BYTES {
-                    self.frame_parser.reset();
-                    self.phase = TmuxGatePhase::Passthrough { dcs_matched: 0 };
-                    self.release_inband_from_tmux(inband);
-                    if !parsed.passthrough.is_empty() {
-                        out.push_back(SessionEvent::Output(Bytes::from(parsed.passthrough)));
-                    }
-                } else {
-                    self.phase = TmuxGatePhase::DrainingDetach {
-                        drained: next_drained,
-                    };
-                }
+                self.feed_draining_detach(data, drained, out, inband);
+            }
+            TmuxGatePhase::DrainingOptionalSt { saw_esc } => {
+                self.feed_draining_optional_st(data, saw_esc, out, inband);
             }
         }
     }
@@ -585,9 +692,9 @@ impl TmuxStreamGate {
 
         // `\x1bP1000p` matched! Immediately enforce mutual exclusion by pausing in-band detection.
         self.pause_inband_for_tmux(inband);
-        self.frame_parser.reset();
+        self.reset_frame_parser();
         let _ = self.frame_parser.feed(DCS_START);
-        let rest = &data[after_dcs..];
+        let rest = data.slice(after_dcs..);
 
         match mode {
             TmuxCcMode::Ask => {
@@ -601,37 +708,16 @@ impl TmuxStreamGate {
             }
             TmuxCcMode::Auto => {
                 self.phase = TmuxGatePhase::Attached;
-                let mut initial = Vec::with_capacity(DCS_START.len() + rest.len());
-                initial.extend_from_slice(DCS_START);
                 if rest.is_empty() {
-                    out.push_back(SessionEvent::Tmux(TmuxAdapterMsg::WireBytes(Bytes::from(
-                        initial,
-                    ))));
+                    out.push_back(SessionEvent::Tmux(TmuxAdapterMsg::WireBytes(
+                        Bytes::from_static(DCS_START),
+                    )));
                 } else {
-                    let parsed = self.frame_parser.feed(rest);
-                    if self.frame_parser.is_control_mode() {
-                        initial.extend_from_slice(rest);
-                        out.push_back(SessionEvent::Tmux(TmuxAdapterMsg::WireBytes(Bytes::from(
-                            initial,
-                        ))));
-                    } else {
-                        let ctl_len = rest.len().saturating_sub(parsed.passthrough.len());
-                        initial.extend_from_slice(&rest[..ctl_len]);
-                        out.push_back(SessionEvent::Tmux(TmuxAdapterMsg::WireBytes(Bytes::from(
-                            initial,
-                        ))));
-                        out.push_back(SessionEvent::Tmux(TmuxAdapterMsg::ControlEnded));
-                        self.frame_parser.reset();
-                        self.phase = TmuxGatePhase::Passthrough { dcs_matched: 0 };
-                        self.release_inband_from_tmux(inband);
-                        if !parsed.passthrough.is_empty() {
-                            self.on_output(Bytes::from(parsed.passthrough), out, inband);
-                        }
-                    }
+                    self.feed_attached(rest, Some(DCS_START), out, inband);
                 }
             }
             TmuxCcMode::Off => {
-                self.frame_parser.reset();
+                self.reset_frame_parser();
                 self.phase = TmuxGatePhase::Passthrough { dcs_matched: 0 };
                 self.release_inband_from_tmux(inband);
             }
@@ -640,26 +726,52 @@ impl TmuxStreamGate {
 
     fn feed_pending_confirm(
         &mut self,
-        chunk: &[u8],
+        chunk: Bytes,
         out: &mut VecDeque<SessionEvent>,
         inband: Option<&InbandControl>,
     ) {
-        let parsed = self.frame_parser.feed(chunk);
-        if self.frame_parser.is_control_mode() {
-            let room = MAX_ASK_BUFFER_BYTES.saturating_sub(self.pending_wire.len());
-            if room > 0 {
-                let take = chunk.len().min(room);
-                self.pending_wire.extend_from_slice(&chunk[..take]);
+        match self.step_control_bytes(&chunk) {
+            ControlStepExit::StillInControl => {
+                // Backpressure on `Events::recv` prevents reading past `MAX_ASK_BUFFER_BYTES`,
+                // so we always preserve the full current chunk losslessly with intact framing.
+                self.pending_wire.extend_from_slice(&chunk);
             }
-        } else {
-            // Tmux exited or aborted before the user answered the Ask banner.
-            self.pending_wire.clear();
-            self.frame_parser.reset();
-            self.phase = TmuxGatePhase::Passthrough { dcs_matched: 0 };
-            self.release_inband_from_tmux(inband);
-            out.push_back(SessionEvent::Tmux(TmuxAdapterMsg::OfferDismissed));
-            if !parsed.passthrough.is_empty() {
-                self.on_output(Bytes::from(parsed.passthrough), out, inband);
+            ControlStepExit::ExitedNeedsOptionalSt { end } => {
+                self.pending_wire.clear();
+                self.reset_frame_parser();
+                self.phase = TmuxGatePhase::DrainingOptionalSt { saw_esc: false };
+                self.release_inband_from_tmux(inband);
+                out.push_back(SessionEvent::Tmux(TmuxAdapterMsg::OfferDismissed));
+                if end < chunk.len() {
+                    self.on_output(chunk.slice(end..), out, inband);
+                }
+            }
+            ControlStepExit::ExitedAtSt { end } => {
+                self.pending_wire.clear();
+                self.reset_frame_parser();
+                self.phase = TmuxGatePhase::Passthrough { dcs_matched: 0 };
+                self.release_inband_from_tmux(inband);
+                out.push_back(SessionEvent::Tmux(TmuxAdapterMsg::OfferDismissed));
+                if end < chunk.len() {
+                    self.on_output(chunk.slice(end..), out, inband);
+                }
+            }
+            ControlStepExit::Aborted {
+                tail_passthrough,
+                rest_start,
+                ..
+            } => {
+                self.pending_wire.clear();
+                self.reset_frame_parser();
+                self.phase = TmuxGatePhase::Passthrough { dcs_matched: 0 };
+                self.release_inband_from_tmux(inband);
+                out.push_back(SessionEvent::Tmux(TmuxAdapterMsg::OfferDismissed));
+                if !tail_passthrough.is_empty() {
+                    self.on_output(Bytes::from(tail_passthrough), out, inband);
+                }
+                if rest_start < chunk.len() {
+                    self.on_output(chunk.slice(rest_start..), out, inband);
+                }
             }
         }
     }
@@ -667,27 +779,172 @@ impl TmuxStreamGate {
     fn feed_attached(
         &mut self,
         chunk: Bytes,
+        prepend_prefix: Option<&[u8]>,
         out: &mut VecDeque<SessionEvent>,
         inband: Option<&InbandControl>,
     ) {
-        let parsed = self.frame_parser.feed(&chunk);
-        if self.frame_parser.is_control_mode() {
-            out.push_back(SessionEvent::Tmux(TmuxAdapterMsg::WireBytes(chunk)));
-        } else {
-            let ctl_len = chunk.len().saturating_sub(parsed.passthrough.len());
-            if ctl_len > 0 {
-                out.push_back(SessionEvent::Tmux(TmuxAdapterMsg::WireBytes(
-                    chunk.slice(..ctl_len),
-                )));
+        let make_wire = |slice: Bytes| -> Bytes {
+            if let Some(prefix) = prepend_prefix {
+                let mut buf = Vec::with_capacity(prefix.len() + slice.len());
+                buf.extend_from_slice(prefix);
+                buf.extend_from_slice(&slice);
+                Bytes::from(buf)
+            } else {
+                slice
             }
-            out.push_back(SessionEvent::Tmux(TmuxAdapterMsg::ControlEnded));
-            self.frame_parser.reset();
-            self.phase = TmuxGatePhase::Passthrough { dcs_matched: 0 };
-            self.release_inband_from_tmux(inband);
-            if !parsed.passthrough.is_empty() {
-                self.on_output(Bytes::from(parsed.passthrough), out, inband);
+        };
+        match self.step_control_bytes(&chunk) {
+            ControlStepExit::StillInControl => {
+                out.push_back(SessionEvent::Tmux(TmuxAdapterMsg::WireBytes(make_wire(
+                    chunk,
+                ))));
+            }
+            ControlStepExit::ExitedNeedsOptionalSt { end } => {
+                if end > 0 || prepend_prefix.is_some() {
+                    out.push_back(SessionEvent::Tmux(TmuxAdapterMsg::WireBytes(make_wire(
+                        chunk.slice(..end),
+                    ))));
+                }
+                out.push_back(SessionEvent::Tmux(TmuxAdapterMsg::ControlEnded));
+                self.reset_frame_parser();
+                self.phase = TmuxGatePhase::DrainingOptionalSt { saw_esc: false };
+                self.release_inband_from_tmux(inband);
+                if end < chunk.len() {
+                    self.on_output(chunk.slice(end..), out, inband);
+                }
+            }
+            ControlStepExit::ExitedAtSt { end } => {
+                if end > 0 || prepend_prefix.is_some() {
+                    out.push_back(SessionEvent::Tmux(TmuxAdapterMsg::WireBytes(make_wire(
+                        chunk.slice(..end),
+                    ))));
+                }
+                out.push_back(SessionEvent::Tmux(TmuxAdapterMsg::ControlEnded));
+                self.reset_frame_parser();
+                self.phase = TmuxGatePhase::Passthrough { dcs_matched: 0 };
+                self.release_inband_from_tmux(inband);
+                if end < chunk.len() {
+                    self.on_output(chunk.slice(end..), out, inband);
+                }
+            }
+            ControlStepExit::Aborted {
+                end,
+                tail_passthrough,
+                rest_start,
+            } => {
+                if end > 0 || prepend_prefix.is_some() {
+                    out.push_back(SessionEvent::Tmux(TmuxAdapterMsg::WireBytes(make_wire(
+                        chunk.slice(..end),
+                    ))));
+                }
+                out.push_back(SessionEvent::Tmux(TmuxAdapterMsg::ControlEnded));
+                self.reset_frame_parser();
+                self.phase = TmuxGatePhase::Passthrough { dcs_matched: 0 };
+                self.release_inband_from_tmux(inband);
+                if !tail_passthrough.is_empty() {
+                    self.on_output(Bytes::from(tail_passthrough), out, inband);
+                }
+                if rest_start < chunk.len() {
+                    self.on_output(chunk.slice(rest_start..), out, inband);
+                }
             }
         }
+    }
+
+    fn feed_draining_detach(
+        &mut self,
+        chunk: Bytes,
+        drained: usize,
+        out: &mut VecDeque<SessionEvent>,
+        inband: Option<&InbandControl>,
+    ) {
+        match self.step_control_bytes(&chunk) {
+            ControlStepExit::StillInControl => {
+                let next_drained = drained.saturating_add(chunk.len());
+                if next_drained >= MAX_DETACH_DRAIN_BYTES {
+                    self.reset_frame_parser();
+                    self.phase = TmuxGatePhase::Passthrough { dcs_matched: 0 };
+                    self.release_inband_from_tmux(inband);
+                } else {
+                    self.phase = TmuxGatePhase::DrainingDetach {
+                        drained: next_drained,
+                    };
+                }
+            }
+            ControlStepExit::ExitedNeedsOptionalSt { end } => {
+                self.reset_frame_parser();
+                self.phase = TmuxGatePhase::DrainingOptionalSt { saw_esc: false };
+                self.release_inband_from_tmux(inband);
+                if end < chunk.len() {
+                    self.on_output(chunk.slice(end..), out, inband);
+                }
+            }
+            ControlStepExit::ExitedAtSt { end } => {
+                self.reset_frame_parser();
+                self.phase = TmuxGatePhase::Passthrough { dcs_matched: 0 };
+                self.release_inband_from_tmux(inband);
+                if end < chunk.len() {
+                    self.on_output(chunk.slice(end..), out, inband);
+                }
+            }
+            ControlStepExit::Aborted {
+                tail_passthrough,
+                rest_start,
+                ..
+            } => {
+                self.reset_frame_parser();
+                self.phase = TmuxGatePhase::Passthrough { dcs_matched: 0 };
+                self.release_inband_from_tmux(inband);
+                if !tail_passthrough.is_empty() {
+                    self.on_output(Bytes::from(tail_passthrough), out, inband);
+                }
+                if rest_start < chunk.len() {
+                    self.on_output(chunk.slice(rest_start..), out, inband);
+                }
+            }
+        }
+    }
+
+    fn feed_draining_optional_st(
+        &mut self,
+        chunk: Bytes,
+        mut saw_esc: bool,
+        out: &mut VecDeque<SessionEvent>,
+        inband: Option<&InbandControl>,
+    ) {
+        let mut idx = 0usize;
+        while idx < chunk.len() {
+            let b = chunk[idx];
+            if !saw_esc {
+                if b == 0x1b {
+                    saw_esc = true;
+                    idx += 1;
+                } else {
+                    self.phase = TmuxGatePhase::Passthrough { dcs_matched: 0 };
+                    self.release_inband_from_tmux(inband);
+                    self.on_output(chunk.slice(idx..), out, inband);
+                    return;
+                }
+            } else {
+                if b == b'\\' {
+                    // Cleanly absorbed optional ST `\x1b\\` immediately after `%exit\n`.
+                    idx += 1;
+                    self.phase = TmuxGatePhase::Passthrough { dcs_matched: 0 };
+                    self.release_inband_from_tmux(inband);
+                    if idx < chunk.len() {
+                        self.on_output(chunk.slice(idx..), out, inband);
+                    }
+                    return;
+                }
+                // The `\x1b` was not ST: carry it into Passthrough as `dcs_matched = 1` so both
+                // an immediate `\x1bP1000p` re-entry and an ordinary `\x1b[...` escape work losslessly.
+                self.phase = TmuxGatePhase::Passthrough { dcs_matched: 1 };
+                self.release_inband_from_tmux(inband);
+                self.on_output(chunk.slice(idx..), out, inband);
+                return;
+            }
+        }
+        self.phase = TmuxGatePhase::DrainingOptionalSt { saw_esc };
     }
 }
 
@@ -819,30 +1076,36 @@ impl EventSource for Events {
                     Poll::Pending => {}
                 }
             }
-            match &mut self.rx {
-                #[cfg(test)]
-                EventsRx::Raw(rx) => match rx.poll_recv(&mut cx) {
-                    Poll::Ready(Some(e)) => {
-                        self.push_core(e);
-                        if let Some(ev) = self.pending.pop_front() {
-                            return Some(ev);
+            let ask_backpressured = self
+                .tmux
+                .as_ref()
+                .is_some_and(TmuxStreamGate::is_ask_buffer_full);
+            if !ask_backpressured {
+                match &mut self.rx {
+                    #[cfg(test)]
+                    EventsRx::Raw(rx) => match rx.poll_recv(&mut cx) {
+                        Poll::Ready(Some(e)) => {
+                            self.push_core(e);
+                            if let Some(ev) = self.pending.pop_front() {
+                                return Some(ev);
+                            }
+                            continue;
                         }
-                        continue;
-                    }
-                    Poll::Ready(None) => return None,
-                    Poll::Pending => {}
-                },
-                EventsRx::Inband { rx, .. } => match rx.poll_recv(&mut cx) {
-                    Poll::Ready(Some(e)) => {
-                        self.push_inband(e);
-                        if let Some(ev) = self.pending.pop_front() {
-                            return Some(ev);
+                        Poll::Ready(None) => return None,
+                        Poll::Pending => {}
+                    },
+                    EventsRx::Inband { rx, .. } => match rx.poll_recv(&mut cx) {
+                        Poll::Ready(Some(e)) => {
+                            self.push_inband(e);
+                            if let Some(ev) = self.pending.pop_front() {
+                                return Some(ev);
+                            }
+                            continue;
                         }
-                        continue;
-                    }
-                    Poll::Ready(None) => return None,
-                    Poll::Pending => {}
-                },
+                        Poll::Ready(None) => return None,
+                        Poll::Pending => {}
+                    },
+                }
             }
             if self.local_open {
                 match self.local_rx.poll_recv(&mut cx) {
@@ -870,22 +1133,30 @@ impl EventSource for Events {
                 }
                 continue;
             }
-            let got_rx = match &mut self.rx {
-                #[cfg(test)]
-                EventsRx::Raw(rx) => {
-                    if let Ok(e) = rx.try_recv() {
-                        self.push_core(e);
-                        true
-                    } else {
-                        false
+            let ask_backpressured = self
+                .tmux
+                .as_ref()
+                .is_some_and(TmuxStreamGate::is_ask_buffer_full);
+            let got_rx = if ask_backpressured {
+                false
+            } else {
+                match &mut self.rx {
+                    #[cfg(test)]
+                    EventsRx::Raw(rx) => {
+                        if let Ok(e) = rx.try_recv() {
+                            self.push_core(e);
+                            true
+                        } else {
+                            false
+                        }
                     }
-                }
-                EventsRx::Inband { rx, .. } => {
-                    if let Ok(e) = rx.try_recv() {
-                        self.push_inband(e);
-                        true
-                    } else {
-                        false
+                    EventsRx::Inband { rx, .. } => {
+                        if let Ok(e) = rx.try_recv() {
+                            self.push_inband(e);
+                            true
+                        } else {
+                            false
+                        }
                     }
                 }
             };
@@ -1944,7 +2215,7 @@ mod inband_tests {
             vec![
                 SessionEvent::Output(Bytes::from_static(b"hi")),
                 SessionEvent::Tmux(TmuxAdapterMsg::WireBytes(Bytes::from_static(
-                    b"\x1bP1000p%exit\n\x1b\\"
+                    b"\x1bP1000p%exit\n"
                 ))),
                 SessionEvent::Tmux(TmuxAdapterMsg::ControlEnded),
                 SessionEvent::Output(Bytes::from_static(b"prompt$ ")),
@@ -2075,5 +2346,189 @@ mod inband_tests {
             }
         }
         assert!(saw_offer, "in-band detection must resume after tmux exits");
+    }
+
+    #[test]
+    fn ask_buffer_applies_lossless_backpressure_above_cap_and_preserves_framing() {
+        let (_byte, tx, mut c) = make_mock_connected(TmuxCcMode::Ask, true);
+        let ctl = c.session.tmux().expect("tmux ctl");
+
+        // Enter Ask mode with initial DCS + attach header.
+        tx.blocking_send(stream::SessionEvent::Data(Bytes::from_static(
+            b"\x1bP1000p%begin 1 1 0\n%end 1 1 0\n",
+        )))
+        .expect("send dcs");
+        assert_eq!(
+            c.events.recv(),
+            Some(SessionEvent::Tmux(TmuxAdapterMsg::Offer))
+        );
+
+        // Push > 320 KiB (well above MAX_ASK_BUFFER_BYTES = 256 KiB) from a background producer.
+        // Because `Events` pauses `rx` reads while the Ask buffer is full, every single frame must
+        // survive intact once the user clicks Attach.
+        const LINE_COUNT: usize = 3500;
+        let line_payload = "x".repeat(90);
+        let producer_payload = line_payload.clone();
+        let producer = std::thread::spawn(move || {
+            for i in 0..LINE_COUNT {
+                let line = format!("%output %0 {i:04}:{producer_payload}\n");
+                tx.blocking_send(stream::SessionEvent::Data(Bytes::from(line)))
+                    .expect("send line");
+            }
+            tx.blocking_send(stream::SessionEvent::Data(Bytes::from_static(
+                b"%exit\n\x1b\\",
+            )))
+            .expect("send exit");
+        });
+
+        // Drain via `try_recv` until backpressure stops reads (so pending_wire is at/above cap).
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            assert!(
+                c.events.try_recv().is_none(),
+                "no events should emit while waiting in PendingConfirm"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+            // Give the inband driver + channel time to fill up to the Ask buffer cap.
+            if Instant::now() > deadline - Duration::from_millis(2850) {
+                break;
+            }
+        }
+
+        // User clicks Attach -> all buffered + backpressured wire bytes must stream with zero framing corruption.
+        assert!(ctl.attach());
+        let mut parser = nekoterm_core::tmux_cc::Parser::new();
+        let mut received_outputs = 0usize;
+        let mut saw_ended = false;
+        while !saw_ended {
+            match c.events.recv() {
+                Some(SessionEvent::Tmux(TmuxAdapterMsg::WireBytes(bytes))) => {
+                    let parsed = parser.feed(&bytes);
+                    for ev in parsed.events {
+                        match ev {
+                            nekoterm_core::tmux_cc::TmuxEvent::ProtocolError(err) => {
+                                panic!("framing corrupted after Ask backpressure: {err:?}");
+                            }
+                            nekoterm_core::tmux_cc::TmuxEvent::Output { data, .. } => {
+                                let expected = format!("{received_outputs:04}:{line_payload}");
+                                assert_eq!(
+                                    data,
+                                    expected.as_bytes(),
+                                    "output line {received_outputs} lost or corrupted"
+                                );
+                                received_outputs += 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Some(SessionEvent::Tmux(TmuxAdapterMsg::ControlEnded)) => {
+                    saw_ended = true;
+                }
+                other => panic!("unexpected event while draining attached stream: {other:?}"),
+            }
+        }
+        producer.join().expect("producer finished cleanly");
+        assert_eq!(
+            received_outputs, LINE_COUNT,
+            "every single line across > 300 KiB Ask backpressure must arrive intact"
+        );
+    }
+
+    #[test]
+    fn split_st_and_same_chunk_reentry_and_partial_dcs_tail() {
+        // Case A: Split `\x1b` | `\\` across chunks after `%exit\n` never leaks to Output,
+        // and `ctl.is_active()` clears immediately on `%exit\n` even before `\x1b\\` arrives.
+        let (_byte, tx, mut c) = make_mock_connected(TmuxCcMode::Auto, true);
+        let ctl = c.session.tmux().expect("tmux ctl");
+        tx.blocking_send(stream::SessionEvent::Data(Bytes::from_static(
+            b"\x1bP1000p%exit\n",
+        )))
+        .expect("send exit");
+        assert_eq!(
+            c.events.recv(),
+            Some(SessionEvent::Tmux(TmuxAdapterMsg::WireBytes(
+                Bytes::from_static(b"\x1bP1000p%exit\n")
+            )))
+        );
+        assert_eq!(
+            c.events.recv(),
+            Some(SessionEvent::Tmux(TmuxAdapterMsg::ControlEnded))
+        );
+        assert!(
+            !ctl.is_active(),
+            "control mode must unblock input immediately after %exit without waiting for ST"
+        );
+        tx.blocking_send(stream::SessionEvent::Data(Bytes::from_static(b"\x1b")))
+            .expect("send esc");
+        tx.blocking_send(stream::SessionEvent::Data(Bytes::from_static(
+            b"\\prompt$ ",
+        )))
+        .expect("send backslash + prompt");
+        assert_eq!(
+            c.events.recv(),
+            Some(SessionEvent::Output(Bytes::from_static(b"prompt$ ")))
+        );
+
+        // Case B: Same-chunk exit + passthrough + immediate DCS re-entry.
+        tx.blocking_send(stream::SessionEvent::Data(Bytes::from_static(
+            b"\x1bP1000p%exit\n\x1b\\mid$ \x1bP1000p%output %0 hi\n",
+        )))
+        .expect("send reentry chunk");
+        assert_eq!(
+            c.events.recv(),
+            Some(SessionEvent::Tmux(TmuxAdapterMsg::WireBytes(
+                Bytes::from_static(b"\x1bP1000p%exit\n")
+            )))
+        );
+        assert_eq!(
+            c.events.recv(),
+            Some(SessionEvent::Tmux(TmuxAdapterMsg::ControlEnded))
+        );
+        assert_eq!(
+            c.events.recv(),
+            Some(SessionEvent::Output(Bytes::from_static(b"mid$ ")))
+        );
+        assert_eq!(
+            c.events.recv(),
+            Some(SessionEvent::Tmux(TmuxAdapterMsg::WireBytes(
+                Bytes::from_static(b"\x1bP1000p%output %0 hi\n")
+            )))
+        );
+        assert!(ctl.is_active());
+
+        // Case C: Exit followed by passthrough and a trailing partial DCS prefix `\x1bP10`,
+        // completed by the next chunk `00p%output %0 ok\n`.
+        tx.blocking_send(stream::SessionEvent::Data(Bytes::from_static(
+            b"%exit\n\x1b\\tail$ \x1bP10",
+        )))
+        .expect("send exit + partial dcs");
+        assert_eq!(
+            c.events.recv(),
+            Some(SessionEvent::Tmux(TmuxAdapterMsg::WireBytes(
+                Bytes::from_static(b"%exit\n")
+            )))
+        );
+        assert_eq!(
+            c.events.recv(),
+            Some(SessionEvent::Tmux(TmuxAdapterMsg::ControlEnded))
+        );
+        assert_eq!(
+            c.events.recv(),
+            Some(SessionEvent::Output(Bytes::from_static(b"tail$ ")))
+        );
+        assert!(!ctl.is_active());
+
+        tx.blocking_send(stream::SessionEvent::Data(Bytes::from_static(
+            b"00p%output %0 ok\n",
+        )))
+        .expect("complete dcs");
+        assert_eq!(
+            c.events.recv(),
+            Some(SessionEvent::Tmux(TmuxAdapterMsg::WireBytes(
+                Bytes::from_static(b"\x1bP1000p%output %0 ok\n")
+            )))
+        );
+        assert!(ctl.is_active());
     }
 }

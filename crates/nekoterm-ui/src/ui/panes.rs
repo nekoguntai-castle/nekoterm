@@ -679,6 +679,10 @@ impl<S> Workspace<S> {
     }
 
     /// Add a tab with a full pre-built layout tree and all of its leaf states, returning its index.
+    ///
+    /// Returns `None` without modifying the workspace if `tab_id` already exists, `layout` fails
+    /// [`Layout::check`] (e.g., duplicate `PaneId`s or invalid ratios), `panes` does not match
+    /// `layout`'s leaves 1-to-1, or any leaf `PaneId` already belongs to another tab.
     pub fn push_layout_tab(
         &mut self,
         tab_id: u64,
@@ -686,8 +690,23 @@ impl<S> Workspace<S> {
         name: Option<String>,
         mut layout: Layout,
         panes: Vec<(PaneId, S)>,
-    ) -> usize {
+    ) -> Option<usize> {
+        if self.tab_index_by_id(tab_id).is_some() {
+            return None;
+        }
         layout.normalize();
+        layout.check().ok()?;
+        let leaves = layout.leaves();
+        if leaves.is_empty() || panes.len() != leaves.len() {
+            return None;
+        }
+        let leaf_set: std::collections::HashSet<PaneId> = leaves.iter().copied().collect();
+        let mut seen = std::collections::HashSet::with_capacity(panes.len());
+        for (id, _) in &panes {
+            if !leaf_set.contains(id) || !seen.insert(*id) || self.panes.contains_key(id) {
+                return None;
+            }
+        }
         let first = layout.first_leaf();
         for (id, state) in panes {
             self.panes.insert(id, state);
@@ -703,14 +722,15 @@ impl<S> Workspace<S> {
             zoomed: None,
         });
         self.debug_check();
-        self.tabs.len() - 1
+        Some(self.tabs.len() - 1)
     }
 
     /// Atomically replace an existing tab's tiled layout tree (e.g. from tmux `%layout-change`),
     /// inserting `added_panes` and removing any old panes no longer present in `layout`.
     /// Preserves tab id, name, active/origin pane if still present, and upholds all workspace
     /// invariants. Returns the removed pane states, or `None` if `tab_id` is missing or `layout`
-    /// references panes belonging to another tab or missing from both the tab and `added_panes`.
+    /// fails [`Layout::check`] or references panes belonging to another tab or missing from both
+    /// the tab and `added_panes`.
     pub fn sync_tab_layout(
         &mut self,
         tab_id: u64,
@@ -719,20 +739,26 @@ impl<S> Workspace<S> {
     ) -> Option<Vec<(PaneId, S)>> {
         let tab_idx = self.tab_index_by_id(tab_id)?;
         layout.normalize();
+        layout.check().ok()?;
         let new_leaves = layout.leaves();
         if new_leaves.is_empty() {
             return None;
         }
-        let added_ids: std::collections::HashSet<PaneId> =
-            added_panes.iter().map(|(id, _)| *id).collect();
-        // Every leaf in `layout` must be either already in this tab or newly provided in `added_panes`.
+        let mut added_ids = std::collections::HashSet::with_capacity(added_panes.len());
+        for (id, _) in &added_panes {
+            if !added_ids.insert(*id) || self.panes.contains_key(id) {
+                return None;
+            }
+        }
+        // Every leaf in `layout` must be either already in this tab or newly provided in `added_panes`,
+        // and must never belong to a different tab.
         for &leaf in &new_leaves {
+            if self.tab_index_of(leaf).is_some_and(|i| i != tab_idx) {
+                return None;
+            }
             let in_tab = self.tabs[tab_idx].contains(leaf);
             let is_added = added_ids.contains(&leaf);
             if !in_tab && !is_added {
-                return None;
-            }
-            if is_added && self.panes.contains_key(&leaf) {
                 return None;
             }
         }
@@ -3366,17 +3392,19 @@ mod tests {
         };
         layout.normalize();
         let mut ws: Workspace<Fake> = Workspace::default();
-        let idx = ws.push_layout_tab(
-            42,
-            "Layout".into(),
-            Some("My tab".into()),
-            layout,
-            vec![
-                (p[0], fake("local")),
-                (p[1], fake("bm")),
-                (p[2], fake("ssh")),
-            ],
-        );
+        let idx = ws
+            .push_layout_tab(
+                42,
+                "Layout".into(),
+                Some("My tab".into()),
+                layout,
+                vec![
+                    (p[0], fake("local")),
+                    (p[1], fake("bm")),
+                    (p[2], fake("ssh")),
+                ],
+            )
+            .expect("valid layout tab");
         assert_eq!(idx, 0);
         ws.tabs[0].zoomed = Some(p[1]);
         ws.tabs[0].active = p[1];
@@ -3572,6 +3600,67 @@ mod tests {
         assert_eq!(ws.tabs[0].active, p[1]);
         assert!(ws.pane(p[0]).is_none());
         assert!(ws.pane(p[2]).is_none());
+        ws.check().expect("consistent");
+    }
+
+    #[test]
+    fn push_layout_tab_and_sync_tab_layout_reject_duplicate_and_cross_tab_panes() {
+        let p = ids(4);
+        let mut ws: Workspace<Fake> = Workspace::default();
+        ws.push_tab(1, "tab1".into(), p[0], fake("p0"));
+        ws.push_tab(2, "tab2".into(), p[1], fake("p1"));
+
+        // Duplicate leaf inside a layout is rejected by both push_layout_tab and sync_tab_layout.
+        let dup_layout = Layout::Split {
+            axis: Axis::Horizontal,
+            children: vec![(Layout::Leaf(p[2]), 0.5), (Layout::Leaf(p[2]), 0.5)],
+        };
+        assert!(
+            ws.push_layout_tab(
+                3,
+                "dup".into(),
+                None,
+                dup_layout.clone(),
+                vec![(p[2], fake("p2")), (p[3], fake("p3"))],
+            )
+            .is_none()
+        );
+        assert!(
+            ws.sync_tab_layout(1, dup_layout, vec![(p[2], fake("p2"))])
+                .is_none()
+        );
+
+        // Cross-tab leaf collision (referencing tab1's p0 inside tab2 or a new tab3) is rejected.
+        let cross_tab = Layout::Split {
+            axis: Axis::Horizontal,
+            children: vec![(Layout::Leaf(p[1]), 0.5), (Layout::Leaf(p[0]), 0.5)],
+        };
+        assert!(ws.sync_tab_layout(2, cross_tab, vec![]).is_none());
+        assert!(
+            ws.push_layout_tab(
+                3,
+                "cross".into(),
+                None,
+                Layout::Leaf(p[0]),
+                vec![(p[0], fake("dup0"))],
+            )
+            .is_none()
+        );
+
+        // Duplicate tab id is rejected.
+        assert!(
+            ws.push_layout_tab(
+                1,
+                "dup-id".into(),
+                None,
+                Layout::Leaf(p[2]),
+                vec![(p[2], fake("p2"))],
+            )
+            .is_none()
+        );
+
+        // Workspace remains completely consistent and untouched after all rejected operations.
+        assert_eq!(ws.tabs.len(), 2);
         ws.check().expect("consistent");
     }
 }
