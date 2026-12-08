@@ -77,7 +77,9 @@ pub enum InbandEvent {
     /// A transfer signature arrived within the quiet period after a declined or expired offer
     /// ([`InbandOptions::quiet_after_decline`]) and was shown as ordinary output, without an
     /// offer. Sent once per quiet period (more signatures in it extend it silently), so the GUI
-    /// can say why no offer came. `quiet` is the period's length.
+    /// can say why no offer came. `quiet` is the period's length: the period ends once `quiet`
+    /// has passed with no signature. A signature dropped only by `min_offer_interval` sends
+    /// nothing (a storm; the offer just made is on screen).
     OfferHeld {
         quiet: Duration,
     },
