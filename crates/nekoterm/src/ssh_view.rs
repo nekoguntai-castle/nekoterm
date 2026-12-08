@@ -3012,6 +3012,13 @@ impl SshView {
         host_key_for(&self.start, self.down_state.edited())
     }
 
+    /// What this pane is connected as now: its host for the Files toggle and its target. Both
+    /// change when "Edit and retry" points the pane elsewhere; a reconnect to the same target
+    /// keeps them.
+    pub fn connection_identity(&self) -> ConnectionIdentity {
+        (self.host_key(), self.current_target())
+    }
+
     pub(crate) fn files_destination(&self) -> Option<Destination> {
         self.files
             .as_ref()
@@ -5787,6 +5794,9 @@ pub fn keeps_quick_password(
 pub fn offer_matches_login(saved: &Destination, login: &Destination) -> bool {
     saved == login
 }
+
+/// What an SSH pane is connected as (`SshView::connection_identity`).
+pub type ConnectionIdentity = (crate::files_toggle::HostKey, Destination);
 
 /// Host identity of an SSH pane for the Files toggle: its bookmark while pointing at the bookmark,
 /// or its concrete target once retargeted via "Edit and retry" (or when opened without a bookmark).

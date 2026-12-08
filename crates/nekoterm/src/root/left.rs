@@ -2119,7 +2119,7 @@ impl Root {
         self.places.retain_live(&live);
         let alive = |id: &PaneId| live.iter().any(|(l, _)| l == id);
         self.follow_seen.retain(|id, _| alive(id));
-        self.follow_hosts.retain(|id, _| alive(id));
+        self.follow_hosts.retain(alive);
         for d in &mut self.docks {
             if d.owner.is_some_and(|(o, _)| !alive(&o)) {
                 d.owner = None;
@@ -2133,17 +2133,17 @@ impl Root {
     /// report from another host than the pane's own server (a nested `ssh`) counts as no folder.
     fn terminal_look(&mut self, cx: &gpui::App) -> Option<crate::files_follow::Seen<PaneId>> {
         let (id, ps) = self.ws.active_pane()?;
-        let dir = match &ps.view {
-            Pane::Ssh(v) => v.read(cx).terminal_reported_dir(cx),
+        let (dir, conn) = match &ps.view {
+            Pane::Ssh(v) => {
+                let v = v.read(cx);
+                (v.terminal_reported_dir(cx), v.connection_identity())
+            }
             _ => return None,
         };
         let folder = dir.and_then(|(host, path)| {
-            let mut home = self.follow_hosts.get(&id).cloned();
-            let ok = crate::files_follow::accept_host(&mut home, host.as_deref());
-            if let Some(h) = home {
-                self.follow_hosts.insert(id, h);
-            }
-            ok.then_some(path)
+            self.follow_hosts
+                .accept(id, &conn, host.as_deref())
+                .then_some(path)
         });
         Some(crate::files_follow::Seen { pane: id, folder })
     }

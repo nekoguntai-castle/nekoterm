@@ -1230,8 +1230,9 @@ pub struct Root {
     follow_terminal: bool,
     follow_pending_writes: u32,
     follow_written_gen: Option<u64>,
-    /// The host each pane first reported (see `files_follow::accept_host`).
-    follow_hosts: HashMap<PaneId, String>,
+    /// The host each pane first reported, kept with the connection it was learned on
+    /// (`files_follow::Homes`; the connection is `SshView::connection_identity`).
+    follow_hosts: crate::files_follow::Homes<PaneId, crate::ssh_view::ConnectionIdentity>,
     follow_seen: HashMap<PaneId, crate::files_follow::Seen<PaneId>>,
     /// Where the docked Server view was for each SSH terminal (`files_place`; session only).
     places: crate::files_place::Places<PaneId, files_toggle::HostKey, crate::files::Place>,
@@ -1870,7 +1871,7 @@ impl Root {
             follow_terminal: false,
             follow_pending_writes: 0,
             follow_written_gen: None,
-            follow_hosts: HashMap::new(),
+            follow_hosts: Default::default(),
             follow_seen: HashMap::new(),
             places: Default::default(),
             local: None,
@@ -19115,6 +19116,82 @@ mod tests {
                 assert_eq!(ps.live_bookmark_id(cx), None);
                 assert_eq!(ps.live_quick_text(cx), None);
             });
+        });
+    }
+
+    /// An edited tab is no longer its bookmark: when the profile it uses is deleted, it drops the
+    /// deleted id but does not take the bookmark's current profile or colour back.
+    #[cfg(not(windows))]
+    #[gpui::test]
+    async fn an_edited_tab_keeps_its_layers_when_its_profile_is_deleted(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use nekoterm_store::profiles::{ProfileChange, ProfileChangeKind};
+        let store = Store::open_in_memory().expect("mem");
+        let used = store
+            .create_profile("used", Default::default())
+            .expect("profile");
+        let later = store
+            .create_profile("later", Default::default())
+            .expect("profile");
+        // The bookmark now names another profile and colour than the tab opened with.
+        let mut b = nekoterm_store::Bookmark::ssh("one", "one.example", "u");
+        b.color = Some("#bookmark".into());
+        b.profile_id = Some(later.id.clone());
+        let b = store.create_bookmark(b).expect("bookmark");
+        let (root, cx) = cx.add_window_view(|w, cx| Root::new_in_memory_for_test(store, w, cx));
+        let id = cx.update(|w, app| {
+            root.update(app, |r, cx| {
+                let id = r
+                    .open_stream_at(
+                        test_telnet_plan("one.example", Some(&b.id)),
+                        Placement::NewTab,
+                        w,
+                        cx,
+                    )
+                    .expect("stream pane");
+                let view = match r.ws.pane(id).map(|ps| &ps.view) {
+                    Some(Pane::Stream(v)) => v.clone(),
+                    _ => panic!("not a stream pane"),
+                };
+                if let Some(ps) = r.ws.pane_mut(id) {
+                    ps.layers.profile_id = Some(used.id.clone());
+                    ps.layers.set_tint(Some("#opened".into()));
+                }
+                view.update(cx, |v, cx| v.edit_target_for_test("two.example", 23, w, cx));
+                id
+            })
+        });
+        let report = cx.update(|_, app| {
+            crate::app::services(app)
+                .expect("services")
+                .store()
+                .delete_profile(&used.id)
+                .expect("delete")
+        });
+        cx.update(|w, app| {
+            root.update(app, |r, cx| {
+                r.on_profile_change(
+                    ProfileChange {
+                        kind: ProfileChangeKind::Deleted,
+                        ids: vec![used.id.clone()],
+                        default_cleared: report.default_cleared,
+                        bookmarks_cleared: report.bookmarks_cleared,
+                    },
+                    w,
+                    cx,
+                )
+            })
+        });
+        cx.run_until_parked();
+        root.read_with(cx, |r, _| {
+            let ps = r.ws.pane(id).expect("pane");
+            assert_eq!(ps.layers.profile_id, None, "the deleted id is gone");
+            assert_eq!(
+                ps.layers.tint.as_deref(),
+                Some("#opened"),
+                "the edited tab keeps the colour it had"
+            );
         });
     }
 
