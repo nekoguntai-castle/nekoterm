@@ -383,7 +383,7 @@ impl Root {
             // own write read back keeps what is known here.
             let stored = s(left_panel::keys::MEMORY)
                 .as_deref()
-                .and_then(left_panel::PanelMemory::parse);
+                .and_then(|w| left_panel::PanelMemory::parse(w, saved));
             if self.panel_loaded {
                 let changed = self.panel_saved != saved;
                 self.view_last =
@@ -450,12 +450,14 @@ impl Root {
     }
 
     /// The panel's memory as the settings hold it ([`left_panel::PanelMemory`]).
-    pub(super) fn memory_setting(&self) -> serde_json::Value {
+    /// It is written for the saved sides it goes with (views in their own windows left out, as
+    /// the sides are written), so a read of other sides never takes it.
+    pub(super) fn memory_setting(&self, cx: &gpui::App) -> serde_json::Value {
         left_panel::PanelMemory {
             last: self.view_last,
             widened: self.widened,
         }
-        .to_setting()
+        .to_setting(crate::view_window::floats(cx).strip(self.panel_saved))
         .into()
     }
 
@@ -473,7 +475,7 @@ impl Root {
         // ago is never written back on a side here.
         kept.floats = crate::view_window::floats(cx);
         let values = kept.to_settings();
-        let memory = self.memory_setting();
+        let memory = self.memory_setting(cx);
         self.panel_pending_writes = self.panel_pending_writes.saturating_add(1);
         app::with_store(
             cx,
@@ -573,8 +575,9 @@ impl Root {
             self.panel.sides = next.sides;
             // The pick made before the drawer, not a transient reveal that is on screen.
             self.panel_saved = saved;
-            self.sync_widths(true, window, cx);
+            // Before the widths are synced: what they save carries it.
             self.view_last = next.last;
+            self.sync_widths(true, window, cx);
             self.save_panel(cx);
             let opened_for_drawer = std::mem::take(&mut self.quick_drawer_opened_sidebar);
             // `!next.open`: the drawer was the only view on screen (the sides collapse).
@@ -627,6 +630,22 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.show_sides_with(sides, saved, save, None, window, cx);
+    }
+
+    /// [`Root::show_sides`] with where the views were remembered decided by the caller (`last`:
+    /// a placement on purpose, [`left_panel::LastSides::placed`]) instead of merged from the
+    /// change. Either way the final value is what the saves below write (the widths' and the
+    /// panel's), so the disk never keeps what the window dropped.
+    fn show_sides_with(
+        &mut self,
+        sides: Sides,
+        saved: Sides,
+        save: bool,
+        last: Option<left_panel::LastSides>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let was_in_left = self.left_has_focus(window, cx);
         let changed = self.panel_saved != saved;
         // What the drawer's side goes back to when the drawer alone is toggled off
@@ -651,15 +670,18 @@ impl Root {
         let before = self.panel.sides;
         self.panel.sides = sides;
         self.panel_saved = saved;
+        // Before the widths are synced: what they save carries it.
+        let last_before = self.view_last;
+        self.view_last =
+            last.unwrap_or_else(|| self.view_last.moved(before, sides, self.panel.floats));
         self.sync_widths(true, window, cx);
-        self.view_last = self.view_last.moved(before, sides, self.panel.floats);
         // A view that comes onto a side leaves its own window: never in both places. The
         // app-wide list changes first, so the panel save below (which leaves the views in windows
         // off the sides) keeps the view just docked.
         let floats_before = self.panel.floats;
         self.panel.floats = floats_before.off(sides).off(saved);
         self.floats_changed(floats_before, window, cx);
-        if save && changed {
+        if save && (changed || self.view_last != last_before) {
             self.save_panel(cx);
         }
         if !sides.shows(qc) && self.quick_drawer_opened_sidebar {
@@ -692,7 +714,7 @@ impl Root {
     /// "Show local files" on the Server view of a tab that is not SSH: This computer takes the
     /// Server view's place (as the old switch's Local did).
     /// In its own window, This computer takes that window (`left_panel::local_instead`).
-    fn show_local_instead(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn show_local_instead(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.foreign(window) {
             self.in_own_window(false, cx, |r, window, cx| r.show_local_instead(window, cx));
             return;
@@ -3201,7 +3223,10 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.view_last = next.last;
+        let last_before = self.view_last;
+        if !next.open {
+            self.view_last = next.last;
+        }
         let floats_before = self.panel.floats;
         self.panel.floats = next.floats;
         // The app-wide list first: the panel saves below leave its views off the sides.
@@ -3209,7 +3234,10 @@ impl Root {
         if !next.open {
             // Collapse to the rail: the views are kept for when it opens again. A view that went
             // to its own window is not among them (the sides are as decided).
-            if self.panel.sides != next.sides || self.panel_saved != next.sides {
+            if self.panel.sides != next.sides
+                || self.panel_saved != next.sides
+                || self.view_last != last_before
+            {
                 self.panel.sides = next.sides;
                 self.panel_saved = next.sides;
                 self.save_panel(cx);
@@ -3219,11 +3247,10 @@ impl Root {
             cx.notify();
             return;
         }
-        self.set_sides(next.sides, window, cx);
-        // Recorded once, as decided: `show_sides` ran `LastSides::moved` again from the sides it
-        // had, which would merge into what a placement on purpose forgot
+        // Recorded once, as decided, and saved so: merging the change again
+        // (`LastSides::moved`) would put back what a placement on purpose forgot
         // (`LastSides::placed`).
-        self.view_last = next.last;
+        self.show_sides_with(next.sides, next.sides, true, Some(next.last), window, cx);
         // Sides that are already the saved ones and hidden: the call above opens them.
         if !self.sidebar_visible {
             self.set_sidebar_visible(true, window, cx);
