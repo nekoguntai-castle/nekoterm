@@ -220,6 +220,22 @@ impl<P: Eq + std::hash::Hash + Clone, C: PartialEq + Clone> Followed<P, C> {
     pub fn retain(&mut self, mut keep: impl FnMut(&P) -> bool) {
         self.by_pane.retain(|p, _| keep(p));
     }
+
+    /// Take the records of `panes` out (their tab moves to another window): home and last look
+    /// leave together, with the connection they were learned on.
+    pub fn take_panes(&mut self, panes: &[P]) -> Followed<P, C> {
+        Followed {
+            by_pane: panes
+                .iter()
+                .filter_map(|p| self.by_pane.remove_entry(p))
+                .collect(),
+        }
+    }
+
+    /// Take in the records that came with a moved tab (`take_panes` in the window it left).
+    pub fn absorb(&mut self, moved: Followed<P, C>) {
+        self.by_pane.extend(moved.by_pane);
+    }
 }
 
 /// Why "Go to terminal folder" is not available, in plain words.
@@ -415,6 +431,29 @@ mod tests {
         assert!(homes.accept(&1, &"conn-a", None));
         // Another pane learns its own.
         assert!(homes.accept(&3, &"conn-a", Some("b.example")));
+    }
+
+    #[test]
+    fn a_moved_panes_record_leaves_whole_and_arrives_whole() {
+        // The pane's tab moves to another window: its home and its last look go together, and
+        // the window it left keeps nothing for it.
+        let mut from: Followed<u32, &str> = Followed::default();
+        assert!(from.accept(&1, &"host a", Some("a.example")));
+        from.note(&"host a", seen(1, Some("/srv/app")));
+        assert!(from.accept(&2, &"host a", Some("a.example")));
+        let moved = from.take_panes(&[1]);
+        assert!(from.last(&1, &"host a").is_none());
+        // Pane 2 stayed, and still has its home: a nested host is refused.
+        assert!(!from.accept(&2, &"host a", Some("nested.example")));
+        let mut to: Followed<u32, &str> = Followed::default();
+        to.absorb(moved);
+        // The home came along: the nested host is still refused, the home still accepted.
+        assert!(!to.accept(&1, &"host a", Some("nested.example")));
+        assert!(to.accept(&1, &"host a", Some("a.example")));
+        assert_eq!(
+            to.last(&1, &"host a").and_then(|s| s.folder.as_deref()),
+            Some("/srv/app")
+        );
     }
 
     #[test]
