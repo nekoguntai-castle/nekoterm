@@ -74,6 +74,8 @@ use opened_from::OpenedFrom;
 mod quick;
 mod strip;
 mod tab_menu;
+#[cfg(all(test, not(windows)))]
+mod tab_move_tests;
 mod tmux;
 mod toolbar;
 
@@ -1408,6 +1410,10 @@ pub struct Root {
     tab_tear_off_hint: Rc<Cell<bool>>,
     quick: Option<(Entity<QuickConnect>, Vec<Subscription>)>,
     toasts: Entity<ToastHost>,
+    /// Tests: every toast this root pushed, in order (the toast queue merges identical texts, so
+    /// its length does not count pushes).
+    #[cfg(all(test, not(windows)))]
+    toast_log: Vec<String>,
     pending: PendingQueue,
     /// The in-memory profile is in use: nothing is saved (a banner says so).
     temporary: bool,
@@ -1979,6 +1985,8 @@ impl Root {
             tab_tear_off_hint: Rc::new(Cell::new(false)),
             quick: None,
             toasts,
+            #[cfg(all(test, not(windows)))]
+            toast_log: Vec::new(),
             pending: PendingQueue::default(),
             temporary: false,
             profile_existed: false,
@@ -6233,6 +6241,8 @@ impl Root {
     fn toast(&mut self, level: ToastLevel, text: String, cx: &mut Context<Self>) {
         // Toasts carry text from servers, files and errors: one line, no control or bidi characters, capped.
         let text = crate::ui::display::message_text(&text);
+        #[cfg(all(test, not(windows)))]
+        self.toast_log.push(text.clone());
         self.toasts.update(cx, |t, cx| {
             t.push(level, text, cx);
         });
@@ -6869,7 +6879,7 @@ impl Root {
             return;
         }
         if self.tmux_gateways.contains_key(&id) {
-            self.detach_tmux_gateway(id, window, cx);
+            self.detach_tmux_gateway(id, tmux::TmuxEnd::GatewayClosed, window, cx);
         }
         if self.ws.pane(id).is_some()
             && let Some(t) = back_to
@@ -7102,6 +7112,10 @@ impl Root {
             );
             return;
         }
+        if let Some(why) = self.tab_move_refusal(tab_id) {
+            self.toast(ToastLevel::Info, why.message(), cx);
+            return;
+        }
         if !self.can_tear_off_tab(tab_id) {
             return;
         }
@@ -7114,7 +7128,7 @@ impl Root {
     pub(crate) fn can_tear_off_tab(&self, tab_id: u64) -> bool {
         !self.closing_window
             && self.modals.is_empty()
-            && !self.is_tmux_tab(tab_id)
+            && self.tab_move_refusal(tab_id).is_none()
             && self.ws.tabs.len() > 1
             && self.ws.tab_index_by_id(tab_id).is_some()
     }
@@ -7127,7 +7141,10 @@ impl Root {
         Option<crate::ui::panes::Layout>,
         std::collections::HashMap<PaneId, f32>,
     )> {
-        if self.closing_window || !self.modals.is_empty() || self.is_tmux_tab(tab_id) {
+        // The same refusal as the move itself (`tab_move`): the overlay never offers a drop that
+        // would be refused.
+        if self.closing_window || !self.modals.is_empty() || self.tab_move_refusal(tab_id).is_some()
+        {
             return None;
         }
         let idx = self.ws.tab_index_by_id(tab_id)?;
@@ -7205,12 +7222,10 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<(crate::window_hub::TabTransferBundle, Option<String>)> {
-        if self.closing_window || !self.modals.is_empty() || self.is_tmux_tab(tab_id) {
+        if self.closing_window || !self.modals.is_empty() || self.tab_move_refusal(tab_id).is_some()
+        {
             return None;
         }
-        // Moving a gateway tab to another window detaches its tmux control session cleanly first
-        // so its virtual tabs in this window do not become orphaned across windows.
-        self.detach_tmux_gateways_in_tab(tab_id, window, cx);
         let old_idx = self.ws.tab_index_by_id(tab_id)?;
         let old_active = self.ws.active;
         let mut detached = self.ws.take_tab(old_idx)?;
@@ -7241,6 +7256,9 @@ impl Root {
         {
             self.asked_in_window = None;
         }
+        // The Files view's records of these panes, and the docked browsers of hosts that have no
+        // pane left here, go along (`tab_move`).
+        let files = self.take_moved_files(&moved_ids, &detached, window, cx);
         self.sync_unlock_dialog(window, cx);
         let quick_saves = self.quick_saves.take_entries(&moved_ids);
 
@@ -7277,7 +7295,8 @@ impl Root {
         }
 
         if !self.ws.is_empty() {
-            self.reap_docks(window, cx);
+            // No `reap_docks` here: a move is not a close, so it never closes or asks about a
+            // browser (`take_moved_files` decided the fate of the moved hosts' ones).
             if !preview_survives_close(old_idx, old_active) && self.preview.take().is_some() {
                 self.note_preview_dropped(cx);
                 self.refresh_palette(window, cx);
@@ -7293,6 +7312,7 @@ impl Root {
                 detached,
                 quick_saves,
                 asks: moved_asks,
+                files,
             },
             pending_toast,
         ))
@@ -7345,12 +7365,14 @@ impl Root {
                 detached: rolled_back,
                 quick_saves: bundle.quick_saves,
                 asks: bundle.asks,
+                files: bundle.files,
             }));
         }
         let recheck = self.quick_saves.insert_entries(bundle.quick_saves);
         for id in recheck {
             self.quick_established(id, cx);
         }
+        self.adopt_moved_files(bundle.files, window, cx);
         self.x11_asks.extend(bundle.asks.x11);
         self.agent_fwd_asks.extend(bundle.asks.agent_fwd);
         if dock.is_none() {
@@ -7467,6 +7489,13 @@ impl Root {
     #[cfg(all(test, not(windows)))]
     pub(crate) fn toasts_entity_id_for_test(&self) -> gpui::EntityId {
         self.toasts.entity_id()
+    }
+
+    /// Every toast this root pushed, oldest first (a push the queue merged with an identical
+    /// one still counts).
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn toast_texts_for_test(&self) -> Vec<String> {
+        self.toast_log.clone()
     }
 
     #[cfg(all(test, not(windows)))]
@@ -17877,6 +17906,29 @@ fn take_moved_asks<T>(
     }
     *queue = kept;
     moved
+}
+
+/// What the Files view kept for a tab's panes, the docked browsers that go with it, and what the
+/// strips held for them, when the tab moves to another window (`tab_move`;
+/// `Root::take_moved_files`, `Root::adopt_moved_files`).
+pub(crate) struct MovedFiles {
+    places: Vec<((PaneId, files_toggle::HostKey), crate::files::Place)>,
+    follow_hosts: Vec<(PaneId, String)>,
+    follow_seen: Vec<(PaneId, crate::files_follow::Seen<PaneId>)>,
+    docks: Vec<left::Dock>,
+    strip: crate::transfer_strip_view::MovedStrip,
+    queue: MovedQueue,
+}
+
+/// Drop uploads that waited for a browser of a host whose last pane moved, and that browser's
+/// opening, per host; `from`: the window they were taken from (`tab_move::queue_arrival`).
+pub(crate) struct MovedQueue {
+    from: gpui::WindowId,
+    hosts: Vec<(
+        files_toggle::HostKey,
+        Option<Vec<left::PendingDropUpload>>,
+        Option<Instant>,
+    )>,
 }
 
 /// The pending questions that travel with a tab to another window.

@@ -582,6 +582,9 @@ pub struct FilesView {
     /// The window this view was last drawn in: a conflict question waits for that window's dialogs,
     /// not for another window's. Identity only; set when the view is drawn.
     host_window: Option<gpui::WindowId>,
+    /// Tests: a dialog counted as open (`open_dialog_entities`) without building one.
+    #[cfg(all(test, not(windows)))]
+    dialog_for_test: Option<gpui::EntityId>,
     private: bool,
     edits: edit::EditManager,
     edit_watch: Option<Task<()>>,
@@ -786,6 +789,8 @@ impl FilesView {
             edit_conflict_seq: HashMap::new(),
             conflict_retry: false,
             host_window: None,
+            #[cfg(all(test, not(windows)))]
+            dialog_for_test: None,
             private,
             edits,
             edit_watch: None,
@@ -1090,6 +1095,19 @@ impl FilesView {
     #[cfg(all(test, not(windows)))]
     pub fn add_row_for_test(&mut self, row: Row) {
         self.board.add(row);
+    }
+
+    /// Count `id` as an open dialog of this view (`open_dialog_entities`).
+    #[cfg(all(test, not(windows)))]
+    pub fn set_dialog_open_for_test(&mut self, id: gpui::EntityId) {
+        self.dialog_for_test = Some(id);
+    }
+
+    /// The folder shown, as if a listing of it had come.
+    #[cfg(all(test, not(windows)))]
+    pub fn set_cwd_for_test(&mut self, path: &str) {
+        self.cwd = RemotePath::new(path.as_bytes().to_vec());
+        self.pending_cwd = None;
     }
 
     /// The routes of the transfers that still run (for the count on the rail).
@@ -1606,6 +1624,8 @@ impl FilesView {
         for (d, _) in self.edit_conflict_dialogs.values() {
             ids.push(d.entity_id());
         }
+        #[cfg(all(test, not(windows)))]
+        ids.extend(self.dialog_for_test);
         ids
     }
 

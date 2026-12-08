@@ -2174,6 +2174,9 @@ pub fn tear_off_tab_to_new_window(source_win: WindowId, tab_id: u64, cx: &mut Ap
     else {
         return false;
     };
+    if refuse_tab_move(src_handle, tab_id, cx) {
+        return false;
+    }
     let can_tear = src_handle
         .update(cx, |view, _, cx| {
             let Ok(root) = view.downcast::<Root>() else {
@@ -2250,6 +2253,34 @@ pub fn tear_off_tab_to_new_window(source_win: WindowId, tab_id: u64, cx: &mut Ap
     }
 }
 
+/// A tab that may not leave its window (`tab_move::refusal`: tmux) is refused with a toast in that
+/// window saying why. Returns true when refused.
+fn refuse_tab_move(src: AnyWindowHandle, tab_id: u64, cx: &mut App) -> bool {
+    let why = src
+        .update(cx, |view, _, cx| match view.downcast::<Root>() {
+            Ok(root) => root.read(cx).tab_move_refusal(tab_id),
+            Err(_) => None,
+        })
+        .ok()
+        .flatten();
+    match why {
+        Some(why) => {
+            toast_in(src, why.message(), cx);
+            true
+        }
+        None => false,
+    }
+}
+
+/// An info toast in the window of `handle`.
+fn toast_in(handle: AnyWindowHandle, text: String, cx: &mut App) {
+    let _ = handle.update(cx, |view, _, cx| {
+        if let Ok(root) = view.downcast::<Root>() {
+            root.update(cx, |r, cx| r.toast_public(ToastLevel::Info, text, cx));
+        }
+    });
+}
+
 /// Transfer `tab_id` from `source_win` into `dest_win` (either at strip `slot`, or docked beside
 /// `dock` pane/dir, or appended when both are `None`). Closes `source_win` cleanly if that was its
 /// last tab.
@@ -2274,6 +2305,9 @@ pub fn transfer_tab_to_window(
         (s.handle, d.handle)
     };
 
+    if refuse_tab_move(src_handle, tab_id, cx) {
+        return false;
+    }
     // Refuse moving the last tab out of a window that still has active docked SFTP transfers.
     let blocked_by_docked_transfers = src_handle
         .update(cx, |view, _, cx| {
@@ -2310,6 +2344,26 @@ pub fn transfer_tab_to_window(
     let Some((src_layout, src_headers)) = src_movable else {
         return false;
     };
+
+    // The docked browsers that would come along (`tab_move`): one with running transfers is not
+    // closed here in favour of this window's own browser of the same host.
+    let travelling = src_handle
+        .update(cx, |view, _, cx| match view.downcast::<Root>() {
+            Ok(root) => root.read(cx).travelling_docks(tab_id, cx),
+            Err(_) => Vec::new(),
+        })
+        .unwrap_or_default();
+    let dst_refusal = dst_handle
+        .update(cx, |view, _, cx| match view.downcast::<Root>() {
+            Ok(root) => root.read(cx).dock_arrival_refusal(&travelling),
+            Err(_) => None,
+        })
+        .ok()
+        .flatten();
+    if let Some(why) = dst_refusal {
+        toast_in(src_handle, why.message(), cx);
+        return false;
+    }
 
     let dst_ok = dst_handle
         .update(cx, |view, window, cx| {
@@ -3305,6 +3359,8 @@ pub(crate) struct TabTransferBundle {
     pub(crate) detached: DetachedTab<crate::root::PaneState>,
     pub(crate) quick_saves: Vec<(PaneId, crate::quick_save::TakenEntry)>,
     pub(crate) asks: crate::root::MovedAsks,
+    /// Files view places of its panes and the docked browsers that go along (`tab_move`).
+    pub(crate) files: crate::root::MovedFiles,
 }
 
 // ---------------------------------------------------------------- watch-folder auto-sync
