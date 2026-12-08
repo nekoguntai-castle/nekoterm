@@ -25,6 +25,7 @@ use crate::files::board;
 use crate::files_toggle;
 use crate::notice_view::{NoticeEvent, NoticeKind, NoticeView, WelcomeAction};
 use crate::palette_view::CommandPalette;
+use crate::pane_origin::{self, LocalOrigin, OriginRecord};
 use crate::quick_connect::{QuickConnect, QuickEvent};
 use crate::quick_form;
 use crate::quick_save;
@@ -67,7 +68,9 @@ mod ctx_menu;
 mod layouts;
 mod left;
 mod look;
+mod opened_from;
 pub use look::WindowStatus;
+use opened_from::OpenedFrom;
 mod quick;
 mod strip;
 mod tab_menu;
@@ -95,6 +98,12 @@ pub(crate) enum Pane {
     RemoteDesktop(Entity<RemoteDesktopView>),
     /// A tab with no session: "What's new", or a Reconnect tab after an update (`notice_view`).
     Notice(Entity<NoticeView>),
+}
+
+/// The "needs you" mark of a pane asking `q` (`Pane::needs_you`): the rule of
+/// `pane_question::needs_you`, so a security-key touch marks its pane even when it fits.
+fn pane_needs_you(q: Option<crate::pane_question::Question>) -> bool {
+    q.is_some_and(|q| crate::pane_question::needs_you(&q))
 }
 
 impl Pane {
@@ -289,10 +298,10 @@ impl Pane {
             Pane::Local(_) | Pane::Notice(_) => None,
         }
     }
-    /// A question too small for this pane that is not shown in the window: the pane's "needs you"
-    /// mark (and its tab's attention mark).
+    /// The pane's "needs you" mark (and its tab's attention mark): a question too small for this
+    /// pane, or a security-key touch it waits for (`pane_question::needs_you`).
     fn needs_you(&self, cx: &gpui::App) -> bool {
-        self.question(cx).is_some_and(|q| !q.fits)
+        pane_needs_you(self.question(cx))
     }
     /// The handle the window's dialog for this pane's question tracks.
     fn dialog_focus(&self, cx: &gpui::App) -> Option<FocusHandle> {
@@ -321,13 +330,14 @@ impl Pane {
             Pane::Local(_) | Pane::Notice(_) => Vec::new(),
         }
     }
-    /// The last question of this pane the user answered or cancelled.
-    fn answered(&self, cx: &gpui::App) -> Option<crate::pane_question::QuestionId> {
+    /// What this pane records as answered (`pane_question::Answered`).
+    fn answered(&self, cx: &gpui::App) -> crate::pane_question::Answered {
+        use crate::pane_question::Answered;
         match self {
             Pane::Ssh(v) => v.read(cx).answered(),
-            Pane::Stream(v) => v.read(cx).answered(),
-            Pane::RemoteDesktop(v) => v.read(cx).answered(),
-            Pane::Local(_) | Pane::Notice(_) => None,
+            Pane::Stream(v) => Answered::of_question(v.read(cx).answered()),
+            Pane::RemoteDesktop(v) => Answered::of_question(v.read(cx).answered()),
+            Pane::Local(_) | Pane::Notice(_) => Answered::default(),
         }
     }
     /// The body of the window's dialog for question `id` of this pane (None: not open any more).
@@ -383,8 +393,9 @@ pub(crate) struct PaneState {
     title: String,
     /// The title the program or server set (OSC 0 and 2), sanitised: secondary text in the tab's tooltip.
     osc: String,
-    /// The bookmark this session was opened from (reconnect reloads it).
-    bookmark_id: Option<String>,
+    /// The bookmark this session was opened from (reconnect reloads it). Read only through
+    /// `live_bookmark_id`: an edited tab is no longer its bookmark (`opened_from`).
+    opened_from: OpenedFrom,
     /// The fingerprint of the resolved bookmark this tab was opened (or last connected) with; a
     /// reconnect whose bookmark now differs asks first. `None` for tabs without a bookmark.
     fingerprint: Option<String>,
@@ -409,6 +420,9 @@ pub(crate) struct PaneState {
     /// Per-pane broadcast opt-out: excluded from `eligible_panes`; turning on ejects immediately,
     /// turning off never auto-rejoins an in-flight broadcast.
     broadcast_opt_out: bool,
+    /// What opened this pane when it is a local PTY pane (`pane_origin`): the one thing session
+    /// restore, the update restart and layout capture read to say what the pane was.
+    origin: LocalOrigin,
     /// The subscription to the view's events. Its closure captures the pane id, never a tab.
     _sub: Option<Subscription>,
 }
@@ -448,9 +462,34 @@ impl PaneState {
 
     /// The bookmark a reconnect, a tint or a saved layout may use for this pane: the one it was
     /// opened from, unless "Edit and retry" retargeted it (an edited tab no longer is that host).
-    /// The view owns the edited flag, so ask it rather than trusting the copy in `bookmark_id`.
+    /// The view owns the edited flag, so ask it; the stored id cannot be read any other way.
     fn live_bookmark_id(&self, cx: &gpui::App) -> Option<&str> {
-        live_bookmark(self.bookmark_id.as_deref(), self.is_edited(cx))
+        self.opened_from.live(self.is_edited(cx))
+    }
+
+    /// A store read made for this pane's bookmark `read_for` (its `live_bookmark_id` when the read
+    /// started) may be applied now: the pane is still that bookmark's. An "Edit and retry" (or a
+    /// save as bookmark) while the read ran makes it stale.
+    fn bookmark_read_applies(&self, read_for: Option<&str>, cx: &gpui::App) -> bool {
+        self.live_bookmark_id(cx) == read_for
+    }
+
+    /// What a local pane was, for every way a pane is written down (session restore, the update
+    /// restart, saved layouts). `None` for panes that are not local PTY panes.
+    fn local_origin_record(&self, label: &str, cx: &gpui::App) -> Option<OriginRecord> {
+        let Pane::Local(v) = &self.view else {
+            return None;
+        };
+        let cwd = v
+            .read(cx)
+            .start_dir()
+            .map(|d| d.into_path().to_string_lossy().into_owned());
+        Some(pane_origin::origin_record(
+            &self.origin,
+            self.live_bookmark_id(cx),
+            label,
+            cwd,
+        ))
     }
 
     /// The quick-connect text this pane was opened from, unless "Edit and retry" retargeted it.
@@ -472,7 +511,7 @@ impl PaneState {
             files,
             private: self.private,
             edited: self.is_edited(cx),
-            bookmark_id: self.bookmark_id.as_deref(),
+            bookmark_id: self.live_bookmark_id(cx),
             quick_text: self.quick_text.as_deref(),
         }
     }
@@ -1232,9 +1271,10 @@ pub struct Root {
     follow_terminal: bool,
     follow_pending_writes: u32,
     follow_written_gen: Option<u64>,
-    /// The host each pane first reported (see `files_follow::accept_host`).
-    follow_hosts: HashMap<PaneId, String>,
-    follow_seen: HashMap<PaneId, crate::files_follow::Seen<PaneId>>,
+    /// Per pane: the host it first reported and the last look acted on, both kept with the
+    /// connection they were learned on (`files_follow::Followed`; the connection is
+    /// `SshView::connection_identity`).
+    follow: crate::files_follow::Followed<PaneId, crate::ssh_view::ConnectionIdentity>,
     /// Where the docked Server view was for each SSH terminal (`files_place`; session only).
     places: crate::files_place::Places<PaneId, files_toggle::HostKey, crate::files::Place>,
     /// The local browser of the docked Files view.
@@ -1319,8 +1359,9 @@ pub struct Root {
     modal_focus: crate::ui::focus::SavedFocus<crate::ui::focus::SavedPlace<FocusHandle>>,
     palette_view: Option<(Entity<CommandPalette>, Subscription)>,
     toolbar_editor: Option<(Entity<crate::toolbar_editor::ToolbarEditor>, Subscription)>,
-    /// Toolbar writes, one at a time in the order asked (`Root::commit_toolbar`).
-    toolbar_commits: crate::edit_merge::Serial<toolbar::ToolbarCommit>,
+    /// This window's toolbar writes: queued, running, and stored but not yet reloaded
+    /// (`Root::commit_toolbar`, `toolbar::ToolbarWrites`).
+    toolbar_writes: toolbar::ToolbarWrites,
     /// The customize editor whose Done is being saved.
     toolbar_saving: Option<gpui::EntityId>,
     known_bookmarks: std::collections::HashSet<String>,
@@ -1873,8 +1914,7 @@ impl Root {
             follow_terminal: false,
             follow_pending_writes: 0,
             follow_written_gen: None,
-            follow_hosts: HashMap::new(),
-            follow_seen: HashMap::new(),
+            follow: Default::default(),
             places: Default::default(),
             local: None,
             left_stack: Rc::new(Cell::new(None)),
@@ -1914,7 +1954,7 @@ impl Root {
             modal_focus: Default::default(),
             palette_view: None,
             toolbar_editor: None,
-            toolbar_commits: Default::default(),
+            toolbar_writes: Default::default(),
             toolbar_saving: None,
             known_bookmarks: std::collections::HashSet::new(),
             known_quick_commands: std::collections::HashSet::new(),
@@ -2431,6 +2471,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         self.phase = Phase::Failed(f);
+        self.toolbar_store_gone();
         self.open_initial(window, cx);
         self.pump_external(window, cx);
         cx.notify();
@@ -2463,6 +2504,7 @@ impl Root {
         self.sidebar.update(cx, |s, cx| s.reload(cx));
         self.quick_drawer.update(cx, |q, cx| q.reload(cx));
         self.refresh_toolbar_refs(cx);
+        self.reload_discovery_saved_marks(cx);
     }
 
     pub(crate) fn on_runtime_store_ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2500,6 +2542,13 @@ impl Root {
                 );
                 cx.notify();
             }
+            // A toolbar this window stored is shown until a reload carrying it lands (this one,
+            // when it was read after the write or holds the same toolbar).
+            if self.toolbar_reload_landed(generation) {
+                self.measured.set(None);
+                self.apply_sizes(window, cx);
+                cx.notify();
+            }
         }
         if let Some(change) = profile_change {
             self.on_profile_change(change, window, cx);
@@ -2520,8 +2569,23 @@ impl Root {
         self.revalidate_offers(cx);
         self.refresh_tints(window, cx);
         self.refresh_toolbar_refs(cx);
+        self.reload_discovery_saved_marks(cx);
         self.sync_focus(window, cx);
         cx.notify();
+    }
+
+    /// Reload the saved marks of an open host discovery dialog: on every bookmarks change and when
+    /// the store becomes ready (a dialog opened before that found no store to load from).
+    fn reload_discovery_saved_marks(&self, cx: &mut Context<Self>) {
+        for m in &self.modals {
+            if let Ok(d) = m
+                .view
+                .clone()
+                .downcast::<crate::host_discovery_ui::HostDiscoveryDialog>()
+            {
+                d.update(cx, |d, cx| d.reload_saved(cx));
+            }
+        }
     }
 
     fn reload_all_files_pins(&self, cx: &mut Context<Self>) {
@@ -2767,6 +2831,14 @@ impl Root {
                         self.name_tab_of_pane(pane, n, window, cx);
                     }
                 }
+                TabKind::Target { target } => {
+                    let name = rec.name.clone();
+                    let kind = NoticeKind::restored_target(target, rec.title.clone());
+                    let pane = self.open_notice_tab(kind, window, cx);
+                    if let (Some(n), Some(pane)) = (name, pane) {
+                        self.name_tab_of_pane(pane, &n, window, cx);
+                    }
+                }
                 _ => {
                     // The Reconnect tab carries the name; it moves to the tab that replaces it.
                     let name = rec.name.clone();
@@ -2870,7 +2942,7 @@ impl Root {
             view: pane,
             title: title.clone(),
             osc: String::new(),
-            bookmark_id: None,
+            opened_from: OpenedFrom::new(None),
             fingerprint: None,
             layers: Layers::default(),
             log: LogMeta::default(),
@@ -2880,6 +2952,7 @@ impl Root {
             activity: Default::default(),
             history_target: None,
             broadcast_opt_out: false,
+            origin: LocalOrigin::DefaultShell,
             _sub: Some(sub),
         }
     }
@@ -3363,6 +3436,14 @@ impl Root {
     /// inside its existing split tree.
     fn reconnect_restored(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
         use crate::update::restore::TabKind;
+        let target = self.ws.pane(id).and_then(|p| match &p.view {
+            Pane::Notice(v) => v.read(cx).reconnectable_target().cloned(),
+            _ => None,
+        });
+        if let Some(target) = target {
+            self.reconnect_target(id, target, window, cx);
+            return;
+        }
         let info = self.ws.pane(id).and_then(|p| match &p.view {
             Pane::Notice(v) => {
                 let vr = v.read(cx);
@@ -3412,6 +3493,8 @@ impl Root {
             TabKind::Bookmark { id: bookmark } => {
                 self.connect_bookmark(bookmark, dest, window, cx);
             }
+            // A restored target is a `RestoredTarget` placeholder, never a Reconnect record.
+            TabKind::Target { .. } | TabKind::Unknown => self.end_reconnect(id, cx),
             TabKind::Quick { text } => {
                 match self.connect_quick_text_at(&text, false, false, placement, window, cx) {
                     Ok(new) => {
@@ -3435,6 +3518,94 @@ impl Root {
                     }
                 }
             }
+        }
+    }
+
+    /// Reconnect on a restored container, discovered-host or shell-list placeholder. The command is
+    /// rebuilt from the structured target by the same builders and validators the live paths
+    /// use. A failure says why on the placeholder, which keeps Reconnect; a target that fails the
+    /// validators was already marked invalid when the placeholder was built (Close only).
+    fn reconnect_target(
+        &mut self,
+        id: PaneId,
+        target: crate::pane_origin::RestoreTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::pane_origin::RestoreTarget;
+        let notice = match self.ws.pane(id).map(|p| &p.view) {
+            Some(Pane::Notice(v)) => Some(v.clone()),
+            _ => None,
+        };
+        let Some(notice) = notice else {
+            return;
+        };
+        if !notice.update(cx, |v, cx| v.begin_reconnect(cx)) {
+            return;
+        }
+        // The last failure is old news once a new attempt starts.
+        notice.update(cx, |v, cx| v.set_reconnect_error(None, cx));
+        let notice = notice.downgrade();
+        let at = Placement::ReplaceInPlace(id);
+        if let RestoreTarget::ShellProfile { id: profile_id } = target {
+            // The shell list is probed off the UI thread, as the new tab menu does.
+            app::bg_in(
+                window,
+                cx,
+                nekoterm_core::shell::discover,
+                move |this, profiles, window, cx| {
+                    if this.ws.pane(id).is_none() {
+                        // The tab moved to another window or closed: that notice is not ours to
+                        // leave waiting.
+                        if let Some(v) = notice.upgrade() {
+                            v.update(cx, |v, cx| v.end_reconnect(cx));
+                        }
+                        return;
+                    }
+                    let Some(profile) = profiles.into_iter().find(|p| p.id == profile_id) else {
+                        this.fail_target_reconnect(
+                            id,
+                            format!("The shell \"{profile_id}\" is not available any more."),
+                            cx,
+                        );
+                        return;
+                    };
+                    if this
+                        .open_profile_at(&profile, None, Placement::ReplaceInPlace(id), window, cx)
+                        .is_none()
+                    {
+                        this.fail_target_reconnect(id, "The shell could not be opened.".into(), cx);
+                    }
+                },
+            );
+            return;
+        }
+        let result = if let Some(a) = target.attach_target() {
+            self.attach_container_at(&a, at, window, cx)
+        } else if let Some(c) = target.host_connect() {
+            self.open_discovered_local_at(String::new(), &c, at, window, cx)
+        } else {
+            Err("This target is not valid, so it cannot be opened.".to_string())
+        };
+        match result {
+            Ok(Some(_)) => {}
+            Ok(None) => self.fail_target_reconnect(id, "It could not be opened here.".into(), cx),
+            Err(e) => self.fail_target_reconnect(id, e, cx),
+        }
+    }
+
+    /// A restored target's Reconnect failed: the placeholder says why and keeps Reconnect
+    /// (only a target that never passed the validators is Close only).
+    fn fail_target_reconnect(&mut self, id: PaneId, msg: String, cx: &mut Context<Self>) {
+        let view = self.ws.pane(id).and_then(|p| match &p.view {
+            Pane::Notice(v) => Some(v.clone()),
+            _ => None,
+        });
+        if let Some(v) = view {
+            v.update(cx, |v, cx| {
+                v.end_reconnect(cx);
+                v.set_reconnect_error(Some(msg), cx);
+            });
         }
     }
 
@@ -3473,7 +3644,7 @@ impl Root {
     /// Split layouts are not kept (each pane is its own tab afterwards), and a pane opened from
     /// the command line as a local shell comes back as a plain local shell.
     fn restore_records(&self, cx: &gpui::App) -> Vec<crate::update::restore::TabRecord> {
-        use crate::update::restore::{LivePane, record_for};
+        use crate::update::restore::{LivePane, TabKind, TabRecord, record_for};
         let mut out = Vec::new();
         for tab in &self.ws.tabs {
             let origin = Some(tab.label_pane());
@@ -3488,21 +3659,42 @@ impl Root {
                     Pane::Notice(v) => {
                         if let Some(r) = v.read(cx).record() {
                             out.push(r.clone().with_name(name.or(r.name.as_deref())));
+                        } else if let Some((target, label)) = v.read(cx).restored_target() {
+                            // A restored placeholder not used yet is carried over.
+                            out.extend(
+                                TabRecord::new(
+                                    TabKind::Target {
+                                        target: target.clone(),
+                                    },
+                                    label,
+                                )
+                                .map(|r| r.with_name(name)),
+                            );
                         }
                         continue;
                     }
                     Pane::Ssh(v) => v.read(cx).is_files_pane(),
                     _ => false,
                 };
+                let saved_label = tmux::saved_pane_label(
+                    &ps.open_label,
+                    self.tmux_gateways.get(&id).map(|g| g.host_label.as_str()),
+                );
+                let local = ps.local_origin_record(saved_label, cx);
+                let target = match &local {
+                    Some(OriginRecord::Target { target, .. }) => Some(target),
+                    _ => None,
+                };
                 out.extend(record_for(&LivePane {
                     private: ps.private,
                     files,
-                    plain_local: matches!(ps.view, Pane::Local(_)) && ps.bookmark_id.is_none(),
+                    plain_local: matches!(local, Some(OriginRecord::Local { .. })),
                     bookmark_id: ps.live_bookmark_id(cx),
                     quick_text: ps.live_quick_text(cx),
+                    target,
                     // Never the live terminal title: a program sets that, and it can hold a
                     // command line with a password in it.
-                    label: &ps.open_label,
+                    label: saved_label,
                     name,
                 }));
             }
@@ -3532,7 +3724,10 @@ impl Root {
         let reads: Vec<(PaneId, Option<String>)> = work
             .iter()
             .filter(|(_, r)| *r == Redo::ReadBookmarkThenResolve)
-            .map(|(id, _)| (*id, self.pane_any(*id).and_then(|p| p.bookmark_id.clone())))
+            .map(|(id, _)| {
+                let live = self.pane_any(*id).and_then(|p| p.live_bookmark_id(cx));
+                (*id, live.map(str::to_string))
+            })
             .collect();
         if reads.is_empty() {
             self.apply_to_pane_ids(&ids, window, cx);
@@ -3540,28 +3735,45 @@ impl Root {
             cx.notify();
             return;
         }
+        let deleted = change.ids.clone();
         let svc = app::services(cx);
         app::bg_in(
             window,
             cx,
             move || {
                 let st = svc.as_ref()?.store().clone();
-                let rebound: Vec<(PaneId, Option<String>, Option<Option<String>>)> = reads
+                type Rebound = (
+                    PaneId,
+                    Option<String>,
+                    Option<String>,
+                    Option<Option<String>>,
+                );
+                let rebound: Vec<Rebound> = reads
                     .into_iter()
                     .map(|(pane, b)| {
-                        let bm = b.and_then(|b| st.get_bookmark(&b).ok());
+                        let bm = b.as_ref().and_then(|b| st.get_bookmark(b).ok());
                         let tint = bm.as_ref().map(|bm| bm.color.clone());
-                        (pane, bm.and_then(|bm| bm.profile_id), tint)
+                        (pane, b, bm.and_then(|bm| bm.profile_id), tint)
                     })
                     .collect();
                 Some(rebound)
             },
             move |root: &mut Root, rebound, window, cx| {
-                for (pane, now, tint) in rebound.unwrap_or_default() {
+                for (pane, read_for, now, tint) in rebound.unwrap_or_default() {
                     if let Some(ps) = root.pane_any_mut(pane) {
-                        ps.layers.profile_id = now;
-                        if let Some(tint) = tint {
-                            ps.layers.set_tint(tint);
+                        if ps.bookmark_read_applies(read_for.as_deref(), cx) {
+                            ps.layers.profile_id = now;
+                            if let Some(tint) = tint {
+                                ps.layers.set_tint(tint);
+                            }
+                        } else if ps
+                            .layers
+                            .profile_id
+                            .as_ref()
+                            .is_some_and(|p| deleted.contains(p))
+                        {
+                            // Edited meanwhile: the deleted id still goes, nothing else is taken.
+                            ps.layers.profile_id = None;
                         }
                     }
                 }
@@ -3594,14 +3806,19 @@ impl Root {
                 Some(
                     reads
                         .into_iter()
-                        .filter_map(|(id, b)| st.get_bookmark(&b).ok().map(|bm| (id, bm.color)))
+                        .filter_map(|(id, b)| {
+                            let colour = st.get_bookmark(&b).ok()?.color;
+                            Some((id, b, colour))
+                        })
                         .collect::<Vec<_>>(),
                 )
             },
             move |root: &mut Root, r, window, cx| {
                 let mut changed = false;
-                for (id, colour) in r.unwrap_or_default() {
-                    if let Some(ps) = root.pane_any_mut(id) {
+                for (id, read_for, colour) in r.unwrap_or_default() {
+                    if let Some(ps) = root.pane_any_mut(id)
+                        && ps.bookmark_read_applies(Some(&read_for), cx)
+                    {
                         changed |= ps.layers.set_tint(colour);
                     }
                 }
@@ -4317,7 +4534,7 @@ impl Root {
             view,
             title: title.clone(),
             osc: String::new(),
-            bookmark_id,
+            opened_from: OpenedFrom::new(bookmark_id),
             fingerprint: None,
             layers,
             log,
@@ -4327,6 +4544,7 @@ impl Root {
             activity: Default::default(),
             history_target,
             broadcast_opt_out: false,
+            origin: LocalOrigin::DefaultShell,
             _sub: Some(sub),
         };
         self.push_state_tab(id, state, at, window, cx)
@@ -4348,7 +4566,7 @@ impl Root {
                 id,
                 state.view,
                 state.title,
-                state.bookmark_id,
+                state.opened_from,
                 state.layers,
                 state.log,
                 sub,
@@ -4435,6 +4653,18 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let start_dir = self.start_dir_for_new_shell(cx);
+        self.open_profile_at(profile, start_dir, Placement::NewTab, window, cx);
+    }
+
+    /// A shell from the shell list at `at`. The new pane's id, or None when it could not be placed.
+    fn open_profile_at(
+        &mut self,
+        profile: &nekoterm_core::shell::ShellProfile,
+        start_dir: Option<std::path::PathBuf>,
+        at: Placement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PaneId> {
         let local = crate::shell_picker::local_session_for(profile);
         self.new_local_at_with_kind(
             Some(local),
@@ -4444,10 +4674,14 @@ impl Root {
             None,
             None,
             start_dir,
-            Placement::NewTab,
+            LocalOrigin::ShellProfile {
+                id: profile.id.clone(),
+                name: profile.name.clone(),
+            },
+            at,
             window,
             cx,
-        );
+        )
     }
 
     /// Where a new local shell opened from the active pane starts, when the setting is on: the
@@ -4502,6 +4736,7 @@ impl Root {
         log_overrides: Option<nekoterm_store::model::LogOverrides>,
         prefetched: Option<Connected>,
         start_dir: Option<std::path::PathBuf>,
+        origin: LocalOrigin,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> PaneState {
@@ -4561,6 +4796,7 @@ impl Root {
             log_overrides,
             prefetched,
             launch,
+            origin,
             window,
             cx,
         )
@@ -4573,13 +4809,25 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (base_spec, title) = match nekoterm_core::containers::attach_spawn_spec(&target, 80, 24)
-        {
-            Ok(pair) => pair,
-            Err(e) => {
-                self.toast(ToastLevel::Error, e.to_string(), cx);
-                return;
-            }
+        if let Err(e) = self.attach_container_at(&target, Placement::NewTab, window, cx) {
+            self.toast(ToastLevel::Error, e, cx);
+        }
+    }
+
+    /// Attach a container shell at `at` (a restored placeholder's place, or a new tab). `Err`:
+    /// the target did not pass the attach validators and nothing was started.
+    fn attach_container_at(
+        &mut self,
+        target: &nekoterm_core::containers::AttachTarget,
+        at: Placement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<PaneId>, String> {
+        let (base_spec, title) = nekoterm_core::containers::attach_spawn_spec(target, 80, 24)
+            .map_err(|e| e.to_string())?;
+        let origin = LocalOrigin::Container {
+            target: crate::pane_origin::RestoreTarget::from_attach(target),
+            title: title.clone(),
         };
         let (exec, args, cwd, env) = (base_spec.exec, base_spec.args, base_spec.cwd, base_spec.env);
         let launch = LocalLaunch {
@@ -4594,7 +4842,7 @@ impl Root {
             post_input: None,
             shell_kind: Some(nekoterm_core::shell::ShellKind::Posix),
         };
-        self.open_local_launch_at(
+        Ok(self.open_local_launch_at(
             title,
             "container",
             None,
@@ -4602,10 +4850,11 @@ impl Root {
             None,
             None,
             launch,
-            Placement::NewTab,
+            origin,
+            at,
             window,
             cx,
-        );
+        ))
     }
 
     /// Open a new local PTY tab for a discovered local VM or AWS SSM host.
@@ -4616,14 +4865,29 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Err(e) =
+            self.open_discovered_local_at(title, &connect, Placement::NewTab, window, cx)
+        {
+            self.toast(ToastLevel::Error, e, cx);
+        }
+    }
+
+    /// Open a discovered host at `at`. `Err`: the connect did not pass the discovery allow-list
+    /// and nothing was started.
+    fn open_discovered_local_at(
+        &mut self,
+        title: String,
+        connect: &nekoterm_core::host_discovery::HostConnect,
+        at: Placement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<PaneId>, String> {
         let (base_spec, fallback_title) =
-            match nekoterm_core::host_discovery::local_spawn_spec(&connect, 80, 24) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    self.toast(ToastLevel::Error, e.to_string(), cx);
-                    return;
-                }
-            };
+            nekoterm_core::host_discovery::local_spawn_spec(connect, 80, 24)
+                .map_err(|e| e.to_string())?;
+        let target = crate::pane_origin::RestoreTarget::from_connect(connect).ok_or_else(|| {
+            "this host cannot be opened again from a saved description".to_string()
+        })?;
         let tab_title = {
             let clean = nekoterm_core::host_discovery::sanitize_text(&title, 64);
             if clean.is_empty() {
@@ -4636,6 +4900,10 @@ impl Root {
             Some(nekoterm_core::shell::ShellKind::Wsl)
         } else {
             Some(nekoterm_core::shell::ShellKind::Posix)
+        };
+        let origin = LocalOrigin::Discovered {
+            target,
+            title: tab_title.clone(),
         };
         let (exec, args, cwd, env) = (base_spec.exec, base_spec.args, base_spec.cwd, base_spec.env);
         let launch = LocalLaunch {
@@ -4650,7 +4918,7 @@ impl Root {
             post_input: None,
             shell_kind,
         };
-        self.open_local_launch_at(
+        Ok(self.open_local_launch_at(
             tab_title,
             "discovered",
             None,
@@ -4658,10 +4926,11 @@ impl Root {
             None,
             None,
             launch,
-            Placement::NewTab,
+            origin,
+            at,
             window,
             cx,
-        );
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4676,12 +4945,13 @@ impl Root {
         log_overrides: Option<nekoterm_store::model::LogOverrides>,
         prefetched: Option<Connected>,
         launch: LocalLaunch,
+        origin: LocalOrigin,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> PaneState {
         let meta = LogMeta {
             overrides: log_overrides,
-            host: "local".into(),
+            host: origin.log_host(),
             kind,
             title: title.clone(),
             stopped: false,
@@ -4701,7 +4971,7 @@ impl Root {
             view: pane,
             title: title.clone(),
             osc: String::new(),
-            bookmark_id,
+            opened_from: OpenedFrom::new(bookmark_id),
             fingerprint: None,
             layers: ov,
             log: meta,
@@ -4711,6 +4981,7 @@ impl Root {
             activity: Default::default(),
             history_target: None,
             broadcast_opt_out: false,
+            origin,
             _sub: Some(sub),
         }
     }
@@ -4725,6 +4996,7 @@ impl Root {
         log_overrides: Option<nekoterm_store::model::LogOverrides>,
         prefetched: Option<Connected>,
         launch: LocalLaunch,
+        origin: LocalOrigin,
         at: Placement,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -4741,6 +5013,7 @@ impl Root {
             log_overrides,
             prefetched,
             launch,
+            origin,
             window,
             cx,
         );
@@ -4769,6 +5042,7 @@ impl Root {
             log_overrides,
             prefetched,
             start_dir,
+            LocalOrigin::DefaultShell,
             at,
             window,
             cx,
@@ -4785,6 +5059,7 @@ impl Root {
         log_overrides: Option<nekoterm_store::model::LogOverrides>,
         prefetched: Option<Connected>,
         start_dir: Option<std::path::PathBuf>,
+        origin: LocalOrigin,
         at: Placement,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -4801,6 +5076,7 @@ impl Root {
             log_overrides,
             prefetched,
             start_dir,
+            origin,
             window,
             cx,
         );
@@ -4892,7 +5168,7 @@ impl Root {
             view: pane,
             title: label.clone(),
             osc: String::new(),
-            bookmark_id,
+            opened_from: OpenedFrom::new(bookmark_id),
             fingerprint: None,
             layers: ov,
             log: meta,
@@ -4902,6 +5178,7 @@ impl Root {
             activity: Default::default(),
             history_target,
             broadcast_opt_out: false,
+            origin: LocalOrigin::DefaultShell,
             _sub: Some(sub),
         }
     }
@@ -5003,7 +5280,7 @@ impl Root {
             view: pane,
             title: title.clone(),
             osc: String::new(),
-            bookmark_id,
+            opened_from: OpenedFrom::new(bookmark_id),
             fingerprint: None,
             layers: ov,
             log: meta,
@@ -5013,6 +5290,7 @@ impl Root {
             activity: Default::default(),
             history_target,
             broadcast_opt_out: false,
+            origin: LocalOrigin::DefaultShell,
             _sub: Some(sub),
         }
     }
@@ -5106,7 +5384,7 @@ impl Root {
             view: pane,
             title: title.clone(),
             osc: String::new(),
-            bookmark_id,
+            opened_from: OpenedFrom::new(bookmark_id),
             fingerprint: None,
             layers: ov,
             log: meta,
@@ -5116,6 +5394,7 @@ impl Root {
             activity: Default::default(),
             history_target,
             broadcast_opt_out: false,
+            origin: LocalOrigin::DefaultShell,
             _sub: Some(sub),
         }
     }
@@ -7319,6 +7598,7 @@ impl Root {
             degraded_secrets: false,
             force_new_connection: false,
             reuse_lease: None,
+            retargets: Default::default(),
         };
         let view = cx.new(|cx| {
             SshView::new_connected_for_test(start, settings, theme, connected, window, cx)
@@ -11247,7 +11527,7 @@ impl Root {
         if let Some((pane, id, name)) = self.asked_in_window.take() {
             let ps = self.ws.pane(pane);
             let current = ps.and_then(|p| p.view.question(cx)).map(|q| q.id);
-            let answered = ps.and_then(|p| p.view.answered(cx));
+            let answered = ps.map(|p| p.view.answered(cx)).unwrap_or_default();
             if let Some(g) = crate::pane_question::closed(id, ps.is_some(), current, answered) {
                 let text = g.message(&name);
                 let this = cx.entity();
@@ -13576,7 +13856,7 @@ impl Root {
         // Kept so that an update restart can offer to open it again (never for a Private one).
         if !private
             && let Some(p) = self.ws.pane_mut(new)
-            && p.bookmark_id.is_none()
+            && p.live_bookmark_id(cx).is_none()
         {
             p.quick_text = Some(text.trim().to_string());
         }
@@ -13614,6 +13894,15 @@ impl Root {
         let Some(text) = self.quick_saves.established(pane) else {
             return;
         };
+        // Logged in somewhere else than the text says ("Edit and retry"): nothing to offer.
+        if self
+            .ws
+            .pane(pane)
+            .is_none_or(|ps| ps.live_quick_text(cx).is_none())
+        {
+            self.quick_saves.checked(pane, true);
+            return;
+        }
         app::with_store(
             cx,
             move |s| -> bool {
@@ -13636,6 +13925,9 @@ impl Root {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as i64);
+        if self.quick_offer(pane, cx).is_none() {
+            return;
+        }
         let Some(text) = self.quick_saves.accept(pane, now) else {
             return;
         };
@@ -13710,9 +14002,14 @@ impl Root {
                             Pane::Ssh(v) => Some(v.read(cx).host_key()),
                             _ => None,
                         };
+                        // A tab that "Edit and retry" sent elsewhere is not the saved address:
+                        // it takes nothing from the bookmark (the view refuses it too).
+                        let edited = ps.is_edited(cx);
+                        if !ps.opened_from.adopt(b.id.clone(), edited) {
+                            continue;
+                        }
                         let layers = Layers::of(&b);
                         let dest = nekoterm_store::Destination::of_session(&b.session);
-                        ps.bookmark_id = Some(b.id.clone());
                         ps.quick_text = None;
                         ps.layers = layers.clone();
                         ps.fingerprint = Some(fp.clone());
@@ -13765,7 +14062,8 @@ impl Root {
                                 {
                                     let d = &mut root.docks[di];
                                     d.host = new_host;
-                                    d.state.bookmark_id = Some(b.id.clone());
+                                    // The dock browses the tab's own (unedited) session.
+                                    let _ = d.state.opened_from.adopt(b.id.clone(), false);
                                     d.state.layers = layers;
                                     d.state.fingerprint = Some(fp);
                                     let dock_id = d.id;
@@ -13790,11 +14088,19 @@ impl Root {
         );
     }
 
+    /// The "Save as bookmark" offer for `pane`, if one is up. Only while the pane is still at
+    /// the address it was opened from (`live_quick_text`): after "Edit and retry" the text names
+    /// a place the tab no longer is.
+    fn quick_offer(&self, pane: PaneId, cx: &gpui::App) -> Option<&str> {
+        self.ws.pane(pane)?.live_quick_text(cx)?;
+        self.quick_saves.offer(pane)
+    }
+
     /// The small bar under the tab strip for the active pane's quick connect: save what was typed
     /// as a bookmark, or not now. It never takes the keyboard.
     fn quick_save_bar(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let pane = self.ws.active_pane_id()?;
-        let text = self.quick_saves.offer(pane)?.to_string();
+        let text = self.quick_offer(pane, cx)?.to_string();
         let p = self.palette;
         let (_, target) = quick_form::describe(&text);
         let label = format!(
@@ -14187,6 +14493,7 @@ impl Root {
                     degraded_secrets,
                     force_new_connection,
                     reuse_lease: None,
+                    retargets: Default::default(),
                 };
                 if start.files
                     && !start.force_new_connection
@@ -14233,12 +14540,12 @@ impl Root {
                     Dest::ActiveIfDead => match self.ws.active_pane() {
                         Some((
                             id,
-                            PaneState {
-                                view: Pane::Ssh(v),
-                                bookmark_id: Some(b),
-                                ..
+                            ps @ PaneState {
+                                view: Pane::Ssh(v), ..
                             },
-                        )) if *b == bookmark.id && v.read(cx).is_failed_or_ended() => {
+                        )) if ps.live_bookmark_id(cx) == Some(bookmark.id.as_str())
+                            && v.read(cx).is_failed_or_ended() =>
+                        {
                             Some((id, v.clone()))
                         }
                         _ => None,
@@ -14314,12 +14621,12 @@ impl Root {
                     Dest::ActiveIfDead => match self.ws.active_pane() {
                         Some((
                             id,
-                            PaneState {
+                            ps @ PaneState {
                                 view: Pane::Stream(v),
-                                bookmark_id: Some(b),
                                 ..
                             },
-                        )) if plan.bookmark_id.as_deref() == Some(b.as_str())
+                        )) if plan.bookmark_id.is_some()
+                            && ps.live_bookmark_id(cx) == plan.bookmark_id.as_deref()
                             && v.read(cx).is_ended() =>
                         {
                             Some((id, v.clone()))
@@ -14378,12 +14685,12 @@ impl Root {
                     Dest::ActiveIfDead => match self.ws.active_pane() {
                         Some((
                             id,
-                            PaneState {
+                            ps @ PaneState {
                                 view: Pane::RemoteDesktop(v),
-                                bookmark_id: Some(b),
                                 ..
                             },
-                        )) if plan.bookmark_id.as_deref() == Some(b.as_str())
+                        )) if plan.bookmark_id.is_some()
+                            && ps.live_bookmark_id(cx) == plan.bookmark_id.as_deref()
                             && v.read(cx).is_ended() =>
                         {
                             Some((id, v.clone()))
@@ -17632,6 +17939,28 @@ fn paste_targets_for(src: PaneId, broadcast: bool, receivers: Vec<PaneId>) -> Ve
 
 #[cfg(test)]
 mod tests {
+    /// Audit 2 L6: the pane mark and the tab attention mark come from `pane_needs_you`; a pane
+    /// waiting for a security-key touch is marked even when the touch fits inside it (a rule of
+    /// `!q.fits` alone left it unmarked).
+    #[test]
+    fn a_pane_waiting_for_a_touch_is_marked_even_when_it_fits() {
+        use crate::pane_question::{Kind, Question, QuestionId};
+        let q = |kind, fits| {
+            Some(Question {
+                id: QuestionId::alloc(),
+                kind,
+                fits,
+                set_aside: false,
+            })
+        };
+        assert!(super::pane_needs_you(q(Kind::SecurityKeyTouch, true)));
+        assert!(super::pane_needs_you(q(Kind::SecurityKeyTouch, false)));
+        assert!(super::pane_needs_you(q(Kind::Password, false)));
+        assert!(!super::pane_needs_you(q(Kind::Password, true)));
+        assert!(!super::pane_needs_you(q(Kind::Disconnected, true)));
+        assert!(!super::pane_needs_you(None));
+    }
+
     #[test]
     fn asks_of_moved_panes_move_and_the_others_stay_in_order() {
         use std::collections::VecDeque;
@@ -19092,6 +19421,56 @@ mod tests {
 
     #[cfg(not(windows))]
     #[gpui::test]
+    async fn store_ready_reloads_the_saved_marks_of_an_open_discovery_dialog(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = Store::open_in_memory().expect("mem");
+        let (root, cx) = cx.add_window_view(|w, cx| Root::new_in_memory_for_test(store, w, cx));
+        cx.update(|w, app| {
+            root.update(app, |r, cx| r.open_dialog(DialogKind::HostDiscovery, w, cx));
+        });
+        cx.run_until_parked();
+        // A bookmark the open dialog has not loaded, as when it was opened before the store was
+        // ready (its load then found no store and nothing asked again).
+        cx.update(|_, app| {
+            let bm = nekoterm_store::Bookmark::new(
+                "saved box",
+                nekoterm_store::Session::Ssh(nekoterm_store::model::SshSession {
+                    host: "100.64.0.5".into(),
+                    port: 22,
+                    ..Default::default()
+                }),
+            );
+            crate::app::services(app)
+                .expect("services")
+                .store()
+                .create_bookmark(bm)
+                .expect("bookmark");
+        });
+        let dialog = root.read_with(cx, |r, _| {
+            r.modals
+                .iter()
+                .find_map(|m| {
+                    m.view
+                        .clone()
+                        .downcast::<crate::host_discovery_ui::HostDiscoveryDialog>()
+                        .ok()
+                })
+                .expect("discovery dialog open")
+        });
+        assert!(dialog.read_with(cx, |d, _| d.saved_titles()).is_empty());
+
+        cx.update(|w, app| root.update(app, |r, cx| r.apply_runtime_store_ready(w, cx)));
+        cx.run_until_parked();
+        assert_eq!(
+            dialog.read_with(cx, |d, _| d.saved_titles()),
+            vec!["saved box".to_string()],
+            "the store becoming ready must load the open dialog's saved marks"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
     async fn an_edited_stream_tab_no_longer_belongs_to_its_bookmark(cx: &mut gpui::TestAppContext) {
         let store = Store::open_in_memory().expect("mem");
         let (root, cx) = cx.add_window_view(|w, cx| Root::new_in_memory_for_test(store, w, cx));
@@ -19124,6 +19503,414 @@ mod tests {
                 assert_eq!(ps.live_bookmark_id(cx), None);
                 assert_eq!(ps.live_quick_text(cx), None);
             });
+        });
+    }
+
+    /// The SSH pane of a test: the view behind `id`.
+    #[cfg(not(windows))]
+    fn ssh_of(r: &Root, id: PaneId) -> Entity<SshView> {
+        match r.ws.pane(id).map(|ps| &ps.view) {
+            Some(Pane::Ssh(v)) => v.clone(),
+            _ => panic!("not an ssh pane"),
+        }
+    }
+
+    /// The stream pane of a test: the view behind `id`.
+    #[cfg(not(windows))]
+    fn stream_of(r: &Root, id: PaneId) -> Entity<crate::streams::StreamView> {
+        match r.ws.pane(id).map(|ps| &ps.view) {
+            Some(Pane::Stream(v)) => v.clone(),
+            _ => panic!("not a stream pane"),
+        }
+    }
+
+    /// Saving a quick connect as a bookmark does not move the session anywhere: the Follow
+    /// identity stays, so a home learned before the save is kept. "Edit and retry" changes it.
+    #[cfg(not(windows))]
+    #[gpui::test]
+    async fn saving_a_quick_connect_keeps_its_follow_identity(cx: &mut gpui::TestAppContext) {
+        let store = Store::open_in_memory().expect("mem");
+        let (root, cx) = cx.add_window_view(|w, cx| Root::new_in_memory_for_test(store, w, cx));
+        cx.update(|w, app| {
+            root.update(app, |r, cx| {
+                let id = r
+                    .open_ssh_at(
+                        test_ssh_start("alice@one.example", None),
+                        SavedSecrets::default(),
+                        Layers::default(),
+                        None,
+                        Placement::NewTab,
+                        w,
+                        cx,
+                    )
+                    .expect("ssh pane");
+                let v = ssh_of(r, id);
+                v.update(cx, |v, _| v.cancel_connect_for_test());
+                let before = v.read(cx).connection_identity();
+                v.update(cx, |v, cx| {
+                    v.adopt_bookmark(
+                        "bm-1".into(),
+                        nekoterm_store::Destination::new("one.example", 22, "alice"),
+                        cx,
+                    )
+                });
+                assert_eq!(
+                    v.read(cx).host_key(),
+                    files_toggle::HostKey::Bookmark("bm-1".into())
+                );
+                assert_eq!(
+                    v.read(cx).connection_identity(),
+                    before,
+                    "adoption is no retarget"
+                );
+                v.update(cx, |v, _| v.retarget_for_test("alice", "two.example", 22));
+                assert_ne!(
+                    v.read(cx).connection_identity(),
+                    before,
+                    "Edit and retry is one"
+                );
+            });
+        });
+    }
+
+    /// A quick tab sent elsewhere by "Edit and retry" is not offered to save its old address.
+    #[cfg(not(windows))]
+    #[gpui::test]
+    async fn an_edited_quick_tab_is_not_offered_to_save_its_old_address(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = Store::open_in_memory().expect("mem");
+        let (root, cx) = cx.add_window_view(|w, cx| Root::new_in_memory_for_test(store, w, cx));
+        let id = cx.update(|w, app| {
+            root.update(app, |r, cx| {
+                let id = r
+                    .open_ssh_at(
+                        test_ssh_start("alice@one.example", None),
+                        SavedSecrets::default(),
+                        Layers::default(),
+                        None,
+                        Placement::NewTab,
+                        w,
+                        cx,
+                    )
+                    .expect("ssh pane");
+                if let Some(ps) = r.ws.pane_mut(id) {
+                    ps.quick_text = Some("alice@one.example".into());
+                }
+                assert!(r.quick_saves.track(id, "alice@one.example", false));
+                ssh_of(r, id).update(cx, |v, _| v.retarget_for_test("alice", "two.example", 22));
+                r.quick_established(id, cx);
+                id
+            })
+        });
+        cx.run_until_parked();
+        root.read_with(cx, |r, app| {
+            assert_eq!(r.quick_offer(id, app), None, "no offer for the old address");
+        });
+    }
+
+    /// The bookmark saved from a quick tab's old address does not become the edited tab's: no
+    /// colour or profile from it (the view refuses it too).
+    #[cfg(not(windows))]
+    #[gpui::test]
+    async fn an_edited_quick_tab_does_not_take_the_saved_bookmark(cx: &mut gpui::TestAppContext) {
+        let store = Store::open_in_memory().expect("mem");
+        let (root, cx) = cx.add_window_view(|w, cx| Root::new_in_memory_for_test(store, w, cx));
+        let id = cx.update(|w, app| {
+            root.update(app, |r, cx| {
+                let id = r
+                    .open_ssh_at(
+                        test_ssh_start("alice@one.example", None),
+                        SavedSecrets::default(),
+                        Layers::default(),
+                        None,
+                        Placement::NewTab,
+                        w,
+                        cx,
+                    )
+                    .expect("ssh pane");
+                if let Some(ps) = r.ws.pane_mut(id) {
+                    ps.quick_text = Some("alice@one.example".into());
+                }
+                // The offer was up before the edit; the user pressed Save, then edited the tab.
+                assert!(r.quick_saves.track(id, "alice@one.example", false));
+                assert!(r.quick_saves.established(id).is_some());
+                r.quick_saves.checked(id, false);
+                assert!(r.quick_saves.accept(id, 0).is_some());
+                r.quick_saves.editing(id, Some(9_999));
+                ssh_of(r, id).update(cx, |v, _| v.retarget_for_test("alice", "two.example", 22));
+                id
+            })
+        });
+        let profile = cx.update(|_, app| {
+            let svc = crate::app::services(app).expect("services");
+            let profile = svc
+                .store()
+                .create_profile("p", Default::default())
+                .expect("profile");
+            let mut b = nekoterm_store::Bookmark::ssh("one", "one.example", "alice");
+            b.color = Some("#bookmark".into());
+            b.profile_id = Some(profile.id.clone());
+            svc.store().create_bookmark(b).expect("bookmark");
+            profile
+        });
+        cx.update(|w, app| root.update(app, |r, cx| r.quick_editor_closed(9_999, w, cx)));
+        cx.run_until_parked();
+        root.read_with(cx, |r, app| {
+            let ps = r.ws.pane(id).expect("pane");
+            assert_eq!(ps.layers.tint, None, "no colour from the saved bookmark");
+            assert_ne!(ps.layers.profile_id, Some(profile.id.clone()));
+            assert_eq!(ps.fingerprint, None);
+            assert!(matches!(
+                ssh_of(r, id).read(app).host_key(),
+                files_toggle::HostKey::Target { .. }
+            ));
+        });
+    }
+
+    /// A profile delete re-reads the bookmark of a tab; if the tab is edited before the read lands,
+    /// the bookmark's profile and colour are not applied to it.
+    #[cfg(not(windows))]
+    #[gpui::test]
+    async fn a_profile_reread_does_not_land_on_a_tab_edited_meanwhile(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use nekoterm_store::profiles::{ProfileChange, ProfileChangeKind};
+        let store = Store::open_in_memory().expect("mem");
+        let used = store
+            .create_profile("used", Default::default())
+            .expect("profile");
+        let later = store
+            .create_profile("later", Default::default())
+            .expect("profile");
+        let mut b = nekoterm_store::Bookmark::ssh("one", "one.example", "u");
+        b.color = Some("#bookmark".into());
+        b.profile_id = Some(later.id.clone());
+        let b = store.create_bookmark(b).expect("bookmark");
+        let (root, cx) = cx.add_window_view(|w, cx| Root::new_in_memory_for_test(store, w, cx));
+        let id = cx.update(|w, app| {
+            root.update(app, |r, cx| {
+                let id = r
+                    .open_stream_at(
+                        test_telnet_plan("one.example", Some(&b.id)),
+                        Placement::NewTab,
+                        w,
+                        cx,
+                    )
+                    .expect("stream pane");
+                if let Some(ps) = r.ws.pane_mut(id) {
+                    ps.layers.profile_id = Some(used.id.clone());
+                    ps.layers.set_tint(Some("#opened".into()));
+                }
+                id
+            })
+        });
+        let report = cx.update(|_, app| {
+            crate::app::services(app)
+                .expect("services")
+                .store()
+                .delete_profile(&used.id)
+                .expect("delete")
+        });
+        cx.update(|w, app| {
+            root.update(app, |r, cx| {
+                r.on_profile_change(
+                    ProfileChange {
+                        kind: ProfileChangeKind::Deleted,
+                        ids: vec![used.id.clone()],
+                        default_cleared: report.default_cleared,
+                        bookmarks_cleared: report.bookmarks_cleared,
+                    },
+                    w,
+                    cx,
+                );
+                // Edit and retry before the read comes back.
+                let v = stream_of(r, id);
+                v.update(cx, |v, cx| v.edit_target_for_test("two.example", 23, w, cx));
+            })
+        });
+        cx.run_until_parked();
+        root.read_with(cx, |r, _| {
+            let ps = r.ws.pane(id).expect("pane");
+            assert_eq!(
+                ps.layers.profile_id, None,
+                "the deleted id is gone, nothing else"
+            );
+            assert_eq!(ps.layers.tint.as_deref(), Some("#opened"));
+        });
+    }
+
+    /// A tint refresh read for a tab's bookmark does not land on the tab once it is edited.
+    #[cfg(not(windows))]
+    #[gpui::test]
+    async fn a_tint_reread_does_not_land_on_a_tab_edited_meanwhile(cx: &mut gpui::TestAppContext) {
+        let store = Store::open_in_memory().expect("mem");
+        let mut b = nekoterm_store::Bookmark::ssh("one", "one.example", "u");
+        b.color = Some("#bookmark".into());
+        let b = store.create_bookmark(b).expect("bookmark");
+        let (root, cx) = cx.add_window_view(|w, cx| Root::new_in_memory_for_test(store, w, cx));
+        let id = cx.update(|w, app| {
+            root.update(app, |r, cx| {
+                let id = r
+                    .open_stream_at(
+                        test_telnet_plan("one.example", Some(&b.id)),
+                        Placement::NewTab,
+                        w,
+                        cx,
+                    )
+                    .expect("stream pane");
+                if let Some(ps) = r.ws.pane_mut(id) {
+                    ps.layers.set_tint(Some("#opened".into()));
+                }
+                r.refresh_tints(w, cx);
+                let v = stream_of(r, id);
+                v.update(cx, |v, cx| v.edit_target_for_test("two.example", 23, w, cx));
+                id
+            })
+        });
+        cx.run_until_parked();
+        root.read_with(cx, |r, _| {
+            let ps = r.ws.pane(id).expect("pane");
+            assert_eq!(ps.layers.tint.as_deref(), Some("#opened"));
+        });
+    }
+
+    /// Opening a bookmark "into the active tab if it is dead" reuses a dead tab of that bookmark,
+    /// but not one that "Edit and retry" sent elsewhere: that one is no longer the bookmark.
+    #[cfg(not(windows))]
+    #[gpui::test]
+    async fn a_dead_edited_tab_is_not_reused_for_its_old_bookmark(cx: &mut gpui::TestAppContext) {
+        let store = Store::open_in_memory().expect("mem");
+        let (root, cx) = cx.add_window_view(|w, cx| Root::new_in_memory_for_test(store, w, cx));
+        cx.update(|w, app| {
+            root.update(app, |r, cx| {
+                // A dead tab of bm-a, not edited: reused.
+                let a = r
+                    .open_stream_at(
+                        test_telnet_plan("one.example", Some("bm-a")),
+                        Placement::NewTab,
+                        w,
+                        cx,
+                    )
+                    .expect("stream pane");
+                stream_of(r, a).update(cx, |v, _| v.end_for_test());
+                let n = r.ws.panes().count();
+                r.on_prepared(
+                    "bm-a".into(),
+                    Dest::ActiveIfDead,
+                    None,
+                    false,
+                    Prepared::Stream(Box::new(test_telnet_plan("one.example", Some("bm-a")))),
+                    w,
+                    cx,
+                );
+                assert_eq!(r.ws.panes().count(), n, "the dead tab was reused");
+                assert_eq!(r.ws.active_pane_id(), Some(a));
+
+                // A dead tab of bm-b that was edited to another host: a new tab opens.
+                let b = r
+                    .open_stream_at(
+                        test_telnet_plan("three.example", Some("bm-b")),
+                        Placement::NewTab,
+                        w,
+                        cx,
+                    )
+                    .expect("stream pane");
+                let v = stream_of(r, b);
+                v.update(cx, |v, cx| {
+                    v.edit_target_for_test("four.example", 23, w, cx)
+                });
+                v.update(cx, |v, _| v.end_for_test());
+                assert_eq!(r.ws.active_pane_id(), Some(b));
+                let n = r.ws.panes().count();
+                r.on_prepared(
+                    "bm-b".into(),
+                    Dest::ActiveIfDead,
+                    None,
+                    false,
+                    Prepared::Stream(Box::new(test_telnet_plan("three.example", Some("bm-b")))),
+                    w,
+                    cx,
+                );
+                assert_eq!(r.ws.panes().count(), n + 1, "a new tab, not the edited one");
+                assert_ne!(r.ws.active_pane_id(), Some(b));
+            });
+        });
+    }
+
+    /// An edited tab is no longer its bookmark: when the profile it uses is deleted, it drops the
+    /// deleted id but does not take the bookmark's current profile or colour back.
+    #[cfg(not(windows))]
+    #[gpui::test]
+    async fn an_edited_tab_keeps_its_layers_when_its_profile_is_deleted(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use nekoterm_store::profiles::{ProfileChange, ProfileChangeKind};
+        let store = Store::open_in_memory().expect("mem");
+        let used = store
+            .create_profile("used", Default::default())
+            .expect("profile");
+        let later = store
+            .create_profile("later", Default::default())
+            .expect("profile");
+        // The bookmark now names another profile and colour than the tab opened with.
+        let mut b = nekoterm_store::Bookmark::ssh("one", "one.example", "u");
+        b.color = Some("#bookmark".into());
+        b.profile_id = Some(later.id.clone());
+        let b = store.create_bookmark(b).expect("bookmark");
+        let (root, cx) = cx.add_window_view(|w, cx| Root::new_in_memory_for_test(store, w, cx));
+        let id = cx.update(|w, app| {
+            root.update(app, |r, cx| {
+                let id = r
+                    .open_stream_at(
+                        test_telnet_plan("one.example", Some(&b.id)),
+                        Placement::NewTab,
+                        w,
+                        cx,
+                    )
+                    .expect("stream pane");
+                let view = match r.ws.pane(id).map(|ps| &ps.view) {
+                    Some(Pane::Stream(v)) => v.clone(),
+                    _ => panic!("not a stream pane"),
+                };
+                if let Some(ps) = r.ws.pane_mut(id) {
+                    ps.layers.profile_id = Some(used.id.clone());
+                    ps.layers.set_tint(Some("#opened".into()));
+                }
+                view.update(cx, |v, cx| v.edit_target_for_test("two.example", 23, w, cx));
+                id
+            })
+        });
+        let report = cx.update(|_, app| {
+            crate::app::services(app)
+                .expect("services")
+                .store()
+                .delete_profile(&used.id)
+                .expect("delete")
+        });
+        cx.update(|w, app| {
+            root.update(app, |r, cx| {
+                r.on_profile_change(
+                    ProfileChange {
+                        kind: ProfileChangeKind::Deleted,
+                        ids: vec![used.id.clone()],
+                        default_cleared: report.default_cleared,
+                        bookmarks_cleared: report.bookmarks_cleared,
+                    },
+                    w,
+                    cx,
+                )
+            })
+        });
+        cx.run_until_parked();
+        root.read_with(cx, |r, _| {
+            let ps = r.ws.pane(id).expect("pane");
+            assert_eq!(ps.layers.profile_id, None, "the deleted id is gone");
+            assert_eq!(
+                ps.layers.tint.as_deref(),
+                Some("#opened"),
+                "the edited tab keeps the colour it had"
+            );
         });
     }
 
@@ -19183,7 +19970,7 @@ mod tests {
                         view: Pane::Ssh(dock_ssh.clone()),
                         title: "dock".into(),
                         osc: String::new(),
-                        bookmark_id: None,
+                        opened_from: OpenedFrom::new(None),
                         quick_text: None,
                         private: false,
                         layers: Layers::default(),
@@ -19199,6 +19986,7 @@ mod tests {
                         activity: Default::default(),
                         history_target: None,
                         broadcast_opt_out: false,
+                        origin: LocalOrigin::DefaultShell,
                         _sub: Some(dock_sub),
                     },
                 });
@@ -19370,7 +20158,7 @@ mod tests {
                     view: Pane::Local(term),
                     title: "local".into(),
                     osc: String::new(),
-                    bookmark_id: None,
+                    opened_from: OpenedFrom::new(None),
                     fingerprint: None,
                     layers: Default::default(),
                     log: Default::default(),
@@ -19380,6 +20168,7 @@ mod tests {
                     activity: Default::default(),
                     history_target: None,
                     broadcast_opt_out: false,
+                    origin: LocalOrigin::DefaultShell,
                     _sub: Some(sub),
                 };
                 r.ws.push_tab(1, "local".into(), pid, ps);
@@ -20994,7 +21783,7 @@ mod gpui_tests {
                         view: Pane::Ssh(dock_ssh.clone()),
                         title: "web.example".into(),
                         osc: String::new(),
-                        bookmark_id: None,
+                        opened_from: OpenedFrom::new(None),
                         fingerprint: None,
                         layers: Layers::default(),
                         log: LogMeta::default(),
@@ -21004,6 +21793,7 @@ mod gpui_tests {
                         activity: Default::default(),
                         history_target: None,
                         broadcast_opt_out: false,
+                        origin: LocalOrigin::DefaultShell,
                         _sub: None,
                     },
                 });
@@ -23655,7 +24445,7 @@ mod gpui_tests {
                         view: Pane::Ssh(ssh.clone()),
                         title: "dock-host".into(),
                         osc: String::new(),
-                        bookmark_id: None,
+                        opened_from: OpenedFrom::new(None),
                         fingerprint: None,
                         layers: Layers::default(),
                         log: LogMeta::default(),
@@ -23665,6 +24455,7 @@ mod gpui_tests {
                         activity: Default::default(),
                         history_target: None,
                         broadcast_opt_out: false,
+                        origin: LocalOrigin::DefaultShell,
                         _sub: None,
                     },
                 });
@@ -23902,7 +24693,7 @@ mod inband_root_tests {
                 view: Pane::Local(tv),
                 title: "t".into(),
                 osc: String::new(),
-                bookmark_id: None,
+                opened_from: OpenedFrom::new(None),
                 fingerprint: None,
                 layers: Layers::default(),
                 log: LogMeta::default(),
@@ -23912,6 +24703,7 @@ mod inband_root_tests {
                 activity: Default::default(),
                 history_target: None,
                 broadcast_opt_out: false,
+                origin: LocalOrigin::DefaultShell,
                 _sub: Some(sub),
             };
             let mut ws: Workspace<PaneState> = Workspace::default();

@@ -967,6 +967,16 @@ impl SettingsDialog {
     ) -> Div {
         let changed =
             registry::find(key).is_some_and(|i| i.is_resettable() && i.is_changed(&self.s));
+        // The default profile sets this key: say so, so an edit here does not look ignored.
+        let content: AnyElement = match self.row_layer_note(key, cx) {
+            Some(note) => div()
+                .flex()
+                .flex_col()
+                .child(content)
+                .child(profile_note(key, &note, p))
+                .into_any_element(),
+            None => content.into_any_element(),
+        };
         let hl = self.highlight == Some(key);
         let mut row = div()
             .relative()
@@ -1035,6 +1045,18 @@ fn dot(p: &Palette) -> Div {
         .flex_none()
         .rounded_full()
         .bg(hsla(p.accent))
+}
+
+/// The line under a row whose value the default profile overrides (`profiles::layer_note`).
+fn profile_note(key: &str, note: &str, p: &Palette) -> Div {
+    let selector = format!("profile-note:{key}");
+    div()
+        .debug_selector(move || selector)
+        .pt(px(2.0))
+        .pb(px(4.0))
+        .text_size(px(11.0))
+        .text_color(hsla(p.text_dim))
+        .child(note.to_string())
 }
 
 #[cfg(test)]

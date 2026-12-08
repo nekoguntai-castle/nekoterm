@@ -1213,7 +1213,7 @@ fn panel_follow_later(cx: &mut App) {
 pub(crate) fn reload_after_write(cx: &mut App) -> u64 {
     if cx.try_global::<AppRuntime>().is_some()
         && app::services(cx).is_some()
-        && let Some(g) = reload_all_gen(false, None, cx)
+        && let Some(g) = reload_all(false, None, cx)
     {
         return g;
     }
@@ -1625,13 +1625,9 @@ fn on_store_opened_with_temp(r: Result<Opened, OpenFailure>, temporary: bool, cx
 }
 
 /// Reload settings, themes, and profiles once off-thread, then apply to `AppRuntime` and every
-/// live window.
-pub fn reload_all(full: bool, profile_change: Option<ProfileChange>, cx: &mut App) {
-    let _ = reload_all_gen(full, profile_change, cx);
-}
-
-/// [`reload_all`], returning the generation of the read it started (None: no store).
-fn reload_all_gen(full: bool, profile_change: Option<ProfileChange>, cx: &mut App) -> Option<u64> {
+/// live window. Returns the reload's generation (`None` without a store): a reload with this
+/// generation or a later one is read after this call.
+pub fn reload_all(full: bool, profile_change: Option<ProfileChange>, cx: &mut App) -> Option<u64> {
     let svc = app::services(cx)?;
     let generation = cx.update_global::<AppRuntime, _>(|rt, _| {
         rt.read_gen += 1;
