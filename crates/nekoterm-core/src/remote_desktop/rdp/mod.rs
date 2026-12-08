@@ -2261,15 +2261,15 @@ struct RequestedChannels {
 fn requested_channels(config: &RemoteDesktopConfig) -> RequestedChannels {
     let mut svcs: Vec<([u8; 8], u32)> = Vec::new();
     let mut cliprdr_idx = None;
-    let mut drdynvc_idx = None;
     if config.clipboard_mode != RdpClipboardMode::Off {
         cliprdr_idx = Some(svcs.len());
         svcs.push((CLIPRDR_CHANNEL_NAME, CLIPRDR_CHANNEL_OPTIONS));
     }
-    if config.dynamic_resize {
-        drdynvc_idx = Some(svcs.len());
-        svcs.push((DRDYNVC_CHANNEL_NAME, DRDYNVC_CHANNEL_OPTIONS));
-    }
+    // Always asked for: whether the desktop follows the pane is the tab's Auto-resize toggle, decided
+    // at run time (`RemoteDesktopCommand::RequestResize`), so a session opened with it off can still
+    // turn it on.
+    let drdynvc_idx = Some(svcs.len());
+    svcs.push((DRDYNVC_CHANNEL_NAME, DRDYNVC_CHANNEL_OPTIONS));
     RequestedChannels {
         svcs,
         cliprdr_idx,
@@ -2962,7 +2962,6 @@ mod tests {
             let cfg = RemoteDesktopConfig {
                 protocol: RemoteDesktopProtocol::Rdp,
                 clipboard_mode,
-                dynamic_resize: false,
                 ..Default::default()
             };
             let ch = requested_channels(&cfg);
@@ -3390,7 +3389,6 @@ mod tests {
             password: Some(Zeroizing::new("secret".into())),
             width: 8,
             height: 8,
-            dynamic_resize: false,
             ..Default::default()
         };
         let fb = Arc::new(Mutex::new(Framebuffer::new(8, 8).unwrap()));
@@ -3706,7 +3704,6 @@ mod tests {
             RemoteDesktopConfig {
                 width: 8,
                 height: 8,
-                dynamic_resize: false,
                 ..Default::default()
             },
             true,
@@ -3841,7 +3838,6 @@ mod tests {
                         RemoteDesktopConfig {
                             width: 8,
                             height: 8,
-                            dynamic_resize: false,
                             ..Default::default()
                         },
                         true,
@@ -3928,7 +3924,6 @@ mod tests {
                     RemoteDesktopConfig {
                         width: 64,
                         height: 64,
-                        dynamic_resize: false,
                         ..Default::default()
                     },
                     true,
@@ -4191,7 +4186,6 @@ mod tests {
                 width: 800,
                 height: 600,
                 clipboard_mode: RdpClipboardMode::Bidirectional,
-                dynamic_resize: true,
                 ..Default::default()
             };
             let fb = Arc::new(Mutex::new(Framebuffer::new(800, 600).unwrap()));
@@ -4313,7 +4307,6 @@ mod tests {
                 RemoteDesktopConfig {
                     width: 64,
                     height: 64,
-                    dynamic_resize: false,
                     ..Default::default()
                 },
                 true,
@@ -4411,7 +4404,6 @@ mod tests {
                 width: 64,
                 height: 64,
                 clipboard_mode: RdpClipboardMode::Manual,
-                dynamic_resize: true,
                 ..Default::default()
             },
             true,
@@ -4547,7 +4539,6 @@ mod tests {
                     RemoteDesktopConfig {
                         width: 800,
                         height: 600,
-                        dynamic_resize: true,
                         ..Default::default()
                     },
                     true,

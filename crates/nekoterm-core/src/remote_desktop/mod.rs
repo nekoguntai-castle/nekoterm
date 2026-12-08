@@ -104,7 +104,6 @@ pub struct RemoteDesktopConfig {
     pub cert_verifier: Option<CertVerifyCallback>,
     pub security_mode: RdpSecurityMode,
     pub clipboard_mode: RdpClipboardMode,
-    pub dynamic_resize: bool,
 }
 
 impl Default for RemoteDesktopConfig {
@@ -124,7 +123,6 @@ impl Default for RemoteDesktopConfig {
             cert_verifier: None,
             security_mode: RdpSecurityMode::Auto,
             clipboard_mode: RdpClipboardMode::Off,
-            dynamic_resize: true,
         }
     }
 }
@@ -146,7 +144,6 @@ impl fmt::Debug for RemoteDesktopConfig {
             .field("cert_verifier", &self.cert_verifier.is_some())
             .field("security_mode", &self.security_mode)
             .field("clipboard_mode", &self.clipboard_mode)
-            .field("dynamic_resize", &self.dynamic_resize)
             .finish()
     }
 }

@@ -66,7 +66,7 @@ Focused on full-compatibility Windows remote desktop, multi-host operations, har
 
 - Pure-Rust **CredSSP / NLA (Network Level Authentication)** (`v6` with `v2`–`v4` fallback, NTLMv2 with MIC and EPA channel bindings, zero new crates) plus per-bookmark Security Mode (`Auto`, `NLA only`, `TLS only`; plaintext RDP always refused).
 - Text-only **CLIPRDR** clipboard redirection (`Off` / `Manual` / `Bidirectional`, Private tabs clamped to `Manual`, View-only blocks outbound clipboard, SHA-256 ping-pong loop prevention, no background OS-clipboard polling).
-- Dynamic desktop resize via **`drdynvc` / `DisplayControl`** DVC and full **Deactivation-Reactivation** sequence with debounced pane-resize tracking and an `Auto-resize` control-strip toggle.
+- Dynamic desktop resize via **`drdynvc` / `DisplayControl`** DVC and full **Deactivation-Reactivation** sequence with debounced pane-resize tracking and an `Auto-resize` control-strip toggle. The client always asks for the resize channel; Auto-resize only decides at run time whether the desktop follows the pane. A resize the server starts on its own is followed back to the pane size, and a size the server clamped is not asked for again. The strip's Auto-resize, View-only and Scale toggles belong to the tab: a tab starts with the bookmark's settings and keeps what the strip shows through Reconnect and Edit and retry (Auto-resize is RDP-only).
 
 ### Live Broadcast "Fleet Diff"
 
