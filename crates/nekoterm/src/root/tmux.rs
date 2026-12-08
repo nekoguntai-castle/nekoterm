@@ -1398,7 +1398,7 @@ impl Root {
 
     /// Every tmux tab this window shows: its tab id, gateway pane and tmux window (all gateways,
     /// read from their controllers).
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     pub(super) fn tmux_window_tabs(&self) -> Vec<(u64, PaneId, TmuxWindowId)> {
         self.tmux_gateways
             .iter()
@@ -1411,7 +1411,7 @@ impl Root {
     }
 
     /// How many tmux tabs this window shows (all gateways).
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     pub(super) fn tmux_tab_count(&self) -> usize {
         self.tmux_gateways
             .values()
