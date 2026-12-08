@@ -469,6 +469,17 @@ impl Parser {
                 }
                 None => malformed(on_event, "malformed %session-changed notification"),
             },
+            b"%session-renamed" => {
+                // A garbled id or an empty name is ignored: a rename is cosmetic.
+                if let Some((session, name)) = parse_session_and_name(rest)
+                    && !name.is_empty()
+                {
+                    on_event(ParsedEvent::Event(TmuxEvent::SessionRenamed {
+                        session,
+                        name,
+                    }));
+                }
+            }
             b"%sessions-changed" => {
                 on_event(ParsedEvent::Event(TmuxEvent::SessionsChanged));
             }
