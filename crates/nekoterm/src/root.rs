@@ -1359,8 +1359,9 @@ pub struct Root {
     modal_focus: crate::ui::focus::SavedFocus<crate::ui::focus::SavedPlace<FocusHandle>>,
     palette_view: Option<(Entity<CommandPalette>, Subscription)>,
     toolbar_editor: Option<(Entity<crate::toolbar_editor::ToolbarEditor>, Subscription)>,
-    /// Toolbar writes, one at a time in the order asked (`Root::commit_toolbar`).
-    toolbar_commits: crate::edit_merge::Serial<toolbar::ToolbarCommit>,
+    /// This window's toolbar writes: queued, running, and stored but not yet reloaded
+    /// (`Root::commit_toolbar`, `toolbar::ToolbarWrites`).
+    toolbar_writes: toolbar::ToolbarWrites,
     /// The customize editor whose Done is being saved.
     toolbar_saving: Option<gpui::EntityId>,
     known_bookmarks: std::collections::HashSet<String>,
@@ -1953,7 +1954,7 @@ impl Root {
             modal_focus: Default::default(),
             palette_view: None,
             toolbar_editor: None,
-            toolbar_commits: Default::default(),
+            toolbar_writes: Default::default(),
             toolbar_saving: None,
             known_bookmarks: std::collections::HashSet::new(),
             known_quick_commands: std::collections::HashSet::new(),
@@ -2468,6 +2469,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         self.phase = Phase::Failed(f);
+        self.toolbar_store_gone();
         self.open_initial(window, cx);
         self.pump_external(window, cx);
         cx.notify();
@@ -2532,6 +2534,13 @@ impl Root {
                     &mut self.look_gen,
                     profiles,
                 );
+                cx.notify();
+            }
+            // A toolbar this window stored is shown until a reload carrying it lands (this one,
+            // when it was read after the write or holds the same toolbar).
+            if self.toolbar_reload_landed(generation) {
+                self.measured.set(None);
+                self.apply_sizes(window, cx);
                 cx.notify();
             }
         }
