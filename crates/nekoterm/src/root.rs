@@ -10089,7 +10089,7 @@ impl Root {
                     .terminal(cx)
                     .is_some_and(|t| t.read(cx).input_hidden())
         });
-        let context_text = if !is_private && !input_hidden && self.ai_panel.read(cx).wants_context()
+        let context_text = if !is_private && !input_hidden && self.ai_panel.read(cx).attach_wanted()
         {
             self.active_view(cx).and_then(|v| {
                 let tv = v.read(cx);
