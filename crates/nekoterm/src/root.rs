@@ -6432,7 +6432,7 @@ impl Root {
             .map(|(_, p)| p.title.clone())
             .collect();
         let mut panes_for_transfers = panes.clone();
-        if self.ws.tabs.len() == 1 {
+        if self.is_last_main_row_tab(tab_id) {
             panes_for_transfers.extend(self.docks.iter().map(|d| d.id));
         }
         let transfers = self.transfers_note(&panes_for_transfers, cx);
@@ -6878,8 +6878,14 @@ impl Root {
         ))
     }
 
+    /// Whether closing `tab_id` leaves the window with no tab: it is the only tab of the main row
+    /// (a tmux session's windows are not tabs there; closing the session's entry closes them too).
+    fn is_last_main_row_tab(&self, tab_id: u64) -> bool {
+        self.main_row_tab_ids() == [tab_id]
+    }
+
     pub(crate) fn has_active_docked_transfers_on_last_tab(&self, cx: &gpui::App) -> bool {
-        if self.ws.tabs.len() > 1 {
+        if self.main_row_tab_ids().len() > 1 {
             return false;
         }
         if self.pending_drop_uploads.values().any(|v| !v.is_empty()) {

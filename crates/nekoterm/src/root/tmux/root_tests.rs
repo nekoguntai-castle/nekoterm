@@ -1037,3 +1037,45 @@ fn a_tab_that_hosts_a_gateway_never_offers_to_open_another_session(cx: &mut Test
         assert!(!r.pane_offers_tmux_entry(shell.id, cx));
     });
 }
+
+#[gpui::test]
+fn one_session_entry_is_the_last_tab_for_docked_transfers_and_the_close_question(
+    cx: &mut TestAppContext,
+) {
+    let (root, cx) = test_root(cx);
+    root.update_in(cx, |r, window, cx| {
+        let g = add_gateway_tab(r, "g", window, cx);
+        attach(r, &g, window, cx);
+        assert_eq!(
+            r.ws.tabs.len(),
+            2,
+            "gateway and one window, one main-row entry"
+        );
+        let w1 = first_window_of(r, g.tab_id);
+        // The entry is the last tab: closing it closes the window and its docked panes.
+        assert!(r.is_last_main_row_tab(g.tab_id));
+        assert!(
+            !r.is_last_main_row_tab(w1),
+            "closing a window is not closing the tab"
+        );
+        r.pending_drop_uploads
+            .entry(crate::root::files_toggle::HostKey::Target {
+                user: "ops".into(),
+                host: "web.example".into(),
+                port: 22,
+                private: false,
+            })
+            .or_default()
+            .push(crate::root::left::PendingDropUpload {
+                expected_dest: nekoterm_store::Destination::new("web.example", 22, "ops"),
+                target_dir: Some("/tmp".into()),
+                paths: vec![std::path::PathBuf::from("/local/file.txt")],
+                route: crate::transfer_strip::StripRoute::Server(None),
+            });
+        assert!(r.has_active_docked_transfers_on_last_tab(cx));
+        // With another main-row tab the window stays open.
+        add_plain_tab(r, "p", window, cx);
+        assert!(!r.is_last_main_row_tab(g.tab_id));
+        assert!(!r.has_active_docked_transfers_on_last_tab(cx));
+    });
+}
