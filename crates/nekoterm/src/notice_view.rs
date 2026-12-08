@@ -8,6 +8,7 @@
 //! it was written out and bounded before it got here (`update::restore`), and is drawn as plain
 //! text, never as markup or a link.
 
+use crate::pane_origin::TargetKind;
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::widgets::{ButtonKind, button};
@@ -38,6 +39,12 @@ pub enum NoticeKind {
     SessionReconnect {
         record: TabRecord,
         error: Option<String>,
+    },
+    /// A container shell, discovered host or listed shell from a restored workspace. Nothing a
+    /// file holds can start it again, so it only names the target and says where to open it.
+    RestoredTarget {
+        kind: TargetKind,
+        label: String,
     },
     /// A placeholder for a bookmark in a saved layout that no longer exists.
     Unavailable {
@@ -80,6 +87,9 @@ pub fn title_of(kind: &NoticeKind) -> String {
             } else {
                 r.title.clone()
             }
+        }
+        NoticeKind::RestoredTarget { label, .. } => {
+            crate::ui::display::title_text(label, "Restored session")
         }
         NoticeKind::Unavailable { title, .. } => {
             crate::ui::display::title_text(title, "Unavailable")
@@ -146,6 +156,16 @@ pub fn sanitize_unavailable(title: &str, message: &str) -> (String, String) {
     )
 }
 
+/// What a restored target placeholder says: what the pane was, that nothing was started, where to open it.
+pub fn restored_target_text(kind: TargetKind, label: &str) -> String {
+    format!(
+        "{} ({}) was open here. Nothing starts again by itself. {}",
+        kind.noun(),
+        crate::ui::display::title_text(label, "unnamed"),
+        kind.hint()
+    )
+}
+
 pub fn sanitize_reconnect_error(error: &str) -> String {
     crate::ui::display::message_text(error)
 }
@@ -196,7 +216,18 @@ impl NoticeView {
     pub fn record(&self) -> Option<&TabRecord> {
         match &self.kind {
             NoticeKind::Reconnect(r) | NoticeKind::SessionReconnect { record: r, .. } => Some(r),
-            NoticeKind::WhatsNew(_) | NoticeKind::Welcome | NoticeKind::Unavailable { .. } => None,
+            NoticeKind::WhatsNew(_)
+            | NoticeKind::Welcome
+            | NoticeKind::RestoredTarget { .. }
+            | NoticeKind::Unavailable { .. } => None,
+        }
+    }
+
+    /// The target a restored placeholder names, or None.
+    pub fn restored_target(&self) -> Option<(TargetKind, &str)> {
+        match &self.kind {
+            NoticeKind::RestoredTarget { kind, label } => Some((*kind, label.as_str())),
+            _ => None,
         }
     }
 
@@ -486,6 +517,22 @@ impl Render for NoticeView {
                     );
                 }
                 col = col.child(row);
+            }
+            NoticeKind::RestoredTarget { kind, label } => {
+                col = col.child(div().text_size(px(20.0)).child(title_of(&self.kind)));
+                col = col.child(
+                    div()
+                        .text_color(hsla(p.text_dim))
+                        .child(restored_target_text(*kind, label)),
+                );
+                col = col.child(div().flex().gap(px(8.0)).child(button(
+                    "notice-restored-target-close",
+                    "Close pane",
+                    ButtonKind::Secondary,
+                    true,
+                    &p,
+                    cx.listener(|_this, _e: &gpui::ClickEvent, _w, cx| cx.emit(NoticeEvent::Close)),
+                )));
             }
             NoticeKind::Unavailable { title, message } => {
                 let (clean_title, clean_msg) = sanitize_unavailable(title, message);

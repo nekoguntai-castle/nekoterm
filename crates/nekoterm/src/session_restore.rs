@@ -13,6 +13,7 @@
 //!   ignored cleanly without breaking startup.
 
 use crate::layouts_ui::StartupRestoreMode;
+use crate::pane_origin::TargetKind;
 use crate::ui::panes::{Axis, Layout, PaneId};
 use crate::update::restore::{TabKind, TabRecord};
 use nekoterm_core::update::text;
@@ -52,6 +53,13 @@ pub enum RestoredPaneKind {
     },
     Quick {
         text: String,
+        #[serde(default)]
+        label: String,
+    },
+    /// A container shell, discovered host or listed shell: nothing a file can start again, so
+    /// it comes back as a placeholder that names it.
+    Target {
+        kind: TargetKind,
         #[serde(default)]
         label: String,
     },
@@ -112,6 +120,7 @@ pub enum SessionLeafSource {
     Local { cwd: Option<String> },
     Bookmark { id: String, label: String },
     Quick { text: String, label: String },
+    Target { kind: TargetKind, label: String },
     Reconnect(TabRecord),
 }
 
@@ -157,6 +166,10 @@ fn clean_pane_kind(kind: RestoredPaneKind) -> Option<RestoredPaneKind> {
                 label: text::title(&label, TITLE_MAX),
             })
         }
+        RestoredPaneKind::Target { kind, label } => Some(RestoredPaneKind::Target {
+            kind,
+            label: text::title(&label, TITLE_MAX),
+        }),
     }
 }
 
@@ -249,6 +262,13 @@ fn first_kept_pane_title(node: &RestoredNode) -> String {
                     "Quick connect".to_string()
                 }
             }
+            RestoredPaneKind::Target { label, .. } => {
+                if label.trim().is_empty() {
+                    "Restored session".to_string()
+                } else {
+                    label.clone()
+                }
+            }
         },
         RestoredNode::Split { children, .. } => children
             .first()
@@ -294,6 +314,12 @@ pub fn capture_tab(
                         label: text::title(&label, TITLE_MAX),
                     })
                 }),
+                SessionLeafSource::Target { kind, label } => {
+                    Some(RestoredNode::Leaf(RestoredPaneKind::Target {
+                        kind,
+                        label: text::title(&label, TITLE_MAX),
+                    }))
+                }
                 SessionLeafSource::Reconnect(rec) => match rec.kind {
                     TabKind::Local => {
                         Some(RestoredNode::Leaf(RestoredPaneKind::Local { cwd: None }))
@@ -1043,6 +1069,37 @@ mod tests {
         // One window writes no `more_windows` key (older builds read it unchanged).
         let one = SessionSnapshot::build_windows(vec![win(&["a"], 0)]).to_bytes();
         assert!(!String::from_utf8(one).unwrap().contains("more_windows"));
+    }
+
+    #[test]
+    fn an_old_format_session_file_still_loads() {
+        let old = br#"{"format":1,"active":1,"tabs":[
+            {"title":"a","tree":{"node":"leaf","type":"local","cwd":"/tmp"}},
+            {"title":"b","tree":{"node":"leaf","type":"bookmark","id":"bm-1","label":"db"}},
+            {"title":"c","tree":{"node":"leaf","type":"quick","text":"user@host"}}]}"#;
+        let snap = parse(old).expect("old file parses");
+        assert_eq!(snap.tabs.len(), 3);
+        assert_eq!(snap.active, 1);
+    }
+
+    #[test]
+    fn a_target_pane_round_trips_as_a_target() {
+        let tree = capture_tab(&Layout::Leaf(PaneId::alloc()), "t", None, &|_| {
+            SessionLeafSource::Target {
+                kind: TargetKind::Container,
+                label: "docker: web".into(),
+            }
+        })
+        .expect("kept");
+        let snap = SessionSnapshot::build(vec![tree], 0);
+        let back = parse(&snap.to_bytes()).expect("parses");
+        assert_eq!(
+            back.tabs[0].tree,
+            RestoredNode::Leaf(RestoredPaneKind::Target {
+                kind: TargetKind::Container,
+                label: "docker: web".into()
+            })
+        );
     }
 
     #[test]

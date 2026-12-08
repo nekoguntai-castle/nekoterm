@@ -877,6 +877,7 @@ impl Root {
             activity: Default::default(),
             history_target: None,
             broadcast_opt_out: false,
+            origin: LocalOrigin::DefaultShell,
             _sub: Some(sub),
         };
         self.docks.push(Dock {
