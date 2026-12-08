@@ -65,6 +65,7 @@ mod notice_view;
 mod notifications;
 mod pacer;
 mod palette_view;
+mod pane_origin;
 mod pane_question;
 mod paste_confirm;
 mod paste_dialog;
