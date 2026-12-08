@@ -930,6 +930,9 @@ pub struct SettingsDialog {
     json: json_view::JsonView,
     quick: quick_commands::QuickUi,
     pf: profiles::ProfilesUi,
+    /// The default profile as rows read it ("the default profile sets this"); set at the start of
+    /// each draw so every row of that draw shares one skip list.
+    default_layer: Option<profiles::DefaultLayer>,
     bg: background::BgUi,
     te: theme_editor::ThemeEditUi,
     env: env_labels::EnvUi,
@@ -1785,6 +1788,7 @@ impl SettingsDialog {
             log_ui,
             quick,
             pf,
+            default_layer: None,
             bg,
             te: Default::default(),
             env: Default::default(),
@@ -5385,6 +5389,18 @@ impl SettingsDialog {
                             )),
                     );
                 }
+                // The preset writes the Settings value of copy_on_select (profile-scoped) and of
+                // ui.right_click (global only): say when the default profile overrides the first.
+                let mouse_preset_row = div().flex().flex_col().child(mouse_preset_row).children(
+                    self.row_layer_note("copy_on_select", cx).map(|_| {
+                        div()
+                            .debug_selector(|| "profile-note:mouse-preset".to_string())
+                            .pt(px(2.0))
+                            .text_size(px(11.0))
+                            .text_color(hsla(p.text_dim))
+                            .child("Copy on select: the default profile sets its own value for local tabs, so the preset changes only the Settings value (see below). Right-click is not part of profiles and always applies.")
+                    }),
+                );
                 page
             .child(section_title(t(locale, Msg::BehaviourSection), p))
             .child(self.setting_row(
@@ -6705,6 +6721,7 @@ impl Render for SettingsDialog {
         let p = palette::current(cx);
         let locale = crate::i18n::from_settings(&self.s);
         self.push_palettes(p, cx);
+        self.refresh_default_layer(cx);
         // Thirteen pages: in a short window the list scrolls on its own.
         let mut nav = div()
             .id("settings-nav")
