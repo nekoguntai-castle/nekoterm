@@ -148,7 +148,10 @@ impl Root {
         match action {
             TmuxUiAction::InputDropped { pane, bytes } => self.toast(
                 ToastLevel::Warning,
-                format!("tmux input queue full: dropped {bytes} bytes for pane {pane}"),
+                format!(
+                    "tmux dropped {bytes} byte{} of typed input for pane {pane}",
+                    if *bytes == 1 { "" } else { "s" }
+                ),
                 cx,
             ),
             TmuxUiAction::CommandFailed { what, message } => self.toast(
