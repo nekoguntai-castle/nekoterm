@@ -2,7 +2,7 @@
 //! conversion to and from the store's `Bookmark` (unknown fields survive), and validation.
 //! Secrets are not part of the model; the view holds them in masked fields only.
 
-use nekoterm_core::ssh::{valid_host, valid_user};
+use nekoterm_core::ssh::{KeyFileInfo, valid_host, valid_user};
 use nekoterm_store::Bookmark;
 use nekoterm_store::model::{
     AuthMethod, InlineHost, JumpHost, LocalSession, PortForward, Proxy, RdpClipboardMode,
@@ -166,6 +166,85 @@ pub fn auth_order(entries: &[AuthEntry]) -> Vec<AuthMethod> {
 
 pub fn is_loopback_bind(s: &str) -> bool {
     matches!(s.trim(), "" | "127.0.0.1" | "localhost" | "::1")
+}
+
+/// Inline guidance shown under the SSH Key file field when a FIDO2 hardware security key is
+/// detected on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecurityKeyNotice {
+    pub info: String,
+    pub agent_warning: Option<String>,
+}
+
+/// Derive the inline info badge and optional non-blocking warning for an inspected SSH key file.
+pub fn security_key_notice(
+    info: Option<&KeyFileInfo>,
+    use_agent: bool,
+) -> Option<SecurityKeyNotice> {
+    let info = info.filter(|k| k.is_security_key)?;
+    let badge = format!(
+        "Hardware security key ({}) — authenticates via SSH agent",
+        info.algorithm
+    );
+    let agent_warning = (!use_agent)
+        .then(|| "Enable 'Offer keys from the SSH agent' to use this security key".to_string());
+    Some(SecurityKeyNotice {
+        info: badge,
+        agent_warning,
+    })
+}
+
+/// Generation-guarded state for asynchronous SSH key-file inspection so stale background callbacks
+/// from earlier paths or non-SSH bookmark kinds are ignored.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeyInspectState {
+    pub key_inspect_gen: u64,
+    last_path: Option<String>,
+    pub info: Option<KeyFileInfo>,
+}
+
+impl KeyInspectState {
+    /// Advance inspection state for `(is_ssh, raw_path)`. Returns `Some((gen, trimmed_path))` when
+    /// a new background inspection should be spawned, or `None` when no inspection is needed.
+    pub fn begin_for(&mut self, is_ssh: bool, raw_path: &str) -> Option<(u64, String)> {
+        if !is_ssh {
+            self.key_inspect_gen = self.key_inspect_gen.wrapping_add(1);
+            self.last_path = None;
+            self.info = None;
+            return None;
+        }
+        let trimmed = raw_path.trim().to_string();
+        if self.last_path.as_deref() == Some(trimmed.as_str()) {
+            return None;
+        }
+        self.last_path = Some(trimmed.clone());
+        self.info = None;
+        self.key_inspect_gen = self.key_inspect_gen.wrapping_add(1);
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some((self.key_inspect_gen, trimmed))
+    }
+
+    /// Apply a completed background inspection only if its generation, bookmark kind, and path
+    /// still match the current editor state. Returns `true` when accepted and state changed.
+    pub fn apply(
+        &mut self,
+        done_gen: u64,
+        done_path: &str,
+        is_ssh: bool,
+        current_raw_path: &str,
+        info: Option<KeyFileInfo>,
+    ) -> bool {
+        if done_gen != self.key_inspect_gen || !is_ssh || current_raw_path.trim() != done_path {
+            return false;
+        }
+        if self.info == info {
+            return false;
+        }
+        self.info = info;
+        true
+    }
 }
 
 fn opt(s: &str) -> Option<String> {
@@ -2220,5 +2299,89 @@ mod ssh_config_tests {
             validate_form_with(&m, true).iter().any(|e| e.id == "user"),
             "a user that is typed is still checked"
         );
+    }
+
+    #[test]
+    fn security_key_notice_derives_badge_and_nonblocking_agent_warning() {
+        let sk_info = KeyFileInfo {
+            algorithm: "sk-ssh-ed25519@openssh.com".into(),
+            fingerprint: "SHA256:abc".into(),
+            is_security_key: true,
+            sk_application: Some("ssh:".into()),
+            encrypted: false,
+        };
+        let with_agent = security_key_notice(Some(&sk_info), true).expect("sk notice");
+        assert_eq!(
+            with_agent.info,
+            "Hardware security key (sk-ssh-ed25519@openssh.com) — authenticates via SSH agent"
+        );
+        assert_eq!(with_agent.agent_warning, None);
+
+        let without_agent = security_key_notice(Some(&sk_info), false).expect("sk notice");
+        assert_eq!(without_agent.info, with_agent.info);
+        assert_eq!(
+            without_agent.agent_warning.as_deref(),
+            Some("Enable 'Offer keys from the SSH agent' to use this security key")
+        );
+
+        let regular = KeyFileInfo {
+            algorithm: "ssh-ed25519".into(),
+            fingerprint: "SHA256:def".into(),
+            is_security_key: false,
+            sk_application: None,
+            encrypted: false,
+        };
+        assert_eq!(security_key_notice(Some(&regular), false), None);
+        assert_eq!(security_key_notice(None, false), None);
+    }
+
+    #[test]
+    fn key_inspect_state_rejects_stale_generations_and_non_ssh_kinds() {
+        let mut st = KeyInspectState::default();
+        let (g1, p1) = st
+            .begin_for(true, "  /home/u/.ssh/id_ed25519_sk  ")
+            .expect("first inspection");
+        assert_eq!(p1, "/home/u/.ssh/id_ed25519_sk");
+        // Same path does not re-trigger inspection.
+        assert_eq!(st.begin_for(true, "/home/u/.ssh/id_ed25519_sk"), None);
+
+        // User edits path before g1 returns -> g2 supersedes g1.
+        let (g2, p2) = st
+            .begin_for(true, "/home/u/.ssh/id_ed25519")
+            .expect("second inspection");
+        assert!(g2 > g1);
+        assert_eq!(p2, "/home/u/.ssh/id_ed25519");
+
+        let sk_info = KeyFileInfo {
+            algorithm: "sk-ssh-ed25519@openssh.com".into(),
+            fingerprint: "SHA256:stale".into(),
+            is_security_key: true,
+            sk_application: Some("ssh:".into()),
+            encrypted: false,
+        };
+        // Stale g1 callback must be rejected.
+        assert!(!st.apply(g1, &p1, true, &p2, Some(sk_info.clone())));
+        assert_eq!(st.info, None);
+
+        // Even with g2, mismatched path or non-SSH kind is rejected.
+        assert!(!st.apply(g2, &p1, true, &p2, Some(sk_info.clone())));
+        assert!(!st.apply(g2, &p2, false, &p2, Some(sk_info.clone())));
+        assert_eq!(st.info, None);
+
+        // Current generation & path is accepted.
+        let reg_info = KeyFileInfo {
+            algorithm: "ssh-ed25519".into(),
+            fingerprint: "SHA256:fresh".into(),
+            is_security_key: false,
+            sk_application: None,
+            encrypted: false,
+        };
+        assert!(st.apply(g2, &p2, true, &p2, Some(reg_info.clone())));
+        assert_eq!(st.info, Some(reg_info));
+
+        // Switching away from SSH clears cached info and invalidates in-flight generations.
+        assert_eq!(st.begin_for(false, &p2), None);
+        assert_eq!(st.info, None);
+        assert!(!st.apply(g2, &p2, true, &p2, Some(sk_info)));
     }
 }

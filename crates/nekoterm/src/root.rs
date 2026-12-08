@@ -7370,6 +7370,9 @@ impl Root {
         if let Pane::RemoteDesktop(v) = view {
             v.update(cx, |v, cx| v.teardown(Some(window), cx));
         }
+        if let Pane::Ssh(s) = view {
+            s.update(cx, |s, _| s.drop_retired_files_images(window));
+        }
         if let Some(f) = view.files(cx) {
             if let Some(hk) = f.read(cx).host_key().map(str::to_string) {
                 let closing_eid = f.entity_id();
@@ -7391,7 +7394,10 @@ impl Root {
                 self.handle_request(AppRequest::CloseDialogOf(eid), None, window, cx);
             }
             let places = f.read(cx).leftover_places();
-            let rx = f.update(cx, |f, _| f.shutdown(crate::files::SHUTDOWN_BOUND));
+            let rx = f.update(cx, |f, _| {
+                f.drop_gpu_images(window);
+                f.shutdown(crate::files::SHUTDOWN_BOUND)
+            });
             // Told when the clean-up did not finish in time: what may be left, and where.
             let (tx, forwarded) = futures::channel::oneshot::channel();
             cx.spawn(async move |this, cx| {

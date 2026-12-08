@@ -804,6 +804,8 @@ pub struct BookmarkEditor {
     hint_key: Option<String>,
     /// Invalidates out-of-order ssh_config hint lookups when the host or kind changes.
     hint_checks: crate::bg_image::Latest,
+    /// Generation-guarded background inspection of the SSH key file (FIDO2 hardware key detection).
+    key_inspect: form::KeyInspectState,
     test_ran_gen: u64,
     /// The folding sections that are open.
     folds: std::collections::HashSet<Fold>,
@@ -964,6 +966,7 @@ impl BookmarkEditor {
             config_hint: None,
             hint_key: None,
             hint_checks: crate::bg_image::Latest::default(),
+            key_inspect: form::KeyInspectState::default(),
             test_ran_gen: 0,
             folds: Default::default(),
             row_focus: RowFocusPool::default(),
@@ -1257,6 +1260,7 @@ impl BookmarkEditor {
         self.apply_hint_placeholders(cx);
         self.hint_key = None;
         self.refresh_config_hint(cx);
+        self.refresh_key_info(cx);
         self.revalidate(cx);
         cx.notify();
     }
@@ -1325,7 +1329,38 @@ impl BookmarkEditor {
         self.save_retry = SaveRetry::None;
         self.revalidate(cx);
         self.refresh_config_hint(cx);
+        self.refresh_key_info(cx);
         cx.notify();
+    }
+
+    /// Inspect `m.key_path` off the UI thread (bounded 64 KiB, no passphrase prompt) to surface
+    /// inline FIDO2 hardware security key guidance. Uses a monotonic `key_inspect_gen` so stale
+    /// callbacks from earlier paths are ignored.
+    fn refresh_key_info(&mut self, cx: &mut Context<Self>) {
+        let Some((inspect_gen, path)) = self
+            .key_inspect
+            .begin_for(matches!(self.m.kind, Kind::Ssh), &self.m.key_path)
+        else {
+            return;
+        };
+        bg(
+            cx,
+            move || {
+                let info = nekoterm_core::ssh::inspect_key_file(std::path::Path::new(&path)).ok();
+                (inspect_gen, path, info)
+            },
+            move |this, (done_gen, done_path, info), cx| {
+                if this.key_inspect.apply(
+                    done_gen,
+                    &done_path,
+                    matches!(this.m.kind, Kind::Ssh),
+                    &this.m.key_path,
+                    info,
+                ) {
+                    cx.notify();
+                }
+            },
+        );
     }
 
     /// Look the host up in ssh_config (in the background) and show what it would contribute:
@@ -2631,6 +2666,19 @@ impl BookmarkEditor {
             &p,
         ));
         c = c.child(self.browse_row("Key file", "key_path", cx));
+        if let Some(notice) = form::security_key_notice(self.key_inspect.info.as_ref(), m.use_agent)
+        {
+            let mut notes = div().flex().flex_col().gap(px(4.0)).child(
+                div()
+                    .flex()
+                    .items_center()
+                    .child(badge(notice.info, p.panel, p.accent_fg)),
+            );
+            if let Some(warn) = notice.agent_warning {
+                notes = notes.child(message(warn, p.warn));
+            }
+            c = c.child(form_row("", None, notes, &p));
+        }
         c = c.child(self.browse_row("Certificate", "cert_path", cx));
         c = c.child(form_row(
             "SSH agent",

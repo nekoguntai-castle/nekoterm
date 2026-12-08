@@ -21,6 +21,8 @@ pub mod menu;
 pub mod model;
 pub mod ops;
 pub mod pins;
+pub mod preview;
+pub mod preview_model;
 pub mod rows;
 
 use crate::app::{AppRequest, ConfirmSpec, DialogKind, PromptSpec};
@@ -233,6 +235,12 @@ pub struct BarState {
     pub pinned: bool,
     /// The remote view is a Private session (pinning disabled).
     pub pin_private: bool,
+    /// Quick-Preview can be opened for the current selection (or closed when open).
+    pub preview: bool,
+    /// Quick-Preview pane is currently open.
+    pub preview_open: bool,
+    /// Clicking TogglePreview will close Quick-Preview (rather than switching to another file).
+    pub preview_will_close: bool,
 }
 
 /// A command of the toolbar (or its "..." menu), for the browser it acts on.
@@ -242,6 +250,8 @@ pub enum BarAction {
     Refresh,
     Home,
     TogglePinCurrent,
+    /// Space: toggle inline Quick-Preview for the selected remote file.
+    TogglePreview,
     Upload,
     UploadFolder,
     Download,
@@ -372,6 +382,7 @@ enum Msg {
         what: &'static str,
         result: Result<(), SftpError>,
         select: Option<Vec<u8>>,
+        affected_path: Option<RemotePath>,
     },
     DeleteDone {
         id: u64,
@@ -426,6 +437,12 @@ enum Msg {
         cancelled: bool,
         touched_local: bool,
     },
+    PreviewLoaded {
+        seq: u64,
+        attach_epoch: u64,
+        nav_epoch: u64,
+        content: preview::PreviewContent,
+    },
 }
 
 struct SyncOpsRun {
@@ -446,6 +463,7 @@ impl Drop for SyncOpsRun {
 struct DeleteRun {
     id: u64,
     folder: OpFolder,
+    paths: Vec<RemotePath>,
     counts: Arc<ops::DeleteCounts>,
     label: String,
     _task: AbortOnDrop,
@@ -612,6 +630,8 @@ pub struct FilesView {
     _pins_events_task: Option<Task<()>>,
     /// SFTP Prod-Lock state synced from `Root::sync_files_prod_locks`.
     prod_lock: Option<ProdLockInfo>,
+    /// Inline Quick-Preview state, abort handle, and GPU texture retirement queue.
+    preview: preview::PreviewState,
 }
 
 impl EventEmitter<FilesEvent> for FilesView {}
@@ -795,6 +815,7 @@ impl FilesView {
             pins_sub: None,
             _pins_events_task: None,
             prod_lock: None,
+            preview: preview::PreviewState::new(),
         };
         view.ensure_pins_subscription(cx);
         view.reload_pinned_paths(cx);
@@ -808,6 +829,7 @@ impl FilesView {
         self.attach_epoch = self.attach_epoch.wrapping_add(1);
         let epoch = self.attach_epoch;
         self.home_task = None;
+        self.preview.close();
         self.slot.set(Some(client.clone()));
         self.link = Link::Up;
         self.status = None;
@@ -851,6 +873,7 @@ impl FilesView {
                 self.reset_path_text(cx);
             }
             self.slot.set(None);
+            self.preview.close();
             self.close_chmod_dialog(cx);
             self.close_compare_dialog(cx);
             self.sync_ops = None;
@@ -1100,6 +1123,9 @@ impl FilesView {
             self.cwd.as_bytes(),
             self.pin_state.pins(),
         );
+        let preview_open = self.preview.is_open();
+        let preview = preview_open || (connected && self.previewable_target(None).is_some());
+        let preview_will_close = self.preview_button_closes();
         BarState {
             up: self.cwd.parent().is_some(),
             refresh: connected,
@@ -1115,6 +1141,9 @@ impl FilesView {
             pin,
             pinned,
             pin_private,
+            preview,
+            preview_open,
+            preview_will_close,
         }
     }
 
@@ -1126,6 +1155,7 @@ impl FilesView {
             BarAction::Refresh if s.refresh => self.refresh(cx),
             BarAction::Home if s.home => self.go_home(cx),
             BarAction::TogglePinCurrent if s.pin => self.toggle_pin_current(cx),
+            BarAction::TogglePreview if s.preview => self.toggle_preview(cx),
             BarAction::Upload if s.upload => self.upload_files_picker(cx),
             BarAction::UploadFolder if s.upload => self.upload_folder_picker(cx),
             BarAction::Download if s.download => self.download_selected(cx),
@@ -1612,10 +1642,24 @@ impl FilesView {
         )
     }
 
+    /// Close any open Quick-Preview and release all retired GPU image textures on `window`.
+    pub fn drop_gpu_images(&mut self, window: &mut Window) {
+        self.preview.close();
+        self.preview.drain_retired_images(window);
+    }
+
+    /// Close any open Quick-Preview and return all retired GPU image textures for deferred
+    /// window cleanup when this view is dropped without a `Window` reference.
+    pub fn take_gpu_images(&mut self) -> Vec<Arc<gpui::RenderImage>> {
+        self.preview.close();
+        self.preview.take_retired_images()
+    }
+
     /// Cancel every transfer, sync-ops task, and edit session and wait (at most `bound`) for
     /// cancelled work and the engine to remove partial/temporary files before closing `self.slot`.
     pub fn shutdown(&mut self, bound: Duration) -> oneshot::Receiver<bool> {
         self.shutting_down = true;
+        self.preview.close();
         self.edit_watch = None;
         self.edit_poll_busy = false;
         self.edit_poll_epoch = self.edit_poll_epoch.wrapping_add(1);
@@ -1799,11 +1843,17 @@ impl FilesView {
                 what,
                 result,
                 select,
+                affected_path,
             } => {
                 // The result may come after the user went to another folder: it then says so and
                 // leaves the folder shown, its selection and its listing alone.
                 let here = folder.is_shown(&self.cwd, self.nav_epoch);
                 let place = path_text(folder.dir.as_bytes());
+                if result.is_ok()
+                    && let Some(path) = affected_path
+                {
+                    self.preview.close_if_path_matches(&path);
+                }
                 match result {
                     Ok(()) if here => {
                         self.say(format!("{what}: done."), false);
@@ -1828,6 +1878,9 @@ impl FilesView {
                 let Some(run) = self.delete.take() else {
                     return;
                 };
+                if run.counts.removed() > 0 || result.is_ok() {
+                    self.preview.close_if_any_path_matches(&run.paths);
+                }
                 let text = ops::delete_summary(
                     run.counts.removed(),
                     run.counts.failed(),
@@ -2172,6 +2225,23 @@ impl FilesView {
                 }
                 cx.notify();
             }
+            Msg::PreviewLoaded {
+                seq,
+                attach_epoch,
+                nav_epoch,
+                content,
+            } => {
+                if self.preview.accept_result(
+                    seq,
+                    attach_epoch,
+                    nav_epoch,
+                    self.attach_epoch,
+                    self.nav_epoch,
+                    content,
+                ) {
+                    cx.notify();
+                }
+            }
         }
     }
 
@@ -2182,6 +2252,11 @@ impl FilesView {
         }
         self.pending_cwd = None;
         self.sel.prune(&self.listing);
+        let listing = &self.listing;
+        self.preview
+            .close_if_missing_in_dir(&self.cwd, listing.capped, listing.stopped, |raw| {
+                listing.contains_raw(raw)
+            });
         // For the end-to-end scripts: the text a name that is not plain is drawn as.
         if crate::stats::enabled() {
             for r in (0..self.listing.len()).take(2_000) {
@@ -2248,6 +2323,7 @@ impl FilesView {
         self.nav_epoch += 1;
         if moved {
             self.properties_seq = self.properties_seq.wrapping_add(1);
+            self.preview.close();
             self.clear_filter(cx);
         }
         self.sel.clear();
@@ -2266,6 +2342,7 @@ impl FilesView {
     /// Show the folder `path` (it is made canonical by the server first).
     pub fn go(&mut self, path: RemotePath, cx: &mut Context<Self>) {
         self.properties_seq = self.properties_seq.wrapping_add(1);
+        self.preview.close();
         if self.editing_path {
             self.editing_path = false;
             self.reset_path_text(cx);
@@ -2328,6 +2405,7 @@ impl FilesView {
         self.want_select = None;
         self.nav_epoch += 1;
         self.properties_seq = self.properties_seq.wrapping_add(1);
+        self.preview.close();
         self.sel.clear();
         self.find.reset();
         self.clear_filter(cx);
@@ -2696,19 +2774,35 @@ impl FilesView {
                 true
             }
             "escape" => {
-                if self.listing.state == LoadState::Loading {
-                    self.stop_listing(cx);
-                } else if self.delete.is_some() {
-                    self.cancel_delete(cx);
-                } else if self.sel.visible_count(&self.listing) > 0
-                    || self.find.is_active(Instant::now())
-                {
-                    self.sel.clear();
-                    self.find.reset();
-                    cx.notify();
-                } else {
-                    cx.emit(FilesEvent::Leave);
+                match preview::resolve_escape_action(
+                    self.listing.state == LoadState::Loading,
+                    self.delete.is_some(),
+                    self.preview.is_open(),
+                    self.sel.visible_count(&self.listing) > 0
+                        || self.find.is_active(Instant::now()),
+                ) {
+                    preview::EscapeAction::StopListing => self.stop_listing(cx),
+                    preview::EscapeAction::CancelDelete => self.cancel_delete(cx),
+                    preview::EscapeAction::ClosePreview => self.close_preview(cx),
+                    preview::EscapeAction::ClearSelectionOrFind => {
+                        self.sel.clear();
+                        self.find.reset();
+                        cx.notify();
+                    }
+                    preview::EscapeAction::Leave => cx.emit(FilesEvent::Leave),
                 }
+                true
+            }
+            k if preview::space_toggles_preview(
+                k,
+                self.find.is_active(Instant::now()),
+                m.control,
+                m.alt,
+                m.platform,
+                m.shift,
+            ) =>
+            {
+                self.toggle_preview(cx);
                 true
             }
             _ => {
@@ -2781,6 +2875,7 @@ impl FilesView {
             folder,
             "Create folder",
             Some(name.into_bytes()),
+            None,
             cx,
             move |c| async move { c.mkdir(path, None).await },
         );
@@ -2832,10 +2927,12 @@ impl FilesView {
         }
         // The item may have vanished since the dialog opened: the server says so.
         let (a, b) = (folder.dir.join(&from), folder.dir.join(to.as_bytes()));
+        let old_path = a.clone();
         self.run_op(
             folder,
             "Rename",
             Some(to.into_bytes()),
+            Some(old_path),
             cx,
             move |c| async move { c.rename(a, b, false).await },
         );
@@ -2846,6 +2943,7 @@ impl FilesView {
         folder: OpFolder,
         what: &'static str,
         select: Option<Vec<u8>>,
+        affected_path: Option<RemotePath>,
         cx: &mut Context<Self>,
         f: impl FnOnce(SftpClient) -> Fut + Send + 'static,
     ) where
@@ -2863,6 +2961,7 @@ impl FilesView {
                 what,
                 result,
                 select,
+                affected_path,
             });
         });
     }
@@ -2982,6 +3081,7 @@ impl FilesView {
             .iter()
             .map(|(name, kind)| (folder.dir.join(name), *kind))
             .collect();
+        let run_paths: Vec<RemotePath> = paths.iter().map(|(p, _)| p.clone()).collect();
         let (c2, tx) = (counts.clone(), self.tx.clone());
         let task = runtime::spawn(async move {
             let mut result = Ok(());
@@ -3000,6 +3100,7 @@ impl FilesView {
                 self.delete = Some(DeleteRun {
                     id,
                     folder,
+                    paths: run_paths,
                     counts,
                     label: format!("{n} item{}", plural(n as u64)),
                     _task: AbortOnDrop(h),
@@ -3122,6 +3223,7 @@ impl FilesView {
                     self.open_row(row, cx);
                 }
             }
+            Some(Choice::Preview) => self.start_preview_target(target.as_deref(), cx),
             Some(Choice::Edit) => self.start_edit_target(target.as_deref(), cx),
             Some(Choice::Download) => self.download_selected(cx),
             Some(Choice::Permissions) => self.show_chmod_target(target.as_deref(), cx),
@@ -3133,6 +3235,172 @@ impl FilesView {
         }
         // Back to the list: the keyboard goes on from there.
         self.focus_list_soon(cx);
+    }
+
+    // ------------------------------------------------------------ quick preview
+
+    /// Single selected file or symlink eligible for Quick-Preview.
+    fn previewable_target(&self, target: Option<&[u8]>) -> Option<FileEntry> {
+        if self.sel.visible_count(&self.listing) != 1 && target.is_none() {
+            return None;
+        }
+        let row = self.sel.target_row(&self.listing, target)?;
+        let entry = self.listing.at(row)?;
+        matches!(entry.kind, FileType::File | FileType::Symlink).then(|| entry.clone())
+    }
+
+    /// True when Quick-Preview is open and clicking TogglePreview will close it (rather than
+    /// switching to a newly selected file).
+    fn preview_button_closes(&self) -> bool {
+        let Some(active) = self.preview.active() else {
+            return false;
+        };
+        if self.link == Link::Up
+            && let Some(entry) = self.previewable_target(None)
+            && self.cwd.join(&entry.raw) != active.path
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Toggle Quick-Preview for the currently selected file or symlink.
+    ///
+    /// If Quick-Preview is already open on a different file and a new previewable file is
+    /// selected, switches the preview to the new file; otherwise closes Quick-Preview.
+    fn toggle_preview(&mut self, cx: &mut Context<Self>) {
+        if let Some(active) = self.preview.active() {
+            if self.link == Link::Up
+                && let Some(entry) = self.previewable_target(None)
+                && self.cwd.join(&entry.raw) != active.path
+            {
+                self.start_preview_entry(entry, cx);
+                return;
+            }
+            self.close_preview(cx);
+            return;
+        }
+        if self.link != Link::Up {
+            return;
+        }
+        if let Some(entry) = self.previewable_target(None) {
+            self.start_preview_entry(entry, cx);
+        }
+    }
+
+    fn start_preview_target(&mut self, target: Option<&[u8]>, cx: &mut Context<Self>) {
+        if self.link != Link::Up {
+            return;
+        }
+        if let Some(entry) = self.previewable_target(target) {
+            self.start_preview_entry(entry, cx);
+        }
+    }
+
+    fn start_preview_entry(&mut self, entry: FileEntry, cx: &mut Context<Self>) {
+        let Some(client) = self.slot.get() else {
+            return;
+        };
+        let dir = self.cwd.clone();
+        let path = dir.join(&entry.raw);
+        let display_name = entry.shown().to_string();
+        let attach_epoch = self.attach_epoch;
+        let nav_epoch = self.nav_epoch;
+        let seq = self.preview.begin_load(
+            dir,
+            path.clone(),
+            entry.raw.to_vec(),
+            entry.kind,
+            display_name.clone(),
+            attach_epoch,
+            nav_epoch,
+        );
+        let tx = self.tx.clone();
+        match runtime::spawn(async move {
+            let content = preview::fetch_and_prepare(client, path, display_name).await;
+            let _ = tx.unbounded_send(Msg::PreviewLoaded {
+                seq,
+                attach_epoch,
+                nav_epoch,
+                content,
+            });
+        }) {
+            Ok(handle) => self.preview.set_task(handle),
+            Err(_) => {
+                self.preview.accept_result(
+                    seq,
+                    attach_epoch,
+                    nav_epoch,
+                    self.attach_epoch,
+                    self.nav_epoch,
+                    preview::PreviewContent::Error("Could not start the preview task.".to_string()),
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    fn close_preview(&mut self, cx: &mut Context<Self>) {
+        if self.preview.close() {
+            cx.notify();
+        }
+    }
+
+    fn copy_preview_text(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = self.preview.active().and_then(|a| a.copy_text()) else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.toast(ToastLevel::Info, "Preview copied.".into(), cx);
+    }
+
+    fn download_previewed(&mut self, cx: &mut Context<Self>) {
+        if self.link != Link::Up {
+            return;
+        }
+        let Some(active) = self.preview.active() else {
+            return;
+        };
+        let from = active.dir.clone();
+        let items = vec![(active.raw_name.clone(), active.entry_kind)];
+        let route = self.list_route;
+        self.pick_folder(
+            "Download here",
+            "Folder on this computer to save into:",
+            Box::new(move |v, mut dirs, cx| {
+                if let Some(dir) = dirs.pop() {
+                    v.download_to(from, items, dir, route, cx)
+                }
+            }),
+            cx,
+        );
+    }
+
+    fn render_preview_text_rows(
+        &self,
+        range: std::ops::Range<usize>,
+        p: &Palette,
+    ) -> Vec<AnyElement> {
+        let Some(doc) = self.preview.active().and_then(|a| a.active_text_doc()) else {
+            return Vec::new();
+        };
+        preview::render_text_line_rows(&doc.lines, range, p)
+    }
+
+    fn render_preview_hex_rows(
+        &self,
+        range: std::ops::Range<usize>,
+        p: &Palette,
+    ) -> Vec<AnyElement> {
+        let Some(active) = self.preview.active() else {
+            return Vec::new();
+        };
+        let hex_lines = match &active.content {
+            preview::PreviewContent::Text(tp) => &tp.hex_lines,
+            preview::PreviewContent::Binary(bp) => &bp.hex_lines,
+            _ => return Vec::new(),
+        };
+        preview::render_hex_line_rows(hex_lines, range, p)
     }
 
     #[cfg(all(test, not(windows)))]
@@ -3779,9 +4047,14 @@ impl FilesView {
 
     fn apply_chmod(&mut self, folder: OpFolder, raw: Vec<u8>, mode: u32, cx: &mut Context<Self>) {
         let path = folder.dir.join(&raw);
-        self.run_op(folder, "Permissions", Some(raw), cx, move |c| async move {
-            c.set_permissions(path, mode).await
-        });
+        self.run_op(
+            folder,
+            "Permissions",
+            Some(raw),
+            None,
+            cx,
+            move |c| async move { c.set_permissions(path, mode).await },
+        );
     }
 
     // ------------------------------------------------------------ local editor
@@ -6350,6 +6623,7 @@ async fn list_task(client: SftpClient, path: RemotePath, gn: u64, tx: mpsc::Unbo
 impl Render for FilesView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.host_window = Some(window.window_handle().window_id());
+        self.preview.drain_retired_images(window);
         let p = palette::current(cx);
         let me = cx.entity();
         crate::stats::trace("files-render");
@@ -6371,8 +6645,12 @@ impl Render for FilesView {
         let connected = self.link == Link::Up;
         let rows = self.listing.len();
         let compact = self.docked.is_some();
+        let side_split =
+            self.preview.is_open() && preview::use_side_split(compact, self.width.get());
         let layout = if compact {
             Layout::Compact
+        } else if side_split {
+            Layout::for_width(self.width.get() * 0.5)
         } else {
             Layout::for_width(self.width.get())
         };
@@ -6532,6 +6810,9 @@ impl Render for FilesView {
             })
             .child(div().flex_1().min_w(px(140.0)).child(path_or_crumbs));
 
+        let preview_open = self.preview.is_open();
+        let preview_will_close = self.preview_button_closes();
+        let can_preview = preview_open || (connected && self.previewable_target(None).is_some());
         let actions = div()
             .flex()
             .flex_row()
@@ -6541,6 +6822,17 @@ impl Render for FilesView {
             .px(px(6.0))
             .pb(px(4.0))
             .flex_none()
+            .child(self.small_button(
+                "files-preview",
+                if preview_will_close {
+                    "Hide preview"
+                } else {
+                    "Preview"
+                },
+                can_preview,
+                &p,
+                cx.listener(|this, _e: &ClickEvent, _w, cx| this.toggle_preview(cx)),
+            ))
             .child(self.small_button(
                 "files-download",
                 "Download",
@@ -6840,10 +7132,77 @@ impl Render for FilesView {
                 )
             }
         };
-        let mut view = view
-            .child(header)
-            .child(body)
-            .child(self.status_line(picked, &p, cx));
+        let preview_pane = if self.preview.is_open() {
+            let me_pretty = me.clone();
+            let me_hex = me.clone();
+            let me_copy = me.clone();
+            let me_dl = me.clone();
+            let me_close = me.clone();
+            let me_text = me.clone();
+            let me_hex_rows = me.clone();
+            preview::render_preview_pane(
+                &self.preview,
+                connected,
+                self.prod_lock.is_some(),
+                side_split,
+                compact,
+                &p,
+                preview::PreviewCallbacks {
+                    on_toggle_pretty: Rc::new(move |_, _, cx| {
+                        me_pretty.update(cx, |v, cx| {
+                            if v.preview.toggle_pretty_json() {
+                                cx.notify();
+                            }
+                        });
+                    }),
+                    on_toggle_hex: Rc::new(move |_, _, cx| {
+                        me_hex.update(cx, |v, cx| {
+                            if v.preview.toggle_hex_mode() {
+                                cx.notify();
+                            }
+                        });
+                    }),
+                    on_copy: Rc::new(move |_, _, cx| {
+                        me_copy.update(cx, |v, cx| v.copy_preview_text(cx));
+                    }),
+                    on_download: Rc::new(move |_, _, cx| {
+                        me_dl.update(cx, |v, cx| v.download_previewed(cx));
+                    }),
+                    on_close: Rc::new(move |_, _, cx| {
+                        me_close.update(cx, |v, cx| v.close_preview(cx));
+                    }),
+                },
+                move |range, _w, cx| me_text.read(cx).render_preview_text_rows(range, &p),
+                move |range, _w, cx| me_hex_rows.read(cx).render_preview_hex_rows(range, &p),
+            )
+        } else {
+            None
+        };
+        let mut view = match preview_pane {
+            Some(pane) if side_split => view.child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .flex()
+                    .flex_row()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(260.0))
+                            .min_h(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .child(header)
+                            .child(body),
+                    )
+                    .child(pane),
+            ),
+            Some(pane) => view.child(header).child(body).child(pane),
+            None => view.child(header).child(body),
+        };
+        view = view.child(self.status_line(picked, &p, cx));
         if let Some(edits_bar) = self.active_edits_bar(&p, cx) {
             view = view.child(edits_bar);
         }
@@ -6894,6 +7253,7 @@ fn combine_close_decision(
 
 impl Drop for FilesView {
     fn drop(&mut self) {
+        self.preview.close();
         self.sync_ops = None;
         if let Some((store, id)) = self.pins_sub.take() {
             store.unsubscribe_events(id);

@@ -500,6 +500,25 @@ pub const PIN: &[Seg] = &[
     ((8.0, 8.5), (8.0, 14.0)),
 ];
 
+/// Quick preview: an eye outline with a pupil.
+pub const PREVIEW: &[Seg] = &[
+    // upper lid
+    ((1.5, 8.0), (4.5, 4.5)),
+    ((4.5, 4.5), (8.0, 3.5)),
+    ((8.0, 3.5), (11.5, 4.5)),
+    ((11.5, 4.5), (14.5, 8.0)),
+    // lower lid
+    ((14.5, 8.0), (11.5, 11.5)),
+    ((11.5, 11.5), (8.0, 12.5)),
+    ((8.0, 12.5), (4.5, 11.5)),
+    ((4.5, 11.5), (1.5, 8.0)),
+    // pupil diamond
+    ((8.0, 6.2), (9.8, 8.0)),
+    ((9.8, 8.0), (8.0, 9.8)),
+    ((8.0, 9.8), (6.2, 8.0)),
+    ((6.2, 8.0), (8.0, 6.2)),
+];
+
 /// An icon of `segs` in `color`, 16 x 16 pixels.
 pub fn icon(segs: &'static [Seg], color: Hsla) -> Canvas<()> {
     icon_sized(segs, color, SIZE)
@@ -573,6 +592,7 @@ mod tests {
             ("sidebar", SIDEBAR),
             ("grip", GRIP),
             ("pin", PIN),
+            ("preview", PREVIEW),
         ] {
             assert!(!segs.is_empty());
             for ((x0, y0), (x1, y1)) in segs {

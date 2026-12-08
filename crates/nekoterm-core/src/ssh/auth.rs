@@ -185,6 +185,9 @@ enum Outcome {
 /// `ERROR_PIPE_BUSY` forever; a stuck agent must not hang the login.
 const AGENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Maximum time to wait for a physical touch on a FIDO2 hardware security key.
+pub(crate) const SECURITY_KEY_TOUCH_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Bound an agent connect attempt by `limit`. The flag says the failure was "not found"
 /// (`io::ErrorKind::NotFound`: no such pipe or socket), judged by `is_not_found` on the typed error.
 async fn bounded_kind<T, E: std::fmt::Display>(
@@ -306,27 +309,25 @@ async fn connect_agent(choice: crate::platform::AgentChoice) -> Result<DynAgent,
     }
 }
 
-fn identity_filter(ep: &Endpoint) -> Option<Vec<PublicKey>> {
-    if !ep.identities_only {
+fn identity_filter_paths(
+    identities_only: bool,
+    identity_files: &[PathBuf],
+) -> Option<Vec<PublicKey>> {
+    if !identities_only {
         return None;
     }
     let mut v = Vec::new();
-    for p in &ep.identity_files {
-        let expanded = match p.to_str() {
-            Some(s) => super::util::expand_tilde(s),
-            None => p.clone(),
-        };
-        if let Ok(k) = russh::keys::load_public_key(&expanded) {
-            v.push(k);
-            continue;
-        }
-        let mut pubp = expanded.into_os_string();
-        pubp.push(".pub");
-        if let Ok(k) = russh::keys::load_public_key(PathBuf::from(pubp)) {
+    for p in identity_files {
+        if let Some(k) = super::key_info::extract_public_key_from_path(p) {
             v.push(k);
         }
     }
     Some(v)
+}
+
+#[cfg(test)]
+fn identity_filter(ep: &Endpoint) -> Option<Vec<PublicKey>> {
+    identity_filter_paths(ep.identities_only, &ep.identity_files)
 }
 
 /// Hashes to try for a key of this algorithm: just `None` for non-RSA keys.
@@ -418,6 +419,111 @@ fn agent_failed_to_sign(pk: &PublicKey, e: &dyn std::fmt::Display) -> String {
     )
 }
 
+/// RAII guard that unconditionally emits [`Progress::SecurityKeyDone`] on drop (success, error,
+/// timeout, or task cancellation).
+struct TouchGuard<'a> {
+    prompter: &'a dyn Prompter,
+    hop: Hop,
+}
+
+impl Drop for TouchGuard<'_> {
+    fn drop(&mut self) {
+        self.prompter.progress(Progress::SecurityKeyDone {
+            hop: self.hop.clone(),
+        });
+    }
+}
+
+type AgentSignError = <DynAgent as russh::Signer>::Error;
+
+#[derive(Debug)]
+enum SignerError {
+    Agent(AgentSignError),
+    TouchTimeout(Duration),
+}
+
+impl From<russh::SendError> for SignerError {
+    fn from(e: russh::SendError) -> Self {
+        SignerError::Agent(e.into())
+    }
+}
+
+impl std::fmt::Display for SignerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SignerError::Agent(e) => write!(f, "{e}"),
+            SignerError::TouchTimeout(limit) => write!(
+                f,
+                "timed out waiting for security key touch ({} s)",
+                limit.as_secs()
+            ),
+        }
+    }
+}
+
+/// Wraps an SSH agent signer to emit [`Progress::SecurityKeyTouch`] / [`Progress::SecurityKeyDone`]
+/// and pause the connection [`Deadline`] while waiting for physical user presence on FIDO2 keys.
+struct NotifyingSigner<'a> {
+    agent: &'a mut DynAgent,
+    deadline: Deadline,
+    prompter: &'a dyn Prompter,
+    hop: Hop,
+    comment: String,
+    touch_timeout: Duration,
+}
+
+impl russh::Signer for NotifyingSigner<'_> {
+    type Error = SignerError;
+
+    async fn auth_sign(
+        &mut self,
+        key: &AgentIdentity,
+        hash_alg: Option<russh::keys::HashAlg>,
+        to_sign: Vec<u8>,
+    ) -> Result<Vec<u8>, Self::Error> {
+        let pk = key.public_key();
+        let alg = pk.algorithm();
+        if super::key_info::is_security_key_algorithm(&alg) {
+            let key_type = match key {
+                AgentIdentity::Certificate { certificate, .. } => {
+                    certificate.algorithm().to_certificate_type()
+                }
+                AgentIdentity::PublicKey { .. } => alg.as_str().to_string(),
+            };
+            let fingerprint = pk.fingerprint(russh::keys::HashAlg::Sha256).to_string();
+            let comment = Untrusted::line(&self.comment, MAX_NAME_CHARS);
+            self.prompter.progress(Progress::SecurityKeyTouch {
+                hop: self.hop.clone(),
+                key_type,
+                fingerprint,
+                comment,
+            });
+            let _guard = TouchGuard {
+                prompter: self.prompter,
+                hop: self.hop.clone(),
+            };
+            let limit = self.touch_timeout;
+            let deadline = self.deadline.clone();
+            match deadline
+                .asking(tokio::time::timeout(
+                    limit,
+                    self.agent.auth_sign(key, hash_alg, to_sign),
+                ))
+                .await
+            {
+                Ok(Ok(sig)) => Ok(sig),
+                Ok(Err(e)) => Err(SignerError::Agent(e)),
+                Err(_) => Err(SignerError::TouchTimeout(limit)),
+            }
+        } else {
+            self.agent
+                .auth_sign(key, hash_alg, to_sign)
+                .await
+                .map_err(SignerError::Agent)
+        }
+    }
+}
+
 async fn try_agent(
     handle: &mut Handle<ClientHandler>,
     ctx: &AuthCtx<'_>,
@@ -435,7 +541,14 @@ async fn try_agent(
         // Not fatal (other methods still run); the reason is in the tried list.
         return Ok(Outcome::Nothing);
     };
-    let filter = identity_filter(ctx.ep);
+    let filter = if ctx.ep.identities_only {
+        let paths = ctx.ep.identity_files.clone();
+        tokio::task::spawn_blocking(move || identity_filter_paths(true, &paths))
+            .await
+            .map_err(|e| SshError::Io(e.to_string()))?
+    } else {
+        None
+    };
     let user = ctx.ep.user.clone();
     let mut tried_any = false;
     let mut partial_any = false;
@@ -461,27 +574,41 @@ async fn try_agent(
         tried_any = true;
         let mut stop = false;
         for hash in hashes {
+            let deadline = Deadline::new(ctx.net_timeout);
+            let mut signer = NotifyingSigner {
+                agent: &mut agent,
+                deadline: deadline.clone(),
+                prompter: ctx.prompter,
+                hop: ctx.hop.clone(),
+                comment: id.comment().to_string(),
+                touch_timeout: SECURITY_KEY_TOUCH_TIMEOUT,
+            };
             let res = match id.clone() {
                 AgentIdentity::PublicKey { key, .. } => {
-                    net(
-                        ctx,
-                        "agent authentication",
-                        handle.authenticate_publickey_with(user.clone(), key, hash, &mut agent),
-                    )
-                    .await?
+                    deadline
+                        .run(
+                            "agent authentication",
+                            handle.authenticate_publickey_with(
+                                user.clone(),
+                                key,
+                                hash,
+                                &mut signer,
+                            ),
+                        )
+                        .await?
                 }
                 AgentIdentity::Certificate { certificate, .. } => {
-                    net(
-                        ctx,
-                        "agent authentication",
-                        handle.authenticate_certificate_with(
-                            user.clone(),
-                            certificate,
-                            hash,
-                            &mut agent,
-                        ),
-                    )
-                    .await?
+                    deadline
+                        .run(
+                            "agent authentication",
+                            handle.authenticate_certificate_with(
+                                user.clone(),
+                                certificate,
+                                hash,
+                                &mut signer,
+                            ),
+                        )
+                        .await?
                 }
             };
             match res {
@@ -497,8 +624,14 @@ async fn try_agent(
                     }
                 }
                 Err(e) => {
-                    // The agent refused to sign: record why and try the next identity.
+                    // The agent refused to sign or timed out waiting for touch: record why.
+                    // A touch timeout leaves an unread response on the agent stream, so stop
+                    // reusing this agent connection and let subsequent auth methods proceed.
+                    let desynced = matches!(e, SignerError::TouchTimeout(_));
                     st.tried.push(agent_failed_to_sign(&pk, &e));
+                    if desynced {
+                        stop = true;
+                    }
                     break;
                 }
             }
@@ -553,7 +686,22 @@ enum Loaded {
 }
 
 /// Read a key, asking for the passphrase when it is encrypted.
+/// Hardware security keys (`sk-*`) are detected via their unencrypted public header before any
+/// passphrase prompt and skipped with an actionable agent hint.
 async fn load_key(ctx: &AuthCtx<'_>, path: &Path) -> Result<Loaded, SshError> {
+    let inspect_path = path.to_path_buf();
+    let inspected =
+        tokio::task::spawn_blocking(move || super::key_info::inspect_key_file(&inspect_path))
+            .await
+            .map_err(|e| SshError::Io(e.to_string()))?;
+    if let Ok(info) = inspected
+        && info.is_security_key
+    {
+        return Ok(Loaded::Skip(format!(
+            "hardware security key ({}) requires an SSH agent; add it with ssh-add or use an agent such as ssh-agent / Pageant",
+            info.algorithm
+        )));
+    }
     let p = path.to_path_buf();
     let first = tokio::task::spawn_blocking(move || russh::keys::load_secret_key(&p, None))
         .await
@@ -992,5 +1140,442 @@ mod tests {
         })
         .await;
         assert!(matches!(err, Err(SshError::Agent(m)) if m.contains("boom")));
+    }
+
+    // ------------------------------------------------- FIDO2 / security key tests
+
+    struct RecordingPrompter {
+        events: std::sync::Mutex<Vec<String>>,
+        passphrase_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl RecordingPrompter {
+        fn new() -> Self {
+            Self {
+                events: std::sync::Mutex::new(Vec::new()),
+                passphrase_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+        fn events(&self) -> Vec<String> {
+            self.events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl Prompter for RecordingPrompter {
+        fn password(
+            &self,
+            _: PasswordRequest,
+        ) -> futures_util::future::BoxFuture<'_, Option<Secret>> {
+            Box::pin(async { None })
+        }
+        fn key_passphrase(
+            &self,
+            _: PassphraseRequest,
+        ) -> futures_util::future::BoxFuture<'_, Option<Secret>> {
+            self.passphrase_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { None })
+        }
+        fn keyboard_interactive(
+            &self,
+            _: KbdIntRequest,
+        ) -> futures_util::future::BoxFuture<'_, Option<Vec<Secret>>> {
+            Box::pin(async { None })
+        }
+        fn confirm_unknown_host(
+            &self,
+            _: super::super::prompter::UnknownHost,
+        ) -> futures_util::future::BoxFuture<'_, bool> {
+            Box::pin(async { false })
+        }
+        fn confirm_changed_host_key(
+            &self,
+            _: super::super::prompter::ChangedHostKey,
+        ) -> futures_util::future::BoxFuture<'_, bool> {
+            Box::pin(async { false })
+        }
+        fn progress(&self, p: Progress) {
+            let line = match p {
+                Progress::SecurityKeyTouch {
+                    key_type,
+                    fingerprint,
+                    comment,
+                    ..
+                } => format!("touch:{key_type}:{fingerprint}:{comment}"),
+                Progress::SecurityKeyDone { .. } => "done".to_string(),
+                _ => "other".to_string(),
+            };
+            self.events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(line);
+        }
+    }
+
+    fn test_hop() -> Hop {
+        Hop {
+            host: "server.example".into(),
+            port: 22,
+            user: "alice".into(),
+            index: 0,
+            total: 1,
+        }
+    }
+
+    fn ssh_put_string(buf: &mut Vec<u8>, bytes: &[u8]) {
+        buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+        buf.extend_from_slice(bytes);
+    }
+
+    fn encode_sk_ed25519_pubkey_blob(pub_bytes: &[u8; 32], app: &str) -> Vec<u8> {
+        let mut blob = Vec::new();
+        ssh_put_string(&mut blob, b"sk-ssh-ed25519@openssh.com");
+        ssh_put_string(&mut blob, pub_bytes);
+        ssh_put_string(&mut blob, app.as_bytes());
+        blob
+    }
+
+    fn encode_ed25519_pubkey_blob(pub_bytes: &[u8; 32]) -> Vec<u8> {
+        let mut blob = Vec::new();
+        ssh_put_string(&mut blob, b"ssh-ed25519");
+        ssh_put_string(&mut blob, pub_bytes);
+        blob
+    }
+
+    async fn read_agent_frame(s: &mut tokio::io::DuplexStream) -> Option<Vec<u8>> {
+        use tokio::io::AsyncReadExt;
+        let mut len_buf = [0u8; 4];
+        if s.read_exact(&mut len_buf).await.is_err() {
+            return None;
+        }
+        let len = u32::from_be_bytes(len_buf) as usize;
+        let mut body = vec![0u8; len];
+        if s.read_exact(&mut body).await.is_err() {
+            return None;
+        }
+        Some(body)
+    }
+
+    async fn write_agent_frame(s: &mut tokio::io::DuplexStream, body: &[u8]) {
+        use tokio::io::AsyncWriteExt;
+        let _ = s.write_all(&(body.len() as u32).to_be_bytes()).await;
+        let _ = s.write_all(body).await;
+        let _ = s.flush().await;
+    }
+
+    fn build_identities_answer(key_blob: &[u8], comment: &str) -> Vec<u8> {
+        let mut body = vec![12u8]; // SSH_AGENT_IDENTITIES_ANSWER
+        body.extend_from_slice(&1u32.to_be_bytes());
+        ssh_put_string(&mut body, key_blob);
+        ssh_put_string(&mut body, comment.as_bytes());
+        body
+    }
+
+    fn build_sk_sign_response(sig_bytes: &[u8; 64], flags: u8, counter: u32) -> Vec<u8> {
+        let mut inner = Vec::new();
+        ssh_put_string(&mut inner, b"sk-ssh-ed25519@openssh.com");
+        ssh_put_string(&mut inner, sig_bytes);
+        inner.push(flags);
+        inner.extend_from_slice(&counter.to_be_bytes());
+        let mut body = vec![14u8]; // SSH_AGENT_SIGN_RESPONSE
+        ssh_put_string(&mut body, &inner);
+        body
+    }
+
+    fn build_ed25519_sign_response(sig_bytes: &[u8; 64]) -> Vec<u8> {
+        let mut inner = Vec::new();
+        ssh_put_string(&mut inner, b"ssh-ed25519");
+        ssh_put_string(&mut inner, sig_bytes);
+        let mut body = vec![14u8]; // SSH_AGENT_SIGN_RESPONSE
+        ssh_put_string(&mut body, &inner);
+        body
+    }
+
+    #[tokio::test]
+    async fn notifying_signer_pauses_deadline_emits_touch_and_done_and_returns_u2f_sig() {
+        use russh::Signer;
+
+        let (client_stream, mut server_stream) = tokio::io::duplex(4096);
+        let key_blob = encode_sk_ed25519_pubkey_blob(&[0x33; 32], "ssh:");
+        let comment = "yubikey\x1b[31m\u{202E}work";
+        let sig_bytes = [0xAB; 64];
+        let flags = 0x01u8;
+        let counter = 42u32;
+
+        let server = tokio::spawn(async move {
+            // 1. REQUEST_IDENTITIES (11)
+            let req = read_agent_frame(&mut server_stream).await.expect("req ids");
+            assert_eq!(req.first(), Some(&11));
+            write_agent_frame(
+                &mut server_stream,
+                &build_identities_answer(&key_blob, comment),
+            )
+            .await;
+
+            // 2. SIGN_REQUEST (13) — simulate physical touch taking longer than connect_timeout.
+            let sign_req = read_agent_frame(&mut server_stream)
+                .await
+                .expect("sign req");
+            assert_eq!(sign_req.first(), Some(&13));
+            tokio::time::sleep(Duration::from_millis(220)).await;
+            write_agent_frame(
+                &mut server_stream,
+                &build_sk_sign_response(&sig_bytes, flags, counter),
+            )
+            .await;
+        });
+
+        let mut agent: DynAgent = AgentClient::connect(client_stream).dynamic();
+        let ids = agent.request_identities().await.expect("identities");
+        assert_eq!(ids.len(), 1);
+        let id = &ids[0];
+        assert_eq!(id.public_key().algorithm(), Algorithm::SkEd25519);
+
+        let prompter = RecordingPrompter::new();
+        // Short connect timeout (80ms) must survive the 220ms touch wait via Deadline::asking.
+        let deadline = Deadline::new(Duration::from_millis(80));
+        let mut signer = NotifyingSigner {
+            agent: &mut agent,
+            deadline: deadline.clone(),
+            prompter: &prompter,
+            hop: test_hop(),
+            comment: id.comment().to_string(),
+            touch_timeout: Duration::from_secs(5),
+        };
+
+        let to_sign = b"session-transcript".to_vec();
+        let signed = deadline
+            .run(
+                "agent authentication",
+                signer.auth_sign(id, None, to_sign.clone()),
+            )
+            .await
+            .expect("deadline must pause while waiting for touch")
+            .expect("valid PROTOCOL.u2f signature");
+
+        server.await.expect("mock agent task");
+
+        // Returned buffer starts with `to_sign` followed by the PROTOCOL.u2f signature envelope
+        // ending with flags (0x01) + counter (42u32 BE).
+        assert!(signed.starts_with(&to_sign));
+        let tail = &signed[to_sign.len()..];
+        assert!(
+            tail.windows(b"sk-ssh-ed25519@openssh.com".len())
+                .any(|w| w == b"sk-ssh-ed25519@openssh.com")
+        );
+        assert_eq!(tail[tail.len() - 5], flags);
+        assert_eq!(&tail[tail.len() - 4..], &counter.to_be_bytes());
+
+        // Event ordering: Touch -> Done, with control & bidi stripped from comment.
+        let events = prompter.events();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(events[0].starts_with("touch:sk-ssh-ed25519@openssh.com:SHA256:"));
+        assert!(events[0].ends_with(":yubikey[31mwork"), "{events:?}");
+        assert!(!events[0].chars().any(char::is_control));
+        assert_eq!(events[1], "done");
+    }
+
+    #[tokio::test]
+    async fn notifying_signer_does_not_emit_touch_for_non_sk_keys() {
+        use russh::Signer;
+
+        let (client_stream, mut server_stream) = tokio::io::duplex(4096);
+        let key_blob = encode_ed25519_pubkey_blob(&[0x55; 32]);
+        let sig_bytes = [0xCD; 64];
+
+        let server = tokio::spawn(async move {
+            let _ = read_agent_frame(&mut server_stream).await;
+            write_agent_frame(
+                &mut server_stream,
+                &build_identities_answer(&key_blob, "regular@host"),
+            )
+            .await;
+            let _ = read_agent_frame(&mut server_stream).await;
+            write_agent_frame(&mut server_stream, &build_ed25519_sign_response(&sig_bytes)).await;
+        });
+
+        let mut agent: DynAgent = AgentClient::connect(client_stream).dynamic();
+        let ids = agent.request_identities().await.expect("identities");
+        let prompter = RecordingPrompter::new();
+        let deadline = Deadline::new(Duration::from_secs(5));
+        let mut signer = NotifyingSigner {
+            agent: &mut agent,
+            deadline: deadline.clone(),
+            prompter: &prompter,
+            hop: test_hop(),
+            comment: ids[0].comment().to_string(),
+            touch_timeout: Duration::from_secs(5),
+        };
+        let _ = signer
+            .auth_sign(&ids[0], None, b"data".to_vec())
+            .await
+            .expect("regular sign");
+        server.await.expect("mock agent");
+        assert!(prompter.events().is_empty(), "{:?}", prompter.events());
+    }
+
+    #[tokio::test]
+    async fn notifying_signer_emits_done_on_timeout_and_on_cancellation() {
+        use russh::Signer;
+
+        // 1. Timeout path: agent never replies to SIGN_REQUEST.
+        let (client_stream, mut server_stream) = tokio::io::duplex(4096);
+        let key_blob = encode_sk_ed25519_pubkey_blob(&[0x77; 32], "ssh:");
+        let _server = tokio::spawn(async move {
+            let _ = read_agent_frame(&mut server_stream).await;
+            write_agent_frame(
+                &mut server_stream,
+                &build_identities_answer(&key_blob, "slow-key"),
+            )
+            .await;
+            let _ = read_agent_frame(&mut server_stream).await;
+            std::future::pending::<()>().await;
+        });
+
+        let mut agent: DynAgent = AgentClient::connect(client_stream).dynamic();
+        let ids = agent.request_identities().await.expect("identities");
+        let prompter = RecordingPrompter::new();
+        let deadline = Deadline::new(Duration::from_secs(5));
+        let mut signer = NotifyingSigner {
+            agent: &mut agent,
+            deadline: deadline.clone(),
+            prompter: &prompter,
+            hop: test_hop(),
+            comment: "slow-key".into(),
+            touch_timeout: Duration::from_millis(60),
+        };
+        let err = signer
+            .auth_sign(&ids[0], None, b"data".to_vec())
+            .await
+            .expect_err("should time out");
+        assert!(matches!(err, SignerError::TouchTimeout(_)), "{err:?}");
+        let events = prompter.events();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(events[0].starts_with("touch:sk-ssh-ed25519@openssh.com:"));
+        assert_eq!(events[1], "done");
+
+        // 2. Cancellation path: future dropped mid-wait still runs TouchGuard::drop.
+        let (client_stream2, mut server_stream2) = tokio::io::duplex(4096);
+        let key_blob2 = encode_sk_ed25519_pubkey_blob(&[0x88; 32], "ssh:");
+        let _server2 = tokio::spawn(async move {
+            let _ = read_agent_frame(&mut server_stream2).await;
+            write_agent_frame(
+                &mut server_stream2,
+                &build_identities_answer(&key_blob2, "cancel-key"),
+            )
+            .await;
+            let _ = read_agent_frame(&mut server_stream2).await;
+            std::future::pending::<()>().await;
+        });
+        let mut agent2: DynAgent = AgentClient::connect(client_stream2).dynamic();
+        let ids2 = agent2.request_identities().await.expect("identities");
+        let prompter2 = RecordingPrompter::new();
+        let deadline2 = Deadline::new(Duration::from_secs(5));
+        {
+            let mut signer2 = NotifyingSigner {
+                agent: &mut agent2,
+                deadline: deadline2,
+                prompter: &prompter2,
+                hop: test_hop(),
+                comment: "cancel-key".into(),
+                touch_timeout: Duration::from_secs(60),
+            };
+            let fut = signer2.auth_sign(&ids2[0], None, b"data".to_vec());
+            let _ = tokio::time::timeout(Duration::from_millis(50), fut).await;
+        }
+        let events2 = prompter2.events();
+        assert_eq!(events2.len(), 2, "{events2:?}");
+        assert!(events2[0].starts_with("touch:sk-ssh-ed25519@openssh.com:"));
+        assert_eq!(events2[1], "done");
+    }
+
+    #[test]
+    fn identity_filter_extracts_publess_sk_private_keys() {
+        use russh::keys::ssh_key::LineEnding;
+        use russh::keys::ssh_key::private::{KeypairData, SkEd25519 as PrivateSkEd25519};
+        use russh::keys::ssh_key::public::{Ed25519PublicKey, SkEd25519 as PublicSkEd25519};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pub_sk = PublicSkEd25519::new(Ed25519PublicKey([0x99; 32]), "ssh:");
+        let priv_sk = PrivateSkEd25519::new(pub_sk, 0x01, vec![9, 8, 7]).expect("sk handle");
+        let sk_key = PrivateKey::new(KeypairData::SkEd25519(priv_sk), "token@test").expect("key");
+        let key_path = dir.path().join("id_ed25519_sk");
+        std::fs::write(
+            &key_path,
+            sk_key.to_openssh(LineEnding::LF).expect("pem").as_bytes(),
+        )
+        .expect("write");
+
+        let mut ep = Endpoint::new("host.example", 22, "alice");
+        ep.identities_only = true;
+        ep.identity_files = vec![key_path];
+
+        let filtered = identity_filter(&ep).expect("filter active");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].key_data(), sk_key.public_key().key_data());
+        assert_eq!(filtered[0].algorithm(), Algorithm::SkEd25519);
+    }
+
+    #[tokio::test]
+    async fn load_key_skips_security_key_files_without_passphrase_prompt() {
+        use russh::keys::ssh_key::LineEnding;
+        use russh::keys::ssh_key::private::{KeypairData, SkEd25519 as PrivateSkEd25519};
+        use russh::keys::ssh_key::public::{Ed25519PublicKey, SkEd25519 as PublicSkEd25519};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pub_sk = PublicSkEd25519::new(Ed25519PublicKey([0xAA; 32]), "ssh:");
+        let priv_sk = PrivateSkEd25519::new(pub_sk, 0x01, vec![1, 2, 3]).expect("sk handle");
+        let sk_key = PrivateKey::new(KeypairData::SkEd25519(priv_sk), "token@test").expect("key");
+
+        // Test both unencrypted and encrypted security-key handles.
+        let unenc_path = dir.path().join("id_ed25519_sk");
+        std::fs::write(
+            &unenc_path,
+            sk_key.to_openssh(LineEnding::LF).expect("pem").as_bytes(),
+        )
+        .expect("write unenc");
+
+        let mut rng = rand::rng();
+        let enc_key = sk_key.encrypt(&mut rng, "my-pass").expect("encrypt");
+        let enc_path = dir.path().join("id_ed25519_sk_enc");
+        std::fs::write(
+            &enc_path,
+            enc_key.to_openssh(LineEnding::LF).expect("pem").as_bytes(),
+        )
+        .expect("write enc");
+
+        let ep = Endpoint::new("host.example", 22, "alice");
+        let prompter = RecordingPrompter::new();
+        let ctx = AuthCtx {
+            ep: &ep,
+            prompter: &prompter,
+            net_timeout: Duration::from_secs(5),
+            hop: test_hop(),
+            legacy: false,
+        };
+
+        for p in [&unenc_path, &enc_path] {
+            match load_key(&ctx, p).await.expect("load_key ok") {
+                Loaded::Skip(msg) => {
+                    assert!(
+                        msg.contains("hardware security key (sk-ssh-ed25519@openssh.com) requires an SSH agent"),
+                        "unexpected skip message: {msg}"
+                    );
+                    assert!(msg.contains("ssh-add"), "{msg}");
+                    assert!(msg.contains("Pageant"), "{msg}");
+                }
+                Loaded::Key(_) => panic!("security key must not load for direct signing"),
+            }
+        }
+        assert_eq!(
+            prompter
+                .passphrase_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "encrypted security key must not prompt for passphrase"
+        );
     }
 }
