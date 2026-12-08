@@ -717,3 +717,76 @@ fn next_and_previous_tmux_window_step_through_the_second_row(cx: &mut TestAppCon
         assert_eq!(seen, vec![g.tab_id, w2, w1]);
     });
 }
+
+/// The tab of the first listed window of the session whose gateway tab is `gateway_tab`.
+fn first_window_of(r: &Root, gateway_tab: u64) -> u64 {
+    r.tmux_sessions(&[])
+        .iter()
+        .find(|s| s.gateway_tab == gateway_tab)
+        .and_then(|s| s.windows.first())
+        .map(|w| w.tab_id)
+        .expect("a window")
+}
+
+/// Workspace [G1, G2, w1, w2]: two attached sessions, a window of the first one shown.
+fn two_sessions_first_window_shown(
+    r: &mut Root,
+    window: &mut Window,
+    cx: &mut Context<Root>,
+) -> (Gateway, Gateway, u64) {
+    let g1 = add_gateway_tab(r, "g1", window, cx);
+    attach(r, &g1, window, cx);
+    let g2 = add_gateway_tab(r, "g2", window, cx);
+    attach_named(r, &g2, "build", window, cx);
+    let w1 = first_window_of(r, g1.tab_id);
+    r.select_tmux_tab(w1, window, cx);
+    assert_eq!(active_id(r), w1);
+    (g1, g2, w1)
+}
+
+#[gpui::test]
+fn tmux_exiting_in_a_session_lands_on_its_gateway_tab_not_another_session(cx: &mut TestAppContext) {
+    let (root, cx) = test_root(cx);
+    root.update_in(cx, |r, window, cx| {
+        let (g1, _g2, _w1) = two_sessions_first_window_shown(r, window, cx);
+        feed(r, &g1, "%exit\n", window, cx);
+        assert_eq!(
+            active_id(r),
+            g1.tab_id,
+            "the gateway whose tmux ended shows its status line"
+        );
+    });
+}
+
+#[gpui::test]
+fn a_lost_gateway_connection_lands_on_its_gateway_tab_not_another_session(cx: &mut TestAppContext) {
+    let (root, cx) = test_root(cx);
+    root.update_in(cx, |r, window, cx| {
+        let (g1, _g2, _w1) = two_sessions_first_window_shown(r, window, cx);
+        r.on_tmux_gateway_disconnected(
+            g1.id,
+            &SessionEnd::Failed("connection lost".into()),
+            window,
+            cx,
+        );
+        assert_eq!(active_id(r), g1.tab_id);
+    });
+}
+
+#[gpui::test]
+fn control_ending_and_detaching_land_on_the_gateway_tab(cx: &mut TestAppContext) {
+    let (root, cx) = test_root(cx);
+    root.update_in(cx, |r, window, cx| {
+        let (g1, _g2, _w1) = two_sessions_first_window_shown(r, window, cx);
+        r.on_tmux_adapter_msg(g1.id, TmuxAdapterMsg::ControlEnded, window, cx);
+        assert_eq!(active_id(r), g1.tab_id);
+    });
+    root.update_in(cx, |r, window, cx| {
+        let g3 = add_gateway_tab(r, "g3", window, cx);
+        attach_named(r, &g3, "third", window, cx);
+        let w = first_window_of(r, g3.tab_id);
+        r.select_tmux_tab(w, window, cx);
+        r.detach_tmux_gateway(g3.id, window, cx);
+        assert_eq!(active_id(r), g3.tab_id);
+    });
+}
