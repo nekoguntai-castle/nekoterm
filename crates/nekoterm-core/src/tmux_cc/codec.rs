@@ -64,7 +64,7 @@ pub fn encode_continue_pane(pane: TmuxPaneId) -> String {
 /// and window name (last, so spaces in window names remain unambiguous).
 pub fn encode_list_windows() -> String {
     String::from(
-        r##"list-windows -F "#{window_id} #{window_active} #{window_layout} #{window_name}""##,
+        r##"list-windows -F "#{window_id} #{window_active} #{window_index} #{window_layout} #{window_name}""##,
     )
 }
 
@@ -193,7 +193,7 @@ mod tests {
         );
         assert_eq!(
             encode_list_windows(),
-            r##"list-windows -F "#{window_id} #{window_active} #{window_layout} #{window_name}""##
+            r##"list-windows -F "#{window_id} #{window_active} #{window_index} #{window_layout} #{window_name}""##
         );
         assert_eq!(
             encode_capture_pane(TmuxPaneId(4), 0),
