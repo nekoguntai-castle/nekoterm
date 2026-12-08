@@ -2250,6 +2250,33 @@ fn validate_svc_channel_id(
     Ok(channel_id)
 }
 
+/// The static virtual channels the client asks for in CS_NET, and where each one sits.
+#[derive(Debug, PartialEq, Eq)]
+struct RequestedChannels {
+    svcs: Vec<([u8; 8], u32)>,
+    cliprdr_idx: Option<usize>,
+    drdynvc_idx: Option<usize>,
+}
+
+fn requested_channels(config: &RemoteDesktopConfig) -> RequestedChannels {
+    let mut svcs: Vec<([u8; 8], u32)> = Vec::new();
+    let mut cliprdr_idx = None;
+    let mut drdynvc_idx = None;
+    if config.clipboard_mode != RdpClipboardMode::Off {
+        cliprdr_idx = Some(svcs.len());
+        svcs.push((CLIPRDR_CHANNEL_NAME, CLIPRDR_CHANNEL_OPTIONS));
+    }
+    if config.dynamic_resize {
+        drdynvc_idx = Some(svcs.len());
+        svcs.push((DRDYNVC_CHANNEL_NAME, DRDYNVC_CHANNEL_OPTIONS));
+    }
+    RequestedChannels {
+        svcs,
+        cliprdr_idx,
+        drdynvc_idx,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn rdp_handshake<R, W>(
     config: &mut RemoteDesktopConfig,
@@ -2266,17 +2293,11 @@ where
     W: AsyncWrite + Unpin,
 {
     // Build requested Static Virtual Channels (CS_NET)
-    let mut requested_svcs: Vec<([u8; 8], u32)> = Vec::new();
-    let mut cliprdr_idx = None;
-    let mut drdynvc_idx = None;
-    if config.clipboard_mode != RdpClipboardMode::Off {
-        cliprdr_idx = Some(requested_svcs.len());
-        requested_svcs.push((CLIPRDR_CHANNEL_NAME, CLIPRDR_CHANNEL_OPTIONS));
-    }
-    if config.dynamic_resize {
-        drdynvc_idx = Some(requested_svcs.len());
-        requested_svcs.push((DRDYNVC_CHANNEL_NAME, DRDYNVC_CHANNEL_OPTIONS));
-    }
+    let RequestedChannels {
+        svcs: requested_svcs,
+        cliprdr_idx,
+        drdynvc_idx,
+    } = requested_channels(config);
 
     // 2. MCS Connect-Initial / Connect-Response
     let mcs_init = encode_mcs_connect_initial_with_channels(
@@ -2928,6 +2949,31 @@ mod tests {
     use crate::remote_desktop::{RemoteDesktopProtocol, RemoteDesktopSession};
     use std::time::Duration;
     use tokio::net::TcpListener;
+
+    /// The client always asks for `drdynvc`, so whether the desktop follows the pane is decided at
+    /// run time by the tab's Auto-resize toggle, never by what the session was opened with.
+    #[test]
+    fn drdynvc_is_requested_whatever_the_auto_resize_toggle_was() {
+        for clipboard_mode in [
+            RdpClipboardMode::Off,
+            RdpClipboardMode::Manual,
+            RdpClipboardMode::Bidirectional,
+        ] {
+            let cfg = RemoteDesktopConfig {
+                protocol: RemoteDesktopProtocol::Rdp,
+                clipboard_mode,
+                dynamic_resize: false,
+                ..Default::default()
+            };
+            let ch = requested_channels(&cfg);
+            let idx = ch.drdynvc_idx.expect("drdynvc requested");
+            assert_eq!(ch.svcs[idx].0, DRDYNVC_CHANNEL_NAME);
+            assert_eq!(
+                ch.cliprdr_idx.is_some(),
+                clipboard_mode != RdpClipboardMode::Off
+            );
+        }
+    }
 
     #[test]
     fn tpkt_and_x224_negotiation_encoding_and_failures() {
