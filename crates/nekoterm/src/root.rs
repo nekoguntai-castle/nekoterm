@@ -289,10 +289,11 @@ impl Pane {
             Pane::Local(_) | Pane::Notice(_) => None,
         }
     }
-    /// A question too small for this pane that is not shown in the window: the pane's "needs you"
-    /// mark (and its tab's attention mark).
+    /// The pane's "needs you" mark (and its tab's attention mark): a question too small for this
+    /// pane, or a security-key touch it waits for (`pane_question::needs_you`).
     fn needs_you(&self, cx: &gpui::App) -> bool {
-        self.question(cx).is_some_and(|q| !q.fits)
+        self.question(cx)
+            .is_some_and(|q| crate::pane_question::needs_you(&q))
     }
     /// The handle the window's dialog for this pane's question tracks.
     fn dialog_focus(&self, cx: &gpui::App) -> Option<FocusHandle> {

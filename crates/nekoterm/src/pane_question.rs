@@ -1,8 +1,8 @@
 //! A pane's question and where it is shown.
 //!
 //! The questions a remote pane asks inside itself (a new or changed host key, a password, a key
-//! passphrase, a user name, a keyboard-interactive round, and the disconnect banner with
-//! Reconnect / Edit / Close) need a minimum size to be read. The rule (rc.5 #2):
+//! passphrase, a user name, a keyboard-interactive round, a security-key touch the SSH agent waits
+//! for, and the disconnect banner with Reconnect / Edit / Close) need a minimum size to be read. The rule (rc.5 #2):
 //!
 //! * A pane big enough for its question keeps it inside, as before.
 //! * A pane too small for it, that is the focused pane (the active pane of the active tab), shows
@@ -48,6 +48,8 @@ pub enum Kind {
     UserName,
     /// A keyboard-interactive round: the server's own question.
     ServerQuestion,
+    /// The SSH agent waits for a touch on a hardware security key (Esc cancels the connection).
+    SecurityKeyTouch,
     /// The session is down: Reconnect, Edit and retry, Close (and the edit form).
     Disconnected,
 }
@@ -62,6 +64,7 @@ impl Kind {
             Kind::Passphrase => "Key passphrase",
             Kind::UserName => "User name",
             Kind::ServerQuestion => "The server asks",
+            Kind::SecurityKeyTouch => "Touch your security key",
             Kind::Disconnected => "Disconnected",
         }
     }
@@ -75,6 +78,7 @@ impl Kind {
             Kind::Passphrase => "Key passphrase needed",
             Kind::UserName => "User name needed",
             Kind::ServerQuestion => "The server asks a question",
+            Kind::SecurityKeyTouch => "Security key touch needed",
             Kind::Disconnected => "Disconnected",
         }
     }
@@ -87,9 +91,11 @@ impl Kind {
     pub fn esc(self) -> Esc {
         match self {
             Kind::HostKeyNew | Kind::HostKeyChanged => Esc::Refuse,
-            Kind::Password | Kind::Passphrase | Kind::UserName | Kind::ServerQuestion => {
-                Esc::Cancel
-            }
+            Kind::Password
+            | Kind::Passphrase
+            | Kind::UserName
+            | Kind::ServerQuestion
+            | Kind::SecurityKeyTouch => Esc::Cancel,
             Kind::Disconnected => Esc::NotNow,
         }
     }
@@ -138,6 +144,14 @@ pub fn place_with(q: &Question, focused: bool, keyboard_in_panes: bool) -> Place
     } else {
         Place::Mark
     }
+}
+
+/// Does the pane show the "needs you" sign (its border, and its tab's attention mark when the tab
+/// is in the background)? A question too small for its pane always does. A security-key touch does
+/// even when it fits: unlike a prompt it does not hold the keyboard (`has_prompt`), so nothing else
+/// would tell the user that a pane they are not looking at waits for the key (audit 2 L6).
+pub fn needs_you(q: &Question) -> bool {
+    !q.fits || q.kind == Kind::SecurityKeyTouch
 }
 
 /// What a key typed in a pane does while its banner is set aside ("not now" in the dialog).
@@ -646,6 +660,7 @@ mod tests {
             Kind::Passphrase,
             Kind::UserName,
             Kind::ServerQuestion,
+            Kind::SecurityKeyTouch,
             Kind::Disconnected,
         ] {
             assert!(!k.title().is_empty() && !k.short().is_empty());
@@ -665,6 +680,36 @@ mod tests {
             assert_eq!(k.esc(), Esc::Cancel, "{k:?}");
         }
         assert_eq!(Kind::Disconnected.esc(), Esc::NotNow);
+    }
+
+    /// Audit 2 L6: a pane waiting for a security-key touch asks for the user even when the wait
+    /// fits inside it (a touch is not a prompt that holds the keyboard, so `has_prompt` does not
+    /// mark it): its border and its tab's attention mark come from this. Esc cancels it.
+    #[test]
+    fn a_security_key_touch_marks_its_pane_even_when_it_fits() {
+        let touch = |fits| Question {
+            id: QuestionId::alloc(),
+            kind: Kind::SecurityKeyTouch,
+            fits,
+            set_aside: false,
+        };
+        assert!(needs_you(&touch(true)), "a fitting touch wait still marks");
+        assert!(needs_you(&touch(false)));
+        // The other kinds are as before: marked only when too small (a prompt marks through
+        // `has_prompt`, the banner is not a call for attention).
+        for kind in [Kind::Password, Kind::HostKeyNew, Kind::Disconnected] {
+            let q = Question {
+                id: QuestionId::alloc(),
+                kind,
+                fits: true,
+                set_aside: false,
+            };
+            assert!(!needs_you(&q), "{kind:?}");
+            assert!(needs_you(&Question { fits: false, ..q }), "{kind:?}");
+        }
+        assert_eq!(Kind::SecurityKeyTouch.esc(), Esc::Cancel);
+        assert!(!Kind::SecurityKeyTouch.title().is_empty());
+        assert!(!Kind::SecurityKeyTouch.short().is_empty());
     }
 
     #[test]
