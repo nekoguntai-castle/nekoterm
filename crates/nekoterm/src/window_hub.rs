@@ -720,16 +720,9 @@ pub fn open_new_window(initial: Vec<Initial>, cx: &mut App) -> Option<WindowHand
     });
     let (window_bounds, display_id) = if let Some(active) = active_window_handle(cx) {
         let mut bounds = Bounds::centered(None, first_window_size(screen), cx);
-        let _ = active.update(cx, |_, window, _| {
-            let b = window.bounds();
-            bounds = Bounds::new(
-                gpui::point(
-                    b.origin.x + px(CASCADE_OFFSET),
-                    b.origin.y + px(CASCADE_OFFSET),
-                ),
-                clamp_window_size(b.size),
-            );
-        });
+        if let Ok(b) = active.update(cx, |_, window, _| window.bounds()) {
+            bounds = cascaded_bounds(b, cx);
+        }
         (WindowBounds::Windowed(bounds), None)
     } else {
         opening_main_window_bounds(screen, cx)
@@ -759,6 +752,23 @@ pub fn open_new_window(initial: Vec<Initial>, cx: &mut App) -> Option<WindowHand
     }
 }
 
+fn display_rects(cx: &App) -> Vec<crate::view_window::Rect> {
+    cx.displays()
+        .iter()
+        .map(|d| crate::view_window::rect_of(d.bounds()))
+        .collect()
+}
+
+/// Bounds for a window cascaded from `source`, fitted to the display that hosts it.
+fn cascaded_bounds(source: Bounds<gpui::Pixels>, cx: &App) -> Bounds<gpui::Pixels> {
+    let (r, _) = crate::main_bounds::cascade_bounds(
+        crate::view_window::rect_of(source),
+        CASCADE_OFFSET,
+        &display_rects(cx),
+    );
+    Bounds::new(gpui::point(px(r.x), px(r.y)), size(px(r.w), px(r.h)))
+}
+
 fn opening_main_window_bounds(
     screen: Option<(f32, f32)>,
     cx: &mut App,
@@ -767,15 +777,12 @@ fn opening_main_window_bounds(
         .try_global::<AppRuntime>()
         .and_then(|rt| rt.main_bounds.value);
     let displays = cx.displays();
-    let display_rects: Vec<crate::view_window::Rect> = displays
-        .iter()
-        .map(|d| crate::view_window::rect_of(d.bounds()))
-        .collect();
-    if let Some(restored) = crate::main_bounds::resolve_opening_bounds(stored, &display_rects) {
-        let display_id =
-            crate::main_bounds::resolve_opening_display_index(restored.rect, &display_rects)
-                .and_then(|idx| displays.get(idx).map(|d| d.id()));
-        return (restored.to_gpui(), display_id);
+    let rects = display_rects(cx);
+    if let Some(restored) = crate::main_bounds::resolve_opening_bounds(stored, &rects) {
+        let display_id = restored
+            .display
+            .and_then(|idx| displays.get(idx).map(|d| d.id()));
+        return (restored.bounds.to_gpui(), display_id);
     }
     (
         WindowBounds::Windowed(Bounds::centered(None, first_window_size(screen), cx)),
@@ -2166,16 +2173,9 @@ pub fn tear_off_tab_to_new_window(source_win: WindowId, tab_id: u64, cx: &mut Ap
     let moved_panes: Vec<PaneId> = bundle.detached.tab.all_panes();
 
     let mut bounds = Bounds::centered(None, clamp_window_size(size(px(1000.0), px(640.0))), cx);
-    let _ = src_handle.update(cx, |_, window, _| {
-        let b = window.bounds();
-        bounds = Bounds::new(
-            gpui::point(
-                b.origin.x + px(CASCADE_OFFSET),
-                b.origin.y + px(CASCADE_OFFSET),
-            ),
-            clamp_window_size(b.size),
-        );
-    });
+    if let Ok(b) = src_handle.update(cx, |_, window, _| window.bounds()) {
+        bounds = cascaded_bounds(b, cx);
+    }
 
     let custom_titlebar = effective_custom_titlebar(cx);
     let os = crate::ui::titlebar::TitlebarOs::current();
