@@ -3132,6 +3132,43 @@ mod tests {
         );
     }
 
+    /// Review item 1: a request the core never sends must not leave the state waiting for an
+    /// answer, or the next server-initiated resize is read as that answer.
+    #[test]
+    fn resize_state_a_request_the_core_never_sends_does_not_strand_the_state() {
+        // The pane is larger than the server's area limit: the core scales P down to A.
+        let (p, a, x) = ((4096, 2400), (3000, 1758), (1024, 768));
+        let mut r = supported();
+        assert_eq!(r.want(Some(p), (800, 600), true), Some(p));
+        assert!(r.fire(p, (800, 600)));
+        r.resized(a);
+        // The user flips View-only on and off: the decline is forgotten and P asked again.
+        r.cancel();
+        assert_eq!(r.want(Some(p), a, true), Some(p));
+        assert!(r.fire(p, a));
+        // The core aligns P to A, which is the current size, and sends nothing. Later the
+        // server resizes on its own to X.
+        r.resized(x);
+        assert_eq!(
+            r.want(Some(p), x, true),
+            Some(p),
+            "the pane size is asked for after the server moved away"
+        );
+    }
+
+    /// Review item 3: a reactivation to the same size is not a server-initiated resize.
+    #[test]
+    fn resize_state_a_same_size_reactivation_keeps_the_decline() {
+        let (p, c) = ((1600, 1000), (1280, 800));
+        let mut r = supported();
+        assert_eq!(r.want(Some(p), (800, 600), true), Some(p));
+        assert!(r.fire(p, (800, 600)));
+        r.resized(c);
+        // The server reactivates a second time at the same clamped size.
+        r.resized(c);
+        assert_eq!(r.want(Some(p), c, true), None, "no new request");
+    }
+
     #[test]
     fn start_toggles_come_from_the_bookmark_and_auto_resize_is_rdp_only() {
         let r = RdpSession {
