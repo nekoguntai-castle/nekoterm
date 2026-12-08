@@ -61,6 +61,10 @@ pub enum McpEdit {
     },
 }
 
+/// The notice for an Add whose id is already in the stored list.
+pub const MCP_DUPLICATE_ID: &str =
+    "A server with this id is already saved. Nothing was added; try again.";
+
 /// The notice for an edit to a server that is no longer in the stored list.
 pub const MCP_GONE: &str = "That MCP server was removed or changed elsewhere while this dialog was open. Nothing was changed; the list now shows what is saved.";
 
@@ -75,14 +79,19 @@ pub fn apply_edit(
     match edit {
         McpEdit::Add(cfg) => {
             if next.iter().any(|s| s.id == cfg.id) {
-                return Err(gone());
+                return Err(MCP_DUPLICATE_ID.to_string());
             }
             if next.len() >= MAX_MCP_SERVERS {
                 return Err(format!(
                     "At most {MAX_MCP_SERVERS} MCP servers may be configured."
                 ));
             }
-            next.push(cfg.clone());
+            // A new server always starts unconfirmed and off: only ConfirmAndEnable turns it on.
+            next.push(McpServerConfig {
+                enabled: false,
+                confirmed: false,
+                ..cfg.clone()
+            });
         }
         McpEdit::SetEnabled { id, enabled } => {
             let s = next.iter_mut().find(|s| s.id == *id).ok_or_else(gone)?;
@@ -159,6 +168,8 @@ pub struct McpServersDialog {
     args: Entity<TextField>,
     error: Option<String>,
     saving: bool,
+    /// A settings change arrived while saving; the store is read again when the write ends.
+    resync_skipped: bool,
     testing: HashSet<String>,
     test_gen: HashMap<String, u64>,
     test_status: HashMap<String, (bool, String)>,
@@ -213,6 +224,7 @@ impl McpServersDialog {
             args,
             error: None,
             saving: false,
+            resync_skipped: false,
             testing: HashSet::new(),
             test_gen: HashMap::new(),
             test_status: HashMap::new(),
@@ -270,12 +282,40 @@ impl McpServersDialog {
         }
         self.forget_tests_of_missing_servers();
         cx.notify();
+        if std::mem::take(&mut self.resync_skipped) {
+            self.reread_store(cx);
+        }
+    }
+
+    /// Show the list as stored now (after a settings change skipped during a write).
+    fn reread_store(&mut self, cx: &mut Context<Self>) {
+        with_store(
+            cx,
+            |svc| svc.store().settings().ok().map(|s| load_servers(&s)),
+            |this, res, cx| {
+                if this.saving {
+                    // A newer write is in flight; it ends with its own read if needed.
+                    this.resync_skipped = true;
+                    return;
+                }
+                match res {
+                    Some(Some(stored)) if stored != this.servers => {
+                        this.servers = stored;
+                        this.forget_tests_of_missing_servers();
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            },
+        );
     }
 
     /// The stored list changed (this dialog's write or another window's): show it.
     fn resync_from_settings(&mut self, cx: &mut Context<Self>) {
         if self.saving {
-            // The write in flight brings back the stored list itself.
+            // The write in flight returns the list as it stood at that write, which may be older
+            // than this change: `finish_persist` reads the store again.
+            self.resync_skipped = true;
             return;
         }
         let stored = load_servers(&crate::app::settings(cx));
@@ -757,8 +797,6 @@ mod tests {
                 command: "evil".into(),
                 args: vec![],
             },
-            // Same id added twice.
-            McpEdit::Add(srv("s1", false, false)),
         ] {
             assert_eq!(
                 apply_edit(&stored, &edit),
@@ -782,6 +820,22 @@ mod tests {
             ),
             Ok(vec![srv("s1", true, true), srv("s3", true, true)])
         );
+    }
+
+    #[test]
+    fn mcp_add_stores_a_new_server_unconfirmed_and_off_and_names_a_duplicate_id() {
+        // A config that arrives already confirmed and on is still stored unconfirmed and off.
+        assert_eq!(
+            apply_edit(&[], &McpEdit::Add(srv("s1", true, true))),
+            Ok(vec![srv("s1", false, false)])
+        );
+        // A duplicate id has its own message, not "removed or changed elsewhere".
+        let dup = apply_edit(
+            &[srv("s1", false, false)],
+            &McpEdit::Add(srv("s1", false, false)),
+        );
+        assert_eq!(dup, Err(MCP_DUPLICATE_ID.to_string()));
+        assert_ne!(MCP_DUPLICATE_ID, MCP_GONE);
     }
 
     #[test]
@@ -1018,6 +1072,49 @@ mod layout_tests {
             assert_eq!(d.error.as_deref(), Some(MCP_GONE));
             assert!(!d.saving);
             assert_eq!(d.servers.len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    fn a_settings_change_during_a_write_is_read_from_the_store_after_it(cx: &mut TestAppContext) {
+        let cfg = |id: &str| McpServerConfig {
+            id: id.into(),
+            name: format!("Server {id}"),
+            command: "nekoterm".into(),
+            args: vec!["--mcp".into()],
+            enabled: false,
+            confirmed: false,
+        };
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        store_edit(&store, &McpEdit::Add(cfg("s1"))).unwrap();
+        store_edit(&store, &McpEdit::Add(cfg("s2"))).unwrap();
+        let svc = crate::app::Services::new(store);
+        let settings = svc.store().settings().unwrap();
+        cx.update(|app| {
+            app.set_global(svc.clone());
+            app.set_global(crate::app::SettingsGlobal(Arc::new(settings)));
+        });
+        let (dialog, cx): (_, &mut VisualTestContext) = cx.add_window_view(McpServersDialog::new);
+
+        // This dialog's write is in flight; another window removes s2 meanwhile.
+        dialog.update(cx, |d, _| d.saving = true);
+        store_edit(svc.store(), &McpEdit::Remove { id: "s2".into() }).unwrap();
+        let after = svc.store().settings().unwrap();
+        cx.update(|_, app| app.set_global(crate::app::SettingsGlobal(Arc::new(after))));
+        cx.run_until_parked();
+
+        // Our write returns the list as it stood at our write (s2 still there).
+        dialog.update(cx, |d, cx| {
+            let prev = d.servers.clone();
+            d.finish_persist(prev, Some((Ok(vec![cfg("s1"), cfg("s2")]), None)), cx);
+        });
+        cx.run_until_parked();
+        dialog.update(cx, |d, _| {
+            assert_eq!(
+                d.servers.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+                ["s1"],
+                "the change skipped while saving must be read back"
+            );
         });
     }
 

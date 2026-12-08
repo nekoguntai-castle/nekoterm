@@ -160,25 +160,41 @@ pub enum EditLayer {
 /// [`row_state`] (the resolver's own skip list), so a value the resolver ignores is not reported
 /// as overriding.
 pub fn edit_layer(key: &str, global: &AppSettings, profiles: &[Profile]) -> EditLayer {
-    let Some(info) = registry::find(key) else {
-        return EditLayer::Global;
-    };
-    if !info.scopes.contains(&registry::Scope::Profile) {
-        return EditLayer::Global;
+    DefaultLayer::of(global, profiles).map_or(EditLayer::Global, |d| d.edit_layer(key, global))
+}
+
+/// The default profile with the resolver's skip list for it, worked out once per draw of the
+/// Settings window so each row only looks up its key.
+#[derive(Clone, Debug)]
+pub struct DefaultLayer {
+    profile: Profile,
+    skipped: Vec<nekoterm_store::profiles::SkippedValue>,
+}
+
+impl DefaultLayer {
+    /// `None` when there is no default profile, or it is not in `profiles` (deleted).
+    pub fn of(global: &AppSettings, profiles: &[Profile]) -> Option<Self> {
+        let id = global.default_profile_id.as_deref()?;
+        let profile = profiles.iter().find(|p| p.id == id)?.clone();
+        let skipped = nekoterm_store::profiles::skipped_in_profile(&profile);
+        Some(Self { profile, skipped })
     }
-    let Some(default) = global
-        .default_profile_id
-        .as_deref()
-        .and_then(|id| profiles.iter().find(|p| p.id == id))
-    else {
-        return EditLayer::Global;
-    };
-    match row_state(info, default, global) {
-        RowState::Set(value) => EditLayer::UnderDefaultProfile {
-            profile: default.name.clone(),
-            value,
-        },
-        RowState::Inherited(_) | RowState::Ignored(..) => EditLayer::Global,
+
+    /// [`edit_layer`] for one key.
+    pub fn edit_layer(&self, key: &str, global: &AppSettings) -> EditLayer {
+        let Some(info) = registry::find(key) else {
+            return EditLayer::Global;
+        };
+        if !info.scopes.contains(&registry::Scope::Profile) {
+            return EditLayer::Global;
+        }
+        match row_state_in(info, &self.profile, global, &self.skipped) {
+            RowState::Set(value) => EditLayer::UnderDefaultProfile {
+                profile: self.profile.name.clone(),
+                value,
+            },
+            RowState::Inherited(_) | RowState::Ignored(..) => EditLayer::Global,
+        }
     }
 }
 
@@ -689,10 +705,15 @@ impl SettingsDialog {
         crate::app::profiles(cx)
     }
 
+    /// Work out the default profile and its skip list once for this draw (rows only look up keys).
+    pub(super) fn refresh_default_layer(&mut self, cx: &gpui::App) {
+        self.default_layer = DefaultLayer::of(&self.s, &self.pf_list(cx));
+    }
+
     /// The note a Settings page row for `key` shows when the default profile overrides it
-    /// ([`edit_layer`] on this dialog's settings and the app's profile list).
+    /// (`default_layer`, refreshed at the start of each draw by [`Self::refresh_default_layer`]).
     pub(super) fn row_layer_note(&self, key: &str, cx: &gpui::App) -> Option<String> {
-        let layer = edit_layer(key, &self.s, &self.pf_list(cx));
+        let layer = self.default_layer.as_ref()?.edit_layer(key, &self.s);
         let EditLayer::UnderDefaultProfile { value, .. } = &layer else {
             return None;
         };
