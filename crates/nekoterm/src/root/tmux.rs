@@ -1426,7 +1426,7 @@ mod gpui_tests {
     #[gpui::test]
     fn split_of_an_orphaned_tmux_pane_is_refused(cx: &mut TestAppContext) {
         let (root, cx) = super::super::gpui_tests::open_test_root(cx);
-        cx.update(|window, app| {
+        let (tab1, b) = cx.update(|window, app| {
             root.update(app, |r, cx| {
                 let wire = format!("{}{}", change(1, TWO), change(2, "80x24,0,0,3"));
                 let gw = attach(r, &wire, window, cx);
@@ -1449,13 +1449,28 @@ mod gpui_tests {
                 let idx = r.ws.tab_index_by_id(tab1).expect("tab");
                 r.select(idx, window, cx);
                 r.ws.activate_pane(b);
-                let before = r.ws.tabs[idx].all_panes().len();
+                assert_eq!(
+                    r.tmux_split_pane(b, Axis::Horizontal, cx),
+                    TmuxSplit::Refused,
+                    "a split of an orphaned tmux pane must be refused, not made here"
+                );
                 r.split_active(SplitDirection::Right, SplitMode::Local, window, cx);
-                let idx = r.ws.tab_index_by_id(tab1).expect("tab");
-                assert_eq!(r.ws.tabs[idx].all_panes().len(), before, "no local split");
-            });
+                (tab1, b)
+            })
         });
+        // A local split opens its shell asynchronously: let it finish before counting.
         cx.run_until_parked();
+        cx.update(|_, app| {
+            let r = root.read(app);
+            let idx = r.ws.tab_index_by_id(tab1).expect("tab");
+            // (The orphan itself may be gone by now: its session ended when tmux moved it.)
+            let panes = r.ws.tabs[idx].all_panes();
+            let local: Vec<PaneId> = panes.into_iter().filter(|p| !r.is_tmux_pane(*p)).collect();
+            assert!(
+                local.iter().all(|&p| p == b),
+                "no local split in a tmux tab: {local:?}"
+            );
+        });
     }
 
     /// Finding 6: `apply_tmux_window_sync` could not make the tab (the workspace lost it): the
