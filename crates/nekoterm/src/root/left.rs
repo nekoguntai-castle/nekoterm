@@ -30,6 +30,10 @@ pub(super) struct Dock {
     pub state: PaneState,
 }
 
+/// Each SSH terminal's place in its host's docked Server view (`files_place`).
+pub(super) type ServerPlaces =
+    crate::files_place::Places<PaneId, files_toggle::HostKey, crate::files::Place>;
+
 /// A confirmed terminal drag-and-drop upload waiting for a host's docked SFTP browser to open.
 pub(super) struct PendingDropUpload {
     pub expected_dest: nekoterm_store::Destination,
@@ -443,7 +447,7 @@ impl Root {
                 .unwrap_or(false);
             if on != self.follow_terminal {
                 self.follow_terminal = on;
-                self.follow_seen.clear();
+                self.follow.forget_looks();
             }
         }
         self.ensure_local(window, cx);
@@ -862,7 +866,7 @@ impl Root {
         id: PaneId,
         view: Pane,
         title: String,
-        bookmark_id: Option<String>,
+        opened_from: OpenedFrom,
         layers: Layers,
         log: LogMeta,
         sub: Subscription,
@@ -918,7 +922,7 @@ impl Root {
             view,
             title: title.clone(),
             osc: String::new(),
-            bookmark_id,
+            opened_from,
             fingerprint: None,
             layers,
             log,
@@ -2080,10 +2084,9 @@ impl Root {
         match switch {
             Switch::Same | Switch::Wait => {}
             Switch::Change { save_into, restore } => {
-                if let Some(old) = save_into
-                    && let Some(p) = f.read(cx).place(cx)
-                {
-                    self.places.save(old, host.clone(), p);
+                if save_into.is_some() {
+                    // `save_into` is the owner, still open (`files_place::on_active`).
+                    Self::keep_owner_place(&mut self.places, &self.docks[i], cx);
                 }
                 self.docks[i].owner = Some((pane, view_id));
                 let rec = if restore {
@@ -2106,6 +2109,266 @@ impl Root {
         may_look
     }
 
+    /// The place dock `d` shows for its owner terminal is written into `places` (`files_place`).
+    /// That place lives only in the browser, so this is the one way it is kept before the owner and
+    /// the browser part: a switch to another terminal (`server_place_check`), the owner's tab
+    /// moving to another window (`take_moved_files`), and a browser that came along retired in
+    /// favour of the receiving window's own (`adopt_moved_files`). False when there was nothing to
+    /// write (no owner, a browser made again since, or no folder known yet).
+    fn keep_owner_place(places: &mut ServerPlaces, d: &Dock, cx: &gpui::App) -> bool {
+        let Some(f) = (match &d.state.view {
+            Pane::Ssh(v) => v.read(cx).files_view(),
+            _ => None,
+        }) else {
+            return false;
+        };
+        let Some((owner, _)) = d.owner.filter(|(_, e)| *e == f.entity_id()) else {
+            return false;
+        };
+        match f.read(cx).place(cx) {
+            Some(p) => {
+                places.save(owner, d.host.clone(), p);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// A tab left for another window (`tab_move`; its panes `moved`, already out of `self.ws`):
+    /// take what the Files view kept for its panes (the places its owner terminals showed written
+    /// first), the docked browser of each host that has no pane left here, and what the strips
+    /// hold for them. A browser that goes is not closed: its listing, transfers and owner go with
+    /// it, and nothing is asked. No other browser is touched: a move is not a close.
+    pub(super) fn take_moved_files(
+        &mut self,
+        moved: &[PaneId],
+        tab: &crate::ui::panes::DetachedTab<PaneState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> MovedFiles {
+        use crate::tab_move::{DockOnMove, OwnerOnMove};
+        let ssh_hosts =
+            |panes: &mut dyn Iterator<Item = &PaneState>| -> Vec<files_toggle::HostKey> {
+                panes
+                    .filter_map(|p| match &p.view {
+                        Pane::Ssh(v) => Some(v.read(cx).host_key()),
+                        _ => None,
+                    })
+                    .collect()
+            };
+        let staying = ssh_hosts(&mut self.ws.panes().map(|(_, p)| p));
+        let leaving = ssh_hosts(&mut tab.panes.iter().map(|(_, p)| p));
+        let mut docks = Vec::new();
+        let mut owners_left = Vec::new();
+        let mut had_focus = false;
+        let mut i = 0;
+        while i < self.docks.len() {
+            let host = &self.docks[i].host;
+            let on_move =
+                crate::tab_move::dock_on_move(staying.contains(host), leaving.contains(host));
+            let owner = match self.docks[i].owner {
+                None => crate::tab_move::Owner::None,
+                Some((o, _)) if moved.contains(&o) => crate::tab_move::Owner::Moved,
+                Some(_) => crate::tab_move::Owner::NotMoved,
+            };
+            match crate::tab_move::owner_on_move(owner, on_move) {
+                OwnerOnMove::Unaffected => {}
+                OwnerOnMove::LeftBehind => self.docks[i].owner = None,
+                OwnerOnMove::WithBrowser => {
+                    Self::keep_owner_place(&mut self.places, &self.docks[i], cx);
+                }
+                OwnerOnMove::LeavesBrowser => {
+                    Self::keep_owner_place(&mut self.places, &self.docks[i], cx);
+                    self.docks[i].owner = None;
+                    owners_left.push(self.docks[i].id);
+                }
+            }
+            match on_move {
+                DockOnMove::Travel => {
+                    had_focus |= Self::dock_entry_has_focus(&self.docks[i], window, cx);
+                    let mut d = self.docks.remove(i);
+                    // Its events go to the window it lands in from now on.
+                    d.state._sub = None;
+                    self.pending.drop_pane(d.id);
+                    docks.push(d);
+                }
+                DockOnMove::Stay | DockOnMove::Untouched => i += 1,
+            }
+        }
+        // A browser that stays without its owner sends its own starts to its host's list again.
+        for id in owners_left {
+            self.sync_dock_list_route(id, cx);
+        }
+        // Drop uploads waiting for a browser of a host whose last pane left, and that opening,
+        // travel with the tab: put back if the move is rolled back, dropped (saying so) once
+        // another window has the tab (`adopt_moved_files`).
+        let mut queue = MovedQueue {
+            from: self.window_id,
+            hosts: Vec::new(),
+        };
+        for host in leaving.iter().filter(|h| !staying.contains(h)) {
+            let opening = self.dock_opening.remove(host);
+            let uploads = self.pending_drop_uploads.remove(host);
+            if opening.is_some() || uploads.is_some() {
+                queue.hosts.push((host.clone(), uploads, opening));
+            }
+        }
+        // The strips' rows of the browsers and terminals that go, and what was dismissed of them.
+        let mut owners: Vec<crate::transfer_strip::Owner> = moved
+            .iter()
+            .map(|p| crate::transfer_strip::Owner::Terminal(*p))
+            .collect();
+        owners.extend(docks.iter().filter_map(|d: &Dock| {
+            match &d.state.view {
+                Pane::Ssh(v) => v
+                    .read(cx)
+                    .files_view()
+                    .map(|f| crate::transfer_strip::Owner::Browser(f.entity_id().as_u64())),
+                _ => None,
+            }
+        }));
+        let strip = self.strips.data.update(cx, |s, _| s.take_owners(&owners));
+        if !docks.is_empty() {
+            if had_focus {
+                self.intent = Some(Intent::ActivePane);
+            }
+            self.sync_share_roster(cx);
+            self.notify_transfers_changed(cx);
+        }
+        MovedFiles {
+            places: self.places.take_panes(moved),
+            follow: self.follow.take_panes(moved),
+            docks,
+            strip,
+            queue,
+        }
+    }
+
+    /// A tab came from another window with what the Files view kept for it (`take_moved_files`).
+    /// A browser that came along is docked here, unless this window has its own for that host:
+    /// then that one stays and the one that came is closed, after the place it showed for its
+    /// owner is written here (`tab_move::dock_arrival`; one with transfers or a question open was
+    /// refused before the move).
+    pub(super) fn adopt_moved_files(
+        &mut self,
+        files: MovedFiles,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.places.absorb(files.places);
+        self.follow.absorb(files.follow);
+        self.strips.data.update(cx, |s, _| s.absorb(files.strip));
+        self.refresh_strips(cx);
+        let back_home = files.queue.from == self.window_id;
+        match crate::tab_move::queue_arrival(back_home) {
+            crate::tab_move::QueueArrival::Restore => {
+                for (host, uploads, opening) in files.queue.hosts {
+                    if let Some(u) = uploads {
+                        self.pending_drop_uploads.insert(host.clone(), u);
+                    }
+                    if let Some(t) = opening {
+                        self.dock_opening.insert(host, t);
+                    }
+                }
+            }
+            crate::tab_move::QueueArrival::Drop => {
+                let dropped: usize = files
+                    .queue
+                    .hosts
+                    .iter()
+                    .map(|(_, u, _)| u.as_ref().map_or(0, Vec::len))
+                    .sum();
+                if dropped > 0 {
+                    self.toast(
+                        ToastLevel::Warning,
+                        crate::tab_move::QUEUED_UPLOAD_MOVED.into(),
+                        cx,
+                    );
+                }
+            }
+        }
+        if files.docks.is_empty() {
+            return;
+        }
+        for mut d in files.docks {
+            // Only a moved pane, now in this window, may own a browser here (the source dropped
+            // an owner that stayed; this holds it).
+            if d.owner.is_some_and(|(o, _)| self.ws.pane(o).is_none()) {
+                d.owner = None;
+            }
+            match crate::tab_move::dock_arrival(self.dock_at(&d.host).is_some()) {
+                crate::tab_move::DockArrival::Install => {
+                    d.state._sub = Some(self.subscribe_pane(d.id, &d.state.view, None, window, cx));
+                    let id = d.id;
+                    self.docks.push(d);
+                    self.sync_dock_list_route(id, cx);
+                }
+                crate::tab_move::DockArrival::Retire => {
+                    Self::keep_owner_place(&mut self.places, &d, cx);
+                    self.retire_dock(d, window, cx);
+                }
+            }
+        }
+        self.sync_share_roster(cx);
+        self.sync_files_prod_locks(cx);
+        self.notify_transfers_changed(cx);
+    }
+
+    /// The docked browsers that would go along with `tab_id` if it moved now (`take_moved_files`),
+    /// each with what it is doing (transfers, a question open).
+    pub(crate) fn travelling_docks(
+        &self,
+        tab_id: u64,
+        cx: &gpui::App,
+    ) -> Vec<(files_toggle::HostKey, crate::tab_move::DockActivity)> {
+        let Some(idx) = self.ws.tab_index_by_id(tab_id) else {
+            return Vec::new();
+        };
+        let in_tab = self.ws.tabs[idx].all_panes();
+        let host_of = |p: &PaneState| match &p.view {
+            Pane::Ssh(v) => Some(v.read(cx).host_key()),
+            _ => None,
+        };
+        let (mut staying, mut leaving) = (Vec::new(), Vec::new());
+        for (id, p) in self.ws.panes() {
+            if let Some(h) = host_of(p) {
+                if in_tab.contains(&id) {
+                    leaving.push(h);
+                } else {
+                    staying.push(h);
+                }
+            }
+        }
+        self.docks
+            .iter()
+            .filter(|d| {
+                crate::tab_move::dock_on_move(staying.contains(&d.host), leaving.contains(&d.host))
+                    == crate::tab_move::DockOnMove::Travel
+            })
+            .map(|d| {
+                let dialogs = self
+                    .files_of_id(d.id, cx)
+                    .is_some_and(|f| !f.read(cx).open_dialog_entities().is_empty());
+                let activity = crate::tab_move::DockActivity {
+                    transfers: self.transfers_note(&[d.id], cx).is_some(),
+                    asking: d.state.view.has_prompt(cx) || dialogs,
+                };
+                (d.host.clone(), activity)
+            })
+            .collect()
+    }
+
+    /// Would a tab bringing these browsers (`travelling_docks` of the other window) be refused
+    /// here (`tab_move::dock_arrival_refusal`)?
+    pub(crate) fn dock_arrival_refusal(
+        &self,
+        arriving: &[(files_toggle::HostKey, crate::tab_move::DockActivity)],
+    ) -> Option<crate::tab_move::Refused> {
+        arriving.iter().find_map(|(host, activity)| {
+            crate::tab_move::dock_arrival_refusal(self.dock_at(host).is_some(), *activity)
+        })
+    }
+
     /// Drop what is kept per pane for panes that are gone (and places of a pane whose host is not
     /// the one it was kept for).
     fn prune_pane_records(&mut self, cx: &gpui::App) {
@@ -2119,8 +2382,7 @@ impl Root {
             .collect();
         self.places.retain_live(&live);
         let alive = |id: &PaneId| live.iter().any(|(l, _)| l == id);
-        self.follow_seen.retain(|id, _| alive(id));
-        self.follow_hosts.retain(|id, _| alive(id));
+        self.follow.retain(alive);
         for d in &mut self.docks {
             if d.owner.is_some_and(|(o, _)| !alive(&o)) {
                 d.owner = None;
@@ -2133,20 +2395,31 @@ impl Root {
     /// What the active tab's terminal reports now, when the active pane is an SSH session. A
     /// report from another host than the pane's own server (a nested `ssh`) counts as no folder.
     fn terminal_look(&mut self, cx: &gpui::App) -> Option<crate::files_follow::Seen<PaneId>> {
+        self.terminal_look_on(cx).map(|(seen, _)| seen)
+    }
+
+    /// `terminal_look` with the connection the pane is on now.
+    fn terminal_look_on(
+        &mut self,
+        cx: &gpui::App,
+    ) -> Option<(
+        crate::files_follow::Seen<PaneId>,
+        crate::ssh_view::ConnectionIdentity,
+    )> {
         let (id, ps) = self.ws.active_pane()?;
-        let dir = match &ps.view {
-            Pane::Ssh(v) => v.read(cx).terminal_reported_dir(cx),
+        let (dir, conn) = match &ps.view {
+            Pane::Ssh(v) => {
+                let v = v.read(cx);
+                (v.terminal_reported_dir(cx), v.connection_identity())
+            }
             _ => return None,
         };
         let folder = dir.and_then(|(host, path)| {
-            let mut home = self.follow_hosts.get(&id).cloned();
-            let ok = crate::files_follow::accept_host(&mut home, host.as_deref());
-            if let Some(h) = home {
-                self.follow_hosts.insert(id, h);
-            }
-            ok.then_some(path)
+            self.follow
+                .accept(&id, &conn, host.as_deref())
+                .then_some(path)
         });
-        Some(crate::files_follow::Seen { pane: id, folder })
+        Some((crate::files_follow::Seen { pane: id, folder }, conn))
     }
 
     /// The facts about the docked remote browser of the active tab's host.
@@ -2194,25 +2467,25 @@ impl Root {
         // First the terminal's own place, so following acts on the place of the terminal in front.
         let may_look = self.server_place_check(cx);
         if !self.follow_terminal {
-            self.follow_seen.clear();
+            self.follow.forget_looks();
             return;
         }
         if !may_look {
             return;
         }
-        let Some(now) = self.terminal_look(cx) else {
+        let Some((now, conn)) = self.terminal_look_on(cx) else {
             return;
         };
         let (mut facts, cwd) = self.follow_browser_facts(cx);
         facts.cwd = cwd.as_deref();
         let browser = crate::files_follow::browser_state(facts);
-        match crate::files_follow::decide(self.follow_seen.get(&now.pane), &now, browser) {
+        match crate::files_follow::decide(self.follow.last(&now.pane, &conn), &now, browser) {
             Follow::Wait => {}
             Follow::Idle => {
-                self.follow_seen.insert(now.pane, now);
+                self.follow.note(&conn, now);
             }
             Follow::Go(path) => {
-                self.follow_seen.insert(now.pane, now);
+                self.follow.note(&conn, now);
                 if let Some((_, f)) = self.shown_remote(cx) {
                     f.update(cx, |v, cx| {
                         v.go(
@@ -2229,7 +2502,7 @@ impl Root {
     /// terminal's folder at once.
     pub(super) fn toggle_follow_terminal(&mut self, cx: &mut Context<Self>) {
         self.follow_terminal = !self.follow_terminal;
-        self.follow_seen.clear();
+        self.follow.forget_looks();
         let on = self.follow_terminal;
         self.follow_pending_writes = self.follow_pending_writes.saturating_add(1);
         app::with_store(
