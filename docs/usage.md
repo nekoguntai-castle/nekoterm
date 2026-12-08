@@ -111,6 +111,38 @@ and then save the bookmark, the tab offers to remember that password in the vaul
 asks only then, goes to the vault or system keychain, and follows the vault's lock rules); the password is kept in the tab for
 two minutes at most and is dropped when the vault locks. It is kept only for a direct login (not through a jump host), and offered only if the bookmark you saved goes to the same host, port and user it was typed for. Only the bookmark made by that editor counts. Telnet and Serial tabs do not offer to keep a password.
 
+## Container shells (Docker / Kubernetes)
+
+"Containers" in the `+` menu (and the palette) lists local Docker containers (`docker ps`) and Kubernetes pods in
+every namespace (`kubectl get pods -A`). Each section heading names the context its list was made under: NekoTerm
+asks `docker context show` and `kubectl config current-context` first and then lists with `--context`, so the list
+belongs to one context even if the current one changes meanwhile. If that check fails (an error or a timeout), the
+section shows "could not read the current context" and lists nothing, rather than listing under an unknown context.
+When kubectl reports that no context is set, the heading says so and the list runs without one.
+
+- **Attach shell** opens a tab running `docker exec -it` or `kubectl exec -it` (no shell in between; every name from
+  the tools' output is checked before it is passed on). The attach passes the same context as the list (`--context`),
+  and for a pod the namespace (`-n`) and the container (`-c`), so switching the current context later does not change
+  which context the tab names. The tab title says where it attached: `docker: web @ desktop-linux`,
+  `k8s: shop/api-0/app @ prod-cluster`. The session log's host is written the same way (`k8s:shop/api-0/app@prod`;
+  in the file name `:`, `/` and `@` become `_`).
+- **What is pinned is the context name, not what it points to.** kubectl looks the name up in whatever kubeconfig
+  NekoTerm's environment gives it (`KUBECONFIG`) when the tab starts or reconnects, so a kubeconfig that maps the same
+  name to another cluster sends the tab there. Docker's `default` context is whatever `DOCKER_HOST` says when it is
+  set; the heading and the title then say `default (DOCKER_HOST)` (the variable's value is never shown).
+- **A pod with several containers** shows one "Shell in ..." button per container instead of picking the first.
+- **Only running pods and containers** offer a shell. A pending, finished or failed pod, or a paused or restarting
+  container, is listed with its state and the reason there is no shell.
+- **Docker attaches by container name**, not by its short id, so a container recreated under the same name (for
+  example by `docker compose up`) is still found. The name is checked exactly as docker printed it; a name that does
+  not look like one docker makes (hidden characters, too long) is left out of the list instead of being cleaned up. If no container has that name any more, `docker exec` says so in the
+  tab and the tab ends.
+
+A container tab is remembered by session restore and across an update as its target (context, name or
+namespace/pod/container, shell), and comes back as a placeholder with Reconnect, which runs the same command with the
+same context. A tab saved by an older version has no context recorded; its placeholder says so, and Reconnect then uses
+the tool's current context.
+
 ## Pasting several lines
 
 A paste of two or more lines into one pane asks first, so a block copied from a web page cannot run commands unseen. This covers Ctrl+Shift+V, Shift+Insert and Paste in the right-click menu (and any chord bound to paste). A one-line paste into one pane goes straight through, with or without its line break: a single line that ends in a line break runs at once when the program is not using bracketed paste (a plain shell prompt), so check what you copied. Under broadcast typing that case asks too (see below).
