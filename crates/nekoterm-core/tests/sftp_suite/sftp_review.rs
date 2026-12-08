@@ -306,8 +306,9 @@ async fn finding1_copylink_race_cannot_chmod_a_victim_or_swap_in_a_link() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn finding5_applied_modes_follow_the_umask_and_drop_special_bits() {
-    // Process-wide, but the other tests here do not look at modes.
-    unsafe { libc::umask(0o022) };
+    // The umask is process-wide and other tests (and the developer's shell) own it: read it and
+    // expect what it gives instead of setting it.
+    let um = nekoterm_core::platform::umask();
     let mem = Mem::new();
     mem.file("/src/d/f", b"data".to_vec(), 0o4777, 5);
     mem.file("/src/g", b"data".to_vec(), 0o2755, 5);
@@ -319,10 +320,24 @@ async fn finding5_applied_modes_follow_the_umask_and_drop_special_bits() {
     run(&remote(&c, "/src"), &local(&dst), opts())
         .await
         .unwrap();
-    assert_eq!(mode_of(&dst.join("d")), 0o755, "directory");
-    assert_eq!(mode_of(&dst.join("d/f")), 0o755, "setuid file");
-    assert_eq!(mode_of(&dst.join("g")), 0o755);
-    assert_eq!(mode_of(&dst.join("t")), 0o755);
+    // Under a umask that takes no group or other write (000, for example) code that ignores
+    // the umask gives the same modes, so the masked check proves nothing there.
+    if um & 0o022 == 0 {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "umask {um:03o} takes no group or other write; CI must run this check under a \
+             umask that does (such as 022)"
+        );
+        eprintln!(
+            "skip: umask {um:03o} takes no group or other write, so the masked-mode check \
+             needs another umask (such as 022)"
+        );
+    } else {
+        assert_eq!(mode_of(&dst.join("d")), 0o777 & !um, "directory");
+        assert_eq!(mode_of(&dst.join("d/f")), 0o777 & !um, "setuid file");
+        assert_eq!(mode_of(&dst.join("g")), 0o755 & !um);
+        assert_eq!(mode_of(&dst.join("t")), 0o777 & !um);
+    }
     // Opt in to the exact bits: still no setuid, setgid or sticky.
     let exact = tmp.path().join("exact");
     let mut o = opts();
