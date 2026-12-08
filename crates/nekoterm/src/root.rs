@@ -3671,6 +3671,9 @@ impl Root {
             self.sidebar_width = w;
         }
         self.load_panel(&settings, read_gen, window, cx);
+        // The open bookmark folders: another window's changes are followed.
+        self.sidebar
+            .update(cx, |s, cx| s.on_settings(&settings, read_gen, cx));
         // Names on the toolbar turned on or off: an attached toolbar's size changed.
         if crate::rail_window::labels_in(&old) != crate::rail_window::labels_in(&settings) {
             self.resize_all(window, cx);

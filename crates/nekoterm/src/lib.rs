@@ -41,6 +41,7 @@ mod files_follow;
 mod files_place;
 mod files_toggle;
 mod fleet_diff_panel;
+mod folder_open;
 mod forwards_dialog;
 mod forwards_ui;
 mod host_discovery_ui;

@@ -584,6 +584,13 @@ pub fn recents_for<E>(
     Ok((fetch_quick(n)?, fetch_bookmarks(recent::LIMIT)?, true))
 }
 
+/// The open folders the settings hold (None: the key is absent, none open).
+fn stored_folders(s: &nekoterm_store::settings::AppSettings) -> Option<Vec<String>> {
+    s.extra
+        .contains_key(ui_keys::EXPANDED_GROUPS)
+        .then(|| extra_strings(s, ui_keys::EXPANDED_GROUPS))
+}
+
 pub fn filter_set(ids: &[String]) -> HashSet<String> {
     ids.iter().cloned().collect()
 }
@@ -875,7 +882,14 @@ pub struct Sidebar {
     /// Counts the trees applied, so what is worked out from the tree can tell it changed.
     tree_gen: u64,
     load_gen: u64,
+    /// The folders open here: always `folders.shown()` (set only by `set_folder_open` and a
+    /// settings read).
     expanded: HashSet<String>,
+    /// Which folders are open, app-wide, and this window's changes on top
+    /// (`folder_open::FolderOpen`: written as per-folder changes, never the whole set).
+    folders: crate::folder_open::FolderOpen,
+    /// Numbers the writes of folder changes.
+    folders_batch: u64,
     expanded_initialised: bool,
     expanded_save_gen: u64,
     query: String,
@@ -976,6 +990,8 @@ impl Sidebar {
             tree_gen: 0,
             load_gen: 0,
             expanded: HashSet::new(),
+            folders: Default::default(),
+            folders_batch: 0,
             expanded_initialised: false,
             expanded_save_gen: 0,
             query: String::new(),
@@ -1109,11 +1125,8 @@ impl Sidebar {
                         if !this.expanded_initialised {
                             this.expanded_initialised = true;
                             let s = settings(cx);
-                            if s.extra.contains_key(ui_keys::EXPANDED_GROUPS) {
-                                this.expanded = extra_strings(&s, ui_keys::EXPANDED_GROUPS)
-                                    .into_iter()
-                                    .collect();
-                            }
+                            this.folders.on_read(stored_folders(&s), None);
+                            this.expanded = this.folders.shown();
                         }
                         this.tree_gen += 1;
                         this.loaded = Some(Loaded {
@@ -1292,6 +1305,33 @@ impl Sidebar {
         );
     }
 
+    /// Open or close folder `key` here: a change of that folder (`folder_open::FolderOpen`),
+    /// written by `save_expanded_later` onto what the settings hold.
+    fn set_folder_open(&mut self, key: &str, open: bool) {
+        self.folders.set(key, open);
+        self.expanded = self.folders.shown();
+    }
+
+    /// The settings were read again (`read_gen`: the generation the read started at): the open
+    /// folders follow what they hold (another window's changes), with this window's changes the
+    /// read does not carry yet kept on top.
+    pub fn on_settings(
+        &mut self,
+        s: &nekoterm_store::settings::AppSettings,
+        read_gen: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.expanded_initialised {
+            return;
+        }
+        if self.folders.on_read(stored_folders(s), read_gen) {
+            self.expanded = self.folders.shown();
+            self.rebuild(cx);
+        }
+    }
+
+    /// Write this window's folder changes (never its whole set: each change is applied to the
+    /// set the settings hold in the same update, so other windows' changes stay).
     fn save_expanded_later(&mut self, cx: &mut Context<Self>) {
         self.expanded_save_gen += 1;
         let g = self.expanded_save_gen;
@@ -1301,15 +1341,31 @@ impl Sidebar {
                 if g != this.expanded_save_gen {
                     return;
                 }
-                let mut keys: Vec<String> = this.expanded.iter().cloned().collect();
-                keys.sort();
+                this.folders_batch += 1;
+                let batch = this.folders_batch;
+                let ops = this.folders.take_batch(batch);
+                if ops.is_empty() {
+                    return;
+                }
                 with_store(
                     cx,
                     move |svc| {
                         svc.store()
-                            .set_setting_raw(ui_keys::EXPANDED_GROUPS, serde_json::json!(keys))
+                            .update_settings(|st| {
+                                let now = extra_strings(st, ui_keys::EXPANDED_GROUPS);
+                                let next = crate::folder_open::apply_ops(now, &ops);
+                                st.extra.insert(
+                                    ui_keys::EXPANDED_GROUPS.to_string(),
+                                    serde_json::json!(next),
+                                );
+                            })
+                            .map(|_| ())
                     },
-                    |_this: &mut Sidebar, _r, _cx| {},
+                    move |this: &mut Sidebar, r, cx| {
+                        let ok = matches!(r, Some(Ok(())));
+                        let read_gen = crate::window_hub::current_read_gen(cx);
+                        this.folders.landed(batch, ok, read_gen);
+                    },
                 );
             });
         })
@@ -1372,11 +1428,7 @@ impl Sidebar {
         crate::stats::trace("sidebar-toggle");
         let is_open = self.expanded.contains(key);
         let want = open.unwrap_or(!is_open);
-        if want {
-            self.expanded.insert(key.to_string());
-        } else {
-            self.expanded.remove(key);
-        }
+        self.set_folder_open(key, want);
         self.rebuild(cx);
         self.save_expanded_later(cx);
     }
@@ -1783,7 +1835,7 @@ impl Sidebar {
                         move |svc| svc.store().create_group(&name, p2.as_deref()),
                         move |s, _g, cx| {
                             if let Some(p) = parent {
-                                s.expanded.insert(p);
+                                s.set_folder_open(&p, true);
                                 s.save_expanded_later(cx);
                             }
                             s.changed(cx);
@@ -2178,7 +2230,7 @@ impl Sidebar {
         };
         let plan = plan_drop(&l.nodes, &dragged, &hint.target, current_parent.as_deref());
         if let Some(p) = &hint.target.parent {
-            self.expanded.insert(p.clone());
+            self.set_folder_open(p, true);
             self.save_expanded_later(cx);
         }
         self.store_op(
@@ -5741,5 +5793,60 @@ mod gpui_tests {
             assert_eq!(s.rows.len(), 1);
             assert_eq!(s.selected_key, None, "hidden choice is dropped, not moved");
         });
+    }
+
+    /// Two windows open different folders (J4): each one's change is written as a change of
+    /// that folder, not as the window's whole set, so both survive in the settings.
+    #[gpui::test]
+    fn two_windows_opening_different_folders_both_survive(cx: &mut TestAppContext) {
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        let services = crate::app::Services::new(store.clone());
+        let themes = Arc::new(nekoterm_store::theme::builtin_themes());
+        let palette = Palette::from_theme(&themes[0]);
+        cx.update(|cx| {
+            cx.set_global(services);
+            cx.set_global(crate::app::SettingsGlobal(Arc::new(
+                nekoterm_store::settings::AppSettings::default(),
+            )));
+            cx.set_global(crate::app::ThemesGlobal(themes));
+            cx.set_global(palette);
+            cx.set_global(crate::app::ProfilesGlobal(Arc::new(Vec::new())));
+            cx.set_global(crate::app::KeymapGlobal(Default::default()));
+        });
+        let w1 = cx.add_window(Sidebar::new);
+        let w2 = cx.add_window(Sidebar::new);
+        cx.run_until_parked();
+        let stored = || {
+            let s = store.settings().expect("settings");
+            let mut v = crate::app::extra_strings(&s, ui_keys::EXPANDED_GROUPS);
+            v.sort();
+            v
+        };
+        let _ = w1.update(cx, |s, _, cx| s.toggle("folder-a", Some(true), cx));
+        let _ = w2.update(cx, |s, _, cx| s.toggle("folder-b", Some(true), cx));
+        cx.executor().advance_clock(EXPANDED_SAVE_DELAY * 2);
+        cx.run_until_parked();
+        assert_eq!(
+            stored(),
+            vec!["folder-a", "folder-b"],
+            "no last writer wins"
+        );
+        // Window 2 closes folder b and window 1 opens folder c: again both changes stay, and
+        // folder a (window 2 never saw it opened) is not closed by window 2's write.
+        let _ = w2.update(cx, |s, _, cx| s.toggle("folder-b", Some(false), cx));
+        let _ = w1.update(cx, |s, _, cx| s.toggle("folder-c", Some(true), cx));
+        cx.executor().advance_clock(EXPANDED_SAVE_DELAY * 2);
+        cx.run_until_parked();
+        assert_eq!(stored(), vec!["folder-a", "folder-c"]);
+        // Every window follows the settings read that comes after the writes.
+        let s = store.settings().expect("settings");
+        for w in [w1, w2] {
+            let _ = w.update(cx, |sb, _, cx| {
+                sb.on_settings(&s, Some(1), cx);
+                let mut open: Vec<String> = sb.expanded.iter().cloned().collect();
+                open.sort();
+                assert_eq!(open, vec!["folder-a", "folder-c"]);
+            });
+        }
     }
 }
