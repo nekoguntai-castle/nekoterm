@@ -7,7 +7,6 @@
 
 use super::{ShellKind, ShellProfile, discover_windows_with};
 use std::os::windows::process::CommandExt;
-use std::process::Command;
 use std::time::Duration;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -28,7 +27,7 @@ fn wsl_list(wsl_exe: &str) -> Option<Vec<u8>> {
     if !std::path::Path::new(wsl_exe).is_file() {
         return None;
     }
-    let mut cmd = Command::new(wsl_exe);
+    let mut cmd = crate::platform::child_command(wsl_exe);
     cmd.args(["-l", "-q"]).creation_flags(CREATE_NO_WINDOW);
     super::run_capture(cmd, WSL_TIMEOUT)
 }

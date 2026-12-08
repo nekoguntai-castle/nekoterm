@@ -7,7 +7,6 @@ use std::fs::OpenOptions;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 pub(super) fn configure_download_file(_opts: &mut OpenOptions) {}
 
@@ -84,7 +83,7 @@ pub(super) fn start_installer(tarball_path: &Path) -> io::Result<()> {
             return Err(invalid(why));
         }
     };
-    let mut cmd = Command::new("/bin/sh");
+    let mut cmd = crate::platform::child_command("/bin/sh");
     cmd.args(args);
     if let Err(e) = super::spawn_detached_updater(&mut cmd) {
         let _ = std::fs::remove_dir_all(&staged_dir);
