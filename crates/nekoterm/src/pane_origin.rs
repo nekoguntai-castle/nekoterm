@@ -132,9 +132,13 @@ impl RestoreTarget {
 
     /// The host a session log and its file name carry, from the target.
     pub fn log_host(&self) -> String {
+        if let Some(a) = self.attach_target() {
+            // Written from the whole attach target (context and container included), like the
+            // title and the description.
+            return a.log_host();
+        }
         match self {
-            RestoreTarget::Docker { name, .. } => format!("docker:{name}"),
-            RestoreTarget::Kubernetes { namespace, pod, .. } => format!("k8s:{namespace}/{pod}"),
+            RestoreTarget::Docker { .. } | RestoreTarget::Kubernetes { .. } => String::new(),
             RestoreTarget::Wsl { name } => format!("wsl:{name}"),
             RestoreTarget::Multipass { name } => format!("multipass:{name}"),
             RestoreTarget::Lima { name } => format!("lima:{name}"),
@@ -487,6 +491,37 @@ mod tests {
             .log_host(),
             "wsl:Ubuntu"
         );
+    }
+
+    #[test]
+    fn the_log_host_names_the_context_and_container_and_stays_a_valid_file_name() {
+        let k = RestoreTarget::Kubernetes {
+            context: Some("arn:aws:eks:eu-west-1:123456789012:cluster/prod".into()),
+            namespace: "shop".into(),
+            pod: "api-0".into(),
+            container: Some("sidecar".into()),
+            shell: "/bin/sh".into(),
+        };
+        let h = k.log_host();
+        assert!(
+            h.contains("shop/api-0/sidecar") && h.contains("cluster/prod"),
+            "{h}"
+        );
+        // As a file name it keeps the pod and container, and has no separator.
+        let stem = crate::streams::logging::clean_part(&h);
+        assert!(stem.contains("api-0_sidecar"), "{stem}");
+        assert!(
+            !stem.contains('/') && !stem.contains(':') && !stem.contains('\\'),
+            "{stem}"
+        );
+        let d = RestoreTarget::Docker {
+            context: Some("desktop-linux".into()),
+            name: "web".into(),
+            shell: "/bin/sh".into(),
+        };
+        assert!(d.log_host().contains("desktop-linux"), "{}", d.log_host());
+        // Without a context the log host is what it was.
+        assert_eq!(docker().log_host(), "docker:web");
     }
 
     #[test]

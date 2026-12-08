@@ -32,6 +32,23 @@ pub const DOCKER_FORMAT: &str = "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}\t{
 /// `kubectl get pods -o custom-columns=` value: namespace, name, phase, container names.
 pub const KUBECTL_COLUMNS: &str = "custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name,STATUS:.status.phase,CONTAINERS:.spec.containers[*].name";
 
+/// A docker container name exactly as docker printed it, and only one that passed
+/// [`validate_docker_name`]: the one form an attach uses. Display text is kept apart
+/// ([`DockerContainer::display_name`]), so a cleaned or cut copy can never be attached to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DockerName(String);
+
+impl DockerName {
+    /// The name, if docker could have made it; `None` refuses it (never cleaned into another).
+    pub fn parse(raw: &str) -> Option<DockerName> {
+        validate_docker_name(raw).then(|| DockerName(raw.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// A Docker container discovered locally (`docker ps`: running, paused and restarting ones).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DockerContainer {
@@ -39,8 +56,10 @@ pub struct DockerContainer {
     pub context: Option<String>,
     /// The short id: shown and searched, never used to attach.
     pub id: String,
-    /// The first name docker gave (sanitised). An attach goes to this name.
-    pub name: String,
+    /// The first name docker gave, exactly as printed and validated: what an attach uses.
+    pub name: DockerName,
+    /// The same name cleaned for display only (never passed to docker).
+    pub display_name: String,
     pub image: String,
     pub status: String,
     /// `{{.State}}`: `running`, `paused`, `restarting`, ...
@@ -60,12 +79,9 @@ impl DockerContainer {
                 "{state}: a shell can be attached only to a running container"
             ));
         }
-        if !validate_docker_name(&self.name) {
-            return Err("its name has characters NekoTerm does not pass to docker".into());
-        }
         Ok(AttachTarget::Docker {
             context: self.context.clone(),
-            name: self.name.clone(),
+            name: self.name.as_str().to_string(),
             shell: shell.to_string(),
         })
     }
@@ -128,6 +144,8 @@ pub struct DiscoveryResult {
     pub docker_status: ToolStatus,
     /// The docker context the docker list was made under.
     pub docker_context: Option<String>,
+    /// Whether `DOCKER_HOST` was set when the list was made (shown with a `default` context).
+    pub docker_host_set: bool,
     pub docker: Vec<DockerContainer>,
     pub kube_status: ToolStatus,
     /// The kubectl context the pod list was made under.
@@ -172,15 +190,55 @@ impl AttachTarget {
     }
 
     /// The tab title: tool, what it attaches to, and the context (`@ current context` when not
-    /// known). Every part is sanitised; the names come from tool output.
+    /// known). Every part is sanitised; the names come from tool output. A docker `default`
+    /// context says when `DOCKER_HOST` is set (it then picks the daemon), never its value.
     pub fn title(&self) -> String {
-        let ctx = match self.context() {
-            Some(c) => sanitize_text(c, 48),
-            None => "current context".to_string(),
-        };
+        self.title_with(docker_host_set())
+    }
+
+    /// [`AttachTarget::title`] with whether `DOCKER_HOST` is set given (pure, for tests).
+    pub fn title_with(&self, docker_host_set: bool) -> String {
+        match self {
+            AttachTarget::Docker { context, name, .. } => {
+                let ctx = docker_context_label(context.as_deref(), docker_host_set);
+                format!("docker: {} @ {ctx}", sanitize_text(name, 64))
+            }
+            AttachTarget::Kubernetes {
+                context,
+                namespace,
+                pod,
+                container,
+                ..
+            } => {
+                let ctx = match context {
+                    Some(c) => sanitize_text(c, 48),
+                    None => "current context".to_string(),
+                };
+                let c = container
+                    .as_deref()
+                    .map(|c| format!("/{}", sanitize_text(c, 32)))
+                    .unwrap_or_default();
+                format!(
+                    "k8s: {}/{}{c} @ {ctx}",
+                    sanitize_text(namespace, 32),
+                    sanitize_text(pod, 64)
+                )
+            }
+        }
+    }
+
+    /// The host a session log and its file name carry: every field that picks the session, the
+    /// context last (`k8s:shop/api-0/app@prod`, `docker:web@desktop-linux`; no `@` part when the
+    /// context is not known). The log file name cleans it (`:`, `/`, `@` become `_`) and cuts it
+    /// from the end, so a long context is what is cut first.
+    pub fn log_host(&self) -> String {
+        let at = self
+            .context()
+            .map(|c| format!("@{}", sanitize_text(c, 128)))
+            .unwrap_or_default();
         match self {
             AttachTarget::Docker { name, .. } => {
-                format!("docker: {} @ {ctx}", sanitize_text(name, 64))
+                format!("docker:{}{at}", sanitize_text(name, 128))
             }
             AttachTarget::Kubernetes {
                 namespace,
@@ -190,12 +248,12 @@ impl AttachTarget {
             } => {
                 let c = container
                     .as_deref()
-                    .map(|c| format!("/{}", sanitize_text(c, 32)))
+                    .map(|c| format!("/{}", sanitize_text(c, 64)))
                     .unwrap_or_default();
                 format!(
-                    "k8s: {}/{}{c} @ {ctx}",
-                    sanitize_text(namespace, 32),
-                    sanitize_text(pod, 64)
+                    "k8s:{}/{}{c}{at}",
+                    sanitize_text(namespace, 64),
+                    sanitize_text(pod, 128)
                 )
             }
         }
@@ -237,6 +295,23 @@ impl AttachTarget {
             }
         }
     }
+}
+
+/// How a docker context is shown: its name; `default (DOCKER_HOST)` when it is the default
+/// context and `DOCKER_HOST` is set (then that variable, not the name, picks the daemon; its value
+/// can hold a user and host and is never shown); `current context` when not known.
+pub fn docker_context_label(context: Option<&str>, docker_host_set: bool) -> String {
+    match context {
+        Some("default") if docker_host_set => "default (DOCKER_HOST)".to_string(),
+        Some(c) => sanitize_text(c, 48),
+        None => "current context".to_string(),
+    }
+}
+
+/// Whether `DOCKER_HOST` is set (non-empty) in NekoTerm's environment, which docker children
+/// inherit. Only whether; the value is never read into anything shown.
+pub fn docker_host_set() -> bool {
+    std::env::var_os("DOCKER_HOST").is_some_and(|v| !v.is_empty())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -509,11 +584,17 @@ pub fn parse_docker_ps(stdout: &str, context: Option<&str>) -> Vec<DockerContain
             continue;
         }
         // Legacy links list several names ("web,other/alias"); the first is the container's own.
-        let name = name_raw.split(',').next().unwrap_or("");
+        // It is validated as printed: a name that fails (hidden characters, too long, an option)
+        // refuses the row rather than being cleaned or cut into some other container's name.
+        let raw_name = name_raw.split(',').next().unwrap_or("");
+        let Some(name) = DockerName::parse(raw_name) else {
+            continue;
+        };
         out.push(DockerContainer {
             context: context.map(str::to_string),
             id: id.to_string(),
-            name: sanitize_text(name, 128),
+            display_name: sanitize_text(raw_name, 128),
+            name,
             image: sanitize_text(image_raw, 128),
             status: sanitize_text(status_raw, 128),
             state: sanitize_text(state_raw, 32),
@@ -562,9 +643,10 @@ pub fn parse_kubectl_pods(stdout: &str, context: Option<&str>) -> Vec<KubePod> {
     out
 }
 
-/// The kubectl context a listing is pinned to, from `kubectl config current-context`.
-/// `Ok(None)`: kubectl reported no current context (the listing then runs without one and says
-/// so). `Err`: a current context whose name NekoTerm does not pass on, so nothing is listed.
+/// The kubectl context a listing is pinned to, from `kubectl config current-context`. Three
+/// outcomes: `Ok(Some(name))`; `Ok(None)`, kubectl reported that no current context is set (the
+/// listing then runs without one and says so); `Err`, the check failed (timeout, error) or named
+/// a context NekoTerm does not pass on, so nothing is listed under an unknown context.
 fn pin_kube_context(outcome: RunOutcome) -> Result<Option<String>, ToolStatus> {
     match outcome {
         RunOutcome::Ok(out) => {
@@ -581,11 +663,18 @@ fn pin_kube_context(outcome: RunOutcome) -> Result<Option<String>, ToolStatus> {
             }
         }
         RunOutcome::NotFound => Err(ToolStatus::Unavailable),
-        RunOutcome::Failed(_) => Ok(None),
+        // kubectl's own way of saying that none is set (exit 1): "none", not a failure.
+        RunOutcome::Failed(msg) if msg.contains("current-context is not set") => Ok(None),
+        RunOutcome::Failed(msg) => Err(context_check_failed(&msg)),
     }
 }
 
-/// The docker context a listing is pinned to, from `docker context show`.
+fn context_check_failed(msg: &str) -> ToolStatus {
+    ToolStatus::Error(format!("could not read the current context: {msg}"))
+}
+
+/// The docker context a listing is pinned to, from `docker context show`: the same three
+/// outcomes as [`pin_kube_context`] (empty output is "none reported").
 fn pin_docker_context(outcome: RunOutcome) -> Result<Option<String>, ToolStatus> {
     match outcome {
         RunOutcome::Ok(out) => {
@@ -602,8 +691,8 @@ fn pin_docker_context(outcome: RunOutcome) -> Result<Option<String>, ToolStatus>
             }
         }
         RunOutcome::NotFound => Err(ToolStatus::Unavailable),
-        // An old docker without contexts: list without one, and the title says so.
-        RunOutcome::Failed(_) => Ok(None),
+        // A failed check (timeout, error, a docker without contexts): nothing is listed.
+        RunOutcome::Failed(msg) => Err(context_check_failed(&msg)),
     }
 }
 
@@ -725,7 +814,8 @@ fn run_bounded_cmd_with_timeout(program: &str, args: &[&str], timeout: Duration)
     }
 }
 
-fn run_listing(program: &str, args: &[String]) -> RunOutcome {
+/// The bounded runner, as the discovery pipeline takes it (tests give a fake).
+fn run_real(program: &str, args: &[String]) -> RunOutcome {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     run_bounded_cmd(program, &args)
 }
@@ -733,11 +823,20 @@ fn run_listing(program: &str, args: &[String]) -> RunOutcome {
 /// Discover Docker containers locally, under the docker context current now (captured first and
 /// passed explicitly, so the list and every attach from it name the same context).
 pub fn discover_docker() -> (ToolStatus, Option<String>, Vec<DockerContainer>) {
-    let context = match pin_docker_context(run_bounded_cmd("docker", &["context", "show"])) {
+    discover_docker_with(&mut run_real)
+}
+
+/// The docker probe, list and parse, with the runner given: context check, then the listing with
+/// that context, then each item carries it.
+fn discover_docker_with(
+    run: &mut dyn FnMut(&str, &[String]) -> RunOutcome,
+) -> (ToolStatus, Option<String>, Vec<DockerContainer>) {
+    let probe = run("docker", &["context".to_string(), "show".to_string()]);
+    let context = match pin_docker_context(probe) {
         Ok(c) => c,
         Err(status) => return (status, None, Vec::new()),
     };
-    match run_listing("docker", &docker_list_args(context.as_deref())) {
+    match run("docker", &docker_list_args(context.as_deref())) {
         RunOutcome::Ok(out) => {
             let list = parse_docker_ps(&out, context.as_deref());
             (ToolStatus::Ok, context, list)
@@ -750,12 +849,22 @@ pub fn discover_docker() -> (ToolStatus, Option<String>, Vec<DockerContainer>) {
 /// Discover Kubernetes pods across all namespaces, under the kubectl context current now
 /// (captured first and passed explicitly, like [`discover_docker`]).
 pub fn discover_kubectl() -> (ToolStatus, Option<String>, Vec<KubePod>) {
-    let context = match pin_kube_context(run_bounded_cmd("kubectl", &["config", "current-context"]))
-    {
+    discover_kubectl_with(&mut run_real)
+}
+
+/// The kubectl probe, list and parse, with the runner given.
+fn discover_kubectl_with(
+    run: &mut dyn FnMut(&str, &[String]) -> RunOutcome,
+) -> (ToolStatus, Option<String>, Vec<KubePod>) {
+    let probe = run(
+        "kubectl",
+        &["config".to_string(), "current-context".to_string()],
+    );
+    let context = match pin_kube_context(probe) {
         Ok(c) => c,
         Err(status) => return (status, None, Vec::new()),
     };
-    match run_listing("kubectl", &kubectl_list_args(context.as_deref())) {
+    match run("kubectl", &kubectl_list_args(context.as_deref())) {
         RunOutcome::Ok(out) => {
             let pods = parse_kubectl_pods(&out, context.as_deref());
             (ToolStatus::Ok, context, pods)
@@ -787,6 +896,7 @@ pub fn discover_all() -> DiscoveryResult {
         DiscoveryResult {
             docker_status,
             docker_context,
+            docker_host_set: docker_host_set(),
             docker,
             kube_status,
             kube_context,
@@ -815,13 +925,13 @@ mod tests {
                    -evilflag\tbad\timg\tUp\n\
                    999888777666\tdb\x1b[31m\u{202e}prod\tpostgres:16\tUp 5 minutes\n";
         let list = parse_docker_ps(out, None);
-        assert_eq!(list.len(), 2);
+        // The option-like id and the name with escape and bidi characters are refused.
+        assert_eq!(list.len(), 1);
         assert_eq!(list[0].id, "abc123def456");
-        assert_eq!(list[0].name, "web-app");
+        assert_eq!(list[0].name.as_str(), "web-app");
+        assert_eq!(list[0].display_name, "web-app");
         assert_eq!(list[0].image, "nginx:1.25");
         assert_eq!(list[0].status, "Up 2 hours");
-        assert_eq!(list[1].id, "999888777666");
-        assert_eq!(list[1].name, "db[31mprod");
     }
 
     #[test]
@@ -1070,10 +1180,11 @@ mod tests {
             pin_kube_context(RunOutcome::Ok("prod\n".into())),
             Ok(Some("prod".into()))
         );
-        assert_eq!(
+        // A failed check is not "no context" (review finding 3).
+        assert!(matches!(
             pin_kube_context(RunOutcome::Failed("no context".into())),
-            Ok(None)
-        );
+            Err(ToolStatus::Error(_))
+        ));
     }
 
     #[test]
@@ -1143,14 +1254,225 @@ mod tests {
             c.attach_target(DEFAULT_SHELL).map(|t| t.title()),
             Ok("docker: web".to_string() + " @ current context")
         );
-        let c = &parse_docker_ps("abc123\t-evil\timg\tUp\trunning\n", None)[0];
-        assert!(c.attach_target(DEFAULT_SHELL).is_err());
+        assert!(parse_docker_ps("abc123\t-evil\timg\tUp\trunning\n", None).is_empty());
         // The text says what happens when the name is gone.
         assert!(
             t.describe().contains("no container has this name"),
             "{}",
             t.describe()
         );
+    }
+
+    // --- Item 19 review findings. ---
+
+    #[test]
+    fn r1_a_long_docker_name_is_attached_whole_not_cut() {
+        let long = "a".repeat(200);
+        let list = parse_docker_ps(&format!("abc123\t{long}\timg\tUp\trunning\n"), None);
+        let t = list[0].attach_target(DEFAULT_SHELL).expect("running");
+        assert!(
+            matches!(&t, AttachTarget::Docker { name, .. } if *name == long),
+            "{t:?}"
+        );
+    }
+
+    #[test]
+    fn r1_a_name_with_hidden_characters_is_refused_not_cleaned_into_another() {
+        for hidden in ["we\u{200b}b", "w\u{202e}eb", "web\u{7}", "web name"] {
+            let list = parse_docker_ps(
+                &format!("abc123\t{hidden}\timg\tUp\trunning\nfff999\tweb\timg\tUp\trunning\n"),
+                None,
+            );
+            // Only the real "web" row is left; the hidden one never becomes a second "web".
+            assert_eq!(list.len(), 1, "{hidden:?}: {list:?}");
+            assert_eq!(list[0].id, "fff999");
+        }
+    }
+
+    #[test]
+    fn r3_a_failed_context_check_is_a_listing_error_not_an_unpinned_list() {
+        for pin in [pin_kube_context, pin_docker_context] {
+            match pin(RunOutcome::Failed("command timed out".into())) {
+                Err(ToolStatus::Error(m)) => {
+                    assert!(m.contains("could not read the current context"), "{m}");
+                    assert!(m.contains("timed out"), "{m}");
+                }
+                other => panic!("a failed check must not list: {other:?}"),
+            }
+            // A name, and "none reported" (empty output), stay distinct from a failure.
+            assert_eq!(
+                pin(RunOutcome::Ok("ctx1\n".into())),
+                Ok(Some("ctx1".into()))
+            );
+            assert_eq!(pin(RunOutcome::Ok("\n".into())), Ok(None));
+        }
+        // kubectl's way of reporting that no current context is set is "none", not a failure.
+        assert_eq!(
+            pin_kube_context(RunOutcome::Failed(
+                "error: current-context is not set".into()
+            )),
+            Ok(None)
+        );
+        assert!(matches!(
+            pin_docker_context(RunOutcome::Ok("bad/name\n".into())),
+            Err(ToolStatus::Error(_))
+        ));
+    }
+
+    #[test]
+    fn r2_a_default_docker_context_under_docker_host_says_so_without_its_value() {
+        assert_eq!(
+            docker_context_label(Some("default"), true),
+            "default (DOCKER_HOST)"
+        );
+        assert_eq!(docker_context_label(Some("default"), false), "default");
+        assert_eq!(docker_context_label(Some("remote-box"), true), "remote-box");
+        assert_eq!(docker_context_label(None, true), "current context");
+        let d = AttachTarget::Docker {
+            context: Some("default".into()),
+            name: "web".into(),
+            shell: "/bin/sh".into(),
+        };
+        assert_eq!(d.title_with(true), "docker: web @ default (DOCKER_HOST)");
+        assert_eq!(d.title_with(false), "docker: web @ default");
+        let k = AttachTarget::Kubernetes {
+            context: Some("default".into()),
+            namespace: "ns".into(),
+            pod: "p".into(),
+            container: None,
+            shell: "/bin/sh".into(),
+        };
+        assert!(!k.title_with(true).contains("DOCKER_HOST"));
+    }
+
+    #[test]
+    fn r4_the_log_host_is_written_from_the_whole_target() {
+        let k = AttachTarget::Kubernetes {
+            context: Some("arn:aws:eks:eu-west-1:1:cluster/prod".into()),
+            namespace: "shop".into(),
+            pod: "api-0".into(),
+            container: Some("sidecar".into()),
+            shell: "/bin/sh".into(),
+        };
+        assert_eq!(
+            k.log_host(),
+            "k8s:shop/api-0/sidecar@arn:aws:eks:eu-west-1:1:cluster/prod"
+        );
+        let d = AttachTarget::Docker {
+            context: Some("desktop-linux".into()),
+            name: "web".into(),
+            shell: "/bin/sh".into(),
+        };
+        assert_eq!(d.log_host(), "docker:web@desktop-linux");
+        let old = AttachTarget::Docker {
+            context: None,
+            name: "web".into(),
+            shell: "/bin/sh".into(),
+        };
+        assert_eq!(old.log_host(), "docker:web");
+    }
+
+    /// A fake bounded runner: answers the context check with `probe` and the listing with
+    /// `list`, and records every command.
+    fn fake<'a>(
+        probe: RunOutcome,
+        list: &'static str,
+        calls: &'a mut Vec<(String, Vec<String>)>,
+    ) -> impl FnMut(&str, &[String]) -> RunOutcome + 'a {
+        let mut probe = Some(probe);
+        move |prog, args| {
+            calls.push((prog.to_string(), args.to_vec()));
+            if calls.len() == 1 {
+                probe.take().unwrap_or(RunOutcome::NotFound)
+            } else {
+                RunOutcome::Ok(list.to_string())
+            }
+        }
+    }
+
+    #[test]
+    fn r5_the_captured_docker_context_is_the_one_listed_and_attached() {
+        let mut calls = Vec::new();
+        let (status, ctx, items) = discover_docker_with(&mut fake(
+            RunOutcome::Ok("ctx-a\n".into()),
+            "abc\tweb\timg\tUp\trunning\ndef\tdb\timg\tUp\trunning\n",
+            &mut calls,
+        ));
+        assert_eq!(status, ToolStatus::Ok);
+        assert_eq!(ctx.as_deref(), Some("ctx-a"));
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0],
+            ("docker".into(), vec!["context".into(), "show".into()])
+        );
+        assert_eq!(calls[1].0, "docker");
+        assert_eq!(calls[1].1, docker_list_args(Some("ctx-a")));
+        assert_eq!(items.len(), 2);
+        for c in &items {
+            let t = c.attach_target(DEFAULT_SHELL).expect("running");
+            assert_eq!(t.context(), Some("ctx-a"));
+        }
+        // A bad name or a failed check: an error, and nothing is listed.
+        for probe in [
+            RunOutcome::Ok("bad/name\n".into()),
+            RunOutcome::Failed("timed out".into()),
+        ] {
+            let mut calls = Vec::new();
+            let (status, _, items) = discover_docker_with(&mut fake(probe, "x", &mut calls));
+            assert!(matches!(status, ToolStatus::Error(_)), "{status:?}");
+            assert!(items.is_empty());
+            assert_eq!(calls.len(), 1, "no listing after a refused context");
+        }
+    }
+
+    #[test]
+    fn r5_the_captured_kube_context_is_the_one_listed_and_attached() {
+        let mut calls = Vec::new();
+        let (status, ctx, pods) = discover_kubectl_with(&mut fake(
+            RunOutcome::Ok("prod@eks\n".into()),
+            "shop api-0 Running api,sidecar\nshop api-1 Running api\n",
+            &mut calls,
+        ));
+        assert_eq!(status, ToolStatus::Ok);
+        assert_eq!(ctx.as_deref(), Some("prod@eks"));
+        assert_eq!(
+            calls[0],
+            (
+                "kubectl".into(),
+                vec!["config".into(), "current-context".into()]
+            )
+        );
+        assert_eq!(calls[1].1, kubectl_list_args(Some("prod@eks")));
+        let targets: Vec<AttachTarget> = pods
+            .iter()
+            .flat_map(|p| p.attach_choices(DEFAULT_SHELL).expect("running"))
+            .collect();
+        assert_eq!(targets.len(), 3);
+        for t in &targets {
+            assert_eq!(t.context(), Some("prod@eks"));
+            let (spec, _) = attach_spawn_spec(t, 80, 24).expect("valid");
+            assert_eq!(spec.args[..2], ["--context", "prod@eks"]);
+        }
+        // No current context set: listed without one, and said so (ctx None).
+        let mut calls = Vec::new();
+        let (status, ctx, _) = discover_kubectl_with(&mut fake(
+            RunOutcome::Failed("error: current-context is not set".into()),
+            "",
+            &mut calls,
+        ));
+        assert_eq!((status, ctx), (ToolStatus::Ok, None));
+        assert_eq!(calls[1].1, kubectl_list_args(None));
+        // A failed check: an error, nothing listed.
+        let mut calls = Vec::new();
+        let (status, _, _) = discover_kubectl_with(&mut fake(
+            RunOutcome::Failed("command timed out".into()),
+            "",
+            &mut calls,
+        ));
+        assert!(
+            matches!(status, ToolStatus::Error(ref m) if m.contains("could not read the current context"))
+        );
+        assert_eq!(calls.len(), 1);
     }
 
     #[cfg(unix)]

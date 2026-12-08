@@ -116,18 +116,26 @@ two minutes at most and is dropped when the vault locks. It is kept only for a d
 "Containers" in the `+` menu (and the palette) lists local Docker containers (`docker ps`) and Kubernetes pods in
 every namespace (`kubectl get pods -A`). Each section heading names the context its list was made under: NekoTerm
 asks `docker context show` and `kubectl config current-context` first and then lists with `--context`, so the list
-belongs to one context even if the current one changes meanwhile.
+belongs to one context even if the current one changes meanwhile. If that check fails (an error or a timeout), the
+section shows "could not read the current context" and lists nothing, rather than listing under an unknown context.
+When kubectl reports that no context is set, the heading says so and the list runs without one.
 
 - **Attach shell** opens a tab running `docker exec -it` or `kubectl exec -it` (no shell in between; every name from
   the tools' output is checked before it is passed on). The attach passes the same context as the list (`--context`),
-  and for a pod the namespace (`-n`) and the container (`-c`), so switching context later does not move the tab to
-  another cluster. The tab title says where it attached: `docker: web @ desktop-linux`,
-  `k8s: shop/api-0/app @ prod-cluster`.
+  and for a pod the namespace (`-n`) and the container (`-c`), so switching the current context later does not change
+  which context the tab names. The tab title says where it attached: `docker: web @ desktop-linux`,
+  `k8s: shop/api-0/app @ prod-cluster`. The session log's host is written the same way (`k8s:shop/api-0/app@prod`;
+  in the file name `:`, `/` and `@` become `_`).
+- **What is pinned is the context name, not what it points to.** kubectl looks the name up in whatever kubeconfig
+  NekoTerm's environment gives it (`KUBECONFIG`) when the tab starts or reconnects, so a kubeconfig that maps the same
+  name to another cluster sends the tab there. Docker's `default` context is whatever `DOCKER_HOST` says when it is
+  set; the heading and the title then say `default (DOCKER_HOST)` (the variable's value is never shown).
 - **A pod with several containers** shows one "Shell in ..." button per container instead of picking the first.
 - **Only running pods and containers** offer a shell. A pending, finished or failed pod, or a paused or restarting
   container, is listed with its state and the reason there is no shell.
 - **Docker attaches by container name**, not by its short id, so a container recreated under the same name (for
-  example by `docker compose up`) is still found. If no container has that name any more, `docker exec` says so in the
+  example by `docker compose up`) is still found. The name is checked exactly as docker printed it; a name that does
+  not look like one docker makes (hidden characters, too long) is left out of the list instead of being cleaned up. If no container has that name any more, `docker exec` says so in the
   tab and the tab ends.
 
 A container tab is remembered by session restore and across an update as its target (context, name or
