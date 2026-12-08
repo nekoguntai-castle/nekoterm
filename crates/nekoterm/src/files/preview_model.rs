@@ -338,6 +338,51 @@ pub fn format_hex_dump(bytes: &[u8]) -> (Vec<String>, bool) {
     (lines, truncated)
 }
 
+/// Size and modification time of a previewed file, as the fetch saw them and as a directory
+/// listing row reports them. `mtime` has the one-second resolution of SFTP v3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStamp {
+    pub size: Option<u64>,
+    pub mtime: Option<u32>,
+}
+
+impl FileStamp {
+    /// True when a field known on both sides differs. A field missing on either side never
+    /// counts as a change, so a server that omits attributes cannot cause a false alarm.
+    pub fn differs_from(&self, other: &FileStamp) -> bool {
+        fn differs<T: PartialEq>(a: Option<T>, b: Option<T>) -> bool {
+            matches!((a, b), (Some(a), Some(b)) if a != b)
+        }
+        differs(self.size, other.size) || differs(self.mtime, other.mtime)
+    }
+}
+
+/// The stamp a fetch observed, for comparing with later listing rows. `None` for a symlink
+/// (the fetch sees the target, a listing row sees the link) and for results without a stamp.
+pub fn fetch_stamp(fetch: &PreviewFetch) -> Option<FileStamp> {
+    match fetch {
+        PreviewFetch::Bytes {
+            total_size,
+            mtime,
+            is_symlink: false,
+            ..
+        } => Some(FileStamp {
+            size: *total_size,
+            mtime: *mtime,
+        }),
+        PreviewFetch::Image {
+            total_size,
+            mtime,
+            is_symlink: false,
+            ..
+        } => Some(FileStamp {
+            size: Some(*total_size),
+            mtime: *mtime,
+        }),
+        _ => None,
+    }
+}
+
 /// Classify a [`PreviewFetch`] into a text, binary, image, or refusal preview model.
 pub fn classify_fetch(filename: &str, fetch: PreviewFetch) -> ClassifiedPreview {
     match fetch {
