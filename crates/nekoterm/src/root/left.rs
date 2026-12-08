@@ -443,7 +443,7 @@ impl Root {
     /// shows for now stay while the chosen sides are the same (`left_panel::mirror`), and the
     /// memory records them in this window's overlay only (`panel_shown`), never in the base.
     /// Views in their own windows are this window's copy of their own list (`mirror_floats`
-    /// keeps it). The first time, what the user did before is done again on it.
+    /// keeps it).
     pub(crate) fn panel_follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((v, version)) = crate::window_hub::panel(cx) else {
             return;
@@ -451,6 +451,8 @@ impl Root {
         if self.panel_loaded && version == self.panel_seen {
             return;
         }
+        // The overlay this window had (what it shows for now over the value it knew).
+        let old = (self.panel_base, self.panel_shown);
         let floats = self.panel.floats;
         let stored = Docking {
             floats,
@@ -475,24 +477,42 @@ impl Root {
             // Read, not chosen: a narrow window is not announced.
             self.sync_widths(false, window, cx);
         } else {
-            // The views shown for now are recorded in the overlay, with the widths they take.
+            // The views shown for now stay (`mirror`), and so does what they did to the memory
+            // (what they hid, the widths they took): the overlay is moved onto the new value part
+            // by part, as a write is (`AppPanel::rebase`), never derived again from it (the value
+            // never held what the overlay hid). Then recorded as shown, with its widths.
+            let (old_base, old_shown) = old;
+            let moved = self.panel_base.rebase(old_base, old_shown).memory;
             self.for_now(
                 false,
-                |r| r.view_last = v.memory.last.record(r.panel.sides),
+                |r| {
+                    r.view_last = moved.last.record(r.panel.sides);
+                    r.widened = moved.widened;
+                },
                 window,
                 cx,
             );
         }
         self.ensure_local(window, cx);
-        for op in std::mem::take(&mut self.panel_early) {
-            op(self, window, cx);
-        }
         cx.notify();
     }
 
+    /// Do again what the user did to the sides before the first read (`panel_or_later`), once
+    /// all of that read is applied (`Root::apply_settings` calls it last: the panel value, the
+    /// views in their own windows, the toolbar's place and whether the panel is shown), so each
+    /// action acts on the window as the user saved it. Nothing before the panel is read.
+    pub(super) fn replay_panel_early(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.panel_loaded {
+            return;
+        }
+        for op in std::mem::take(&mut self.panel_early) {
+            op(self, window, cx);
+        }
+    }
+
     /// While the store still opens (the window drawn, the panel value not read yet), what the
-    /// user does to the sides is kept as the action (`op`) and done again on the value read
-    /// (`panel_follow`): it acts on the layout the user saved, never on the default one shown
+    /// user does to the sides is kept as the action (`op`) and done again once the first read is
+    /// applied (`replay_panel_early`): it acts on the layout the user saved, never on the default one shown
     /// until then. True when it was kept (the caller does nothing now). At most
     /// `left_panel::PANEL_EARLY_MAX` are kept; later ones are dropped. A window whose store is
     /// open (or failed to open: nothing is drawn but the error) never waits.

@@ -3969,6 +3969,8 @@ impl Root {
         {
             self.schedule_sync_check(cx);
         }
+        // Last: what the user did to the sides while the store opened, on all of this read.
+        self.replay_panel_early(window, cx);
         cx.notify();
     }
 
@@ -23234,6 +23236,212 @@ mod gpui_tests {
         });
     }
 
+    /// Third review of item 14, finding 1: a window that follows a new app value while a view
+    /// is shown for now keeps what that view hid. The scenario of
+    /// `a_view_shown_for_now_made_permanent_keeps_what_it_hid`, with a divider dragged between
+    /// the reveal and the keep, in window `dragger` (1: another window changes the value; 2: the
+    /// window showing for now sends a change of its own). The follow rebuilt the overlay's
+    /// memory from the new value and dropped "This computer hidden from the pair", so the Files
+    /// icon brought Server back alone.
+    fn for_now_survives_a_follow(cx: &mut TestAppContext, dragger: usize) {
+        use crate::left_panel::{Arrange, Icon, PanelMode, Sides, View};
+        let w1 = cx.add_window(|w, cx| Root::new_shell_init(w, cx, true));
+        cx.update(|app| app.set_global(Services::new(Store::open_in_memory().expect("store"))));
+        let w2 = cx.add_window(|w, cx| Root::new_shell_init(w, cx, true));
+        for w in [w1, w2] {
+            let _ = w.update(cx, |r, window, cx| {
+                r.phase = Phase::Ready;
+                r.sync_focus(window, cx);
+            });
+        }
+        cx.run_until_parked();
+        let settle = |cx: &mut TestAppContext| {
+            cx.run_until_parked();
+            cx.update(|app| crate::window_hub::reload_all(false, None, app));
+            cx.run_until_parked();
+        };
+        let pair = PanelMode::alone(View::LocalFiles).next_to(
+            View::LocalFiles,
+            View::Files,
+            false,
+            Arrange::SideBySide,
+        );
+        let _ = w1.update(cx, |r, window, cx| {
+            r.set_sides(
+                Sides {
+                    left: Some(pair),
+                    right: None,
+                    bottom: None,
+                },
+                window,
+                cx,
+            )
+        });
+        settle(cx);
+        let _ = w2.update(cx, |r, window, cx| r.ensure_bookmarks_visible(window, cx));
+        cx.run_until_parked();
+        let w = if dragger == 1 { w1 } else { w2 };
+        let _ = w.update(cx, |r, _, cx| {
+            r.panel.split = 0.61;
+            r.send_panel([None, None], cx);
+        });
+        settle(cx);
+        let shown = w2
+            .update(cx, |r, _, _| {
+                assert!((r.panel.split - 0.61).abs() < 1e-6, "window 2 followed");
+                assert!(r.panel.sides.holds(View::Bookmarks), "{:?}", r.panel.sides);
+                assert!(
+                    !r.panel.sides.holds(View::LocalFiles),
+                    "{:?}",
+                    r.panel.sides
+                );
+                r.panel.sides
+            })
+            .expect("window");
+        let _ = w2.update(cx, |r, window, cx| r.set_sides(shown, window, cx));
+        settle(cx);
+        for _ in 0..2 {
+            let _ = w1.update(cx, |r, window, cx| r.rail_pick(Icon::Files, window, cx));
+            settle(cx);
+        }
+        for (n, w) in [(1, w1), (2, w2)] {
+            let _ = w.update(cx, |r, _, _| {
+                let side = r.panel.sides.side_of(View::Files).expect("Server is back");
+                let m = r.panel.sides.get(side).expect("its side");
+                assert_eq!(m.arrange(), Arrange::SideBySide, "window {n}: {m:?}");
+                assert_eq!(m.cell_of(View::LocalFiles), Some(0), "window {n}: {m:?}");
+                assert_eq!(m.cell_of(View::Files), Some(1), "window {n}: {m:?}");
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn a_view_shown_for_now_keeps_what_it_hid_when_another_window_drags_a_divider(
+        cx: &mut TestAppContext,
+    ) {
+        for_now_survives_a_follow(cx, 1);
+    }
+
+    #[gpui::test]
+    fn a_view_shown_for_now_keeps_what_it_hid_when_its_window_drags_a_divider(
+        cx: &mut TestAppContext,
+    ) {
+        for_now_survives_a_follow(cx, 2);
+    }
+
+    /// A window whose store still opens, the panel saved as `saved` with `extra` keys: the user
+    /// clicks the Files icon before the read, then the store opens and every window reads it.
+    fn files_click_while_opening(
+        cx: &mut TestAppContext,
+        saved: crate::left_panel::Docking,
+        extra: Vec<(&'static str, serde_json::Value)>,
+    ) -> gpui::WindowHandle<Root> {
+        use crate::left_panel::Icon;
+        let w1 = cx.add_window(|w, cx| Root::new_shell_init(w, cx, true));
+        let store = Store::open_in_memory().expect("store");
+        store
+            .update_settings(|st| {
+                for (k, v) in saved.to_settings() {
+                    if let Some(v) = v {
+                        st.extra.insert(k.to_string(), v);
+                    }
+                }
+                for (k, v) in extra {
+                    st.extra.insert(k.to_string(), v);
+                }
+            })
+            .expect("stored");
+        let _ = w1.update(cx, |r, window, cx| {
+            assert!(matches!(r.phase, Phase::Opening));
+            r.rail_pick(Icon::Files, window, cx);
+        });
+        cx.update(|app| app.set_global(Services::new(store.clone())));
+        cx.update(|app| crate::window_hub::reload_all(false, None, app));
+        cx.run_until_parked();
+        w1
+    }
+
+    /// Third review of item 14, finding 2: an early click was replayed before the window's
+    /// sidebar visibility was read. Saved: the pair on the left, the panel collapsed. The Files
+    /// icon on collapsed sides that hold file views opens them as they were; replayed while
+    /// the window still had its default (open) panel, it collapsed them instead.
+    #[gpui::test]
+    fn an_early_click_is_replayed_on_the_saved_collapsed_panel(cx: &mut TestAppContext) {
+        use crate::left_panel::{Arrange, Docking, PanelMode, Sides, View};
+        let pair = PanelMode::alone(View::LocalFiles).next_to(
+            View::LocalFiles,
+            View::Files,
+            false,
+            Arrange::SideBySide,
+        );
+        let saved = Docking {
+            sides: Sides {
+                left: Some(pair),
+                right: None,
+                bottom: None,
+            },
+            ..Docking::default()
+        };
+        let w = files_click_while_opening(
+            cx,
+            saved,
+            vec![(
+                crate::app::ui_keys::SIDEBAR_VISIBLE,
+                serde_json::json!(false),
+            )],
+        );
+        let _ = w.update(cx, |r, _, _| {
+            assert!(r.sidebar_visible, "the click opened the saved panel");
+            assert_eq!(r.panel.sides, saved.sides);
+        });
+    }
+
+    /// Third review of item 14, finding 2: an early click was replayed before the views in
+    /// their own windows were read. Saved: Bookmarks on the left, This computer in its own
+    /// window. The Files icon brings up the docked file views only; replayed on the default
+    /// (no view in a window) it put This computer on a side too.
+    #[gpui::test]
+    fn an_early_click_is_replayed_with_the_saved_view_windows(cx: &mut TestAppContext) {
+        use crate::left_panel::{Docking, Floats, PanelMode, Sides, View};
+        let saved = Docking {
+            sides: Sides {
+                left: Some(PanelMode::BOOKMARKS),
+                right: None,
+                bottom: None,
+            },
+            ..Docking::default()
+        };
+        let w = files_click_while_opening(
+            cx,
+            saved,
+            vec![
+                (
+                    crate::app::ui_keys::SIDEBAR_VISIBLE,
+                    serde_json::json!(true),
+                ),
+                (
+                    crate::left_panel::keys::VIEW_WINDOWS,
+                    serde_json::json!(Floats::NONE.with(View::LocalFiles).to_list()),
+                ),
+            ],
+        );
+        let _ = w.update(cx, |r, _, cx| {
+            assert!(r.panel.sides.holds(View::Files), "{:?}", r.panel.sides);
+            assert!(
+                !r.panel.sides.holds(View::LocalFiles),
+                "{:?}",
+                r.panel.sides
+            );
+            assert!(crate::view_window::floats(cx).holds(View::LocalFiles));
+        });
+        let (v, _) = cx.update(|app| crate::window_hub::panel(app).expect("read"));
+        assert!(
+            !v.layout.sides.holds(View::LocalFiles),
+            "{:?}",
+            v.layout.sides
+        );
+    }
+
     /// A view shown only for now in a window that then closes: nothing of it is sent.
     #[gpui::test]
     fn a_view_shown_for_now_in_a_closing_window_sends_nothing(cx: &mut TestAppContext) {
@@ -23561,31 +23769,29 @@ mod gpui_tests {
     /// every click. (A gpui test: runs on Linux, not on Windows.)
     #[gpui::test]
     fn a_pair_side_by_side_survives_clicks_on_the_rail_and_reloads(cx: &mut TestAppContext) {
-        use crate::left_panel::{Arrange, Docking, PanelMode, Sides, View};
+        use crate::left_panel::{Arrange, PanelMode, Sides, View};
         let (root, cx) = open_test_root(cx);
         let refresh = |cx: &mut VisualTestContext| {
             cx.run_until_parked();
             cx.update(|window, _| window.refresh());
             cx.run_until_parked();
         };
-        // What the panel saved, read back as a settings reload does (and so in the store: a
-        // read is of what the store holds, and the panel's writer applies its changes to that).
+        // What the store holds, read back as a settings reload does: each read numbered after
+        // every write so far (the hub takes it: a read with no generation after the first one
+        // would be refused and the reloads would not reach the hub's read path).
+        let read_no = std::cell::Cell::new(1_000_000u64);
         let reload = |cx: &mut VisualTestContext| {
+            refresh(cx);
+            read_no.set(read_no.get() + 1);
+            let g = read_no.get();
             cx.update(|window, app| {
                 root.update(app, |r, cx| {
-                    let mut kept = r.panel;
-                    kept.sides = r.panel_saved;
-                    let mut s = AppSettings::default();
-                    for (k, v) in Docking::to_settings(kept) {
-                        if let Some(v) = v {
-                            s.extra.insert(k.to_string(), v);
-                        }
-                    }
-                    if let Some(svc) = crate::app::services(cx) {
-                        let held = s.extra.clone();
-                        let _ = svc.store().update_settings(|st| st.extra.extend(held));
-                    }
-                    r.load_panel(&s, None, window, cx);
+                    let s = crate::app::services(cx)
+                        .expect("store")
+                        .store()
+                        .settings()
+                        .expect("settings");
+                    r.load_panel(&s, Some(g), window, cx);
                 })
             });
             refresh(cx);

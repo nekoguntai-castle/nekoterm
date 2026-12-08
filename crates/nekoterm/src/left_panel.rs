@@ -3887,6 +3887,9 @@ pub struct PanelWrite {
     pub value: AppPanel,
     pub disk: AppPanel,
     pub widths: [Option<f32>; 2],
+    /// Written although the value is on disk (a layout read in an old form): a failure leaves
+    /// that waiting too.
+    pub again: bool,
 }
 
 impl PanelWrite {
@@ -4002,12 +4005,12 @@ impl PanelHub {
         let disk = self.disk.unwrap_or(value);
         self.seq += 1;
         self.writing = Some((self.seq, value));
-        self.again = false;
         Some(PanelWrite {
             seq: self.seq,
             value,
             disk,
             widths: std::mem::take(&mut self.widths),
+            again: std::mem::take(&mut self.again),
         })
     }
 
@@ -4052,6 +4055,7 @@ impl PanelHub {
             };
         }
         self.failures = self.failures.saturating_add(1);
+        self.again |= w.again;
         for (held, sent) in self.widths.iter_mut().zip(w.widths) {
             if held.is_none() {
                 *held = sent;
@@ -12816,6 +12820,22 @@ mod panel_hub_tests {
         assert_eq!(w.value, cur, "the latest value");
         retries += usize::from(h.write_done(&w, true, 9).retry_in.is_some());
         assert_eq!(retries, 1);
+        assert!(!h.unsaved());
+    }
+
+    /// Third review of item 14, finding 3: a failed write of a layout read in an old form (the
+    /// value itself unchanged) is tried again; it was dropped, as nothing seemed to wait.
+    #[test]
+    fn a_failed_write_again_is_tried_again() {
+        let mut h = read_hub();
+        h.write_again();
+        let w = h.start_write().expect("written in the new form");
+        let done = h.write_done(&w, false, 0);
+        assert!(done.retry_in.is_some());
+        assert!(h.unsaved(), "it still waits");
+        h.retry_due();
+        let w = h.start_write().expect("tried again");
+        h.write_done(&w, true, 2);
         assert!(!h.unsaved());
     }
 
