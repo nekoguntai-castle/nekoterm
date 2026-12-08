@@ -61,6 +61,21 @@ pub const PAUSE_AFTER_SECS: u32 = 2;
 /// Bound on typed/pasted bytes waiting for a free in-flight slot, across all panes of one gateway.
 pub const MAX_PENDING_INPUT_BYTES: usize = 4 * 1024 * 1024;
 
+/// How many `%error` replies to `list-windows` in a row are retried.
+const MAX_LISTING_RETRIES: u8 = 3;
+
+/// Why [`TmuxController::reset_session`] runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionReset {
+    /// Control mode (re)entered.
+    Attach,
+    /// `%session-changed` to another session: the old one's typed input is reported as dropped,
+    /// and the flow-control request stays in flight (it is per client, not per session).
+    SessionSwitch,
+    /// Detach, exit, abort or gateway loss: the client is reset too.
+    Teardown,
+}
+
 /// In-flight command slots typed input never takes, so user commands and flow-control `continue`
 /// always find room even while a large paste is draining.
 const INPUT_RESERVED_SLOTS: usize = 16;
@@ -840,6 +855,9 @@ pub enum TmuxUiAction {
     InputDropped { pane: TmuxPaneId, bytes: usize },
     /// A user-started tmux command failed (tmux `%error` reply, or it could not be queued).
     CommandFailed { what: &'static str, message: String },
+    /// The session ended before tmux was asked to close panes the user closed here: `windows`
+    /// tmux windows were not closed on the server (they show again on the next attach).
+    UnsentCloses { windows: usize },
 }
 
 /// What the controller knows about a local pane of its gateway (it is the only owner of this).
@@ -933,6 +951,15 @@ pub struct TmuxController {
     /// dropped and their next local pane starts from `capture-pane`, not a partial byte tail.
     rehydrate: HashSet<TmuxPaneId>,
     listing: Listing,
+    /// `list-windows` replies that were `%error` since the last good one; bounded retries.
+    listing_errors: u8,
+    /// The last layout applied for each window, from a `%layout-change` or a listing, and whether
+    /// it was tmux's active window then. Used to show a window again after a refused kill (the
+    /// core client keeps layouts only from `%layout-change`).
+    window_layouts: HashMap<TmuxWindowId, (TmuxLayout, bool)>,
+    /// Windows `Root` could not place that already had one listing asked for them; cleared when
+    /// `Root` places the window, so a layout that keeps failing cannot loop listings.
+    relisted_unplaced: HashSet<TmuxWindowId>,
     channels: HashMap<TmuxPaneId, Arc<PaneChannel>>,
     pre_layout: PreLayoutBuffer,
     inflight: HashMap<CommandId, InflightKind>,
@@ -985,6 +1012,9 @@ impl TmuxController {
             user_killed: HashMap::new(),
             rehydrate: HashSet::new(),
             listing: Listing::Idle,
+            listing_errors: 0,
+            window_layouts: HashMap::new(),
+            relisted_unplaced: HashSet::new(),
             channels: HashMap::new(),
             pre_layout: PreLayoutBuffer::new(),
             inflight: HashMap::new(),
@@ -1093,8 +1123,17 @@ impl TmuxController {
             for tp in self.window_panes.get(&window).cloned().unwrap_or_default() {
                 self.forget_pane_mirror(tp);
             }
+            // Ask tmux for it once, so it is rebuilt soon; once per failure until it is placed.
+            if self.relisted_unplaced.insert(window) {
+                self.request_listing();
+            }
         }
         self.take_outbound_now()
+    }
+
+    /// `Root` placed window `window`'s tab (made or synced it): a later failure may list again.
+    pub fn window_placed(&mut self, window: TmuxWindowId) {
+        self.relisted_unplaced.remove(&window);
     }
 
     fn drop_orphan(&mut self, pane_id: PaneId) {
@@ -1184,6 +1223,8 @@ impl TmuxController {
     /// Drop all closing and naming state of `window` after tmux closed it while it had no tab.
     fn drop_untabbed_window(&mut self, window: TmuxWindowId) {
         self.user_closed_windows.remove(&window);
+        self.window_layouts.remove(&window);
+        self.relisted_unplaced.remove(&window);
         self.window_names.remove(&window);
         self.last_sent_size.remove(&window);
         self.pending_resizes.remove(&window);
@@ -1256,22 +1297,12 @@ impl TmuxController {
         for ev in out.events {
             match ev {
                 TmuxEvent::Entered => {
-                    self.current_session = None;
-                    self.inflight.clear();
-                    self.hydrated_panes.clear();
-                    self.hydrating_tails.clear();
-                    self.hydrating_pre_fallback.clear();
-                    self.paused_panes.clear();
-                    self.continue_sent.clear();
-                    self.retry_continue.clear();
-                    self.input_queue.clear();
-                    self.input_queued_bytes = 0;
-                    self.resize_failure_reported = false;
-                    self.orphaned_panes.clear();
-                    self.user_closed_windows.clear();
-                    self.user_killed.clear();
-                    self.rehydrate.clear();
-                    self.listing = Listing::Idle;
+                    // Normally empty here (an exit tore everything down); if not, `Root` closes
+                    // what was left.
+                    let torn_down = self.reset_session(SessionReset::Attach, SessionEnd::Exited(0));
+                    if !torn_down.is_empty() {
+                        actions.push(TmuxUiAction::SessionChanged { torn_down });
+                    }
                     // Enable tmux 3.2+ flow control (`pause-after=2`) and query initial windows.
                     if let Ok(id) = self
                         .client
@@ -1286,7 +1317,8 @@ impl TmuxController {
                     let torn_down = if self.current_session.is_some()
                         && self.current_session != Some(session)
                     {
-                        let torn = self.reset_windows_for_session_switch(SessionEnd::Exited(0));
+                        let torn =
+                            self.reset_session(SessionReset::SessionSwitch, SessionEnd::Exited(0));
                         self.request_listing();
                         torn
                     } else {
@@ -1422,35 +1454,42 @@ impl TmuxController {
                                 } else {
                                     self.user_killed.remove(&tp);
                                 }
-                                if !ok {
+                                // tmux kept the pane: say so and show it again (its window too,
+                                // if the user closed the whole tab), from the last layout applied.
+                                // A pane in no window died meanwhile: nothing failed, nothing
+                                // to show.
+                                if !ok
+                                    && let Some(window) = self.window_of(tp)
+                                    && let Some((layout, was_active)) =
+                                        self.window_layouts.get(&window).cloned()
+                                {
                                     actions.push(TmuxUiAction::CommandFailed {
                                         what: "close pane",
                                         message: error_reply_text(&lines),
                                     });
-                                    // tmux kept the pane: show it again (its window too, if the
-                                    // user closed the whole tab), from tmux's last layout.
-                                    if let Some(window) = self.window_of(tp)
-                                        && let Some(layout) = self
-                                            .client
-                                            .state()
-                                            .windows
-                                            .get(&window)
-                                            .and_then(|w| w.layout.clone())
+                                    self.rehydrate.insert(tp);
+                                    let active = self
+                                        .client
+                                        .state()
+                                        .active_window
+                                        .map_or(was_active, |a| a == window);
+                                    if let Some(sync) =
+                                        self.apply_window_layout(window, &layout, active, false)
                                     {
-                                        self.rehydrate.insert(tp);
-                                        let active =
-                                            self.client.state().active_window == Some(window);
-                                        if let Some(sync) =
-                                            self.apply_window_layout(window, &layout, active, false)
-                                        {
-                                            actions.push(sync);
-                                        }
+                                        actions.push(sync);
                                     }
                                 }
                             }
                             InflightKind::ListWindows => {
                                 let again = self.listing == Listing::InFlight { again: true };
                                 self.listing = Listing::Idle;
+                                if ok {
+                                    self.listing_errors = 0;
+                                } else if self.listing_errors < MAX_LISTING_RETRIES {
+                                    // Retried when a slot frees (at the end of this reply).
+                                    self.listing_errors += 1;
+                                    self.listing = Listing::Owed;
+                                }
                                 if again {
                                     self.request_listing();
                                 }
@@ -1829,25 +1868,82 @@ impl TmuxController {
         }
     }
 
-    fn reset_windows_for_session_switch(&mut self, end: SessionEnd) -> Vec<TmuxTeardownWindow> {
-        // Typed bytes still waiting belonged to the old session: say so (teardown clears the
-        // queue first, so detaching or closing stays silent).
-        for (pane, buf) in std::mem::take(&mut self.input_queue) {
-            self.note_input_dropped(pane, buf.len());
+    /// The one place that clears everything belonging to a tmux session (attach, session switch
+    /// and teardown all call it). Every field is named below, so a new one must be placed here.
+    /// Kept on purpose: `client` (reset only on teardown), `cmd_tx`/`cmd_rx` and
+    /// `channel_cap_override` (they belong to the gateway), `notices` (queued for `Root` to
+    /// show), and on a session switch the flow-control request in flight.
+    fn reset_session(&mut self, why: SessionReset, end: SessionEnd) -> Vec<TmuxTeardownWindow> {
+        // Typed bytes still waiting belonged to the old session: say so on a switch (attach and
+        // teardown stay silent).
+        if why == SessionReset::SessionSwitch {
+            for (pane, buf) in std::mem::take(&mut self.input_queue) {
+                self.note_input_dropped(pane, buf.len());
+            }
         }
-        for ch in self.channels.values() {
+        // Kills the user asked for that never reached tmux: those windows were not closed there.
+        let mut unsent: Vec<TmuxWindowId> = self
+            .user_killed
+            .iter()
+            .filter(|(_, k)| **k == UserKill::Owed)
+            .filter_map(|(&tp, _)| self.window_of(tp))
+            .collect();
+        unsent.sort();
+        unsent.dedup();
+        if !unsent.is_empty() {
+            self.notices.push(TmuxUiAction::UnsentCloses {
+                windows: unsent.len(),
+            });
+        }
+        let Self {
+            client,
+            cmd_tx: _,
+            cmd_rx: _,
+            current_session,
+            window_to_tab,
+            tab_to_window,
+            window_names,
+            window_panes,
+            orphaned_panes,
+            pane_to_local,
+            local_to_pane,
+            user_closed_windows,
+            user_killed,
+            rehydrate,
+            listing,
+            listing_errors,
+            window_layouts,
+            relisted_unplaced,
+            channels,
+            pre_layout,
+            inflight,
+            hydrated_panes,
+            hydrating_tails,
+            hydrating_pre_fallback,
+            paused_panes,
+            continue_sent,
+            retry_continue,
+            input_queue,
+            input_queued_bytes,
+            notices: _,
+            resize_failure_reported,
+            applying_inbound_layout,
+            last_sent_size,
+            pending_resizes,
+            channel_cap_override: _,
+        } = self;
+        for ch in channels.values() {
             ch.close_with(end.clone());
         }
-        let mut torn_down = Vec::with_capacity(self.window_to_tab.len());
-        for (window, tab_id) in self.window_to_tab.drain() {
-            let mut pane_ids: Vec<PaneId> = self
-                .window_panes
+        let mut torn_down = Vec::with_capacity(window_to_tab.len());
+        for (window, tab_id) in window_to_tab.drain() {
+            let mut pane_ids: Vec<PaneId> = window_panes
                 .remove(&window)
                 .unwrap_or_default()
                 .into_iter()
-                .filter_map(|tp| self.pane_to_local.get(&tp).copied())
+                .filter_map(|tp| pane_to_local.get(&tp).copied())
                 .collect();
-            if let Some(orphans) = self.orphaned_panes.remove(&window) {
+            if let Some(orphans) = orphaned_panes.remove(&window) {
                 pane_ids.extend(orphans);
             }
             torn_down.push(TmuxTeardownWindow {
@@ -1856,45 +1952,51 @@ impl TmuxController {
                 pane_ids,
             });
         }
-        self.tab_to_window.clear();
-        self.window_names.clear();
-        self.window_panes.clear();
-        self.orphaned_panes.clear();
-        self.pane_to_local.clear();
-        self.local_to_pane.clear();
-        self.user_closed_windows.clear();
-        self.user_killed.clear();
-        self.rehydrate.clear();
+        *current_session = None;
+        tab_to_window.clear();
+        window_names.clear();
+        window_panes.clear();
+        orphaned_panes.clear();
+        pane_to_local.clear();
+        local_to_pane.clear();
+        user_closed_windows.clear();
+        user_killed.clear();
+        rehydrate.clear();
         // Old in-flight commands are forgotten below; the caller asks for a fresh listing.
-        self.listing = Listing::Idle;
-        self.channels.clear();
-        self.pre_layout.clear();
-        self.inflight
-            .retain(|_, kind| matches!(kind, InflightKind::FlowControl));
-        self.hydrated_panes.clear();
-        self.hydrating_tails.clear();
-        self.hydrating_pre_fallback.clear();
-        self.paused_panes.clear();
-        self.continue_sent.clear();
-        self.retry_continue.clear();
-        self.input_queue.clear();
-        self.input_queued_bytes = 0;
-        self.applying_inbound_layout = false;
-        self.last_sent_size.clear();
-        self.pending_resizes.clear();
+        *listing = Listing::Idle;
+        *listing_errors = 0;
+        window_layouts.clear();
+        relisted_unplaced.clear();
+        channels.clear();
+        pre_layout.clear();
+        if why == SessionReset::SessionSwitch {
+            inflight.retain(|_, kind| matches!(kind, InflightKind::FlowControl));
+        } else {
+            inflight.clear();
+        }
+        hydrated_panes.clear();
+        hydrating_tails.clear();
+        hydrating_pre_fallback.clear();
+        paused_panes.clear();
+        continue_sent.clear();
+        retry_continue.clear();
+        input_queue.clear();
+        *input_queued_bytes = 0;
+        *resize_failure_reported = false;
+        *applying_inbound_layout = false;
+        last_sent_size.clear();
+        pending_resizes.clear();
+        if why == SessionReset::Teardown {
+            client.reset();
+        }
         torn_down
     }
 
     /// Close every virtual `PaneChannel` with `end` and clear all controller maps so zero zombie
-    /// panes or dangling `PaneId`s remain.
+    /// panes or dangling `PaneId`s remain. Owed kills that never reached tmux are reported as an
+    /// [`TmuxUiAction::UnsentCloses`] notice (take it with [`Self::take_notices`]).
     pub fn teardown(&mut self, end: SessionEnd) -> Vec<TmuxTeardownWindow> {
-        self.input_queue.clear();
-        self.input_queued_bytes = 0;
-        let torn_down = self.reset_windows_for_session_switch(end);
-        self.current_session = None;
-        self.inflight.clear();
-        self.client.reset();
-        torn_down
+        self.reset_session(SessionReset::Teardown, end)
     }
 
     fn apply_window_layout(
@@ -1906,17 +2008,23 @@ impl TmuxController {
     ) -> Option<TmuxUiAction> {
         let new_tmux_panes = parsed.pane_ids();
         let new_set: HashSet<TmuxPaneId> = new_tmux_panes.iter().copied().collect();
-        // A closed pane tmux no longer reports here is gone (or moved): an owed kill is moot and
-        // a done one needs no more guarding. A kill in flight waits for its reply.
+        self.window_layouts.insert(window, (parsed.clone(), active));
+        // A pane that left this window and is in no other window tmux reported is gone: a done
+        // kill needs no more guarding and an unplaced pane will not come back. An owed or sent
+        // kill waits for its own outcome (the user asked to kill that pane, wherever it moved).
         for tp in self.window_panes.get(&window).cloned().unwrap_or_default() {
-            if !new_set.contains(&tp)
-                && matches!(
-                    self.user_killed.get(&tp),
-                    Some(UserKill::Owed | UserKill::Done)
-                )
+            if new_set.contains(&tp)
+                || self
+                    .window_panes
+                    .iter()
+                    .any(|(w, l)| *w != window && l.contains(&tp))
             {
+                continue;
+            }
+            if self.user_killed.get(&tp) == Some(&UserKill::Done) {
                 self.user_killed.remove(&tp);
             }
+            self.rehydrate.remove(&tp);
         }
         if self.user_closed_windows.contains(&window) {
             if new_tmux_panes
@@ -2079,6 +2187,8 @@ impl TmuxController {
         let mut pane_ids = self.orphaned_panes.remove(&window).unwrap_or_default();
         pane_ids.reserve(tpanes.len());
         self.user_closed_windows.remove(&window);
+        self.window_layouts.remove(&window);
+        self.relisted_unplaced.remove(&window);
         for tp in tpanes {
             self.user_killed.remove(&tp);
             self.rehydrate.remove(&tp);
@@ -3541,5 +3651,417 @@ mod tests {
         assert!(!String::from_utf8_lossy(&out).contains("kill-pane"));
         assert_eq!(ctl.local_pane(old_p2), None);
         assert!(ctl.user_killed.is_empty());
+    }
+
+    // ---- Second review of item 13 ----
+
+    /// Attach through the attach listing only (no `%layout-change`), answering everything.
+    fn attach_by_listing(body: &str) -> (TmuxController, Vec<NewTmuxPane>) {
+        let mut ctl = TmuxController::new(None);
+        let _ = ctl.feed_wire_bytes(b"\x1bP1000p");
+        let _ = answer_one(&mut ctl); // refresh-client
+        let l = lay(body);
+        let actions =
+            ctl.feed_wire_bytes(format!("%begin 2 2 1\n@1 1 {l} one\n%end 2 2 1\n").as_bytes());
+        let panes = actions
+            .into_iter()
+            .find_map(|a| match a {
+                TmuxUiAction::WindowSynced { added_panes, .. } => Some(added_panes),
+                _ => None,
+            })
+            .expect("listed window synced");
+        while ctl.client.pending_command_count() > 0 {
+            let _ = answer_one(&mut ctl); // capture-pane
+        }
+        assert!(
+            ctl.client
+                .state()
+                .windows
+                .get(&TmuxWindowId(1))
+                .and_then(|w| w.layout.as_ref())
+                .is_none(),
+            "the core client has no layout for a window known only from a listing"
+        );
+        (ctl, panes)
+    }
+
+    /// Finding 1: a refused kill shows the tab (and a pane) again for a window tmux only listed.
+    #[test]
+    fn refused_kill_shows_again_a_window_known_only_from_the_listing() {
+        let (mut ctl, _) = attach_by_listing("80x24,0,0,1");
+        let tab = ctl.all_virtual_tab_ids()[0];
+        let _ = ctl.close_tab_by_user(tab);
+        let actions = ctl.feed_wire_bytes(b"%begin 1 1 1\nno\n%error 1 1 1\n");
+        assert!(wire_of(&actions).contains("capture-pane -p -e -C -t %1"));
+        let got = synced(actions);
+        assert_eq!(got.len(), 1, "the closed tab shows again");
+        assert_eq!(got[0].0, TmuxWindowId(1));
+        assert!(ctl.user_closed_windows.is_empty() && ctl.user_killed.is_empty());
+
+        let (mut ctl, panes) = attach_by_listing("160x24,0,0{80x24,0,0,1,79x24,81,0,2}");
+        let tab = ctl.all_virtual_tab_ids()[0];
+        let _ = ctl.close_pane_by_user(panes[0].pane_id);
+        let got = synced(ctl.feed_wire_bytes(b"%begin 1 1 1\nno\n%error 1 1 1\n"));
+        assert_eq!(got.len(), 1, "the closed pane shows again");
+        assert_eq!(got[0].1, tab);
+        assert_eq!(got[0].3.len(), 1);
+    }
+
+    /// Finding 2: a window `Root` could not place asks for one listing, and no more until it is
+    /// placed (a layout that keeps failing cannot loop listings).
+    #[test]
+    fn forgetting_an_unplaced_window_lists_once_until_it_is_placed() {
+        let (mut ctl, _) = attach_one_pane();
+        let tab = ctl.all_virtual_tab_ids()[0];
+        let out = String::from_utf8_lossy(&ctl.forget_tab(tab)).into_owned();
+        assert_eq!(out.matches("list-windows").count(), 1, "{out:?}");
+        let l = lay("80x24,0,0,1");
+        let reply = format!("%begin 1 1 1\n@1 1 {l} one\n%end 1 1 1\n");
+        let got = synced(ctl.feed_wire_bytes(reply.as_bytes()));
+        assert_eq!(got.len(), 1);
+        // `Root` fails to place it again: no second listing.
+        let out = String::from_utf8_lossy(&ctl.forget_tab(got[0].1)).into_owned();
+        assert!(!out.contains("list-windows"), "{out:?}");
+        // Once placed, a later failure may list again.
+        let got = synced(ctl.feed_wire_bytes(format!("%layout-change @1 {l} {l} *\n").as_bytes()));
+        ctl.window_placed(TmuxWindowId(1));
+        let out = String::from_utf8_lossy(&ctl.forget_tab(got[0].1)).into_owned();
+        assert!(out.contains("list-windows"), "{out:?}");
+    }
+
+    /// Finding 3: kills still owed when the session ends are reported, once, with a count.
+    #[test]
+    fn owed_kills_dropped_by_teardown_or_session_switch_are_reported() {
+        for path in ["teardown", "switch", "disconnect"] {
+            let (mut ctl, _) = attach_one_pane();
+            let _ = ctl.feed_wire_bytes(b"%session-changed $1 one\n");
+            let tab = ctl.all_virtual_tab_ids()[0];
+            fill_queue(&mut ctl);
+            let _ = ctl.close_tab_by_user(tab);
+            let mut notices = match path {
+                "teardown" => {
+                    let _ = ctl.teardown(SessionEnd::Exited(0));
+                    ctl.take_notices()
+                }
+                "disconnect" => {
+                    let _ = ctl.on_gateway_disconnected(&SessionEnd::Lost("gone".into()));
+                    ctl.take_notices()
+                }
+                _ => ctl.feed_wire_bytes(b"%session-changed $2 two\n"),
+            };
+            notices.retain(|a| matches!(a, TmuxUiAction::UnsentCloses { .. }));
+            assert_eq!(notices.len(), 1, "{path}");
+            assert!(
+                matches!(notices[0], TmuxUiAction::UnsentCloses { windows: 1 }),
+                "{path}"
+            );
+        }
+        // Nothing owed: nothing said.
+        let (mut ctl, _) = attach_one_pane();
+        let _ = ctl.teardown(SessionEnd::Exited(0));
+        assert!(ctl.take_notices().is_empty());
+    }
+
+    /// Finding 4: a pane closed here (kill owed) that another client moves stays hidden and is
+    /// still killed, whichever window's report comes first.
+    #[test]
+    fn owed_kill_of_a_moved_pane_still_goes_out_in_either_report_order() {
+        let l12 = lay("160x24,0,0{80x24,0,0,1,79x24,81,0,2}");
+        let l1 = lay("80x24,0,0,1");
+        let l3 = lay("80x24,0,0,3");
+        let l32 = lay("160x24,0,0{80x24,0,0,3,79x24,81,0,2}");
+        for new_window_first in [true, false] {
+            let mut ctl = TmuxController::new(None);
+            let init = format!(
+                "\x1bP1000p%layout-change @1 {l12} {l12} *\n%layout-change @2 {l3} {l3} -\n"
+            );
+            let _ = ctl.feed_wire_bytes(init.as_bytes());
+            while ctl.client.pending_command_count() > 0 {
+                let _ = answer_one(&mut ctl);
+            }
+            let p2 = ctl.pane_to_local[&TmuxPaneId(2)];
+            fill_queue(&mut ctl);
+            let _ = ctl.close_pane_by_user(p2);
+            let old = format!("%layout-change @1 {l1} {l1} *\n");
+            let new = format!("%layout-change @2 {l32} {l32} -\n");
+            let order = if new_window_first {
+                [new, old]
+            } else {
+                [old, new]
+            };
+            for report in order {
+                for (window, _, leaves, added) in synced(ctl.feed_wire_bytes(report.as_bytes())) {
+                    assert!(added.is_empty(), "{window}: %2 must stay hidden");
+                    assert!(leaves.len() == 1, "{window}: {leaves:?}");
+                }
+            }
+            assert_eq!(
+                ctl.user_killed.get(&TmuxPaneId(2)),
+                Some(&UserKill::Owed),
+                "new_window_first={new_window_first}"
+            );
+            let wire = wire_of(&answer_one(&mut ctl));
+            assert!(wire.contains("kill-pane -t %2"), "{wire:?}");
+        }
+    }
+
+    /// Finding 5: tmux answers the kill with `%error` because the pane died at the same moment:
+    /// nothing failed for the user, and there is nothing to show again.
+    #[test]
+    fn kill_error_for_a_pane_that_died_meanwhile_is_silent() {
+        let mut ctl = TmuxController::new(None);
+        let l12 = lay("160x24,0,0{80x24,0,0,1,79x24,81,0,2}");
+        let l2 = lay("80x24,0,0,2");
+        let _ =
+            ctl.feed_wire_bytes(format!("\x1bP1000p%layout-change @1 {l12} {l12} *\n").as_bytes());
+        while ctl.client.pending_command_count() > 0 {
+            let _ = answer_one(&mut ctl);
+        }
+        let p1 = ctl.pane_to_local[&TmuxPaneId(1)];
+        let _ = ctl.close_pane_by_user(p1);
+        let _ = ctl.feed_wire_bytes(format!("%layout-change @1 {l2} {l2} *\n").as_bytes());
+        let actions = ctl.feed_wire_bytes(b"%begin 1 1 1\ncan't find pane: %1\n%error 1 1 1\n");
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, TmuxUiAction::CommandFailed { .. })),
+            "no false warning"
+        );
+        assert!(synced(actions).is_empty());
+        assert!(ctl.user_killed.is_empty());
+    }
+
+    /// Finding 7: a failed listing is retried, a bounded number of times.
+    #[test]
+    fn failed_listing_is_retried_a_bounded_number_of_times() {
+        let (mut ctl, _) = attach_one_pane();
+        let wire = wire_of(&ctl.feed_wire_bytes(b"%window-add @2\n"));
+        assert!(wire.contains("list-windows"));
+        let mut retries = 0;
+        for _ in 0..10 {
+            let wire = wire_of(&ctl.feed_wire_bytes(b"%begin 1 1 1\nbusy\n%error 1 1 1\n"));
+            if !wire.contains("list-windows") {
+                break;
+            }
+            retries += 1;
+        }
+        assert_eq!(retries, usize::from(MAX_LISTING_RETRIES));
+        assert_eq!(ctl.listing, Listing::Idle);
+        // A later good listing resets the count.
+        let _ = ctl.feed_wire_bytes(b"%window-add @3\n");
+        let _ = answer_one(&mut ctl);
+        assert_eq!(ctl.listing_errors, 0);
+    }
+
+    /// Finding 8: an unplaced pane that dies leaves no `rehydrate` entry behind.
+    #[test]
+    fn unplaced_pane_that_dies_leaves_no_rehydrate_entry() {
+        let mut ctl = TmuxController::new(None);
+        let l12 = lay("160x24,0,0{80x24,0,0,1,79x24,81,0,2}");
+        let l2 = lay("80x24,0,0,2");
+        let _ =
+            ctl.feed_wire_bytes(format!("\x1bP1000p%layout-change @1 {l12} {l12} *\n").as_bytes());
+        let tab = ctl.all_virtual_tab_ids()[0];
+        let _ = ctl.forget_tab(tab);
+        assert!(ctl.rehydrate.contains(&TmuxPaneId(1)));
+        let _ = ctl.feed_wire_bytes(format!("%layout-change @1 {l2} {l2} *\n").as_bytes());
+        assert!(!ctl.rehydrate.contains(&TmuxPaneId(1)), "%1 died");
+    }
+
+    /// Every field of the controller that belongs to a session, by name, with its size. The
+    /// destructuring names every field, so a new one must be placed here too.
+    fn session_state(ctl: &TmuxController) -> Vec<(&'static str, String)> {
+        let TmuxController {
+            client: _,
+            cmd_tx: _,
+            cmd_rx: _,
+            current_session,
+            window_to_tab,
+            tab_to_window,
+            window_names,
+            window_panes,
+            orphaned_panes,
+            pane_to_local,
+            local_to_pane,
+            user_closed_windows,
+            user_killed,
+            rehydrate,
+            listing,
+            listing_errors,
+            window_layouts,
+            relisted_unplaced,
+            channels,
+            pre_layout,
+            inflight,
+            hydrated_panes,
+            hydrating_tails,
+            hydrating_pre_fallback,
+            paused_panes,
+            continue_sent,
+            retry_continue,
+            input_queue,
+            input_queued_bytes,
+            notices: _,
+            resize_failure_reported,
+            applying_inbound_layout,
+            last_sent_size,
+            pending_resizes,
+            channel_cap_override: _,
+        } = ctl;
+        let mut kinds: Vec<String> = inflight.values().map(|k| format!("{k:?}")).collect();
+        kinds.sort();
+        vec![
+            ("current_session", format!("{current_session:?}")),
+            ("window_to_tab", window_to_tab.len().to_string()),
+            ("tab_to_window", tab_to_window.len().to_string()),
+            ("window_names", window_names.len().to_string()),
+            ("window_panes", window_panes.len().to_string()),
+            ("orphaned_panes", orphaned_panes.len().to_string()),
+            ("pane_to_local", pane_to_local.len().to_string()),
+            ("local_to_pane", local_to_pane.len().to_string()),
+            ("user_closed_windows", user_closed_windows.len().to_string()),
+            ("user_killed", user_killed.len().to_string()),
+            ("rehydrate", rehydrate.len().to_string()),
+            ("listing", format!("{listing:?}")),
+            ("listing_errors", listing_errors.to_string()),
+            ("window_layouts", window_layouts.len().to_string()),
+            ("relisted_unplaced", relisted_unplaced.len().to_string()),
+            ("channels", channels.len().to_string()),
+            ("pre_layout", pre_layout.pane_count().to_string()),
+            ("inflight", kinds.join(",")),
+            ("hydrated_panes", hydrated_panes.len().to_string()),
+            ("hydrating_tails", hydrating_tails.len().to_string()),
+            (
+                "hydrating_pre_fallback",
+                hydrating_pre_fallback.len().to_string(),
+            ),
+            ("paused_panes", paused_panes.len().to_string()),
+            ("continue_sent", continue_sent.len().to_string()),
+            ("retry_continue", retry_continue.len().to_string()),
+            ("input_queue", input_queue.len().to_string()),
+            ("input_queued_bytes", input_queued_bytes.to_string()),
+            (
+                "resize_failure_reported",
+                resize_failure_reported.to_string(),
+            ),
+            (
+                "applying_inbound_layout",
+                applying_inbound_layout.to_string(),
+            ),
+            ("last_sent_size", last_sent_size.len().to_string()),
+            ("pending_resizes", pending_resizes.len().to_string()),
+        ]
+    }
+
+    /// Put something in every session field (names every field, like [`session_state`]).
+    fn dirty(ctl: &mut TmuxController) {
+        let w = TmuxWindowId(9);
+        let tp = TmuxPaneId(9);
+        let local = PaneId::alloc();
+        let l = nekoterm_core::tmux_cc::parse_layout(&lay("80x24,0,0,9")).expect("layout");
+        let ch = PaneChannel::new(tp, ctl.cmd_tx.clone());
+        let TmuxController {
+            client: _,
+            cmd_tx: _,
+            cmd_rx: _,
+            current_session,
+            window_to_tab,
+            tab_to_window,
+            window_names,
+            window_panes,
+            orphaned_panes,
+            pane_to_local,
+            local_to_pane,
+            user_closed_windows,
+            user_killed,
+            rehydrate,
+            listing,
+            listing_errors,
+            window_layouts,
+            relisted_unplaced,
+            channels,
+            pre_layout,
+            inflight,
+            hydrated_panes,
+            hydrating_tails,
+            hydrating_pre_fallback,
+            paused_panes,
+            continue_sent,
+            retry_continue,
+            input_queue,
+            input_queued_bytes,
+            notices: _,
+            resize_failure_reported,
+            applying_inbound_layout,
+            last_sent_size,
+            pending_resizes,
+            channel_cap_override: _,
+        } = ctl;
+        *current_session = Some(TmuxSessionId(9));
+        window_to_tab.insert(w, 9);
+        tab_to_window.insert(9, w);
+        window_names.insert(w, "x".into());
+        window_panes.insert(w, vec![tp]);
+        orphaned_panes.insert(w, vec![PaneId::alloc()]);
+        pane_to_local.insert(tp, local);
+        local_to_pane.insert(local, (w, tp));
+        user_closed_windows.insert(TmuxWindowId(8));
+        user_killed.insert(TmuxPaneId(8), UserKill::Owed);
+        rehydrate.insert(TmuxPaneId(7));
+        *listing = Listing::Owed;
+        *listing_errors = 2;
+        window_layouts.insert(w, (l, true));
+        relisted_unplaced.insert(w);
+        channels.insert(tp, ch);
+        pre_layout.push(TmuxPaneId(6), b"x");
+        inflight.insert(CommandId(9999), InflightKind::Resize);
+        hydrated_panes.insert(tp);
+        hydrating_tails.insert(tp, VecDeque::new());
+        hydrating_pre_fallback.insert(tp, Bytes::from_static(b"x"));
+        paused_panes.insert(tp);
+        continue_sent.insert(tp);
+        retry_continue.insert(tp);
+        input_queue.push_back((tp, b"x".to_vec()));
+        *input_queued_bytes = 1;
+        *resize_failure_reported = true;
+        *applying_inbound_layout = true;
+        last_sent_size.insert(w, (1, 1));
+        pending_resizes.insert(
+            w,
+            PendingResize {
+                cols: 1,
+                rows: 1,
+                due_at: Instant::now(),
+            },
+        );
+    }
+
+    /// Finding 6: attach, session switch and teardown each clear every session field: after each,
+    /// a dirtied controller is in the same state as a clean one that took the same path.
+    #[test]
+    fn every_session_reset_path_clears_all_session_state() {
+        // Teardown.
+        let (mut ctl, _) = attach_one_pane();
+        dirty(&mut ctl);
+        let _ = ctl.teardown(SessionEnd::Exited(0));
+        let mut fresh = TmuxController::new(None);
+        let _ = fresh.teardown(SessionEnd::Exited(0));
+        assert_eq!(session_state(&ctl), session_state(&fresh), "teardown");
+
+        // Attach (after a teardown the client is idle again).
+        dirty(&mut ctl);
+        let _ = ctl.feed_wire_bytes(b"\x1bP1000p");
+        let mut fresh = TmuxController::new(None);
+        let _ = fresh.feed_wire_bytes(b"\x1bP1000p");
+        assert_eq!(session_state(&ctl), session_state(&fresh), "attach");
+
+        // Session switch.
+        let _ = ctl.feed_wire_bytes(b"%session-changed $1 one\n");
+        let _ = fresh.feed_wire_bytes(b"%session-changed $1 one\n");
+        dirty(&mut ctl);
+        ctl.current_session = Some(TmuxSessionId(1));
+        let _ = ctl.feed_wire_bytes(b"%session-changed $2 two\n");
+        let _ = fresh.feed_wire_bytes(b"%session-changed $2 two\n");
+        assert_eq!(session_state(&ctl), session_state(&fresh), "session switch");
     }
 }
