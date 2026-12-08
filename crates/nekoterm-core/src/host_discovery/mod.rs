@@ -437,10 +437,10 @@ pub(crate) fn classify_cmd_result(
     }
 }
 
-/// Run a discovery subprocess directly without a shell, enforcing `timeout`,
-/// a 2 MiB stdout cap, a 4 KiB stderr cap, and no blocking `.join()` on timeout.
-pub(crate) fn run_bounded_cmd(program: &str, args: &[&str], timeout: Duration) -> RunOutcome {
-    let mut cmd = Command::new(program);
+/// The `Command` for one discovery probe: no shell, no stdin, piped stdout and stderr, no console
+/// window on Windows, and no NekoTerm secrets in its environment.
+fn discovery_command(program: &str, args: &[&str]) -> Command {
+    let mut cmd = crate::platform::child_command(program);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -452,6 +452,13 @@ pub(crate) fn run_bounded_cmd(program: &str, args: &[&str], timeout: Duration) -
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    cmd
+}
+
+/// Run a discovery subprocess directly without a shell, enforcing `timeout`,
+/// a 2 MiB stdout cap, a 4 KiB stderr cap, and no blocking `.join()` on timeout.
+pub(crate) fn run_bounded_cmd(program: &str, args: &[&str], timeout: Duration) -> RunOutcome {
+    let mut cmd = discovery_command(program, args);
 
     let mut child = {
         let _guard = crate::platform::spawn_lock();
@@ -627,6 +634,16 @@ pub fn discover_all(config: &DiscoveryConfig) -> DiscoverySnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_probes_do_not_inherit_the_ai_api_key() {
+        let cmd = discovery_command("aws", &["ec2", "describe-instances"]);
+        assert!(
+            cmd.get_envs()
+                .any(|(k, v)| k == crate::spec::AI_API_KEY_ENV && v.is_none()),
+            "a discovery probe must not inherit the AI API key"
+        );
+    }
 
     #[test]
     fn sanitize_text_strips_ansi_bidi_zero_width_and_control_chars() {

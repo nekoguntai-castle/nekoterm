@@ -91,6 +91,19 @@ pub(crate) fn spawn_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The one way to start a child process. The returned `Command` has every NekoTerm secret
+/// variable ([`crate::spec::APP_SECRET_ENV_VARS`]) removed from its environment, so a helper, a
+/// probe, an updater or an editor never inherits the AI API key. For a tokio child convert it
+/// with `tokio::process::Command::from`. A source scan test fails on any other `Command::new(`
+/// in non-test code unless it is listed there with a reason.
+pub fn child_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    for name in crate::spec::APP_SECRET_ENV_VARS {
+        cmd.env_remove(name);
+    }
+    cmd
+}
+
 /// `~/.ssh`.
 pub fn ssh_dir() -> Option<PathBuf> {
     home_dir().map(|h| h.join(".ssh"))
