@@ -1118,7 +1118,6 @@ fn pump_main_bounds(cx: &mut App) {
 struct PanelGlobal {
     hub: crate::left_panel::PanelHub,
     commit_seq: Arc<std::sync::Mutex<u64>>,
-    next_seq: u64,
 }
 
 impl Global for PanelGlobal {}
@@ -1155,7 +1154,8 @@ pub(crate) fn panel_on_read(
 /// A terminal window changed its copy of the panel from `before` to `after`, and asks for the
 /// sides' widths in `widths` to be saved with it: the change is applied to the app's value part
 /// by part (never the window's whole copy), which is saved; every other window follows it
-/// (deferred: this runs inside a window's update). Before the first read the change waits.
+/// (deferred: this runs inside a window's update). Refused before the first read (a window does
+/// not send one then: `Root::panel_or_later`).
 pub(crate) fn panel_change(
     before: crate::left_panel::AppPanel,
     after: crate::left_panel::AppPanel,
@@ -1220,27 +1220,43 @@ pub(crate) fn reload_after_write(cx: &mut App) -> u64 {
     current_read_gen(cx) + 1
 }
 
-/// Write the panel `value` with `widths` in one settings update, if no newer write was committed
-/// (`seq`): every panel key (the views in windows left out of the sides, as their own list
-/// says), the memory, the retired keys' removal and the widths.
+/// The panel the settings `st` hold (the views in windows: `floats`), read as the hub reads it
+/// over `disk` (a memory that is not there or does not read is derived as at a load).
+fn held_panel(
+    st: &nekoterm_store::settings::AppSettings,
+    disk: crate::left_panel::AppPanel,
+    floats: crate::left_panel::Floats,
+) -> crate::left_panel::AppPanel {
+    use crate::left_panel::{Docking, PanelMemory, keys};
+    let s = |k: &str| st.extra.get(k).and_then(|v| v.as_str()).map(str::to_string);
+    let f = |k: &str| st.extra.get(k).and_then(|v| v.as_f64());
+    let stored = Docking::from_settings_using(s, f, |_| floats);
+    let memory = s(keys::MEMORY)
+        .as_deref()
+        .and_then(|w| PanelMemory::parse(w, stored.sides));
+    disk.read(stored, memory)
+}
+
+/// Do panel write `w` in one settings update, if no newer write was committed (`commit_seq`):
+/// what the settings hold is read in the update and only the parts `w` changes are applied to
+/// it ([`crate::left_panel::PanelWrite::onto`]: a part an import changed meanwhile stays). Then
+/// every panel key (the views in windows left out of the sides, as their own list says), the
+/// memory, the retired keys' removal and the widths are written.
 fn write_panel(
     svc: &Services,
     commit_seq: &std::sync::Mutex<u64>,
-    seq: u64,
-    value: crate::left_panel::AppPanel,
-    widths: [Option<f32>; 2],
+    w: crate::left_panel::PanelWrite,
     floats: crate::left_panel::Floats,
 ) -> Result<(), String> {
     use crate::left_panel::keys;
-    let mut kept = value.layout;
-    kept.floats = floats;
-    let values = kept.to_settings();
-    let memory = value.memory.to_setting(floats.strip(value.layout.sides));
     let width_keys = [app::ui_keys::SIDEBAR_WIDTH, keys::RIGHT_WIDTH];
-    crate::main_bounds::commit_if_newer(commit_seq, seq, || {
+    crate::main_bounds::commit_if_newer(commit_seq, w.seq, || {
         svc.store()
             .update_settings(|st| {
-                for (k, v) in values {
+                let next = w.onto(held_panel(st, w.disk, floats));
+                let mut kept = next.layout;
+                kept.floats = floats;
+                for (k, v) in kept.to_settings() {
                     match v {
                         Some(v) => {
                             st.extra.insert(k.to_string(), v);
@@ -1250,12 +1266,12 @@ fn write_panel(
                         }
                     }
                 }
-                st.extra
-                    .insert(keys::MEMORY.to_string(), memory.clone().into());
+                let memory = next.memory.to_setting(floats.strip(next.layout.sides));
+                st.extra.insert(keys::MEMORY.to_string(), memory.into());
                 for k in crate::left_panel::keys_retired() {
                     st.extra.remove(k);
                 }
-                for (k, w) in width_keys.into_iter().zip(widths) {
+                for (k, w) in width_keys.into_iter().zip(w.widths) {
                     if let Some(w) = w {
                         st.extra.insert(k.to_string(), serde_json::json!(w));
                     }
@@ -1267,24 +1283,26 @@ fn write_panel(
     .map_err(|e| app::describe_store_error(&e))
 }
 
-/// The panel's one writer: one write at a time, of the latest value. A write that fails is
-/// tried again after 2 s; after `PANEL_WRITE_TRIES` in a row the user is told once and it is
-/// tried every 30 s (and at every settings read, and at quit), the change kept meanwhile.
+/// The panel's one writer: one write at a time, of the latest value. A write that fails asks for
+/// one retry ([`crate::left_panel::PanelWriteDone::retry_in`]: 2 s, then 30 s once the user was
+/// told, at `PANEL_WRITE_TRIES` failures in a row); changes made until it is due wait with the
+/// rest and start no write. Nothing starts once the app quits (`flush_panel_now` writes then).
 fn pump_panel(cx: &mut App) {
+    if is_quitting(cx) {
+        return;
+    }
     let Some(svc) = app::services(cx) else {
         return;
     };
-    let Some((value, widths, seq, commit_seq)) = with_panel(cx, |g| {
-        let (v, w) = g.hub.start_write()?;
-        g.next_seq += 1;
-        Some((v, w, g.next_seq, g.commit_seq.clone()))
-    }) else {
+    let Some((w, commit_seq)) =
+        with_panel(cx, |g| Some((g.hub.start_write()?, g.commit_seq.clone())))
+    else {
         return;
     };
     let floats = crate::view_window::floats(cx);
     let write = cx
         .background_executor()
-        .spawn(async move { write_panel(&svc, &commit_seq, seq, value, widths, floats) });
+        .spawn(async move { write_panel(&svc, &commit_seq, w, floats) });
     cx.spawn(async move |cx| {
         let res = write.await;
         let _ = cx.update(|cx| {
@@ -1293,55 +1311,55 @@ fn pump_panel(cx: &mut App) {
             } else {
                 0
             };
-            let failures = with_panel(cx, |g| g.hub.write_done(res.is_ok(), fresh, widths));
-            let Err(why) = res else {
-                pump_panel(cx);
-                return;
-            };
-            eprintln!("nekoterm: could not save the panel layout: {why}");
-            if failures == crate::left_panel::PANEL_WRITE_TRIES {
-                toast_active(
-                    ToastLevel::Warning,
-                    format!(
-                        "The panel layout could not be saved: {why} It is tried again, and kept until it is saved."
-                    ),
-                    cx,
-                );
+            let done = with_panel(cx, |g| g.hub.write_done(&w, res.is_ok(), fresh));
+            if let Err(why) = &res {
+                eprintln!("nekoterm: could not save the panel layout: {why}");
+                if done.tell {
+                    toast_active(
+                        ToastLevel::Warning,
+                        format!(
+                            "The panel layout could not be saved: {why} It is tried again, and kept until it is saved."
+                        ),
+                        cx,
+                    );
+                }
             }
-            let wait = if failures < crate::left_panel::PANEL_WRITE_TRIES {
-                2
+            if let Some(wait) = done.retry_in {
+                cx.spawn(async move |cx| {
+                    cx.background_executor().timer(wait).await;
+                    let _ = cx.update(|cx| {
+                        with_panel(cx, |g| g.hub.retry_due());
+                        pump_panel(cx);
+                    });
+                })
+                .detach();
             } else {
-                30
-            };
-            cx.spawn(async move |cx| {
-                cx.background_executor()
-                    .timer(Duration::from_secs(wait))
-                    .await;
-                let _ = cx.update(pump_panel);
-            })
-            .detach();
+                pump_panel(cx);
+            }
         });
     })
     .detach();
 }
 
 /// At quit: write the panel value now if anything waits or is in flight (numbered after every
-/// write started, so an older one still in flight cannot land over it).
+/// write started, so an older one still in flight cannot land over it). This write runs on the
+/// UI thread, the one exception to "nothing blocks the UI thread on SQLite" with the main
+/// window's bounds (`save_all_main_bounds_now`): the app is quitting and must not exit first.
 fn flush_panel_now(cx: &mut App) {
     let Some(svc) = app::services(cx) else {
         return;
     };
-    let Some((value, widths, seq, commit_seq)) = with_panel(cx, |g| {
-        let (v, w) = g.hub.take_for_quit()?;
-        g.next_seq += 1;
-        Some((v, w, g.next_seq, g.commit_seq.clone()))
-    }) else {
+    let Some((w, commit_seq)) =
+        with_panel(cx, |g| Some((g.hub.take_for_quit()?, g.commit_seq.clone())))
+    else {
         return;
     };
     let floats = crate::view_window::floats(cx);
-    if let Err(why) = write_panel(&svc, &commit_seq, seq, value, widths, floats) {
+    let ok = write_panel(&svc, &commit_seq, w, floats);
+    if let Err(why) = &ok {
         eprintln!("nekoterm: could not save the panel layout at quit: {why}");
     }
+    with_panel(cx, |g| g.hub.write_done(&w, ok.is_ok(), 0));
 }
 
 /// Deliver a single-instance / deep-link handoff: opens a new window when `req.new_window` is set,
@@ -4600,6 +4618,64 @@ pub fn clear_finished_in_other_windows(excluding: WindowId, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Second review of item 14, finding 2: a panel write applies only its own change to what
+    /// the store holds. An import changed the right side after the hub's last read; the write of
+    /// a divider keeps it (it used to write the hub's whole value over it).
+    #[test]
+    fn a_panel_write_keeps_what_an_import_changed_meanwhile() {
+        use crate::left_panel::{AppPanel, Docking, Floats, PanelMode, PanelWrite, Sides, View};
+        let store = nekoterm_store::Store::open_in_memory().expect("store");
+        let svc = Services::new(store.clone());
+        let disk = AppPanel::new(
+            Docking {
+                sides: Sides {
+                    left: Some(PanelMode::BOOKMARKS),
+                    right: None,
+                    bottom: None,
+                },
+                ..Docking::default()
+            },
+            Default::default(),
+        );
+        let put = |d: Docking| {
+            store
+                .update_settings(|st| {
+                    for (k, v) in d.to_settings() {
+                        match v {
+                            Some(v) => {
+                                st.extra.insert(k.to_string(), v);
+                            }
+                            None => {
+                                st.extra.remove(k);
+                            }
+                        }
+                    }
+                })
+                .expect("stored");
+        };
+        // The import: the right side shows History.
+        let mut imported = disk.layout;
+        imported.sides.right = Some(PanelMode::alone(View::Transfers));
+        put(imported);
+        let mut value = disk;
+        value.layout.split = 0.42;
+        let w = PanelWrite {
+            seq: 1,
+            value,
+            disk,
+            widths: [None, None],
+        };
+        let commit = std::sync::Mutex::new(0);
+        write_panel(&svc, &commit, w, Floats::NONE).expect("written");
+        let st = store.settings().expect("settings");
+        let back = held_panel(&st, disk, Floats::NONE);
+        assert_eq!(back.layout.sides, imported.sides, "the import stays");
+        assert!(
+            (back.layout.split - 0.42).abs() < 1e-6,
+            "the write's change"
+        );
+    }
 
     #[test]
     fn registry_tracks_order_numbers_active_fallback_and_other_windows() {

@@ -85,8 +85,16 @@ impl FolderOpen {
         });
     }
 
-    /// The changes to write now, marked as in write `batch` (empty: nothing waits).
+    /// The changes to write now, marked as in write `batch` (empty: nothing waits, or a write is
+    /// in flight: one at a time, the changes made meanwhile wait for it to land).
     pub fn take_batch(&mut self, batch: u64) -> Vec<(String, bool)> {
+        if self
+            .ops
+            .iter()
+            .any(|o| matches!(o.state, OpState::Writing(_)))
+        {
+            return Vec::new();
+        }
         self.ops
             .iter_mut()
             .filter(|o| o.state == OpState::Waiting)
@@ -97,25 +105,71 @@ impl FolderOpen {
             .collect()
     }
 
+    /// At quit: every change not on disk yet, the ones in a write in flight included (the quit
+    /// may end the app before that write commits), marked as in write `batch` (numbered after
+    /// every other: the writer keeps an older write from landing over it). A change replaced by a
+    /// later one of the same folder is not sent.
+    pub fn take_for_quit(&mut self, batch: u64) -> Vec<(String, bool)> {
+        let mut out = Vec::new();
+        for i in 0..self.ops.len() {
+            if matches!(self.ops[i].state, OpState::Landed(_)) {
+                continue;
+            }
+            let key = &self.ops[i].key;
+            let replaced = self.ops[i + 1..]
+                .iter()
+                .any(|o| &o.key == key && !matches!(o.state, OpState::Landed(_)));
+            self.ops[i].state = OpState::Writing(batch);
+            if !replaced {
+                out.push((self.ops[i].key.clone(), self.ops[i].open));
+            }
+        }
+        out
+    }
+
     /// Write `batch` landed (`ok`; `fresh_from`: the generation of the reload asked for after
-    /// it), or failed: its changes then wait and are sent again. Returns the writes failed in a
-    /// row.
+    /// it), or failed: its changes then wait and are sent again, except one a later change of
+    /// the same folder replaced (dropped: it is never sent over the newer one). A batch that is
+    /// no longer in flight (an older one, after the quit's) changes nothing. Returns the writes
+    /// failed in a row.
     pub fn landed(&mut self, batch: u64, ok: bool, fresh_from: u64) -> u8 {
+        if !self.ops.iter().any(|o| o.state == OpState::Writing(batch)) {
+            return self.failures;
+        }
         self.failures = if ok {
             0
         } else {
             self.failures.saturating_add(1)
         };
-        for o in &mut self.ops {
-            if o.state == OpState::Writing(batch) {
-                o.state = if ok {
-                    OpState::Landed(fresh_from)
-                } else {
-                    OpState::Waiting
-                };
+        if ok {
+            for o in &mut self.ops {
+                if o.state == OpState::Writing(batch) {
+                    o.state = OpState::Landed(fresh_from);
+                }
             }
+            return self.failures;
+        }
+        let mut i = 0;
+        while i < self.ops.len() {
+            if self.ops[i].state == OpState::Writing(batch) {
+                let key = self.ops[i].key.clone();
+                if self.ops[i + 1..]
+                    .iter()
+                    .any(|o| o.key == key && o.state == OpState::Waiting)
+                {
+                    self.ops.remove(i);
+                    continue;
+                }
+                self.ops[i].state = OpState::Waiting;
+            }
+            i += 1;
         }
         self.failures
+    }
+
+    /// Changes wait to be written.
+    pub fn waiting(&self) -> bool {
+        self.ops.iter().any(|o| o.state == OpState::Waiting)
     }
 
     /// After a failed write: when to send the waiting changes again (2 s, then every 30 s once
@@ -259,24 +313,70 @@ mod tests {
         assert_eq!(a.retry_delay(), None);
     }
 
+    /// Second review, finding 4: one write at a time; a change made meanwhile waits, and a
+    /// failed write's change that a later one of the same folder replaced is dropped, never
+    /// sent again over it.
+    #[test]
+    fn one_write_at_a_time_and_a_replaced_change_is_never_resent() {
+        let mut a = FolderOpen::default();
+        a.on_read(None, None);
+        a.set("x", true);
+        assert_eq!(a.take_batch(1), vec![("x".to_string(), true)]);
+        a.set("x", false);
+        assert!(
+            a.take_batch(2).is_empty(),
+            "the first write is still in flight"
+        );
+        a.landed(1, false, 0);
+        assert_eq!(a.take_batch(3), vec![("x".to_string(), false)]);
+        a.landed(3, true, 4);
+        assert!(a.take_batch(4).is_empty(), "nothing waits");
+        assert_eq!(a.shown(), set(&[]));
+    }
+
     /// A failed write keeps its changes; they go with the next save. A later change of the same
-    /// folder replaces the one waiting, never one already in a write.
+    /// folder replaces the one waiting, and a failed one it supersedes.
     #[test]
     fn failed_writes_wait_and_one_change_per_folder_waits() {
         let mut a = FolderOpen::default();
         a.set("x", true);
         a.set("x", false);
-        assert_eq!(a.take_batch(1), vec![("x".to_string(), false)]);
+        a.set("y", true);
+        assert_eq!(
+            a.take_batch(1),
+            vec![("x".to_string(), false), ("y".to_string(), true)]
+        );
         a.set("x", true);
         a.landed(1, false, 9);
         assert_eq!(
             a.take_batch(2),
-            vec![("x".to_string(), false), ("x".to_string(), true)]
+            vec![("y".to_string(), true), ("x".to_string(), true)]
         );
+        assert_eq!(a.shown(), set(&["x", "y"]));
+    }
+
+    /// Second review, finding 5: at quit the changes in a write still in flight are written
+    /// too (with the ones waiting, the latest per folder), and that older write landing after
+    /// the quit's changes nothing.
+    #[test]
+    fn the_quit_writes_changes_in_flight_too() {
+        let mut a = FolderOpen::default();
+        a.on_read(None, None);
+        a.set("x", true);
+        a.set("z", true);
+        assert_eq!(a.take_batch(1).len(), 2);
+        a.set("y", true);
+        a.set("z", false);
         assert_eq!(
-            apply_ops(Vec::new(), &[("x".into(), false), ("x".into(), true)]),
-            vec!["x"]
+            a.take_for_quit(2),
+            vec![
+                ("x".to_string(), true),
+                ("y".to_string(), true),
+                ("z".to_string(), false)
+            ]
         );
-        assert_eq!(a.shown(), set(&["x"]));
+        assert_eq!(a.landed(1, false, 0), 0, "batch 1 is no longer in flight");
+        assert!(a.take_batch(3).is_empty(), "the quit's write is in flight");
+        assert_eq!(a.shown(), set(&["x", "y"]));
     }
 }

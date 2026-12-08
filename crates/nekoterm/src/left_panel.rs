@@ -3823,13 +3823,22 @@ impl PanelMemory {
 
 /// The app-wide state of the panel ([`AppPanel`]), kept by the window hub, with its one writer.
 /// Its states are explicit:
-/// * Not read yet (`value` None): there is nothing to show or write. A change a window makes then
-///   (a click while the store still opens) is kept as a change (`early`) and applied on top of the
-///   first read; the hub cannot write before it (`start_write` needs a value).
+/// * Not read yet (`value` None): there is nothing to show or write. A window keeps what its user
+///   does to the sides before its first read as the action itself and does it again on the value
+///   read (`Root::panel_or_later`), so what reaches the hub then is a change of the dividers or the
+///   widths only (a divider drag): kept (`early`, the last [`PANEL_EARLY_MAX`]) and applied part
+///   by part, in order, on top of the first read.
 /// * Read: `disk` is what the settings hold as far as the hub knows (the last read taken or write
 ///   landed) and `value` is it with the changes not on disk yet on top. While they differ (or
-///   widths or a write-again wait) a write is due; a write that failed leaves them differing and
-///   is tried again (`failures` counts; the app tells the user once and keeps trying slowly).
+///   widths or a write-again wait) a write is due. A write carries `disk` with the value: the
+///   writer applies only the parts that differ ([`AppPanel::rebase`]) onto what the settings hold
+///   in the same update, so it never writes back a part another writer (an import) changed.
+/// * One write in flight at a time (`writing`, numbered: a landing that is not the write in
+///   flight, such as an older one after the quit's, changes nothing).
+/// * Failed: a write that failed leaves its change waiting, counts (`failures`), and asks for
+///   one retry (`retry_due`, [`PanelWriteDone::retry_in`]); until the retry is due no write starts,
+///   whatever changes meanwhile (they wait with the rest). The user is told once, at
+///   [`PANEL_WRITE_TRIES`] failures in a row.
 /// * A read is taken when no write is in flight and it started no earlier than the reload asked
 ///   for after the last landed write (`fresh_from`): the read becomes `disk`, and the changes
 ///   waiting are kept on top of it ([`AppPanel::rebase`]), so an import is never refused for a
@@ -3841,8 +3850,10 @@ pub struct PanelHub {
     /// Changes made before the first read, oldest first.
     early: Vec<(AppPanel, AppPanel)>,
     version: u64,
-    /// The value in the write in flight.
-    writing: Option<AppPanel>,
+    /// The write in flight: its number and value.
+    writing: Option<(u64, AppPanel)>,
+    /// Numbers the writes.
+    seq: u64,
     /// Write the value although it is on disk (a layout read in an old form).
     again: bool,
     /// The sides' widths (left, right) waiting to be written with the value: a width a pair
@@ -3852,10 +3863,50 @@ pub struct PanelHub {
     fresh_from: u64,
     /// Writes that failed in a row.
     failures: u8,
+    /// A write failed and its one retry is not due yet: no write starts.
+    retry_wait: bool,
 }
 
 /// Writes that fail in a row before the user is told (the hub keeps trying, slower).
 pub const PANEL_WRITE_TRIES: u8 = 3;
+
+/// The most changes kept before the first read (the store may never open); the oldest go.
+pub const PANEL_EARLY_MAX: usize = 32;
+
+/// How long a failed write waits before it is tried again: 2 s, and 30 s once the user was told
+/// (`failures`: the writes failed in a row).
+pub fn panel_retry_delay(failures: u8) -> std::time::Duration {
+    std::time::Duration::from_secs(if failures < PANEL_WRITE_TRIES { 2 } else { 30 })
+}
+
+/// A panel write to do: the value, the value the settings held as far as the hub knew when it
+/// started (only what differs is written), the widths, and the write's number.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PanelWrite {
+    pub seq: u64,
+    pub value: AppPanel,
+    pub disk: AppPanel,
+    pub widths: [Option<f32>; 2],
+}
+
+impl PanelWrite {
+    /// What to write over `held`, the panel the settings hold in the update: the parts this
+    /// write changes (those where `value` differs from `disk`), never the others.
+    pub fn onto(&self, held: AppPanel) -> AppPanel {
+        held.rebase(self.disk, self.value)
+    }
+}
+
+/// What a landed (or failed) write asks of the writer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PanelWriteDone {
+    /// Writes failed in a row.
+    pub failures: u8,
+    /// Tell the user (once, at [`PANEL_WRITE_TRIES`]).
+    pub tell: bool,
+    /// Call [`PanelHub::retry_due`] after this long (a failed write's one retry).
+    pub retry_in: Option<std::time::Duration>,
+}
 
 impl PanelHub {
     /// The value and its version (None before the first read).
@@ -3880,11 +3931,10 @@ impl PanelHub {
 
     /// A settings read started at generation `read_gen` (None: the settings the app holds
     /// already, as a new window reads them) holding the layout `stored` and the memory saved with
-    /// it. The first read is taken, with the changes made before it on top. A later one is taken
-    /// when no write is in flight and it started no earlier than the reload asked for after the
-    /// last landed write; the changes not on disk yet stay on top of it. A read with no
-    /// generation after the first is never newer than what the hub holds. Returns whether the
-    /// value changed.
+    /// it. The first read is taken. A later one is taken when no write is in flight and it
+    /// started no earlier than the reload asked for after the last landed write; the changes not
+    /// on disk yet stay on top of it. A read with no generation after the first is never newer
+    /// than what the hub holds. Returns whether the value changed.
     pub fn on_read(
         &mut self,
         stored: Docking,
@@ -3911,7 +3961,7 @@ impl PanelHub {
 
     /// A window changed its copy from `before` to `after` ([`AppPanel::rebase`]), and the
     /// sides' widths in `widths` (None: not changed) are to be saved with it. Before the first
-    /// read the change waits. Returns whether the value changed.
+    /// read the change waits (`early`). Returns whether the value changed.
     pub fn change(&mut self, before: AppPanel, after: AppPanel, widths: [Option<f32>; 2]) -> bool {
         for (held, w) in self.widths.iter_mut().zip(widths) {
             if w.is_some() {
@@ -3920,6 +3970,9 @@ impl PanelHub {
         }
         let Some(cur) = self.value else {
             if before != after {
+                if self.early.len() >= PANEL_EARLY_MAX {
+                    self.early.remove(0);
+                }
                 self.early.push((before, after));
             }
             return false;
@@ -3935,50 +3988,81 @@ impl PanelHub {
         }
     }
 
-    /// Start a write: the value and the widths to write with it; None when a write is in flight
-    /// (the next one starts when it lands), nothing waits, or nothing was read yet.
-    pub fn start_write(&mut self) -> Option<(AppPanel, [Option<f32>; 2])> {
-        if self.writing.is_some() || !self.unsaved() {
+    /// Start a write; None when a write is in flight (the next one starts when it lands), a
+    /// failed write's retry is not due yet, nothing waits, or nothing was read yet.
+    pub fn start_write(&mut self) -> Option<PanelWrite> {
+        if self.writing.is_some() || self.retry_wait || !self.unsaved() {
             return None;
         }
-        let v = self.value?;
-        self.writing = Some(v);
-        self.again = false;
-        Some((v, std::mem::take(&mut self.widths)))
+        self.take_write()
     }
 
-    /// What to write at quit, whatever is in flight (the caller makes sure an older write in
-    /// flight cannot land after it): None when nothing waits and nothing is in flight.
-    pub fn take_for_quit(&mut self) -> Option<(AppPanel, [Option<f32>; 2])> {
+    fn take_write(&mut self) -> Option<PanelWrite> {
+        let value = self.value?;
+        let disk = self.disk.unwrap_or(value);
+        self.seq += 1;
+        self.writing = Some((self.seq, value));
+        self.again = false;
+        Some(PanelWrite {
+            seq: self.seq,
+            value,
+            disk,
+            widths: std::mem::take(&mut self.widths),
+        })
+    }
+
+    /// A failed write's retry is due: the next [`PanelHub::start_write`] may start.
+    pub fn retry_due(&mut self) {
+        self.retry_wait = false;
+    }
+
+    /// What to write at quit, whatever is in flight or waits for its retry: None when nothing
+    /// waits and nothing is in flight. The write in flight is replaced by it (numbered after it:
+    /// its landing then changes nothing here, and the writer's commit order keeps it from
+    /// landing over this one on disk).
+    pub fn take_for_quit(&mut self) -> Option<PanelWrite> {
         if !self.unsaved() && self.writing.is_none() {
             return None;
         }
-        let v = self.value?;
-        self.again = false;
-        Some((v, std::mem::take(&mut self.widths)))
+        self.take_write()
     }
 
-    /// The write in flight landed (`ok`; `fresh_from`: the generation of the settings reload
-    /// asked for after it, the first one that carries it), or failed: then what it carried waits
-    /// to be written again (the widths unless newer ones wait). Returns the writes failed in a
-    /// row.
-    pub fn write_done(&mut self, ok: bool, fresh_from: u64, widths: [Option<f32>; 2]) -> u8 {
-        let written = self.writing.take();
+    /// Write `seq` landed (`ok`; `fresh_from`: the generation of the settings reload asked for
+    /// after it, the first one that carries it), or failed: then what it carried waits to be
+    /// written again (the widths unless newer ones wait), with one retry asked for. A landing
+    /// that is not the write in flight (an older one, after the quit's) changes nothing.
+    pub fn write_done(&mut self, w: &PanelWrite, ok: bool, fresh_from: u64) -> PanelWriteDone {
+        let none = PanelWriteDone {
+            failures: self.failures,
+            tell: false,
+            retry_in: None,
+        };
+        match self.writing {
+            Some((seq, _)) if seq == w.seq => {}
+            _ => return none,
+        }
+        let written = self.writing.take().map(|(_, v)| v);
         if ok {
-            if written.is_some() {
-                self.disk = written;
-            }
+            self.disk = written;
             self.fresh_from = self.fresh_from.max(fresh_from);
             self.failures = 0;
-        } else {
-            self.failures = self.failures.saturating_add(1);
-            for (held, w) in self.widths.iter_mut().zip(widths) {
-                if held.is_none() {
-                    *held = w;
-                }
+            return PanelWriteDone {
+                failures: 0,
+                ..none
+            };
+        }
+        self.failures = self.failures.saturating_add(1);
+        for (held, sent) in self.widths.iter_mut().zip(w.widths) {
+            if held.is_none() {
+                *held = sent;
             }
         }
-        self.failures
+        self.retry_wait = true;
+        PanelWriteDone {
+            failures: self.failures,
+            tell: self.failures == PANEL_WRITE_TRIES,
+            retry_in: Some(panel_retry_delay(self.failures)),
+        }
     }
 }
 
@@ -12607,31 +12691,6 @@ mod panel_hub_tests {
         h
     }
 
-    /// Review finding 1: a change made before the first settings read (a rail click while the
-    /// store waits for the keychain) wrote its default-based copy over the saved layout. The
-    /// hub cannot write before the first read; the change is applied on top of what was read.
-    #[test]
-    fn a_change_before_the_first_read_is_applied_on_top_of_what_was_read() {
-        let mut h = PanelHub::default();
-        let before = AppPanel::default();
-        let mut after = before;
-        after.layout.split = 0.7;
-        h.change(before, after, [None, None]);
-        assert!(
-            h.start_write().is_none(),
-            "never a write before the first read"
-        );
-        assert_eq!(h.value(), None, "no value before the first read");
-        let (layout, memory) = stored();
-        assert!(h.on_read(layout, Some(memory), Some(1)));
-        let (v, _) = h.value().expect("read");
-        assert_eq!(v.layout.sides, layout.sides, "the saved sides stay");
-        assert_eq!(v.memory, memory, "the saved memory stays");
-        assert!((v.layout.split - 0.7).abs() < 1e-6, "the click is applied");
-        let (written, _) = h.start_write().expect("the click is written");
-        assert_eq!(written, v);
-    }
-
     /// Review finding 3: after writes failed, every later read was refused (an import too)
     /// and the next change wrote the stale value. A read while a change waits is taken, with
     /// the change kept on top.
@@ -12643,8 +12702,9 @@ mod panel_hub_tests {
         after.layout.split = 0.9;
         h.change(base, after, [None, None]);
         for _ in 0..3 {
-            let (_, w) = h.start_write().expect("a write starts");
-            h.write_done(false, 1, w);
+            let w = h.start_write().expect("a write starts");
+            h.write_done(&w, false, 1);
+            h.retry_due();
         }
         // An import changes the right side.
         let (mut layout, memory) = stored();
@@ -12674,9 +12734,146 @@ mod panel_hub_tests {
         let mut two = one;
         two.layout.split = 0.65;
         h.change(one, two, [Some(300.0), None]);
-        let (v, w) = h.take_for_quit().expect("written at quit");
-        assert_eq!(v, two);
-        assert_eq!(w, [Some(300.0), None]);
+        let w = h.take_for_quit().expect("written at quit");
+        assert_eq!(w.value, two);
+        assert_eq!(w.widths, [Some(300.0), None]);
+    }
+
+    /// A divider dragged before the first settings read (the store still opening) is applied on
+    /// top of what was read, and nothing else of the window's default copy is; the changes kept
+    /// are bounded (the last ones).
+    #[test]
+    fn a_divider_dragged_before_the_first_read_is_applied_on_top_of_it() {
+        let mut h = PanelHub::default();
+        for i in 0..(PANEL_EARLY_MAX + 5) {
+            let mut b = AppPanel::default();
+            b.layout.right_split = 0.1 + f32::from(u8::try_from(i).unwrap_or(0)) / 1000.0;
+            let mut a = b;
+            a.layout.files_split = 0.2;
+            h.change(b, a, [None, None]);
+        }
+        assert_eq!(h.early.len(), PANEL_EARLY_MAX, "bounded");
+        assert!(h.start_write().is_none(), "never a write before the read");
+        let (layout, memory) = stored();
+        assert!(h.on_read(layout, Some(memory), Some(1)));
+        let (v, _) = h.value().expect("read");
+        assert_eq!(v.layout.sides, layout.sides, "the saved sides stay");
+        assert_eq!(v.memory, memory, "the saved memory stays");
+        assert!(
+            (v.layout.files_split - 0.2).abs() < 1e-6,
+            "the drag is applied"
+        );
+        assert!(h.start_write().is_some(), "and written");
+    }
+
+    /// Second review: the quit's write of the latest value is not undone by an older write
+    /// that lands after it.
+    #[test]
+    fn an_older_write_landing_after_the_quits_write_changes_nothing() {
+        let mut h = read_hub();
+        let (base, _) = h.value().unwrap();
+        let mut one = base;
+        one.layout.split = 0.6;
+        h.change(base, one, [None, None]);
+        let w1 = h.start_write().unwrap();
+        let mut two = one;
+        two.layout.split = 0.65;
+        h.change(one, two, [None, None]);
+        let q = h.take_for_quit().expect("written at quit");
+        assert!(q.seq > w1.seq, "numbered after the write in flight");
+        h.write_done(&w1, true, 3);
+        assert_eq!(h.value().map(|(v, _)| v), Some(two));
+        h.write_done(&q, true, 4);
+        assert!(!h.unsaved(), "the quit wrote the latest value");
+    }
+
+    /// Second review, finding 3: while writes fail, changes wait and start no write of their
+    /// own; each failure asks for exactly one retry, and nothing starts before it is due.
+    #[test]
+    fn changes_during_a_failure_streak_cause_one_retry() {
+        let mut h = read_hub();
+        let (mut cur, _) = h.value().unwrap();
+        let next = |cur: &mut AppPanel, h: &mut PanelHub| {
+            let mut a = *cur;
+            a.layout.split += 0.01;
+            h.change(*cur, a, [None, None]);
+            *cur = a;
+        };
+        next(&mut cur, &mut h);
+        let w = h.start_write().expect("a write starts");
+        let done = h.write_done(&w, false, 0);
+        assert_eq!(done.retry_in, Some(std::time::Duration::from_secs(2)));
+        let mut retries = usize::from(done.retry_in.is_some());
+        for _ in 0..5 {
+            next(&mut cur, &mut h);
+            assert!(
+                h.start_write().is_none(),
+                "no write per change while failed"
+            );
+        }
+        h.retry_due();
+        let w = h.start_write().expect("the retry writes");
+        assert_eq!(w.value, cur, "the latest value");
+        retries += usize::from(h.write_done(&w, true, 9).retry_in.is_some());
+        assert_eq!(retries, 1);
+        assert!(!h.unsaved());
+    }
+
+    /// Second review: the failure count, the one time the user is told and the retry delays.
+    #[test]
+    fn failures_are_counted_told_once_and_retried_slower() {
+        let mut h = read_hub();
+        let (base, _) = h.value().unwrap();
+        let mut a = base;
+        a.layout.split = 0.55;
+        h.change(base, a, [None, None]);
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            h.retry_due();
+            let w = h.start_write().expect("tried again");
+            let d = h.write_done(&w, false, 0);
+            seen.push((d.failures, d.tell, d.retry_in.map(|t| t.as_secs())));
+        }
+        assert_eq!(
+            seen,
+            vec![
+                (1, false, Some(2)),
+                (2, false, Some(2)),
+                (3, true, Some(30)),
+                (4, false, Some(30)),
+                (5, false, Some(30)),
+            ]
+        );
+        h.retry_due();
+        let w = h.start_write().unwrap();
+        assert_eq!(
+            h.write_done(&w, true, 1).failures,
+            0,
+            "a landed write resets it"
+        );
+    }
+
+    /// Second review, finding 2: a write applies only what it changes onto what the settings
+    /// hold: a part an import changed meanwhile (here the right side and the memory) stays.
+    #[test]
+    fn a_write_changes_only_its_own_parts_of_what_is_stored() {
+        let mut h = read_hub();
+        let (base, _) = h.value().unwrap();
+        let mut mine = base;
+        mine.layout.split = 0.45;
+        h.change(base, mine, [None, None]);
+        let w = h.start_write().unwrap();
+        // What the settings hold when the write runs: an import changed other parts.
+        let mut held = base;
+        held.layout.sides.right = Some(PanelMode::alone(View::Transfers));
+        held.memory.widened = Widened::default();
+        let out = w.onto(held);
+        assert!((out.layout.split - 0.45).abs() < 1e-6, "the write's change");
+        assert_eq!(
+            out.layout.sides, held.layout.sides,
+            "the import's sides stay"
+        );
+        assert_eq!(out.memory, held.memory, "the import's memory stays");
     }
 
     /// Review finding 4: a read requested after the write landed carries it, whatever the
@@ -12688,9 +12885,9 @@ mod panel_hub_tests {
         let mut after = base;
         after.layout.split = 0.8;
         h.change(base, after, [None, None]);
-        let (_, w) = h.start_write().unwrap();
+        let w = h.start_write().unwrap();
         // The write landed; the hub asked for read 5.
-        h.write_done(true, 5, w);
+        h.write_done(&w, true, 5);
         let (mut layout, memory) = stored();
         layout.split = 0.2;
         assert!(
