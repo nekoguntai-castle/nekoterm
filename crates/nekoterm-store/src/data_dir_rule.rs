@@ -1,5 +1,5 @@
-//! The data folder rule, in one place for the app's store ([`crate::store::default_data_dir`]) and
-//! the Windows setup's `/purge` (`nekoterm-setup`, which includes this file by path so it stays a
+//! The data folder rule, in one place for the app's store (`nekoterm_store::store::default_data_dir`)
+//! and the Windows setup's `/purge` (`nekoterm-setup`, which includes this file by path so it stays a
 //! small exe with no database code). Standard library only: keep it so.
 
 use std::ffi::OsString;

@@ -23262,9 +23262,6 @@ mod gpui_tests {
         assert_eq!(span, None, "no band over a drawn dock");
     }
 
-    /// Review finding: a dock a very short window draws at 0 px still counted as on screen, so
-    /// This computer's strip went under a list that was not drawn. Not drawn: not on screen, and
-    /// its strip goes under the Server list.
     /// Audit 2 H6: whether the bottom dock is drawn was a flag written by `render` and read by
     /// the keyboard and Files-key decisions, so between a change and the next drawing they saw
     /// the old answer. It is worked out from the state it comes from, at once.
@@ -23313,6 +23310,9 @@ mod gpui_tests {
         });
     }
 
+    /// Review finding: a dock a very short window draws at 0 px still counted as on screen, so
+    /// This computer's strip went under a list that was not drawn. Not drawn: not on screen, and
+    /// its strip goes under the Server list.
     #[gpui::test]
     fn a_dock_drawn_at_no_height_holds_nothing_on_screen(cx: &mut TestAppContext) {
         use crate::left_panel::{PanelMode, Sides, View};
