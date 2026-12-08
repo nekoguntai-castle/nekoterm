@@ -69,6 +69,7 @@ pub fn group_of(a: &Action) -> Group {
         | Action::ToggleBroadcast { .. }
         | Action::StopBroadcast
         | Action::ToggleFleetDiff
+        | Action::OpenTmuxSession
         | Action::ToggleObserveMode => Group::Panes,
         Action::ChangeFontSize { .. }
         | Action::PreviousPrompt

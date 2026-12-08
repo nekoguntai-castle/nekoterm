@@ -254,6 +254,8 @@ pub enum Action {
     StopBroadcast,
     /// Show or hide the bottom broadcast Fleet Diff drawer.
     ToggleFleetDiff,
+    /// Start `tmux -CC` in the active local or SSH terminal so its windows open as native tabs.
+    OpenTmuxSession,
     /// Scroll the active pane to the previous prompt (shell integration: needs a shell that sends
     /// OSC 133 marks).
     PreviousPrompt,
@@ -1013,6 +1015,7 @@ pub const KINDS: &[KindInfo] = &[
         &["ctrl-shift-f5"],
     ),
     plain("toggle_fleet_diff", "Toggle broadcast Fleet Diff", &[]),
+    plain("open_tmux_session", "Open tmux session as tabs", &[]),
     // Alt+Shift+Page Up / Down: the page keys say "back / forward", and Alt+Shift is the family
     // the pane commands use. Checked free: no other default uses them, `terminal_use` does not
     // flag them (only Alt+letter and Ctrl+navigation are), desktop environments do not take them,
@@ -1605,6 +1608,7 @@ impl Action {
             ),
             Action::StopBroadcast => ("stop_broadcast", vec![]),
             Action::ToggleFleetDiff => ("toggle_fleet_diff", vec![]),
+            Action::OpenTmuxSession => ("open_tmux_session", vec![]),
             Action::PreviousPrompt => ("previous_prompt", vec![]),
             Action::NextPrompt => ("next_prompt", vec![]),
             Action::CopyLastOutput => ("copy_last_output", vec![]),
@@ -2047,6 +2051,7 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         },
         "stop_broadcast" => Action::StopBroadcast,
         "toggle_fleet_diff" => Action::ToggleFleetDiff,
+        "open_tmux_session" => Action::OpenTmuxSession,
         "previous_prompt" => Action::PreviousPrompt,
         "next_prompt" => Action::NextPrompt,
         "copy_last_output" => Action::CopyLastOutput,
@@ -4199,6 +4204,17 @@ mod tests {
     }
 
     #[test]
+    fn open_tmux_session_round_trips_and_is_listed_without_a_default_key() {
+        let a = Action::OpenTmuxSession;
+        assert_eq!(a.text(), "open_tmux_session");
+        assert_eq!(parse(&a.text()), Ok(a.clone()));
+        assert_eq!(a.title(), "Open tmux session as tabs");
+        assert!(a.defaults().is_empty(), "no default key binding");
+        assert!(!a.is_external());
+        assert!(listed().contains(&a), "the palette lists it");
+    }
+
+    #[test]
     fn title_substitutes_in_one_pass() {
         // An id that looks like a placeholder is shown as written.
         assert_eq!(bookmark("{id}").title(), "Open bookmark {id}");
@@ -4303,9 +4319,10 @@ mod tests {
                 Action::ToggleObserveMode => 87,
                 Action::ToggleFleetDiff => 88,
                 Action::DiscoverHosts => 89,
+                Action::OpenTmuxSession => 90,
             }
         }
-        const VARIANTS: usize = 90;
+        const VARIANTS: usize = 91;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -4659,6 +4676,7 @@ mod tests {
                 | Action::SnapPane { .. }
                 | Action::StopBroadcast
                 | Action::ToggleFleetDiff
+                | Action::OpenTmuxSession
                 | Action::PreviousPrompt
                 | Action::NextPrompt
                 | Action::CopyLastOutput
