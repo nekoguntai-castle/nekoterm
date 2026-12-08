@@ -591,6 +591,52 @@ mod tests {
     }
 
     #[test]
+    fn validate_openssh_pubkey_accepts_fido2_security_keys() {
+        use russh::keys::ssh_key::public::{
+            Ed25519PublicKey, KeyData, SkEcdsaSha2NistP256, SkEd25519,
+        };
+
+        let sk_ed = PublicKey::new(
+            KeyData::SkEd25519(SkEd25519::new(Ed25519PublicKey([0x11; 32]), "ssh:")),
+            "fido-ed@test",
+        )
+        .to_openssh()
+        .expect("format sk-ed25519");
+        assert!(sk_ed.starts_with("sk-ssh-ed25519@openssh.com "));
+        assert_eq!(
+            validate_openssh_pubkey(&sk_ed).expect("accept sk-ed25519"),
+            sk_ed
+        );
+        assert!(validate_openssh_pubkey(&format!("{sk_ed}; id")).is_err());
+
+        // Generate a valid NIST P-256 point via PrivateKey::random and wrap as SkEcdsaSha2NistP256.
+        let mut rng = rand::rng();
+        let ecdsa = PrivateKey::random(
+            &mut rng,
+            Algorithm::Ecdsa {
+                curve: EcdsaCurve::NistP256,
+            },
+        )
+        .expect("random ecdsa p256");
+        let ec_point = match ecdsa.public_key().key_data() {
+            KeyData::Ecdsa(russh::keys::ssh_key::public::EcdsaPublicKey::NistP256(pt)) => *pt,
+            other => panic!("expected NistP256 public key, got {other:?}"),
+        };
+        let sk_ecdsa = PublicKey::new(
+            KeyData::SkEcdsaSha2NistP256(SkEcdsaSha2NistP256::new(ec_point, "ssh:")),
+            "fido-ecdsa@test",
+        )
+        .to_openssh()
+        .expect("format sk-ecdsa");
+        assert!(sk_ecdsa.starts_with("sk-ecdsa-sha2-nistp256@openssh.com "));
+        assert_eq!(
+            validate_openssh_pubkey(&sk_ecdsa).expect("accept sk-ecdsa"),
+            sk_ecdsa
+        );
+        assert!(validate_openssh_pubkey(&format!("{sk_ecdsa}\nnext")).is_err());
+    }
+
+    #[test]
     fn sanitize_comment_rejects_bidi_overrides() {
         assert!(sanitize_comment("user@host").is_ok());
         for bad in ["alice\u{202e}bob", "test\u{2066}rtl", "zero\u{200b}width"] {

@@ -1,0 +1,61 @@
+# SSH authentication and FIDO2 hardware security keys
+
+Back to the [README](../../README.md).
+
+NekoTerm connects over SSH using `russh` with modern cryptography by default (including post-quantum key exchange, Ed25519, ECDSA, and RSA-SHA2; SHA-1 RSA and CBC ciphers stay off unless Legacy mode is enabled on the bookmark).
+
+## Authentication methods
+
+Each SSH bookmark controls its authentication order (default: public key, password, keyboard-interactive) and whether to offer keys from the local SSH agent (`Offer keys from the SSH agent`, enabled by default).
+
+- **SSH agent**: tries identities from the configured agent (or the platform default) first, filtered by `IdentitiesOnly` / `IdentityFile` when configured.
+- **Key files & OpenSSH certificates**: loads private key files (prompting for a passphrase when encrypted) and sibling `-cert.pub` or explicit certificate files.
+- **Keyboard-interactive**: displays server-supplied prompts labelled as untrusted server text, with hidden fields when `echo` is false.
+- **Password**: supplied from the encrypted vault / OS keychain when bound to the exact destination, or asked interactively in the tab.
+
+## FIDO2 / U2F hardware security keys (`sk-*`)
+
+NekoTerm supports FIDO2 hardware security keys (YubiKey, SoloKey, Titan, Nitrokey, Windows Hello platform authenticators, etc.) for all OpenSSH security-key types:
+
+- `sk-ssh-ed25519@openssh.com`
+- `sk-ecdsa-sha2-nistp256@openssh.com`
+- `sk-ssh-ed25519-cert-v01@openssh.com`
+- `sk-ecdsa-sha2-nistp256-cert-v01@openssh.com`
+
+### How it works
+
+1. **Agent-based signing (`PROTOCOL.u2f`)**: Hardware security keys keep their private cryptographic material inside the hardware authenticator; the file on disk (e.g. `~/.ssh/id_ed25519_sk`) is only a key handle. NekoTerm authenticates FIDO2 keys through your SSH agent, passing the full `PROTOCOL.u2f` signature (including the user-presence flags byte and signature counter) to the server.
+2. **Live touch prompt & paused connect timeout**:
+   - The touch prompt is shown **only after the server accepts the public key** (`SSH_MSG_USERAUTH_PK_OK`) and requests a signature, so probing keys the server does not accept never triggers a false prompt.
+   - While waiting for physical presence (touch/tap/PIN), the tab displays an accent callout (`Touch your security key (<algorithm>, <fingerprint>) — press Esc to cancel`) and **pauses the connection timeout** (`connect_timeout_secs`, default 15 s) for up to **60 seconds** so taking time to reach the key never triggers a spurious connection timeout.
+   - Pressing `Esc` cancels the connection attempt cleanly; the touch banner clears unconditionally on signature completion, refusal, timeout, cancellation, or disconnect.
+   - Any key comment returned by the SSH agent is treated as untrusted text (control and bidi characters stripped, length capped) and shown separately from NekoTerm's own prompt.
+3. **`.pub`-less `IdentitiesOnly` support**: When `IdentitiesOnly` is enabled (or a bookmark points directly at `id_ed25519_sk`), NekoTerm extracts the public key from the `.pub` file, sibling `<key>.pub`, or directly from the unencrypted public header of the OpenSSH private key handle (including passphrase-encrypted key handles, bounded at 64 KiB, with no passphrase prompt).
+4. **Actionable skip on direct key-file auth**: If an `sk-*` key handle is configured as a key file and agent auth did not succeed (for example, the agent is off or the key was not loaded), direct key-file authentication detects the security key from its public header before prompting for a passphrase, skips direct signing cleanly, records an actionable message (`hardware security key (<alg>) requires an SSH agent; add it with ssh-add or use an agent such as ssh-agent / Pageant`), and continues to remaining authentication methods.
+5. **Bookmark editor inspection**: Selecting or typing a key file in the bookmark editor inspects it off the UI thread (bounded at 64 KiB, no decryption). For FIDO2 keys, the editor displays an inline badge (`Hardware security key (<alg>) — authenticates via SSH agent`) and, if `Offer keys from the SSH agent` is unchecked, a non-blocking warning reminding you to enable it.
+6. **`ssh-copy-id` / public key validation**: Built-in public key validation accepts `sk-ssh-ed25519@openssh.com` and `sk-ecdsa-sha2-nistp256@openssh.com` public keys while rejecting shell metacharacters, multiline injection, and control/bidi characters.
+
+### Platform setup
+
+#### Linux
+
+- Use OpenSSH `ssh-agent` (`SSH_AUTH_SOCK`) built with `libfido2` (`ssh-sk-helper`), or a FIDO2-capable agent such as `yubikey-agent`, `gpg-agent`, or a password-manager SSH agent.
+- Generate a key with `ssh-keygen -t ed25519-sk` (or `-t ecdsa-sk`), then load it into the agent:
+  - Non-resident key handle: `ssh-add ~/.ssh/id_ed25519_sk`
+  - Resident (discoverable) key on the token: `ssh-add -K`
+- Ensure udev rules allow your user access to `/dev/hidraw*` for your FIDO2 token.
+
+#### Windows
+
+- **Win32-OpenSSH (`\\.\pipe\openssh-ssh-agent`) with Windows Hello**:
+  - Windows OpenSSH (8.9+, shipped with Windows 11 or via the Win32-OpenSSH release) integrates with Windows WebAuthn (`webauthn.dll`), so signing with `sk-ssh-ed25519@openssh.com` or `sk-ecdsa-sha2-nistp256@openssh.com` opens the native Windows Hello / Security Key touch or PIN dialog automatically.
+  - Load the key into the agent with `ssh-add $env:USERPROFILE\.ssh\id_ed25519_sk`.
+  - Note: enabling the built-in Windows `ssh-agent` system service requires administrator rights once.
+- **Pageant (no administrator rights required)**:
+  - Users running without administrator rights can run a per-user Pageant-compatible agent (PuTTY Pageant, KeePassXC, GPG4Win, etc.).
+  - When the default `openssh-ssh-agent` named pipe is absent, NekoTerm automatically falls back to Pageant; you can also set a bookmark's **Agent socket** field to `pageant` explicitly.
+
+#### macOS
+
+- Point `SSH_AUTH_SOCK` (or the bookmark's **Agent socket** field) at a FIDO2-capable SSH agent.
+- Note: Apple's bundled `/usr/bin/ssh-agent` does not include `libfido2` support on several macOS versions. Use Homebrew OpenSSH (`brew install openssh`, using its `ssh-keygen` / `ssh-agent` / `ssh-add`) or a FIDO2-capable macOS SSH agent (such as `yubikey-agent`, `Secretive`, or a password-manager SSH agent).
