@@ -3727,21 +3727,16 @@ impl AppPanel {
         }
     }
 
-    /// A window changed its copy from `before` to `after`: applied to the value held. What the
-    /// window changed (the layout, the memory) is taken from it; what it did not change stays
-    /// as held, so a copy that lags behind never puts back an older part.
+    /// A window changed its copy from `before` to `after`: applied to the value held, part by
+    /// part (each side, each divider, each view's last side, where the file views were hidden
+    /// from, each closed view, each side's width to give back): what the window changed is taken
+    /// from it, every other part stays as held, so two windows changing different parts both
+    /// keep theirs and a copy that lags behind never puts back an older part. A view the two
+    /// changes put on two sides stays on the first ([`Sides::normalized`]).
     pub fn rebase(self, before: AppPanel, after: AppPanel) -> AppPanel {
         AppPanel {
-            layout: if after.layout != before.layout {
-                after.layout
-            } else {
-                self.layout
-            },
-            memory: if after.memory != before.memory {
-                after.memory
-            } else {
-                self.memory
-            },
+            layout: self.layout.rebase(before.layout, after.layout),
+            memory: self.memory.rebase(before.memory, after.memory),
         }
     }
 
@@ -3766,34 +3761,104 @@ impl AppPanel {
     }
 }
 
-/// The app-wide state of the panel ([`AppPanel`]), kept by the window hub: the value, a version
-/// that moves with every change (a window whose copy is of another version follows it), and its
-/// one writer: one write at a time, always of the latest value, with the widths it must be saved
-/// with. While the value in memory is not on disk yet (`dirty`, or a write in flight) a settings
-/// read carries an older one and is not taken; a read that started before the last write landed
-/// is not taken either.
-#[derive(Clone, Copy, Debug, PartialEq, Default)]
+/// `after` where a window changed it from `before`, else what is held.
+fn pick<T: PartialEq>(held: T, before: T, after: T) -> T {
+    if after != before { after } else { held }
+}
+
+impl Docking {
+    /// [`AppPanel::rebase`] for the layout: per side and per divider. Never views in windows.
+    pub fn rebase(self, before: Docking, after: Docking) -> Docking {
+        let sides = Sides {
+            left: pick(self.sides.left, before.sides.left, after.sides.left),
+            right: pick(self.sides.right, before.sides.right, after.sides.right),
+            bottom: pick(self.sides.bottom, before.sides.bottom, after.sides.bottom),
+        };
+        Docking {
+            sides: if sides == after.sides {
+                sides
+            } else {
+                sides.normalized()
+            },
+            split: pick(self.split, before.split, after.split),
+            right_split: pick(self.right_split, before.right_split, after.right_split),
+            files_split: pick(self.files_split, before.files_split, after.files_split),
+            sbs_split: pick(self.sbs_split, before.sbs_split, after.sbs_split),
+            beside_split: pick(self.beside_split, before.beside_split, after.beside_split),
+            right_beside_split: pick(
+                self.right_beside_split,
+                before.right_beside_split,
+                after.right_beside_split,
+            ),
+            bottom_beside_split: pick(
+                self.bottom_beside_split,
+                before.bottom_beside_split,
+                after.bottom_beside_split,
+            ),
+            bottom_split: pick(self.bottom_split, before.bottom_split, after.bottom_split),
+            pair_arrange: pick(self.pair_arrange, before.pair_arrange, after.pair_arrange),
+            floats: Floats::NONE,
+        }
+    }
+}
+
+impl PanelMemory {
+    /// [`AppPanel::rebase`] for the memory: per view, per closed view, per side's width; where
+    /// the file views were hidden from is one record (its places only mean something together).
+    pub fn rebase(self, before: PanelMemory, after: PanelMemory) -> PanelMemory {
+        let mut last = self.last;
+        for i in 0..last.sides.len() {
+            last.sides[i] = pick(last.sides[i], before.last.sides[i], after.last.sides[i]);
+        }
+        last.files = pick(last.files, before.last.files, after.last.files);
+        let flipped = before.last.closed ^ after.last.closed;
+        last.closed = (last.closed & !flipped) | (after.last.closed & flipped);
+        let mut widened = self.widened;
+        for i in 0..2 {
+            widened.0[i] = pick(widened.0[i], before.widened.0[i], after.widened.0[i]);
+        }
+        PanelMemory { last, widened }
+    }
+}
+
+/// The app-wide state of the panel ([`AppPanel`]), kept by the window hub, with its one writer.
+/// Its states are explicit:
+/// * Not read yet (`value` None): there is nothing to show or write. A change a window makes then
+///   (a click while the store still opens) is kept as a change (`early`) and applied on top of the
+///   first read; the hub cannot write before it (`start_write` needs a value).
+/// * Read: `disk` is what the settings hold as far as the hub knows (the last read taken or write
+///   landed) and `value` is it with the changes not on disk yet on top. While they differ (or
+///   widths or a write-again wait) a write is due; a write that failed leaves them differing and
+///   is tried again (`failures` counts; the app tells the user once and keeps trying slowly).
+/// * A read is taken when no write is in flight and it started no earlier than the reload asked
+///   for after the last landed write (`fresh_from`): the read becomes `disk`, and the changes
+///   waiting are kept on top of it ([`AppPanel::rebase`]), so an import is never refused for a
+///   change that waits and a waiting change is never lost to a read.
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct PanelHub {
     value: Option<AppPanel>,
+    disk: Option<AppPanel>,
+    /// Changes made before the first read, oldest first.
+    early: Vec<(AppPanel, AppPanel)>,
     version: u64,
-    /// A settings read was taken.
-    loaded: bool,
-    /// A write is in flight.
-    writing: bool,
-    /// The value differs from what was last written (changed since, a write failed, or a write
-    /// was asked for).
-    dirty: bool,
+    /// The value in the write in flight.
+    writing: Option<AppPanel>,
+    /// Write the value although it is on disk (a layout read in an old form).
+    again: bool,
     /// The sides' widths (left, right) waiting to be written with the value: a width a pair
     /// widened is never on disk without the width it gives back (`PanelMemory::widened`).
     widths: [Option<f32>; 2],
-    /// The settings generation current when the last write landed: reads up to it are older.
-    written_gen: u64,
+    /// Reads from this generation on carry the last landed write.
+    fresh_from: u64,
     /// Writes that failed in a row.
     failures: u8,
 }
 
+/// Writes that fail in a row before the user is told (the hub keeps trying, slower).
+pub const PANEL_WRITE_TRIES: u8 = 3;
+
 impl PanelHub {
-    /// The value and its version (None before the first read or change).
+    /// The value and its version (None before the first read).
     pub fn value(&self) -> Option<(AppPanel, u64)> {
         self.value.map(|v| (v, self.version))
     }
@@ -3807,12 +3872,18 @@ impl PanelHub {
         true
     }
 
+    /// Something waits to be written.
+    pub fn unsaved(&self) -> bool {
+        self.value.is_some()
+            && (self.value != self.disk || self.again || self.widths.iter().any(Option::is_some))
+    }
+
     /// A settings read started at generation `read_gen` (None: the settings the app holds
     /// already, as a new window reads them) holding the layout `stored` and the memory saved with
-    /// it. The first read is taken (merged under changes made before it, which are kept); a
-    /// later one only when nothing waits to be written and it started after the last write
-    /// landed. A read with no generation after the first is never newer than the value held
-    /// (every read the app took went through here with its generation). Returns whether the
+    /// it. The first read is taken, with the changes made before it on top. A later one is taken
+    /// when no write is in flight and it started no earlier than the reload asked for after the
+    /// last landed write; the changes not on disk yet stay on top of it. A read with no
+    /// generation after the first is never newer than what the hub holds. Returns whether the
     /// value changed.
     pub fn on_read(
         &mut self,
@@ -3820,72 +3891,86 @@ impl PanelHub {
         memory: Option<PanelMemory>,
         read_gen: Option<u64>,
     ) -> bool {
-        if !self.loaded {
-            self.loaded = true;
-            return match self.value {
-                // Changed before the first read: the change stays and is written.
-                Some(_) => false,
-                None => self.set(AppPanel::new(stored, memory.unwrap_or_default())),
-            };
-        }
         let Some(cur) = self.value else {
-            return self.set(AppPanel::new(stored, memory.unwrap_or_default()));
+            let read = AppPanel::new(stored, memory.unwrap_or_default());
+            self.disk = Some(read);
+            let v = std::mem::take(&mut self.early)
+                .into_iter()
+                .fold(read, |v, (b, a)| v.rebase(b, a));
+            return self.set(v);
         };
-        let newer = read_gen.is_some_and(|g| g > self.written_gen);
-        if self.writing || self.dirty || !newer {
+        let fresh = read_gen.is_some_and(|g| g >= self.fresh_from);
+        if self.writing.is_some() || !fresh {
             return false;
         }
-        self.set(cur.read(stored, memory))
+        let disk = self.disk.unwrap_or(cur);
+        let read = disk.read(stored, memory);
+        self.disk = Some(read);
+        self.set(read.rebase(disk, cur))
     }
 
     /// A window changed its copy from `before` to `after` ([`AppPanel::rebase`]), and the
-    /// sides' widths in `widths` (None: not changed) are to be saved with it. Returns whether the
-    /// value changed (the other windows then follow it).
+    /// sides' widths in `widths` (None: not changed) are to be saved with it. Before the first
+    /// read the change waits. Returns whether the value changed.
     pub fn change(&mut self, before: AppPanel, after: AppPanel, widths: [Option<f32>; 2]) -> bool {
-        let cur = self.value.unwrap_or(before);
-        let changed = self.set(cur.rebase(before, after));
         for (held, w) in self.widths.iter_mut().zip(widths) {
             if w.is_some() {
                 *held = w;
             }
         }
-        if changed || widths.iter().any(Option::is_some) {
-            self.dirty = true;
-        }
-        changed
+        let Some(cur) = self.value else {
+            if before != after {
+                self.early.push((before, after));
+            }
+            return false;
+        };
+        self.set(cur.rebase(before, after))
     }
 
     /// Write the value even though it did not change (a layout read in an old form, written
     /// back in the new one).
     pub fn write_again(&mut self) {
         if self.value.is_some() {
-            self.dirty = true;
+            self.again = true;
         }
     }
 
     /// Start a write: the value and the widths to write with it; None when a write is in flight
-    /// (the next one starts when it lands), nothing waits, or nothing was read yet (writing first
-    /// would drop what the settings hold).
+    /// (the next one starts when it lands), nothing waits, or nothing was read yet.
     pub fn start_write(&mut self) -> Option<(AppPanel, [Option<f32>; 2])> {
-        if self.writing || !self.dirty || !self.loaded {
+        if self.writing.is_some() || !self.unsaved() {
             return None;
         }
         let v = self.value?;
-        self.writing = true;
-        self.dirty = false;
+        self.writing = Some(v);
+        self.again = false;
         Some((v, std::mem::take(&mut self.widths)))
     }
 
-    /// The write in flight landed (`ok`) at settings generation `read_gen`, or failed: then the
-    /// value and the widths it carried (unless newer ones wait) wait to be written again.
-    /// Returns the writes failed in a row.
-    pub fn write_done(&mut self, ok: bool, read_gen: u64, widths: [Option<f32>; 2]) -> u8 {
-        self.writing = false;
+    /// What to write at quit, whatever is in flight (the caller makes sure an older write in
+    /// flight cannot land after it): None when nothing waits and nothing is in flight.
+    pub fn take_for_quit(&mut self) -> Option<(AppPanel, [Option<f32>; 2])> {
+        if !self.unsaved() && self.writing.is_none() {
+            return None;
+        }
+        let v = self.value?;
+        self.again = false;
+        Some((v, std::mem::take(&mut self.widths)))
+    }
+
+    /// The write in flight landed (`ok`; `fresh_from`: the generation of the settings reload
+    /// asked for after it, the first one that carries it), or failed: then what it carried waits
+    /// to be written again (the widths unless newer ones wait). Returns the writes failed in a
+    /// row.
+    pub fn write_done(&mut self, ok: bool, fresh_from: u64, widths: [Option<f32>; 2]) -> u8 {
+        let written = self.writing.take();
         if ok {
-            self.written_gen = self.written_gen.max(read_gen);
+            if written.is_some() {
+                self.disk = written;
+            }
+            self.fresh_from = self.fresh_from.max(fresh_from);
             self.failures = 0;
         } else {
-            self.dirty = true;
             self.failures = self.failures.saturating_add(1);
             for (held, w) in self.widths.iter_mut().zip(widths) {
                 if held.is_none() {
@@ -12479,5 +12564,169 @@ mod side_by_side_kept_tests {
         let s = history_toggle(history_toggle(pair_right(None)));
         let again = history_toggle(s);
         assert!(!again.last.files.is_set(), "{again:?}");
+    }
+}
+
+/// The app-wide panel value (`PanelHub`, `AppPanel`): review findings of item 14.
+#[cfg(test)]
+mod panel_hub_tests {
+    use super::*;
+
+    fn dk(sides: Sides) -> Docking {
+        Docking {
+            sides,
+            ..Docking::default()
+        }
+    }
+
+    fn stored() -> (Docking, PanelMemory) {
+        let sides = Sides {
+            left: Some(PanelMode::BOOKMARKS),
+            right: Some(PanelMode::BOTH_BROWSERS),
+            bottom: None,
+        };
+        let memory = PanelMemory {
+            last: LastSides::default().record(sides).closed(View::Transfers),
+            widened: Widened::default().widen(Side::Right, 200.0).0,
+        };
+        (
+            Docking {
+                split: 0.3,
+                ..dk(sides)
+            },
+            memory,
+        )
+    }
+
+    /// A read hub: the stored layout taken, nothing waiting.
+    fn read_hub() -> PanelHub {
+        let (layout, memory) = stored();
+        let mut h = PanelHub::default();
+        h.on_read(layout, Some(memory), Some(1));
+        assert!(h.start_write().is_none(), "nothing waits after a read");
+        h
+    }
+
+    /// Review finding 1: a change made before the first settings read (a rail click while the
+    /// store waits for the keychain) wrote its default-based copy over the saved layout. The
+    /// hub cannot write before the first read; the change is applied on top of what was read.
+    #[test]
+    fn a_change_before_the_first_read_is_applied_on_top_of_what_was_read() {
+        let mut h = PanelHub::default();
+        let before = AppPanel::default();
+        let mut after = before;
+        after.layout.split = 0.7;
+        h.change(before, after, [None, None]);
+        assert!(
+            h.start_write().is_none(),
+            "never a write before the first read"
+        );
+        assert_eq!(h.value(), None, "no value before the first read");
+        let (layout, memory) = stored();
+        assert!(h.on_read(layout, Some(memory), Some(1)));
+        let (v, _) = h.value().expect("read");
+        assert_eq!(v.layout.sides, layout.sides, "the saved sides stay");
+        assert_eq!(v.memory, memory, "the saved memory stays");
+        assert!((v.layout.split - 0.7).abs() < 1e-6, "the click is applied");
+        let (written, _) = h.start_write().expect("the click is written");
+        assert_eq!(written, v);
+    }
+
+    /// Review finding 3: after writes failed, every later read was refused (an import too)
+    /// and the next change wrote the stale value. A read while a change waits is taken, with
+    /// the change kept on top.
+    #[test]
+    fn a_read_while_a_failed_change_waits_is_taken_with_the_change_on_top() {
+        let mut h = read_hub();
+        let (base, _) = h.value().unwrap();
+        let mut after = base;
+        after.layout.split = 0.9;
+        h.change(base, after, [None, None]);
+        for _ in 0..3 {
+            let (_, w) = h.start_write().expect("a write starts");
+            h.write_done(false, 1, w);
+        }
+        // An import changes the right side.
+        let (mut layout, memory) = stored();
+        layout.sides.right = Some(PanelMode::BOOKMARKS_FILES);
+        layout.sides.left = None;
+        assert!(h.on_read(layout, Some(memory), Some(7)));
+        let (v, _) = h.value().unwrap();
+        assert_eq!(v.layout.sides, layout.sides, "the import is taken");
+        assert!(
+            (v.layout.split - 0.9).abs() < 1e-6,
+            "the waiting change stays"
+        );
+        assert!(h.start_write().is_some(), "and is written again");
+    }
+
+    /// Review finding 3: at quit the latest value is written even while an older write is in
+    /// flight; nothing waiting and nothing in flight writes nothing.
+    #[test]
+    fn the_quit_writes_the_latest_value() {
+        let mut h = read_hub();
+        assert_eq!(h.take_for_quit(), None);
+        let (base, _) = h.value().unwrap();
+        let mut one = base;
+        one.layout.split = 0.6;
+        h.change(base, one, [None, None]);
+        let _ = h.start_write().unwrap();
+        let mut two = one;
+        two.layout.split = 0.65;
+        h.change(one, two, [Some(300.0), None]);
+        let (v, w) = h.take_for_quit().expect("written at quit");
+        assert_eq!(v, two);
+        assert_eq!(w, [Some(300.0), None]);
+    }
+
+    /// Review finding 4: a read requested after the write landed carries it, whatever the
+    /// generation was when the write's callback ran.
+    #[test]
+    fn the_read_requested_after_a_write_is_taken() {
+        let mut h = read_hub();
+        let (base, _) = h.value().unwrap();
+        let mut after = base;
+        after.layout.split = 0.8;
+        h.change(base, after, [None, None]);
+        let (_, w) = h.start_write().unwrap();
+        // The write landed; the hub asked for read 5.
+        h.write_done(true, 5, w);
+        let (mut layout, memory) = stored();
+        layout.split = 0.2;
+        assert!(
+            !h.on_read(layout, Some(memory), Some(4)),
+            "older than the write"
+        );
+        assert!(
+            h.on_read(layout, Some(memory), Some(5)),
+            "the read asked for after it"
+        );
+    }
+
+    /// Review finding 5: windows changing different parts before either followed both survive
+    /// (per side, per divider, per view of the memory), and a part a window did not change is
+    /// never sent back.
+    #[test]
+    fn two_windows_changing_different_parts_both_survive() {
+        let mut h = read_hub();
+        let (base, _) = h.value().unwrap();
+        let mut a = base;
+        a.layout.sides.right = Some(PanelMode::alone(View::Transfers));
+        a.memory.last = a.memory.last.record(a.layout.sides);
+        let mut b = base;
+        b.layout.sides.bottom = Some(PanelMode::alone(View::QuickCommands));
+        b.memory.widened = b.memory.widened.forget(Side::Right);
+        h.change(base, a, [None, None]);
+        h.change(base, b, [None, None]);
+        let (v, _) = h.value().unwrap();
+        assert_eq!(v.layout.sides.right, a.layout.sides.right);
+        assert_eq!(v.layout.sides.bottom, b.layout.sides.bottom);
+        assert_eq!(v.layout.sides.left, base.layout.sides.left);
+        assert_eq!(v.memory.widened, b.memory.widened);
+        assert_eq!(v.memory.last, a.memory.last);
+        assert_ne!(
+            a.memory.last, base.memory.last,
+            "window 1 changed the memory"
+        );
     }
 }
