@@ -215,7 +215,7 @@ impl Root {
         // Along the bottom of a window too short to draw the dock: not on screen.
         self.sidebar_visible
             && self.panel.sides.shows(v)
-            && (self.bottom_drawn || self.panel.sides.side_of(v) != Some(Side::Bottom))
+            && (self.bottom_drawn() || self.panel.sides.side_of(v) != Some(Side::Bottom))
     }
 
     /// Is the files area (the Server view, This computer, or both, on either side) on screen?
@@ -3761,7 +3761,11 @@ impl Root {
     /// The window's body: below the tab bar and the global toolbar, above the status bar
     /// (window coordinates).
     pub(super) fn body_rect(&self, window: &Window) -> crate::view_window::Rect {
-        let vp = window.viewport_size();
+        self.body_rect_in(window.viewport_size())
+    }
+
+    /// [`Self::body_rect`] for a window whose content is `vp` large.
+    pub(super) fn body_rect_in(&self, vp: gpui::Size<gpui::Pixels>) -> crate::view_window::Rect {
         let top = crate::ui::tabs::TAB_BAR_HEIGHT + self.toolbar_height();
         crate::view_window::Rect {
             x: 0.0,
@@ -6057,17 +6061,13 @@ impl Root {
     fn focus_dock_side(&mut self, side: Side, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(mode) = self.panel.sides.get(side) {
             if side == Side::Bottom && self.bottom_fit_height(window) <= 0.0 {
-                self.bottom_drawn = false;
                 return;
             }
             if !self.sidebar_visible {
                 self.set_sidebar_visible(true, window, cx);
             }
-            if side == Side::Bottom {
-                self.bottom_drawn = self.bottom_drawn_height(window) > 0.0;
-                if !self.bottom_drawn {
-                    return;
-                }
+            if side == Side::Bottom && self.bottom_drawn_height(window) <= 0.0 {
+                return;
             }
             self.ensure_local(window, cx);
             self.sync_transfers_panel(cx);
@@ -6138,7 +6138,6 @@ impl Root {
                 self.sync_focus(window, cx);
             }
             PanelTarget::Next | PanelTarget::Prev => {
-                self.bottom_drawn = self.bottom_drawn_height(window) > 0.0;
                 let order = left_panel::dock_focus_order(&self.dock_nav_input(window, cx));
                 let cur = self.current_dock_target(window, cx);
                 if let Some(next) =
