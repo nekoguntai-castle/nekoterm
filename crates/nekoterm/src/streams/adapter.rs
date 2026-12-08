@@ -1185,10 +1185,12 @@ impl EventSource for Events {
 
 /// What the pane says when an in-band transfer started within the quiet period after a declined
 /// or expired offer (`InbandEvent::OfferHeld`): its bytes were shown as output, no offer was made.
+/// The words follow the core's rule: the quiet period ends only once `quiet` has passed with no
+/// transfer signature (each held one starts it again).
 fn offer_held_notice(quiet: std::time::Duration) -> String {
+    let n = quiet.as_secs().max(1);
     format!(
-        "A file transfer started within {} s of the offer that was declined or not answered, so it was shown as output instead of offered. Start it again after a pause to be asked.",
-        quiet.as_secs().max(1)
+        "A file transfer started soon after an offer was declined or not answered, so it was shown as output instead of offered. No offer is made until {n} s pass with no transfer starting; then start it again to be asked."
     )
 }
 
@@ -1374,7 +1376,13 @@ mod tests {
         });
         match ev.pending.pop_front() {
             Some(SessionEvent::Notice(t)) => {
-                assert!(t.contains("within 5 s"), "{t}");
+                // The quiet period is extended by every held signature: the text says that rule
+                // (5 s with no transfer starting), not "within 5 s of the offer" (audit E10 review).
+                assert!(!t.contains("of the offer"), "{t}");
+                assert!(
+                    t.contains("until 5 s pass with no transfer starting"),
+                    "{t}"
+                );
                 assert!(t.contains("shown as output"), "{t}");
             }
             other => panic!("expected a notice, got {other:?}"),
