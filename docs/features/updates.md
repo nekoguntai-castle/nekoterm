@@ -34,8 +34,11 @@ into the app. The full rules (what is checked, the accepted hosts, the exact sig
   This part is compiled for Windows ARM64 and x64 but **has not been run on Windows**.
   The installer is started as `NekoTerm-Setup-<v>-<arch>.exe /S /dir=<InstallLocation> /waitpid=<pid> /relaunch` after the quit
   questions (it waits 60 s for the app to exit, upgrades in place and relaunches). The app never sees its exit code (0 installed, 1 failed and rolled back, 2 bad command line, 3 NekoTerm still
-  running, 4 timed out waiting; log `%TEMP%\NekoTerm-Setup.log`), so the version is stored first (`update.pending_version`); if the next
-  start runs a lower version, one notice says the update was not installed and where the log is. The row is written right before the
+  running, 4 timed out waiting; log `%TEMP%\NekoTerm-Setup.log`), so the version is stored first (`update.pending_version`), with the
+  path of the executable that started it (`PendingRow`: one value, `{"version", "exe"}`); if the next start of that same executable
+  runs a lower version, one notice says the update was not installed and where the log is. Another executable sharing the data folder
+  (a portable exe beside the installed one) leaves the row alone and says nothing (`Pending::NotMine`); a bare version written by an
+  older build is read as before. The row is written right before the
   start and removed again if the start fails. A second Install within 70 s of a successful start does not start a second installer (the
   guard starts only after a start that worked). All of this is one state machine (`crates/nekoterm/src/update/state.rs`: Idle, Checking,
   Downloading, ready = Idle with a verified file, Quitting, Started) with unit-tested transitions.

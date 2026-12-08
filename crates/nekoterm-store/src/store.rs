@@ -64,16 +64,10 @@ pub const DB_FILE_NAME: &str = "nekoterm.db";
 
 /// Platform data directory: `$XDG_DATA_HOME/nekoterm` (Linux),
 /// `~/Library/Application Support/nekoterm` (macOS), `%APPDATA%\nekoterm`
-/// (Windows). `NEKOTERM_DATA_DIR` overrides it.
+/// (Windows). `NEKOTERM_DATA_DIR` overrides it. The rule is [`crate::data_dir_rule`], shared with
+/// the Windows setup's `/purge`.
 pub fn default_data_dir() -> Result<PathBuf> {
-    if let Some(p) = std::env::var_os("NEKOTERM_DATA_DIR") {
-        if !p.is_empty() {
-            return Ok(PathBuf::from(p));
-        }
-    }
-    dirs::data_dir()
-        .map(|d| d.join("nekoterm"))
-        .ok_or(Error::NoDataDir)
+    crate::data_dir_rule::data_dir_from_env(dirs::data_dir()).ok_or(Error::NoDataDir)
 }
 
 /// Where an export is proposed: the user's Documents folder, else the home directory, else the

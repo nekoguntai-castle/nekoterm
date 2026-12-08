@@ -14,6 +14,9 @@ path = "src/main.rs"
 # Pure Rust and tiny; the payload is read, hashed and unzipped with these two. No GUI, no async, no network.
 sha2 = "0.11"
 miniz_oxide = "0.9"
+# The platform data folder for the shared data folder rule (`data_dir_rule`, the store's file):
+# the same function the app's store calls, so both name one folder.
+dirs = "7"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
