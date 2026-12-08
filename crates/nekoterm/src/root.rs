@@ -3438,7 +3438,7 @@ impl Root {
                 self.connect_bookmark(bookmark, dest, window, cx);
             }
             // A restored target is a `RestoredTarget` placeholder, never a Reconnect record.
-            TabKind::Target { .. } => self.end_reconnect(id, cx),
+            TabKind::Target { .. } | TabKind::Unknown => self.end_reconnect(id, cx),
             TabKind::Quick { text } => {
                 match self.connect_quick_text_at(&text, false, false, placement, window, cx) {
                     Ok(new) => {
@@ -3467,7 +3467,8 @@ impl Root {
 
     /// Reconnect on a restored container, discovered-host or shell-list placeholder. The command is
     /// rebuilt from the structured target by the same builders and validators the live paths
-    /// use; one that fails them says why and stays a placeholder with only Close.
+    /// use. A failure says why on the placeholder, which keeps Reconnect; a target that fails the
+    /// validators was already marked invalid when the placeholder was built (Close only).
     fn reconnect_target(
         &mut self,
         id: PaneId,
@@ -3486,6 +3487,8 @@ impl Root {
         if !notice.update(cx, |v, cx| v.begin_reconnect(cx)) {
             return;
         }
+        // The last failure is old news once a new attempt starts.
+        notice.update(cx, |v, cx| v.set_reconnect_error(None, cx));
         let notice = notice.downgrade();
         let at = Placement::ReplaceInPlace(id);
         if let RestoreTarget::ShellProfile { id: profile_id } = target {
@@ -3535,7 +3538,8 @@ impl Root {
         }
     }
 
-    /// A restored target's Reconnect failed: the placeholder says why and offers only Close.
+    /// A restored target's Reconnect failed: the placeholder says why and keeps Reconnect
+    /// (only a target that never passed the validators is Close only).
     fn fail_target_reconnect(&mut self, id: PaneId, msg: String, cx: &mut Context<Self>) {
         let view = self.ws.pane(id).and_then(|p| match &p.view {
             Pane::Notice(v) => Some(v.clone()),

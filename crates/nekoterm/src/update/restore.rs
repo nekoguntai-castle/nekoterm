@@ -46,6 +46,9 @@ pub enum TabKind {
     /// command line. It comes back as a placeholder whose Reconnect rebuilds it through the
     /// usual validators.
     Target { target: RestoreTarget },
+    /// A kind from a newer build: the record is dropped when the file is read.
+    #[serde(other)]
+    Unknown,
 }
 
 /// One tab (one session).
@@ -379,7 +382,6 @@ mod tests {
             br#"{"format":2,"created":1800000000,"version":"0.1.0","title":"","notes":"","tabs":[]}"#,
             br#"{"format":1,"created":"x","version":"0.1.0","title":"","notes":"","tabs":[]}"#,
             br#"{"format":1,"created":1800000000,"version":"nope","title":"","notes":"","tabs":[]}"#,
-            br#"{"format":1,"created":1800000000,"version":"0.1.0","title":"","notes":"","tabs":[{"kind":{"type":"ssh"},"title":"x"}]}"#,
         ] {
             assert_eq!(parse(bad, NOW, "0.1.0"), Err(Reject::Malformed), "{bad:?}");
         }
@@ -643,6 +645,22 @@ mod tests {
         );
         let got = parse(old.as_bytes(), NOW, "0.1.0").unwrap();
         assert_eq!(got.tabs[0].name, None);
+    }
+
+    #[test]
+    fn a_tab_kind_from_a_newer_build_is_dropped_not_the_whole_file() {
+        let newer = format!(
+            r#"{{"format":1,"created":{NOW},"version":"0.1.0","tabs":[{{"kind":{{"type":"local"}},"title":"a"}},{{"kind":{{"type":"hologram"}},"title":"b"}},{{"kind":{{"type":"target","target":{{"kind":"podman","name":"x"}}}},"title":"c"}}]}}"#
+        );
+        let got = parse(newer.as_bytes(), NOW, "0.1.0").expect("still loads");
+        assert_eq!(got.tabs.len(), 2);
+        assert_eq!(got.tabs[0].kind, TabKind::Local);
+        assert_eq!(
+            got.tabs[1].kind,
+            TabKind::Target {
+                target: RestoreTarget::Unknown
+            }
+        );
     }
 
     #[test]

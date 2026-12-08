@@ -669,18 +669,13 @@ impl Root {
                     window,
                     cx,
                 ),
-                // Left out when the file was read; never reaches here.
-                RestoredPaneKind::Unknown => self.build_local_entry(
+                // Left out when the file was read; an inert notice if one ever gets here.
+                RestoredPaneKind::Unknown => self.build_notice_entry(
                     pane_id,
-                    size,
-                    None,
-                    None,
-                    None,
-                    Layers::default(),
-                    None,
-                    None,
-                    None,
-                    LocalOrigin::DefaultShell,
+                    NoticeKind::Unavailable {
+                        title: "Unknown pane".into(),
+                        message: "This pane type is not known to this version of NekoTerm.".into(),
+                    },
                     window,
                     cx,
                 ),

@@ -347,6 +347,7 @@ pub fn capture_tab(
                             label: text::title(&rec.title, TITLE_MAX),
                         })
                     }),
+                    TabKind::Unknown => None,
                     TabKind::Target { target } => {
                         Some(RestoredNode::Leaf(RestoredPaneKind::Target {
                             target,
@@ -1103,6 +1104,22 @@ mod tests {
         let snap = parse(old).expect("old file parses");
         assert_eq!(snap.tabs.len(), 3);
         assert_eq!(snap.active, 1);
+    }
+
+    #[test]
+    fn a_target_kind_from_a_newer_build_does_not_fail_the_file() {
+        let newer = br#"{"format":1,"active":0,"tabs":[
+            {"title":"a","tree":{"node":"leaf","type":"local","cwd":"/tmp"}},
+            {"title":"b","tree":{"node":"leaf","type":"target","label":"x","target":{"kind":"podman","name":"web"}}}]}"#;
+        let snap = parse(newer).expect("the file still loads");
+        assert_eq!(snap.tabs.len(), 2);
+        assert_eq!(
+            snap.tabs[1].tree,
+            RestoredNode::Leaf(RestoredPaneKind::Target {
+                target: RestoreTarget::Unknown,
+                label: "x".into()
+            })
+        );
     }
 
     #[test]
