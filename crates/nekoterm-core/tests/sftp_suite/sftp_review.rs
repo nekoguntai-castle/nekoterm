@@ -320,10 +320,24 @@ async fn finding5_applied_modes_follow_the_umask_and_drop_special_bits() {
     run(&remote(&c, "/src"), &local(&dst), opts())
         .await
         .unwrap();
-    assert_eq!(mode_of(&dst.join("d")), 0o777 & !um, "directory");
-    assert_eq!(mode_of(&dst.join("d/f")), 0o777 & !um, "setuid file");
-    assert_eq!(mode_of(&dst.join("g")), 0o755 & !um);
-    assert_eq!(mode_of(&dst.join("t")), 0o777 & !um);
+    // Under a umask that takes no group or other write (000, for example) code that ignores
+    // the umask gives the same modes, so the masked check proves nothing there.
+    if um & 0o022 == 0 {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "umask {um:03o} takes no group or other write; CI must run this check under a \
+             umask that does (such as 022)"
+        );
+        eprintln!(
+            "skip: umask {um:03o} takes no group or other write, so the masked-mode check \
+             needs another umask (such as 022)"
+        );
+    } else {
+        assert_eq!(mode_of(&dst.join("d")), 0o777 & !um, "directory");
+        assert_eq!(mode_of(&dst.join("d/f")), 0o777 & !um, "setuid file");
+        assert_eq!(mode_of(&dst.join("g")), 0o755 & !um);
+        assert_eq!(mode_of(&dst.join("t")), 0o777 & !um);
+    }
     // Opt in to the exact bits: still no setuid, setgid or sticky.
     let exact = tmp.path().join("exact");
     let mut o = opts();
