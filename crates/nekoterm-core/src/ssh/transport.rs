@@ -425,7 +425,6 @@ fn build_proxy_command(line: &str) -> Result<tokio::process::Command, SshError> 
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .env_remove(crate::spec::AI_API_KEY_ENV)
         .kill_on_drop(true);
     Ok(command)
 }

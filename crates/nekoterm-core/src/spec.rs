@@ -24,6 +24,11 @@ pub fn default_shell() -> String {
 /// shells, ProxyCommand children and external MCP servers must not inherit it.
 pub const AI_API_KEY_ENV: &str = "NEKOTERM_AI_API_KEY";
 
+/// Every variable that holds a NekoTerm secret and so must not reach any child process. The one
+/// list behind [`scrub_terminal_env`] and [`crate::platform::child_command`]; add a new secret
+/// variable here.
+pub const APP_SECRET_ENV_VARS: &[&str] = &[AI_API_KEY_ENV];
+
 /// Exact names of variables a parent terminal or multiplexer sets to describe
 /// itself. A shell started by NekoTerm must not inherit them: they would make
 /// programs believe they run inside tmux, kitty, a VTE terminal, ...
@@ -86,7 +91,7 @@ pub fn scrub_terminal_env_with(env: &mut Vec<(OsString, OsString)>, case_insensi
         } else {
             k
         };
-        !(k == AI_API_KEY_ENV
+        !(APP_SECRET_ENV_VARS.contains(&k)
             || TERMINAL_IDENTITY_VARS.contains(&k)
             || TERMINAL_IDENTITY_PREFIXES.iter().any(|p| k.starts_with(p)))
     });
