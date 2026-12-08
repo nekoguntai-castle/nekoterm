@@ -64,7 +64,7 @@ case "$APP_VERSION" in
   *) API=/repos/nekoguntai-castle/nekoterm/releases/latest ;;
 esac
 echo "app version $APP_VERSION, release lookup $API"
-DL=/nekoguntai-castle/nekoterm/releases/download/v0.2.0/
+DL=/nekoguntai-castle/nekoterm/releases/download/v9.9.0/
 LOG="$OUT/app.log"
 
 api_requests() { grep -c "^$API " "$SRV/requests.log"; }
@@ -78,19 +78,19 @@ click() { $XI click $((WX+$1)) $((WY+$2)); sleep "${3:-0.6}"; }
 
 # --- A: the automatic check at start
 start_app
-wait_for "$LOG" "update: found 0.2.0" 15
+wait_for "$LOG" "update: found 9.9.0" 15
 shot a1-notice
 check "A: exactly one request to the release lookup" '[ "$(api_requests)" = 1 ]'
 check "A: nothing was downloaded (no click yet)" '[ "$(downloads)" = 0 ]'
 check "A: the request carries User-Agent NekoTerm/$APP_VERSION and only Host, Accept and User-Agent" 'grep "^$API " "$SRV/requests.log" | grep -q "UA=NekoTerm/$APP_VERSION_RE HEADERS=accept,host,user-agent$"'
-check "A: the newer version was announced" 'grep -aq "update: found 0.2.0 (announced: true" "$LOG"'
+check "A: the newer version was announced" 'grep -aq "update: found 9.9.0 (announced: true" "$LOG"'
 check "A: no details dialog yet" '[ "$(count_log "details opened")" = 0 ]'
 check "A: no file in the updates folder" '[ -z "$(ls -A "$DATA/updates" 2>/dev/null)" ]'
 
 # --- B: Details from the notice, then Later
 click 204 49
 shot b1-details
-check "B: Details opened" '[ "$(count_log "details opened for 0.2.0")" = 1 ]'
+check "B: Details opened" '[ "$(count_log "details opened for 9.9.0")" = 1 ]'
 check "B: the notes show control and bidi characters written out" 'grep -a "details opened" "$LOG" | grep -aF "\\u{1b}" | grep -aqF "\\u{202e}"'
 check "B: the notes as shown hold no control or invisible character (counted by the app on what it draws)" 'grep -a "details opened" "$LOG" | grep -aq "notes_unsafe=0,"'
 key Return 0.8
@@ -104,12 +104,12 @@ dbw "DELETE FROM settings WHERE key='update.last_check'"
 T0=$(date +%s)
 palette_check
 check "C: the manual check made a request" '[ "$(api_requests)" = 2 ]'
-check "C: the manual check opened Details" '[ "$(count_log "details opened for 0.2.0")" = 2 ]'
+check "C: the manual check opened Details" '[ "$(count_log "details opened for 9.9.0")" = 2 ]'
 shot c1-details
 key Tab 0.3; key Return 0.8
-check "C: Skip was logged" 'grep -aq "update: skipped 0.2.0" "$LOG"'
+check "C: Skip was logged" 'grep -aq "update: skipped 9.9.0" "$LOG"'
 sleep 1
-check "C: the skipped version is stored" '[ "$(dbq "SELECT value FROM settings WHERE key=\"update.skipped_version\"")" = "\"0.2.0\"" ]'
+check "C: the skipped version is stored" '[ "$(dbq "SELECT value FROM settings WHERE key=\"update.skipped_version\"")" = "\"9.9.0\"" ]'
 check "C: the manual check stored the time of the last check (the row was deleted before it)" 'LC=$(dbq "SELECT value FROM settings WHERE key=\"update.last_check\""); [ -n "$LC" ] && [ "$LC" -ge "$T0" ]'
 stop_app
 
@@ -123,7 +123,7 @@ $XI type "sleep 600"; key Return 0.5
 # leaves the skipped version out of the choice, so it finds nothing newer.
 case "$APP_VERSION" in
   *-*) D_LINE="update: no newer version (only the skipped one)" ;;
-  *) D_LINE="update: found 0.2.0 (announced: false" ;;
+  *) D_LINE="update: found 9.9.0 (announced: false" ;;
 esac
 wait_for "$LOG" "$D_LINE" 15
 check "D: the automatic check ran again" '[ "$(api_requests)" = 3 ]'
@@ -132,7 +132,7 @@ check "D: no Details dialog opened by it" '[ "$(count_log "details opened")" = 2
 shot d1-no-notice
 palette_check
 check "D: the manual check made a request" '[ "$(api_requests)" = 4 ]'
-check "D: the manual check shows the skipped version" '[ "$(count_log "details opened for 0.2.0")" = 3 ]'
+check "D: the manual check shows the skipped version" '[ "$(count_log "details opened for 9.9.0")" = 3 ]'
 shot d2-manual-after-skip
 
 # --- E: Install with a bad signature (a byte changed after signing)
@@ -159,12 +159,12 @@ shot f3-quit-question-again
 key Return 3   # the question starts on "Install and close"
 check "F: the installer was started after the question (its path is logged)" '[ -s "$OUT/installer.log" ] && grep -aq "update: installer started" "$LOG"'
 INST=$(head -1 "$OUT/installer.log" 2>/dev/null)
-check "F: the path is the signed file in the updates folder" '[ "$INST" = "$DATA/updates/NekoTerm-Setup-0.2.0-x64.exe" ] && cmp -s "$INST" "$SRV/good/NekoTerm-Setup-0.2.0-x64.exe"'
+check "F: the path is the signed file in the updates folder" '[ "$INST" = "$DATA/updates/NekoTerm-Setup-9.9.0-x64.exe" ] && cmp -s "$INST" "$SRV/good/NekoTerm-Setup-9.9.0-x64.exe"'
 check "F: the app quit" '! alive'
 APP=""
 RESTORE="$DATA/update-restore.json"
-check "F: the tabs were saved for the restart (file present, for version 0.2.0)" '[ -s "$RESTORE" ] && grep -q "\"version\":\"0.2.0\"" "$RESTORE" && grep -q "\"tabs\":\[{" "$RESTORE"'
-check "F: they were saved before the installer started" 'S1=$(grep -an "update: saved 1 tab(s) for the restart into 0.2.0" "$LOG" | head -1 | cut -d: -f1); S2=$(grep -an "update: installer started" "$LOG" | head -1 | cut -d: -f1); [ -n "$S1" ] && [ -n "$S2" ] && [ "$S1" -lt "$S2" ]'
+check "F: the tabs were saved for the restart (file present, for version 9.9.0)" '[ -s "$RESTORE" ] && grep -q "\"version\":\"9.9.0\"" "$RESTORE" && grep -q "\"tabs\":\[{" "$RESTORE"'
+check "F: they were saved before the installer started" 'S1=$(grep -an "update: saved 1 tab(s) for the restart into 9.9.0" "$LOG" | head -1 | cut -d: -f1); S2=$(grep -an "update: installer started" "$LOG" | head -1 | cut -d: -f1); [ -n "$S1" ] && [ -n "$S2" ] && [ "$S1" -lt "$S2" ]'
 check "F: the file holds no password-like field" '! grep -qiE "password|passphrase|secret" "$RESTORE"'
 
 # --- S: the restart after the update (simulated: the fake installer does not change the running version,
