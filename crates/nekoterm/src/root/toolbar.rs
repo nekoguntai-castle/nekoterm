@@ -2519,7 +2519,7 @@ mod apply_on_commit_tests {
             concat!("save_to", "_settings("),
             concat!("toolbar::SETTING", "_KEY"),
             concat!("ui_keys::", "TOOLBAR"),
-            concat!("\"ui.", "toolbar\""),
+            concat!("\"", "ui.toolbar\""),
         ];
         let mut found = Vec::new();
         for (name, src) in files {
