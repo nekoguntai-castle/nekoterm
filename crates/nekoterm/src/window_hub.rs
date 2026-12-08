@@ -2902,7 +2902,7 @@ fn notify_all_windows_excluding(excluding: Option<WindowId>, cx: &mut App) {
         }
         let _ = handle.update(cx, |view, window, cx| {
             if let Ok(root) = view.downcast::<Root>() {
-                root.update(cx, |r, cx| r.on_fleet_state_changed(window, cx));
+                root.update(cx, |r, cx| r.on_fleet_state_changed(excluding, window, cx));
             }
         });
     }
@@ -6075,8 +6075,13 @@ mod fleet_diff_plumbing_tests {
         );
         assert!(changed);
         let round = rt.fleet_diff.latest_round().unwrap();
-        assert!(round.frozen);
-        assert_eq!(round.pane(p_stay).unwrap().outcome, PaneOutcome::Pending);
+        assert!(!round.is_open());
+        assert_eq!(
+            round.pane(p_stay).unwrap().outcome,
+            PaneOutcome::Unfinished {
+                why: crate::ui::fleet_diff::UnfinishedReason::BroadcastStopped
+            }
+        );
         assert_eq!(
             round.pane(p_obs).unwrap().outcome,
             PaneOutcome::LeftBroadcast
