@@ -246,7 +246,6 @@ pub fn tab_strip(
     p: &Palette,
     on_select: impl Fn(u64, &mut Window, &mut App) + Clone + 'static,
     on_close: impl Fn(u64, &mut Window, &mut App) + Clone + 'static,
-    on_new: impl Fn(&mut Window, &mut App) + 'static,
     hooks: &TabHooks,
     scroll: &gpui::ScrollHandle,
     overflow: bool,
@@ -506,7 +505,7 @@ pub fn tab_strip(
     let f_drop = hooks.on_pane_new_drop.clone();
     let new_hl = hooks.pane_new_highlight;
     let new_menu_right = hooks.on_new_menu.clone();
-    let new_menu_drop = hooks.on_new_menu.clone();
+    let new_menu_left = hooks.on_new_menu.clone();
     let max_off = f32::from(scroll.max_offset().width);
     let cur_x = f32::from(scroll.offset().x);
     let cur_y = scroll.offset().y;
@@ -514,7 +513,7 @@ pub fn tab_strip(
     let measure = gpui::canvas(
         move |bounds, _, _| bounds,
         move |bounds, _, window, cx| {
-            let unshrunk = (f32::from(bounds.size.width) - TAB_BAR_HEIGHT - 18.0).max(0.0);
+            let unshrunk = (f32::from(bounds.size.width) - TAB_BAR_HEIGHT).max(0.0);
             let row_w = f32::from(scroll_measure.bounds().size.width);
             let max_off_now = f32::from(scroll_measure.max_offset().width);
             let next = strip_overflowing(overflow, unshrunk, row_w, max_off_now);
@@ -627,7 +626,14 @@ pub fn tab_strip(
         .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
         .child("+")
         .tooltip(crate::ui::tooltip::chrome_tooltip(hooks.new_tip.clone(), p))
-        .on_click(move |_, w, cx| on_new(w, cx))
+        // One "+" for everything new (the owner: a "+" that opened a shell beside a chevron that
+        // did more was a miss). Left or right click opens the menu: "New tab" (selected, so
+        // Enter takes it), the shells, Quick connect, Containers, Discover hosts, layouts.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |ev: &ClickEvent, w, cx| {
+            new_menu_left(gpui::point(ev.position().x, px(TAB_BAR_HEIGHT)), w, cx);
+            cx.stop_propagation();
+        })
         .on_mouse_down(MouseButton::Right, move |ev, w, cx| {
             new_menu_right(ev.position, w, cx);
             cx.stop_propagation();
@@ -660,31 +666,7 @@ pub fn tab_strip(
             .border_color(hsla(p.accent))
             .bg(crate::ui::palette::hsla_a(p.accent, 0.2));
     }
-    let strip = strip.child(new_btn).child(
-        div()
-            .id("tab-new-menu")
-            .debug_selector(|| "tab-new-menu".to_string())
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .w(px(18.0))
-            .h(px(TAB_BAR_HEIGHT - 2.0))
-            .cursor_pointer()
-            .text_size(px(11.0))
-            .text_color(hsla(p.text_dim))
-            .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
-            .child("\u{25be}")
-            .tooltip(crate::ui::tooltip::chrome_tooltip(
-                "New tab with shell".to_string(),
-                p,
-            ))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(move |ev: &ClickEvent, w, cx| {
-                new_menu_drop(gpui::point(ev.position().x, px(TAB_BAR_HEIGHT)), w, cx);
-                cx.stop_propagation();
-            }),
-    );
+    let strip = strip.child(new_btn);
     tab_drag::attach_pane_bar(strip, hooks)
 }
 

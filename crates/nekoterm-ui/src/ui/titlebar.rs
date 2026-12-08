@@ -870,7 +870,6 @@ mod visual_tests {
                             &p,
                             |_, _, _| {},
                             |_, _, _| {},
-                            |_, _| {},
                             &hooks,
                             &scroll,
                             false,
