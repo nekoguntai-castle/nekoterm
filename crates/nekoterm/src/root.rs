@@ -512,6 +512,33 @@ enum Phase {
     Failed(OpenFailure),
 }
 
+/// The first start-up window's own work: the update-restart tabs, the opt-in restore of the last
+/// session, and What's new or Welcome. It reads the store, so it waits for it: `open_initial`
+/// leaves it `Waiting` and it runs once, the first time the store is open (`take_when_ready`),
+/// also when the store failed first and opened later (audit 2 G8). Which window is the first
+/// start-up window is decided then (`window_hub::take_startup_restore`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartWork {
+    /// Start-up requests were opened; the rest waits for the store. `asked`: the start asked for
+    /// something (a link, `--bookmark`, `ssh` ...), so no restore and no Welcome.
+    Waiting { asked: bool },
+    /// Done, or this window has none (a window made for a moved tab).
+    Settled,
+}
+
+impl StartWork {
+    /// The waiting work, once, when the store is open; nothing otherwise.
+    fn take_when_ready(&mut self, store_ready: bool) -> Option<bool> {
+        match *self {
+            StartWork::Waiting { asked } if store_ready => {
+                *self = StartWork::Settled;
+                Some(asked)
+            }
+            _ => None,
+        }
+    }
+}
+
 pub(crate) struct Opened {
     pub(crate) store: Store,
     pub(crate) settings: AppSettings,
@@ -1378,6 +1405,8 @@ pub struct Root {
     /// True once `open_initial` has run so debounced session saves never overwrite startup state
     /// before it is read.
     startup_restored: bool,
+    /// The first start-up window's own work, which needs the store (`StartWork`).
+    start_work: StartWork,
     session_save_gen: u64,
     sync_check_task: Option<Task<()>>,
     /// The one-time shell integration hint's checks (`shell_hint`); ends once it is shown.
@@ -1942,6 +1971,7 @@ impl Root {
             pending_restore: (None, crate::update::restore::Taken::NoFile),
             layouts: Vec::new(),
             startup_restored: false,
+            start_work: StartWork::Settled,
             session_save_gen: 0,
             update: update.clone(),
             update_dialog: None,
@@ -2463,6 +2493,10 @@ impl Root {
     pub(crate) fn on_runtime_store_ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.apply_runtime_store_ready(window, cx);
         self.open_initial(window, cx);
+        // The start-up work of a window that opened before the store did (`StartWork`).
+        if let Some(kind) = self.run_start_work(window, cx) {
+            self.open_notice_tab(kind, window, cx);
+        }
         self.pump_external(window, cx);
         self.finish_deferred_only_dir_fallback(window, cx);
     }
@@ -2592,29 +2626,8 @@ impl Root {
                 .all(|i| matches!(i, Initial::Open(crate::deep_link::Open::Dir(_))));
         self.only_dir_initial = only_dirs && !self.services_ready();
         self.open_requests(initial, window, cx);
-        // Only the very first startup window restores update-restart tabs / startup restore and
-        // opens "What's new".
-        let startup_restore = crate::window_hub::take_startup_restore(cx);
-        let is_first_startup_window = startup_restore.is_some();
-        let reopened_update = if let Some(restore) = startup_restore {
-            self.pending_restore = restore;
-            self.reopen_after_update(window, cx)
-        } else {
-            false
-        };
-        // Opt-in startup restore (D3): runs only on the first startup window when no CLI target
-        // and no update-restore tabs opened.
-        if is_first_startup_window && self.ws.is_empty() && !asked && !reopened_update {
-            self.restore_on_startup(window, cx);
-        }
-        let whats_new = if is_first_startup_window {
-            self.whats_new_for_start(cx)
-        } else {
-            None
-        };
-        let show_welcome = is_first_startup_window
-            && whats_new.is_none()
-            && self.welcome_for_start(asked, reopened_update, cx);
+        self.start_work = StartWork::Waiting { asked };
+        let notice = self.run_start_work(window, cx);
         // Always taken, so a prefetched shell the settings do not allow is killed right away.
         let prefetched = take_prefetched_shell();
         if Self::should_open_default_after_initial(
@@ -2636,12 +2649,37 @@ impl Root {
             );
         }
         // Last, so it is the tab in front: the notes of the version now running, or first-run welcome.
-        if let Some(w) = whats_new {
-            self.open_notice_tab(NoticeKind::WhatsNew(w), window, cx);
-        } else if show_welcome {
-            self.open_notice_tab(NoticeKind::Welcome, window, cx);
+        if let Some(kind) = notice {
+            self.open_notice_tab(kind, window, cx);
         }
         self.startup_restored = true;
+    }
+
+    /// The first start-up window's work (`StartWork`), when the store is open and only once:
+    /// restores update-restart tabs and the last session, and returns the notice tab to open
+    /// (What's new, else Welcome). Nothing while the store is not open: it stays waiting.
+    fn run_start_work(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<NoticeKind> {
+        let asked = self.start_work.take_when_ready(self.services_ready())?;
+        // Only the very first startup window restores update-restart tabs / startup restore and
+        // opens "What's new".
+        let restore = crate::window_hub::take_startup_restore(cx)?;
+        self.pending_restore = restore;
+        let reopened_update = self.reopen_after_update(window, cx);
+        // Opt-in startup restore (D3): runs only on the first startup window when no CLI target
+        // and no update-restore tabs opened (and no default tab yet: a store that opened late
+        // finds the window's default tab already there, and adds nothing to it).
+        if self.ws.is_empty() && !asked && !reopened_update {
+            self.restore_on_startup(window, cx);
+        }
+        if let Some(w) = self.whats_new_for_start(cx) {
+            return Some(NoticeKind::WhatsNew(w));
+        }
+        self.welcome_for_start(asked, reopened_update, cx)
+            .then_some(NoticeKind::Welcome)
     }
 
     /// Whether `open_initial` should open a fallback default local tab after processing `initial`.
@@ -23975,5 +24013,81 @@ mod fleet_diff_root_tests {
             extract_host_token("db-replica-02.internal").as_deref(),
             Some("db-replica-02.internal")
         );
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod start_notice_tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext};
+
+    fn notice_titles(root: &Entity<Root>, cx: &mut VisualTestContext) -> Vec<String> {
+        root.read_with(cx, |r, cx| {
+            r.ws.panes()
+                .filter(|(_, ps)| matches!(ps.view, Pane::Notice(_)))
+                .map(|(_, ps)| ps.view.title(cx))
+                .collect()
+        })
+    }
+
+    /// Audit 2 G8: the first window opened while the store had failed (busy, locked, being
+    /// retried) used up "the first start-up window" and the Welcome decision with it, so a
+    /// store that opened later never showed Welcome (or What's new). The decision waits for the
+    /// store: pending while it is not open, decided once when it is.
+    #[gpui::test]
+    fn welcome_waits_for_a_store_that_opens_late(cx: &mut TestAppContext) {
+        cx.update(|app| {
+            crate::window_hub::ensure_runtime(app);
+            crate::window_hub::on_store_opened(
+                Err(OpenFailure {
+                    path: std::path::PathBuf::from("/nonexistent/nekoterm.db"),
+                    message: "the database is busy".into(),
+                    newer_version: false,
+                }),
+                app,
+            );
+        });
+        let (root, vcx): (_, &mut VisualTestContext) =
+            cx.add_window_view(|w, cx| Root::new(w, cx, Vec::new(), true));
+        vcx.run_until_parked();
+        assert!(
+            notice_titles(&root, vcx).is_empty(),
+            "no Welcome while the store is not open"
+        );
+
+        // The store opens (a fresh profile): the window hears it as the hub tells every window.
+        let store = Store::open_in_memory().expect("store");
+        let settings = store.settings().unwrap_or_default();
+        let themes = store
+            .list_themes()
+            .unwrap_or_else(|_| nekoterm_store::theme::builtin_themes());
+        vcx.update(|window, app| {
+            crate::window_hub::on_store_opened(
+                Ok(Opened {
+                    store,
+                    settings,
+                    themes,
+                    profiles: Vec::new(),
+                    layouts: Vec::new(),
+                    trust_key: Arc::new(binding_trust::TrustKey::ephemeral()),
+                    sftp_resume_key: None,
+                    profile_existed: false,
+                    restore: (None, crate::update::restore::Taken::NoFile),
+                }),
+                app,
+            );
+            if !root.read(app).services_ready() {
+                root.update(app, |r, cx| r.on_runtime_store_ready(window, cx));
+            }
+        });
+        vcx.run_until_parked();
+        assert_eq!(notice_titles(&root, vcx), ["Welcome"]);
+
+        // Decided once: the store saying it is ready again opens nothing more.
+        vcx.update(|window, app| {
+            root.update(app, |r, cx| r.on_runtime_store_ready(window, cx));
+        });
+        vcx.run_until_parked();
+        assert_eq!(notice_titles(&root, vcx), ["Welcome"]);
     }
 }
