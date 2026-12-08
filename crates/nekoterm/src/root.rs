@@ -545,6 +545,9 @@ pub struct OpenFailure {
     pub newer_version: bool,
 }
 
+/// A user action on the panel, kept until the window first read the panel value.
+type PanelOp = Box<dyn FnOnce(&mut Root, &mut Window, &mut Context<Root>)>;
+
 enum Phase {
     Opening,
     Ready,
@@ -1295,9 +1298,20 @@ pub struct Root {
     panel_loaded: bool,
     /// The version of the app's panel value this window's copy is of (`Root::panel_follow`).
     panel_seen: u64,
-    /// The app's panel value as this window last took or sent it: what a change of this window
-    /// is made from (`left_panel::AppPanel::rebase`).
+    /// The app's panel value as this window last took or sent it, never with what this window
+    /// shows only for now (`Root::for_now`).
     panel_base: crate::left_panel::AppPanel,
+    /// What this window shows of the panel value: `panel_base` with this window's views shown
+    /// for now and their effects on the memory and the widths on top (the overlay; equal to the
+    /// base when there is none). A change of this window is made from it
+    /// (`left_panel::AppPanel::rebase`); when no view is shown for now any more the overlay is
+    /// committed as a whole, against the base (`Root::send_panel`).
+    panel_shown: crate::left_panel::AppPanel,
+    /// Sends are held: a change made only for now is under way (`Root::for_now`).
+    panel_holding: bool,
+    /// What the user did to the sides before this window first read the panel value, done
+    /// again on the value read (`Root::panel_or_later`).
+    panel_early: Vec<PanelOp>,
     /// Where the keyboard was in the Files view at the last draw (`left_panel::follow_focus`).
     focus_seen: Option<crate::left_panel::Which>,
     /// The panel's last plan and what it was made from (for the divider drags and nudges).
@@ -1926,6 +1940,9 @@ impl Root {
             panel_loaded: false,
             panel_seen: 0,
             panel_base: Default::default(),
+            panel_shown: Default::default(),
+            panel_holding: false,
+            panel_early: Vec::new(),
             focus_seen: None,
             last_plan: Rc::new(Cell::new(None)),
             right_last_plan: Rc::new(Cell::new(None)),
@@ -2531,10 +2548,12 @@ impl Root {
             if changed {
                 self.apply_settings(settings, themes, profiles, generation, window, cx);
             } else {
-                // The settings are as held: a read this window asked for after its folder write
-                // still tells it the write is on disk.
+                // The settings are as held: a read asked for after a write of the app-wide state
+                // (the panel's, a folder change) still tells its owner the write is on disk, and
+                // one the panel's hub refused before (a write was in flight) is offered again.
                 self.sidebar
                     .update(cx, |s, cx| s.on_settings(&settings, generation, cx));
+                self.panel_reads(&settings, generation, window, cx);
                 crate::mark_cache::assign_profiles(
                     &mut self.profiles,
                     &mut self.look_gen,
@@ -23072,6 +23091,185 @@ mod gpui_tests {
         });
     }
 
+    /// Second review of item 14, finding 1: a view shown only for now that the user then makes
+    /// the saved choice carries the memory it caused. Saved left: This computer | Server side
+    /// by side; a bookmark shortcut in window 2 shows the bookmarks there for now (This computer
+    /// gives way and is remembered as hidden from the pair); window 2's user then keeps what is
+    /// shown. The app value must remember it: the Files icon in window 1 (hide the file views,
+    /// then bring them back) brings the pair back side by side, and window 2 follows. Before,
+    /// the record stayed in window 2 and the icon brought Server back alone. (A gpui test: runs
+    /// on Linux, not on Windows.)
+    #[gpui::test]
+    fn a_view_shown_for_now_made_permanent_keeps_what_it_hid(cx: &mut TestAppContext) {
+        use crate::left_panel::{Arrange, Icon, PanelMode, Sides, View};
+        let w1 = cx.add_window(|w, cx| Root::new_shell_init(w, cx, true));
+        cx.update(|app| app.set_global(Services::new(Store::open_in_memory().expect("store"))));
+        let w2 = cx.add_window(|w, cx| Root::new_shell_init(w, cx, true));
+        for w in [w1, w2] {
+            let _ = w.update(cx, |r, window, cx| {
+                r.phase = Phase::Ready;
+                r.sync_focus(window, cx);
+            });
+        }
+        cx.run_until_parked();
+        let settle = |cx: &mut TestAppContext| {
+            cx.run_until_parked();
+            cx.update(|app| crate::window_hub::reload_all(false, None, app));
+            cx.run_until_parked();
+        };
+        let pair = PanelMode::alone(View::LocalFiles).next_to(
+            View::LocalFiles,
+            View::Files,
+            false,
+            Arrange::SideBySide,
+        );
+        let _ = w1.update(cx, |r, window, cx| {
+            r.set_sides(
+                Sides {
+                    left: Some(pair),
+                    right: None,
+                    bottom: None,
+                },
+                window,
+                cx,
+            )
+        });
+        settle(cx);
+        let _ = w2.update(cx, |r, window, cx| r.ensure_bookmarks_visible(window, cx));
+        cx.run_until_parked();
+        let shown = w2
+            .update(cx, |r, _, _| {
+                assert!(r.panel.sides.holds(View::Bookmarks), "{:?}", r.panel.sides);
+                assert!(
+                    !r.panel.sides.holds(View::LocalFiles),
+                    "{:?}",
+                    r.panel.sides
+                );
+                r.panel.sides
+            })
+            .expect("window");
+        // The user keeps what is shown.
+        let _ = w2.update(cx, |r, window, cx| r.set_sides(shown, window, cx));
+        settle(cx);
+        for _ in 0..2 {
+            let _ = w1.update(cx, |r, window, cx| r.rail_pick(Icon::Files, window, cx));
+            settle(cx);
+        }
+        for (n, w) in [(1, w1), (2, w2)] {
+            let _ = w.update(cx, |r, _, _| {
+                let side = r.panel.sides.side_of(View::Files).expect("Server is back");
+                let m = r.panel.sides.get(side).expect("its side");
+                assert_eq!(m.arrange(), Arrange::SideBySide, "window {n}: {m:?}");
+                assert_eq!(m.cell_of(View::LocalFiles), Some(0), "window {n}: {m:?}");
+                assert_eq!(m.cell_of(View::Files), Some(1), "window {n}: {m:?}");
+            });
+        }
+    }
+
+    /// Second review of item 14, finding 6: a rail click before the window first read the panel
+    /// (the store still opening) was a change from the default layout, and replaced the whole
+    /// saved side. It is now the click itself, done again on the layout read: the Files icon
+    /// on the saved pair (all that is shown) collapses the sides to the rail and keeps the pair
+    /// (on the default layout it would have put the file views beside the bookmarks, and that
+    /// side replaced the pair), and a second click opens the pair side by side again.
+    #[gpui::test]
+    fn a_rail_click_before_the_first_read_acts_on_the_saved_layout(cx: &mut TestAppContext) {
+        use crate::left_panel::{Arrange, Docking, Icon, PanelMode, Sides, View};
+        let w1 = cx.add_window(|w, cx| Root::new_shell_init(w, cx, true));
+        let pair = PanelMode::alone(View::LocalFiles).next_to(
+            View::LocalFiles,
+            View::Files,
+            false,
+            Arrange::SideBySide,
+        );
+        let saved = Docking {
+            sides: Sides {
+                left: Some(pair),
+                right: None,
+                bottom: None,
+            },
+            ..Docking::default()
+        };
+        let store = Store::open_in_memory().expect("store");
+        store
+            .update_settings(|st| {
+                for (k, v) in saved.to_settings() {
+                    if let Some(v) = v {
+                        st.extra.insert(k.to_string(), v);
+                    }
+                }
+                st.extra.insert(
+                    crate::app::ui_keys::SIDEBAR_VISIBLE.to_string(),
+                    serde_json::json!(true),
+                );
+            })
+            .expect("stored");
+        let _ = w1.update(cx, |r, window, cx| {
+            assert!(!r.panel_loaded);
+            assert!(matches!(r.phase, Phase::Opening), "the store still opens");
+            r.rail_pick(Icon::Files, window, cx);
+            assert_eq!(r.panel_early.len(), 1, "kept for the read");
+        });
+        cx.update(|app| app.set_global(Services::new(store.clone())));
+        cx.update(|app| crate::window_hub::reload_all(false, None, app));
+        cx.run_until_parked();
+        let _ = w1.update(cx, |r, _, _| {
+            assert!(r.panel_early.is_empty());
+            assert!(!r.sidebar_visible, "collapsed by the click");
+            assert_eq!(r.panel_saved, saved.sides, "the pair is kept");
+        });
+        let (v, _) = cx.update(|app| crate::window_hub::panel(app).expect("read"));
+        assert_eq!(
+            v.layout.sides, saved.sides,
+            "the app's value keeps the pair"
+        );
+        let _ = w1.update(cx, |r, window, cx| r.rail_pick(Icon::Files, window, cx));
+        cx.run_until_parked();
+        let _ = w1.update(cx, |r, _, _| {
+            assert!(r.sidebar_visible);
+            let m = r.panel.sides.left.expect("the left side");
+            assert_eq!(m.arrange(), Arrange::SideBySide, "{m:?}");
+            assert_eq!(m.cell_of(View::LocalFiles), Some(0), "{m:?}");
+            assert_eq!(m.cell_of(View::Files), Some(1), "{m:?}");
+        });
+    }
+
+    /// A view shown only for now in a window that then closes: nothing of it is sent.
+    #[gpui::test]
+    fn a_view_shown_for_now_in_a_closing_window_sends_nothing(cx: &mut TestAppContext) {
+        use crate::left_panel::{PanelMode, Sides};
+        let w1 = cx.add_window(|w, cx| Root::new_shell_init(w, cx, true));
+        cx.update(|app| app.set_global(Services::new(Store::open_in_memory().expect("store"))));
+        let w2 = cx.add_window(|w, cx| Root::new_shell_init(w, cx, true));
+        for w in [w1, w2] {
+            let _ = w.update(cx, |r, window, cx| {
+                r.phase = Phase::Ready;
+                r.sync_focus(window, cx);
+            });
+        }
+        cx.run_until_parked();
+        let _ = w1.update(cx, |r, window, cx| {
+            r.set_sides(
+                Sides {
+                    left: Some(PanelMode::BOOKMARKS),
+                    right: None,
+                    bottom: None,
+                },
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        cx.update(|app| crate::window_hub::reload_all(false, None, app));
+        cx.run_until_parked();
+        let before = cx.update(|app| crate::window_hub::panel(app).expect("read"));
+        let _ = w2.update(cx, |r, window, cx| r.reveal_dock_files(window, cx));
+        let _ = w2.update(cx, |_, window, _| window.remove_window());
+        cx.run_until_parked();
+        let after = cx.update(|app| crate::window_hub::panel(app).expect("read"));
+        assert_eq!(after, before, "nothing of the view shown for now was sent");
+    }
+
     /// Review finding 5 of item 14: a window showing a view only for now (Server revealed for
     /// a drop) never puts it in the app's memory, and a send of anything else (a width drag)
     /// never rolls back what another window changed in the memory. (A gpui test: runs on
@@ -23370,7 +23568,8 @@ mod gpui_tests {
             cx.update(|window, _| window.refresh());
             cx.run_until_parked();
         };
-        // What the panel saved, read back as a settings reload does.
+        // What the panel saved, read back as a settings reload does (and so in the store: a
+        // read is of what the store holds, and the panel's writer applies its changes to that).
         let reload = |cx: &mut VisualTestContext| {
             cx.update(|window, app| {
                 root.update(app, |r, cx| {
@@ -23381,6 +23580,10 @@ mod gpui_tests {
                         if let Some(v) = v {
                             s.extra.insert(k.to_string(), v);
                         }
+                    }
+                    if let Some(svc) = crate::app::services(cx) {
+                        let held = s.extra.clone();
+                        let _ = svc.store().update_settings(|st| st.extra.extend(held));
                     }
                     r.load_panel(&s, None, window, cx);
                 })

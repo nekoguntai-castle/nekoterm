@@ -591,18 +591,29 @@ pub fn recents_for<E>(
 }
 
 /// Write folder changes onto the set the settings hold, in one settings update.
-fn write_folder_ops(svc: &crate::app::Services, ops: &[(String, bool)]) -> Result<(), String> {
-    svc.store()
-        .update_settings(|st| {
-            let now = extra_strings(st, ui_keys::EXPANDED_GROUPS);
-            let next = crate::folder_open::apply_ops(now, ops);
-            st.extra.insert(
-                ui_keys::EXPANDED_GROUPS.to_string(),
-                serde_json::json!(next),
-            );
-        })
-        .map(|_| ())
-        .map_err(|e| describe_store_error(&e))
+/// Write folder changes `ops` (write `batch`) onto the set the settings hold, in one update, if
+/// no later write of this window was committed (`commit`: the quit's write is never overwritten
+/// by an older one still in flight).
+fn write_folder_ops(
+    svc: &crate::app::Services,
+    commit: &std::sync::Mutex<u64>,
+    batch: u64,
+    ops: &[(String, bool)],
+) -> Result<(), String> {
+    crate::main_bounds::commit_if_newer(commit, batch, || {
+        svc.store()
+            .update_settings(|st| {
+                let now = extra_strings(st, ui_keys::EXPANDED_GROUPS);
+                let next = crate::folder_open::apply_ops(now, ops);
+                st.extra.insert(
+                    ui_keys::EXPANDED_GROUPS.to_string(),
+                    serde_json::json!(next),
+                );
+            })
+            .map(|_| ())
+    })
+    .map(|_| ())
+    .map_err(|e| describe_store_error(&e))
 }
 
 /// The open folders the settings hold (None: the key is absent, none open).
@@ -922,6 +933,8 @@ pub struct Sidebar {
     folders: crate::folder_open::FolderOpen,
     /// Numbers the writes of folder changes.
     folders_batch: u64,
+    /// The last folder write committed (`write_folder_ops`).
+    folders_commit: Arc<std::sync::Mutex<u64>>,
     expanded_initialised: bool,
     expanded_save_gen: u64,
     query: String,
@@ -1025,6 +1038,7 @@ impl Sidebar {
             expansion: Expansion::default(),
             folders: Default::default(),
             folders_batch: 0,
+            folders_commit: Default::default(),
             expanded_initialised: false,
             expanded_save_gen: 0,
             query: String::new(),
@@ -1395,9 +1409,10 @@ impl Sidebar {
                 if ops.is_empty() {
                     return;
                 }
+                let commit = this.folders_commit.clone();
                 with_store(
                     cx,
-                    move |svc| write_folder_ops(svc, &ops),
+                    move |svc| write_folder_ops(svc, &commit, batch, &ops),
                     move |this: &mut Sidebar, r, cx| {
                         let res = r.unwrap_or_else(|| Err("no store".to_string()));
                         // The first read that carries the write: the one asked for now.
@@ -1406,7 +1421,8 @@ impl Sidebar {
                         } else {
                             0
                         };
-                        let failures = this.folders.landed(batch, res.is_ok(), fresh);
+                        let ok_now = res.is_ok();
+                        let failures = this.folders.landed(batch, ok_now, fresh);
                         if let Err(why) = res {
                             eprintln!("nekoterm: could not save the open folders: {why}");
                             if failures == crate::folder_open::WRITE_TRIES {
@@ -1419,8 +1435,11 @@ impl Sidebar {
                                 );
                             }
                         }
-                        // A failed write is sent again by itself (and at quit).
-                        if let Some(wait) = this.folders.retry_delay() {
+                        // Changes made while it was in flight go now; a failed write is sent again
+                        // by itself (and at quit).
+                        if ok_now && this.folders.waiting() {
+                            this.save_expanded_later(cx);
+                        } else if let Some(wait) = this.folders.retry_delay() {
                             cx.spawn(async move |this, cx| {
                                 cx.background_executor().timer(wait).await;
                                 let _ = this.update(cx, |this, cx| this.save_expanded_later(cx));
@@ -1441,11 +1460,12 @@ impl Sidebar {
             return;
         };
         self.folders_batch += 1;
-        let ops = self.folders.take_batch(self.folders_batch);
+        let batch = self.folders_batch;
+        let ops = self.folders.take_for_quit(batch);
         if ops.is_empty() {
             return;
         }
-        if let Err(why) = write_folder_ops(&svc, &ops) {
+        if let Err(why) = write_folder_ops(&svc, &self.folders_commit, batch, &ops) {
             eprintln!("nekoterm: could not save the open folders at quit: {why}");
         }
     }
