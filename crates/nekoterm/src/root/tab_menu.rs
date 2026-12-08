@@ -810,12 +810,12 @@ impl Root {
         let can_duplicate = match &ps.view {
             Pane::Local(_) => true,
             Pane::Ssh(v) if v.read(cx).is_files_pane() => {
-                !ps.private && !ps.is_edited(cx) && ps.bookmark_id.is_some()
+                !ps.private && !ps.is_edited(cx) && ps.live_bookmark_id(cx).is_some()
             }
             Pane::Ssh(_) | Pane::Stream(_) => {
                 !ps.private
                     && !ps.is_edited(cx)
-                    && (ps.bookmark_id.is_some() || ps.quick_text.is_some())
+                    && (ps.live_bookmark_id(cx).is_some() || ps.quick_text.is_some())
             }
             Pane::RemoteDesktop(_) | Pane::Notice(_) => false,
         };
@@ -1252,7 +1252,7 @@ impl Root {
         let Some(ps) = self.ws.pane(t.active) else {
             return;
         };
-        let bookmark_id = ps.bookmark_id.clone();
+        let bookmark_id = ps.live_bookmark_id(cx).map(str::to_string);
         let quick_text = ps.quick_text.clone();
         let private = ps.private;
         let edited = ps.is_edited(cx);

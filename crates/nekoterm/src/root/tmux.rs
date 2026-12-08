@@ -1283,7 +1283,7 @@ impl Root {
                     view: pane,
                     title: clean_name.clone(),
                     osc: String::new(),
-                    bookmark_id: gw_bookmark_id.clone(),
+                    opened_from: OpenedFrom::new(gw_bookmark_id.clone()),
                     fingerprint: None,
                     layers: virt_layers.clone(),
                     log: LogMeta {
