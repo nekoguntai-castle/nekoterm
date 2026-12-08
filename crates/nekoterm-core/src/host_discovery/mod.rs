@@ -417,6 +417,26 @@ pub(crate) enum RunOutcome {
     Failed(String),
 }
 
+pub(crate) fn classify_cmd_result(
+    success: bool,
+    status_text: &str,
+    out_bytes: Vec<u8>,
+    err_bytes: &[u8],
+) -> RunOutcome {
+    if out_bytes.len() > MAX_STDOUT_BYTES {
+        RunOutcome::Failed("output exceeded 2 MiB limit".into())
+    } else if !success {
+        let err_msg = sanitize_text(&String::from_utf8_lossy(err_bytes), 200);
+        if err_msg.is_empty() {
+            RunOutcome::Failed(format!("exited with {status_text}"))
+        } else {
+            RunOutcome::Failed(err_msg)
+        }
+    } else {
+        RunOutcome::Ok(out_bytes)
+    }
+}
+
 /// Run a discovery subprocess directly without a shell, enforcing `timeout`,
 /// a 2 MiB stdout cap, a 4 KiB stderr cap, and no blocking `.join()` on timeout.
 pub(crate) fn run_bounded_cmd(program: &str, args: &[&str], timeout: Duration) -> RunOutcome {
@@ -531,22 +551,20 @@ pub(crate) fn run_bounded_cmd(program: &str, args: &[&str], timeout: Duration) -
         return RunOutcome::Failed("command timed out".into());
     };
 
-    if !st.success() {
+    if out_bytes.len() > MAX_STDOUT_BYTES {
+        return RunOutcome::Failed("output exceeded 2 MiB limit".into());
+    }
+
+    let err_bytes = if !st.success() {
         let err_rem = deadline
             .saturating_duration_since(Instant::now())
             .min(Duration::from_millis(250));
-        let err_bytes = err_rx.recv_timeout(err_rem).unwrap_or_default();
-        let err_msg = sanitize_text(&String::from_utf8_lossy(&err_bytes), 200);
-        if err_msg.is_empty() {
-            RunOutcome::Failed(format!("exited with {st}"))
-        } else {
-            RunOutcome::Failed(err_msg)
-        }
-    } else if out_bytes.len() > MAX_STDOUT_BYTES {
-        RunOutcome::Failed("output exceeded 2 MiB limit".into())
+        err_rx.recv_timeout(err_rem).unwrap_or_default()
     } else {
-        RunOutcome::Ok(out_bytes)
-    }
+        Vec::new()
+    };
+
+    classify_cmd_result(st.success(), &st.to_string(), out_bytes, &err_bytes)
 }
 
 /// Sort discovered hosts deterministically (online first, then case-insensitive name, then id).
@@ -782,6 +800,16 @@ mod tests {
         assert!(cfg.aws_region.is_none());
     }
 
+    #[test]
+    fn oversize_stdout_beats_nonzero_exit_such_as_sigpipe() {
+        let huge = vec![b'x'; MAX_STDOUT_BYTES + 1];
+        let outcome = classify_cmd_result(false, "signal: 13 (SIGPIPE)", huge, b"Broken pipe");
+        assert!(
+            matches!(outcome, RunOutcome::Failed(ref m) if m.contains("2 MiB")),
+            "oversized stdout must report the 2 MiB limit even when child exits with SIGPIPE"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn bounded_runner_handles_timeout_grandchild_pipe_and_oversized_stdout() {
@@ -804,10 +832,11 @@ mod tests {
         assert!(matches!(out, RunOutcome::Failed(ref m) if m.contains("timed out")));
         assert!(start.elapsed() < Duration::from_millis(1500));
 
-        // Output exceeding 2 MiB is rejected cleanly.
+        // Output exceeding 2 MiB (large enough to trigger SIGPIPE after reader stops at 2 MiB + 1)
+        // is reported cleanly as exceeding the 2 MiB limit.
         let oversized = run_bounded_cmd(
             "sh",
-            &["-c", "head -c 2100000 /dev/zero"],
+            &["-c", "head -c 2500000 /dev/zero"],
             Duration::from_secs(4),
         );
         assert!(matches!(oversized, RunOutcome::Failed(ref m) if m.contains("2 MiB")));

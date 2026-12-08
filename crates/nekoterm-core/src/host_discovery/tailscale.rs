@@ -42,9 +42,9 @@ struct TailscalePeerJson {
 
 /// Platform-specific fallback binary paths when `tailscale` is not on `PATH`.
 pub fn fallback_paths(env: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
-    let mut out = Vec::new();
     #[cfg(windows)]
     {
+        let mut out = Vec::new();
         let join =
             |base: &str, rest: &str| format!("{}\\{}", base.trim_end_matches(['\\', '/']), rest);
         for key in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
@@ -55,17 +55,18 @@ pub fn fallback_paths(env: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
                 }
             }
         }
+        out
     }
     #[cfg(target_os = "macos")]
     {
         let _ = env;
-        out.push("/Applications/Tailscale.app/Contents/MacOS/Tailscale".into());
+        vec!["/Applications/Tailscale.app/Contents/MacOS/Tailscale".into()]
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let _ = env;
+        Vec::new()
     }
-    out
 }
 
 fn run_tailscale_status() -> RunOutcome {

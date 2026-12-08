@@ -353,6 +353,13 @@ impl HostDiscoveryDialog {
                 cx.emit(AppRequest::CloseDialog);
             }
             HostConnect::LocalPty { .. } => {
+                if let Err(e) = local_spawn_spec(&host.connect, 80, 24) {
+                    cx.emit(AppRequest::Toast(
+                        crate::ui::toast::ToastLevel::Error,
+                        e.to_string(),
+                    ));
+                    return;
+                }
                 if !self.in_flight.begin() {
                     return;
                 }
@@ -381,21 +388,24 @@ impl HostDiscoveryDialog {
         if !self.in_flight.begin() {
             return;
         }
-        cx.emit(AppRequest::CloseDialog);
+        // Emit Open BEFORE CloseDialog: Root::remove_modal drops the modal's subscription on
+        // CloseDialog, so emitting CloseDialog first would drop the subsequent Open event.
         cx.emit(AppRequest::Open(DialogKind::Editor(EditTarget::New {
             group_id: None,
             prefill: Some(Box::new(bm)),
         })));
+        cx.emit(AppRequest::CloseDialog);
     }
 
     fn open_discovery_settings(&mut self, cx: &mut Context<Self>) {
         if !self.in_flight.begin() {
             return;
         }
-        cx.emit(AppRequest::CloseDialog);
+        // Emit Open BEFORE CloseDialog so Root receives Open before unsubscribing this modal.
         cx.emit(AppRequest::Open(DialogKind::Settings(
             SettingsSection::Connections,
         )));
+        cx.emit(AppRequest::CloseDialog);
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1018,10 +1028,146 @@ mod ui_tests {
     }
 
     #[gpui::test]
+    fn save_and_settings_emit_open_before_close_when_close_unsubscribes(cx: &mut TestAppContext) {
+        let host = DiscoveredHost {
+            source: HostSource::Tailscale,
+            id: "ts:1".into(),
+            name: "box".into(),
+            address: "100.64.0.5".into(),
+            detail: "linux".into(),
+            tags: vec![],
+            online: true,
+            connect: HostConnect::Ssh {
+                host: "100.64.0.5".into(),
+                port: 22,
+                user: None,
+            },
+        };
+
+        // Case 1: save_as_bookmark delivers Open(Editor) BEFORE CloseDialog drops the subscription.
+        {
+            let (dialog, vcx): (_, &mut VisualTestContext) =
+                cx.add_window_view(HostDiscoveryDialog::new);
+            let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::<&'static str>::new()));
+            let sub_slot: std::rc::Rc<std::cell::RefCell<Option<Subscription>>> =
+                std::rc::Rc::new(std::cell::RefCell::new(None));
+            let ev_c = events.clone();
+            let sub_c = sub_slot.clone();
+            vcx.update(|_, app| {
+                let sub = app.subscribe(&dialog, move |_d, req: &AppRequest, _cx| match req {
+                    AppRequest::Open(DialogKind::Editor(_)) => {
+                        ev_c.borrow_mut().push("open_editor");
+                    }
+                    AppRequest::CloseDialog => {
+                        ev_c.borrow_mut().push("close");
+                        // Mirror Root::remove_modal dropping the modal's subscription immediately.
+                        let _ = sub_c.borrow_mut().take();
+                    }
+                    _ => {}
+                });
+                *sub_slot.borrow_mut() = Some(sub);
+            });
+            dialog.update(vcx, |d, cx| d.save_as_bookmark(&host, cx));
+            vcx.run_until_parked();
+            assert_eq!(*events.borrow(), vec!["open_editor", "close"]);
+        }
+
+        // Case 2: open_discovery_settings delivers Open(Settings) BEFORE CloseDialog unsubscribes.
+        {
+            let (dialog, vcx): (_, &mut VisualTestContext) =
+                cx.add_window_view(HostDiscoveryDialog::new);
+            let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::<&'static str>::new()));
+            let sub_slot: std::rc::Rc<std::cell::RefCell<Option<Subscription>>> =
+                std::rc::Rc::new(std::cell::RefCell::new(None));
+            let ev_c = events.clone();
+            let sub_c = sub_slot.clone();
+            vcx.update(|_, app| {
+                let sub = app.subscribe(&dialog, move |_d, req: &AppRequest, _cx| match req {
+                    AppRequest::Open(DialogKind::Settings(SettingsSection::Connections)) => {
+                        ev_c.borrow_mut().push("open_settings");
+                    }
+                    AppRequest::CloseDialog => {
+                        ev_c.borrow_mut().push("close");
+                        let _ = sub_c.borrow_mut().take();
+                    }
+                    _ => {}
+                });
+                *sub_slot.borrow_mut() = Some(sub);
+            });
+            dialog.update(vcx, |d, cx| d.open_discovery_settings(cx));
+            vcx.run_until_parked();
+            assert_eq!(*events.borrow(), vec!["open_settings", "close"]);
+        }
+    }
+
+    #[gpui::test]
+    fn invalid_local_connect_toasts_without_closing_or_locking_in_flight(cx: &mut TestAppContext) {
+        let (dialog, cx): (_, &mut VisualTestContext) =
+            cx.add_window_view(HostDiscoveryDialog::new);
+        let toasts = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let opens = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let closes = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let t_c = toasts.clone();
+        let o_c = opens.clone();
+        let cl_c = closes.clone();
+        cx.update(|_, app| {
+            app.subscribe(&dialog, move |_d, req: &AppRequest, _cx| match req {
+                AppRequest::Toast(crate::ui::toast::ToastLevel::Error, _) => t_c.set(t_c.get() + 1),
+                AppRequest::OpenDiscoveredLocal { .. } => o_c.set(o_c.get() + 1),
+                AppRequest::CloseDialog => cl_c.set(cl_c.get() + 1),
+                _ => {}
+            })
+            .detach();
+        });
+
+        let bad_local = DiscoveredHost {
+            source: HostSource::LocalVm,
+            id: "bad".into(),
+            name: "bad".into(),
+            address: "x".into(),
+            detail: String::new(),
+            tags: vec![],
+            online: true,
+            connect: HostConnect::LocalPty {
+                program: "sh".into(),
+                args: vec!["-c".into(), "id".into()],
+            },
+        };
+        let good_local = DiscoveredHost {
+            source: HostSource::LocalVm,
+            id: "wsl:Ubuntu".into(),
+            name: "Ubuntu".into(),
+            address: "wsl".into(),
+            detail: "WSL 2".into(),
+            tags: vec![],
+            online: true,
+            connect: HostConnect::LocalPty {
+                program: "wsl.exe".into(),
+                args: vec!["-d".into(), "Ubuntu".into()],
+            },
+        };
+        dialog.update(cx, |d, cx| {
+            d.connect_host(&bad_local, cx);
+            assert!(
+                !d.in_flight.is_running(),
+                "invalid local spec must not arm in_flight"
+            );
+            d.connect_host(&good_local, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(toasts.get(), 1);
+        assert_eq!(opens.get(), 1);
+        assert_eq!(closes.get(), 1);
+    }
+
+    #[gpui::test]
     fn host_discovery_dialog_fits_640x480(cx: &mut TestAppContext) {
         let (host, cx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
             let dialog = cx.new(|cx| {
                 let mut d = HostDiscoveryDialog::new(window, cx);
+                // Advance refresh_gen so the live background discovery started by `new()` is
+                // discarded when it finishes and cannot overwrite our synthetic test snapshot.
+                d.refresh_gen = d.refresh_gen.wrapping_add(1);
                 d.loading = false;
                 d.snapshot = Some(DiscoverySnapshot {
                     statuses: vec![
@@ -1056,7 +1202,13 @@ mod ui_tests {
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
 
-        let _ = host;
+        let dialog = host.read_with(cx, |h, _| h.dialog.clone());
+        let host_count = dialog.read_with(cx, |d, _| d.snapshot.as_ref().map(|s| s.hosts.len()));
+        assert_eq!(
+            host_count,
+            Some(10),
+            "synthetic snapshot must not be overwritten by the initial background refresh"
+        );
         let window_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(640.0), px(480.0)));
         let frame = cx.debug_bounds("modal-frame").expect("modal-frame drawn");
         let body = cx.debug_bounds("modal-body").expect("modal-body drawn");
