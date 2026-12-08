@@ -70,11 +70,17 @@ pub fn strip_target_password(target: &str) -> String {
     }
 }
 
-/// Resolve the target through `~/.ssh/config` into connection options, and a label for the tab.
+/// Resolve the target with an empty ssh_config into connection options, and a label for the
+/// tab. Test-only and hermetic: neither `~/.ssh/config` nor `NEKOTERM_SSH_CONFIG` is read (a
+/// test that needs a config passes it to [`resolve_in`]).
 #[cfg(test)]
 pub fn resolve(args: &SshArgs) -> Result<(ConnectOptions, String), String> {
     resolve_in(args, || {
-        SshConfig::load_default_cached().map_err(|e| e.to_string())
+        Ok(Arc::new(SshConfig::parse(
+            "",
+            std::path::Path::new("config"),
+            std::path::Path::new("."),
+        )))
     })
 }
 
@@ -6654,10 +6660,7 @@ mod tests {
 
     #[test]
     fn target_syntax_resolves_without_a_config_file() {
-        // Point the config at a file that does not exist: plain host specs still resolve.
-        let dir = std::env::temp_dir().join("nekoterm-test-no-config");
-        // SAFETY: tests in this crate do not read this variable concurrently.
-        unsafe { std::env::set_var("NEKOTERM_SSH_CONFIG", dir.join("config")) };
+        // With no ssh_config at all (`resolve` passes an empty one), plain host specs resolve.
         let (o, label) = resolve(&SshArgs {
             target: "alice@example.org:2222".into(),
             ..SshArgs::default()
@@ -6710,14 +6713,6 @@ mod tests {
 
     #[test]
     fn a_password_in_the_address_is_refused_and_never_echoed() {
-        unsafe {
-            std::env::set_var(
-                "NEKOTERM_SSH_CONFIG",
-                std::env::temp_dir()
-                    .join("nekoterm-test-no-config")
-                    .join("config"),
-            )
-        };
         for bad in [
             "alice:hunter2@example.org",
             "alice:hunter2@example.org:2222",
