@@ -3322,7 +3322,7 @@ impl Render for Sidebar {
                 .debug_selector(move || id.to_string())
                 .flex_none()
                 .h(px(26.0))
-                .px(px(5.0))
+                .px(px(4.0))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -3405,7 +3405,7 @@ impl Render for Sidebar {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(3.0))
+            .gap(px(2.0))
             .p(px(6.0))
             .child(search_box)
             .child(with_tooltip(

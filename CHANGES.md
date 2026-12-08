@@ -5,6 +5,14 @@ section of its own version in a "What's new" tab, once, the first time it runs a
 and the notes of a release are taken from the same section. One heading per version, `## ` and
 the version exactly as `nekoterm --version` prints it; plain lines and `- ` bullets only.
 
+## 0.2.0-rc.2
+
+UI polish and release-pipeline hardening on top of 0.2.0-rc.1.
+
+Polish
+- Compacted sidebar header button padding and shortened the bookmark search placeholder so it fits cleanly beside the Discover Hosts button at default sidebar width.
+- Sized the Setup Shell Integration button naturally inside the Fleet Diff drawer instead of stretching across the full panel width.
+
 ## 0.2.0-rc.1
 
 First release candidate for v0.2.0: full RDP NLA/clipboard/resize, Live Broadcast Fleet Diff, native tmux -CC control mode, SFTP inline quick-preview, FIDO2 hardware security keys, and dynamic host discovery.
