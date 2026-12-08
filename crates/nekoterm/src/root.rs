@@ -6829,7 +6829,8 @@ impl Root {
     // ---------------------------------------------------------------- tab tear-off & transfer
 
     fn tear_off_tab_by_id(&mut self, tab_id: u64, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.ws.tabs.len() <= 1 {
+        // A tmux session with its windows is one tab of the main row.
+        if self.main_row_tab_ids().len() <= 1 {
             self.toast(
                 ToastLevel::Info,
                 "This is the only tab in this window.".into(),
@@ -6850,7 +6851,7 @@ impl Root {
         !self.closing_window
             && self.modals.is_empty()
             && !self.is_tmux_tab(tab_id)
-            && self.ws.tabs.len() > 1
+            && self.main_row_tab_ids().len() > 1
             && self.ws.tab_index_by_id(tab_id).is_some()
     }
 
