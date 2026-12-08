@@ -824,3 +824,46 @@ fn the_colour_follows_the_session_when_the_gateway_switches_session(cx: &mut Tes
         assert_eq!(color_of(r, g.tab_id), own(build));
     });
 }
+
+#[gpui::test]
+fn renaming_the_attached_session_repaints_and_changes_the_row_title(cx: &mut TestAppContext) {
+    let (root, cx) = test_root(cx);
+    let g = root.update_in(cx, |r, window, cx| {
+        let g = add_gateway_tab(r, "g", window, cx);
+        attach(r, &g, window, cx);
+        g
+    });
+    cx.run_until_parked();
+    let repaints = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = repaints.clone();
+    cx.update(|_, app| {
+        app.observe(&root, move |_, _| {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        })
+        .detach();
+    });
+    let title = |r: &Root, cx: &gpui::App| {
+        let specs = r.tab_specs(cx);
+        let rows = r.tmux_rows_for(&specs);
+        let sessions = r.tmux_sessions(&specs);
+        r.main_row_specs(&specs, &rows, &sessions).0[0]
+            .title
+            .clone()
+    };
+    root.update_in(cx, |r, window, cx| {
+        feed(r, &g, "%session-renamed $5 elsewhere\n", window, cx);
+    });
+    assert_eq!(
+        repaints.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "another session's rename changes nothing here"
+    );
+    root.update_in(cx, |r, window, cx| {
+        feed(r, &g, "%session-renamed $0 deploys\n", window, cx);
+        assert!(title(r, cx).starts_with("deploys \u{b7} "));
+    });
+    assert!(
+        repaints.load(std::sync::atomic::Ordering::SeqCst) > 0,
+        "the rename asked for a repaint"
+    );
+}

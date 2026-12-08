@@ -1521,6 +1521,10 @@ impl Root {
                 TmuxUiAction::ActiveWindowChanged => {
                     need_notify = true;
                 }
+                TmuxUiAction::SessionRenamed => {
+                    // The row title, the picker and the Overview read the name when drawn.
+                    need_title_refresh = true;
+                }
                 TmuxUiAction::Exited { reason, torn_down } => {
                     let orig_label = self
                         .tmux_gateways
