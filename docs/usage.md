@@ -155,6 +155,12 @@ case; off by default) and **.\*** (the query is a regular expression; off by def
 * A regular expression that does not compile shows "Not a valid pattern". The bar is shown per pane; with a full-screen program
   (alternate screen) only that screen is searched.
 
+## tmux sessions (control mode)
+
+When a tab runs `tmux -CC`, NekoTerm shows the session as one tab in the main row (the gateway tab) and, while that session is selected, a second row with its Overview and one tab per tmux window, followed by "+" for a new window. The windows are not in the main row, and the tab number keys, next and previous tab, Move tab and the Close other tabs commands count a session once. Next and Previous tmux window step through the second row.
+
+Known limit: tmux does not announce `swap-window` or other reordering, so after one the second row's order and its index labels are corrected at the next window add, close or window change, not at once.
+
 ## Closing a pane or tab
 
 With "Ask before closing tabs, panes or windows with running sessions" on (the default), closing a pane, a tab or the window
