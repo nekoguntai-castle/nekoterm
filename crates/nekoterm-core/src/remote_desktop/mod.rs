@@ -104,7 +104,6 @@ pub struct RemoteDesktopConfig {
     pub cert_verifier: Option<CertVerifyCallback>,
     pub security_mode: RdpSecurityMode,
     pub clipboard_mode: RdpClipboardMode,
-    pub dynamic_resize: bool,
 }
 
 impl Default for RemoteDesktopConfig {
@@ -124,7 +123,6 @@ impl Default for RemoteDesktopConfig {
             cert_verifier: None,
             security_mode: RdpSecurityMode::Auto,
             clipboard_mode: RdpClipboardMode::Off,
-            dynamic_resize: true,
         }
     }
 }
@@ -146,7 +144,6 @@ impl fmt::Debug for RemoteDesktopConfig {
             .field("cert_verifier", &self.cert_verifier.is_some())
             .field("security_mode", &self.security_mode)
             .field("clipboard_mode", &self.clipboard_mode)
-            .field("dynamic_resize", &self.dynamic_resize)
             .finish()
     }
 }
@@ -317,9 +314,45 @@ pub enum RemoteDesktopEvent {
         height: u16,
     },
     DynamicResizeSupported(bool),
+    /// What the session did with one `RemoteDesktopCommand::RequestResize`, or that a layout it
+    /// sent got no answer. Every `RequestResize` gets exactly one outcome.
+    ResizeOutcome(ResizeOutcome),
     Bell,
     ServerClipboard(String),
     Disconnected(DisconnectReason),
+}
+
+/// What became of a desktop resize the UI asked for (`RemoteDesktopCommand::RequestResize`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResizeOutcome {
+    /// The `id` of the `RequestResize` this answers. The UI applies an outcome only to the request
+    /// with this id, so an outcome for an earlier request of the same size cannot end a newer one.
+    pub id: u64,
+    /// The size the UI asked for, as given in `RequestResize`.
+    pub asked: (u16, u16),
+    pub result: ResizeResult,
+}
+
+/// See [`ResizeOutcome`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResizeResult {
+    /// A monitor layout for `size` (after alignment and area scaling) was sent to the server.
+    Sent { size: (u16, u16) },
+    /// Not sent: after alignment the desktop is already at `size`.
+    AlreadyAtSize { size: (u16, u16) },
+    /// Not sent: a layout for the same aligned `size` is already waiting for the server.
+    InFlight { size: (u16, u16) },
+    /// Not sent: the server has no Display Control channel.
+    Unsupported,
+    /// Not sent: the session is view-only.
+    ViewOnly,
+    /// Not sent: a newer request replaced this one while the server was reactivating.
+    Superseded,
+    /// Not sent: `RemoteDesktopCommand::CancelResize` dropped it.
+    Cancelled,
+    /// The layout for `size` was sent but the server did not resize within
+    /// `rdp::display_control::RESIZE_ANSWER_WAIT`; the session no longer waits for it.
+    NoAnswer { size: (u16, u16) },
 }
 
 /// Commands sent from the UI to a running remote desktop session.
@@ -341,7 +374,12 @@ pub enum RemoteDesktopCommand {
     RequestResize {
         width: u16,
         height: u16,
+        /// Chosen by the UI, echoed in the request's `ResizeOutcome`.
+        id: u64,
     },
+    /// Drop a resize queued during a reactivation and stop waiting for one in flight (sent when
+    /// Auto-resize is turned off or view-only on).
+    CancelResize,
     SetViewOnly(bool),
     Disconnect,
 }
