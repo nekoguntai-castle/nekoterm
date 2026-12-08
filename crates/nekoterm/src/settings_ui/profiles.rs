@@ -156,10 +156,9 @@ pub enum EditLayer {
     UnderDefaultProfile { profile: String, value: Value },
 }
 
-/// The [`EditLayer`] of the Settings row for `key`. Uses the registry's `Scope::Profile` and
-/// [`row_state`] (the resolver's own skip list), so a value the resolver ignores is not reported
-/// as overriding.
-pub fn edit_layer(key: &str, global: &AppSettings, profiles: &[Profile]) -> EditLayer {
+/// [`DefaultLayer::edit_layer`] from a settings value and profile list (tests).
+#[cfg(test)]
+fn edit_layer(key: &str, global: &AppSettings, profiles: &[Profile]) -> EditLayer {
     DefaultLayer::of(global, profiles).map_or(EditLayer::Global, |d| d.edit_layer(key, global))
 }
 
@@ -180,7 +179,9 @@ impl DefaultLayer {
         Some(Self { profile, skipped })
     }
 
-    /// [`edit_layer`] for one key.
+    /// The [`EditLayer`] of the Settings row for `key`. Uses the registry's `Scope::Profile` and
+    /// [`row_state_in`] (the resolver's own skip list), so a value the resolver ignores is not
+    /// reported as overriding.
     pub fn edit_layer(&self, key: &str, global: &AppSettings) -> EditLayer {
         let Some(info) = registry::find(key) else {
             return EditLayer::Global;
