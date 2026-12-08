@@ -43,7 +43,10 @@ pub(super) struct TmuxVirtualPane {
     pub pane: TmuxPaneId,
 }
 
-/// How an attached tmux session ended (its tmux tabs are gone): every way says so once, as a toast.
+/// Why a gateway's tmux state ended (its tmux tabs, if any, are gone). Every way a gateway leaves
+/// `Root::tmux_gateways` names one, and `tmux_end_toast` decides, from it and the phase the
+/// gateway was in, the one toast that says so (or none). Window shutdown detaches without a
+/// reason: the window is going.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum TmuxEnd {
     /// tmux left control mode (`%exit`, with tmux's reason if it gave one).
@@ -52,13 +55,49 @@ pub(super) enum TmuxEnd {
     ControlEnded,
     /// A fatal protocol error.
     Aborted { error: String },
-    /// The gateway's session ended or was lost (SSH disconnect, shell exit, pane closed).
+    /// The gateway's session ended or was lost (SSH disconnect, shell exit, its process gone).
     GatewayLost,
+    /// The user chose Detach (the gateway's "Detach tmux" button, or "Detach / Keep raw" on the
+    /// question): tmux keeps the session on the server.
+    Detached,
+    /// The user closed the gateway's pane or tab (detached first).
+    GatewayClosed,
 }
 
-/// The toast for a tmux session that ended. Text from tmux or the server is untrusted.
-pub(super) fn tmux_end_toast(end: &TmuxEnd) -> (ToastLevel, String) {
-    match end {
+/// The toast for a gateway whose tmux state ended in `phase` (`TmuxEnd`), or None when nothing
+/// the user saw ended: with the question still open nothing was attached, so nothing is said
+/// (the banner goes away by itself). While attaching (no tmux tab shown yet) the words say tmux
+/// did not attach. A Detach the user chose gets a short note, because the tmux tabs vanish and
+/// the session keeps running on the server. Text from tmux or the server is untrusted.
+pub(super) fn tmux_end_toast(
+    phase: TmuxGatewayPhase,
+    end: &TmuxEnd,
+) -> Option<(ToastLevel, String)> {
+    let info = |t: &str| Some((ToastLevel::Info, t.to_string()));
+    match phase {
+        TmuxGatewayPhase::Asking => return None,
+        TmuxGatewayPhase::Attaching => {
+            return match end {
+                TmuxEnd::Detached => info("tmux attach cancelled"),
+                TmuxEnd::GatewayClosed => info("tmux attach cancelled: its tab closed"),
+                TmuxEnd::GatewayLost => Some((
+                    ToastLevel::Warning,
+                    "tmux did not attach: its connection closed".to_string(),
+                )),
+                TmuxEnd::ControlEnded => info("tmux did not attach: control mode ended"),
+                TmuxEnd::Aborted { error } => Some((
+                    ToastLevel::Warning,
+                    format!(
+                        "tmux did not attach: control mode aborted: {}",
+                        tab_title_text(error, "error")
+                    ),
+                )),
+                TmuxEnd::Exited { .. } => info("tmux did not attach: tmux exited"),
+            };
+        }
+        TmuxGatewayPhase::Attached => {}
+    }
+    Some(match end {
         TmuxEnd::Exited { reason } => {
             let clean = reason
                 .as_deref()
@@ -82,7 +121,16 @@ pub(super) fn tmux_end_toast(end: &TmuxEnd) -> (ToastLevel, String) {
             ToastLevel::Warning,
             "tmux session ended: its connection closed".to_string(),
         ),
-    }
+        TmuxEnd::Detached => (
+            ToastLevel::Info,
+            "tmux detached: the session keeps running on the server".to_string(),
+        ),
+        TmuxEnd::GatewayClosed => (
+            ToastLevel::Info,
+            "tmux detached: its gateway tab closed; the session keeps running on the server"
+                .to_string(),
+        ),
+    })
 }
 
 /// Format the gateway tab title (`"tmux gateway · <host>"`) from an untrusted or local host label.
@@ -145,7 +193,7 @@ impl Root {
             })
             .unwrap_or_default();
         for gw_id in gateway_panes {
-            self.detach_tmux_gateway(gw_id, window, cx);
+            self.detach_tmux_gateway(gw_id, TmuxEnd::GatewayClosed, window, cx);
         }
     }
 
@@ -306,7 +354,10 @@ impl Root {
                     .get(&gateway_id)
                     .is_some_and(|gw| !gw.controller.is_active());
                 if can_dismiss {
-                    self.tmux_gateways.remove(&gateway_id);
+                    if let Some(gw) = self.tmux_gateways.remove(&gateway_id) {
+                        // Ended before any tmux tab showed: said only if Attach was chosen.
+                        self.toast_tmux_end(gw.phase, &TmuxEnd::ControlEnded, cx);
+                    }
                     self.broadcast_reconcile(true, cx);
                     cx.notify();
                 }
@@ -329,11 +380,12 @@ impl Root {
                 {
                     let torn = gw.controller.teardown(SessionEnd::Exited(0));
                     let orig_label = gw.host_label.clone();
+                    let phase = gw.phase;
                     self.tmux_gateways.remove(&gateway_id);
                     self.teardown_tmux_virtual_tabs(&torn, window, cx);
                     self.restore_gateway_label(gateway_id, &orig_label, window, cx);
                     self.broadcast_reconcile(true, cx);
-                    self.toast_tmux_end(&TmuxEnd::ControlEnded, cx);
+                    self.toast_tmux_end(phase, &TmuxEnd::ControlEnded, cx);
                 }
             }
         }
@@ -366,7 +418,9 @@ impl Root {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.tmux_gateways.remove(&gateway_id);
+        if let Some(gw) = self.tmux_gateways.remove(&gateway_id) {
+            self.toast_tmux_end(gw.phase, &TmuxEnd::Detached, cx);
+        }
         if let Some(ps) = self.ws.pane(gateway_id)
             && let Some(tv) = ps.view.terminal(cx)
             && let Some(ctl) = tv.read(cx).tmux_control()
@@ -378,16 +432,19 @@ impl Root {
     }
 
     /// Detach cleanly from tmux (`detach-client`) and tear down all local virtual tabs/panes
-    /// without killing the remote tmux session.
+    /// without killing the remote tmux session. `why`: the user's Detach, or the gateway's pane or
+    /// tab closing (`TmuxEnd`); said once (`tmux_end_toast`).
     pub(super) fn detach_tmux_gateway(
         &mut self,
         gateway_id: PaneId,
+        why: TmuxEnd,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(mut gw) = self.tmux_gateways.remove(&gateway_id) else {
             return;
         };
+        self.toast_tmux_end(gw.phase, &why, cx);
         if gw.phase == TmuxGatewayPhase::Asking {
             if let Some(ps) = self.ws.pane(gateway_id)
                 && let Some(tv) = ps.view.terminal(cx)
@@ -432,28 +489,42 @@ impl Root {
         let torn = gw.controller.on_gateway_disconnected(end);
         self.teardown_tmux_virtual_tabs(&torn, window, cx);
         self.restore_gateway_label(gateway_id, &gw.host_label, window, cx);
-        // An offer nobody answered had no tmux tabs: nothing ended that the user saw.
-        if gw.phase != TmuxGatewayPhase::Asking {
-            self.toast_tmux_end(&TmuxEnd::GatewayLost, cx);
-        }
+        self.toast_tmux_end(gw.phase, &TmuxEnd::GatewayLost, cx);
     }
 
-    /// Say that a tmux session ended (`tmux_end_toast`).
-    fn toast_tmux_end(&mut self, end: &TmuxEnd, cx: &mut Context<Self>) {
-        let (level, text) = tmux_end_toast(end);
-        self.toast(level, text, cx);
+    /// Say that a gateway's tmux state ended, once (`tmux_end_toast`; nothing for an offer nobody
+    /// answered).
+    fn toast_tmux_end(&mut self, phase: TmuxGatewayPhase, end: &TmuxEnd, cx: &mut Context<Self>) {
+        if let Some((level, text)) = tmux_end_toast(phase, end) {
+            self.toast(level, text, cx);
+        }
     }
 
     /// Why `tab_id` may not move to another window (`tab_move`): a tmux tab stays with its
     /// gateway, and a tab hosting a gateway stays until tmux is detached.
     pub(crate) fn tab_move_refusal(&self, tab_id: u64) -> Option<crate::tab_move::Refused> {
-        let hosts_gateway = self.ws.tab_index_by_id(tab_id).is_some_and(|i| {
-            self.ws.tabs[i]
-                .all_panes()
-                .iter()
-                .any(|p| self.tmux_gateways.contains_key(p))
-        });
-        crate::tab_move::refusal(self.is_tmux_tab(tab_id), hosts_gateway)
+        use crate::tab_move::TabTmux;
+        let phases: Vec<TmuxGatewayPhase> = self
+            .ws
+            .tab_index_by_id(tab_id)
+            .map(|i| {
+                self.ws.tabs[i]
+                    .all_panes()
+                    .iter()
+                    .filter_map(|p| self.tmux_gateways.get(p).map(|g| g.phase))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let tmux = if self.is_tmux_tab(tab_id) {
+            TabTmux::TmuxTab
+        } else if phases.iter().any(|p| *p != TmuxGatewayPhase::Asking) {
+            TabTmux::Gateway
+        } else if !phases.is_empty() {
+            TabTmux::Question
+        } else {
+            TabTmux::None
+        };
+        crate::tab_move::refusal(tmux)
     }
 
     /// Before closing a tab, if it contains any active tmux gateway pane(s), detach cleanly
@@ -860,7 +931,12 @@ impl Root {
                                 p,
                                 move |_e, window, cx| {
                                     t_detach.update(cx, |r, cx| {
-                                        r.detach_tmux_gateway(pane_id, window, cx);
+                                        r.detach_tmux_gateway(
+                                            pane_id,
+                                            TmuxEnd::Detached,
+                                            window,
+                                            cx,
+                                        );
                                     });
                                 },
                             )),
@@ -966,27 +1042,27 @@ impl Root {
                     need_notify = true;
                 }
                 TmuxUiAction::Exited { reason, torn_down } => {
-                    let orig_label = self
+                    let (orig_label, phase) = self
                         .tmux_gateways
                         .remove(&gateway_id)
-                        .map(|g| g.host_label)
-                        .unwrap_or_else(|| "local".into());
+                        .map(|g| (g.host_label, g.phase))
+                        .unwrap_or_else(|| ("local".into(), TmuxGatewayPhase::Attached));
                     self.teardown_tmux_virtual_tabs(&torn_down, window, cx);
                     self.restore_gateway_label(gateway_id, &orig_label, window, cx);
                     self.broadcast_reconcile(true, cx);
-                    self.toast_tmux_end(&TmuxEnd::Exited { reason }, cx);
+                    self.toast_tmux_end(phase, &TmuxEnd::Exited { reason }, cx);
                     need_title_refresh = true;
                 }
                 TmuxUiAction::Aborted { error, torn_down } => {
-                    let orig_label = self
+                    let (orig_label, phase) = self
                         .tmux_gateways
                         .remove(&gateway_id)
-                        .map(|g| g.host_label)
-                        .unwrap_or_else(|| "local".into());
+                        .map(|g| (g.host_label, g.phase))
+                        .unwrap_or_else(|| ("local".into(), TmuxGatewayPhase::Attached));
                     self.teardown_tmux_virtual_tabs(&torn_down, window, cx);
                     self.restore_gateway_label(gateway_id, &orig_label, window, cx);
                     self.broadcast_reconcile(true, cx);
-                    self.toast_tmux_end(&TmuxEnd::Aborted { error }, cx);
+                    self.toast_tmux_end(phase, &TmuxEnd::Aborted { error }, cx);
                     need_title_refresh = true;
                 }
                 TmuxUiAction::Outbound(bytes) => {
@@ -1264,9 +1340,11 @@ mod tests {
     }
 
     #[test]
-    fn every_end_of_an_attached_tmux_session_has_a_toast() {
+    fn every_end_of_a_tmux_session_says_why_once_for_its_phase() {
         // Review finding K6: tmux tabs vanished with no word when tmux exited without a reason,
-        // the control stream ended, or the gateway's connection was lost.
+        // the control stream ended, or the gateway's connection was lost. Review of item 12: a
+        // Detach and a closed gateway said nothing, and a connection lost while attaching said a
+        // session ended that never showed.
         let ends = [
             TmuxEnd::Exited { reason: None },
             TmuxEnd::Exited {
@@ -1277,18 +1355,34 @@ mod tests {
                 error: "bad frame".into(),
             },
             TmuxEnd::GatewayLost,
+            TmuxEnd::Detached,
+            TmuxEnd::GatewayClosed,
         ];
         for end in &ends {
-            let (_, text) = tmux_end_toast(end);
+            let (_, text) = tmux_end_toast(TmuxGatewayPhase::Attached, end).expect("said");
             assert!(text.starts_with("tmux "), "{end:?} -> {text:?}");
+            let (_, text) = tmux_end_toast(TmuxGatewayPhase::Attaching, end).expect("said");
+            assert!(
+                text.contains("did not attach") || text.contains("attach cancelled"),
+                "{end:?} -> {text:?}"
+            );
+            // An unanswered question had nothing attached: nothing ended that the user saw.
+            assert_eq!(tmux_end_toast(TmuxGatewayPhase::Asking, end), None);
         }
-        let (_, t) = tmux_end_toast(&TmuxEnd::Exited {
-            reason: Some("server\x1b]0;x\x07 exited\n".into()),
-        });
+        let (_, t) = tmux_end_toast(
+            TmuxGatewayPhase::Attached,
+            &TmuxEnd::Exited {
+                reason: Some("server\x1b]0;x\x07 exited\n".into()),
+            },
+        )
+        .expect("said");
         assert!(!t.contains('\x1b') && !t.contains('\n'), "{t:?}");
         assert!(matches!(
-            tmux_end_toast(&TmuxEnd::Aborted { error: "e".into() }),
-            (ToastLevel::Warning, _)
+            tmux_end_toast(
+                TmuxGatewayPhase::Attached,
+                &TmuxEnd::Aborted { error: "e".into() }
+            ),
+            Some((ToastLevel::Warning, _))
         ));
     }
 
