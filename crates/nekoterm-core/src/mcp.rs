@@ -1321,6 +1321,7 @@ mod tests {
 
     #[test]
     fn connect_stdio_command_strips_ai_api_key_env() {
+        use crate::spec::AI_API_KEY_ENV;
         let cfg = McpServerConfig {
             id: "s1".into(),
             name: "Local".into(),
@@ -1329,7 +1330,6 @@ mod tests {
             enabled: true,
             confirmed: true,
         };
-        use crate::spec::AI_API_KEY_ENV;
         let cmd = build_stdio_command(&cfg);
         assert!(
             cmd.get_envs()
