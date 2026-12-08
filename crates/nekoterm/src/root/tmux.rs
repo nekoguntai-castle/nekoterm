@@ -351,9 +351,28 @@ impl Root {
 
     /// The tab to show when the tabs `closing` close: the neighbour in the second row when the
     /// shown tab is a window of a session that closes (else the workspace's own rule).
+    ///
+    /// Otherwise, when the shown main-row entry closes and tmux sessions exist, its neighbour in the
+    /// main row (a session shows its landing tab), so a hidden window tab is never picked by its
+    /// place among the workspace's tabs.
     pub(super) fn tmux_successor_after_close(&self, closing: &[u64]) -> Option<u64> {
-        let row = self.tmux_rows().second?;
-        tmux_rows::successor_after_close(&row, closing)
+        if self.tmux_gateways.is_empty() {
+            return None;
+        }
+        let rows = self.tmux_rows();
+        if let Some(row) = &rows.second
+            && !closing.contains(&row.gateway_tab)
+        {
+            return tmux_rows::successor_after_close(row, closing);
+        }
+        let ids: Vec<u64> = self.ws.tabs.iter().map(|t| t.id).collect();
+        tmux_rows::main_successor(
+            &rows,
+            &ids,
+            &self.tmux_sessions(&[]),
+            &self.tmux_last_window,
+            closing,
+        )
     }
 
     /// True if `pane_id` is a virtual pane mirrored from a `tmux -CC` gateway.
@@ -1521,6 +1540,9 @@ impl Root {
         self.refresh_titles(window, cx);
     }
 }
+
+#[cfg(all(test, not(windows)))]
+mod root_tests;
 
 #[cfg(test)]
 mod tests {

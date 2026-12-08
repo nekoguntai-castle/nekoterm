@@ -1,0 +1,235 @@
+//! Root-level tests of the tmux tab rows: a real `Root` in a test window, a gateway pane whose
+//! session records what is written to it, and tmux's wire protocol fed through the adapter message
+//! the stream adapter would send.
+
+use super::*;
+use crate::session::{Connected, EventSource, Session, SessionEvent};
+use gpui::{Entity, TestAppContext, VisualTestContext, px, size};
+use nekoterm_core::tmux_cc::tmux_layout_checksum;
+use std::sync::Mutex;
+
+/// A gateway session that keeps what is written to it.
+struct RecordingSession(Arc<Mutex<Vec<u8>>>);
+
+impl Session for RecordingSession {
+    fn write(&self, data: &[u8]) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend_from_slice(data);
+    }
+    fn resize(&self, _cols: u16, _rows: u16) {}
+    fn close(&self) {}
+}
+
+struct NoEvents(std::sync::mpsc::Receiver<SessionEvent>);
+
+impl EventSource for NoEvents {
+    fn recv(&mut self) -> Option<SessionEvent> {
+        self.0.recv().ok()
+    }
+}
+
+/// A gateway tab and what was written to it.
+pub(super) struct Gateway {
+    pub id: PaneId,
+    pub tab_id: u64,
+    pub written: Arc<Mutex<Vec<u8>>>,
+    _events: std::sync::mpsc::Sender<SessionEvent>,
+}
+
+impl Gateway {
+    /// Everything written to the gateway so far, as text.
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(
+            &self
+                .written
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+        .into_owned()
+    }
+
+    pub fn count(&self, needle: &str) -> usize {
+        self.text().matches(needle).count()
+    }
+}
+
+pub(super) fn layout(body: &str) -> String {
+    format!("{:04x},{body}", tmux_layout_checksum(body))
+}
+
+/// A tab that is a plain (non-tmux) pane.
+pub(super) fn add_plain_tab(
+    r: &mut Root,
+    title: &str,
+    window: &mut Window,
+    cx: &mut Context<Root>,
+) -> (PaneId, u64) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    // The sender must outlive the pane or its reader ends at once; leak it for the test's length.
+    std::mem::forget(tx);
+    let term = cx.new(|cx| {
+        TerminalView::from_connected_with(
+            Default::default(),
+            Arc::new(crate::theme::Theme::default()),
+            title.into(),
+            Connected {
+                session: Arc::new(RecordingSession(Arc::default())),
+                events: Box::new(NoEvents(rx)),
+            },
+            None,
+            80,
+            24,
+            cx,
+        )
+    });
+    let id = PaneId::alloc();
+    let sub = cx.subscribe(&term, |_, _, _, _| {});
+    assert!(r.push_tab(
+        id,
+        Pane::Local(term),
+        title.into(),
+        None,
+        Default::default(),
+        Default::default(),
+        None,
+        sub,
+        Placement::NewTab,
+        window,
+        cx,
+    ));
+    let tab_id = r.ws.tabs[r.ws.active].id;
+    (id, tab_id)
+}
+
+/// A tab whose pane records what is written to it (the gateway of a tmux session).
+pub(super) fn add_gateway_tab(
+    r: &mut Root,
+    title: &str,
+    window: &mut Window,
+    cx: &mut Context<Root>,
+) -> Gateway {
+    let written: Arc<Mutex<Vec<u8>>> = Arc::default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let term = cx.new(|cx| {
+        TerminalView::from_connected_with(
+            Default::default(),
+            Arc::new(crate::theme::Theme::default()),
+            title.into(),
+            Connected {
+                session: Arc::new(RecordingSession(written.clone())),
+                events: Box::new(NoEvents(rx)),
+            },
+            None,
+            80,
+            24,
+            cx,
+        )
+    });
+    let id = PaneId::alloc();
+    let sub = cx.subscribe(&term, |_, _, _, _| {});
+    assert!(r.push_tab(
+        id,
+        Pane::Local(term),
+        title.into(),
+        None,
+        Default::default(),
+        Default::default(),
+        None,
+        sub,
+        Placement::NewTab,
+        window,
+        cx,
+    ));
+    let tab_id = r.ws.tabs[r.ws.active].id;
+    Gateway {
+        id,
+        tab_id,
+        written,
+        _events: tx,
+    }
+}
+
+pub(super) fn feed(
+    r: &mut Root,
+    gw: &Gateway,
+    wire: &str,
+    window: &mut Window,
+    cx: &mut Context<Root>,
+) {
+    r.on_tmux_adapter_msg(
+        gw.id,
+        TmuxAdapterMsg::WireBytes(bytes::Bytes::from(wire.to_owned())),
+        window,
+        cx,
+    );
+}
+
+/// Attach `gw` to session `$0 work`; its first window is `@1` (current), at index 0.
+pub(super) fn attach(r: &mut Root, gw: &Gateway, window: &mut Window, cx: &mut Context<Root>) {
+    feed(r, gw, "\x1bP1000p", window, cx);
+    let lay = layout("80x24,0,0,1");
+    feed(
+        r,
+        gw,
+        &format!(
+            "%begin 1 1 0\n%end 1 1 0\n%session-changed $0 work\n%begin 2 2 1\n%end 2 2 1\n%begin 3 3 1\n@1 1 0 {lay} one\n%end 3 3 1\n"
+        ),
+        window,
+        cx,
+    );
+}
+
+/// tmux announces a further window `@n` (index `n - 1`) whose only pane is `%n`.
+pub(super) fn add_tmux_window(
+    r: &mut Root,
+    gw: &Gateway,
+    n: u64,
+    window: &mut Window,
+    cx: &mut Context<Root>,
+) {
+    let lay = layout(&format!("80x24,0,0,{n}"));
+    feed(
+        r,
+        gw,
+        &format!("%window-add @{n}\n%layout-change @{n} {lay} {lay} -\n"),
+        window,
+        cx,
+    );
+}
+
+pub(super) fn active_id(r: &Root) -> u64 {
+    r.ws.tabs[r.ws.active].id
+}
+
+pub(super) fn test_root(cx: &mut TestAppContext) -> (Entity<Root>, &mut VisualTestContext) {
+    let (root, cx) = cx.add_window_view(Root::new_ready_for_test);
+    cx.simulate_resize(size(px(1200.0), px(700.0)));
+    cx.run_until_parked();
+    (root, cx)
+}
+
+#[gpui::test]
+fn closing_a_plain_tab_between_windows_shows_its_main_row_neighbour(cx: &mut TestAppContext) {
+    let (root, cx) = test_root(cx);
+    root.update_in(cx, |r, window, cx| {
+        // Workspace [G, w1, A, w2, B]: G the gateway, w1 and w2 its windows.
+        let g = add_gateway_tab(r, "g", window, cx);
+        attach(r, &g, window, cx);
+        let (_, a) = add_plain_tab(r, "a", window, cx);
+        add_tmux_window(r, &g, 2, window, cx);
+        let (_, b) = add_plain_tab(r, "b", window, cx);
+        let ids: Vec<u64> = r.ws.tabs.iter().map(|t| t.id).collect();
+        assert_eq!(ids.len(), 5, "{ids:?}");
+        assert_eq!(r.main_row_tab_ids(), vec![g.tab_id, a, b]);
+        let a_idx = r.ws.tab_index_by_id(a).expect("a");
+        r.select(a_idx, window, cx);
+        r.close_tab(a_idx, window, cx);
+        assert_eq!(
+            active_id(r),
+            b,
+            "the main-row neighbour, not a hidden window"
+        );
+    });
+}

@@ -318,6 +318,40 @@ pub fn move_target(rows: &Rows, tab_index: usize, right: bool) -> Option<usize> 
     Some(rows.main[to].tab_index)
 }
 
+/// The tab to show after the active main-row entry closes (with the other tabs of `closing`): the
+/// next entry of the main row that stays, else the previous one (the workspace's own rule for
+/// plain tabs: the neighbour on the right, the one on the left at the end). A session entry shows
+/// its `landing`, so a hidden window tab is never picked by vector order. None when the active
+/// entry is not closing or nothing stays.
+pub fn main_successor(
+    rows: &Rows,
+    tab_ids: &[u64],
+    sessions: &[Session],
+    last: &std::collections::HashMap<u64, u64>,
+    closing: &[u64],
+) -> Option<u64> {
+    let active = rows.active_main?;
+    let id_of = |pos: usize| {
+        rows.main
+            .get(pos)
+            .and_then(|e| tab_ids.get(e.tab_index).copied())
+    };
+    if !closing.contains(&id_of(active)?) {
+        return None;
+    }
+    let stays = |pos: &usize| id_of(*pos).is_some_and(|id| !closing.contains(&id));
+    let pos = (active + 1..rows.main.len())
+        .find(stays)
+        .or_else(|| (0..active).rev().find(stays))?;
+    let id = id_of(pos)?;
+    Some(
+        sessions
+            .iter()
+            .find(|s| s.gateway_tab == id)
+            .map_or(id, |s| landing(s, last.get(&id).copied())),
+    )
+}
+
 /// The tab to show after the active window tab closes (with the other tabs of `closing`): the next
 /// item of the second row, else the previous one, else Overview; None when the active tab is not
 /// among `closing`.
@@ -710,6 +744,41 @@ mod tests {
             step_row(&lone, 1),
             None,
             "only Overview: nothing to step to"
+        );
+    }
+
+    #[test]
+    fn closing_a_plain_tab_shows_its_main_row_neighbour_not_a_hidden_window() {
+        // Workspace [G=2, w1=10, A=1, w2=11, B=3]: the gateway's windows sit around plain tabs.
+        let tabs = [2u64, 10, 1, 11, 3];
+        let sessions = vec![session(2, &[(10, "1 a"), (11, "2 b")])];
+        let last = std::collections::HashMap::new();
+        let mk = |active: usize| build_rows(&tabs, active, &sessions);
+        // A (index 2) is active: main row G, A, B; the neighbour on the right is B.
+        assert_eq!(
+            main_successor(&mk(2), &tabs, &sessions, &last, &[1]),
+            Some(3)
+        );
+        // B at the end: the neighbour on the left is A.
+        assert_eq!(
+            main_successor(&mk(4), &tabs, &sessions, &last, &[3]),
+            Some(1)
+        );
+        // A with B also closing: left is the session, shown at Overview, or at its last window.
+        assert_eq!(
+            main_successor(&mk(2), &tabs, &sessions, &last, &[1, 3]),
+            Some(2)
+        );
+        let last = std::collections::HashMap::from([(2u64, 11u64)]);
+        assert_eq!(
+            main_successor(&mk(2), &tabs, &sessions, &last, &[1, 3]),
+            Some(11)
+        );
+        // Not the active entry, or nothing left: no answer.
+        assert_eq!(main_successor(&mk(2), &tabs, &sessions, &last, &[3]), None);
+        assert_eq!(
+            main_successor(&mk(2), &tabs, &sessions, &last, &[2, 1, 3]),
+            None
         );
     }
 
