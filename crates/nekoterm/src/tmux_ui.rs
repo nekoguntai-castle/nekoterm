@@ -1314,8 +1314,10 @@ impl TmuxController {
                 )
             })
         {
-            self.relist = false;
+            // The flag stays set when the request could not be queued (the in-flight table is
+            // full): the next reply to arrive asks again, so a new window still gets its tab.
             if let Ok(id) = self.client.list_windows() {
+                self.relist = false;
                 self.inflight.insert(id, InflightKind::ListWindowsRefresh);
             }
         }
@@ -2893,6 +2895,38 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    fn outbound_text(actions: &[TmuxUiAction]) -> String {
+        actions
+            .iter()
+            .filter_map(|a| match a {
+                TmuxUiAction::Outbound(b) => Some(String::from_utf8_lossy(b).into_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_window_list_that_could_not_be_queued_is_asked_for_again_when_a_slot_frees() {
+        let (mut ctl, _pane) = attach_one_pane();
+        for _ in 0..MAX_INFLIGHT_COMMANDS {
+            let _ = ctl.client.send_keys(TmuxPaneId(1), b"a");
+        }
+        let _ = ctl.client.take_outbound();
+        let actions = ctl.feed_wire_bytes(b"%window-add @2\n");
+        assert!(
+            !outbound_text(&actions).contains("list-windows"),
+            "the table is full: nothing could be sent"
+        );
+        assert!(ctl.relist, "the request is kept for the next opportunity");
+        // One command is answered; the next thing the controller processes asks again.
+        let actions = ctl.feed_wire_bytes(b"%begin 7 7 1\n%end 7 7 1\n");
+        assert!(
+            outbound_text(&actions).contains("list-windows"),
+            "freed slot, list asked for"
+        );
+        assert!(!ctl.relist);
     }
 
     #[test]
