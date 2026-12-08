@@ -966,6 +966,81 @@ impl TmuxController {
         self.window_to_tab.values().copied().collect()
     }
 
+    /// The tmux window mirrored by native tab `tab_id`, if this gateway owns that tab. The
+    /// controller is the only owner of the tab/window mirror; `Root` reads it through here.
+    pub fn window_for_tab(&self, tab_id: u64) -> Option<TmuxWindowId> {
+        self.tab_to_window.get(&tab_id).copied()
+    }
+
+    /// The tmux window and pane behind local pane `pane_id`, while tmux still has it there.
+    pub fn tmux_pane_for(&self, pane_id: PaneId) -> Option<(TmuxWindowId, TmuxPaneId)> {
+        self.local_to_pane.get(&pane_id).copied()
+    }
+
+    /// True if `pane_id` is a local pane of this gateway: live, or orphaned (its tmux pane moved to
+    /// another window and the old window has not synced yet).
+    pub fn owns_local_pane(&self, pane_id: PaneId) -> bool {
+        self.local_to_pane.contains_key(&pane_id)
+            || self.orphaned_panes.values().any(|l| l.contains(&pane_id))
+    }
+
+    /// `Root` closed native tab `tab_id` itself (tmux did not close the window). Forget the
+    /// window's local mirror so the next `%layout-change` or `list-windows` for it builds a fresh
+    /// tab with fresh panes. Returns outbound bytes (a `continue` for a paused pane) to write.
+    pub fn forget_tab(&mut self, tab_id: u64) -> Vec<u8> {
+        if let Some(window) = self.tab_to_window.remove(&tab_id) {
+            self.window_to_tab.remove(&window);
+            self.last_sent_size.remove(&window);
+            self.pending_resizes.remove(&window);
+            self.orphaned_panes.remove(&window);
+            // The window's name stays: tmux still has the window and will not rename it again.
+            for tp in self.window_panes.remove(&window).unwrap_or_default() {
+                self.forget_pane_mirror(tp);
+            }
+        }
+        self.take_outbound_now()
+    }
+
+    /// `Root` closed local pane `pane_id` itself (tmux did not kill the pane). Forget its mirror
+    /// so the next `%layout-change` of its window adds the tmux pane again. Returns outbound bytes.
+    pub fn forget_local_pane(&mut self, pane_id: PaneId) -> Vec<u8> {
+        for list in self.orphaned_panes.values_mut() {
+            list.retain(|&p| p != pane_id);
+        }
+        self.orphaned_panes.retain(|_, l| !l.is_empty());
+        if let Some(&(_, tp)) = self.local_to_pane.get(&pane_id) {
+            // `window_panes` keeps `tp`: it is still in tmux's layout, so the next sync of the
+            // window finds it unmapped and adds it as a new local pane.
+            self.forget_pane_mirror(tp);
+        }
+        self.take_outbound_now()
+    }
+
+    /// Drop the local mirror of tmux pane `tp` (local id, channel, hydration, queued input). The
+    /// server-side flow-control state stays; a paused pane is resumed so a later local pane for it
+    /// gets output.
+    fn forget_pane_mirror(&mut self, tp: TmuxPaneId) {
+        if let Some(local) = self.pane_to_local.remove(&tp) {
+            self.local_to_pane.remove(&local);
+        }
+        if let Some(ch) = self.channels.remove(&tp) {
+            ch.close_with(SessionEnd::ClosedLocally);
+        }
+        self.hydrated_panes.remove(&tp);
+        self.hydrating_tails.remove(&tp);
+        self.hydrating_pre_fallback.remove(&tp);
+        self.drop_pane_input(tp);
+        self.try_send_continue(tp);
+    }
+
+    fn take_outbound_now(&mut self) -> Vec<u8> {
+        if self.client.has_outbound() {
+            self.client.take_outbound()
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Suppress outbound resize requests while `Root` applies an inbound `%layout-change`.
     pub fn set_applying_inbound_layout(&mut self, applying: bool) {
         self.applying_inbound_layout = applying;
@@ -1068,6 +1143,14 @@ impl TmuxController {
                     self.window_names
                         .entry(window)
                         .or_insert_with(|| window.to_string());
+                    // tmux need not follow `%window-add` with a `%layout-change` (a window made by
+                    // another client): list the windows so the new one gets its layout and tab.
+                    // (Always a fresh listing: one already in flight may predate the window.)
+                    if !self.window_to_tab.contains_key(&window)
+                        && let Ok(id) = self.client.list_windows()
+                    {
+                        self.inflight.insert(id, InflightKind::ListWindows);
+                    }
                 }
                 TmuxEvent::WindowRenamed { window, name } => {
                     let clean = tab_title_text(&name, &window.to_string());
@@ -2796,5 +2879,110 @@ mod tests {
             3,
             "always makes progress"
         );
+    }
+
+    /// The `WindowSynced` actions in `actions`, as `(window, tab_id, layout leaves, added ids)`.
+    fn synced(actions: Vec<TmuxUiAction>) -> Vec<(TmuxWindowId, u64, Vec<PaneId>, Vec<PaneId>)> {
+        actions
+            .into_iter()
+            .filter_map(|a| match a {
+                TmuxUiAction::WindowSynced {
+                    window,
+                    tab_id,
+                    layout,
+                    added_panes,
+                    ..
+                } => Some((
+                    window,
+                    tab_id,
+                    layout.leaves(),
+                    added_panes.iter().map(|p| p.pane_id).collect(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn locally_closed_tab_comes_back_whole_on_the_next_layout_change() {
+        let (mut ctl, pane) = attach_one_pane();
+        let old_tab = ctl.all_virtual_tab_ids()[0];
+        // `Root` closed the tab itself (kill-pane could not be sent): the pane's session ends.
+        pane.connected.session.close();
+        let _ = ctl.forget_tab(old_tab);
+        assert_eq!(ctl.window_for_tab(old_tab), None);
+        assert!(!ctl.owns_local_pane(pane.pane_id));
+
+        let lay1 = with_checksum("80x24,0,0,1");
+        let got = synced(ctl.feed_wire_bytes(
+            format!("%layout-change @1 {lay1} {lay1} *\n").as_bytes(),
+        ));
+        assert_eq!(got.len(), 1, "window @1 must sync again");
+        let (window, tab_id, leaves, added) = &got[0];
+        assert_eq!(*window, TmuxWindowId(1));
+        assert_ne!(*tab_id, old_tab, "a new native tab, not the closed one");
+        assert_eq!(leaves, added, "every leaf of the layout must come with a new pane");
+        assert!(!leaves.contains(&pane.pane_id));
+    }
+
+    #[test]
+    fn locally_closed_pane_comes_back_on_the_next_layout_change() {
+        let mut ctl = TmuxController::new(None);
+        let lay = with_checksum("160x24,0,0{80x24,0,0,1,79x24,81,0,2}");
+        let init = format!("\x1bP1000p%layout-change @1 {lay} {lay} *\n");
+        let mut panes = ctl
+            .feed_wire_bytes(init.as_bytes())
+            .into_iter()
+            .find_map(|a| match a {
+                TmuxUiAction::WindowSynced { added_panes, .. } => Some(added_panes),
+                _ => None,
+            })
+            .expect("synced");
+        let p2 = panes.pop().expect("p2");
+        let p1 = panes.pop().expect("p1");
+        let tab = ctl.all_virtual_tab_ids()[0];
+
+        p1.connected.session.close();
+        let _ = ctl.forget_local_pane(p1.pane_id);
+        assert!(!ctl.owns_local_pane(p1.pane_id));
+        assert!(ctl.owns_local_pane(p2.pane_id));
+        assert_eq!(ctl.window_for_tab(tab), Some(TmuxWindowId(1)));
+
+        let got = synced(ctl.feed_wire_bytes(format!("%layout-change @1 {lay} {lay} *\n").as_bytes()));
+        assert_eq!(got.len(), 1);
+        let (_, tab_id, leaves, added) = &got[0];
+        assert_eq!(*tab_id, tab, "the pane comes back in the same tab");
+        assert_eq!(added.len(), 1, "tmux pane %1 gets a new local pane");
+        assert_eq!(leaves, &vec![added[0], p2.pane_id]);
+        assert_eq!(ctl.tmux_pane_for(added[0]), Some((TmuxWindowId(1), TmuxPaneId(1))));
+    }
+
+    #[test]
+    fn window_added_outside_nekoterm_is_listed_and_gets_a_tab() {
+        let (mut ctl, _pane) = attach_one_pane();
+        let wire: Vec<u8> = ctl
+            .feed_wire_bytes(b"%window-add @2\n")
+            .into_iter()
+            .filter_map(|a| match a {
+                TmuxUiAction::Outbound(b) => Some(b),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert!(
+            String::from_utf8_lossy(&wire).contains("list-windows -F"),
+            "a new window must be listed to learn its layout"
+        );
+        let lay1 = with_checksum("80x24,0,0,1");
+        let lay2 = with_checksum("80x24,0,0,2");
+        let reply =
+            format!("%begin 50 50 1\n@1 1 {lay1} one\n@2 0 {lay2} two\n%end 50 50 1\n");
+        let got = synced(ctl.feed_wire_bytes(reply.as_bytes()));
+        let w2 = got
+            .iter()
+            .find(|(w, ..)| *w == TmuxWindowId(2))
+            .expect("window @2 synced");
+        assert_eq!(w2.3.len(), 1, "pane %2 gets a local pane");
+        assert_eq!(ctl.window_for_tab(w2.1), Some(TmuxWindowId(2)));
     }
 }
