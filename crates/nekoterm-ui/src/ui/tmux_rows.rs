@@ -318,6 +318,12 @@ pub fn move_target(rows: &Rows, tab_index: usize, right: bool) -> Option<usize> 
     Some(rows.main[to].tab_index)
 }
 
+/// A tiled area's height measured while the second row was `seen` tall, as it is with the row
+/// `now` tall (the area gives its height to the row and takes it back).
+pub fn corrected_height(measured: f32, seen: f32, now: f32) -> f32 {
+    (measured + seen - now).max(1.0)
+}
+
 /// The tab to show after the active main-row entry closes (with the other tabs of `closing`): the
 /// next entry of the main row that stays, else the previous one (the workspace's own rule for
 /// plain tabs: the neighbour on the right, the one on the left at the end). A session entry shows
@@ -779,6 +785,18 @@ mod tests {
         assert_eq!(
             main_successor(&mk(2), &tabs, &sessions, &last, &[2, 1, 3]),
             None
+        );
+    }
+
+    #[test]
+    fn a_measured_area_follows_the_second_row_coming_and_going() {
+        assert_eq!(corrected_height(642.5, 0.0, 26.0), 616.5);
+        assert_eq!(corrected_height(616.5, 26.0, 0.0), 642.5);
+        assert_eq!(corrected_height(500.0, 26.0, 26.0), 500.0);
+        assert_eq!(
+            corrected_height(10.0, 0.0, 26.0),
+            1.0,
+            "never below one pixel"
         );
     }
 

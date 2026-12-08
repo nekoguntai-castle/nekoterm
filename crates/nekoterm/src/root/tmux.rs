@@ -201,6 +201,27 @@ impl Root {
         }
     }
 
+    /// Make the last painted tiled area fit the second row's height as it is now. The area was
+    /// painted under the height the row had then (`tmux_row_seen`); when the row came or went
+    /// since (a session's first window shown, a plain tab shown after), sizing for that area is
+    /// one row too tall or too short until the next paint measures again.
+    pub(super) fn follow_tmux_row_height(&mut self) {
+        let now = self.tmux_row_height();
+        let seen = self.tmux_row_seen;
+        if (seen - now).abs() <= 0.01 {
+            return;
+        }
+        self.tmux_row_seen = now;
+        if let Some(m) = self.measured.get() {
+            self.measured.set(Some(Rect::new(
+                m.x,
+                m.y,
+                m.w,
+                tmux_rows::corrected_height(m.h, seen, now),
+            )));
+        }
+    }
+
     /// The main row's tabs (a tmux session's windows left out, its gateway entry carrying the
     /// session's title, badge and colour, and the strongest marks of its windows), the active
     /// one's place in it, and the second row. `all` are the workspace's tab specs, `rows` the rows
