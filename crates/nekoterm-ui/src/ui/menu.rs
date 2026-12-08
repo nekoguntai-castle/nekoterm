@@ -131,6 +131,32 @@ impl MenuNav {
     }
 }
 
+/// The one rule for a "+" button that opens a menu and closes it on a second click (the tab bar's
+/// "+" and the bookmarks header's "+"). The open menu was closed by a mouse-down at `pos`,
+/// `elapsed` ago. When that mouse-down was on the button itself (`button`), the click on the
+/// button that follows is the same click: it closed the menu and opens nothing. A mouse-down
+/// elsewhere, or long ago, says nothing about this click. A button not painted yet (no size)
+/// swallows nothing.
+pub fn toggle_click_closed_menu(
+    elapsed: std::time::Duration,
+    pos: Point<Pixels>,
+    button: gpui::Bounds<Pixels>,
+) -> bool {
+    elapsed < std::time::Duration::from_millis(1500)
+        && button.size.width > px(0.0)
+        && button.contains(&pos)
+}
+
+/// Where a "+" button's menu opens: under the button, its left edges lined up, so the menu never
+/// covers the button (the second click must reach it). Before the button was painted: at `click`.
+pub fn menu_anchor_under(button: gpui::Bounds<Pixels>, click: Point<Pixels>) -> Point<Pixels> {
+    if button.size.width > px(0.0) {
+        point(button.left(), button.bottom() + px(2.0))
+    } else {
+        click
+    }
+}
+
 /// Keep a menu of `menu` size, opened at `anchor`, fully inside the window (flipping up/left
 /// is not attempted: the menu is shifted).
 pub fn clamp_menu_origin(
@@ -500,6 +526,51 @@ mod tests {
             clamp_menu_origin(point(px(50.0), px(50.0)), size(px(2000.0), px(2000.0)), win),
             point(px(0.0), px(0.0))
         );
+    }
+
+    #[test]
+    fn a_click_on_plus_right_after_closing_its_menu_opens_nothing() {
+        use std::time::Duration;
+        let button = gpui::Bounds::new(point(px(200.0), px(6.0)), size(px(18.0), px(26.0)));
+        // Anywhere on the button, the right half included.
+        let left_part = point(px(202.0), px(10.0));
+        let right_part = point(px(216.0), px(30.0));
+        let elsewhere = point(px(100.0), px(300.0));
+        let quick = Duration::from_millis(30);
+        assert!(toggle_click_closed_menu(quick, left_part, button));
+        assert!(toggle_click_closed_menu(quick, right_part, button));
+        // A slow second click (over the old 500 ms of the tab bar's rule) is still the same one.
+        assert!(toggle_click_closed_menu(
+            Duration::from_millis(800),
+            right_part,
+            button
+        ));
+        assert!(!toggle_click_closed_menu(quick, elsewhere, button));
+        assert!(!toggle_click_closed_menu(
+            Duration::from_secs(3),
+            right_part,
+            button
+        ));
+        // Not painted yet: no bounds, nothing is swallowed.
+        assert!(!toggle_click_closed_menu(
+            quick,
+            left_part,
+            gpui::Bounds::default()
+        ));
+    }
+
+    #[test]
+    fn the_plus_menu_opens_under_the_button_never_over_it() {
+        let button = gpui::Bounds::new(point(px(200.0), px(6.0)), size(px(18.0), px(26.0)));
+        let click = point(px(214.0), px(20.0));
+        let at = menu_anchor_under(button, click);
+        assert_eq!(at.x, button.left());
+        assert!(
+            at.y >= button.bottom(),
+            "menu top {:?} over the button {button:?}",
+            at.y
+        );
+        assert_eq!(menu_anchor_under(gpui::Bounds::default(), click), click);
     }
 
     #[test]

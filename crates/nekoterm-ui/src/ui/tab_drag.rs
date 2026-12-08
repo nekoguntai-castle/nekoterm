@@ -85,7 +85,8 @@ type HoverFn = Rc<dyn Fn(&TabDrag, Option<DropTarget>, &mut Window, &mut App)>;
 type DropFn = Rc<dyn Fn(&TabDrag, &mut Window, &mut App)>;
 type TabIdFn = Rc<dyn Fn(u64, &mut Window, &mut App)>;
 type MenuFn = Rc<dyn Fn(u64, Point<Pixels>, &mut Window, &mut App)>;
-type NewMenuFn = Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)>;
+/// The "+" button's bounds as last painted (empty before the first paint), then the click.
+type NewMenuFn = Rc<dyn Fn(gpui::Bounds<Pixels>, Point<Pixels>, &mut Window, &mut App)>;
 type PickerFn = Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)>;
 type PaneHoverFn = Rc<dyn Fn(PaneId, Option<PaneDropTarget>, &mut Window, &mut App)>;
 type PaneTabDropFn = Rc<dyn Fn(PaneId, u64, &mut Window, &mut App)>;
@@ -134,7 +135,7 @@ pub struct TabHooks {
     pub on_pane_dock_drop: PaneDropFn,
     /// Right click on the tab with this id, at this window position.
     pub on_menu: MenuFn,
-    /// Open the new-tab shell picker menu at this window position (right-click `+` or click `▾`).
+    /// Open the new-tab menu for a click on `+` (left or right): the button's bounds and the click.
     pub on_new_menu: NewMenuFn,
     /// Double click on the tab with this id: rename it.
     pub on_rename: TabIdFn,
