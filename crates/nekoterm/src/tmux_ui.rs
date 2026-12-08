@@ -655,20 +655,23 @@ fn convert_node(node: &TmuxLayoutNode, pane_map: &HashMap<TmuxPaneId, PaneId>) -
     }
 }
 
-/// One parsed line from `list-windows -F "#{window_id} #{window_active} #{window_layout} #{window_name}"`.
+/// One parsed line from `list-windows -F "#{window_id} #{window_active} #{window_index} #{window_layout} #{window_name}"`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListedWindow {
     pub window: TmuxWindowId,
     pub active: bool,
     pub layout: TmuxLayout,
+    /// The window's place in its session (`window_index`).
+    pub index: u32,
     pub name: String,
 }
 
 /// Parse one output line from `codec::encode_list_windows()`.
 pub fn parse_list_windows_line(line: &str) -> Option<ListedWindow> {
-    let mut parts = line.splitn(4, ' ');
+    let mut parts = line.splitn(5, ' ');
     let win_tok = parts.next()?;
     let active_tok = parts.next()?;
+    let index: u32 = parts.next()?.parse().ok()?;
     let layout_tok = parts.next()?;
     let raw_name = parts.next().unwrap_or("");
 
@@ -680,6 +683,7 @@ pub fn parse_list_windows_line(line: &str) -> Option<ListedWindow> {
         window,
         active,
         layout,
+        index,
         name,
     })
 }
@@ -776,6 +780,8 @@ pub struct GatewayWindowInfo {
     pub window: TmuxWindowId,
     pub tab_id: u64,
     pub name: String,
+    /// tmux's `window_index`, once a `list-windows` reply has said it.
+    pub index: Option<u32>,
     pub pane_count: usize,
     pub active: bool,
 }
@@ -839,6 +845,8 @@ pub enum TmuxUiAction {
     WindowClosed { tab_id: u64, pane_ids: Vec<PaneId> },
     /// Active tmux window changed (`%session-window-changed`).
     ActiveWindowChanged,
+    /// The attached session was renamed (`%session-renamed`): what shows its name must repaint.
+    SessionRenamed,
     /// Control mode exited cleanly (`%exit` or ST `\x1b\\`).
     Exited {
         reason: Option<String>,
@@ -934,6 +942,13 @@ pub struct TmuxController {
     window_to_tab: HashMap<TmuxWindowId, u64>,
     tab_to_window: HashMap<u64, TmuxWindowId>,
     window_names: HashMap<TmuxWindowId, String>,
+    /// Each window's tmux index, as the last `list-windows` reply gave it.
+    window_indexes: HashMap<TmuxWindowId, u32>,
+    /// The window the last `list-windows` reply marked active (used until tmux says otherwise).
+    listed_active: Option<TmuxWindowId>,
+    /// Windows tmux closed in this session (`%window-close`). tmux never reuses a window id on a
+    /// server, so a listing answered before the close reached us never makes a tab for one again.
+    closed_windows: HashSet<TmuxWindowId>,
     window_panes: HashMap<TmuxWindowId, Vec<TmuxPaneId>>,
     /// Local `PaneId`s whose tmux pane moved to another window before the old window's own
     /// `%layout-change` / `%window-close` arrived; drained on the old window's next update/close.
@@ -1004,6 +1019,9 @@ impl TmuxController {
             window_to_tab: HashMap::new(),
             tab_to_window: HashMap::new(),
             window_names: HashMap::new(),
+            window_indexes: HashMap::new(),
+            listed_active: None,
+            closed_windows: HashSet::new(),
             window_panes: HashMap::new(),
             orphaned_panes: HashMap::new(),
             pane_to_local: HashMap::new(),
@@ -1046,7 +1064,12 @@ impl TmuxController {
 
     #[cfg(test)]
     pub fn all_virtual_tab_ids(&self) -> Vec<u64> {
-        self.window_to_tab.values().copied().collect()
+        self.tab_ids().collect()
+    }
+
+    /// The native tabs this gateway shows its tmux windows in (any order).
+    pub fn tab_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.window_to_tab.values().copied()
     }
 
     /// How many tmux windows this gateway shows as tabs.
@@ -1231,6 +1254,10 @@ impl TmuxController {
         self.window_layouts.remove(&window);
         self.relisted_unplaced.remove(&window);
         self.window_names.remove(&window);
+        self.window_indexes.remove(&window);
+        if self.listed_active == Some(window) {
+            self.listed_active = None;
+        }
         self.last_sent_size.remove(&window);
         self.pending_resizes.remove(&window);
         self.orphaned_panes.remove(&window);
@@ -1257,15 +1284,36 @@ impl TmuxController {
         self.applying_inbound_layout = applying;
     }
 
-    /// Snapshot of gateway health and active windows for rendering the gateway status view.
-    pub fn gateway_summary(&self) -> GatewaySummary {
-        let active_win = self.client.state().active_window;
-        let session_name = self
-            .client
+    /// The window tmux has current.
+    pub fn active_window(&self) -> Option<TmuxWindowId> {
+        self.client.state().active_window.or(self.listed_active)
+    }
+
+    /// How many commands wait for tmux's reply (the Root tests, which do not build on Windows, answer
+    /// them the way tmux does).
+    #[cfg(all(test, not(windows)))]
+    pub fn pending_commands_for_test(&self) -> usize {
+        self.client.pending_command_count()
+    }
+
+    /// The id of the attached session, once tmux has said it.
+    pub fn session_id(&self) -> Option<TmuxSessionId> {
+        self.client.state().session.as_ref().map(|(id, _)| *id)
+    }
+
+    /// The attached session's name (as shown), once tmux has said it.
+    pub fn session_name(&self) -> Option<String> {
+        self.client
             .state()
             .session
             .as_ref()
-            .map(|(_, name)| tab_title_text(name, "tmux"));
+            .map(|(_, name)| tab_title_text(name, "tmux"))
+    }
+
+    /// Snapshot of gateway health and active windows for rendering the gateway status view.
+    pub fn gateway_summary(&self) -> GatewaySummary {
+        let active_win = self.active_window();
+        let session_name = self.session_name();
         let mut windows: Vec<GatewayWindowInfo> = self
             .window_to_tab
             .iter()
@@ -1280,12 +1328,13 @@ impl TmuxController {
                     window,
                     tab_id,
                     name,
+                    index: self.window_indexes.get(&window).copied(),
                     pane_count,
                     active: active_win == Some(window),
                 }
             })
             .collect();
-        windows.sort_by_key(|w| w.window);
+        windows.sort_by_key(|w| (w.index.unwrap_or(u32::MAX), w.window));
         GatewaySummary {
             session_name,
             windows,
@@ -1348,11 +1397,10 @@ impl TmuxController {
                         .entry(window)
                         .or_insert_with(|| window.to_string());
                     // tmux need not follow `%window-add` with a `%layout-change` (a window made by
-                    // another client): list the windows so the new one gets its layout and tab.
-                    // A listing already in flight may predate the window, so one more follows it.
-                    if !self.window_to_tab.contains_key(&window) {
-                        self.request_listing();
-                    }
+                    // another client, or `new-window` at the client's size): list the windows so
+                    // the new one gets its layout and tab, and every window its tmux index. A
+                    // listing already in flight may predate the window, so one more follows it.
+                    self.request_listing();
                 }
                 TmuxEvent::WindowRenamed { window, name } => {
                     let clean = tab_title_text(&name, &window.to_string());
@@ -1365,6 +1413,9 @@ impl TmuxController {
                     }
                 }
                 TmuxEvent::WindowClose(window) => {
+                    self.closed_windows.insert(window);
+                    // tmux may renumber the windows left (`renumber-windows`).
+                    self.request_listing();
                     if let Some(closed) = self.close_window_mapping(window, SessionEnd::Exited(0)) {
                         actions.push(TmuxUiAction::WindowClosed {
                             tab_id: closed.tab_id,
@@ -1390,6 +1441,7 @@ impl TmuxController {
                     }
                 }
                 TmuxEvent::SessionWindowChanged { window, .. } => {
+                    self.request_listing();
                     if self.window_to_tab.contains_key(&window) {
                         actions.push(TmuxUiAction::ActiveWindowChanged);
                     }
@@ -1502,6 +1554,21 @@ impl TmuxController {
                                     for line in &lines {
                                         if let Some(listed) = parse_list_windows_line(line) {
                                             self.window_names.insert(listed.window, listed.name);
+                                            self.window_indexes.insert(listed.window, listed.index);
+                                            if listed.active {
+                                                self.listed_active = Some(listed.window);
+                                            }
+                                            // A window with a tab has its layout from
+                                            // `%layout-change`; the list only gives it its index
+                                            // and name. A window with no tab gets it here: tmux
+                                            // sends no `%layout-change` for a `new-window` that
+                                            // already has the client's size. A window tmux has
+                                            // closed since never comes back.
+                                            if self.window_to_tab.contains_key(&listed.window)
+                                                || self.closed_windows.contains(&listed.window)
+                                            {
+                                                continue;
+                                            }
                                             if let Some(sync) = self.apply_window_layout(
                                                 listed.window,
                                                 &listed.layout,
@@ -1512,6 +1579,9 @@ impl TmuxController {
                                             }
                                         }
                                     }
+                                    // The order, the index labels or the current window may have
+                                    // changed: what shows them repaints.
+                                    actions.push(TmuxUiAction::ActiveWindowChanged);
                                 }
                             }
                             InflightKind::CapturePane(pane) => {
@@ -1565,6 +1635,12 @@ impl TmuxController {
                 | TmuxEvent::UnlinkedWindowClose(_)
                 | TmuxEvent::UnlinkedWindowRenamed { .. }
                 | TmuxEvent::SessionsChanged => {}
+                TmuxEvent::SessionRenamed { session, .. } => {
+                    // The notification covers every session on the server; only ours is shown.
+                    if self.session_id() == Some(session) {
+                        actions.push(TmuxUiAction::SessionRenamed);
+                    }
+                }
             }
         }
 
@@ -1908,6 +1984,9 @@ impl TmuxController {
             window_to_tab,
             tab_to_window,
             window_names,
+            window_indexes,
+            listed_active,
+            closed_windows,
             window_panes,
             orphaned_panes,
             pane_to_local,
@@ -1960,6 +2039,9 @@ impl TmuxController {
         *current_session = None;
         tab_to_window.clear();
         window_names.clear();
+        window_indexes.clear();
+        *listed_active = None;
+        closed_windows.clear();
         window_panes.clear();
         orphaned_panes.clear();
         pane_to_local.clear();
@@ -2186,6 +2268,10 @@ impl TmuxController {
         let tab_id = self.window_to_tab.remove(&window)?;
         self.tab_to_window.remove(&tab_id);
         self.window_names.remove(&window);
+        self.window_indexes.remove(&window);
+        if self.listed_active == Some(window) {
+            self.listed_active = None;
+        }
         self.last_sent_size.remove(&window);
         self.pending_resizes.remove(&window);
         let tpanes = self.window_panes.remove(&window).unwrap_or_default();
@@ -2265,6 +2351,188 @@ mod tests {
 
     fn with_checksum(body: &str) -> String {
         format!("{:04x},{body}", tmux_layout_checksum(body))
+    }
+
+    #[test]
+    fn a_burst_of_window_changes_asks_for_one_list_and_waits_for_its_answer() {
+        let mut ctl = TmuxController::new(None);
+        let _ = ctl.feed_wire_bytes(b"\x1bP1000p");
+        let lay = with_checksum("80x24,0,0,5");
+        let reply = format!(
+            "%begin 1 1 0\n%end 1 1 0\n%begin 2 2 1\n%end 2 2 1\n%begin 3 3 1\n@1 1 0 {lay} a\n%end 3 3 1\n"
+        );
+        let _ = ctl.feed_wire_bytes(reply.as_bytes());
+        let lists = |actions: Vec<TmuxUiAction>| -> usize {
+            actions
+                .into_iter()
+                .filter_map(|a| match a {
+                    TmuxUiAction::Outbound(b) => Some(
+                        String::from_utf8_lossy(&b)
+                            .matches("list-windows -F")
+                            .count(),
+                    ),
+                    _ => None,
+                })
+                .sum()
+        };
+        // Two windows added in one burst (the "+" button, a script): one list, so the new
+        // windows' tmux indexes are known and the order stays tmux's.
+        assert_eq!(
+            lists(ctl.feed_wire_bytes(b"%window-add @2\n%window-add @3\n")),
+            1
+        );
+        // Its answer has not come: a further change does not ask again until it does.
+        assert_eq!(lists(ctl.feed_wire_bytes(b"%window-add @4\n")), 0);
+    }
+    /// A controller attached to session `$0 work` with window `@1` (current, index 0) listed and
+    /// every attach-time command answered.
+    fn attached_with_one_window() -> TmuxController {
+        let mut ctl = TmuxController::new(None);
+        let lay = with_checksum("80x24,0,0,5");
+        let _ = ctl.feed_wire_bytes(b"\x1bP1000p");
+        let init = format!(
+            "%begin 1 1 0\n%end 1 1 0\n%session-changed $0 work\n%begin 2 2 1\n%end 2 2 1\n%begin 3 3 1\n@1 1 0 {lay} a\n%end 3 3 1\n"
+        );
+        let _ = ctl.feed_wire_bytes(init.as_bytes());
+        assert_eq!(ctl.all_virtual_tab_ids().len(), 1);
+        // The capture-pane for the listed window's pane is still unanswered: answer it.
+        let mut replies = String::new();
+        for n in 10..10 + ctl.client.pending_command_count() {
+            replies.push_str(&format!("%begin {n} {n} 1\n%end {n} {n} 1\n"));
+        }
+        let _ = ctl.feed_wire_bytes(replies.as_bytes());
+        assert_eq!(ctl.client.pending_command_count(), 0);
+        ctl
+    }
+
+    fn synced_windows(actions: &[TmuxUiAction]) -> Vec<TmuxWindowId> {
+        actions
+            .iter()
+            .filter_map(|a| match a {
+                TmuxUiAction::WindowSynced { window, .. } => Some(*window),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_window_added_by_tmux_gets_its_tab_from_the_refresh_reply() {
+        let mut ctl = attached_with_one_window();
+        let (lay1, lay2) = (with_checksum("80x24,0,0,5"), with_checksum("80x24,0,0,6"));
+        // `new-window` announces only `%window-add` (no `%layout-change` follows).
+        let _ = ctl.feed_wire_bytes(b"%window-add @2\n");
+        let reply = format!("%begin 4 4 1\n@1 0 0 {lay1} a\n@2 1 1 {lay2} b\n%end 4 4 1\n");
+        let actions = ctl.feed_wire_bytes(reply.as_bytes());
+        assert_eq!(synced_windows(&actions), vec![TmuxWindowId(2)]);
+        assert_eq!(ctl.all_virtual_tab_ids().len(), 2);
+        // A later layout-change for the same window reuses its tab.
+        let before = ctl.all_virtual_tab_ids();
+        let _ = ctl.feed_wire_bytes(format!("%layout-change @2 {lay2} {lay2} *\n").as_bytes());
+        assert_eq!(ctl.all_virtual_tab_ids(), before);
+    }
+
+    #[test]
+    fn the_refresh_reply_updates_indexes_and_order_without_duplicating_tabs() {
+        let mut ctl = attached_with_one_window();
+        let (lay1, lay2) = (with_checksum("80x24,0,0,5"), with_checksum("80x24,0,0,6"));
+        let _ = ctl.feed_wire_bytes(b"%window-add @2\n");
+        // @2 was created first in index order (tmux renumbered), @1 moved to index 1.
+        let reply = format!("%begin 4 4 1\n@2 0 0 {lay2} b\n@1 1 1 {lay1} a\n%end 4 4 1\n");
+        let actions = ctl.feed_wire_bytes(reply.as_bytes());
+        assert_eq!(synced_windows(&actions), vec![TmuxWindowId(2)]);
+        let order: Vec<(u64, Option<u32>)> = ctl
+            .gateway_summary()
+            .windows
+            .iter()
+            .map(|w| (w.window.as_u64(), w.index))
+            .collect();
+        assert_eq!(order, vec![(2, Some(0)), (1, Some(1))]);
+        assert_eq!(ctl.all_virtual_tab_ids().len(), 2);
+    }
+
+    #[test]
+    fn a_stale_refresh_reply_after_a_session_switch_is_ignored() {
+        let mut ctl = attached_with_one_window();
+        let lay2 = with_checksum("80x24,0,0,6");
+        let out = ctl.feed_wire_bytes(b"%window-add @2\n");
+        assert!(out.iter().any(|a| matches!(a, TmuxUiAction::Outbound(_))));
+        // The session switches before the refresh is answered.
+        let _ = ctl.feed_wire_bytes(b"%session-changed $1 other\n");
+        assert!(ctl.all_virtual_tab_ids().is_empty());
+        let reply = format!("%begin 4 4 1\n@2 1 0 {lay2} b\n%end 4 4 1\n");
+        let actions = ctl.feed_wire_bytes(reply.as_bytes());
+        assert!(synced_windows(&actions).is_empty());
+        assert!(ctl.all_virtual_tab_ids().is_empty());
+    }
+
+    #[test]
+    fn a_refresh_reply_for_a_window_tmux_already_closed_makes_no_tab() {
+        let mut ctl = attached_with_one_window();
+        let lay2 = with_checksum("80x24,0,0,6");
+        let _ = ctl.feed_wire_bytes(b"%window-add @2\n%window-close @2\n");
+        let reply = format!("%begin 4 4 1\n@2 1 0 {lay2} b\n%end 4 4 1\n");
+        let actions = ctl.feed_wire_bytes(reply.as_bytes());
+        assert!(synced_windows(&actions).is_empty());
+        assert_eq!(ctl.all_virtual_tab_ids().len(), 1);
+    }
+
+    #[test]
+    fn the_summary_follows_a_session_rename_of_the_attached_session_only() {
+        let mut ctl = attached_with_one_window();
+        assert_eq!(ctl.gateway_summary().session_name.as_deref(), Some("work"));
+        let _ = ctl.feed_wire_bytes(b"%session-renamed $5 other\n");
+        assert_eq!(ctl.gateway_summary().session_name.as_deref(), Some("work"));
+        let _ = ctl.feed_wire_bytes(b"%session-renamed $0 build\n");
+        assert_eq!(ctl.gateway_summary().session_name.as_deref(), Some("build"));
+        let _ = ctl.feed_wire_bytes(b"%session-renamed $0\n%session-renamed zz yy\n");
+        assert_eq!(ctl.gateway_summary().session_name.as_deref(), Some("build"));
+    }
+
+    #[test]
+    fn renaming_the_attached_session_asks_for_a_repaint_and_another_one_does_not() {
+        let mut ctl = attached_with_one_window();
+        let renamed = |a: &[TmuxUiAction]| {
+            a.iter()
+                .filter(|a| matches!(a, TmuxUiAction::SessionRenamed))
+                .count()
+        };
+        assert_eq!(renamed(&ctl.feed_wire_bytes(b"%session-renamed $0 x\n")), 1);
+        assert_eq!(ctl.session_name().as_deref(), Some("x"));
+        assert_eq!(renamed(&ctl.feed_wire_bytes(b"%session-renamed $5 y\n")), 0);
+    }
+
+    #[test]
+    fn a_listed_window_carries_its_tmux_index() {
+        let lay = with_checksum("80x24,0,0,5");
+        let listed = parse_list_windows_line(&format!("@3 0 7 {lay} my win")).expect("parsed");
+        assert_eq!(listed.window, TmuxWindowId(3));
+        assert_eq!(listed.index, 7);
+        assert_eq!(listed.name, "my win");
+        // The old four-field line (no index) is not a line of this format.
+        assert!(parse_list_windows_line(&format!("@3 0 {lay} my win")).is_none());
+    }
+
+    #[test]
+    fn the_summary_lists_windows_in_tmux_order_with_their_index() {
+        let mut ctl = TmuxController::new(None);
+        let _ = ctl.feed_wire_bytes(b"\x1bP1000p");
+        let (lay_a, lay_b) = (with_checksum("80x24,0,0,5"), with_checksum("80x24,0,0,6"));
+        // Window @9 is tmux window 0 and @2 is window 1: the order is the index, not the id.
+        let response = format!(
+            "%begin 1 1 0\n%end 1 1 0\n%begin 2 2 1\n%end 2 2 1\n%begin 3 3 1\n@9 1 0 {lay_a} first\n@2 0 1 {lay_b} second\n%end 3 3 1\n"
+        );
+        let _ = ctl.feed_wire_bytes(response.as_bytes());
+        let s = ctl.gateway_summary();
+        let order: Vec<(u64, Option<u32>)> = s
+            .windows
+            .iter()
+            .map(|w| (w.window.as_u64(), w.index))
+            .collect();
+        assert_eq!(order, vec![(9, Some(0)), (2, Some(1))]);
+        // The list says which window is current until tmux says otherwise with an event.
+        assert_eq!(ctl.active_window(), Some(TmuxWindowId(9)));
+        let _ = ctl.feed_wire_bytes(format!("%layout-change @2 {lay_b} {lay_b} *\n").as_bytes());
+        assert_eq!(ctl.active_window(), Some(TmuxWindowId(2)));
     }
 
     #[test]
@@ -2517,7 +2785,7 @@ mod tests {
         // then list-windows reply (flags=1).
         let lay5 = with_checksum("80x24,0,0,5");
         let response = format!(
-            "%begin 1 1 0\n%end 1 1 0\n%begin 2 2 1\n%end 2 2 1\n%begin 3 3 1\n@1 1 {lay5} main shell\n%end 3 3 1\n"
+            "%begin 1 1 0\n%end 1 1 0\n%begin 2 2 1\n%end 2 2 1\n%begin 3 3 1\n@1 1 0 {lay5} main shell\n%end 3 3 1\n"
         );
         let actions = ctl.feed_wire_bytes(response.as_bytes());
         let mut pane5 = None;
@@ -2643,7 +2911,7 @@ mod tests {
         // superseded by capture-pane rather than duplicated ahead of scrollback.
         let lay5 = with_checksum("80x24,0,0,5");
         let list_reply = format!(
-            "%output %5 stale-pre\n%begin 1 1 0\n%end 1 1 0\n%begin 2 2 1\n%end 2 2 1\n%begin 3 3 1\n@1 1 {lay5} work\n%end 3 3 1\n"
+            "%output %5 stale-pre\n%begin 1 1 0\n%end 1 1 0\n%begin 2 2 1\n%end 2 2 1\n%begin 3 3 1\n@1 1 0 {lay5} work\n%end 3 3 1\n"
         );
         let actions = ctl.feed_wire_bytes(list_reply.as_bytes());
         let mut pane5 = actions
@@ -2714,7 +2982,7 @@ mod tests {
         let _ = ctl.feed_wire_bytes(b"\x1bP1000p");
         let lay5 = with_checksum("80x24,0,0,5");
         let list_reply = format!(
-            "%output %5 pre-buf\n%begin 1 1 0\n%end 1 1 0\n%begin 2 2 1\n%end 2 2 1\n%begin 3 3 1\n@1 1 {lay5} work\n%end 3 3 1\n"
+            "%output %5 pre-buf\n%begin 1 1 0\n%end 1 1 0\n%begin 2 2 1\n%end 2 2 1\n%begin 3 3 1\n@1 1 0 {lay5} work\n%end 3 3 1\n"
         );
         let actions = ctl.feed_wire_bytes(list_reply.as_bytes());
         let mut pane5 = actions
@@ -3077,6 +3345,42 @@ mod tests {
         )));
     }
 
+    fn outbound_text(actions: &[TmuxUiAction]) -> String {
+        actions
+            .iter()
+            .filter_map(|a| match a {
+                TmuxUiAction::Outbound(b) => Some(String::from_utf8_lossy(b).into_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_window_list_that_could_not_be_queued_is_asked_for_again_when_a_slot_frees() {
+        let (mut ctl, _pane) = attach_one_pane();
+        for _ in 0..MAX_INFLIGHT_COMMANDS {
+            let _ = ctl.client.send_keys(TmuxPaneId(1), b"a");
+        }
+        let _ = ctl.client.take_outbound();
+        let actions = ctl.feed_wire_bytes(b"%window-add @2\n");
+        assert!(
+            !outbound_text(&actions).contains("list-windows"),
+            "the table is full: nothing could be sent"
+        );
+        assert_eq!(
+            ctl.listing,
+            Listing::Owed,
+            "the request is kept for the next opportunity"
+        );
+        // One command is answered; the next thing the controller processes asks again.
+        let actions = ctl.feed_wire_bytes(b"%begin 7 7 1\n%end 7 7 1\n");
+        assert!(
+            outbound_text(&actions).contains("list-windows"),
+            "freed slot, list asked for"
+        );
+        assert!(matches!(ctl.listing, Listing::InFlight { .. }));
+    }
+
     #[test]
     fn send_keys_error_reply_reports_once_and_clears_that_panes_queue() {
         let (mut ctl, pane) = attach_one_pane();
@@ -3385,7 +3689,7 @@ mod tests {
             Some(&UserKill::Done),
             "the kill was confirmed"
         );
-        let reply = format!("%begin 2 2 1\n@1 1 {lay1} work\n@2 0 {lay2} two\n%end 2 2 1\n");
+        let reply = format!("%begin 2 2 1\n@1 1 0 {lay1} work\n@2 0 1 {lay2} two\n%end 2 2 1\n");
         let got = synced(ctl.feed_wire_bytes(reply.as_bytes()));
         assert!(
             got.iter().all(|(w, ..)| *w != TmuxWindowId(1)),
@@ -3509,6 +3813,32 @@ mod tests {
     }
 
     #[test]
+    fn a_listing_sent_before_tmux_closed_a_window_does_not_bring_its_tab_back() {
+        let (mut ctl, _pane) = attach_one_pane();
+        // A listing is asked for (a new window), and before its answer tmux closes window @1,
+        // which has a tab.
+        let wire = wire_of(&ctl.feed_wire_bytes(b"%window-add @2\n"));
+        assert!(wire.contains("list-windows -F"));
+        let closed = ctl.feed_wire_bytes(b"%window-close @1\n");
+        assert!(
+            closed
+                .iter()
+                .any(|a| matches!(a, TmuxUiAction::WindowClosed { .. }))
+        );
+        // The answer still lists @1 (tmux ran the command before the close).
+        let (lay1, lay2) = (lay("80x24,0,0,1"), lay("80x24,0,0,2"));
+        let reply = format!("%begin 60 60 1\n@1 1 0 {lay1} one\n@2 0 1 {lay2} two\n%end 60 60 1\n");
+        let got = synced(ctl.feed_wire_bytes(reply.as_bytes()));
+        let windows: Vec<TmuxWindowId> = got.iter().map(|(w, ..)| *w).collect();
+        assert_eq!(
+            windows,
+            vec![TmuxWindowId(2)],
+            "only the open window gets a tab"
+        );
+        assert_eq!(ctl.tab_count(), 1);
+    }
+
+    #[test]
     fn window_added_outside_nekoterm_is_listed_and_gets_a_tab() {
         let (mut ctl, _pane) = attach_one_pane();
         let wire = wire_of(&ctl.feed_wire_bytes(b"%window-add @2\n"));
@@ -3518,7 +3848,7 @@ mod tests {
         );
         let lay1 = lay("80x24,0,0,1");
         let lay2 = lay("80x24,0,0,2");
-        let reply = format!("%begin 50 50 1\n@1 1 {lay1} one\n@2 0 {lay2} two\n%end 50 50 1\n");
+        let reply = format!("%begin 50 50 1\n@1 1 0 {lay1} one\n@2 0 1 {lay2} two\n%end 50 50 1\n");
         let got = synced(ctl.feed_wire_bytes(reply.as_bytes()));
         let w2 = got
             .iter()
@@ -3558,7 +3888,7 @@ mod tests {
     fn window_add_layout_change_and_listing_in_every_order_give_one_tab() {
         let lay1 = lay("80x24,0,0,1");
         let lay2 = lay("80x24,0,0,2");
-        let both = format!("@1 1 {lay1} one\n@2 0 {lay2} two\n");
+        let both = format!("@1 1 0 {lay1} one\n@2 0 1 {lay2} two\n");
         let orders = ["ALR", "ARL", "LAR", "LRA", "RAL", "RLA"];
         for order in orders {
             // Attached with the attach listing still in flight (its flow-control reply answered).
@@ -3607,7 +3937,7 @@ mod tests {
                         let lines = if seen_add {
                             both.clone()
                         } else {
-                            format!("@1 1 {lay1} one\n")
+                            format!("@1 1 0 {lay1} one\n")
                         };
                         ctl.feed_wire_bytes(format!("%begin 3 3 1\n{lines}%end 3 3 1\n").as_bytes())
                     }
@@ -3667,7 +3997,7 @@ mod tests {
         let _ = answer_one(&mut ctl); // refresh-client
         let l = lay(body);
         let actions =
-            ctl.feed_wire_bytes(format!("%begin 2 2 1\n@1 1 {l} one\n%end 2 2 1\n").as_bytes());
+            ctl.feed_wire_bytes(format!("%begin 2 2 1\n@1 1 0 {l} one\n%end 2 2 1\n").as_bytes());
         let panes = actions
             .into_iter()
             .find_map(|a| match a {
@@ -3721,7 +4051,7 @@ mod tests {
         let out = String::from_utf8_lossy(&ctl.forget_tab(tab)).into_owned();
         assert_eq!(out.matches("list-windows").count(), 1, "{out:?}");
         let l = lay("80x24,0,0,1");
-        let reply = format!("%begin 1 1 1\n@1 1 {l} one\n%end 1 1 1\n");
+        let reply = format!("%begin 1 1 1\n@1 1 0 {l} one\n%end 1 1 1\n");
         let got = synced(ctl.feed_wire_bytes(reply.as_bytes()));
         assert_eq!(got.len(), 1);
         // `Root` fails to place it again: no second listing.
@@ -3884,6 +4214,9 @@ mod tests {
             window_to_tab,
             tab_to_window,
             window_names,
+            window_indexes,
+            listed_active,
+            closed_windows,
             window_panes,
             orphaned_panes,
             pane_to_local,
@@ -3920,6 +4253,9 @@ mod tests {
             ("window_to_tab", window_to_tab.len().to_string()),
             ("tab_to_window", tab_to_window.len().to_string()),
             ("window_names", window_names.len().to_string()),
+            ("window_indexes", window_indexes.len().to_string()),
+            ("listed_active", format!("{listed_active:?}")),
+            ("closed_windows", closed_windows.len().to_string()),
             ("window_panes", window_panes.len().to_string()),
             ("orphaned_panes", orphaned_panes.len().to_string()),
             ("pane_to_local", pane_to_local.len().to_string()),
@@ -3973,6 +4309,9 @@ mod tests {
             window_to_tab,
             tab_to_window,
             window_names,
+            window_indexes,
+            listed_active,
+            closed_windows,
             window_panes,
             orphaned_panes,
             pane_to_local,
@@ -4006,6 +4345,9 @@ mod tests {
         window_to_tab.insert(w, 9);
         tab_to_window.insert(9, w);
         window_names.insert(w, "x".into());
+        window_indexes.insert(w, 3);
+        *listed_active = Some(w);
+        closed_windows.insert(TmuxWindowId(5));
         window_panes.insert(w, vec![tp]);
         orphaned_panes.insert(w, vec![PaneId::alloc()]);
         pane_to_local.insert(tp, local);

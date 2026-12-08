@@ -3927,7 +3927,7 @@ impl Root {
 
     /// [`Self::body_rect`] for a window whose content is `vp` large.
     pub(super) fn body_rect_in(&self, vp: gpui::Size<gpui::Pixels>) -> crate::view_window::Rect {
-        let top = crate::ui::tabs::TAB_BAR_HEIGHT + self.toolbar_height();
+        let top = crate::ui::tabs::TAB_BAR_HEIGHT + self.tmux_row_height() + self.toolbar_height();
         crate::view_window::Rect {
             x: 0.0,
             y: top,

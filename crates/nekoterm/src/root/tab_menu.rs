@@ -134,6 +134,33 @@ pub(super) fn right_tab_ids(tab_ids: &[u64], anchor_tab_id: u64) -> Vec<u64> {
     }
 }
 
+/// The tabs a batch-close entry of a tab's menu closes: `"close_others"` or `"close_right"` over
+/// the tabs the main row shows (a tmux session's windows are not among them), kept or anchored at
+/// `tab_id`; nothing for any other entry.
+pub(super) fn batch_close_targets(
+    action: &str,
+    rows: &crate::ui::tmux_rows::Rows,
+    ws_ids: &[u64],
+    tab_id: u64,
+) -> Vec<u64> {
+    let main = crate::ui::tmux_rows::main_tab_ids(rows, ws_ids);
+    match action {
+        "close_others" => other_tab_ids(&main, tab_id),
+        "close_right" => right_tab_ids(&main, tab_id),
+        _ => Vec::new(),
+    }
+}
+
+/// The place and the count the tab menu is built with for the workspace tab `idx`: its place in
+/// the main row and the row's length (the workspace's own when the tab is not in the row).
+pub(super) fn menu_geometry(
+    rows: &crate::ui::tmux_rows::Rows,
+    idx: usize,
+    ws_len: usize,
+) -> (usize, usize) {
+    crate::ui::tmux_rows::menu_place(rows, idx).unwrap_or((idx, ws_len))
+}
+
 /// The menu's entries for the tab at `idx` of `len`: moves (with keymap shortcuts), window moves,
 /// layout arrangements, rename, duplicate/reconnect, save layout, and close operations.
 fn menu_items(
@@ -241,7 +268,14 @@ impl Root {
                 if source_window == window_id {
                     self.ws
                         .tab_index_by_id(tab_id)
-                        .and_then(|from| tab_drag::drop_move(from, slot, self.ws.tabs.len()))
+                        .and_then(|from| {
+                            tab_drag::visible_drop_move(
+                                from,
+                                slot,
+                                self.ws.tabs.len(),
+                                &self.shown_tab_places(),
+                            )
+                        })
                         .map(|_| slot)
                 } else {
                     (slot <= self.ws.tabs.len()).then_some(slot)
@@ -414,7 +448,12 @@ impl Root {
         let here = window.window_handle().window_id();
         if drag.source_window == here {
             if let Some(from) = self.ws.tab_index_by_id(drag.tab_id)
-                && let Some(to) = tab_drag::drop_move(from, slot, self.ws.tabs.len())
+                && let Some(to) = tab_drag::visible_drop_move(
+                    from,
+                    slot,
+                    self.ws.tabs.len(),
+                    &self.shown_tab_places(),
+                )
             {
                 self.move_tab_to(from, to, window, cx);
             }
@@ -792,8 +831,14 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(to) = tab_drag::step(self.ws.active, right, self.ws.tabs.len()) {
-            self.move_tab_to(self.ws.active, to, window, cx);
+        // A session is one entry of the row: with one of its windows shown the entry moves, and
+        // a hidden tab is never the one that is moved.
+        let rows = self.tmux_rows();
+        let Some(from) = rows.active_main.map(|m| rows.main[m].tab_index) else {
+            return;
+        };
+        if let Some(to) = crate::ui::tmux_rows::move_target(&rows, from, right) {
+            self.move_tab_to(from, to, window, cx);
         }
     }
 
@@ -881,9 +926,10 @@ impl Root {
         let other_windows =
             crate::window_hub::other_windows(window.window_handle().window_id(), cx).len();
         let (can_reconnect, can_duplicate) = self.tab_menu_caps(idx, cx);
+        let (place, entries) = menu_geometry(&self.tmux_rows(), idx, self.ws.tabs.len());
         let mut items = menu_items(
-            idx,
-            self.ws.tabs.len(),
+            place,
+            entries,
             other_windows,
             can_reconnect,
             can_duplicate,
@@ -937,8 +983,8 @@ impl Root {
         if self.focus_state(window, cx).blocks_content() || self.ws.tabs.is_empty() {
             return;
         }
-        let specs = self.tab_specs(cx);
-        let items = crate::ui::tabs::tab_picker_items(&specs, self.ws.active);
+        let (specs, numbers) = self.picker_specs(cx);
+        let items = crate::ui::tabs::tab_picker_items_numbered(&specs, self.ws.active, &numbers);
         self.show_tab_popup(TabMenuKind::Picker, items, at, window, cx);
     }
 
@@ -982,9 +1028,9 @@ impl Root {
                 if let Some(tab_id) = id
                     .strip_prefix("pick_tab:")
                     .and_then(|s| s.parse::<u64>().ok())
-                    && let Some(idx) = self.ws.tab_index_by_id(tab_id)
+                    && self.ws.tab_index_by_id(tab_id).is_some()
                 {
-                    self.select(idx, window, cx);
+                    self.select_tmux_tab(tab_id, window, cx);
                     self.tab_reveal = TAB_REVEAL_FRAMES;
                 }
             }
@@ -1008,7 +1054,9 @@ impl Root {
         };
         match id {
             "move_left" | "move_right" => {
-                if let Some(to) = tab_drag::step(idx, id == "move_right", self.ws.tabs.len()) {
+                if let Some(to) =
+                    crate::ui::tmux_rows::move_target(&self.tmux_rows(), idx, id == "move_right")
+                {
                     self.move_tab_to(idx, to, window, cx);
                 }
             }
@@ -1032,12 +1080,12 @@ impl Root {
             "close" => self.request_close_tab(idx, window, cx),
             "close_others" => {
                 let ids: Vec<u64> = self.ws.tabs.iter().map(|t| t.id).collect();
-                let targets = other_tab_ids(&ids, tab_id);
+                let targets = batch_close_targets(id, &self.tmux_rows(), &ids, tab_id);
                 self.request_close_tabs(tab_id, targets, "Close other tabs", window, cx);
             }
             "close_right" => {
                 let ids: Vec<u64> = self.ws.tabs.iter().map(|t| t.id).collect();
-                let targets = right_tab_ids(&ids, tab_id);
+                let targets = batch_close_targets(id, &self.tmux_rows(), &ids, tab_id);
                 self.request_close_tabs(tab_id, targets, "Close tabs to the right", window, cx);
             }
             other => {
@@ -1467,8 +1515,19 @@ impl Root {
             );
             return;
         }
+        // Showing the kept entry is not needed when it is already shown: a tmux session's entry
+        // is shown while any of its windows is, and selecting its gateway tab would replace the
+        // window with the Overview.
+        let kept_is_shown = {
+            let rows = self.tmux_rows();
+            rows.active_main
+                .and_then(|p| rows.main.get(p))
+                .and_then(|e| self.ws.tabs.get(e.tab_index))
+                .is_some_and(|t| t.id == keep_tab_id)
+        };
         if let Some(keep_idx) = self.ws.tab_index_by_id(keep_tab_id)
             && self.ws.active != keep_idx
+            && !kept_is_shown
         {
             self.select(keep_idx, window, cx);
         }
@@ -1625,6 +1684,98 @@ mod tests {
         assert_eq!(right_tab_ids(&ids, 99), Vec::<u64>::new());
     }
 
+    #[test]
+    fn tmux_close_others_and_close_right_leave_out_a_sessions_windows() {
+        use crate::tab_activity::Activity;
+        use crate::ui::tmux_rows::{Session, WindowItem, build_rows, main_tab_ids};
+        let win = |tab_id| WindowItem {
+            tab_id,
+            label: format!("w{tab_id}"),
+            attention: false,
+            activity: Activity::None,
+        };
+        // Tabs: a plain tab, a session's gateway (2) with windows 3 and 4, another plain tab.
+        let all = [1, 2, 3, 4, 5];
+        let sessions = [Session {
+            gateway_tab: 2,
+            gateway_pane: crate::ui::panes::PaneId::alloc(),
+            title: "main".into(),
+            color_index: 0,
+            windows: vec![win(3), win(4)],
+        }];
+        let rows = build_rows(&all, 0, &sessions);
+        let shown = main_tab_ids(&rows, &all);
+        assert_eq!(shown, vec![1, 2, 5]);
+        // From the session's entry: the tabs to its right are just the last plain tab, and the
+        // others are the two plain tabs; its own windows are never targets.
+        assert_eq!(right_tab_ids(&shown, 2), vec![5]);
+        assert_eq!(other_tab_ids(&shown, 2), vec![1, 5]);
+        // (Counting every workspace tab would have closed the windows under the kept entry.)
+        assert_eq!(right_tab_ids(&all, 2), vec![3, 4, 5]);
+    }
+
+    #[test]
+    fn tmux_the_menu_of_a_session_entry_counts_and_closes_main_row_tabs_only() {
+        use crate::tab_activity::Activity;
+        use crate::ui::panes::PaneId;
+        use crate::ui::tmux_rows::{Session, WindowItem, build_rows};
+        let win = |tab_id| WindowItem {
+            tab_id,
+            label: format!("w{tab_id}"),
+            attention: false,
+            activity: Activity::None,
+        };
+        // Tabs by place: 0 plain, 1 session entry, 2 and 3 its windows, 4 plain.
+        let all = [10, 11, 12, 13, 14];
+        let sessions = [Session {
+            gateway_tab: 11,
+            gateway_pane: PaneId::alloc(),
+            title: "main".into(),
+            color_index: 0,
+            windows: vec![win(12), win(13)],
+        }];
+        let rows = build_rows(&all, 1, &sessions);
+        // The entry is place 1 of 3 (not 1 of 5): "Move right" is possible, and the menu built
+        // from this geometry enables it and "Move left".
+        assert_eq!(menu_geometry(&rows, 1, all.len()), (1, 3));
+        assert_eq!(
+            menu_geometry(&rows, 4, all.len()),
+            (2, 3),
+            "the last entry is the last place"
+        );
+        // The batch entries close what the row shows: never a window of the kept session.
+        assert_eq!(
+            batch_close_targets("close_others", &rows, &all, 11),
+            vec![10, 14]
+        );
+        assert_eq!(
+            batch_close_targets("close_right", &rows, &all, 11),
+            vec![14]
+        );
+        assert_eq!(
+            batch_close_targets("close_right", &rows, &all, 14),
+            Vec::<u64>::new()
+        );
+        assert_eq!(
+            batch_close_targets("rename", &rows, &all, 11),
+            Vec::<u64>::new()
+        );
+        // The menu items agree: the last entry cannot move right, the session entry can.
+        let km = Keymap::from_overrides(&std::collections::BTreeMap::new());
+        let enabled = |p: (usize, usize)| {
+            let items = menu_items(p.0, p.1, 0, false, false, &km);
+            let on = |id: &str| items.iter().find(|i| i.id == id).map(|i| i.enabled);
+            (on("move_left"), on("move_right"))
+        };
+        assert_eq!(
+            enabled(menu_geometry(&rows, 1, 5)),
+            (Some(true), Some(true))
+        );
+        assert_eq!(
+            enabled(menu_geometry(&rows, 4, 5)),
+            (Some(true), Some(false))
+        );
+    }
     #[test]
     fn drop_helpers_enforce_zone_and_tab_id() {
         let w1 = WindowId::from(1);
