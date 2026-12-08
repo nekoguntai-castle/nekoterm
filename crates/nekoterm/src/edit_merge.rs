@@ -451,11 +451,6 @@ impl<T> Serial<T> {
         next
     }
 
-    /// Nothing waits behind the running job: its result is the latest word.
-    pub fn is_latest(&self) -> bool {
-        self.waiting.is_empty()
-    }
-
     /// Drop the jobs that have not started and match `drop`.
     pub fn forget_waiting(&mut self, drop: impl Fn(&T) -> bool) {
         self.waiting.retain(|j| !drop(j));
@@ -652,14 +647,8 @@ mod tests {
         assert_eq!(s.push(1), Some(1));
         assert_eq!(s.push(2), None);
         assert_eq!(s.push(3), None);
-        assert!(
-            !s.is_latest(),
-            "1 is not the latest word while 2 and 3 wait"
-        );
         assert_eq!(s.finish(), Some(2));
-        assert!(!s.is_latest());
         assert_eq!(s.finish(), Some(3));
-        assert!(s.is_latest(), "3 is the last: its result may be shown");
         assert_eq!(s.finish(), None);
         // Idle again: the next one starts at once.
         assert_eq!(s.push(4), Some(4));

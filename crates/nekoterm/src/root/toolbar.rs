@@ -33,8 +33,8 @@ pub(super) struct ToolbarCommit {
 
 /// How a toolbar write ended (see `Root::commit_toolbar`).
 enum ToolbarSave {
-    /// Written; the config now stored.
-    Saved(ToolbarConfig),
+    /// Written (the store's settings event brings it to every window).
+    Saved,
     /// Fields changed on both sides; nothing written.
     Ask(Vec<String>),
     /// The merged toolbar is not valid; nothing written.
@@ -255,27 +255,11 @@ impl Root {
         Some(self.attach_toolbar_height_measure(bar, cx))
     }
 
-    /// Make `cfg` this window's toolbar: the window's copy of the settings and the runtime copy
-    /// every window reads (`window_hub::update_settings_optimistic` writes both), then the
-    /// layout. The store is not touched here.
-    fn apply_toolbar_locally(
-        &mut self,
-        cfg: &ToolbarConfig,
-        trust_records: &[String],
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let st = Arc::make_mut(&mut self.settings);
-        toolbar::save_to_settings(st, cfg);
-        binding_trust::apply(st, trust_records);
-        crate::window_hub::update_settings_optimistic(self.settings.clone(), cx);
-        self.measured.set(None);
-        self.apply_sizes(window, cx);
-        cx.notify();
-    }
-
-    /// A one-step change to the toolbar (a menu choice): shown at once, then merged into what is
-    /// stored (so a toolbar another window changed meanwhile keeps those changes) and written.
+    /// A one-step change to the toolbar (a menu choice): merged into what is stored (so a toolbar
+    /// another window changed meanwhile keeps those changes) and written. Nothing is shown before
+    /// the write commits: the toolbar every window shows is the stored one, and the store's
+    /// settings event brings the new one to every window, this one included (the settings
+    /// reload, `Root::apply_settings`). A write that fails changes nothing shown and says so.
     pub(super) fn update_toolbar_config(
         &mut self,
         cfg: ToolbarConfig,
@@ -284,7 +268,6 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let opened = self.toolbar_config();
-        self.apply_toolbar_locally(&cfg, &trust_records, window, cx);
         self.commit_toolbar(opened, cfg, trust_records, Pick::Mine, None, window, cx);
     }
 
@@ -337,8 +320,9 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let Some(svc) = app::services(cx) else {
-            let saved = job.mine.clone();
-            self.toolbar_commit_done(job, Ok(ToolbarSave::Saved(saved)), window, cx);
+            // No store (the error screen): nothing is written, so nothing changes.
+            let why = "the settings store is not open".to_string();
+            self.toolbar_commit_done(job, Ok(ToolbarSave::Invalid(why)), window, cx);
             return;
         };
         let (o, m, recs, pick) = (
@@ -351,7 +335,7 @@ impl Root {
             window,
             cx,
             move || {
-                let mut out = ToolbarSave::Saved(m.clone());
+                let mut out = ToolbarSave::Saved;
                 let r = svc.store().update_settings(|st| {
                     let stored = toolbar::load_from_settings(st);
                     let merged = merge_toolbar(&o, &m, &stored, pick);
@@ -365,7 +349,7 @@ impl Root {
                     }
                     toolbar::save_to_settings(st, &merged.value);
                     binding_trust::apply(st, &recs);
-                    out = ToolbarSave::Saved(merged.value);
+                    out = ToolbarSave::Saved;
                 });
                 r.map(|_| out)
             },
@@ -380,21 +364,18 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Nothing waits behind this one: its result is the latest word on the toolbar.
-        let latest = self.toolbar_commits.is_latest();
         let editor_here = job.editor.is_some_and(|id| self.is_toolbar_editor(id));
         if job.editor.is_some() && self.toolbar_saving == job.editor {
             self.toolbar_saving = None;
         }
         match r {
-            Ok(ToolbarSave::Saved(cfg)) => {
+            Ok(ToolbarSave::Saved) => {
+                // The stored toolbar reaches every window through the settings reload.
                 if editor_here {
                     self.toolbar_editor = None;
-                }
-                // An older result never overwrites what a later change already shows.
-                let show = if latest { cfg } else { self.toolbar_config() };
-                if editor_here || show != self.toolbar_config() {
-                    self.apply_toolbar_locally(&show, &job.trust_records, window, cx);
+                    self.measured.set(None);
+                    self.apply_sizes(window, cx);
+                    cx.notify();
                 }
             }
             Ok(ToolbarSave::Ask(fields)) => {
@@ -1780,6 +1761,48 @@ mod tests {
     }
 
     #[gpui::test]
+    fn toolbar_change_that_fails_to_save_is_not_shown_in_any_window(cx: &mut gpui::TestAppContext) {
+        let (root, cx) = test_root(cx);
+        // Every settings write fails from here on.
+        let svc = cx.update(|_, cx| app::services(cx)).expect("services");
+        svc.store()
+            .with_raw_for_tests(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER refuse_settings_insert BEFORE INSERT ON settings \
+                     BEGIN SELECT RAISE(ABORT, 'refused'); END; \
+                     CREATE TRIGGER refuse_settings_update BEFORE UPDATE ON settings \
+                     BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+                )
+            })
+            .expect("install refusing triggers");
+
+        let win = cx.window_handle();
+        cx.update_window(win, |_, window, cx| {
+            root.update(cx, |r, cx| r.run_action(Action::ToggleToolbar, window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // Not stored, so not shown: neither here nor in the runtime copy other windows read.
+        root.read_with(cx, |r, _| {
+            assert_eq!(r.toolbar_config().position, ToolbarPosition::Hidden);
+            assert_eq!(r.toolbar_height(), 0.0);
+        });
+        cx.update(|_, cx| {
+            let rt = cx.global::<crate::window_hub::AppRuntime>();
+            assert_eq!(
+                toolbar::load_from_settings(&rt.settings).position,
+                ToolbarPosition::Hidden
+            );
+        });
+        let stored = svc.store().settings().expect("settings");
+        assert_eq!(
+            toolbar::load_from_settings(&stored).position,
+            ToolbarPosition::Hidden
+        );
+    }
+
+    #[gpui::test]
     fn toolbar_menu_guards_modal_and_stale_dismiss_does_not_clobber_active_menu(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -1845,5 +1868,29 @@ mod height_tests {
             TOOLBAR_HEIGHT
         );
         assert_eq!(resolved_toolbar_height(true, Some(64.0)), 64.0);
+    }
+}
+
+#[cfg(test)]
+mod apply_on_commit_tests {
+    /// The toolbar a window shows is the stored one. A toolbar change reaches this window, and
+    /// every other window, only through the store's settings event (the settings reload), never
+    /// by writing a settings copy before the store has the change.
+    #[test]
+    fn toolbar_code_never_writes_a_settings_copy_ahead_of_the_store() {
+        let src = include_str!("toolbar.rs");
+        let code = src
+            .split("#[cfg(all(test, not(windows)))]")
+            .next()
+            .unwrap_or(src);
+        for needle in [
+            concat!("update_settings", "_optimistic"),
+            concat!("make_mut(&mut ", "self.settings)"),
+        ] {
+            assert!(
+                !code.contains(needle),
+                "toolbar.rs writes `{needle}` before the store write has committed"
+            );
+        }
     }
 }
