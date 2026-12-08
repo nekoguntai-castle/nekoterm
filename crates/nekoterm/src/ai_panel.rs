@@ -1436,7 +1436,7 @@ impl Render for AiPanel {
 mod tests {
     use super::*;
 
-    fn test_msg(role: &'static str, text: impl Into<String>) -> UiChatMessage {
+    pub(super) fn test_msg(role: &'static str, text: impl Into<String>) -> UiChatMessage {
         let text: String = text.into();
         let f = ProviderFingerprint::new(AiProvider::OpenAiCompat, "https://e.example", "m");
         if role == "user" {
@@ -1623,6 +1623,7 @@ mod tests {
 
 #[cfg(all(test, not(windows)))]
 mod ui_tests {
+    use super::tests::test_msg;
     use super::*;
     use gpui::{TestAppContext, VisualTestContext};
     use std::cell::Cell;
