@@ -2575,6 +2575,149 @@ mod tests {
         ctl
     }
 
+    /// A controller attached to session `$0 sess<k>` listing `n` windows, every command answered.
+    fn attached_with_windows(k: usize, n: usize) -> TmuxController {
+        let mut ctl = TmuxController::new(None);
+        let _ = ctl.feed_wire_bytes(b"\x1bP1000p");
+        let mut list = String::new();
+        for i in 0..n {
+            let id = 1000 * k + i + 1;
+            let lay = with_checksum(&format!("80x24,0,0,{id}"));
+            list.push_str(&format!("@{id} {i} {} {lay} w{i}\n", u8::from(i == 0)));
+        }
+        let init = format!(
+            "%begin 1 1 0\n%end 1 1 0\n%session-changed $0 sess{k}\n%begin 2 2 1\n%end 2 2 1\n%begin 3 3 1\n{list}%end 3 3 1\n"
+        );
+        let _ = ctl.feed_wire_bytes(init.as_bytes());
+        let mut replies = String::new();
+        for c in 10..10 + ctl.client.pending_command_count() {
+            replies.push_str(&format!("%begin {c} {c} 1\n%end {c} {c} 1\n"));
+        }
+        let _ = ctl.feed_wire_bytes(replies.as_bytes());
+        ctl
+    }
+
+    fn pct(sorted: &[f64], p: f64) -> f64 {
+        sorted[((sorted.len() as f64 * p) as usize).min(sorted.len() - 1)]
+    }
+
+    /// Times what `Root::tmux_row_height` does on every call, piece by piece (`Root` itself is not
+    /// buildable in a unit test). Run: `cargo test --release -p nekoterm --lib tmux_rows_cost --
+    /// --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing table; run by hand in release mode"]
+    fn tmux_rows_cost_table() {
+        use crate::ui::tmux_rows;
+        use std::hint::black_box;
+        use std::time::Instant;
+        println!(
+            "scenario | gateway_summary | order+label | session_title+pick | build_rows | whole tmux_rows (us, median / p99)"
+        );
+        for (name, sessions, windows, plain) in [
+            ("1x5 + 20 plain", 1usize, 5usize, 20usize),
+            ("1x30 + 20 plain", 1, 30, 20),
+            ("4x50 + 20 plain", 4, 50, 20),
+        ] {
+            let ctls: Vec<TmuxController> = (0..sessions)
+                .map(|k| attached_with_windows(k, windows))
+                .collect();
+            // Workspace tabs: plain tabs, then per session a gateway tab and its window tabs.
+            let mut tabs: Vec<(u64, String)> = (1..=plain as u64)
+                .map(|i| (i, format!("plain tab {i}")))
+                .collect();
+            let mut gateways = Vec::new();
+            for (k, c) in ctls.iter().enumerate() {
+                let gid = 9_000_000 + k as u64;
+                tabs.push((gid, format!("gateway {k}")));
+                gateways.push(gid);
+                for t in c.tab_ids() {
+                    tabs.push((t, format!("window title of tab {t}")));
+                }
+            }
+            let ids: Vec<u64> = tabs.iter().map(|t| t.0).collect();
+            assert_eq!(ids.len(), plain + sessions * (windows + 1));
+            let active = ids.len() - 1;
+            const N: usize = 3000;
+            let mut t_sum = Vec::with_capacity(N);
+            let mut t_ord = Vec::with_capacity(N);
+            let mut t_tit = Vec::with_capacity(N);
+            let mut t_bld = Vec::with_capacity(N);
+            let mut t_all = Vec::with_capacity(N);
+            for _ in 0..N {
+                let t0 = Instant::now();
+                let mut cands = Vec::new();
+                let (mut a, mut b, mut c2) = (0.0, 0.0, 0.0);
+                for (k, ctl) in ctls.iter().enumerate() {
+                    let s0 = Instant::now();
+                    let summary = ctl.gateway_summary();
+                    a += s0.elapsed().as_secs_f64();
+                    let s1 = Instant::now();
+                    let owned: Vec<u64> = ctl.tab_ids().collect();
+                    let listed: Vec<u64> = summary.windows.iter().map(|w| w.tab_id).collect();
+                    let items: Vec<tmux_rows::WindowItem> =
+                        tmux_rows::order_window_tabs(&owned, &listed)
+                            .into_iter()
+                            .filter_map(|tab_id| {
+                                let idx = tabs.iter().position(|t| t.0 == tab_id)?;
+                                let index = summary
+                                    .windows
+                                    .iter()
+                                    .find(|w| w.tab_id == tab_id)
+                                    .and_then(|w| w.index);
+                                Some(tmux_rows::WindowItem {
+                                    tab_id,
+                                    label: tmux_rows::window_label(index, &tabs[idx].1),
+                                    attention: false,
+                                    activity: crate::tab_activity::Activity::None,
+                                })
+                            })
+                            .collect();
+                    b += s1.elapsed().as_secs_f64();
+                    let s2 = Instant::now();
+                    let title = tmux_rows::session_title(
+                        "host.example",
+                        summary.session_name.as_deref(),
+                        "gateway",
+                    );
+                    c2 += s2.elapsed().as_secs_f64();
+                    cands.push((
+                        k as u64,
+                        tmux_rows::Session {
+                            gateway_tab: gateways[k],
+                            gateway_pane: PaneId::alloc(),
+                            title,
+                            color_index: k,
+                            windows: items,
+                        },
+                    ));
+                }
+                let s3 = Instant::now();
+                let picked = tmux_rows::pick_sessions(cands);
+                c2 += s3.elapsed().as_secs_f64();
+                let s4 = Instant::now();
+                let rows = tmux_rows::build_rows(&ids, active, &picked);
+                t_bld.push(s4.elapsed().as_secs_f64());
+                black_box(rows.second.is_some());
+                t_all.push(t0.elapsed().as_secs_f64());
+                t_sum.push(a);
+                t_ord.push(b);
+                t_tit.push(c2);
+            }
+            let row = |v: &mut Vec<f64>| {
+                v.sort_by(|x, y| x.total_cmp(y));
+                format!("{:.1} / {:.1}", pct(v, 0.5) * 1e6, pct(v, 0.99) * 1e6)
+            };
+            println!(
+                "{name} | {} | {} | {} | {} | {}",
+                row(&mut t_sum),
+                row(&mut t_ord),
+                row(&mut t_tit),
+                row(&mut t_bld),
+                row(&mut t_all)
+            );
+        }
+    }
+
     fn synced_windows(actions: &[TmuxUiAction]) -> Vec<TmuxWindowId> {
         actions
             .iter()
