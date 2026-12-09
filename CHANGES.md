@@ -22,6 +22,7 @@ Files and bookmarks
 - What the Files icon brings back, and a widened side's width, are kept after a restart and shared with new windows.
 - The left panel layout is one for the app; every window follows it.
 - Moving a tab to another window takes its Files places, docked browsers and queued uploads along.
+- A failed transfer row that is being cleared can no longer be retried or cleared a second time before its partial files are gone.
 - Closing a folder that a search opened now closes it visibly; clearing the search brings back your own open folders.
 - The "+" in the bookmarks panel says which folder a new bookmark goes to.
 - Import marks bookmarks for a place you have already saved.
