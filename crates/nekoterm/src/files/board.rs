@@ -102,9 +102,8 @@ pub struct Row {
     /// Things the user should know even when it finished: failures of single files, skipped links,
     /// names that were changed.
     pub notes: Vec<String>,
-    /// Partial files are being removed: after a cancel (until the queue says there is nothing
-    /// left to clean or that it ended), or because a failed row is being cleared.
-    pub cleaning: bool,
+    /// Partial files are being removed, and who says when that ends (see [`CleanUp`]).
+    pub clean_up: Option<CleanUp>,
     /// The folder the transfer writes into, drawn safely: where its partial files would be.
     pub dest_dir: String,
     /// The name the finished item is meant to have (the real bytes), to say when it got another.
@@ -160,7 +159,7 @@ impl Row {
             current: None,
             error: None,
             notes: Vec::new(),
-            cleaning: false,
+            clean_up: None,
             dest_dir: String::new(),
             dest_name: Vec::new(),
             leftover: None,
@@ -203,10 +202,20 @@ impl Row {
             }
             _ => self.state.word().to_string(),
         };
-        if self.cleaning {
+        if self.cleaning() {
             s.push_str(" (removing partial files)");
         }
         s
+    }
+
+    /// Partial files are being removed (either kind of clean-up).
+    pub fn cleaning(&self) -> bool {
+        self.clean_up.is_some()
+    }
+
+    /// A retry can start now: the state allows one and no partial files are being removed.
+    pub fn can_retry(&self) -> bool {
+        self.state.can_retry() && !self.cleaning()
     }
 
     /// A failed transfer keeps its partial files for a retry: clearing the row removes them first.
@@ -275,11 +284,23 @@ pub fn waiting_reason(destination: &nekoterm_core::ssh::Untrusted) -> String {
     )
 }
 
+/// Which clean-up of partial files a row is in. The two end on different words, so they are two
+/// values and not one flag: the queue's `CleanedUp` ends the first and is only a step of the second.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CleanUp {
+    /// After a cancel. Ends when the queue says so: its `CleanedUp` event, or its answer that no
+    /// clean-up was started ([`Board::cleaned`]).
+    AfterCancel,
+    /// A failed row is being cleared: the queue removes the partial files, then the pane looks at
+    /// the destination for anything left. Ends only when the pane reports that ([`Board::swept`]).
+    Sweep,
+}
+
 /// Most finished rows retained in the board before oldest clean terminal rows are evicted.
 pub const MAX_FINISHED_ROWS: usize = 500;
 
 fn is_evictable_finished(r: &Row) -> bool {
-    r.state.is_finished() && !r.cleaning && !r.has_partial_files()
+    r.state.is_finished() && !r.cleaning() && !r.has_partial_files()
 }
 
 fn is_auto_evictable_finished(r: &Row) -> bool {
@@ -384,7 +405,7 @@ impl Board {
     pub fn to_sweep(&self) -> Vec<TransferId> {
         self.rows
             .iter()
-            .filter(|r| r.has_partial_files() && !r.cleaning)
+            .filter(|r| r.has_partial_files() && !r.cleaning())
             .map(|r| r.id)
             .collect()
     }
@@ -392,11 +413,13 @@ impl Board {
     /// The clean-up of `id` is over: the queue has nothing more to remove for it. Whether a
     /// cancelled row is cleaning comes from the queue and from nothing else: the cancel marks it
     /// until the queue is asked (`TransferQueue::wait_cleaned` answers at once when no clean-up
-    /// was started) or says `CleanedUp`.
+    /// was started) or says `CleanedUp`. The queue's word does not end the sweep of a failed row:
+    /// the queue also says `CleanedUp` when that sweep's first step ends, and the destination has
+    /// not been looked at yet; only [`Board::swept`] ends a sweep.
     pub fn cleaned(&mut self, id: TransferId) -> bool {
         match self.row_mut(id) {
-            Some(r) if r.cleaning => {
-                r.cleaning = false;
+            Some(r) if r.clean_up == Some(CleanUp::AfterCancel) => {
+                r.clean_up = None;
                 true
             }
             _ => false,
@@ -406,7 +429,7 @@ impl Board {
     /// A failed row's partial files are being removed.
     pub fn sweeping(&mut self, id: TransferId) {
         if let Some(r) = self.row_mut(id) {
-            r.cleaning = true;
+            r.clean_up = Some(CleanUp::Sweep);
         }
     }
 
@@ -416,7 +439,7 @@ impl Board {
         let Some(r) = self.row_mut(id) else {
             return false;
         };
-        r.cleaning = false;
+        r.clean_up = None;
         match leftover {
             Some(text) => {
                 r.leftover = Some(text);
@@ -498,7 +521,7 @@ impl Board {
                         r.state = RowState::Cancelled;
                         r.rate = 0.0;
                         r.eta = None;
-                        r.cleaning = true;
+                        r.clean_up = Some(CleanUp::AfterCancel);
                     }
                 }
                 out.changed = true;
@@ -619,7 +642,7 @@ impl Board {
                 continue;
             };
             let was_finished = r.state.is_finished();
-            let was_cleaning = r.cleaning;
+            let was_cleaning = r.clean_up == Some(CleanUp::AfterCancel);
             let prev_attempt = r.attempt;
             r.attempt = r.attempt.max(info.attempt);
             if r.attempt != prev_attempt {
@@ -692,7 +715,7 @@ impl Board {
                         r.rate = 0.0;
                         r.eta = None;
                         let cleaning = is_cleaning(r.id);
-                        r.cleaning = cleaning;
+                        r.clean_up = cleaning.then_some(CleanUp::AfterCancel);
                         if cleaning {
                             out.still_cleaning.push(r.id);
                         }
@@ -715,7 +738,7 @@ impl Board {
                     out.changed = true;
                 }
             } else if r.state == RowState::Cancelled && was_cleaning && !is_cleaning(r.id) {
-                r.cleaning = false;
+                r.clean_up = None;
                 out.changed = true;
             }
         }
@@ -1377,7 +1400,7 @@ mod tests {
         b.add(row(1));
         b.apply(&state(1, TransferState::Running, 1));
         b.apply(&state(1, TransferState::Cancelled, 1));
-        assert!(b.row(TransferId(1)).unwrap().cleaning);
+        assert!(b.row(TransferId(1)).unwrap().cleaning());
         assert!(
             b.clear_finished().is_empty(),
             "a row whose partial files are still being removed stays"
@@ -1398,7 +1421,7 @@ mod tests {
         b.apply(&state(1, TransferState::Running, 1));
         b.apply(&state(1, TransferState::Cancelled, 1));
         assert!(
-            b.row(TransferId(1)).unwrap().cleaning,
+            b.row(TransferId(1)).unwrap().cleaning(),
             "until the queue is asked"
         );
         assert!(
@@ -1406,12 +1429,45 @@ mod tests {
             "the answer came without any CleanedUp event"
         );
         let r = b.row(TransferId(1)).unwrap();
-        assert!(!r.cleaning);
+        assert!(!r.cleaning());
         assert_eq!(r.state_text(true), "Cancelled");
         assert!(r.state.can_retry());
         assert_eq!(b.clear_finished(), vec![TransferId(1)]);
         // A second answer (the late CleanedUp event) changes nothing.
         assert!(!b.cleaned(TransferId(1)));
+    }
+
+    /// Clearing a failed row has two steps: the queue removes the partial files (it says
+    /// `CleanedUp` when that ends), then the pane looks at the destination for anything left. The
+    /// queue's word ends only the first step. Before, it cleared the row's one "cleaning" flag, so
+    /// between the two steps the row read plain "Failed" and could be swept a second time.
+    #[test]
+    fn the_queues_cleaned_up_does_not_end_the_sweep_of_a_failed_row() {
+        let mut b = Board::default();
+        b.add(row(1));
+        b.apply(&state(
+            1,
+            TransferState::Failed {
+                error: SftpError::ConnectionLost("eof".into()),
+            },
+            1,
+        ));
+        b.sweeping(TransferId(1));
+        let out = b.apply(&QueueEvent::CleanedUp { id: TransferId(1) });
+        assert!(!out.changed, "nothing the user sees changed");
+        assert!(!b.cleaned(TransferId(1)), "nor does the asked-for answer");
+        assert_eq!(
+            b.row(TransferId(1)).unwrap().state_text(true),
+            "Failed (removing partial files)",
+            "the destination has not been looked at yet"
+        );
+        assert!(b.to_sweep().is_empty(), "no second sweep of the same row");
+        assert!(b.clear_finished().is_empty());
+        assert!(
+            b.swept(TransferId(1), None),
+            "the sweep's own end removes it"
+        );
+        assert!(b.rows.is_empty());
     }
 
     #[test]
@@ -1443,7 +1499,7 @@ mod tests {
         );
         assert!(!gone);
         let r = b.row(TransferId(1)).unwrap();
-        assert!(!r.cleaning && !r.has_partial_files() && r.leftover.is_some());
+        assert!(!r.cleaning() && !r.has_partial_files() && r.leftover.is_some());
         assert!(b.to_sweep().is_empty());
         assert_eq!(
             b.clear_finished(),
@@ -2127,7 +2183,7 @@ mod tests {
             state: TransferState::Cancelled,
             attempt: 1,
         });
-        assert!(b.row(TransferId(3)).unwrap().cleaning);
+        assert!(b.row(TransferId(3)).unwrap().cleaning());
 
         let info = |id: u64, state: TransferState| TransferInfo {
             id: TransferId(id),
@@ -2153,7 +2209,7 @@ mod tests {
         assert!(out.failed_now);
         assert_eq!(b.row(TransferId(1)).unwrap().state, RowState::Completed);
         assert_eq!(b.row(TransferId(2)).unwrap().state, RowState::Failed);
-        assert!(!b.row(TransferId(3)).unwrap().cleaning);
+        assert!(!b.row(TransferId(3)).unwrap().cleaning());
         assert_eq!(out.newly_terminal, vec![TransferId(1), TransferId(2)]);
     }
 

@@ -397,6 +397,18 @@ pub fn leftover_text(info: &DestInfo, result: &Result<Vec<String>, String>) -> O
     }
 }
 
+/// A look for leftovers ([`find_leftovers`]) with a bound. One that does not end in time is an
+/// `Err`: what is at the destination is unknown, and the row says so.
+pub async fn leftovers_within(
+    bound: std::time::Duration,
+    look: impl Future<Output = Result<Vec<String>, String>>,
+) -> Result<Vec<String>, String> {
+    match tokio::time::timeout(bound, look).await {
+        Ok(r) => r,
+        Err(_) => Err("the place did not answer in time".into()),
+    }
+}
+
 /// The summary of a finished or stopped delete, in plain words.
 pub fn delete_summary(
     removed: u64,
@@ -602,6 +614,28 @@ mod tests {
         assert_eq!((counts.removed(), counts.failed()), (7, 1));
         let first = counts.first_problem().unwrap_or_default();
         assert!(first.contains("/b: "), "names the folder: {first}");
+    }
+
+    /// Looking at the destination has a bound: a server that does not answer cannot keep the row
+    /// "removing partial files" (Retry and Clear disabled) for good. What is there is then unknown.
+    #[tokio::test]
+    async fn a_look_for_leftovers_that_does_not_end_says_so_after_its_bound() {
+        let never = std::future::pending::<Result<Vec<String>, String>>();
+        let r = leftovers_within(std::time::Duration::from_millis(20), never).await;
+        assert_eq!(r, Err("the place did not answer in time".to_string()));
+        let info = DestInfo {
+            at: Where::Local(PathBuf::from("/x/a.bin")),
+            is_dir: false,
+        };
+        assert!(
+            leftover_text(&info, &r).is_some(),
+            "the row stays and says so"
+        );
+        let quick = async { Ok(vec!["a".to_string()]) };
+        assert_eq!(
+            leftovers_within(std::time::Duration::from_secs(5), quick).await,
+            Ok(vec!["a".to_string()])
+        );
     }
 
     #[tokio::test]
