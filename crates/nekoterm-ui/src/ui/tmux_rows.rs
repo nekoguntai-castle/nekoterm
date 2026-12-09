@@ -8,14 +8,14 @@
 //!
 //! Everything that decides what is shown is a pure function of the workspace's tab ids, the active
 //! tab and the sessions, so it is tested without a window (`build_rows`). The colour of a session
-//! (a strip along the top of its main-row tab and along the top of its second row) is one palette
-//! index worked out once per session; both strips take their colour from that index.
+//! (the earmark, a folded top-left corner, on its main-row tab and on each item of its second
+//! row) is one palette index worked out once per session; every earmark takes its colour from it.
 
 use crate::tab_activity::Activity;
 use crate::tab_mark::{fnv1a, hsl};
 use crate::ui::palette::{Palette, hsla};
 use crate::ui::panes::PaneId;
-use crate::ui::tabs::{TMUX_ROW_HEIGHT, TMUX_STRIP_HEIGHT};
+use crate::ui::tabs::{TMUX_ROW_HEIGHT, earmark};
 use gpui::{
     App, ClickEvent, InteractiveElement, IntoElement, MouseButton, ParentElement,
     StatefulInteractiveElement, Styled, Window, div, px,
@@ -429,11 +429,11 @@ pub fn tmux_pane_height(base_height: f32, row_now: f32, row_full: f32) -> f32 {
     (base_height - (row_full - row_now)).max(1.0)
 }
 
-/// The second row, drawn under the main row. `strip` is the session's colour (the same value the
-/// main-row entry's strip has).
+/// The second row, drawn under the main row. `color` is the session's colour (the same value the
+/// main-row entry's earmark has); Overview and each window item carry an earmark, "+" does not.
 pub fn second_row_view(
     row: &SecondRow,
-    strip: Color,
+    color: Color,
     p: &Palette,
     on_select: impl Fn(u64, &mut Window, &mut App) + Clone + 'static,
     on_close: impl Fn(u64, &mut Window, &mut App) + Clone + 'static,
@@ -457,6 +457,7 @@ pub fn second_row_view(
         let (sel, close) = (on_select.clone(), on_close.clone());
         let mut item = div()
             .id(("tmux-row-item", tid))
+            .relative()
             .flex()
             .flex_row()
             .items_center()
@@ -528,7 +529,7 @@ pub fn second_row_view(
                     }),
             );
         }
-        items = items.child(item);
+        items = items.child(item.child(earmark(color)));
     }
     let plus = div()
         .id("tmux-row-new")
@@ -557,17 +558,7 @@ pub fn second_row_view(
         .w_full()
         .h(px(TMUX_ROW_HEIGHT))
         .flex_none()
-        .pt(px(TMUX_STRIP_HEIGHT))
         .bg(p.chrome(p.panel))
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
-                .h(px(TMUX_STRIP_HEIGHT))
-                .bg(hsla(strip)),
-        )
         .child(items)
         .child(plus)
 }
@@ -688,15 +679,15 @@ mod tests {
     }
 
     #[test]
-    fn the_main_row_strip_and_the_second_row_strip_have_the_same_colour() {
+    fn the_main_row_earmark_and_the_second_row_earmarks_have_the_same_colour() {
         let s = one_session();
         let rows = build_rows(&TABS, 2, &s);
         let parent = rows.main[1].session.as_ref().expect("badge").color_index;
-        let strip = rows.second.as_ref().expect("row").color_index;
-        assert_eq!(parent, strip);
+        let row = rows.second.as_ref().expect("row").color_index;
+        assert_eq!(parent, row);
         assert_eq!(parent, s[0].color_index);
         for dark in [true, false] {
-            assert_eq!(session_color(parent, dark), session_color(strip, dark));
+            assert_eq!(session_color(parent, dark), session_color(row, dark));
         }
     }
 
