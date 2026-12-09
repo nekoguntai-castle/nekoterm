@@ -1656,7 +1656,7 @@ impl FilesView {
         for r in &self.board.rows {
             r.id.0.hash(&mut h);
             std::mem::discriminant(&r.state).hash(&mut h);
-            r.cleaning.hash(&mut h);
+            r.clean_up.hash(&mut h);
         }
         (self.link == Link::Up).hash(&mut h);
         h.finish()
@@ -5551,7 +5551,7 @@ impl FilesView {
     /// removed first (bounded; the row says so, and says what is left if it cannot).
     fn dismiss(&mut self, id: TransferId, cx: &mut Context<Self>) {
         let Some(r) = self.board.row(id) else { return };
-        if !r.state.is_finished() || r.cleaning {
+        if !r.state.is_finished() || r.cleaning() {
             return;
         }
         if r.has_partial_files() {
@@ -6541,7 +6541,7 @@ impl FilesView {
             buttons = buttons.child(self.small_button(
                 ("files-retry", id.0 as usize),
                 "Retry",
-                !r.cleaning,
+                !r.cleaning(),
                 p,
                 cx.listener(move |this, _e: &ClickEvent, _w, cx| this.retry(id, cx)),
             ));
@@ -6550,7 +6550,7 @@ impl FilesView {
             buttons = buttons.child(self.small_button(
                 ("files-dismiss", id.0 as usize),
                 "Clear",
-                !r.cleaning,
+                !r.cleaning(),
                 p,
                 cx.listener(move |this, _e: &ClickEvent, _w, cx| this.dismiss(id, cx)),
             ));
@@ -7408,7 +7408,7 @@ impl Drop for FilesView {
         let need_async = !self.shutting_down
             && (self.board.unfinished() > 0
                 || !failed_to_sweep.is_empty()
-                || self.board.rows.iter().any(|r| r.cleaning)
+                || self.board.rows.iter().any(|r| r.cleaning())
                 || !stop.upload_handles.is_empty()
                 || stop.old_session_dir.is_some()
                 || (!cancelled_ledger.is_empty() && ledger_store.is_some()));
@@ -9236,7 +9236,7 @@ mod focus_tests {
             while start.elapsed() < Duration::from_secs(10) {
                 vcx.run_until_parked();
                 let still_cleaning =
-                    view.read_with(vcx, |v, _| v.board.rows.iter().any(|r| r.cleaning));
+                    view.read_with(vcx, |v, _| v.board.rows.iter().any(|r| r.cleaning()));
                 if !still_cleaning {
                     break;
                 }
@@ -9255,7 +9255,7 @@ mod focus_tests {
                     v.board
                         .rows
                         .iter()
-                        .map(|r| (r.id, &r.leftover, r.cleaning))
+                        .map(|r| (r.id, &r.leftover, r.cleaning()))
                         .collect::<Vec<_>>()
                 );
             });
