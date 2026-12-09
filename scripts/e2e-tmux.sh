@@ -39,16 +39,20 @@ esac
 [ -n "$TV" ] || { echo "FAIL: $(tmux -V): the feature needs tmux 3.2 or newer"; exit 1; }
 echo "info: $(tmux -V)"
 
-# The private server (a short path: a socket path has a length limit).
-export TMUX_TMPDIR="$OUT/tmx"; mkdir -p "$TMUX_TMPDIR"; chmod 700 "$TMUX_TMPDIR"
+# The private server, in a folder of its own under /tmp (a socket path is limited to about 107
+# bytes, which a deep CI workspace under $OUT could pass).
+export TMUX_TMPDIR
+TMUX_TMPDIR=$(mktemp -d /tmp/nt-tmx.XXXXXX) || { echo "FAIL: no folder for the tmux socket"; exit 1; }
+chmod 700 "$TMUX_TMPDIR"
 unset TMUX TMUX_PANE
-cleanup_extra() { tmux kill-server >/dev/null 2>&1; return 0; }
+cleanup_extra() { tmux kill-server >/dev/null 2>&1; rm -rf "$TMUX_TMPDIR"; return 0; }
 
 export OUT                                # the shell in the tab writes marker files there
 . "$ROOT/scripts/lib-e2e.sh"
 
 # wait_cond EXPR [SECS]: wait until a shell expression holds.
 wait_cond() { for _ in $(seq $(( ${2:-15} * 10 ))); do eval "$1" && return 0; sleep 0.1; done; return 1; }
+wids() { tmux list-windows -t main -F '#{window_id}' 2>/dev/null; }
 nwin() { tmux list-windows -t main 2>/dev/null | wc -l; }
 nclients() { tmux list-clients -t main 2>/dev/null | wc -l; }
 run() { $XI type "$1"; key Return "${2:-0.5}"; }
@@ -101,23 +105,28 @@ sleep 1.0
 shot t03-attached
 
 # --- 2. new window: the "+" of the second row
+FIRST=$(wids)
 $XI click $PLUS_X $ROW_Y; sleep 0.8
 check "new window: a click on + made a second tmux window" 'wait_cond "[ \"\$(nwin)\" = 2 ]" 15'
+NEW=$(wids | grep -vxF "$FIRST")
+check "new window: it is the window tmux shows now ($NEW)" '[ -n "$NEW" ] && [ "$(tmux display-message -p -t main "#{window_id}")" = "$NEW" ]'
 shot t04-new-window
 
 # --- 3. close the window that is shown (the new one): Ctrl+Shift+W is the x of its tab
 key ctrl+shift+w 0.8
 shot t05a-close-asks
 key Return 1.0                          # the question "Close this tab?" has Close tab focused
-check "close window: tmux is back to one window" 'wait_cond "[ \"\$(nwin)\" = 1 ]" 15'
+check "close window: tmux is back to one window, the first one (the new one closed)" 'wait_cond "[ \"\$(wids)\" = \"\$FIRST\" ]" 15'
 check "close window: the session and the app's client are still there" '[ "$(nclients)" = 1 ]'
 shot t05-closed-window
 
 # --- 4. detach: the Overview, then its "Detach tmux" button
 $XI click $OVERVIEW_X $ROW_Y; sleep 1.0
 shot t06-overview
-RC=$(red_centre)
+RC=none
+for _ in 1 2 3 4 5; do RC=$(red_centre); [ "$RC" != none ] && break; sleep 1; done
 check "detach: the Detach tmux button is on screen ($RC)" '[ "$RC" != none ]'
+[ "$RC" != none ] || exit 1
 set -- $RC
 $XI click "$((WX + $1))" "$((WY + $2))"; sleep 1.0
 check "detach: the app's client is gone" 'wait_cond "[ \"\$(nclients)\" = 0 ]" 15'
