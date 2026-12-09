@@ -5517,6 +5517,11 @@ impl FilesView {
         let Some(old) = self.board.row(id).cloned() else {
             return;
         };
+        // The one door for a retry (the Files pane's button and the Transfers view): a row whose
+        // partial files are being removed is not requeued over them.
+        if !old.can_retry() {
+            return;
+        }
         match self.queue.requeue(id) {
             Ok(new) => {
                 // A retry is a new run with its own questions: its own batch, so an answer given
@@ -5610,7 +5615,10 @@ impl FilesView {
             }
             for (id, info) in items {
                 let result = match &info {
-                    Some(i) => ops::find_leftovers(i, client.clone()).await,
+                    Some(i) => {
+                        ops::leftovers_within(SWEEP_BOUND, ops::find_leftovers(i, client.clone()))
+                            .await
+                    }
                     None => Ok(Vec::new()),
                 };
                 let _ = tx.unbounded_send(Msg::Swept { id, result });
@@ -6541,7 +6549,7 @@ impl FilesView {
             buttons = buttons.child(self.small_button(
                 ("files-retry", id.0 as usize),
                 "Retry",
-                !r.cleaning(),
+                r.can_retry(),
                 p,
                 cx.listener(move |this, _e: &ClickEvent, _w, cx| this.retry(id, cx)),
             ));
@@ -9049,6 +9057,44 @@ mod focus_tests {
                     "poll_edits/on_edit_polled must resume observing saves after conflict clears"
                 );
             });
+        });
+    }
+
+    /// The Transfers view offers Retry on every failed row and calls `retry_transfer`: a row whose
+    /// partial files are being removed is not retried from there either. Before, the request
+    /// went to the queue (here it answers with an error, shown as a toast, because the test's
+    /// transfer is not one of its own; a real one was requeued over the files being removed).
+    #[gpui::test]
+    fn a_row_being_swept_is_not_retried(cx: &mut TestAppContext) {
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
+        let toasts: Rc<RefCell<Vec<(ToastLevel, String)>>> = Rc::new(Default::default());
+        let toasts_sub = toasts.clone();
+        let id = TransferId(77);
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, ev, _| {
+                if let FilesEvent::App(AppRequest::Toast(lvl, text)) = ev {
+                    toasts_sub.borrow_mut().push((*lvl, text.clone()));
+                }
+            })
+            .detach();
+            view.update(cx, |v, cx| {
+                let mut r = Row::new(id, 1, "f".into(), Direction::Download);
+                r.state = RowState::Failed;
+                v.board.add(r);
+                v.board.sweeping(id);
+                v.retry_transfer(id, cx);
+            });
+        });
+        assert!(
+            toasts.borrow().is_empty(),
+            "the queue was not asked: {:?}",
+            toasts.borrow()
+        );
+        view.read_with(cx, |v, _| {
+            let r = v.board.row(id).expect("the row is still there");
+            assert_eq!(r.clean_up, Some(board::CleanUp::Sweep));
         });
     }
 

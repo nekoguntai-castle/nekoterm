@@ -213,6 +213,11 @@ impl Row {
         self.clean_up.is_some()
     }
 
+    /// A retry can start now: the state allows one and no partial files are being removed.
+    pub fn can_retry(&self) -> bool {
+        self.state.can_retry() && !self.cleaning()
+    }
+
     /// A failed transfer keeps its partial files for a retry: clearing the row removes them first.
     pub fn has_partial_files(&self) -> bool {
         self.state == RowState::Failed && self.leftover.is_none()
