@@ -849,6 +849,72 @@ fn a_late_wake_up_leaves_a_link_resolved_after_its_output(cx: &mut TestAppContex
     });
 }
 
+/// The hovered link belongs to what the viewport showed when it was resolved: a move of the
+/// viewport that is not a wheel or scrollbar scroll (back to the bottom on typing, a jump to a
+/// prompt or a find match) leaves the grid as it is, and the link is stale all the same. Before,
+/// only the next wake-up of any kind dropped it; the underline stayed on other text until then.
+#[gpui::test]
+fn a_viewport_move_makes_the_hovered_link_stale(cx: &mut TestAppContext) {
+    let (term, out) = cx.update(|cx| spawn_view(cx, TermSettings::default()));
+    let t2 = term.clone();
+    let (_, cx) = cx.add_window_view(move |_, _| SinglePane { term: t2 });
+    cx.simulate_resize(size(px(600.0), px(240.0)));
+    cx.run_until_parked();
+    let mut payload = String::from("https://example.com/a\r\n");
+    for i in 0..60 {
+        payload.push_str(&format!("line-{i}\r\n"));
+    }
+    payload.push_str("end-marker");
+    out.send(SessionEvent::Output(bytes::Bytes::from(payload)))
+        .expect("parser alive");
+    wait_for_screen_contains(&term, "end-marker", cx);
+    // Scroll back until the link's line is the top row, and hover it.
+    let link_line = cx.update(|_, app| {
+        let t = term.read(app).terminal().expect("term");
+        let guard = t.term.lock();
+        let grid = guard.grid();
+        (grid.topmost_line().0..=grid.bottommost_line().0)
+            .find(|&li| {
+                let row = &grid[alacritty_terminal::index::Line(li)];
+                let s: String = (0..grid.columns())
+                    .map(|c| row[alacritty_terminal::index::Column(c)].c)
+                    .collect();
+                s.starts_with("https://example.com/a")
+            })
+            .expect("the link's line")
+    });
+    cx.update(|_, app| {
+        term.update(app, |v, cx| v.scroll_to_offset((-link_line) as usize, cx));
+    });
+    cx.run_until_parked();
+    let link_pt = cx.update(|_, app| {
+        let l = term.read(app).layout().expect("layout");
+        point(l.origin.x + l.cw * 4.0, l.origin.y + l.lh * 0.5)
+    });
+    let link_mod = Modifiers {
+        control: true,
+        ..Modifiers::none()
+    };
+    cx.simulate_mouse_move(link_pt, None, link_mod);
+    cx.run_until_parked();
+    assert!(cx.update(|_, app| term.read(app).hovered_link.is_some()));
+
+    cx.update(|_, app| {
+        term.update(app, |v, cx| {
+            v.scroll_to_bottom(cx);
+            assert!(
+                v.hovered_link_is_stale(),
+                "the viewport shows other lines now"
+            );
+        })
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_, app| term.read(app).hovered_link.is_none()),
+        "the next paint drops it"
+    );
+}
+
 #[gpui::test]
 fn output_scroll_zoom_and_restart_clear_stale_hovered_link_and_state(cx: &mut TestAppContext) {
     let (term, out) = cx.update(|cx| spawn_view(cx, TermSettings::default()));
