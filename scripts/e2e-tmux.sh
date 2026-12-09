@@ -98,7 +98,6 @@ key Return 1.0
 check "attach: tmux has the session main with one window" 'wait_cond "[ \"\$(tmux list-sessions -F \"#{session_name}\" 2>/dev/null)\" = main ] && [ \"\$(nwin)\" = 1 ]" 20'
 check "attach: the app is one control-mode client of it" 'wait_cond "[ \"\$(tmux list-clients -t main -F \"#{client_control_mode}\" 2>/dev/null)\" = 1 ]" 15'
 sleep 1.0
-shot t08-outside-window
 shot t03-attached
 
 # --- 2. new window: the "+" of the second row
