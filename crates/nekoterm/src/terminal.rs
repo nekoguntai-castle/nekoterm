@@ -151,6 +151,9 @@ pub struct Shared {
     /// Bumped on every grid/scroll change (`parse_batch`, `resize`, `set_options`, `scroll_display`).
     pub content_gen: AtomicU64,
     /// Bumped only on grid mutations (`parse_batch`, `resize`, `set_options`), not `scroll_display`.
+    /// Raised while the terminal lock is held, before every release by the parser: read under
+    /// the lock, it names the grid you are looking at, and a different value later means the grid
+    /// changed since.
     pub grid_gen: AtomicU64,
     /// Bumped whenever `term.selection` is changed from the UI thread.
     pub selection_gen: AtomicU64,
@@ -1655,6 +1658,10 @@ fn parse_batch(
     let mut guard = term.lock();
     wait += t.elapsed();
     let mut held_since = Instant::now();
+    // The grid may have changed since `grid_gen` was last raised: set before everything here that
+    // can change it. Each raise takes the flag, so `grid_gen` is raised for every change and not
+    // again for a grid that stayed as it was.
+    let mut mutated = false;
     for (seg, ev) in segments {
         let (mut shell_ev, gfx_ev) = match ev {
             Some(StreamEvent::Shell(sev)) => (Some(sev), None),
@@ -1666,6 +1673,7 @@ fn parse_batch(
                 let needs_sync = matches!(sev, ShellEvent::Mark { .. });
                 let session = &*parser.session;
                 let t = Instant::now();
+                mutated = true;
                 crate::shell_state::advance_with_sync(
                     &mut parser.processor,
                     &mut guard,
@@ -1687,6 +1695,7 @@ fn parse_batch(
                 let needs_sync = matches!(ev, Some(ShellEvent::Mark { .. }));
                 let session = &*parser.session;
                 let t = Instant::now();
+                mutated = true;
                 crate::shell_state::advance_with_sync(
                     &mut parser.processor,
                     &mut guard,
@@ -1697,7 +1706,7 @@ fn parse_batch(
                 );
                 parse += t.elapsed();
                 if held_since.elapsed() >= MAX_LOCK_HOLD {
-                    shared.sync_term_state(&guard, true);
+                    shared.sync_term_state(&guard, std::mem::take(&mut mutated));
                     drop(guard);
                     let t = Instant::now();
                     guard = term.lock();
@@ -1710,6 +1719,7 @@ fn parse_batch(
             && shared.terminal_graphics.load(Ordering::Acquire)
         {
             let reopen_sync = if parser.processor.sync_bytes_count() > 0 {
+                mutated = true;
                 parser.processor.stop_sync(&mut *guard);
                 true
             } else {
@@ -1729,6 +1739,8 @@ fn parse_batch(
                 Ok(KittyAssembly::Buffered) => None,
                 Ok(KittyAssembly::Failed(out)) => Some(PreparedGraphics::Outcome(out)),
                 Ok(KittyAssembly::Complete(full)) => {
+                    // Every time the parser gives the lock up, `grid_gen` says the grid changed.
+                    shared.sync_term_state(&guard, std::mem::take(&mut mutated));
                     drop(guard);
                     let t_dec = Instant::now();
                     let decoded = decode_prepared_kitty(full);
@@ -1740,6 +1752,7 @@ fn parse_batch(
                     decoded
                 }
                 Err(other) => {
+                    shared.sync_term_state(&guard, std::mem::take(&mut mutated));
                     drop(guard);
                     let t_dec = Instant::now();
                     let decoded = decode_prepared_graphics(other);
@@ -1752,12 +1765,14 @@ fn parse_batch(
                 }
             };
             if let Some(prep) = prep {
+                mutated = true;
                 let session = &*parser.session;
                 let t = Instant::now();
                 shared.graphics_event_prepared(&mut parser.processor, &mut guard, prep, session);
                 parse += t.elapsed();
             }
             if reopen_sync {
+                mutated = true;
                 crate::shell_state::begin_sync(&mut parser.processor, &mut guard);
             }
         }
@@ -1771,7 +1786,7 @@ fn parse_batch(
         *last_compacted_scrolled = guard.grid().scrolled_lines();
     }
     shared.sync_stores(&guard);
-    shared.sync_term_state(&guard, true);
+    shared.sync_term_state(&guard, mutated);
     // Drop the lock before compacting so a waiting UI frame gets its turn on FairMutex.
     drop(guard);
     let freed = if should_compact {
@@ -2026,6 +2041,54 @@ mod tests {
             "only the two markers carry an ESC: {w:?}"
         );
         assert!(w.starts_with(b"\x1b[200~") && w.ends_with(b"\x1b[201~"));
+    }
+
+    /// `grid_gen` names the grid: once a batch's last text is in the grid, the value seen under
+    /// the lock stays until the grid changes again. Before, a parser that gave the lock up right
+    /// after the last slice of a batch (it had held it for `MAX_LOCK_HOLD`) raised `grid_gen` a
+    /// second time at the end of the batch, with nothing changed in between: whatever had been
+    /// resolved against the finished grid in that gap (a hovered link) was taken for stale.
+    #[test]
+    fn grid_gen_does_not_change_after_the_last_text_of_a_batch_is_in_the_grid() {
+        let r = rig();
+        let line = format!("{}\r\n", "x".repeat(38));
+        let mut sent = 0u64;
+        let mut late = Vec::new();
+        // Batches of many sizes: some of them end on a slice after which the lock is given up.
+        for k in 1..=40usize {
+            let marker = format!("END{k}.");
+            let mut payload = line.repeat(k * 1500);
+            payload.push_str(&marker);
+            sent += payload.len() as u64;
+            r.send(&payload);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let seen = loop {
+                let g = r.term.term.lock();
+                if crate::snapshot::screen_text(&g).contains(&marker) {
+                    break r.term.shared.grid_gen.load(Ordering::Acquire);
+                }
+                drop(g);
+                assert!(Instant::now() < deadline, "timeout waiting for {marker}");
+            };
+            // `bytes` is raised after the batch is over: the parser is done with it then.
+            while r.term.shared.bytes.load(Ordering::Relaxed) < sent {
+                assert!(
+                    Instant::now() < deadline,
+                    "timeout waiting for the batch to end"
+                );
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            let g = r.term.term.lock();
+            let after = r.term.shared.grid_gen.load(Ordering::Acquire);
+            drop(g);
+            if after != seen {
+                late.push((k, seen, after));
+            }
+        }
+        assert!(
+            late.is_empty(),
+            "(batch, grid_gen with its last text, grid_gen after it): {late:?}"
+        );
     }
 
     #[test]
