@@ -5,6 +5,43 @@ section of its own version in a "What's new" tab, once, the first time it runs a
 and the notes of a release are taken from the same section. One heading per version, `## ` and
 the version exactly as `nekoterm --version` prints it; plain lines and `- ` bullets only.
 
+## 0.2.0-rc.4
+
+tmux sessions as tabs, and many fixes for state that could go stale, on top of 0.2.0-rc.3.
+
+tmux sessions as tabs
+- New action "Open tmux session as tabs", in the command palette, the tab's right-click menu and the terminal's right-click menu. It starts or attaches the tmux session "main" in the current local or SSH tab. It is refused, with a message, when the tab is busy, already in tmux, or cannot use tmux.
+- A tmux session is one tab in the tab bar, titled with the session and host and marked "tmux" with its window count. While it is selected, a second row shows Overview, the session's windows and "+" for a new window. A coloured strip ties the two rows together.
+- Next and previous tab, the tab number keys, Move tab and the Close other tabs entries count a session as one tab. New actions "Next tmux window" and "Previous tmux window" step through the second row (no default keys).
+- A large paste into a tmux pane is queued and sent in order instead of being lost, and errors from tmux (split, close, new window) are shown.
+- Telnet and serial tabs no longer freeze when they receive a tmux start sequence.
+- A tab that hosts a tmux session cannot be moved to another window; detach tmux first.
+
+Files and bookmarks
+- The file preview says "Changed since opened" and offers Reload when the file changed after it was opened.
+- What the Files icon brings back, and a widened side's width, are kept after a restart and shared with new windows.
+- The left panel layout is one for the app; every window follows it.
+- Moving a tab to another window takes its Files places, docked browsers and queued uploads along.
+- Closing a folder that a search opened now closes it visibly; clearing the search brings back your own open folders.
+- The "+" in the bookmarks panel says which folder a new bookmark goes to.
+- Import marks bookmarks for a place you have already saved.
+- Host discovery shows "Saved as" for hosts you have already saved, and names the AWS profile and region it used.
+
+Connections
+- Restored container, discovered-host and shell-list tabs come back as a notice with Reconnect, which opens them the same way again.
+- Container shells attach with the context and name they were listed with.
+- A security-key touch marks its tab and pane like other questions, and touches for several connections take turns, each with its own full time.
+- RDP: an edited retry to another host drops the accepted certificate, the typed password and two-way clipboard; to the same host they are kept. The domain typed as DOMAIN\user is kept. Auto-resize, View-only and Scale are kept across reconnect, and a server without a usable resize channel connects without dynamic resize.
+- Programs NekoTerm starts (discovery, containers, the updater, editors and others) no longer see the AI API key.
+
+Other fixes
+- The AI chat sends earlier messages only to the provider they were written for, and says so after a provider change. Terminal context is sent only with the current message, and a Private pane no longer turns attach off for good.
+- Fleet Diff: a stopped broadcast no longer leaves rows waiting forever; they say no end was reported.
+- Restored windows fit the display they open on, and a new window opens on the same display as the one it came from.
+- Toolbar changes show once they are stored, in every window.
+- Settings notes when the default profile overrides a row.
+- Welcome and What's new wait for the settings store when it opens late.
+
 ## 0.2.0-rc.3
 
 Fewer buttons, and UI polish on top of 0.2.0-rc.1 (0.2.0-rc.2 was prepared but not published; its changes are here).
