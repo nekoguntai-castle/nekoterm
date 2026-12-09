@@ -1,6 +1,6 @@
 [package]
 name = "nekoterm-term-core"
-version = "0.2.0-rc.3"
+version = "0.2.0-rc.4"
 license = "PolyForm-Noncommercial-1.0.0"
 edition = "2024"
 description = "UI-agnostic terminal state, search, mouse encoding, history carry-over, and OSC 52 policy for NekoTerm"
