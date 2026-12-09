@@ -18,10 +18,10 @@ crates, and everything that runs only while building (build scripts, procedural
 macros and the crates only they use). The Rust standard library is Part 3.
 
   arm64    aarch64-pc-windows-msvc    nekoterm        492 crates
-  arm64    aarch64-pc-windows-msvc    nekoterm-setup   13 crates
+  arm64    aarch64-pc-windows-msvc    nekoterm-setup   18 crates
   arm64    aarch64-pc-windows-msvc    both            492 crates
   x64      x86_64-pc-windows-msvc     nekoterm        495 crates
-  x64      x86_64-pc-windows-msvc     nekoterm-setup   13 crates
+  x64      x86_64-pc-windows-msvc     nekoterm-setup   18 crates
   x64      x86_64-pc-windows-msvc     both            495 crates
 
 Total: 497 distinct crate versions (third-party only).
