@@ -9,11 +9,43 @@ use gpui::{
 };
 
 pub const TAB_BAR_HEIGHT: f32 = 30.0;
-/// The second row of a tmux session (`tmux_rows`): a little lower than the main row, with the
-/// session's coloured strip along its top edge counted in.
+/// The second row of a tmux session (`tmux_rows`): a little lower than the main row.
 pub const TMUX_ROW_HEIGHT: f32 = 26.0;
-/// The coloured strip along the top edge of a session's main-row tab and of its second row.
-pub const TMUX_STRIP_HEIGHT: f32 = 3.0;
+/// The side of a session's earmark (`earmark`).
+pub const EARMARK_SIZE: f32 = 9.0;
+
+/// A tmux session's earmark: a filled triangle in `color` folded across the top-left corner of
+/// its parent (which must be `relative`), on the session's main-row tab and on each item of its
+/// second row. Drawn before the left-edge mark bar, so a bookmark mark stays on top of it; the
+/// parent's left padding keeps it clear of the label.
+pub fn earmark(color: nekoterm_store::Color) -> impl IntoElement {
+    let fill = hsla(color);
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .w(px(EARMARK_SIZE))
+        .h(px(EARMARK_SIZE))
+        .child(
+            gpui::canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let o = bounds.origin;
+                    let s = px(EARMARK_SIZE);
+                    let mut b = gpui::PathBuilder::fill();
+                    b.move_to(o);
+                    b.line_to(gpui::point(o.x + s, o.y));
+                    b.line_to(gpui::point(o.x, o.y + s));
+                    b.close();
+                    if let Ok(path) = b.build() {
+                        window.paint_path(path, fill);
+                    }
+                },
+            )
+            .size_full(),
+        )
+}
+
 /// The width a tab starts from, the least it shrinks to (then the strip scrolls) and the most it
 /// grows to when there is room.
 pub const TAB_BASIS: f32 = 160.0;
@@ -155,7 +187,7 @@ pub struct TabSpec {
 pub struct SessionSpec {
     /// How many tmux windows the session has (the badge says it in words, never by colour alone).
     pub windows: usize,
-    /// The session's strip colour (`tmux_rows::session_color`), the same as its second row's.
+    /// The session's earmark colour (`tmux_rows::session_color`), the same as its second row's.
     pub color: nekoterm_store::Color,
 }
 
@@ -394,6 +426,11 @@ pub fn tab_strip(
             tab_tooltip(&t.tooltip, t.attention, t.activity),
             p,
         ));
+        if let Some(s) = &t.session {
+            // The session's earmark in the top-left corner, active or not, under the mark bar
+            // (added next) so a bookmark mark is never hidden; the underline is untouched.
+            tab = tab.relative().child(earmark(s.color));
+        }
         if t.mark.is_shown() {
             // The mark on the left edge: its style says what kind of session, its colour which.
             tab = tab.relative().child(
@@ -502,19 +539,6 @@ pub fn tab_strip(
                     .text_size(px(10.0))
                     .text_color(hsla(p.accent_fg))
                     .child(badge),
-            );
-        }
-        if let Some(s) = &t.session {
-            // The session's colour, along the top edge, active or not; the left mark bar and the
-            // underline are untouched.
-            tab = tab.relative().child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right_0()
-                    .h(px(TMUX_STRIP_HEIGHT))
-                    .bg(hsla(s.color)),
             );
         }
         if t.zoomed {
