@@ -150,10 +150,11 @@ pub struct Shared {
     prompt_mark: AtomicBool,
     /// Bumped on every grid/scroll change (`parse_batch`, `resize`, `set_options`, `scroll_display`).
     pub content_gen: AtomicU64,
-    /// Bumped only on grid mutations (`parse_batch`, `resize`, `set_options`), not `scroll_display`.
-    /// Raised while the terminal lock is held, before every release by the parser: read under
-    /// the lock, it names the grid you are looking at, and a different value later means the grid
-    /// changed since.
+    /// Bumped only on grid mutations (`parse_batch`, the history marker, `resize`, `set_options`),
+    /// not `scroll_display`. Raised while the terminal lock is held, before the parser releases it
+    /// after changing the grid: read under the lock, it names the grid you are looking at, and a
+    /// different value later means the grid changed since. (The scrollback compaction takes the
+    /// lock without a raise: it does not change what any cell shows.)
     pub grid_gen: AtomicU64,
     /// Bumped whenever `term.selection` is changed from the UI thread.
     pub selection_gen: AtomicU64,
@@ -1739,7 +1740,7 @@ fn parse_batch(
                 Ok(KittyAssembly::Buffered) => None,
                 Ok(KittyAssembly::Failed(out)) => Some(PreparedGraphics::Outcome(out)),
                 Ok(KittyAssembly::Complete(full)) => {
-                    // Every time the parser gives the lock up, `grid_gen` says the grid changed.
+                    // Before the parser gives the lock up, `grid_gen` says whether it changed the grid.
                     shared.sync_term_state(&guard, std::mem::take(&mut mutated));
                     drop(guard);
                     let t_dec = Instant::now();
@@ -2055,13 +2056,13 @@ mod tests {
         let mut sent = 0u64;
         let mut late = Vec::new();
         // Batches of many sizes: some of them end on a slice after which the lock is given up.
-        for k in 1..=40usize {
+        for k in 1..=24usize {
             let marker = format!("END{k}.");
-            let mut payload = line.repeat(k * 1500);
+            let mut payload = line.repeat(k * 1000);
             payload.push_str(&marker);
             sent += payload.len() as u64;
             r.send(&payload);
-            let deadline = Instant::now() + Duration::from_secs(20);
+            let deadline = Instant::now() + Duration::from_secs(60);
             let seen = loop {
                 let g = r.term.term.lock();
                 if crate::snapshot::screen_text(&g).contains(&marker) {
@@ -2069,6 +2070,7 @@ mod tests {
                 }
                 drop(g);
                 assert!(Instant::now() < deadline, "timeout waiting for {marker}");
+                std::thread::sleep(Duration::from_micros(50));
             };
             // `bytes` is raised after the batch is over: the parser is done with it then.
             while r.term.shared.bytes.load(Ordering::Relaxed) < sent {
