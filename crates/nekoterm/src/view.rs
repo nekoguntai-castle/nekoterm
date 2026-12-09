@@ -886,9 +886,12 @@ pub struct TerminalView {
     scrollbar_recent: bool,
     scrollbar_recent_task: Option<gpui::Task<()>>,
     hovered_link: Option<crate::term_menu::ResolvedLink>,
-    /// `shared.bytes` snapshot when `hovered_link` was computed so new output invalidates it even
-    /// if a paint runs before `on_wake`.
-    hovered_link_bytes: u64,
+    /// `Shared::grid_gen` when `hovered_link` was resolved, read under the same terminal lock as
+    /// the grid it was resolved against (the parser raises it under that lock every time it has
+    /// changed the grid). Written only together with `hovered_link` (`update_hovered_link`). A
+    /// different value now means the grid changed since: the link is stale, whether a paint or
+    /// `on_wake` notices first.
+    hovered_link_gen: u64,
     last_mouse_pos: Option<Point<Pixels>>,
     last_bell_seq: u64,
     bell_gen: u64,
@@ -1011,7 +1014,7 @@ impl TerminalView {
             scrollbar_recent: false,
             scrollbar_recent_task: None,
             hovered_link: None,
-            hovered_link_bytes: 0,
+            hovered_link_gen: 0,
             last_mouse_pos: None,
             last_bell_seq: 0,
             bell_gen: 0,
@@ -2424,7 +2427,11 @@ impl TerminalView {
     }
 
     fn on_wake(&mut self, cx: &mut Context<Self>) {
-        self.hovered_link = None;
+        // A wake-up can be late: for output the link was already resolved against. Only a grid
+        // changed after the link was resolved makes it stale.
+        if self.hovered_link_is_stale() {
+            self.hovered_link = None;
+        }
         use std::sync::atomic::Ordering::SeqCst;
         let (
             title_changed,
@@ -3181,6 +3188,15 @@ impl TerminalView {
     /// `±MAX_WRAP_ROWS` from `term.grid()` so links crossing viewport edges still resolve their
     /// full `href`, while projecting `spans` back onto visible viewport rows `0..screen_lines`.
     fn link_at_grid(&self, pos: Point<Pixels>) -> Option<crate::term_menu::ResolvedLink> {
+        self.link_at_grid_stamped(pos).map(|(link, _)| link)
+    }
+
+    /// The link at `pos` and the generation of the grid it was resolved against
+    /// (`Shared::grid_gen`, read under the same lock as the grid).
+    fn link_at_grid_stamped(
+        &self,
+        pos: Point<Pixels>,
+    ) -> Option<(crate::term_menu::ResolvedLink, u64)> {
         let bounds = self.bounds?;
         if !bounds.contains(&pos) {
             return None;
@@ -3188,6 +3204,7 @@ impl TerminalView {
         let (l, t) = (self.layout()?, self.lifecycle.terminal()?);
         let (col, row, _) = l.cell_at(pos);
         let term = t.term.lock();
+        let stamp = t.shared.grid_gen.load(std::sync::atomic::Ordering::Acquire);
         let grid = term.grid();
         let display_offset = grid.display_offset();
         let screen_lines = grid.screen_lines();
@@ -3247,7 +3264,7 @@ impl TerminalView {
                 }
             })
             .collect();
-        (!resolved.spans.is_empty()).then_some(resolved)
+        (!resolved.spans.is_empty()).then_some((resolved, stamp))
     }
 
     /// The web link in the cell at `pos` (OSC 8 hyperlink or plain/wrapped HTTP(S) URL), if valid.
@@ -3325,17 +3342,29 @@ impl TerminalView {
             && !selecting_open
             && let Some(pos) = pos
         {
-            self.link_at_grid(pos)
+            self.link_at_grid_stamped(pos)
         } else {
             None
         };
+        let (next, stamp) = match next {
+            Some((link, stamp)) => (Some(link), stamp),
+            None => (None, 0),
+        };
+        // A fresh look is a fresh stamp, also when it found the same link again.
+        self.hovered_link_gen = stamp;
         if next != self.hovered_link {
-            self.hovered_link_bytes = self.lifecycle.terminal().map_or(0, |t| {
-                t.shared.bytes.load(std::sync::atomic::Ordering::SeqCst)
-            });
             self.hovered_link = next;
             cx.notify();
         }
+    }
+
+    /// The grid changed after the hovered link was resolved: the link may be gone or elsewhere.
+    fn hovered_link_is_stale(&self) -> bool {
+        self.hovered_link.is_some()
+            && self.lifecycle.terminal().is_none_or(|t| {
+                t.shared.grid_gen.load(std::sync::atomic::Ordering::Acquire)
+                    != self.hovered_link_gen
+            })
     }
 
     /// A right click that the program does not get: the menu, a copy or a paste (the setting).
@@ -4630,7 +4659,7 @@ fn paint_grid(
         blinking,
         blink_on,
         hovered_link,
-        hovered_link_bytes,
+        hovered_link_gen,
         scrollbar_hover,
         scrollbar_dragging,
         scrollbar_recent,
@@ -4657,7 +4686,7 @@ fn paint_grid(
             blinking,
             blink_on,
             v.hovered_link.clone(),
-            v.hovered_link_bytes,
+            v.hovered_link_gen,
             v.scrollbar_hover,
             v.scrollbar_drag.is_some(),
             v.scrollbar_recent,
@@ -5012,7 +5041,7 @@ fn paint_grid(
     // Hovered link underline (Ctrl/Cmd + hover over OSC 8 or plain/wrapped URL).
     let link_mod = link_modifier_active(&window.modifiers());
     let output_arrived = hovered_link.is_some()
-        && shared.bytes.load(std::sync::atomic::Ordering::SeqCst) != hovered_link_bytes;
+        && shared.grid_gen.load(std::sync::atomic::Ordering::Acquire) != hovered_link_gen;
     if let Some(hl) = hovered_link
         .as_ref()
         .filter(|_| link_mod && !output_arrived)
