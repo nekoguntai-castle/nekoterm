@@ -180,7 +180,8 @@ listed as `allow-skip` lines (none today: the CI image pre-bakes PowerShell 7.7.
 publishes for the release asset, so the pwsh part of `test-shell-snippets.sh` runs; the Windows runs
 stay in `pwsh_snippet.rs`). Every script of a group runs even after one failed; in CI, `E2E_JOBS=5`
 runs up to five scripts concurrently per group (staggered by 2 seconds to reduce Xvfb display-picking
-races; every Xvfb runs with `-noreset`, checked by `scripts/ci/test-xvfb-noreset.sh`, with non-interleaved grouped logs printed as each script finishes). To avoid redundant work in
+races, with non-interleaved grouped logs printed as each script finishes). Every Xvfb a script in
+`scripts/` starts runs with `-noreset` (`scripts/ci/test-xvfb-noreset.sh` checks it). To avoid redundant work in
 CI, `e2e-run.sh` exports `NEKOTERM_E2E_DEFER_PNG=1` (visual-review `shot` calls keep raw `.xwd` dumps
 and only batch-encode them to `.png` via `scripts/xwd2png.py --batch` if the script fails, deleting
 them on pass; pixel-asserted screenshots always use `shot_png` immediately), `NEKOTERM_XINPUT_TYPE_DELAY=0.01`,
