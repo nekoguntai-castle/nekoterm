@@ -1,7 +1,7 @@
 //! The two tab rows of a tmux session.
 //!
-//! A `tmux -CC` session is ONE entry in the main tab row (its gateway tab, titled with the session
-//! and host, with a "tmux" badge and the number of windows). Its windows are ordinary tabs of the
+//! A `tmux -CC` session is ONE entry in the main tab row (its gateway tab, titled `tmux@<host>`,
+//! with a "tmux" badge and the number of windows). Its windows are ordinary tabs of the
 //! workspace (so each keeps its own panes and size) but are not drawn in the main row: while the
 //! active tab belongs to a session, a second row under the main row lists "Overview" (the gateway
 //! tab itself), one item per tmux window and a "+" that makes a new window.
@@ -85,11 +85,24 @@ pub fn settle_color(
     }
 }
 
-/// The main-row title of a session: "<session> \u{b7} <host>", else the gateway's own title.
-pub fn session_title(host: &str, name: Option<&str>, fallback: &str) -> String {
+/// The host part of a gateway's label: what follows the last `@` (`user@web-01` gives `web-01`),
+/// so the title reads `tmux@web-01`, not `tmux@user@web-01`. A label with nothing after its `@`
+/// stays whole.
+pub fn host_of_label(label: &str) -> &str {
+    match label.rsplit_once('@') {
+        Some((_, host)) if !host.trim().is_empty() => host,
+        _ => label,
+    }
+}
+
+/// The main-row title of a session: `tmux@<host>`. When `with_name` (another attached session
+/// of this window has the same host, so the titles would be the same) and the session's name is
+/// known, the name follows: `tmux@<host> \u{b7} <session>`.
+pub fn session_title(host_label: &str, name: Option<&str>, with_name: bool) -> String {
+    let base = format!("tmux@{}", host_of_label(host_label));
     match name {
-        Some(n) if !n.is_empty() => format!("{n} \u{b7} {host}"),
-        _ => fallback.to_string(),
+        Some(n) if with_name && !n.is_empty() => format!("{base} \u{b7} {n}"),
+        _ => base,
     }
 }
 
@@ -431,12 +444,15 @@ pub fn tmux_pane_height(base_height: f32, row_now: f32, row_full: f32) -> f32 {
 
 /// The second row, drawn under the main row. `strip` is the session's colour (the same value the
 /// main-row entry's strip has).
+#[allow(clippy::too_many_arguments)]
 pub fn second_row_view(
     row: &SecondRow,
     strip: Color,
     p: &Palette,
     on_select: impl Fn(u64, &mut Window, &mut App) + Clone + 'static,
     on_close: impl Fn(u64, &mut Window, &mut App) + Clone + 'static,
+    on_rename: impl Fn(u64, &mut Window, &mut App) + Clone + 'static,
+    on_menu: impl Fn(u64, gpui::Point<gpui::Pixels>, &mut Window, &mut App) + Clone + 'static,
     scroll: &gpui::ScrollHandle,
     on_new: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
@@ -455,6 +471,7 @@ pub fn second_row_view(
         let is_active = i == row.active;
         let tid = it.tab_id;
         let (sel, close) = (on_select.clone(), on_close.clone());
+        let (rename, menu) = (on_rename.clone(), on_menu.clone());
         let mut item = div()
             .id(("tmux-row-item", tid))
             .flex()
@@ -480,7 +497,17 @@ pub fn second_row_view(
                 p.chrome_inner(p.panel)
             })
             .hover(move |s| s.bg(hsla(if is_active { p.raised } else { p.hover })))
-            .on_click(move |_: &ClickEvent, w, cx| sel(tid, w, cx))
+            .on_click(move |e: &ClickEvent, w, cx| {
+                sel(tid, w, cx);
+                // A double click renames the window (or, on Overview, the session) in tmux.
+                if e.click_count() >= 2 {
+                    rename(tid, w, cx);
+                }
+            })
+            .on_mouse_down(MouseButton::Right, move |ev, w, cx| {
+                menu(tid, ev.position, w, cx);
+                cx.stop_propagation();
+            })
             .child(
                 div()
                     .min_w_0()
@@ -899,19 +926,22 @@ mod tests {
     }
 
     #[test]
-    fn the_title_is_session_and_host_when_the_name_is_known() {
+    fn the_title_is_tmux_at_host_and_names_the_session_only_to_tell_two_apart() {
+        assert_eq!(session_title("web-01", Some("main"), false), "tmux@web-01");
+        assert_eq!(session_title("web-01", None, false), "tmux@web-01");
         assert_eq!(
-            session_title("web-01", Some("main"), "tmux gateway \u{b7} web-01"),
-            "main \u{b7} web-01"
+            session_title("ops@web-01", Some("main"), false),
+            "tmux@web-01"
         );
         assert_eq!(
-            session_title("web-01", None, "tmux gateway \u{b7} web-01"),
-            "tmux gateway \u{b7} web-01"
+            session_title("web-01", Some("work"), true),
+            "tmux@web-01 \u{b7} work"
         );
-        assert_eq!(
-            session_title("web-01", Some(""), "tmux gateway \u{b7} web-01"),
-            "tmux gateway \u{b7} web-01"
-        );
+        assert_eq!(session_title("web-01", None, true), "tmux@web-01");
+        assert_eq!(session_title("web-01", Some(""), true), "tmux@web-01");
+        assert_eq!(host_of_label("a@b@host"), "host");
+        assert_eq!(host_of_label("odd@"), "odd@");
+        assert_eq!(host_of_label("local"), "local");
     }
 
     fn marked(tab_id: u64, label: &str, attention: bool, activity: Activity) -> WindowItem {

@@ -1787,6 +1787,46 @@ impl TmuxController {
         self.client.take_outbound()
     }
 
+    /// Rename the tmux window behind tab `tab_id` (`rename-window`). An empty `name` gives the
+    /// window its automatic name back (`automatic-rename on`: named after its running program).
+    /// The tab follows tmux's `%window-renamed`, so a rename from the tmux command line and one
+    /// from here show the same way. Nothing is sent for a tab that is not one of this session's
+    /// windows.
+    pub fn rename_window(&mut self, tab_id: u64, name: &str) -> Vec<u8> {
+        if !self.client.is_active() {
+            return Vec::new();
+        }
+        let Some(window) = self.window_for_tab(tab_id) else {
+            return Vec::new();
+        };
+        let res = self.client.rename_window(window, name);
+        self.track_user_command("rename window", res);
+        self.client.take_outbound()
+    }
+
+    /// Rename the attached session (`rename-session`). The title follows tmux's
+    /// `%session-renamed`. Nothing is sent before tmux has named the session, or for a name with
+    /// nothing printable.
+    pub fn rename_session(&mut self, name: &str) -> Vec<u8> {
+        if !self.client.is_active() {
+            return Vec::new();
+        }
+        let Some(session) = self.session_id() else {
+            return Vec::new();
+        };
+        let Some(res) = self.client.rename_session(session, name) else {
+            return Vec::new();
+        };
+        self.track_user_command("rename session", res);
+        self.client.take_outbound()
+    }
+
+    /// The tmux name of the window behind tab `tab_id` (as shown), once known.
+    pub fn window_name_for_tab(&self, tab_id: u64) -> Option<String> {
+        let window = self.window_for_tab(tab_id)?;
+        self.window_names.get(&window).cloned()
+    }
+
     /// Detach cleanly from tmux (`detach-client`) without killing the remote tmux session, and
     /// tear down all local virtual panes immediately.
     pub fn detach(&mut self) -> (Vec<u8>, Vec<TmuxTeardownWindow>) {
@@ -2504,6 +2544,56 @@ mod tests {
         assert_eq!(renamed(&ctl.feed_wire_bytes(b"%session-renamed $0 x\n")), 1);
         assert_eq!(ctl.session_name().as_deref(), Some("x"));
         assert_eq!(renamed(&ctl.feed_wire_bytes(b"%session-renamed $5 y\n")), 0);
+    }
+
+    /// A rename from NekoTerm goes to tmux; the tab changes only when tmux says so
+    /// (`%window-renamed`), the same way a rename typed on the tmux command line shows.
+    #[test]
+    fn renaming_a_window_or_the_session_goes_to_tmux_and_comes_back_as_its_report() {
+        let mut ctl = attached_with_one_window();
+        let tab = ctl.all_virtual_tab_ids()[0];
+        assert_eq!(ctl.window_name_for_tab(tab).as_deref(), Some("a"));
+        let out = String::from_utf8_lossy(&ctl.rename_window(tab, "logs 'x'")).into_owned();
+        assert_eq!(out, "rename-window -t @1 'logs '\"'\"'x'\"'\"''\n");
+        assert_eq!(
+            ctl.window_name_for_tab(tab).as_deref(),
+            Some("a"),
+            "the name changes when tmux reports it, not before"
+        );
+        let _ = ctl.feed_wire_bytes(b"%begin 20 20 1\n%end 20 20 1\n");
+        let actions = ctl.feed_wire_bytes(b"%window-renamed @1 logs 'x'\n");
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            TmuxUiAction::WindowRenamed { tab_id, name } if *tab_id == tab && name == "logs 'x'"
+        )));
+        // An empty name hands the window back to automatic naming.
+        let out = String::from_utf8_lossy(&ctl.rename_window(tab, "  ")).into_owned();
+        assert_eq!(out, "set-window-option -t @1 automatic-rename on\n");
+        // tmux refusing a rename says so.
+        let mut actions = ctl.feed_wire_bytes(b"%begin 21 21 1\nno such window\n%error 21 21 1\n");
+        actions.extend(ctl.take_notices());
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                TmuxUiAction::CommandFailed {
+                    what: "rename window",
+                    ..
+                }
+            )),
+            "the refused rename is reported"
+        );
+        // A tab that is no window of this session sends nothing.
+        assert!(ctl.rename_window(tab + 1000, "x").is_empty());
+
+        let out = String::from_utf8_lossy(&ctl.rename_session("build #1")).into_owned();
+        assert_eq!(out, "rename-session -t '$0' 'build ##1'\n");
+        assert!(
+            ctl.rename_session("\n").is_empty(),
+            "a session keeps a name"
+        );
+        let _ = ctl.feed_wire_bytes(b"%begin 22 22 1\n%end 22 22 1\n");
+        let _ = ctl.feed_wire_bytes(b"%session-renamed $0 build #1\n");
+        assert_eq!(ctl.session_name().as_deref(), Some("build #1"));
     }
 
     #[test]
