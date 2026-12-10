@@ -2355,6 +2355,101 @@ mod tests {
     }
 
     #[test]
+    fn the_firewall_sees_a_command_behind_ansi_c_control_escapes_fd_redirections_and_option_values()
+    {
+        let must_hit = [
+            // `\c` in `$'..'` never swallows the closing quote.
+            "X=$'\\c' rm -rf /",
+            "FOO=$'\\c' shutdown now",
+            // Named-descriptor redirections.
+            "{fd}>f rm -rf /",
+            "{fd}<f rm -rf /",
+            "{my_fd}>>f rm -rf /",
+            "{fd}>&2 rm -rf /",
+            // Wrapper options that take a separate value.
+            "/usr/bin/time -f %e rm -rf /",
+            "time -o out rm -rf /",
+            "time --format %e rm -rf /",
+            "time -p rm -rf /",
+            "exec -a name rm -rf /",
+            "xargs --max-procs 4 rm -rf /",
+            "xargs -P 4 rm -rf /",
+            "xargs --max-args=1 rm -rf /",
+            "xargs --max-args 1 rm -rf /",
+            "xargs --arg-file list rm -rf /",
+            "xargs -0 rm -rf /",
+            "timeout --signal KILL 5 rm -rf /",
+            "timeout --signal=KILL 5 rm -rf /",
+            "timeout --kill-after 5 10 rm -rf /",
+            "nice --adjustment 5 rm -rf /",
+            "nice --adjustment=5 rm -rf /",
+            "ionice --class 2 rm -rf /",
+            "env --unset FOO rm -rf /",
+            "env --chdir /tmp rm -rf /",
+            "sudo --user root rm -rf /",
+            "sudo --user=root rm -rf /",
+            "sudo --group wheel --chdir /tmp rm -rf /",
+            "stdbuf --output L rm -rf /",
+            "flock --timeout 5 /tmp/lock rm -rf /",
+        ];
+        let mut missed = Vec::new();
+        for cmd in must_hit {
+            if inspect_command(cmd, &[]).is_none() {
+                missed.push(cmd);
+            }
+        }
+        assert!(missed.is_empty(), "no firewall hit for: {missed:#?}");
+    }
+
+    #[test]
+    fn the_firewall_does_not_flag_round_three_syntax_around_safe_commands() {
+        let safe = [
+            "echo $'\\ca'",
+            "echo $'\\c'",
+            "X=$'\\c' ls",
+            "{fd}>f ls",
+            "echo {a,b}",
+            "time -f %e ls",
+            "time -o out ls",
+            "xargs --max-procs 4 echo",
+            "xargs --max-args 1 ls",
+            "timeout --signal KILL 5 sleep 1",
+            "sudo --user root ls",
+            "env --unset FOO ls",
+            "nice --adjustment 5 ls",
+        ];
+        let mut flagged = Vec::new();
+        for cmd in safe {
+            if let Some(h) = inspect_command(cmd, &[]) {
+                flagged.push((cmd, h.rule));
+            }
+        }
+        assert!(
+            flagged.is_empty(),
+            "unexpected firewall hit for: {flagged:#?}"
+        );
+    }
+
+    #[test]
+    fn deeply_nested_substitutions_do_not_overflow_the_stack() {
+        // A small stack makes a recursion without a limit fail here, not only on a big paste.
+        let handle = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let text = "\"$(".repeat(100_000);
+                let _ = inspect_command(&text, &[]);
+                let _ = inspect_multiline(&text, &[]);
+                let nested = format!("echo {text}rm -rf /");
+                let _ = inspect_command(&nested, &[]);
+            });
+        let joined = handle.map(std::thread::JoinHandle::join);
+        assert!(
+            matches!(joined, Ok(Ok(()))),
+            "inspecting a deep paste failed"
+        );
+    }
+
+    #[test]
     fn firewall_allows_safe_everyday_commands() {
         let safe = [
             "ls -la",
