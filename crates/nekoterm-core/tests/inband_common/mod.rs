@@ -260,6 +260,11 @@ pub fn run_peer_faulty(
                     return;
                 }
             }
+            // The peer may have finished on input it read just above (several writes were queued
+            // when it looked): its prompt goes out now, not after the next write, which never comes.
+            if suffix.is_some() && peer.phase() != Phase::Running {
+                continue;
+            }
             if peer.wants_pump() {
                 tokio::task::yield_now().await;
                 continue;

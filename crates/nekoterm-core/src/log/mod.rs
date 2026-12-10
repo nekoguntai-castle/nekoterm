@@ -34,6 +34,12 @@
 //!   goes on in the current file, which then grows past the limit; the error is in
 //!   [`LogStats::rotation_error`] and rotation is tried again after another 64 KiB or one second,
 //!   whichever comes first. Writes between attempts are not slowed.
+//! * **One planned name, several sessions.** Rotation leaves the planned name free for a moment
+//!   (the file is moved aside, then the new one is created), and a session that opens in that gap
+//!   would take the name and make the rotation fail. Within one process the claim of a name in
+//!   a folder and the rotation of a file in it exclude each other (one lock per folder), so that
+//!   cannot happen between two sessions of the app. Two *processes* logging to one planned
+//!   name can still race.
 //! * **Files** (Unix): opened with mode 0600, never through a symbolic link (`O_NOFOLLOW`), never
 //!   blocking on a FIFO. After opening, the file must be a regular file owned by the current user
 //!   with a single hard link, otherwise the open fails; its mode is set to 0600 (an old 0644 log
@@ -284,6 +290,37 @@ struct Inner {
     /// Set by the writer thread when it has flushed and closed the file.
     done: Mutex<bool>,
     done_cv: Condvar,
+}
+
+/// The lock that keeps the claiming of a file name in `dir` and the rotation of a file in `dir`
+/// from interleaving (see "One planned name, several sessions" above). One per folder, so a hung
+/// share stalls only the logs on it. Entries nobody holds any more are dropped on the way.
+fn folder_lock(dir: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: Mutex<Vec<(PathBuf, Arc<Mutex<()>>)>> = Mutex::new(Vec::new());
+    let mut all = lock(&LOCKS);
+    all.retain(|(_, l)| Arc::strong_count(l) > 1);
+    if let Some((_, l)) = all.iter().find(|(d, _)| d == dir) {
+        return l.clone();
+    }
+    let l = Arc::new(Mutex::new(()));
+    all.push((dir.to_path_buf(), l.clone()));
+    l
+}
+
+/// The folder a log file is in, as the key of [`folder_lock`]: absolute where the folder exists
+/// (so `logs/a.log` and the same file by its full path share a lock), and on Windows without
+/// regard to case. A bare file name is in the current folder.
+fn folder_of(path: &Path) -> PathBuf {
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if cfg!(windows) {
+        PathBuf::from(dir.to_string_lossy().to_lowercase())
+    } else {
+        dir
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -662,6 +699,12 @@ fn open_session_file(cfg: &LogConfig) -> io::Result<(File, PathBuf)> {
     {
         ensure_dir(dir)?;
     }
+    // A rotation in the folder may have the planned name free for a moment: look and create under
+    // the folder's lock, or the new file takes the name the rotation is about to create. A session
+    // that appends to the planned name (not `unique`) takes the lock too: its open would take the
+    // name just the same.
+    let folder = folder_lock(&folder_of(&cfg.path));
+    let _claiming = lock(&folder);
     if !cfg.unique {
         return open_private(&cfg.path, false).map(|f| (f, cfg.path.clone()));
     }
@@ -1347,6 +1390,9 @@ impl Writer {
         rotation_target_ok(&rotate::parked(&self.cfg.path))?;
         self.file = None;
         self.clear_dirty();
+        // The planned name is free between the shift and the new file: nobody may claim it then.
+        let folder = folder_lock(&folder_of(&self.cfg.path));
+        let _rotating = lock(&folder);
         if let Err(e) = rotate::shift(&self.cfg.path, self.cfg.keep, &mut rotate::RealOps) {
             // The files are as they were: carry on with the log we had.
             return match open_private(&self.cfg.path, false) {
@@ -1442,6 +1488,28 @@ pub(crate) fn timestamp(t: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One folder spelled two ways is one lock: a bare name and `./name` are both in the current
+    /// folder, a relative and an absolute path to one folder agree, and on Windows case does not
+    /// matter. Otherwise a rotation and a claim of the same name would not exclude each other.
+    #[test]
+    fn one_folder_spelled_differently_is_one_folder_lock_key() {
+        assert_eq!(
+            folder_of(Path::new("a.log")),
+            folder_of(Path::new("./a.log"))
+        );
+        let cwd = std::env::current_dir().unwrap_or_default();
+        assert_eq!(folder_of(Path::new("a.log")), folder_of(&cwd.join("a.log")));
+        if cfg!(windows) {
+            let dir = std::env::temp_dir();
+            let upper = PathBuf::from(dir.to_string_lossy().to_uppercase()).join("a.log");
+            assert_eq!(folder_of(&dir.join("a.log")), folder_of(&upper));
+        }
+        assert!(Arc::ptr_eq(
+            &folder_lock(&folder_of(Path::new("a.log"))),
+            &folder_lock(&folder_of(Path::new("./a.log")))
+        ));
+    }
 
     #[test]
     fn timestamp_formats_known_instants() {
