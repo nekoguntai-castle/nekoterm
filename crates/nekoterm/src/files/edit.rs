@@ -30,10 +30,6 @@ pub const MAX_EDIT_BYTES: u64 = 10 * 1024 * 1024;
 /// How often active local temp files are polled for saved changes.
 pub const EDIT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
-/// How long after download/upload a matching remote `mtime` still triggers a content-hash check
-/// (to catch same-size edits within the same 1-second SFTP v3 `mtime` tick).
-const MTIME_HASH_WINDOW: Duration = Duration::from_secs(2);
-
 /// Local modification stamp `(modified_time, byte_length)`.
 pub type LocalStamp = (SystemTime, u64);
 
@@ -192,26 +188,14 @@ impl RemoteBaseline {
         Ok(RemoteBaseline::from_attrs(after, remote_hash, observed_at))
     }
 
-    /// True when size and mtime alone cannot prove the remote file is unchanged, so the content
-    /// hash must be compared before an upload.
-    ///
-    /// A server mtime has one-second steps, so a same-size change within the second of the mtime we
-    /// saw leaves size and mtime as they were. That can only happen when the file was modified
-    /// close to the moment we looked at it; a file whose mtime lies further from `observed_at`
-    /// than the window cannot be changed in that way later. The test is therefore on how close the
-    /// mtime is to `observed_at`, not on how long ago the download was (a save after minutes is as
-    /// exposed as a save after one second). A server clock more than the window away from ours
-    /// defeats it: only then is size plus mtime trusted for a file changed in the second of the
-    /// baseline.
-    pub fn needs_content_check(&self, a: &Attrs) -> bool {
-        let (Some(_), Some(mtime)) = (self.size, self.mtime) else {
-            return true;
-        };
-        let Ok(observed) = self.observed_at.duration_since(std::time::UNIX_EPOCH) else {
-            return true;
-        };
-        a.mtime == Some(mtime)
-            && observed.as_secs().abs_diff(u64::from(mtime)) <= MTIME_HASH_WINDOW.as_secs()
+    /// True when the content hash must be compared before an upload. Always: a server mtime has
+    /// one-second steps, so a same-size change in the second of the baseline leaves size and mtime
+    /// as they were, and whether the mtime is "close" to the moment we looked depends on the server
+    /// clock and on how long the download took. A file being edited is at most [`MAX_EDIT_BYTES`]
+    /// (the hash read is bounded by it too, and refuses more), so one more read is cheap. Size and
+    /// mtime stay as the first check, which can only add a conflict (`matches_attrs`).
+    pub fn needs_content_check(&self, _a: &Attrs) -> bool {
+        true
     }
 
     /// True only when the remote entry is still a regular file with unchanged size and mtime.
