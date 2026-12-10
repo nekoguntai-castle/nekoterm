@@ -97,12 +97,12 @@ Begin(c) == \* `let start_epoch = self.epoch();`
 Step(c) == \* one pass of the loop's locked section
     /\ pc[c] = "step"
     /\ IF epoch # start[c] THEN                                  \* Step::Unpooled
-          /\ pc' = [pc EXCEPT ![c] = "idle"]
+          /\ pc' = [pc EXCEPT ![c] = "done"]
           /\ UNCHANGED <<entry, recs, flight, out, holds, fl>>
        ELSE IF entry # None THEN
           IF entry \in DOMAIN recs /\ recs[entry].phase = "Active" /\ open[entry]
           THEN /\ Lend(c, entry)                                 \* Step::Hit
-               /\ pc' = [pc EXCEPT ![c] = "idle"]
+               /\ pc' = [pc EXCEPT ![c] = "done"]
                /\ UNCHANGED <<entry, flight, out, fl>>
           ELSE /\ entry' = None                                  \* Step::Retry
                /\ recs' = Disconnected(recs, entry)
@@ -150,7 +150,7 @@ LeadErr(c) ==
     /\ \E kind \in {"Failed", "Cancelled"} :
          EndFlight(c, O(IF epoch # start[c] THEN "Detached"
                         ELSE IF kind = "Cancelled" THEN "LeaderDropped" ELSE "Failed"))
-    /\ pc' = [pc EXCEPT ![c] = "idle"]
+    /\ pc' = [pc EXCEPT ![c] = "done"]
     /\ UNCHANGED <<epoch, entry, recs, nConns, open, pooled, insEpoch, pending, polite,
                    holds, start, fl, mine, badDisc>>
 
@@ -158,7 +158,7 @@ LeadErr(c) ==
 NotPooled(c) ==
     /\ pc[c] = "connected"
     /\ EndFlight(c, O("Detached"))
-    /\ pc' = [pc EXCEPT ![c] = "idle"]
+    /\ pc' = [pc EXCEPT ![c] = "done"]
     /\ UNCHANGED <<epoch, entry, recs, nConns, open, pooled, insEpoch, pending, polite,
                    holds, start, fl, mine, badDisc>>
 
@@ -167,7 +167,7 @@ StillPooled(c) ==
     /\ pc[c] = "connected"
     /\ IF epoch = start[c] /\ flight = fl[c]
        THEN /\ pc' = [pc EXCEPT ![c] = "insert"] /\ UNCHANGED <<flight, out>>
-       ELSE /\ out' = SetOut(fl[c], O("Detached")) /\ pc' = [pc EXCEPT ![c] = "idle"]
+       ELSE /\ out' = SetOut(fl[c], O("Detached")) /\ pc' = [pc EXCEPT ![c] = "done"]
             /\ UNCHANGED flight
     /\ UNCHANGED <<epoch, entry, recs, nConns, open, pooled, insEpoch, pending, polite,
                    holds, start, fl, mine, badDisc>>
@@ -197,7 +197,7 @@ Insert(c) ==
                /\ IF dropOld /\ recs[old].phase # "Disconnected" /\ open[old]
                   THEN Spawn(old)
                   ELSE UNCHANGED <<pending, polite, badDisc>>
-    /\ pc' = [pc EXCEPT ![c] = "idle"]
+    /\ pc' = [pc EXCEPT ![c] = "done"]
     /\ UNCHANGED <<epoch, nConns, open, start, fl, mine>>
 
 \* A follower wakes on its flight's outcome.
@@ -205,18 +205,31 @@ Follow(c) ==
     /\ pc[c] = "follow" /\ out[fl[c]].kind # "pending"
     /\ LET o == out[fl[c]] IN
        IF o.kind \in {"Detached", "Failed"} THEN
-          /\ pc' = [pc EXCEPT ![c] = "idle"] /\ UNCHANGED <<recs, holds>>
+          /\ pc' = [pc EXCEPT ![c] = "done"] /\ UNCHANGED <<recs, holds>>
        ELSE IF o.kind = "LeaderDropped" THEN
-          /\ pc' = [pc EXCEPT ![c] = IF epoch # start[c] THEN "idle" ELSE "step"]
+          /\ pc' = [pc EXCEPT ![c] = IF epoch # start[c] THEN "done" ELSE "step"]
           /\ UNCHANGED <<recs, holds>>
        ELSE \* Ready(weak): try_lease_entry
           LET n == o.conn IN
           IF open[n] /\ n \in DOMAIN recs /\ recs[n].phase = "Active"
-          THEN /\ Lend(c, n) /\ pc' = [pc EXCEPT ![c] = "idle"]
-          ELSE /\ pc' = [pc EXCEPT ![c] = IF epoch # start[c] THEN "idle" ELSE "step"]
+          THEN /\ Lend(c, n) /\ pc' = [pc EXCEPT ![c] = "done"]
+          ELSE /\ pc' = [pc EXCEPT ![c] = IF epoch # start[c] THEN "done" ELSE "step"]
                /\ UNCHANGED <<recs, holds>>
     /\ UNCHANGED <<epoch, entry, flight, out, nConns, open, pooled, insEpoch, pending,
                    polite, start, fl, mine, badDisc>>
+
+\* The acquire has returned: the task forgets its start epoch, flight and connection, so states
+\* that differ only in those leftovers are one state.
+Finish(c) ==
+    /\ pc[c] = "done"
+    /\ pc' = [pc EXCEPT ![c] = "idle"] /\ start' = [start EXCEPT ![c] = 0]
+    /\ fl' = [fl EXCEPT ![c] = None] /\ mine' = [mine EXCEPT ![c] = None]
+    \* outcomes nobody waits on any more are forgotten too
+    /\ out' = [g \in FlightIds |->
+                 IF g \in ({flight} \cup {fl[d] : d \in {e \in Clients \ {c} : pc[e] \in UsesFlight}})
+                 THEN out[g] ELSE O("unused")]
+    /\ UNCHANGED <<epoch, entry, recs, flight, nConns, open, pooled, insEpoch, pending,
+                   polite, holds, badDisc>>
 
 ---------------------------------------------------------------------------
 \* Leases held by a client: Clone, Drop, detach_lease.
@@ -306,7 +319,7 @@ Disconnect(n) ==
 
 ClientNext(c) ==
     \/ Begin(c) \/ RegBegin(c) \/ Step(c) \/ LeadOk(c) \/ LeadErr(c) \/ NotPooled(c) \/ StillPooled(c)
-    \/ Insert(c) \/ Follow(c)
+    \/ Insert(c) \/ Follow(c) \/ Finish(c)
     \/ \E n \in Conns : Clone(c, n) \/ Drop(c, n) \/ DetachLease(c, n)
 
 Next ==
@@ -319,7 +332,7 @@ Next ==
 Fairness ==
     /\ \A c \in Clients :
          /\ WF_vars(Step(c)) /\ WF_vars(Follow(c)) /\ WF_vars(StillPooled(c) \/ NotPooled(c))
-         /\ WF_vars(Insert(c)) /\ WF_vars(LeadOk(c) \/ LeadErr(c))
+         /\ WF_vars(Insert(c)) /\ WF_vars(LeadOk(c) \/ LeadErr(c)) /\ WF_vars(Finish(c))
     /\ \A n \in Conns : WF_vars(Disconnect(n)) /\ WF_vars(LossWatch(n))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
