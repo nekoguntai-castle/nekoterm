@@ -1044,7 +1044,7 @@ impl Root {
 
     /// The gateway pane and tmux window behind virtual tab `tab_id`. The tmux mirror has one
     /// owner, each gateway's [`TmuxController`]; `Root` keeps no copy and reads it through here.
-    fn tmux_virtual_tab(&self, tab_id: u64) -> Option<(PaneId, TmuxWindowId)> {
+    pub(super) fn tmux_virtual_tab(&self, tab_id: u64) -> Option<(PaneId, TmuxWindowId)> {
         self.tmux_gateways
             .iter()
             .find_map(|(&gw, st)| st.controller.window_for_tab(tab_id).map(|w| (gw, w)))
