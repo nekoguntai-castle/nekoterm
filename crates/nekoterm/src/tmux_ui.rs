@@ -1303,12 +1303,18 @@ impl TmuxController {
         };
     }
 
-    /// Whether a window-order report (`@id.index @id.index `) names a window whose tmux index
-    /// differs from the one this controller last had listed. Windows it has no index for are left
-    /// to the window events and the listings they ask for. A report that does not parse, or
-    /// names more windows than tmux is tracked for, is ignored.
+    /// Whether a window-order report (`@id.index @id.index `) differs from what this controller
+    /// last had listed: a window with another index, a window it has no index for, or a listed
+    /// window the report leaves out (a link, move or swap across sessions need not send a window
+    /// event). Closed windows do not count. Before the first listing has answered (no indexes
+    /// yet) the report is left to that listing. A report that does not parse, names no window,
+    /// or names more windows than tmux is tracked for, is ignored.
     fn window_order_changed(&self, value: &str) -> bool {
+        if self.window_indexes.is_empty() {
+            return false;
+        }
         let mut seen = 0usize;
+        let mut named: Vec<TmuxWindowId> = Vec::new();
         let mut changed = false;
         for token in value.split_ascii_whitespace() {
             seen += 1;
@@ -1322,18 +1328,23 @@ impl TmuxController {
             else {
                 return false;
             };
+            named.push(window);
             if self.closed_windows.contains(&window) {
                 continue;
             }
-            if self
-                .window_indexes
-                .get(&window)
-                .is_some_and(|known| *known != index)
-            {
-                changed = true;
+            match self.window_indexes.get(&window) {
+                Some(known) if *known == index => {}
+                _ => changed = true,
             }
         }
+        if named.is_empty() {
+            return false;
+        }
         changed
+            || self
+                .window_indexes
+                .keys()
+                .any(|w| !self.closed_windows.contains(w) && !named.contains(w))
     }
 
     /// The window `tp` is in (as tmux last reported it), if any.
@@ -2959,7 +2970,6 @@ mod tests {
             "%subscription-changed nekoterm-order\n",
             "%subscription-changed nekoterm-order $0 - - - :\n",
             "%subscription-changed nekoterm-order $0 - - - : @x.y @1 .2 @3.-1 zz\n",
-            "%subscription-changed nekoterm-order $0 - - - : @9.4 \n",
         ] {
             let actions = ctl.feed_wire_bytes(line.as_bytes());
             assert!(!wire_of(&actions).contains("list-windows"), "{line:?}");
@@ -2977,6 +2987,20 @@ mod tests {
         let actions = ctl.feed_wire_bytes(long.as_bytes());
         assert!(!wire_of(&actions).contains("list-windows"));
         assert_eq!(summary_order(&ctl), vec![(1, Some(0)), (2, Some(1))]);
+    }
+
+    #[test]
+    fn a_window_order_with_a_window_more_or_less_is_listed() {
+        // A window the controller has not heard of (a link or move that sent no window event).
+        let mut ctl = attached_with_two_windows();
+        let actions = ctl
+            .feed_wire_bytes(b"%subscription-changed nekoterm-order $0 - - - : @1.0 @2.1 @9.2 \n");
+        assert_eq!(wire_of(&actions).matches("list-windows").count(), 1);
+        // A window it knows that the order no longer names.
+        let mut ctl = attached_with_two_windows();
+        let actions =
+            ctl.feed_wire_bytes(b"%subscription-changed nekoterm-order $0 - - - : @1.0 \n");
+        assert_eq!(wire_of(&actions).matches("list-windows").count(), 1);
     }
 
     #[test]
