@@ -834,6 +834,48 @@ mod tests {
         );
     }
 
+    /// A hashed entry and a `[host]:port` entry name the host too: another type recorded that way
+    /// makes accept-new ask.
+    #[test]
+    fn hashed_and_port_entries_of_another_type_make_accept_new_ask() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        let recorded = russh::keys::ssh_key::PublicKey::from_openssh(AUTO_KEY).expect("key");
+        let offered = other_type_key();
+        for (hashed, port) in [(true, 22u16), (false, 2222), (true, 2222)] {
+            let dir = tempfile::tempdir().expect("tmp");
+            let path = dir.path().join("known_hosts");
+            known_hosts::append(&path, "h.example", port, &recorded, hashed).expect("append");
+            let asker = Arc::new(HostKeyAsker {
+                answer: false,
+                unknown_asked: Mutex::new(Vec::new()),
+            });
+            let mut h = handler_for(
+                path,
+                StrictHostKeyChecking::AcceptNew,
+                Arc::new(AutoAddedKeys::default()),
+            );
+            h.key_port = port;
+            h.prompter = asker.clone();
+            let r = rt.block_on(h.verify(&offered));
+            assert!(
+                matches!(r, Err(SshError::HostKeyRejected { .. })),
+                "hashed={hashed} port={port}: asked and declined: {r:?}"
+            );
+            assert_eq!(
+                asker
+                    .unknown_asked
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .len(),
+                1,
+                "hashed={hashed} port={port}"
+            );
+        }
+    }
+
     #[test]
     fn a_new_key_type_is_added_when_the_user_says_yes_and_a_first_key_still_is_not_asked() {
         let rt = tokio::runtime::Builder::new_current_thread()
