@@ -16,6 +16,7 @@ use crate::ui::fleet_diff::{
     DiffLine, DiffResult, FleetDiffStore, FleetRound, NormOptions, PaneClusterKind, PaneEntry,
     PaneOutcome, RoundAnalysis, analyze_round, compute_unified_diff, format_unified_diff,
 };
+use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{self, Palette, hsla, hsla_a, text_on};
 use crate::ui::panes::PaneId;
 use crate::ui::scroll::scroll_container;
@@ -466,9 +467,7 @@ impl FleetDiffPanel {
             .w_full()
             .px(px(8.0))
             .py(px(5.0))
-            .flex()
-            .flex_row()
-            .items_center()
+            .hbox_center()
             .gap(px(6.0))
             .bg(row_bg)
             .hover(|s| if selected { s } else { s.bg(hsla(p.hover)) })
@@ -634,9 +633,7 @@ impl FleetDiffPanel {
         };
 
         let mut hdr = div()
-            .flex()
-            .flex_row()
-            .items_center()
+            .hbox_center()
             .justify_between()
             .gap(px(8.0))
             .px(px(10.0))
@@ -655,7 +652,7 @@ impl FleetDiffPanel {
                     .child(header_title),
             );
 
-        let mut actions = div().flex().flex_row().items_center().gap(px(6.0));
+        let mut actions = div().hbox_center().gap(px(6.0));
         if can_set_baseline {
             let lbl = if is_override {
                 "Reset baseline"
@@ -692,8 +689,7 @@ impl FleetDiffPanel {
         hdr = hdr.child(actions);
 
         let mut body = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .w_full()
             .p(px(8.0))
             .gap(px(4.0))
@@ -895,8 +891,7 @@ impl FleetDiffPanel {
                     for (idx, line) in raw_lines.iter().enumerate() {
                         body = body.child(
                             div()
-                                .flex()
-                                .flex_row()
+                                .hbox()
                                 .gap(px(8.0))
                                 .whitespace_nowrap()
                                 .child(
@@ -918,8 +913,7 @@ impl FleetDiffPanel {
             .min_w_0()
             .min_h_0()
             .h_full()
-            .flex()
-            .flex_col()
+            .vbox()
             .bg(hsla(p.bg))
             .child(hdr)
             .child(
@@ -1069,9 +1063,7 @@ impl Render for FleetDiffPanel {
             .unwrap_or_else(|| "Run a command during broadcast to compare outputs".to_string());
 
         let top_bar = div()
-            .flex()
-            .flex_row()
-            .items_center()
+            .hbox_center()
             .gap(px(8.0))
             .px(px(10.0))
             .py(px(5.0))
@@ -1087,9 +1079,7 @@ impl Render for FleetDiffPanel {
             )
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .hbox_center()
                     .gap(px(3.0))
                     .child(button(
                         "fleet-round-prev",
@@ -1203,7 +1193,7 @@ impl Render for FleetDiffPanel {
 
         let content = match (round_opt, analysis_opt, selected_pane_id) {
             (Some(round), Some(analysis), Some(selected_pid)) => {
-                let mut host_col = div().flex().flex_col().w_full();
+                let mut host_col = div().vbox().w_full();
                 for &idx in ordered_indices {
                     let entry = &round.panes[idx];
                     let kind = analysis
@@ -1225,8 +1215,7 @@ impl Render for FleetDiffPanel {
                     .w(px(HOST_LIST_WIDTH))
                     .flex_none()
                     .h_full()
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .border_r_1()
                     .border_color(hsla(p.border))
                     .child(
@@ -1246,8 +1235,7 @@ impl Render for FleetDiffPanel {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .flex()
-                    .flex_row()
+                    .hbox()
                     .child(left_list)
                     .children(right_pane)
                     .into_any_element()
@@ -1256,9 +1244,7 @@ impl Render for FleetDiffPanel {
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .flex()
-                .items_center()
-                .justify_center()
+                .flex_center()
                 .text_size(px(12.0))
                 .text_color(hsla(p.text_dim))
                 .child("No broadcast rounds captured yet. Start broadcast typing and run a command to compare outputs across hosts.")
@@ -1270,8 +1256,7 @@ impl Render for FleetDiffPanel {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .size_full()
-            .flex()
-            .flex_col()
+            .vbox()
             .bg(p.chrome(p.panel))
             .text_color(hsla(p.text))
             .child(top_bar)

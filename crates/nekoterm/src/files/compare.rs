@@ -3,6 +3,7 @@
 
 use super::board::plain_error;
 use super::model::{format_size, safe_text};
+use crate::ui::flex::LayoutExt;
 use crate::ui::list::{SCROLLBAR_GUTTER, virtual_list};
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, Palette, hsla};
@@ -617,9 +618,7 @@ impl CompareDialog {
             let check_box = div()
                 .size(px(14.0))
                 .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
+                .flex_center()
                 .rounded(px(3.0))
                 .border_1()
                 .border_color(hsla(if !actionable {
@@ -652,9 +651,7 @@ impl CompareDialog {
                 .id(("compare-row", row_ix))
                 .h(px(24.0))
                 .w_full()
-                .flex()
-                .flex_row()
-                .items_center()
+                .hbox_center()
                 .gap(px(8.0))
                 .pl(px(8.0))
                 .pr(px(SCROLLBAR_GUTTER + 4.0))
@@ -733,9 +730,7 @@ impl Render for CompareDialog {
         let remote_display = safe_text(self.remote_root.as_bytes());
 
         let header_paths = div()
-            .flex()
-            .flex_row()
-            .items_center()
+            .hbox_center()
             .gap(px(8.0))
             .text_size(px(12.0))
             .child(
@@ -781,8 +776,7 @@ impl Render for CompareDialog {
             .collect();
 
         let controls_top = div()
-            .flex()
-            .flex_row()
+            .hbox()
             .flex_wrap()
             .items_center()
             .justify_between()
@@ -802,8 +796,7 @@ impl Render for CompareDialog {
         let planned_deletes = self.state.planned_delete_count();
 
         let mut options_left = div()
-            .flex()
-            .flex_row()
+            .hbox()
             .flex_wrap()
             .items_center()
             .gap(px(14.0))
@@ -874,8 +867,7 @@ impl Render for CompareDialog {
         }
 
         let controls_opts = div()
-            .flex()
-            .flex_row()
+            .hbox()
             .flex_wrap()
             .items_center()
             .justify_between()
@@ -883,9 +875,7 @@ impl Render for CompareDialog {
             .child(options_left)
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .hbox_center()
                     .gap(px(6.0))
                     .child(button(
                         "compare-select-all",
@@ -912,9 +902,7 @@ impl Render for CompareDialog {
             );
 
         let table_header = div()
-            .flex()
-            .flex_row()
-            .items_center()
+            .hbox_center()
             .gap(px(8.0))
             .pl(px(8.0))
             .pr(px(SCROLLBAR_GUTTER + 4.0))
@@ -950,9 +938,7 @@ impl Render for CompareDialog {
         let table_body: AnyElement = match &self.state.phase {
             ScanPhase::Scanning => div()
                 .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
+                .flex_center()
                 .text_size(px(13.0))
                 .text_color(hsla(p.text_dim))
                 .child("Scanning local and remote folders...")
@@ -960,9 +946,7 @@ impl Render for CompareDialog {
             ScanPhase::Error(err) => div()
                 .size_full()
                 .p(px(16.0))
-                .flex()
-                .items_center()
-                .justify_center()
+                .flex_center()
                 .text_size(px(13.0))
                 .text_color(hsla(p.danger))
                 .child(format!("Could not compare folders: {err}"))
@@ -975,9 +959,7 @@ impl Render for CompareDialog {
                 };
                 div()
                     .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
+                    .flex_center()
                     .text_size(px(13.0))
                     .text_color(hsla(p.text_dim))
                     .child(msg)
@@ -998,8 +980,7 @@ impl Render for CompareDialog {
         };
 
         let table = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .flex_1()
             .min_h(px(80.0))
             .max_h(px(300.0))
@@ -1015,8 +996,7 @@ impl Render for CompareDialog {
             .child(div().flex_1().min_h_0().w_full().child(table_body));
 
         let mut body = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .flex_1()
             .gap(px(6.0))
             .min_h_0()
@@ -1084,9 +1064,7 @@ impl Render for CompareDialog {
         let can_apply = self.state.can_apply();
 
         let mut summary_row = div()
-            .flex()
-            .flex_row()
-            .items_center()
+            .hbox_center()
             .gap(px(6.0))
             .flex_1()
             .min_w_0()
@@ -1107,16 +1085,13 @@ impl Render for CompareDialog {
 
         let footer = div()
             .w_full()
-            .flex()
-            .flex_row()
-            .items_center()
+            .hbox_center()
             .justify_between()
             .gap(px(10.0))
             .child(summary_row)
             .child(
                 div()
-                    .flex()
-                    .flex_row()
+                    .hbox()
                     .flex_none()
                     .gap(px(8.0))
                     .child(

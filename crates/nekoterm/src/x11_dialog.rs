@@ -5,6 +5,7 @@
 
 use crate::app::{AppRequest, X11TrustSpec};
 use crate::confirm::{confirm_click_in_grace, key_in_grace};
+use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::widgets::{ButtonKind, button};
@@ -126,8 +127,7 @@ impl Render for X11TrustDialog {
         let label = crate::ui::display::display_text(&self.spec.ask.label, 80);
         let key = crate::ui::display::display_text(&self.spec.ask.key, 80);
         let body = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(8.0))
             .text_color(hsla(p.text))
             .child(div().child(format!(

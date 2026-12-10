@@ -21,6 +21,7 @@ use crate::pane_question::{Kind, Question, QuestionId};
 use crate::session::SessionEnd;
 use crate::session_down::StartKind;
 use crate::theme::Theme;
+use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::text_field::FieldEvent;
 use crate::view::{TermSettings, TerminalView, Typed, ViewEvent, estimate_grid_for};
@@ -1694,8 +1695,7 @@ impl StreamView {
             .flex_none()
             .px(px(7.0))
             .h(px(BAR_HEIGHT - 6.0))
-            .flex()
-            .items_center()
+            .flex_items_center()
             .rounded(px(3.0))
             .border_1()
             .border_color(hsla(if on { p.accent } else { p.border }))
@@ -1723,13 +1723,7 @@ impl StreamView {
             None if st.is_connected() => (pal.ok, status_text(&st, serial)),
             None => (pal.text_dim, status_text(&st, serial)),
         };
-        let mut left = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .min_w_0()
-            .overflow_hidden();
+        let mut left = div().hbox_center().gap(px(8.0)).min_w_0().overflow_hidden();
         left = left
             .child(div().flex_none().text_color(hsla(dot)).child("\u{25cf}"))
             .child(div().flex_none().text_color(hsla(pal.text)).child(text))
@@ -1746,12 +1740,7 @@ impl StreamView {
                 crate::ui::display::title_text(&self.plan.target(), ""),
                 *pal,
             ));
-        let mut right = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .flex_none();
+        let mut right = div().hbox_center().gap(px(6.0)).flex_none();
         let logging = self
             .term
             .as_ref()
@@ -1825,9 +1814,7 @@ impl StreamView {
         }
         div()
             .id("stream-bar")
-            .flex()
-            .flex_row()
-            .items_center()
+            .hbox_center()
             .justify_between()
             .gap(px(8.0))
             .flex_none()
@@ -1851,8 +1838,7 @@ impl StreamView {
             .absolute()
             .top(px(BAR_HEIGHT + 2.0))
             .right(px(8.0))
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(2.0))
             .p(px(8.0))
             .min_w(px(220.0))
@@ -1910,8 +1896,7 @@ impl StreamView {
             Popover::Details => {
                 let row = |k: &str, v: String| {
                     div()
-                        .flex()
-                        .flex_row()
+                        .hbox()
                         .gap(px(10.0))
                         .justify_between()
                         .child(div().text_color(hsla(pal.text_dim)).child(k.to_string()))
@@ -1982,8 +1967,7 @@ impl StreamView {
             .left_0()
             .max_w(px(520.0))
             .min_w_0()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap_1()
             .p_2();
         for (i, n) in self.notices.iter().enumerate().rev().take(4) {
@@ -2041,8 +2025,7 @@ impl Render for StreamView {
             .id("stream-view")
             .relative()
             .size_full()
-            .flex()
-            .flex_col()
+            .vbox()
             .bg(hsla(bgc))
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::on_key));

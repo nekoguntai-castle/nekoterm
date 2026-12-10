@@ -9,6 +9,7 @@
 //! text, never as markup or a link.
 
 use crate::pane_origin::RestoreTarget;
+use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::widgets::{ButtonKind, button};
@@ -314,8 +315,7 @@ impl Render for NoticeView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
         let mut col = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(10.0))
             .p(px(24.0))
             .max_w(px(760.0))
@@ -339,7 +339,7 @@ impl Render for NoticeView {
                             .child("This release has no notes."),
                     );
                 } else {
-                    let mut lines = div().flex().flex_col().px_2().py_1().text_size(px(13.0));
+                    let mut lines = div().vbox().px_2().py_1().text_size(px(13.0));
                     for line in w.notes.lines() {
                         lines = lines.child(div().min_h(px(8.0)).child(line.to_string()));
                     }
@@ -368,9 +368,7 @@ impl Render for NoticeView {
                             action: WelcomeAction,
                             cx: &mut Context<Self>| {
                     div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
+                        .hbox_center()
                         .justify_between()
                         .gap(px(12.0))
                         .px(px(12.0))
@@ -381,8 +379,7 @@ impl Render for NoticeView {
                         .bg(hsla(p.panel))
                         .child(
                             div()
-                                .flex()
-                                .flex_col()
+                                .vbox()
                                 .gap(px(2.0))
                                 .child(div().text_size(px(13.0)).child(label))
                                 .child(
@@ -405,8 +402,7 @@ impl Render for NoticeView {
                 };
                 col = col.child(
                     div()
-                        .flex()
-                        .flex_col()
+                        .vbox()
                         .gap(px(8.0))
                         .pt(px(6.0))
                         .child(card(
@@ -452,9 +448,7 @@ impl Render for NoticeView {
                 );
                 col = col.child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
+                        .hbox_center()
                         .justify_between()
                         .pt(px(6.0))
                         .child(
@@ -522,8 +516,7 @@ impl Render for NoticeView {
                     }
                 }
                 let mut row = div()
-                    .flex()
-                    .items_center()
+                    .flex_items_center()
                     .gap(px(8.0))
                     .child(button(
                         "session-reconnect",
@@ -579,7 +572,7 @@ impl Render for NoticeView {
                         col = col.child(div().text_color(hsla(p.danger)).child(clean));
                     }
                 }
-                let mut row = div().flex().items_center().gap(px(8.0));
+                let mut row = div().flex_items_center().gap(px(8.0));
                 if invalid.is_none() {
                     row = row.child(button(
                         "restored-target-reconnect",

@@ -13,6 +13,7 @@ use gpui::{
 
 use crate::clock;
 use crate::stats;
+use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
@@ -185,9 +186,7 @@ impl WidgetsPanel {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         div()
-            .flex()
-            .flex_row()
-            .items_center()
+            .hbox_center()
             .justify_between()
             .child(
                 div()
@@ -220,9 +219,7 @@ impl Render for WidgetsPanel {
             format_clock_lines(epoch_secs, local_hm, uptime_secs);
 
         let header = div()
-            .flex()
-            .flex_row()
-            .items_center()
+            .hbox_center()
             .justify_between()
             .px(px(10.0))
             .py(px(8.0))
@@ -244,8 +241,7 @@ impl Render for WidgetsPanel {
             ));
 
         let mut fleet_card = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(6.0))
             .p(px(8.0))
             .rounded(px(4.0))
@@ -267,8 +263,7 @@ impl Render for WidgetsPanel {
             let f = &self.fleet;
             let row = |label: &str, val: String| {
                 div()
-                    .flex()
-                    .flex_row()
+                    .hbox()
                     .justify_between()
                     .text_size(px(11.0))
                     .child(div().text_color(hsla(p.text_dim)).child(label.to_string()))
@@ -297,8 +292,7 @@ impl Render for WidgetsPanel {
         }
 
         let mut notes_card = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(6.0))
             .p(px(8.0))
             .rounded(px(4.0))
@@ -324,9 +318,7 @@ impl Render for WidgetsPanel {
             let bytes = cur.len();
             notes_card = notes_card.child(self.notes.clone()).child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .hbox_center()
                     .justify_between()
                     .child(
                         div()
@@ -336,8 +328,7 @@ impl Render for WidgetsPanel {
                     )
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
+                            .hbox()
                             .gap(px(4.0))
                             .child(button(
                                 "w-notes-copy",
@@ -372,8 +363,7 @@ impl Render for WidgetsPanel {
         }
 
         let mut clock_card = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(6.0))
             .p(px(8.0))
             .rounded(px(4.0))
@@ -395,8 +385,7 @@ impl Render for WidgetsPanel {
             clock_card = clock_card
                 .child(
                     div()
-                        .flex()
-                        .flex_row()
+                        .hbox()
                         .justify_between()
                         .text_size(px(11.0))
                         .child(div().text_color(hsla(p.text_dim)).child("UTC"))
@@ -404,8 +393,7 @@ impl Render for WidgetsPanel {
                 )
                 .child(
                     div()
-                        .flex()
-                        .flex_row()
+                        .hbox()
                         .justify_between()
                         .text_size(px(11.0))
                         .child(div().text_color(hsla(p.text_dim)).child("Local"))
@@ -413,8 +401,7 @@ impl Render for WidgetsPanel {
                 )
                 .child(
                     div()
-                        .flex()
-                        .flex_row()
+                        .hbox()
                         .justify_between()
                         .text_size(px(11.0))
                         .child(div().text_color(hsla(p.text_dim)).child("Uptime"))
@@ -425,8 +412,7 @@ impl Render for WidgetsPanel {
         let body = scroll_container("widgets-scroll", &self.scroll, &p)
             .flex_1()
             .min_h_0()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(8.0))
             .p(px(10.0))
             .child(fleet_card)
@@ -438,8 +424,7 @@ impl Render for WidgetsPanel {
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::on_capture_key))
             .on_key_down(cx.listener(Self::on_key))
-            .flex()
-            .flex_col()
+            .vbox()
             .size_full()
             .bg(hsla(p.panel))
             .border_l_1()

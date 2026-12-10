@@ -5,6 +5,7 @@
 
 use crate::app::{AppRequest, with_store};
 use crate::ui::display::display_text;
+use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
@@ -316,8 +317,7 @@ impl Render for TriggersDialog {
         }
 
         let mut list = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(6.0))
             .pr(px(crate::ui::list::SCROLLBAR_GUTTER));
         if self.rules.is_empty() {
@@ -381,9 +381,7 @@ impl Render for TriggersDialog {
             list = list.child(
                 div()
                     .id(("trigger-row", i))
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .hbox_center()
                     .gap(px(8.0))
                     .px(px(8.0))
                     .py(px(6.0))
@@ -402,8 +400,7 @@ impl Render for TriggersDialog {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .flex()
-                            .flex_col()
+                            .vbox()
                             .child(div().truncate().child(display_text(&r.name, 48)))
                             .child(
                                 div()
@@ -437,15 +434,12 @@ impl Render for TriggersDialog {
         }
 
         let mut content = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(10.0))
             .pr(px(crate::ui::list::SCROLLBAR_GUTTER))
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .hbox_center()
                     .justify_between()
                     .child(
                         div()
@@ -480,8 +474,7 @@ impl Render for TriggersDialog {
                 .and_then(triggers::parse_color);
 
             let mut form = div()
-                .flex()
-                .flex_col()
+                .vbox()
                 .gap(px(6.0))
                 .p(px(10.0))
                 .rounded(px(6.0))
@@ -506,8 +499,7 @@ impl Render for TriggersDialog {
             form = form
                 .child(
                     div()
-                        .flex()
-                        .flex_row()
+                        .hbox()
                         .flex_wrap()
                         .gap(px(12.0))
                         .child(checkbox(
@@ -580,8 +572,7 @@ impl Render for TriggersDialog {
                     "Highlight fg",
                     None,
                     div()
-                        .flex()
-                        .items_center()
+                        .flex_items_center()
                         .gap(px(6.0))
                         .child(div().flex_1().child(self.fg_field.clone()))
                         .children(fg_preview.map(|c| {
@@ -598,8 +589,7 @@ impl Render for TriggersDialog {
                     "Highlight bg",
                     None,
                     div()
-                        .flex()
-                        .items_center()
+                        .flex_items_center()
                         .gap(px(6.0))
                         .child(div().flex_1().child(self.bg_field.clone()))
                         .children(bg_preview.map(|c| {

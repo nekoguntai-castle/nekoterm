@@ -8,6 +8,7 @@ use crate::app::AppRequest;
 use crate::confirm::{UNATTENDED_TAB_GRACE, confirm_click_in_grace, in_grace, key_in_grace};
 use crate::quick_review;
 use crate::ui::display::display_text;
+use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
@@ -251,8 +252,7 @@ impl Render for QuickCommandPromptDialog {
         };
 
         let mut body = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .flex_1()
             .min_h_0()
             .overflow_hidden()
@@ -290,8 +290,7 @@ impl Render for QuickCommandPromptDialog {
                 .flex_shrink()
                 .min_h(px(44.0))
                 .max_h(px(160.0))
-                .flex()
-                .flex_col()
+                .vbox()
                 .gap(px(8.0));
             for (name, tf, default) in &self.fields {
                 let safe_name = display_text(name, 48);
@@ -299,7 +298,7 @@ impl Render for QuickCommandPromptDialog {
                     .as_deref()
                     .filter(|d| !d.is_empty())
                     .map(|d| format!("default: {}", display_text(d, 40)));
-                let mut label_col = div().flex().flex_col().w(px(150.0)).flex_none().child(
+                let mut label_col = div().vbox().w(px(150.0)).flex_none().child(
                     div()
                         .text_size(px(12.0))
                         .text_color(hsla(p.text))
@@ -315,9 +314,7 @@ impl Render for QuickCommandPromptDialog {
                 }
                 vars_box = vars_box.child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
+                        .hbox_center()
                         .gap(px(10.0))
                         .child(label_col)
                         .child(div().flex_1().min_w(px(0.0)).child(tf.clone())),
@@ -342,8 +339,7 @@ impl Render for QuickCommandPromptDialog {
             .flex_1()
             .min_h(px(64.0))
             .max_h(px(200.0))
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(4.0))
             .p(px(8.0))
             .border_1()
@@ -359,8 +355,7 @@ impl Render for QuickCommandPromptDialog {
                     let color = if l.danger && danger { p.danger } else { p.text };
                     preview_list = preview_list.child(
                         div()
-                            .flex()
-                            .flex_col()
+                            .vbox()
                             .child(
                                 div()
                                     .text_size(px(10.0))
@@ -394,8 +389,7 @@ impl Render for QuickCommandPromptDialog {
 
         body = body.child(
             div()
-                .flex()
-                .flex_col()
+                .vbox()
                 .flex_1()
                 .min_h(px(80.0))
                 .gap(px(4.0))

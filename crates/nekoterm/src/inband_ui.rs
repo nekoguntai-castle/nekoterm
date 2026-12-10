@@ -7,6 +7,7 @@
 use crate::session::InbandMsg;
 use crate::terminal::Shared;
 use crate::ui::display::display_text;
+use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{Palette, hsla};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::{ButtonKind, button};
@@ -2361,19 +2362,16 @@ impl TerminalView {
                 let headline = offer_headline(offer.direction, offer.protocol);
                 let is_recv = offer.direction == Direction::Download;
                 let proto_badge = badge_pill(offer.protocol.to_string(), p.accent, p.accent_text);
-                let mut col = div().flex().flex_col().gap(px(6.0)).child(
+                let mut col = div().vbox().gap(px(6.0)).child(
                     div()
-                        .flex()
-                        .flex_row()
+                        .hbox()
                         .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap(px(8.0))
                         .child(
                             div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
+                                .hbox_center()
                                 .gap(px(8.0))
                                 .min_w_0()
                                 .child(proto_badge)
@@ -2420,8 +2418,7 @@ impl TerminalView {
                         .unwrap_or_else(|| "No folder selected".to_string());
                     col = col.child(
                         div()
-                            .flex()
-                            .flex_row()
+                            .hbox()
                             .flex_wrap()
                             .items_center()
                             .gap(px(8.0))
@@ -2465,12 +2462,7 @@ impl TerminalView {
                 } else {
                     MANUAL_SEND_PROTOCOLS
                 };
-                let mut proto_row = div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(4.0));
+                let mut proto_row = div().hbox().flex_wrap().items_center().gap(px(4.0));
                 for (i, &proto) in protos.iter().enumerate() {
                     let selected = proto == manual.protocol;
                     proto_row = proto_row.child(
@@ -2494,13 +2486,11 @@ impl TerminalView {
                     );
                 }
                 let mut col = div()
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .gap(px(6.0))
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
+                            .hbox()
                             .flex_wrap()
                             .items_center()
                             .justify_between()
@@ -2528,8 +2518,7 @@ impl TerminalView {
                         .unwrap_or_else(|| "No folder selected".to_string());
                     col = col.child(
                         div()
-                            .flex()
-                            .flex_row()
+                            .hbox()
                             .flex_wrap()
                             .items_center()
                             .gap(px(8.0))
@@ -2589,9 +2578,7 @@ impl TerminalView {
                     DoneTone::Error => p.danger,
                 };
                 let row = div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .hbox_center()
                     .justify_between()
                     .gap(px(8.0))
                     .child(
@@ -2654,22 +2641,18 @@ impl TerminalView {
         let (prog_text, pct) = format_progress(t.file_bytes, t.file_total, t.rate_bps);
         let fill_pct = pct.unwrap_or(0.35);
         let mut col = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(6.0))
             .child(
                 div()
-                    .flex()
-                    .flex_row()
+                    .hbox()
                     .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
+                            .hbox_center()
                             .gap(px(8.0))
                             .min_w_0()
                             .child(badge_pill(t.protocol.to_string(), p.accent, p.accent_text))
@@ -2716,8 +2699,7 @@ impl TerminalView {
             )
             .child(
                 div()
-                    .flex()
-                    .flex_row()
+                    .hbox()
                     .flex_wrap()
                     .justify_between()
                     .gap(px(8.0))
@@ -2739,8 +2721,7 @@ impl TerminalView {
                     .border_1()
                     .border_color(hsla(p.warn))
                     .bg(hsla(p.input_bg))
-                    .flex()
-                    .flex_row()
+                    .hbox()
                     .flex_wrap()
                     .items_center()
                     .justify_between()
@@ -2756,8 +2737,7 @@ impl TerminalView {
                     )
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
+                            .hbox()
                             .gap(px(6.0))
                             .child(
                                 button(
@@ -2846,7 +2826,7 @@ fn offer_actions_row(
     pal: &Palette,
     cx: &mut Context<TerminalView>,
 ) -> gpui::Div {
-    let mut row = div().flex().flex_row().items_center().gap(px(6.0));
+    let mut row = div().hbox_center().gap(px(6.0));
     if is_recv {
         row = row.child(
             button(
@@ -2900,7 +2880,7 @@ fn manual_actions_row(
     pal: &Palette,
     cx: &mut Context<TerminalView>,
 ) -> gpui::Div {
-    let mut row = div().flex().flex_row().items_center().gap(px(6.0));
+    let mut row = div().hbox_center().gap(px(6.0));
     if is_recv {
         row = row.child(button(
             "inband-manual-receive",
@@ -2939,9 +2919,7 @@ fn render_path_entry_row(
     cx: &mut Context<TerminalView>,
 ) -> gpui::Div {
     div()
-        .flex()
-        .flex_row()
-        .items_center()
+        .hbox_center()
         .gap(px(6.0))
         .capture_key_down(|ev: &gpui::KeyDownEvent, _w, cx| {
             let m = &ev.keystroke.modifiers;

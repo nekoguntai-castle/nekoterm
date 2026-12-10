@@ -6,6 +6,7 @@
 
 use crate::app::{AppRequest, ConfirmSpec, DialogKind, bg};
 use crate::ui::display::{display_text, message_text};
+use crate::ui::flex::LayoutExt;
 use crate::ui::list::virtual_list;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, Palette, hsla};
@@ -285,8 +286,7 @@ impl KnownHostsDialog {
                     .w_full()
                     .h(px(ROW_H))
                     .px(px(8.0))
-                    .flex()
-                    .items_center()
+                    .flex_items_center()
                     .gap(px(8.0))
                     .border_b_1()
                     .border_color(hsla(p.border))
@@ -294,14 +294,12 @@ impl KnownHostsDialog {
                         div()
                             .flex_1()
                             .min_w(px(0.0))
-                            .flex()
-                            .flex_col()
+                            .vbox()
                             .justify_center()
                             .gap(px(2.0))
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
+                                    .flex_items_center()
                                     .gap(px(8.0))
                                     .child(div().truncate().text_color(hsla(p.text)).child(host))
                                     .child(
@@ -421,8 +419,7 @@ impl Render for KnownHostsDialog {
         };
 
         let body = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(8.0))
             .child(
                 div()
@@ -432,8 +429,7 @@ impl Render for KnownHostsDialog {
             )
             .child(
                 div()
-                    .flex()
-                    .items_center()
+                    .flex_items_center()
                     .gap(px(8.0))
                     .child(div().flex_1().child(self.filter.clone()))
                     .child(button(

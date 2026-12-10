@@ -4,6 +4,7 @@
 //! `modal_frame`; the root shows it in a backdrop and traps Tab inside it.
 
 use crate::app::{AppRequest, ConfirmSpec, PromptSpec};
+use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
@@ -465,8 +466,7 @@ impl Render for ConfirmDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
         let mut body = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .flex_1()
             .min_h_0()
             .gap(px(8.0))
@@ -476,8 +476,7 @@ impl Render for ConfirmDialog {
             let mut list = scroll_container("confirm-details", &self.scroll, &p)
                 .flex_1()
                 .min_h_0()
-                .flex()
-                .flex_col()
+                .vbox()
                 .gap(px(6.0))
                 .p(px(8.0))
                 .border_1()
@@ -488,8 +487,7 @@ impl Render for ConfirmDialog {
                 let color = if l.danger { p.danger } else { p.text };
                 list = list.child(
                     div()
-                        .flex()
-                        .flex_col()
+                        .vbox()
                         .child(
                             div()
                                 .text_size(px(11.0))
@@ -505,8 +503,7 @@ impl Render for ConfirmDialog {
             field.update(cx, |f, _| f.set_palette(p));
             body = body.child(
                 div()
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .gap(px(4.0))
                     .child(
                         div()
@@ -675,8 +672,7 @@ impl Render for PromptDialog {
         let p = palette::current(cx);
         self.field.update(cx, |f, _| f.set_palette(p));
         let mut body = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(6.0))
             .child(
                 div()

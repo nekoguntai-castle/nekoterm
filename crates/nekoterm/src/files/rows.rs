@@ -5,6 +5,7 @@ use super::FilesView;
 use super::drag::Item;
 use super::drag::Place;
 use super::model::{Layout, Listing, Mods, Selection, format_size};
+use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{Palette, hsla};
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, Context, FocusHandle, InteractiveElement,
@@ -232,9 +233,7 @@ pub fn render_rows(
                 .debug_selector(move || format!("{key}-{ix}"))
                 .h(px(row_h))
                 .w_full()
-                .flex()
-                .flex_row()
-                .items_center()
+                .hbox_center()
                 .gap(px(6.0))
                 .px(px(6.0))
                 .bg(bg)
@@ -356,9 +355,7 @@ pub fn hidden_toggle(
         .flex_none()
         .h(px(22.0))
         .px(px(4.0))
-        .flex()
-        .flex_row()
-        .items_center()
+        .hbox_center()
         .gap(px(5.0))
         .rounded(px(3.0))
         .text_size(px(12.0))
@@ -451,9 +448,7 @@ pub fn crumb_line(
         .h(px(metrics::CRUMB))
         .flex_none()
         .w_full()
-        .flex()
-        .flex_row()
-        .items_center()
+        .hbox_center()
         .gap(px(4.0))
         .pr(px(4.0))
         .overflow_hidden()
@@ -486,9 +481,7 @@ pub fn crumb_line(
             let mut path = div()
                 .flex_1()
                 .min_w(px(0.0))
-                .flex()
-                .flex_row()
-                .items_center()
+                .hbox_center()
                 .overflow_hidden()
                 .whitespace_nowrap();
             for (i, c) in crumbs.into_iter().enumerate() {

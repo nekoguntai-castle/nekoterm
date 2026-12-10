@@ -6,6 +6,7 @@ use crate::actions::{
     self, Action, FontChange, MAX_SEND_TEXT_BYTES, MAX_SEND_TEXT_LINES, TabDirection, TabMove,
 };
 use crate::ui::broadcast::Scope as BroadcastScope;
+use crate::ui::flex::LayoutExt;
 use crate::ui::icons;
 use crate::ui::palette::{Palette, hsla};
 use crate::ui::text_field::{FieldEvent, TextField};
@@ -909,8 +910,7 @@ impl ToolbarEditor {
             .overflow_y_scroll()
             .track_scroll(&self.catalog_scroll)
             .pr_2()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap_1();
 
         for group in CatalogGroup::ORDER {
@@ -939,9 +939,7 @@ impl ToolbarEditor {
                     .border_1()
                     .border_color(hsla(p.border))
                     .bg(hsla(p.panel))
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .hbox_center()
                     .gap_2()
                     .hover(|s| s.bg(hsla(p.hover)))
                     .cursor_grab()
@@ -1009,8 +1007,7 @@ impl ToolbarEditor {
             .flex_1()
             .min_w_0()
             .min_h(px(0.0))
-            .flex()
-            .flex_col()
+            .vbox()
             .gap_2()
             .child(section_title("Catalog (drag to bar or click Add)", &p))
             .child(self.search_field.clone())
@@ -1042,8 +1039,7 @@ impl ToolbarEditor {
         let id_rm = sel_id.clone();
 
         let reorder_row = div()
-            .flex()
-            .flex_row()
+            .hbox()
             .flex_wrap()
             .gap_1p5()
             .child(button(
@@ -1077,8 +1073,7 @@ impl ToolbarEditor {
             .min_h(px(0.0))
             .overflow_y_scroll()
             .track_scroll(&self.inspector_scroll)
-            .flex()
-            .flex_col()
+            .vbox()
             .gap_3();
 
         match &item.kind {
@@ -1162,13 +1157,11 @@ impl ToolbarEditor {
             .border_1()
             .border_color(hsla(p.border))
             .rounded_sm()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap_3()
             .child(
                 div()
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .gap_2()
                     .child(section_title(format!("Item: {title}"), &p))
                     .child(reorder_row),
@@ -1179,8 +1172,7 @@ impl ToolbarEditor {
     fn field_block(&self, label: &'static str, field: Entity<TextField>) -> Div {
         let p = self.palette;
         div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap_1()
             .child(
                 div()
@@ -1193,7 +1185,7 @@ impl ToolbarEditor {
 
     fn render_icon_picker(&self, current: Option<&str>, cx: &Context<Self>) -> Div {
         let p = self.palette;
-        let mut grid = div().flex().flex_row().flex_wrap().gap_1();
+        let mut grid = div().hbox().flex_wrap().gap_1();
         let auto_selected = current.is_none();
         grid = grid.child(
             div()
@@ -1208,8 +1200,7 @@ impl ToolbarEditor {
                 } else {
                     p.input_bg
                 }))
-                .flex()
-                .items_center()
+                .flex_items_center()
                 .text_size(px(11.0))
                 .text_color(hsla(p.text))
                 .cursor_pointer()
@@ -1227,9 +1218,7 @@ impl ToolbarEditor {
                 .border_1()
                 .border_color(hsla(if selected { p.accent } else { p.border }))
                 .bg(hsla(if selected { p.selected } else { p.input_bg }))
-                .flex()
-                .items_center()
-                .justify_center()
+                .flex_center()
                 .cursor_pointer()
                 .tooltip(crate::ui::tooltip::tooltip(*label, p))
                 .child(icons::icon(segs, hsla(p.text)))
@@ -1239,8 +1228,7 @@ impl ToolbarEditor {
             grid = grid.child(btn);
         }
         div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap_1()
             .child(
                 div()
@@ -1269,8 +1257,7 @@ impl ToolbarEditor {
             Action::SendText { enter, .. } => {
                 let enter_val = *enter;
                 div()
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .gap_2()
                     .child(self.field_block("Text to send", self.send_text_field.clone()))
                     .child(checkbox(
@@ -1287,8 +1274,7 @@ impl ToolbarEditor {
             Action::OpenBookmark { id } => {
                 let mut list = div()
                     .id("tb-bm-picker")
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .gap_1()
                     .max_h(px(140.0))
                     .overflow_y_scroll();
@@ -1329,8 +1315,7 @@ impl ToolbarEditor {
                     }
                 }
                 div()
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .gap_1()
                     .child(
                         div()
@@ -1343,8 +1328,7 @@ impl ToolbarEditor {
             Action::RunQuickCommand { id } => {
                 let mut list = div()
                     .id("tb-qc-picker")
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .gap_1()
                     .max_h(px(140.0))
                     .overflow_y_scroll();
@@ -1385,8 +1369,7 @@ impl ToolbarEditor {
                     }
                 }
                 div()
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .gap_1()
                     .child(
                         div()
@@ -1478,8 +1461,7 @@ impl ToolbarEditor {
                 let dir_cur = *direction;
                 let step_cur = *step;
                 div()
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .gap_2()
                     .child(self.choice_row(
                         "Resize edge",
@@ -1499,9 +1481,7 @@ impl ToolbarEditor {
                     ))
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
+                            .hbox_center()
                             .gap_2()
                             .child(
                                 div()
@@ -1599,8 +1579,7 @@ impl ToolbarEditor {
             })
             .collect();
         div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap_1()
             .child(
                 div()
@@ -1619,12 +1598,10 @@ impl ToolbarEditor {
     ) -> Div {
         let p = self.palette;
         let m_id = menu_id.to_string();
-        let mut col = div().flex().flex_col().gap_1p5();
+        let mut col = div().vbox().gap_1p5();
         col = col.child(
             div()
-                .flex()
-                .flex_row()
-                .items_center()
+                .hbox_center()
                 .justify_between()
                 .child(
                     div()
@@ -1668,9 +1645,7 @@ impl ToolbarEditor {
                     .border_1()
                     .border_color(hsla(p.border))
                     .bg(hsla(p.input_bg))
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .hbox_center()
                     .gap_1()
                     .child(
                         div()
@@ -1798,16 +1773,14 @@ impl ToolbarEditor {
             .pt_2()
             .border_t_1()
             .border_color(hsla(p.border))
-            .flex()
-            .flex_row()
+            .hbox()
             .flex_wrap()
             .items_center()
             .justify_between()
             .gap_2()
             .child(
                 div()
-                    .flex()
-                    .flex_row()
+                    .hbox()
                     .flex_wrap()
                     .items_center()
                     .gap_2()
@@ -1824,9 +1797,7 @@ impl ToolbarEditor {
             )
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .hbox_center()
                     .gap_2()
                     .child(button(
                         "tb-ed-cancel",
@@ -1916,20 +1887,16 @@ impl Render for ToolbarEditor {
                     .rounded_sm()
                     .shadow_lg()
                     .p_3()
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .gap_3()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
+                            .hbox_center()
                             .justify_between()
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_col()
+                                    .vbox()
                                     .gap_0p5()
                                     .child(
                                         div()
@@ -1950,8 +1917,7 @@ impl Render for ToolbarEditor {
                         div()
                             .flex_1()
                             .min_h(px(0.0))
-                            .flex()
-                            .flex_row()
+                            .hbox()
                             .gap_3()
                             .child(self.render_catalog(cx))
                             .child(self.render_inspector(cx)),

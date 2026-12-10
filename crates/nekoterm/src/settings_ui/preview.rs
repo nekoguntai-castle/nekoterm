@@ -9,6 +9,7 @@
 use crate::bg_effect::{self, Effect};
 use crate::bg_image;
 use crate::theme_edit::Draft;
+use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{Palette, ensure_contrast, hsla, hsla_a};
 use alacritty_terminal::vte::ansi::Rgb;
 use gpui::{Div, Font, ParentElement, Styled, div, px};
@@ -282,9 +283,7 @@ fn badge_label(spec: &PreviewSpec) -> String {
 
 fn sample_line(height: f32) -> Div {
     div()
-        .flex()
-        .flex_row()
-        .items_center()
+        .hbox_center()
         .whitespace_nowrap()
         .overflow_hidden()
         .min_w(px(0.0))
@@ -357,8 +356,7 @@ fn render_preview_card(spec: &PreviewSpec, palette: &Palette, compact: bool) -> 
         .min_w(px(0.0))
         .px(px(10.0))
         .py(px(if compact { 6.0 } else { 8.0 }))
-        .flex()
-        .flex_col()
+        .vbox()
         .justify_center()
         .overflow_hidden()
         .font(spec.font.clone())

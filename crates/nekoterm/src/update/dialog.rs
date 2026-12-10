@@ -11,6 +11,7 @@
 use super::UpdateController;
 use super::state::Phase;
 use crate::app::AppRequest;
+use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
@@ -118,11 +119,7 @@ impl Render for UpdateDialog {
             None => "No update".to_string(),
         };
 
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .text_color(hsla(p.text));
+        let mut body = div().vbox().gap(px(8.0)).text_color(hsla(p.text));
         body = body.child(div().child(match version {
             Some(v) => match running {
                 Some(r) => format!("Version {v} is available. You have {r}."),
@@ -134,7 +131,7 @@ impl Render for UpdateDialog {
             body = body.child(div().text_color(hsla(p.text_dim)).child(title));
         }
         // The notes: plain text, one block per line, in a box that scrolls.
-        let mut lines = div().flex().flex_col().px_2().py_1().text_size(px(12.0));
+        let mut lines = div().vbox().px_2().py_1().text_size(px(12.0));
         for line in notes.lines() {
             lines = lines.child(div().min_h(px(8.0)).child(line.to_string()));
         }

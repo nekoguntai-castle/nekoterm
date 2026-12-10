@@ -2,6 +2,7 @@
 //! [`ChmodDialog`] modal.
 
 use super::model::format_mode;
+use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::text_field::{FieldEvent, TextField};
@@ -293,14 +294,9 @@ impl Render for ChmodDialog {
             None => "Current mode: unknown".to_string(),
         };
 
-        let mut grid = div().flex().flex_col().gap(px(6.0));
+        let mut grid = div().vbox().gap(px(6.0));
         // Column headers.
-        let mut header = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(12.0))
-            .child(div().w(px(72.0)));
+        let mut header = div().hbox_center().gap(px(12.0)).child(div().w(px(72.0)));
         for perm in PermBit::ALL {
             header = header.child(
                 div()
@@ -313,7 +309,7 @@ impl Render for ChmodDialog {
         grid = grid.child(header);
 
         for (ri, role) in Role::ALL.into_iter().enumerate() {
-            let mut row = div().flex().flex_row().items_center().gap(px(12.0)).child(
+            let mut row = div().hbox_center().gap(px(12.0)).child(
                 div()
                     .w(px(72.0))
                     .text_size(px(13.0))
@@ -337,9 +333,7 @@ impl Render for ChmodDialog {
         }
 
         let mut octal_row = div()
-            .flex()
-            .flex_row()
-            .items_center()
+            .hbox_center()
             .gap(px(10.0))
             .pt(px(4.0))
             .child(
@@ -370,8 +364,7 @@ impl Render for ChmodDialog {
         }
 
         let mut body = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(10.0))
             .text_color(hsla(p.text))
             .child(

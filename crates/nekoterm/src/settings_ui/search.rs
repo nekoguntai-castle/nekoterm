@@ -19,6 +19,7 @@
 
 use super::{SettingsDialog, Write};
 use crate::app::{AppRequest, SettingsSection};
+use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{Palette, hsla};
 use crate::ui::scroll::ensure_visible;
 use crate::ui::toast::ToastLevel;
@@ -736,8 +737,7 @@ impl SettingsDialog {
                     .left(px(8.0))
                     .top_0()
                     .bottom_0()
-                    .flex()
-                    .items_center()
+                    .flex_items_center()
                     .child(
                         canvas(
                             |_, _, _| (),
@@ -777,8 +777,7 @@ impl SettingsDialog {
                     .right(px(8.0))
                     .top_0()
                     .bottom_0()
-                    .flex()
-                    .items_center()
+                    .flex_items_center()
                     .child(
                         div()
                             .px(px(5.0))
@@ -801,9 +800,7 @@ impl SettingsDialog {
     /// The search field, and the revert button while something has changed.
     pub(super) fn render_header(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let mut h = div()
-            .flex()
-            .flex_row()
-            .items_center()
+            .hbox_center()
             .gap(px(8.0))
             .h(px(32.0))
             .mb(px(8.0))
@@ -862,9 +859,7 @@ impl SettingsDialog {
             };
             let mut item = div()
                 .id(ElementId::Name(format!("result-{}", hit.key()).into()))
-                .flex()
-                .flex_row()
-                .items_center()
+                .hbox_center()
                 .gap(px(8.0))
                 .px(px(10.0))
                 .py(px(5.0))
@@ -876,8 +871,7 @@ impl SettingsDialog {
                 .on_click(cx.listener(move |this, _e, _w, cx| this.open_hit(hit, cx)))
                 .child(
                     div()
-                        .flex()
-                        .flex_col()
+                        .vbox()
                         .flex_1()
                         .min_w(px(0.0))
                         .child(div().text_size(px(13.0)).child(title))
@@ -970,8 +964,7 @@ impl SettingsDialog {
         // The default profile sets this key: say so, so an edit here does not look ignored.
         let content: AnyElement = match self.row_layer_note(key, cx) {
             Some(note) => div()
-                .flex()
-                .flex_col()
+                .vbox()
                 .child(content)
                 .child(profile_note(key, &note, p))
                 .into_any_element(),
@@ -980,8 +973,7 @@ impl SettingsDialog {
         let hl = self.highlight == Some(key);
         let mut row = div()
             .relative()
-            .flex()
-            .flex_row()
+            .hbox()
             .items_start()
             .debug_selector(|| format!("setting-row:{key}"))
             .rounded(px(4.0))
@@ -992,12 +984,7 @@ impl SettingsDialog {
                 gpui::transparent_black()
             });
         if stacked {
-            let mut col = div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w(px(0.0))
-                .child(content);
+            let mut col = div().vbox().flex_1().min_w(px(0.0)).child(content);
             if changed {
                 col = col.child(
                     div()

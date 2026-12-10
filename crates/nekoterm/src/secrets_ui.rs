@@ -8,6 +8,7 @@ use crate::app::{
     AppRequest, ConfirmSpec, DialogKind, Services, bg, describe_store_error,
     describe_store_error_for, services,
 };
+use crate::ui::flex::LayoutExt;
 use crate::ui::list::virtual_list;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, Palette, hsla};
@@ -304,8 +305,7 @@ fn strength_meter(s: Strength, p: &Palette) -> AnyElement {
         );
     }
     div()
-        .flex()
-        .flex_col()
+        .vbox()
         .gap(px(2.0))
         .child(
             div().flex().gap(px(8.0)).items_center().child(bars).child(
@@ -714,7 +714,7 @@ impl Render for UnlockDialog {
             UnlockPhase::Unlock => ("Unlock saved passwords", Some("Unlock")),
             _ => ("Saved passwords", None),
         };
-        let mut body = div().flex().flex_col().gap(px(8.0));
+        let mut body = div().vbox().gap(px(8.0));
         // "Unlock the vault to ..." is the wrong sentence for a dialog that creates the master password:
         // there, the explanation below the title says what the password is for.
         let creating = matches!(self.phase, UnlockPhase::Create);
@@ -1498,8 +1498,7 @@ impl SecretsManagerDialog {
                     .w_full()
                     .h(px(ROW_H))
                     .px(px(8.0))
-                    .flex()
-                    .items_center()
+                    .flex_items_center()
                     .gap(px(8.0))
                     .border_b_1()
                     .border_color(hsla(p.border))
@@ -1507,8 +1506,7 @@ impl SecretsManagerDialog {
                         div()
                             .flex_1()
                             .min_w(px(0.0))
-                            .flex()
-                            .flex_col()
+                            .vbox()
                             .child(div().truncate().child(row.title.clone()))
                             .children(row.unusable_note().map(|n| {
                                 div()
@@ -1613,8 +1611,7 @@ impl Render for SecretsManagerDialog {
             Some(_) => "Saved passwords use the encrypted vault: locked.".to_string(),
         };
         let mut body = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(8.0))
             .h(px(BODY_H))
             .child(div().text_color(hsla(p.text)).child(backend_text));
@@ -1663,7 +1660,7 @@ impl Render for SecretsManagerDialog {
 
         // The panel area (reveal, change password, revealed secret) sits under the list and takes its room from
         // the list (the body has a fixed height), so opening a panel moves nothing above it.
-        let mut slot = div().flex().flex_col().flex_none().gap(px(6.0));
+        let mut slot = div().vbox().flex_none().gap(px(6.0));
         match &self.mode {
             Mode::ChangePassword => {
                 let s = password_strength(self.new_pw.read(cx).text());
@@ -1708,8 +1705,7 @@ impl Render for SecretsManagerDialog {
                     .to_string();
                 let vault = info.is_some_and(|i| i.backend == BackendKind::Vault);
                 let mut panel = div()
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .gap(px(6.0))
                     .p(px(8.0))
                     .border_1()
@@ -1761,8 +1757,7 @@ impl Render for SecretsManagerDialog {
                 .map_or("", |x| x.title.as_str())
                 .to_string();
             let mut panel = div()
-                .flex()
-                .flex_col()
+                .vbox()
                 .gap(px(4.0))
                 .p(px(8.0))
                 .border_1()
@@ -1850,8 +1845,7 @@ impl Render for SecretsManagerDialog {
             Scan::Failed(e) => {
                 let mut b = list_box
                     .p(px(8.0))
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .gap(px(8.0))
                     .child(message(e.clone(), p.danger));
                 if self.keychain_silent {
@@ -1896,8 +1890,7 @@ impl Render for SecretsManagerDialog {
         if self.auto_silent {
             body = body.child(
                 div()
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .gap(px(6.0))
                     .py(px(6.0))
                     .child(message(

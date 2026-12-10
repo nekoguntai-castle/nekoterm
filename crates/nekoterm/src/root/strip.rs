@@ -9,6 +9,7 @@ use crate::transfer_strip::{
     local_strip_at,
 };
 use crate::transfer_strip_view::{StripData, StripLook, StripRow, TransferStrip};
+use crate::ui::flex::LayoutExt;
 
 /// The strips' key for a transfer: its ledger id, unique in the profile; a transfer kept out of
 /// the ledger (a private connection) has a number only unique in its own browser's queue or
@@ -201,8 +202,7 @@ impl Root {
                 div()
                     .flex_none()
                     .w_full()
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .child(s)
                     .children(local)
                     .into_any_element()
@@ -271,9 +271,7 @@ impl Root {
                 .bg(hsla(bg))
                 .text_color(hsla(crate::ui::palette::text_on(bg)))
                 .text_size(px(10.0))
-                .flex()
-                .items_center()
-                .justify_center()
+                .flex_center()
                 .child(text)
                 .into_any_element(),
         )

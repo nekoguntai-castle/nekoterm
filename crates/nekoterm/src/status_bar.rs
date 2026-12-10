@@ -7,6 +7,7 @@
 use crate::sync_auto::{SyncBadgeKind, SyncStatusBadge};
 use crate::ui::broadcast;
 use crate::ui::display::display_text;
+use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{Palette, hsla, text_on};
 use gpui::{
     ElementId, InteractiveElement, ParentElement, SharedString, Stateful,
@@ -113,13 +114,7 @@ where
     F: Fn(&mut gpui::Window, &mut gpui::App) + 'static,
     L: Fn(&mut gpui::Window, &mut gpui::App) + 'static,
 {
-    let mut left = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .flex_1()
-        .min_w_0();
+    let mut left = div().hbox_center().gap(px(6.0)).flex_1().min_w_0();
     if !model.protocol.is_empty() {
         left = left.child(
             div()
@@ -147,12 +142,7 @@ where
         );
     }
 
-    let mut right = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
-        .flex_none();
+    let mut right = div().hbox_center().gap(px(8.0)).flex_none();
     if let Some(rec) = model.logging {
         right = right.child(
             div()
@@ -268,9 +258,7 @@ where
         .w_full()
         .h(px(HEIGHT))
         .flex_none()
-        .flex()
-        .flex_row()
-        .items_center()
+        .hbox_center()
         .justify_between()
         .gap(px(8.0))
         .px(px(8.0))

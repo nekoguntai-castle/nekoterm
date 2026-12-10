@@ -14,6 +14,7 @@ use crate::connect::{
     plan_from_bookmark, start_test,
 };
 use crate::edit_merge::{Pick, merge_bookmark, secrets_bound_elsewhere};
+use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::scroll::scroll_container;
@@ -2163,7 +2164,7 @@ impl BookmarkEditor {
     }
 
     fn field(&self, id: &str) -> gpui::AnyElement {
-        let mut col = div().flex().flex_col().gap(px(2.0));
+        let mut col = div().vbox().gap(px(2.0));
         if let Some(f) = self.fields.get(id) {
             col = col.child(f.clone());
         }
@@ -2183,7 +2184,7 @@ impl BookmarkEditor {
     }
 
     fn with_msgs(&self, id: &str, el: impl IntoElement) -> gpui::AnyElement {
-        let mut col = div().flex().flex_col().gap(px(2.0)).child(el);
+        let mut col = div().vbox().gap(px(2.0)).child(el);
         for m in self.msgs(id) {
             col = col.child(m);
         }
@@ -2239,7 +2240,7 @@ impl BookmarkEditor {
         set: impl Fn(&mut FormModel, Vec<AuthEntry>) + Clone + 'static,
     ) -> gpui::AnyElement {
         let p = &self.palette;
-        let mut col = div().flex().flex_col().gap(px(2.0));
+        let mut col = div().vbox().gap(px(2.0));
         for (i, (a, on)) in entries.iter().enumerate() {
             let (a, on) = (*a, *on);
             let es = entries.to_vec();
@@ -2289,8 +2290,7 @@ impl BookmarkEditor {
             );
             col = col.child(
                 div()
-                    .flex()
-                    .items_center()
+                    .flex_items_center()
                     .gap(px(6.0))
                     .child(div().w(px(220.0)).child(cb))
                     .child(up)
@@ -2321,7 +2321,7 @@ impl BookmarkEditor {
             }
             Saved::Unknown => "",
         };
-        let mut col = div().flex().flex_col().gap(px(2.0)).child(field.clone());
+        let mut col = div().vbox().gap(px(2.0)).child(field.clone());
         if !status.is_empty() {
             col = col.child(message(status, p.text_dim));
         }
@@ -2379,9 +2379,7 @@ impl BookmarkEditor {
                 .on_key_down(crate::ui::widgets::radio_keys(i, picks.clone()));
             let el = if v.is_empty() {
                 // A fill of its own, so the ring goes outside (see `ring_refinement`).
-                base.flex()
-                    .items_center()
-                    .justify_center()
+                base.flex_center()
                     .bg(hsla(p.input_bg))
                     .text_size(px(12.0))
                     .text_color(hsla(p.text_dim))
@@ -2436,8 +2434,7 @@ impl BookmarkEditor {
         if let Some(c) = current.filter(|c| !all.iter().any(|l| l.id == *c)) {
             let _ = c;
             return div()
-                .flex()
-                .flex_col()
+                .vbox()
                 .gap(px(4.0))
                 .child(row)
                 .child(message(
@@ -2478,7 +2475,7 @@ impl BookmarkEditor {
                 cx.notify();
             }),
         );
-        let mut c = div().flex().flex_col().child(scroll_on_focus(header));
+        let mut c = div().vbox().child(scroll_on_focus(header));
         if open {
             c = c.child(inner);
         }
@@ -2488,7 +2485,7 @@ impl BookmarkEditor {
     fn identity(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = self.palette;
         let new = matches!(self.target, EditTarget::New { .. });
-        let mut c = div().flex().flex_col();
+        let mut c = div().vbox();
         c = c.child(self.row("Title", "title", None));
         c = c.child(form_row(
             "Type",
@@ -2580,14 +2577,10 @@ impl BookmarkEditor {
     /// bookmark and are rarely what a first connection needs, so they sit below the connection.
     fn details(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = self.palette;
-        let mut c = div().flex().flex_col();
+        let mut c = div().vbox();
         c = c.child(section_title("Details", &p));
         c = c.child(form_row("Group", None, self.group_select.clone(), &p));
-        let mut profile_col = div()
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .child(self.profile_select.clone());
+        let mut profile_col = div().vbox().gap(px(2.0)).child(self.profile_select.clone());
         if profile_missing(self.m.profile_id.as_deref(), &app::profiles(cx)) {
             profile_col = profile_col.child(message(PROFILE_NOT_FOUND, p.warn));
         }
@@ -2601,8 +2594,7 @@ impl BookmarkEditor {
             &p,
         ));
         let colour = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(4.0))
             .child(self.swatches(cx))
             .child(div().w(px(160.0)).child(self.field("color")));
@@ -2629,7 +2621,7 @@ impl BookmarkEditor {
     /// Host, port and user: what a connection needs first, right under the title and type.
     fn ssh_connection(&mut self) -> gpui::AnyElement {
         let p = self.palette;
-        let mut c = div().flex().flex_col();
+        let mut c = div().vbox();
         c = c.child(section_title("Connection", &p));
         c = c.child(self.row("Host", "host", None));
         if let Some(h) = &self.config_hint {
@@ -2654,8 +2646,8 @@ impl BookmarkEditor {
     fn ssh_section(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = self.palette;
         let m = self.m.clone();
-        let mut c = div().flex().flex_col();
-        let outer = std::mem::replace(&mut c, div().flex().flex_col());
+        let mut c = div().vbox();
+        let outer = std::mem::replace(&mut c, div().vbox());
         c = c.child(form_row(
             "Methods, in order",
             Some("Tried top to bottom.".into()),
@@ -2668,12 +2660,15 @@ impl BookmarkEditor {
         c = c.child(self.browse_row("Key file", "key_path", cx));
         if let Some(notice) = form::security_key_notice(self.key_inspect.info.as_ref(), m.use_agent)
         {
-            let mut notes = div().flex().flex_col().gap(px(4.0)).child(
+            let mut notes =
                 div()
-                    .flex()
-                    .items_center()
-                    .child(badge(notice.info, p.panel, p.accent_fg)),
-            );
+                    .vbox()
+                    .gap(px(4.0))
+                    .child(div().flex_items_center().child(badge(
+                        notice.info,
+                        p.panel,
+                        p.accent_fg,
+                    )));
             if let Some(warn) = notice.agent_warning {
                 notes = notes.child(message(warn, p.warn));
             }
@@ -2695,11 +2690,10 @@ impl BookmarkEditor {
         c = c.child(self.row("Agent socket", "agent_path", None));
         let inner = std::mem::replace(&mut c, outer);
         c = c.child(self.fold_section(Fold::Auth, inner, cx));
-        let outer = std::mem::replace(&mut c, div().flex().flex_col());
+        let outer = std::mem::replace(&mut c, div().vbox());
         if let Some(pr) = &self.status.problem {
             let mut warn = div()
-                .flex()
-                .items_center()
+                .flex_items_center()
                 .gap(px(8.0))
                 .child(message(pr.clone(), p.warn));
             if self.status.unlock {
@@ -2765,7 +2759,7 @@ impl BookmarkEditor {
         let inner = std::mem::replace(&mut c, outer);
         c = c.child(self.fold_section(Fold::Passwords, inner, cx));
         // Jump hosts
-        let outer = std::mem::replace(&mut c, div().flex().flex_col());
+        let outer = std::mem::replace(&mut c, div().vbox());
         c = c.child(self.jumps_ui(window, cx));
         let inner = std::mem::replace(&mut c, outer);
         c = c.child(self.fold_section(Fold::Jumps, inner, cx));
@@ -2936,7 +2930,7 @@ impl BookmarkEditor {
             Some("Typed into the shell after login, then Enter. Plain text, one line."),
         ));
         c = c.child(self.env_ui(cx));
-        let outer = std::mem::replace(&mut c, div().flex().flex_col());
+        let outer = std::mem::replace(&mut c, div().vbox());
         c = c.child(self.forwards_ui(cx));
         let inner = std::mem::replace(&mut c, outer);
         c = c.child(self.fold_section(Fold::Forwards, inner, cx));
@@ -2947,19 +2941,17 @@ impl BookmarkEditor {
         let p = self.palette;
         let jumps = self.m.jumps.clone();
         let n = jumps.len();
-        let mut col = div().flex().flex_col().gap(px(8.0));
+        let mut col = div().vbox().gap(px(8.0));
         for (i, h) in jumps.iter().enumerate() {
             let mut card = div()
-                .flex()
-                .flex_col()
+                .vbox()
                 .gap(px(4.0))
                 .p(px(8.0))
                 .rounded(px(6.0))
                 .border_1()
                 .border_color(hsla(p.border));
             let head = div()
-                .flex()
-                .items_center()
+                .flex_items_center()
                 .gap(px(6.0))
                 .child(badge(format!("Hop {}", i + 1), p.accent, p.accent_text))
                 .child(
@@ -3105,7 +3097,7 @@ impl BookmarkEditor {
 
     fn env_ui(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = self.palette;
-        let mut col = div().flex().flex_col().gap(px(4.0));
+        let mut col = div().vbox().gap(px(4.0));
         for i in 0..self.m.env.len() {
             col = col.child(
                 div()
@@ -3154,7 +3146,7 @@ impl BookmarkEditor {
     fn forwards_ui(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = self.palette;
         let fwds = self.m.forwards.clone();
-        let mut col = div().flex().flex_col().gap(px(8.0));
+        let mut col = div().vbox().gap(px(8.0));
         for (i, f) in fwds.iter().enumerate() {
             let kind = |label: &'static str, k: FwdKind, cx: &mut Context<Self>| {
                 segment(
@@ -3172,8 +3164,7 @@ impl BookmarkEditor {
                 )
             };
             let mut card = div()
-                .flex()
-                .flex_col()
+                .vbox()
                 .gap(px(4.0))
                 .p(px(8.0))
                 .rounded(px(6.0))
@@ -3181,8 +3172,7 @@ impl BookmarkEditor {
                 .border_color(hsla(p.border));
             card = card.child(
                 div()
-                    .flex()
-                    .items_center()
+                    .flex_items_center()
                     .gap(px(6.0))
                     .child(segmented_fit(
                         eid(format!("fwd-kind-{i}")),
@@ -3256,7 +3246,7 @@ impl BookmarkEditor {
     fn remote_desktop_section(&mut self, is_rdp: bool, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = self.palette;
         let m = self.m.clone();
-        let mut c = div().flex().flex_col();
+        let mut c = div().vbox();
         c = c.child(section_title(
             if is_rdp {
                 "RDP Connection"
@@ -3278,8 +3268,7 @@ impl BookmarkEditor {
         }
         if let Some(pr) = &self.status.problem {
             let mut warn = div()
-                .flex()
-                .items_center()
+                .flex_items_center()
                 .gap(px(8.0))
                 .child(message(pr.clone(), p.warn));
             if self.status.unlock {
@@ -3360,8 +3349,7 @@ impl BookmarkEditor {
         ));
         if is_rdp {
             let res = div()
-                .flex()
-                .items_center()
+                .flex_items_center()
                 .gap(px(6.0))
                 .child(div().w(px(90.0)).child(self.field("rdp_width")))
                 .child(div().text_color(hsla(p.text_dim)).child("x"))
@@ -3403,8 +3391,7 @@ impl BookmarkEditor {
                 "Security",
                 None,
                 div()
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .gap(px(4.0))
                     .child(segmented(
                         "rdp-security-mode",
@@ -3481,7 +3468,7 @@ impl BookmarkEditor {
 
     fn local_section(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = self.palette;
-        let mut c = div().flex().flex_col();
+        let mut c = div().vbox();
         c = c.child(section_title("Shell", &p));
         c = c.child(self.row("Shell", "shell", None));
         c = c.child(self.row(
@@ -3505,7 +3492,7 @@ impl BookmarkEditor {
 
     fn overrides(&self) -> gpui::AnyElement {
         let p = self.palette;
-        let mut c = div().flex().flex_col();
+        let mut c = div().vbox();
         c = c.child(section_title("Appearance for this bookmark", &p));
         c = c.child(form_row("Theme", None, self.theme_select.clone(), &p));
         c = c.child(self.row("Font family", "font_family", None));
@@ -3524,7 +3511,7 @@ impl BookmarkEditor {
             Kind::Other(k) => k.clone(),
             _ => String::new(),
         };
-        let mut c = div().flex().flex_col().gap(px(6.0)).child(message(
+        let mut c = div().vbox().gap(px(6.0)).child(message(
             format!("This session type ({kind}) is not supported by this version."),
             p.warn,
         ));
@@ -3576,8 +3563,7 @@ impl BookmarkEditor {
     fn test_panel(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let p = self.palette;
         let mut col = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(2.0))
             .p(px(8.0))
             .rounded(px(6.0))
@@ -3671,7 +3657,7 @@ impl Render for BookmarkEditor {
         let height = (f32::from(window.viewport_size().height) * 0.92 - 150.0).max(240.0);
         let other = matches!(self.m.kind, Kind::Other(_));
         self.row_focus.begin(&self.scroll, cx);
-        let mut content = div().flex().flex_col().pr(px(10.0));
+        let mut content = div().vbox().pr(px(10.0));
         match &self.load_state {
             LoadState::Loading => {
                 content = content.child(div().text_color(hsla(p.text_dim)).child("Loading..."));
@@ -3712,11 +3698,10 @@ impl Render for BookmarkEditor {
             content = content.child(t);
         }
         self.row_focus.finish();
-        let mut status = div().flex().flex_col().gap(px(4.0)).pt(px(8.0));
+        let mut status = div().vbox().gap(px(4.0)).pt(px(8.0));
         if let Some(e) = &self.save_error {
             let mut r = div()
-                .flex()
-                .items_center()
+                .flex_items_center()
                 .gap(px(8.0))
                 .child(message(e.clone(), p.danger).flex_shrink().min_w(px(0.0)));
             if matches!(self.save_retry, SaveRetry::AfterUnlock { .. }) {
@@ -3747,8 +3732,7 @@ impl Render for BookmarkEditor {
             ));
         }
         let body = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .child(
                 scroll_container("editor-scroll", &self.scroll, &p)
                     .h(px(height))

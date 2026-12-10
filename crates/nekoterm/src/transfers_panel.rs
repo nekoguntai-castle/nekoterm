@@ -23,6 +23,7 @@ use crate::transfers_view::{
     history_counts, history_list, is_orphan, more_text, panel_detail_line, progress_fraction,
     small_btn, status_color,
 };
+use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{self, Palette, hsla, text_on};
 use crate::ui::tooltip::chrome_tooltip;
 
@@ -220,23 +221,17 @@ impl TransfersPanel {
             let d = self.data.read(cx);
             (d.summary, d.has_clearable(), history_counts(&d.merged))
         };
-        let mut second = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_size(px(11.0))
-                    .text_color(hsla(p.text_dim))
-                    .child(summary.panel_text()),
-            );
+        let mut second = div().hbox_center().justify_between().gap(px(6.0)).child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(11.0))
+                .text_color(hsla(p.text_dim))
+                .child(summary.panel_text()),
+        );
         if can_clear {
             second = second.child(small_btn(
                 ("tp-clear", 0),
@@ -250,8 +245,7 @@ impl TransfersPanel {
         }
         let mut head = div()
             .flex_none()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(4.0))
             .px(px(8.0))
             .py(px(6.0))
@@ -266,12 +260,7 @@ impl TransfersPanel {
             .child(second);
         let chips = counts.chips(self.view.get().filter);
         if !chips.is_empty() {
-            let mut row = div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(4.0));
+            let mut row = div().hbox().flex_wrap().items_center().gap(px(4.0));
             for f in chips {
                 let selected = self.view.get().filter == f;
                 let (bg, fg) = if selected {
@@ -316,12 +305,7 @@ impl TransfersPanel {
         } else {
             status_color(row.status, p)
         };
-        let mut actions = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(3.0))
-            .flex_none();
+        let mut actions = div().hbox_center().gap(px(3.0)).flex_none();
         let offered = self.data.read(cx).actions_of(row);
         for action in offered {
             let row = row.clone();
@@ -337,9 +321,7 @@ impl TransfersPanel {
             ));
         }
         let first = div()
-            .flex()
-            .flex_row()
-            .items_center()
+            .hbox_center()
             .gap(px(4.0))
             .w_full()
             .child(
@@ -361,7 +343,7 @@ impl TransfersPanel {
                     .child(row.name.clone()),
             )
             .child(actions);
-        let mut col = div().flex().flex_col().gap(px(2.0)).w_full().child(first);
+        let mut col = div().vbox().gap(px(2.0)).w_full().child(first);
         if matches!(
             row.status,
             TransferStatus::Active | TransferStatus::Paused | TransferStatus::Interrupted
@@ -431,8 +413,7 @@ impl Render for TransfersPanel {
             .flex_1()
             .min_h(px(0.0))
             .overflow_y_scroll()
-            .flex()
-            .flex_col();
+            .vbox();
         if rows.is_empty() {
             list = list.child(
                 div()
@@ -479,8 +460,7 @@ impl Render for TransfersPanel {
             )
             .on_key_down(cx.listener(Self::on_key_down))
             .size_full()
-            .flex()
-            .flex_col()
+            .vbox()
             .bg(hsla(p.panel))
             .child(self.header(&p, cx))
             .child(list);

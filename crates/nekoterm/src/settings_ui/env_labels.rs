@@ -7,6 +7,7 @@
 use super::SettingsDialog;
 use crate::app::{AppRequest, ConfirmSpec, DialogKind, with_store};
 use crate::tab_mark;
+use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{Palette, hsla};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::{ButtonKind, button, checkbox, section_title};
@@ -606,8 +607,7 @@ impl SettingsDialog {
                 .child(t.to_string())
         };
         let mut col = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(6.0))
             .child(section_title("Environment labels", p))
             .child(dim(
@@ -618,9 +618,7 @@ impl SettingsDialog {
             let m = tab_mark::visible(l.color, p);
             col = col.child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .hbox_center()
                     .gap(px(8.0))
                     .child(div().w(px(3.0)).h(px(18.0)).bg(hsla(m)))
                     .child(div().w(px(110.0)).child(l.name.clone()))
@@ -680,9 +678,7 @@ impl SettingsDialog {
             });
             col = col.child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .hbox_center()
                     .gap(px(8.0))
                     .child(div().w(px(3.0)).h(px(18.0)).bg(hsla(swatch)))
                     .child(div().w(px(150.0)).child(name))

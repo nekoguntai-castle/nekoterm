@@ -8,6 +8,7 @@
 
 use crate::app::{AppRequest, bg};
 use crate::ui::display::display_text;
+use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
@@ -195,8 +196,7 @@ impl ContainersDialog {
         let mut info = div()
             .flex_1()
             .min_w_0()
-            .flex()
-            .flex_col()
+            .vbox()
             .child(div().truncate().child(name))
             .child(
                 div()
@@ -205,7 +205,7 @@ impl ContainersDialog {
                     .text_color(hsla(p.text_dim))
                     .child(detail),
             );
-        let mut controls = div().flex().flex_row().flex_wrap().gap(px(6.0));
+        let mut controls = div().hbox().flex_wrap().gap(px(6.0));
         match what {
             RowAttach::One(target) => {
                 controls = controls.child(button(
@@ -246,9 +246,7 @@ impl ContainersDialog {
         }
         div()
             .id(id)
-            .flex()
-            .flex_row()
-            .items_center()
+            .hbox_center()
             .gap(px(8.0))
             .px(px(8.0))
             .py(px(6.0))
@@ -269,8 +267,7 @@ impl Render for ContainersDialog {
         let query = self.filter.read(cx).text().to_string();
 
         let mut list = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(8.0))
             .pr(px(crate::ui::list::SCROLLBAR_GUTTER));
 
@@ -369,8 +366,7 @@ impl Render for ContainersDialog {
         }
 
         let body = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .flex_1()
             .min_h_0()
             .gap(px(8.0))
