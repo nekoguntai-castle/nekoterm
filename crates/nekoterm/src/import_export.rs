@@ -2764,3 +2764,20 @@ mod tests {
         });
     }
 }
+
+#[cfg(test)]
+mod file_size_tests {
+    use super::read_file_bytes;
+
+    #[test]
+    fn a_native_export_over_the_size_cap_is_refused_before_it_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.json");
+        let f = std::fs::File::create(&path).unwrap();
+        // 65 MiB: far beyond any real export, far below the old 256 MiB cap.
+        f.set_len(65 * 1024 * 1024).unwrap();
+        drop(f);
+        let err = read_file_bytes(&path).err().map(|e| e.text);
+        assert!(err.is_some(), "a 65 MiB export must be refused");
+    }
+}
