@@ -1552,12 +1552,12 @@ fn a_tmux_window_tab_is_never_duplicated_or_saved_as_a_layout(cx: &mut TestAppCo
             .collect();
         assert!(texts.iter().any(|t| t.contains("duplicated")), "{texts:?}");
         assert!(texts.iter().any(|t| t.contains("layout")), "{texts:?}");
-        // The capture of a tmux pane is a notice, never the gateway's bookmark or a shell.
+        // The capture of a tmux pane is named as one, never the gateway's bookmark or a shell.
         let pane = r.ws.tabs[idx].active;
         let ps = r.ws.pane(pane).expect("pane");
         assert!(matches!(
             r.pane_capture_source(pane, ps, cx),
-            crate::layouts_ui::CaptureSource::Notice
+            crate::layouts_ui::CaptureSource::Tmux
         ));
     });
 }
