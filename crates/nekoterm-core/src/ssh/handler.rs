@@ -600,6 +600,7 @@ impl client::Handler for ClientHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ssh::prompter::{KbdIntRequest, PassphraseRequest, PasswordRequest, Secret};
 
     const AUTO_KEY: &str =
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJdD7y3aLq454yWBdwLWbieU1ebz9/cu7/QEXn9OIeZJ";
@@ -645,6 +646,144 @@ mod tests {
             .expect("runtime");
         assert!(rt.block_on(h.verify(key)).expect("accepted"));
         h.seen_known.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Records every host-key question; answers with `answer`.
+    struct HostKeyAsker {
+        answer: bool,
+        unknown_asked: Mutex<Vec<UnknownHost>>,
+    }
+
+    impl Prompter for HostKeyAsker {
+        fn password(&self, _: PasswordRequest) -> futures_util::future::BoxFuture<'_, Option<Secret>> {
+            Box::pin(async { None })
+        }
+        fn key_passphrase(
+            &self,
+            _: PassphraseRequest,
+        ) -> futures_util::future::BoxFuture<'_, Option<Secret>> {
+            Box::pin(async { None })
+        }
+        fn keyboard_interactive(
+            &self,
+            _: KbdIntRequest,
+        ) -> futures_util::future::BoxFuture<'_, Option<Vec<Secret>>> {
+            Box::pin(async { None })
+        }
+        fn confirm_unknown_host(&self, info: UnknownHost) -> futures_util::future::BoxFuture<'_, bool> {
+            self.unknown_asked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(info);
+            let a = self.answer;
+            Box::pin(async move { a })
+        }
+        fn confirm_changed_host_key(
+            &self,
+            _: ChangedHostKey,
+        ) -> futures_util::future::BoxFuture<'_, bool> {
+            Box::pin(async { false })
+        }
+    }
+
+    fn other_type_key() -> russh::keys::ssh_key::PublicKey {
+        use russh::keys::ssh_key::{Algorithm, EcdsaCurve, PrivateKey};
+        PrivateKey::random(
+            &mut rand::rng(),
+            Algorithm::Ecdsa {
+                curve: EcdsaCurve::NistP256,
+            },
+        )
+        .expect("ecdsa key")
+        .public_key()
+        .clone()
+    }
+
+    /// A host that already has an ed25519 key recorded offers an ECDSA key: that is a possible
+    /// downgrade, so accept-new and no ask (showing the recorded types) instead of adding it.
+    #[test]
+    fn a_new_key_type_for_a_host_with_another_recorded_type_is_asked_not_added() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        let recorded = russh::keys::ssh_key::PublicKey::from_openssh(AUTO_KEY).expect("key");
+        let offered = other_type_key();
+        for policy in [StrictHostKeyChecking::AcceptNew, StrictHostKeyChecking::No] {
+            let dir = tempfile::tempdir().expect("tmp");
+            let path = dir.path().join("known_hosts");
+            known_hosts::append(&path, "h.example", 22, &recorded, false).expect("append");
+            let asker = Arc::new(HostKeyAsker {
+                answer: false,
+                unknown_asked: Mutex::new(Vec::new()),
+            });
+            let mut h = handler_for(path.clone(), policy, Arc::new(AutoAddedKeys::default()));
+            h.prompter = asker.clone();
+            let r = rt.block_on(h.verify(&offered));
+            assert!(
+                matches!(r, Err(SshError::HostKeyRejected { .. })),
+                "{policy:?}: declined, so refused: {r:?}"
+            );
+            let asked = asker
+                .unknown_asked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(asked.len(), 1, "{policy:?}: the user is asked");
+            assert_eq!(asked[0].other_known_types.len(), 1);
+            assert!(asked[0].other_known_types[0].starts_with("ssh-ed25519 "));
+            drop(asked);
+            let text = std::fs::read_to_string(&path).expect("read");
+            assert_eq!(text.lines().count(), 1, "{policy:?}: nothing was added");
+        }
+    }
+
+    #[test]
+    fn a_new_key_type_is_added_when_the_user_says_yes_and_a_first_key_still_is_not_asked() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        let recorded = russh::keys::ssh_key::PublicKey::from_openssh(AUTO_KEY).expect("key");
+        let offered = other_type_key();
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("known_hosts");
+        known_hosts::append(&path, "h.example", 22, &recorded, false).expect("append");
+        let asker = Arc::new(HostKeyAsker {
+            answer: true,
+            unknown_asked: Mutex::new(Vec::new()),
+        });
+        let mut h = handler_for(
+            path.clone(),
+            StrictHostKeyChecking::AcceptNew,
+            Arc::new(AutoAddedKeys::default()),
+        );
+        h.prompter = asker.clone();
+        assert!(rt.block_on(h.verify(&offered)).expect("accepted"));
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read").lines().count(),
+            2
+        );
+
+        // A host with no recorded key at all is still added without a question.
+        let fresh = dir.path().join("fresh_known_hosts");
+        let asker2 = Arc::new(HostKeyAsker {
+            answer: false,
+            unknown_asked: Mutex::new(Vec::new()),
+        });
+        let mut h2 = handler_for(
+            fresh,
+            StrictHostKeyChecking::AcceptNew,
+            Arc::new(AutoAddedKeys::default()),
+        );
+        h2.prompter = asker2.clone();
+        assert!(rt.block_on(h2.verify(&offered)).expect("accepted"));
+        assert!(
+            asker2
+                .unknown_asked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        );
     }
 
     #[test]
