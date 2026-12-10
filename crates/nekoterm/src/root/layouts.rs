@@ -51,9 +51,24 @@ impl Root {
     }
 
     /// Capture a live pane as a layout template source (`CaptureSource`).
-    fn pane_capture_source(&self, id: PaneId, ps: &PaneState, cx: &gpui::App) -> CaptureSource {
+    pub(super) fn pane_capture_source(
+        &self,
+        id: PaneId,
+        ps: &PaneState,
+        cx: &gpui::App,
+    ) -> CaptureSource {
         if ps.private {
             return CaptureSource::Private;
+        }
+        // A tmux window's pane is virtual: it would be captured as the gateway's bookmark or a
+        // plain local shell, which is not the window.
+        if super::tab_menu::tmux_window_copy_refusal(
+            self.is_tmux_pane(id),
+            super::tab_menu::TabCopy::SaveLayout,
+        )
+        .is_some()
+        {
+            return CaptureSource::Notice;
         }
         let saved_label = self.saved_label(id, ps);
         match &ps.view {
@@ -160,6 +175,10 @@ impl Root {
         let Some(tab) = self.ws.tabs.get(idx) else {
             return;
         };
+        if let Some(why) = self.tab_copy_refusal(tab.id, super::tab_menu::TabCopy::SaveLayout) {
+            self.toast(ToastLevel::Info, why.into(), cx);
+            return;
+        }
         let Some(layout) = tab_capture_layout(tab) else {
             self.toast(
                 ToastLevel::Info,
