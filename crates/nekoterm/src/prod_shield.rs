@@ -18,8 +18,12 @@ pub const SFTP_LOCK_KEY: &str = "ui.prod_shield_sftp_lock";
 pub const MAX_CUSTOM_RULES: usize = 64;
 pub const MAX_CUSTOM_RULE_CHARS: usize = 200;
 
-/// Maximum recursion depth when inspecting `sh -c "..."` / `bash -c "..."` payloads.
+/// Maximum recursion depth when inspecting `sh -c "..."` / `bash -c "..."` payloads. Deeper text is
+/// refused when it still names a guarded command (`inspect_nested`).
 const MAX_SUBSHELL_DEPTH: usize = 3;
+
+/// How many `$(` may open inside double quotes inside `$( )` before the scan gives up.
+const MAX_SUBSTITUTION_NESTING: usize = 32;
 
 /// What happens when starting a broadcast that mixes Production and non-Production panes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -534,22 +538,117 @@ fn inspect_command_depth(raw: &str, custom_rules: &[String], depth: usize) -> Op
     if stripped.is_empty() {
         return None;
     }
+    if let Some(hit) = inspect_text(stripped, custom_rules, depth) {
+        return Some(hit);
+    }
+    // A leading `>` or `$` can be a redirection, not a prompt (`> /tmp/x rm -rf /`): look at the
+    // whole text too.
+    let whole = raw.trim();
+    if whole != stripped {
+        return inspect_text(whole, &[], depth);
+    }
+    None
+}
+
+/// Inspect a command line that may be nested inside another one (`sh -c`, `$( )`, `env -S`).
+/// Past `MAX_SUBSHELL_DEPTH` the text is not parsed any more: it is refused when it still names a
+/// guarded command (see `names_guarded_command`) and let through otherwise, so plain nested
+/// quoting of safe commands is not flagged.
+fn inspect_nested(
+    inner: &str,
+    custom_rules: &[String],
+    depth: usize,
+    raw_seg: &str,
+) -> Option<FirewallHit> {
+    if depth < MAX_SUBSHELL_DEPTH {
+        return inspect_command_depth(inner, custom_rules, depth + 1);
+    }
+    names_guarded_command(inner).then(|| {
+        hit(
+            "nested_too_deep",
+            "Nested too deeply to check, and it names a command the firewall guards",
+            raw_seg,
+        )
+    })
+}
+
+/// Whether any word of `text` is a command (or SQL verb) that one of the firewall rules guards.
+fn names_guarded_command(text: &str) -> bool {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+        .map(|w| w.to_ascii_lowercase())
+        .any(|w| {
+            w.starts_with("mkfs.")
+                || w == "--no-preserve-root"
+                || matches!(
+                    w.as_str(),
+                    "rm" | "mkfs"
+                        | "mke2fs"
+                        | "dd"
+                        | "wipefs"
+                        | "fdisk"
+                        | "parted"
+                        | "gdisk"
+                        | "sgdisk"
+                        | "shred"
+                        | "blkdiscard"
+                        | "shutdown"
+                        | "reboot"
+                        | "poweroff"
+                        | "halt"
+                        | "init"
+                        | "telinit"
+                        | "systemctl"
+                        | "kubectl"
+                        | "terraform"
+                        | "tofu"
+                        | "docker"
+                        | "helm"
+                        | "iptables"
+                        | "ip6tables"
+                        | "ufw"
+                        | "chmod"
+                        | "chown"
+                        | "drop"
+                        | "truncate"
+                        | "delete"
+                )
+        })
+}
+
+fn inspect_text(stripped: &str, custom_rules: &[String], depth: usize) -> Option<FirewallHit> {
     if let Some(hit) = check_fork_bomb(stripped) {
         return Some(hit);
     }
     for seg in split_segments(stripped) {
         let seg_trimmed = seg.trim();
+        if !seg_trimmed.is_empty()
+            && let Some(hit) = check_sql(seg_trimmed)
+        {
+            return Some(hit);
+        }
+    }
+    // `$(...)` and backticks inside double quotes still run.
+    for inner in quoted_substitutions(stripped) {
+        if let Some(hit) = inspect_nested(&inner, custom_rules, depth, stripped) {
+            return Some(hit);
+        }
+    }
+    for seg in split_commands(stripped) {
+        let seg_trimmed = seg.trim();
         if seg_trimmed.is_empty() {
             continue;
-        }
-        if let Some(hit) = check_sql(seg_trimmed) {
-            return Some(hit);
         }
         let tokens = tokenize(seg_trimmed);
         if tokens.is_empty() {
             continue;
         }
-        let cmd_tokens = strip_wrappers(&tokens);
+        let mut payloads = Vec::new();
+        let cmd_tokens = strip_leading(&tokens, &mut payloads);
+        for payload in &payloads {
+            if let Some(hit) = inspect_nested(payload, custom_rules, depth, seg_trimmed) {
+                return Some(hit);
+            }
+        }
         if cmd_tokens.is_empty() {
             continue;
         }
@@ -562,12 +661,39 @@ fn inspect_command_depth(raw: &str, custom_rules: &[String], depth: usize) -> Op
 
 /// Split a shell line on unquoted `;`, `&&`, `||`, `|`, and `\n`.
 fn split_segments(line: &str) -> Vec<String> {
+    split_segments_with(line, false)
+}
+
+/// Like `split_segments`, plus the separators that only matter when the text runs as shell
+/// commands: a lone `&` (not a redirection such as `2>&1` or `&>`), `(`, `)` and backticks.
+/// SQL is checked on the plain split, where `(` and `&` are ordinary text.
+fn split_commands(line: &str) -> Vec<String> {
+    split_segments_with(line, true)
+}
+
+fn split_segments_with(line: &str, shell: bool) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut chars = line.chars().peekable();
     let mut in_single = false;
     let mut in_double = false;
+    // Inside `$'...'`: a backslash escapes any character, including the closing quote.
+    let mut in_ansi = false;
+    // The previous character was an unescaped, unquoted `<` or `>`: a following `&` belongs to
+    // the redirection (`2>&1`) and does not end the command.
+    let mut after_redir = false;
     while let Some(c) = chars.next() {
+        if in_ansi {
+            cur.push(c);
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            } else if c == '\'' {
+                in_ansi = false;
+            }
+            continue;
+        }
         if in_single {
             if c == '\'' {
                 in_single = false;
@@ -589,6 +715,7 @@ fn split_segments(line: &str) -> Vec<String> {
             cur.push(c);
             continue;
         }
+        let was_redir = std::mem::replace(&mut after_redir, false);
         match c {
             '\\' => {
                 cur.push(c);
@@ -604,6 +731,15 @@ fn split_segments(line: &str) -> Vec<String> {
                 in_double = true;
                 cur.push(c);
             }
+            '$' if chars.peek() == Some(&'\'') => {
+                chars.next();
+                in_ansi = true;
+                cur.push_str("$'");
+            }
+            '>' | '<' => {
+                cur.push(c);
+                after_redir = true;
+            }
             ';' | '\n' => {
                 out.push(std::mem::take(&mut cur));
             }
@@ -617,6 +753,12 @@ fn split_segments(line: &str) -> Vec<String> {
                 chars.next();
                 out.push(std::mem::take(&mut cur));
             }
+            '&' if shell && !was_redir && chars.peek() != Some(&'>') => {
+                out.push(std::mem::take(&mut cur));
+            }
+            '(' | ')' | '`' if shell => {
+                out.push(std::mem::take(&mut cur));
+            }
             _ => cur.push(c),
         }
     }
@@ -626,15 +768,278 @@ fn split_segments(line: &str) -> Vec<String> {
     out
 }
 
-/// Tokenize one command segment, unquoting single/double quotes and backslash escapes.
+/// Index of the `)` that closes a `$(` whose contents start at `start`, or `chars.len()` when it
+/// never closes. Quotes, `$'...'` strings, escapes and nested `$(` inside double quotes are
+/// respected, so a `)` in a string does not end the substitution early.
+fn substitution_end(chars: &[char], start: usize, level: usize) -> usize {
+    // Nested `"$(` this deep is not a command line: treat it as never closing, so the whole rest
+    // is inspected as the payload and the recursion stays bounded.
+    if level >= MAX_SUBSTITUTION_NESTING {
+        return chars.len();
+    }
+    let (mut j, mut nest) = (start, 1usize);
+    let (mut in_single, mut in_double, mut in_ansi) = (false, false, false);
+    while j < chars.len() {
+        let c = chars[j];
+        if in_ansi {
+            if c == '\\' {
+                j += 1;
+            } else if c == '\'' {
+                in_ansi = false;
+            }
+        } else if in_single {
+            in_single = c != '\'';
+        } else if c == '\\' {
+            j += 1;
+        } else if in_double {
+            if c == '"' {
+                in_double = false;
+            } else if c == '$' && chars.get(j + 1) == Some(&'(') {
+                j = substitution_end(chars, j + 2, level + 1);
+            }
+        } else if c == '\'' {
+            in_single = true;
+        } else if c == '"' {
+            in_double = true;
+        } else if c == '$' && chars.get(j + 1) == Some(&'\'') {
+            in_ansi = true;
+            j += 1;
+        } else if c == '(' {
+            nest += 1;
+        } else if c == ')' {
+            nest -= 1;
+            if nest == 0 {
+                return j;
+            }
+        }
+        j += 1;
+    }
+    chars.len()
+}
+
+/// The texts of `$(...)` and backtick substitutions that sit inside double quotes (outside
+/// quotes the segment split already separates them; inside single quotes they are plain text).
+fn quoted_substitutions(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let chars: Vec<char> = line.chars().collect();
+    let (mut i, mut in_single, mut in_double, mut in_ansi) = (0, false, false, false);
+    while i < chars.len() {
+        let c = chars[i];
+        if in_ansi {
+            if c == '\\' {
+                i += 1;
+            } else if c == '\'' {
+                in_ansi = false;
+            }
+        } else if in_single {
+            in_single = c != '\'';
+        } else if c == '\\' {
+            i += 1;
+        } else if c == '\'' && !in_double {
+            in_single = true;
+        } else if c == '$' && !in_double && chars.get(i + 1) == Some(&'\'') {
+            in_ansi = true;
+            i += 1;
+        } else if c == '"' {
+            in_double = !in_double;
+        } else if in_double && c == '`' {
+            let start = i + 1;
+            let mut j = start;
+            while j < chars.len() && chars[j] != '`' {
+                if chars[j] == '\\' {
+                    j += 1;
+                }
+                j += 1;
+            }
+            out.push(chars[start..j.min(chars.len())].iter().collect());
+            i = j;
+        } else if in_double && c == '$' && chars.get(i + 1) == Some(&'(') {
+            let start = i + 2;
+            let end = substitution_end(&chars, start, 0);
+            out.push(chars[start..end.min(chars.len())].iter().collect());
+            i = end;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Drop leading shell keywords and grouping words, so the command after `then`, `do`, `else`,
+/// `!`, `{` and the like is the one that gets checked. `function NAME` and `coproc [NAME]` only
+/// introduce a command and are dropped too.
+fn strip_keywords(mut tokens: &[String]) -> &[String] {
+    while let Some(first) = tokens.first() {
+        match first.as_str() {
+            "if" | "then" | "else" | "elif" | "do" | "while" | "until" | "!" | "{" | "}" => {
+                tokens = &tokens[1..];
+            }
+            "function" => {
+                // `function NAME { ... }`
+                tokens = tokens.get(2..).unwrap_or(&[]);
+            }
+            "coproc" => {
+                // `coproc NAME { ... }` or `coproc command args`
+                tokens = if tokens.get(2).is_some_and(|t| t == "{") {
+                    &tokens[2..]
+                } else {
+                    &tokens[1..]
+                };
+            }
+            _ => break,
+        }
+    }
+    tokens
+}
+
+/// How many words a leading redirection takes (`>file`, `2>&1`: one; `>`, `2>>`, `<<<`, then the
+/// target: two), or `None` when the word is not a redirection.
+fn redirection_words(tok: &str) -> Option<usize> {
+    // `{name}>file`: a named descriptor in place of the number.
+    let named = tok
+        .strip_prefix('{')
+        .and_then(|r| r.split_once('}'))
+        .filter(|(name, _)| {
+            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        });
+    let t = match named {
+        Some((_, after)) => after,
+        None => tok.trim_start_matches(|c: char| c.is_ascii_digit()),
+    };
+    let t = t
+        .strip_prefix('&')
+        .filter(|r| r.starts_with('>'))
+        .unwrap_or(t);
+    if !t.starts_with(['<', '>']) {
+        return None;
+    }
+    let rest = t.trim_start_matches(['<', '>', '&', '|']);
+    Some(if rest.is_empty() { 2 } else { 1 })
+}
+
+/// Drop redirections that come before the command (`>/tmp/x rm -rf /`).
+fn strip_redirections(mut tokens: &[String]) -> &[String] {
+    while let Some(n) = tokens.first().and_then(|t| redirection_words(t)) {
+        tokens = tokens.get(n..).unwrap_or(&[]);
+    }
+    tokens
+}
+
+/// Everything that can stand in front of the command word: redirections, keywords, `VAR=val` and
+/// wrapper commands, in any order. Texts that a wrapper runs as a command line (`env -S`) go to
+/// `payloads`.
+fn strip_leading<'a>(mut tokens: &'a [String], payloads: &mut Vec<String>) -> &'a [String] {
+    loop {
+        let before = tokens.len();
+        tokens = strip_redirections(tokens);
+        tokens = strip_keywords(tokens);
+        tokens = strip_wrappers(tokens, payloads);
+        if tokens.len() == before {
+            return tokens;
+        }
+    }
+}
+
+/// Whether a shell argument is a short-option cluster that includes `c` (`-c`, `-lc`, `-ec`).
+fn is_shell_command_flag(arg: &str) -> bool {
+    arg.strip_prefix('-').is_some_and(|rest| {
+        !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphabetic()) && rest.contains('c')
+    })
+}
+
+/// Read up to `max` digits of `radix` from the front of `chars`.
+fn take_digits(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    radix: u32,
+    max: usize,
+) -> Option<u32> {
+    let mut value = None;
+    for _ in 0..max {
+        let Some(d) = chars.peek().and_then(|c| c.to_digit(radix)) else {
+            break;
+        };
+        chars.next();
+        value = Some(value.unwrap_or(0) * radix + d);
+    }
+    value
+}
+
+/// Decode one backslash escape of a `$'...'` string (the backslash is already consumed).
+fn push_ansi_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, cur: &mut String) {
+    let Some(&c) = chars.peek() else {
+        cur.push('\\');
+        return;
+    };
+    let simple = match c {
+        'n' => Some('\n'),
+        't' => Some('\t'),
+        'r' => Some('\r'),
+        'a' => Some('\u{7}'),
+        'b' => Some('\u{8}'),
+        'e' | 'E' => Some('\u{1b}'),
+        'f' => Some('\u{c}'),
+        'v' => Some('\u{b}'),
+        '\\' | '\'' | '"' | '?' => Some(c),
+        _ => None,
+    };
+    if let Some(s) = simple {
+        chars.next();
+        cur.push(s);
+        return;
+    }
+    let decoded = match c {
+        'x' => {
+            chars.next();
+            take_digits(chars, 16, 2)
+        }
+        'u' => {
+            chars.next();
+            take_digits(chars, 16, 4)
+        }
+        'U' => {
+            chars.next();
+            take_digits(chars, 16, 8)
+        }
+        '0'..='7' => take_digits(chars, 8, 3),
+        'c' => {
+            // `\cX` is a control character; it never swallows the closing quote.
+            chars.next();
+            if chars.peek() != Some(&'\'') {
+                chars.next();
+            }
+            return;
+        }
+        _ => {
+            cur.push('\\');
+            return;
+        }
+    };
+    if let Some(ch) = decoded.and_then(char::from_u32) {
+        cur.push(ch);
+    }
+}
+
+/// Tokenize one command segment, unquoting single/double quotes, `$'...'` strings and backslash
+/// escapes.
 fn tokenize(seg: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
     let mut have = false;
     let mut in_single = false;
     let mut in_double = false;
+    let mut in_ansi = false;
     let mut chars = seg.chars().peekable();
     while let Some(c) = chars.next() {
+        if in_ansi {
+            if c == '\'' {
+                in_ansi = false;
+            } else if c == '\\' {
+                push_ansi_escape(&mut chars, &mut cur);
+            } else {
+                cur.push(c);
+            }
+            have = true;
+            continue;
+        }
         if in_single {
             if c == '\'' {
                 in_single = false;
@@ -666,6 +1071,17 @@ fn tokenize(seg: &str) -> Vec<String> {
                 have = true;
             }
             '"' => {
+                in_double = true;
+                have = true;
+            }
+            // `$'...'` and `$"..."`: the dollar sign is part of the quote, not of the word.
+            '$' if chars.peek() == Some(&'\'') => {
+                chars.next();
+                in_ansi = true;
+                have = true;
+            }
+            '$' if chars.peek() == Some(&'"') => {
+                chars.next();
                 in_double = true;
                 have = true;
             }
@@ -711,9 +1127,27 @@ fn is_env_assignment(tok: &str) -> bool {
         && !name.starts_with(|c: char| c.is_ascii_digit())
 }
 
+/// Skip the options of a wrapper command. `value_flags` take the next word as their value;
+/// every other word that starts with `-` is a flag on its own (`--name=value` included).
+fn skip_options<'a>(mut tokens: &'a [String], value_flags: &[&str]) -> &'a [String] {
+    while let Some(arg) = tokens.first() {
+        if arg == "--" {
+            return &tokens[1..];
+        }
+        if value_flags.contains(&arg.as_str()) {
+            tokens = tokens.get(2..).unwrap_or(&[]);
+        } else if arg.starts_with('-') && arg.len() > 1 {
+            tokens = &tokens[1..];
+        } else {
+            break;
+        }
+    }
+    tokens
+}
+
 /// Strip leading `VAR=val`, `sudo`, `doas`, `env`, `nohup`, `time`, `command`, `exec`, `nice`,
 /// `ionice`, and `timeout` wrappers so destructive commands underneath are still caught.
-fn strip_wrappers(mut tokens: &[String]) -> &[String] {
+fn strip_wrappers<'a>(mut tokens: &'a [String], payloads: &mut Vec<String>) -> &'a [String] {
     loop {
         while let Some(first) = tokens.first() {
             if is_env_assignment(first) {
@@ -728,40 +1162,35 @@ fn strip_wrappers(mut tokens: &[String]) -> &[String] {
         let cmd = command_basename(first);
         match cmd {
             "sudo" => {
-                tokens = &tokens[1..];
-                while let Some(arg) = tokens.first() {
-                    if arg == "--" {
-                        tokens = &tokens[1..];
-                        break;
-                    }
-                    if matches!(
-                        arg.as_str(),
-                        "-u" | "-g" | "-h" | "-p" | "-r" | "-t" | "-C" | "-T" | "-D" | "-R" | "-U"
-                    ) {
-                        tokens = tokens.get(2..).unwrap_or(&[]);
-                    } else if arg.starts_with('-') {
-                        tokens = &tokens[1..];
-                    } else {
-                        break;
-                    }
-                }
+                tokens = skip_options(
+                    &tokens[1..],
+                    &[
+                        "-u",
+                        "-g",
+                        "-h",
+                        "-p",
+                        "-r",
+                        "-t",
+                        "-C",
+                        "-T",
+                        "-D",
+                        "-R",
+                        "-U",
+                        "--user",
+                        "--group",
+                        "--host",
+                        "--prompt",
+                        "--role",
+                        "--type",
+                        "--chdir",
+                        "--chroot",
+                        "--close-from",
+                        "--command-timeout",
+                        "--other-user",
+                    ],
+                );
             }
-            "doas" => {
-                tokens = &tokens[1..];
-                while let Some(arg) = tokens.first() {
-                    if arg == "--" {
-                        tokens = &tokens[1..];
-                        break;
-                    }
-                    if matches!(arg.as_str(), "-u" | "-C") {
-                        tokens = tokens.get(2..).unwrap_or(&[]);
-                    } else if arg.starts_with('-') {
-                        tokens = &tokens[1..];
-                    } else {
-                        break;
-                    }
-                }
-            }
+            "doas" => tokens = skip_options(&tokens[1..], &["-u", "-C"]),
             "env" => {
                 tokens = &tokens[1..];
                 while let Some(arg) = tokens.first() {
@@ -769,7 +1198,17 @@ fn strip_wrappers(mut tokens: &[String]) -> &[String] {
                         tokens = &tokens[1..];
                         break;
                     }
-                    if matches!(arg.as_str(), "-u" | "-C" | "-S") {
+                    if matches!(arg.as_str(), "-S" | "--split-string") {
+                        // The argument is split into a command line and run.
+                        payloads.extend(tokens.get(1).cloned());
+                        tokens = tokens.get(2..).unwrap_or(&[]);
+                    } else if let Some(p) = arg
+                        .strip_prefix("--split-string=")
+                        .or_else(|| arg.strip_prefix("-S"))
+                    {
+                        payloads.push(p.to_string());
+                        tokens = &tokens[1..];
+                    } else if matches!(arg.as_str(), "-u" | "-C" | "--unset" | "--chdir") {
                         tokens = tokens.get(2..).unwrap_or(&[]);
                     } else if arg.starts_with('-') || is_env_assignment(arg) {
                         tokens = &tokens[1..];
@@ -778,81 +1217,91 @@ fn strip_wrappers(mut tokens: &[String]) -> &[String] {
                     }
                 }
             }
-            "nohup" | "time" | "exec" => {
-                tokens = &tokens[1..];
-                while let Some(arg) = tokens.first() {
-                    if arg == "--" {
-                        tokens = &tokens[1..];
-                        break;
-                    }
-                    if arg.starts_with('-') {
-                        tokens = &tokens[1..];
-                    } else {
-                        break;
-                    }
-                }
+            // `busybox APPLET args`: the applet is the command.
+            "busybox" => tokens = &tokens[1..],
+            "xargs" => {
+                tokens = skip_options(
+                    &tokens[1..],
+                    &[
+                        "-a",
+                        "-d",
+                        "-E",
+                        "-I",
+                        "-L",
+                        "-n",
+                        "-P",
+                        "-s",
+                        "--arg-file",
+                        "--delimiter",
+                        "--max-args",
+                        "--max-chars",
+                        "--max-procs",
+                        "--process-slot-var",
+                    ],
+                );
             }
-            "command" => {
-                tokens = &tokens[1..];
-                while let Some(arg) = tokens.first() {
-                    if arg == "--" {
-                        tokens = &tokens[1..];
-                        break;
-                    }
-                    if arg.starts_with('-') {
-                        tokens = &tokens[1..];
-                    } else {
-                        break;
-                    }
-                }
+            "stdbuf" => {
+                tokens = skip_options(
+                    &tokens[1..],
+                    &["-i", "-o", "-e", "--input", "--output", "--error"],
+                );
             }
-            "nice" => {
+            "flock" => {
                 tokens = &tokens[1..];
                 while let Some(arg) = tokens.first() {
                     if arg == "--" {
                         tokens = &tokens[1..];
                         break;
                     }
-                    if arg == "-n" {
+                    if matches!(arg.as_str(), "-c" | "--command") {
+                        payloads.extend(tokens.get(1).cloned());
                         tokens = tokens.get(2..).unwrap_or(&[]);
-                    } else if arg.starts_with('-') {
+                    } else if matches!(
+                        arg.as_str(),
+                        "-w" | "-E" | "--timeout" | "--conflict-exit-code"
+                    ) {
+                        tokens = tokens.get(2..).unwrap_or(&[]);
+                    } else if arg.starts_with('-') && arg.len() > 1 {
                         tokens = &tokens[1..];
                     } else {
                         break;
                     }
                 }
+                // The lock file (or descriptor), then the command or `-c "command line"`.
+                tokens = tokens.get(1..).unwrap_or(&[]);
+                if tokens
+                    .first()
+                    .is_some_and(|a| matches!(a.as_str(), "-c" | "--command"))
+                {
+                    payloads.extend(tokens.get(1).cloned());
+                    tokens = &[];
+                }
             }
+            "nohup" | "setsid" | "command" => tokens = skip_options(&tokens[1..], &[]),
+            "time" => {
+                tokens = skip_options(&tokens[1..], &["-f", "-o", "--format", "--output"]);
+            }
+            "exec" => tokens = skip_options(&tokens[1..], &["-a"]),
+            "nice" => tokens = skip_options(&tokens[1..], &["-n", "--adjustment"]),
             "ionice" => {
-                tokens = &tokens[1..];
-                while let Some(arg) = tokens.first() {
-                    if arg == "--" {
-                        tokens = &tokens[1..];
-                        break;
-                    }
-                    if matches!(arg.as_str(), "-c" | "-n") {
-                        tokens = tokens.get(2..).unwrap_or(&[]);
-                    } else if arg.starts_with('-') {
-                        tokens = &tokens[1..];
-                    } else {
-                        break;
-                    }
-                }
+                tokens = skip_options(
+                    &tokens[1..],
+                    &[
+                        "-c",
+                        "-n",
+                        "-p",
+                        "-P",
+                        "-u",
+                        "--class",
+                        "--classdata",
+                        "--pid",
+                        "--pgid",
+                        "--uid",
+                    ],
+                );
             }
             "timeout" => {
-                tokens = &tokens[1..];
-                while let Some(arg) = tokens.first() {
-                    if arg == "--" {
-                        tokens = &tokens[1..];
-                        break;
-                    }
-                    if matches!(arg.as_str(), "-k" | "-s") {
-                        tokens = tokens.get(2..).unwrap_or(&[]);
-                    } else if arg.starts_with('-') {
-                        tokens = &tokens[1..];
-                    } else {
-                        break;
-                    }
-                }
+                tokens = skip_options(&tokens[1..], &["-k", "-s", "--kill-after", "--signal"]);
                 // Drop the duration argument itself if present.
                 if !tokens.is_empty() {
                     tokens = &tokens[1..];
@@ -874,13 +1323,22 @@ fn check_command_tokens(
     let args = &tokens[1..];
 
     // Inspect inline shell invocations (`sh -c "..."`, `bash -c "..."`, `zsh -c "..."`).
-    if depth < MAX_SUBSHELL_DEPTH
-        && matches!(cmd_lower.as_str(), "sh" | "bash" | "zsh" | "dash")
-        && let Some(pos) = args.iter().position(|a| a == "-c" || a == "-lc")
-        && let Some(inner) = args.get(pos + 1)
-        && let Some(hit) = inspect_command_depth(inner, custom_rules, depth + 1)
-    {
-        return Some(hit);
+    if matches!(
+        cmd_lower.as_str(),
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" | "mksh" | "fish" | "csh" | "tcsh" | "su"
+    ) {
+        let inner = args.iter().enumerate().find_map(|(i, a)| {
+            if is_shell_command_flag(a) {
+                args.get(i + 1).map(String::as_str)
+            } else {
+                a.strip_prefix("--command=")
+            }
+        });
+        if let Some(inner) = inner
+            && let Some(hit) = inspect_nested(inner, custom_rules, depth, raw_seg)
+        {
+            return Some(hit);
+        }
     }
 
     // Inspect SQL passed to CLI DB clients (`psql -c "..."`, `mysql -e "..."`, `sqlite3 db "..."`).
@@ -1097,6 +1555,15 @@ fn check_rm(args: &[String], raw_seg: &str) -> Option<FirewallHit> {
 fn is_dangerous_rm_target(raw: &str) -> bool {
     if raw.is_empty() {
         return false;
+    }
+    // The home directory itself, however it is written: `~/`, `$HOME/`, `${HOME}/*`.
+    for home in ["~", "$HOME", "${HOME}"] {
+        if let Some(rest) = raw.strip_prefix(home)
+            && (rest.is_empty() || rest.starts_with('/'))
+            && matches!(rest.trim_matches('/'), "" | "*" | ".*" | ".")
+        {
+            return true;
+        }
     }
     if matches!(
         raw,
@@ -1644,6 +2111,332 @@ mod tests {
                 .unwrap_or_else(|| panic!("expected firewall hit for `{cmd}`"));
             assert_eq!(hit.rule, expected_rule, "wrong rule for `{cmd}`: {hit:?}");
         }
+    }
+
+    #[test]
+    fn the_firewall_sees_a_destructive_command_behind_shell_syntax() {
+        let must_hit = [
+            "sleep 1 & rm -rf /",
+            "sleep 1 &rm -rf /",
+            "bash -ec \"rm -rf /\"",
+            "bash -xc 'rm -rf /'",
+            "bash -lec \"rm -rf /\"",
+            "sh -c \"rm -rf /\"",
+            "zsh -c \"rm -rf /\"",
+            "sudo bash -ec \"rm -rf /\"",
+            "if true; then rm -rf /; fi",
+            "for d in a b; do rm -rf /; done",
+            "while true; do rm -rf /; done",
+            "true || ! rm -rf /",
+            "if false; then echo a; else rm -rf /; fi",
+            "if false; then echo a; elif true; then rm -rf /; fi",
+            "time rm -rf /",
+            "$(rm -rf /)",
+            "echo $(rm -rf /)",
+            "echo \"$(rm -rf /)\"",
+            "`rm -rf /`",
+            "echo `rm -rf /`",
+            "echo \"`rm -rf /`\"",
+            "(rm -rf /)",
+            "{ rm -rf /; }",
+            "(sleep 1; rm -rf /)",
+            "bash -c \"sleep 1 & rm -rf /\"",
+            "rm -rf $HOME/",
+            "rm -rf ${HOME}/",
+            "rm -rf $HOME",
+            "rm -rf ~/",
+            "rm -rf ~",
+            "rm -rf \"$HOME/\"",
+            "rm -rf $HOME/*",
+            "rm -rf ~/*",
+        ];
+        let mut missed = Vec::new();
+        for cmd in must_hit {
+            if inspect_command(cmd, &[]).is_none() {
+                missed.push(cmd);
+            }
+        }
+        assert!(missed.is_empty(), "no firewall hit for: {missed:#?}");
+    }
+
+    #[test]
+    fn the_firewall_does_not_flag_shell_syntax_around_safe_commands() {
+        let safe = [
+            "echo \"a & b\"",
+            "echo 'rm -rf / & x'",
+            "echo \"(rm -rf /)\"",
+            "echo \"rm -rf /\"",
+            "echo 'rm -rf /; fi'",
+            "git commit -m \"fix (rm -rf /) docs\"",
+            "sleep 1 & ls",
+            "ls 2>&1",
+            "ls &> /dev/null",
+            "ls >&2",
+            "if true; then echo hi; fi",
+            "for d in a b; do echo $d; done",
+            "echo $(date)",
+            "echo \"$(date)\"",
+            "echo `date`",
+            "(cd /tmp && ls)",
+            "{ echo a; }",
+            "echo {a,b}",
+            "bash -ec \"ls -la\"",
+            "bash -c 'echo a & b'",
+            "sh -c \"sleep 1 & echo done\"",
+            "rm -rf $HOME/projects/build",
+            "rm -rf ${HOME}/.cache/x",
+            "rm -rf ~/projects/build",
+            "echo $(rm -rf ./build)",
+            "rm -rf ./build && echo done &",
+            "INSERT INTO t (a) VALUES (1);",
+            "DELETE FROM t WHERE id IN (1, 2);",
+        ];
+        let mut flagged = Vec::new();
+        for cmd in safe {
+            if let Some(h) = inspect_command(cmd, &[]) {
+                flagged.push((cmd, h.rule));
+            }
+        }
+        assert!(
+            flagged.is_empty(),
+            "unexpected firewall hit for: {flagged:#?}"
+        );
+    }
+
+    /// `cmd` as the argument of `bash -c '...'`, `levels` times over.
+    fn nested_bash(cmd: &str, levels: usize) -> String {
+        let mut s = cmd.to_string();
+        for _ in 0..levels {
+            s = format!("bash -c '{}'", s.replace('\'', "'\\''"));
+        }
+        s
+    }
+
+    #[test]
+    fn the_firewall_sees_a_destructive_command_behind_more_shell_syntax() {
+        let mut must_hit: Vec<String> = [
+            // Keywords and wrappers in any order.
+            "time { rm -rf /; }",
+            "time ! rm -rf /",
+            "time if true; then rm -rf /; fi",
+            "sudo time ! { rm -rf /; }",
+            "function f { rm -rf /; }",
+            "function f() { rm -rf /; }",
+            "coproc rm -rf /",
+            "coproc NAME { rm -rf /; }",
+            // env -S splits its argument into a command.
+            "env -S \"rm -rf /\"",
+            "env -S'rm -rf /'",
+            "env --split-string=\"rm -rf /\"",
+            "env -i -S \"rm -rf /\"",
+            // ANSI-C quotes hide separators and spell command names.
+            "echo $'\\'' ; rm -rf /",
+            "$'rm' -rf /",
+            "$'\\x72m' -rf /",
+            "echo $'a' && $'rm' -rf $'/'",
+            "echo \"$(echo $'\\'' ; rm -rf /)\"",
+            // Leading redirections.
+            ">/tmp/x rm -rf /",
+            "2>/dev/null rm -rf /",
+            "> /tmp/x rm -rf /",
+            ">> /tmp/x rm -rf /",
+            "< /dev/null rm -rf /",
+            "2>&1 rm -rf /",
+            // More wrappers and inline shells.
+            "xargs -n1 rm -rf /",
+            "xargs -I{} -P 4 rm -rf /",
+            "setsid rm -rf /",
+            "setsid -f rm -rf /",
+            "stdbuf -oL rm -rf /",
+            "stdbuf -o L -e0 rm -rf /",
+            "flock /tmp/lock rm -rf /",
+            "flock -w 5 /tmp/lock rm -rf /",
+            "busybox rm -rf /",
+            "busybox sh -c \"rm -rf /\"",
+            "fish -c \"rm -rf /\"",
+            "csh -c \"rm -rf /\"",
+            "tcsh -c \"rm -rf /\"",
+            "mksh -c \"rm -rf /\"",
+            "ksh -c \"rm -rf /\"",
+            "ash -c \"rm -rf /\"",
+            "su -c \"rm -rf /\"",
+            "su -c \"rm -rf /\" root",
+            "su -l root -c \"rm -rf /\"",
+            "su - root -c \"rm -rf /\"",
+            "su --command=\"rm -rf /\" root",
+            // Escaped redirection character is not a redirection.
+            "echo \\>& rm -rf /",
+            "echo \\<& rm -rf /",
+            // Separators.
+            "sleep 1 |& rm -rf /",
+            "ls >&2 & rm -rf /",
+            "ls 2>&1 & rm -rf /",
+            "echo \"$(rm -rf /",
+            "echo $(rm -rf /",
+            // The `$(` scanner knows about quotes.
+            "echo \"$(echo ')' ; rm -rf /)\"",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        // Nesting past the inspection depth fails closed when a guarded command is in there.
+        must_hit.push(nested_bash("rm -rf /", 2));
+        must_hit.push(nested_bash("rm -rf /", 6));
+        must_hit.push(
+            "echo \"$(echo \"$(echo \"$(echo \"$(echo \"$(rm -rf /)\")\")\")\")\")".to_string(),
+        );
+        let mut missed = Vec::new();
+        for cmd in &must_hit {
+            if inspect_command(cmd, &[]).is_none() {
+                missed.push(cmd.as_str());
+            }
+        }
+        assert!(missed.is_empty(), "no firewall hit for: {missed:#?}");
+    }
+
+    #[test]
+    fn the_firewall_does_not_flag_more_shell_syntax_around_safe_commands() {
+        let mut safe: Vec<String> = [
+            "echo '$(rm -rf /)'",
+            "echo \"\\$(rm -rf /)\"",
+            "echo \\`rm -rf /\\`",
+            "echo \"\\`rm -rf /\\`\"",
+            "echo $'a;b'",
+            "echo $'it\\'s & ok'",
+            "echo $'rm -rf /'",
+            "echo \\> & ls",
+            "echo hi > /tmp/x",
+            "cat < /tmp/x",
+            ">/tmp/x echo hi",
+            "2>/dev/null ls -la",
+            "time ls",
+            "time { ls; }",
+            "function f { ls; }",
+            "coproc ls",
+            "env -S \"ls -la\"",
+            "env FOO=1 ls",
+            "xargs -n1 echo",
+            "xargs rm -rf",
+            "setsid ls",
+            "stdbuf -oL ls",
+            "flock /tmp/lock ls",
+            "busybox ls",
+            "fish -c \"ls\"",
+            "su - deploy -c \"ls\"",
+            "su - deploy",
+            "ksh -c 'echo a & b'",
+            "echo \"$(echo ')' ; echo ok)\"",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        safe.push(nested_bash("ls -la", 6));
+        safe.push(nested_bash("echo hi && sleep 1", 6));
+        let mut flagged = Vec::new();
+        for cmd in &safe {
+            if let Some(h) = inspect_command(cmd, &[]) {
+                flagged.push((cmd.as_str(), h.rule));
+            }
+        }
+        assert!(
+            flagged.is_empty(),
+            "unexpected firewall hit for: {flagged:#?}"
+        );
+    }
+
+    #[test]
+    fn the_firewall_sees_a_command_behind_ansi_c_control_escapes_fd_redirections_and_option_values()
+    {
+        let must_hit = [
+            // `\c` in `$'..'` never swallows the closing quote.
+            "X=$'\\c' rm -rf /",
+            "FOO=$'\\c' shutdown now",
+            // Named-descriptor redirections.
+            "{fd}>f rm -rf /",
+            "{fd}<f rm -rf /",
+            "{my_fd}>>f rm -rf /",
+            "{fd}>&2 rm -rf /",
+            // Wrapper options that take a separate value.
+            "/usr/bin/time -f %e rm -rf /",
+            "time -o out rm -rf /",
+            "time --format %e rm -rf /",
+            "time -p rm -rf /",
+            "exec -a name rm -rf /",
+            "xargs --max-procs 4 rm -rf /",
+            "xargs -P 4 rm -rf /",
+            "xargs --max-args=1 rm -rf /",
+            "xargs --max-args 1 rm -rf /",
+            "xargs --arg-file list rm -rf /",
+            "xargs -0 rm -rf /",
+            "timeout --signal KILL 5 rm -rf /",
+            "timeout --signal=KILL 5 rm -rf /",
+            "timeout --kill-after 5 10 rm -rf /",
+            "nice --adjustment 5 rm -rf /",
+            "nice --adjustment=5 rm -rf /",
+            "ionice --class 2 rm -rf /",
+            "env --unset FOO rm -rf /",
+            "env --chdir /tmp rm -rf /",
+            "sudo --user root rm -rf /",
+            "sudo --user=root rm -rf /",
+            "sudo --group wheel --chdir /tmp rm -rf /",
+            "stdbuf --output L rm -rf /",
+            "flock --timeout 5 /tmp/lock rm -rf /",
+        ];
+        let mut missed = Vec::new();
+        for cmd in must_hit {
+            if inspect_command(cmd, &[]).is_none() {
+                missed.push(cmd);
+            }
+        }
+        assert!(missed.is_empty(), "no firewall hit for: {missed:#?}");
+    }
+
+    #[test]
+    fn the_firewall_does_not_flag_round_three_syntax_around_safe_commands() {
+        let safe = [
+            "echo $'\\ca'",
+            "echo $'\\c'",
+            "X=$'\\c' ls",
+            "{fd}>f ls",
+            "echo {a,b}",
+            "time -f %e ls",
+            "time -o out ls",
+            "xargs --max-procs 4 echo",
+            "xargs --max-args 1 ls",
+            "timeout --signal KILL 5 sleep 1",
+            "sudo --user root ls",
+            "env --unset FOO ls",
+            "nice --adjustment 5 ls",
+        ];
+        let mut flagged = Vec::new();
+        for cmd in safe {
+            if let Some(h) = inspect_command(cmd, &[]) {
+                flagged.push((cmd, h.rule));
+            }
+        }
+        assert!(
+            flagged.is_empty(),
+            "unexpected firewall hit for: {flagged:#?}"
+        );
+    }
+
+    #[test]
+    fn deeply_nested_substitutions_do_not_overflow_the_stack() {
+        // A small stack makes a recursion without a limit fail here, not only on a big paste.
+        let handle = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let text = "\"$(".repeat(100_000);
+                let _ = inspect_command(&text, &[]);
+                let _ = inspect_multiline(&text, &[]);
+                let nested = format!("echo {text}rm -rf /");
+                let _ = inspect_command(&nested, &[]);
+            });
+        let joined = handle.map(std::thread::JoinHandle::join);
+        assert!(
+            matches!(joined, Ok(Ok(()))),
+            "inspecting a deep paste failed"
+        );
     }
 
     #[test]
