@@ -118,6 +118,34 @@ fn dock_drop_target(
 }
 
 /// Tab IDs to close for "Close other tabs", keeping `keep_tab_id`.
+/// What a close question says about `tmux` attached tmux gateways among what closes: closing one
+/// detaches tmux, and its session keeps running on the server (the toast after the close says
+/// the same). It must not be counted among the sessions closing ends.
+pub(super) fn tmux_close_sentence(tmux: usize) -> Option<String> {
+    match tmux {
+        0 => None,
+        1 => Some("tmux is detached; its session keeps running on the server.".into()),
+        n => Some(format!(
+            "tmux is detached in {n} tabs; their sessions keep running on the server."
+        )),
+    }
+}
+
+/// The message of the question before closing `tabs` tabs: `live` sessions closing ends, and
+/// `tmux` attached tmux gateways closing only detaches ([`tmux_close_sentence`]).
+pub(super) fn close_tabs_message(tabs: usize, live: usize, tmux: usize) -> String {
+    let noun = if tabs == 1 { "tab" } else { "tabs" };
+    let mut message = match live {
+        0 => format!("Closing {tabs} {noun}."),
+        1 => format!("Closing {tabs} {noun}; 1 session is still running. Closing ends it."),
+        n => format!("Closing {tabs} {noun}; {n} sessions are still running. Closing ends them."),
+    };
+    if let Some(s) = tmux_close_sentence(tmux) {
+        message = format!("{message} {s}");
+    }
+    message
+}
+
 pub(super) fn other_tab_ids(tab_ids: &[u64], keep_tab_id: u64) -> Vec<u64> {
     tab_ids
         .iter()
@@ -1433,6 +1461,7 @@ impl Root {
         let mut existing = 0usize;
         let mut all_panes = Vec::new();
         let mut live = Vec::new();
+        let mut tmux = 0usize;
         for &tid in &tab_ids {
             if tid == keep_tab_id {
                 continue;
@@ -1442,8 +1471,10 @@ impl Root {
             };
             existing += 1;
             all_panes.extend(self.ws.tabs[idx].all_panes());
-            for (_, p) in self.ws.panes_of(idx) {
-                if p.view.needs_close_question(cx) {
+            for (pid, p) in self.ws.panes_of(idx) {
+                if self.tmux_detaches_on_close(pid) {
+                    tmux += 1;
+                } else if p.view.needs_close_question(cx) {
                     live.push(p.title.clone());
                 }
             }
@@ -1452,19 +1483,11 @@ impl Root {
             return;
         }
         let transfers = self.transfers_note(&all_panes, cx);
-        if (self.settings.confirm_on_close && !live.is_empty()) || transfers.is_some() {
+        if (self.settings.confirm_on_close && (!live.is_empty() || tmux > 0)) || transfers.is_some()
+        {
             let this = cx.entity();
             let noun = if existing == 1 { "tab" } else { "tabs" };
-            let mut message = if live.is_empty() {
-                format!("Closing {existing} {noun}.")
-            } else if live.len() == 1 {
-                format!("Closing {existing} {noun}; 1 session is still running. Closing ends it.")
-            } else {
-                format!(
-                    "Closing {existing} {noun}; {} sessions are still running. Closing ends them.",
-                    live.len()
-                )
-            };
+            let mut message = close_tabs_message(existing, live.len(), tmux);
             if let Some(note) = &transfers {
                 message = format!("{message} {note}");
             }
@@ -1581,6 +1604,25 @@ pub(super) fn can_batch_close(current_tab_ids: &[u64], keep_tab_id: u64, targets
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_an_attached_tmux_gateway_is_said_to_detach_not_end() {
+        // rc.4 on-screen run: "Close tabs to the right" over a session entry said "Closing ends
+        // it", but closing the gateway only detaches tmux; the session kept running.
+        let gateway_only = close_tabs_message(1, 0, 1);
+        assert!(!gateway_only.contains("ends"), "{gateway_only}");
+        assert!(
+            gateway_only.contains("keeps running on the server"),
+            "{gateway_only}"
+        );
+        let mixed = close_tabs_message(2, 1, 1);
+        assert!(mixed.contains("1 session is still running"), "{mixed}");
+        assert!(mixed.contains("keeps running on the server"), "{mixed}");
+        assert_eq!(
+            close_tabs_message(2, 2, 0),
+            "Closing 2 tabs; 2 sessions are still running. Closing ends them."
+        );
+    }
 
     #[test]
     fn a_move_with_nowhere_to_go_is_disabled() {

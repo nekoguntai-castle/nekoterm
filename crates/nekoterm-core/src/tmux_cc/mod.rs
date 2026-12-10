@@ -549,6 +549,13 @@ impl TmuxClient {
         self.queue_command(&cmd)
     }
 
+    /// Enqueues a `display-message` query for `pane`'s cursor and height
+    /// ([`codec::encode_pane_cursor`]).
+    pub fn pane_cursor(&mut self, pane: TmuxPaneId) -> Result<CommandId, TmuxError> {
+        let cmd = codec::encode_pane_cursor(pane);
+        self.queue_command(&cmd)
+    }
+
     /// Enqueues `new-window`.
     pub fn new_window(&mut self) -> Result<CommandId, TmuxError> {
         let cmd = codec::encode_new_window();
