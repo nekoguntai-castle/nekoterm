@@ -442,14 +442,14 @@ impl PortForwardsDialog {
             .child(origin.label());
         if origin == forwards_ui::ForwardOrigin::SessionOnly && self.save.is_some() {
             let to_save = spec.clone();
-            origin_line = origin_line.child(button(
-                ("fwd-save", id),
-                "Save to bookmark",
-                ButtonKind::Secondary,
-                !self.disconnected,
-                p,
-                cx.listener(move |this, _e, _w, cx| this.save_forward(to_save.clone(), cx)),
-            ));
+            origin_line =
+                origin_line.child(
+                    Btn::secondary(("fwd-save", id), "Save to bookmark", p)
+                        .enabled(!self.disconnected)
+                        .on(cx.listener(move |this, _e, _w, cx| {
+                            this.save_forward(to_save.clone(), cx)
+                        })),
+                );
         }
         row = row.child(origin_line);
         if let Some(err) = &s.last_error {

@@ -3667,7 +3667,12 @@ mod tests {
             .find("impl Render for RemoteDesktopView")
             .expect("render impl");
         // The whole impl: it holds `render` and nothing else, up to its closing brace.
-        let end = src[at..].find("\n}\n").map_or(src.len(), |e| at + e);
+        // Either line ending: a Windows checkout has CRLF.
+        let close = |pat: &str| src[at..].find(pat).map(|e| at + e);
+        let end = match (close("\n}\n"), close("\n}\r\n")) {
+            (Some(a), Some(b)) => a.min(b),
+            (a, b) => a.or(b).unwrap_or(src.len()),
+        };
         let body = &src[at..end];
         assert!(body.len() > 1500, "the scan covers the whole render fn");
         // The one use is the canvas prepaint, which defers it out of the frame on a size change.
