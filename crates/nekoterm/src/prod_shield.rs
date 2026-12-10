@@ -1852,6 +1852,145 @@ mod tests {
         );
     }
 
+    /// `cmd` as the argument of `bash -c '...'`, `levels` times over.
+    fn nested_bash(cmd: &str, levels: usize) -> String {
+        let mut s = cmd.to_string();
+        for _ in 0..levels {
+            s = format!("bash -c '{}'", s.replace('\'', "'\\''"));
+        }
+        s
+    }
+
+    #[test]
+    fn the_firewall_sees_a_destructive_command_behind_more_shell_syntax() {
+        let mut must_hit: Vec<String> = [
+            // Keywords and wrappers in any order.
+            "time { rm -rf /; }",
+            "time ! rm -rf /",
+            "time if true; then rm -rf /; fi",
+            "sudo time ! { rm -rf /; }",
+            "function f { rm -rf /; }",
+            "function f() { rm -rf /; }",
+            "coproc rm -rf /",
+            "coproc NAME { rm -rf /; }",
+            // env -S splits its argument into a command.
+            "env -S \"rm -rf /\"",
+            "env -S'rm -rf /'",
+            "env --split-string=\"rm -rf /\"",
+            "env -i -S \"rm -rf /\"",
+            // ANSI-C quotes hide separators and spell command names.
+            "echo $'\\'' ; rm -rf /",
+            "$'rm' -rf /",
+            "$'\\x72m' -rf /",
+            "echo $'a' && $'rm' -rf $'/'",
+            "echo \"$(echo $'\\'' ; rm -rf /)\"",
+            // Leading redirections.
+            ">/tmp/x rm -rf /",
+            "2>/dev/null rm -rf /",
+            "> /tmp/x rm -rf /",
+            ">> /tmp/x rm -rf /",
+            "< /dev/null rm -rf /",
+            "2>&1 rm -rf /",
+            // More wrappers and inline shells.
+            "xargs -n1 rm -rf /",
+            "xargs -I{} -P 4 rm -rf /",
+            "setsid rm -rf /",
+            "setsid -f rm -rf /",
+            "stdbuf -oL rm -rf /",
+            "stdbuf -o L -e0 rm -rf /",
+            "flock /tmp/lock rm -rf /",
+            "flock -w 5 /tmp/lock rm -rf /",
+            "busybox rm -rf /",
+            "busybox sh -c \"rm -rf /\"",
+            "fish -c \"rm -rf /\"",
+            "csh -c \"rm -rf /\"",
+            "tcsh -c \"rm -rf /\"",
+            "mksh -c \"rm -rf /\"",
+            "ksh -c \"rm -rf /\"",
+            "ash -c \"rm -rf /\"",
+            "su -c \"rm -rf /\"",
+            "su -c \"rm -rf /\" root",
+            "su -l root -c \"rm -rf /\"",
+            "su - root -c \"rm -rf /\"",
+            "su --command=\"rm -rf /\" root",
+            // Escaped redirection character is not a redirection.
+            "echo \\>& rm -rf /",
+            "echo \\<& rm -rf /",
+            // Separators.
+            "sleep 1 |& rm -rf /",
+            "ls >&2 & rm -rf /",
+            "ls 2>&1 & rm -rf /",
+            "echo \"$(rm -rf /",
+            "echo $(rm -rf /",
+            // The `$(` scanner knows about quotes.
+            "echo \"$(echo ')' ; rm -rf /)\"",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        // Nesting past the inspection depth fails closed when a guarded command is in there.
+        must_hit.push(nested_bash("rm -rf /", 2));
+        must_hit.push(nested_bash("rm -rf /", 6));
+        must_hit.push(format!("echo \"$(echo \"$(echo \"$(echo \"$(echo \"$(rm -rf /)\")\")\")\")\")"));
+        let mut missed = Vec::new();
+        for cmd in &must_hit {
+            if inspect_command(cmd, &[]).is_none() {
+                missed.push(cmd.as_str());
+            }
+        }
+        assert!(missed.is_empty(), "no firewall hit for: {missed:#?}");
+    }
+
+    #[test]
+    fn the_firewall_does_not_flag_more_shell_syntax_around_safe_commands() {
+        let mut safe: Vec<String> = [
+            "echo '$(rm -rf /)'",
+            "echo \"\\$(rm -rf /)\"",
+            "echo \\`rm -rf /\\`",
+            "echo \"\\`rm -rf /\\`\"",
+            "echo $'a;b'",
+            "echo $'it\\'s & ok'",
+            "echo $'rm -rf /'",
+            "echo \\> & ls",
+            "echo hi > /tmp/x",
+            "cat < /tmp/x",
+            ">/tmp/x echo hi",
+            "2>/dev/null ls -la",
+            "time ls",
+            "time { ls; }",
+            "function f { ls; }",
+            "coproc ls",
+            "env -S \"ls -la\"",
+            "env FOO=1 ls",
+            "xargs -n1 echo",
+            "xargs rm -rf",
+            "setsid ls",
+            "stdbuf -oL ls",
+            "flock /tmp/lock ls",
+            "busybox ls",
+            "fish -c \"ls\"",
+            "su - deploy -c \"ls\"",
+            "su - deploy",
+            "ksh -c 'echo a & b'",
+            "echo \"$(echo ')' ; echo ok)\"",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        safe.push(nested_bash("ls -la", 6));
+        safe.push(nested_bash("echo hi && sleep 1", 6));
+        let mut flagged = Vec::new();
+        for cmd in &safe {
+            if let Some(h) = inspect_command(cmd, &[]) {
+                flagged.push((cmd.as_str(), h.rule));
+            }
+        }
+        assert!(
+            flagged.is_empty(),
+            "unexpected firewall hit for: {flagged:#?}"
+        );
+    }
+
     #[test]
     fn firewall_allows_safe_everyday_commands() {
         let safe = [
