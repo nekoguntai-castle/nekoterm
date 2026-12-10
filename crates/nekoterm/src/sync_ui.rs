@@ -278,6 +278,26 @@ pub(crate) struct CompletionEffects {
     pub update_dialog: bool,
 }
 
+/// The warning for a failed bookkeeping write after an apply (the sync file path and the pruned
+/// shortcut trust records), or `None` when it was stored. The error text stays out of it.
+pub(crate) fn bookkeeping_warning(res: &Result<Vec<String>, StoreError>) -> Option<String> {
+    res.is_err().then(|| {
+        "The data was applied, but NekoTerm could not remember the sync file or clean up \
+         shortcut approvals. Automatic sync may not find this sync file."
+            .to_string()
+    })
+}
+
+/// Remember `path` as the sync file and prune stale shortcut trust records, in one settings
+/// write. Returns the warning to show when the write failed.
+pub(crate) fn record_applied_sync(store: &nekoterm_store::Store, path: &str) -> Option<String> {
+    bookkeeping_warning(&store.update_settings(|st| {
+        st.extra
+            .insert(SYNC_PATH_KEY.to_string(), path.to_string().into());
+        crate::binding_trust::apply(st, &[]);
+    }))
+}
+
 /// `applied` is true when `apply_sync` returned Ok, `dialog_current` is false when the dialog's
 /// generation moved on while the apply ran (the vault was locked). What was written stays written,
 /// so the bookkeeping for it does not depend on the dialog; only the dialog update does.
@@ -985,12 +1005,11 @@ impl SyncDialog {
                         open_secret_store(&svc).ok()
                     };
                     let outcome = apply_sync(svc.store(), &plan, &pass, sec.as_deref(), lock_tok)?;
-                    // Persist sync_path & prune stale shortcut trust records.
-                    let _ = svc.store().update_settings(|st| {
-                        st.extra
-                            .insert(SYNC_PATH_KEY.to_string(), path_str.clone().into());
-                        crate::binding_trust::apply(st, &[]);
-                    });
+                    // Persist sync_path & prune stale shortcut trust records. A failed write is
+                    // a warning on the Done step, not a silent "done".
+                    let path_warning = record_applied_sync(svc.store(), &path_str);
+                    let mut outcome = outcome;
+                    outcome.warnings.extend(path_warning.clone());
                     // Optionally save or remove remembered sync passphrase in SecretStore.
                     let key = svc
                         .store()
@@ -1008,7 +1027,7 @@ impl SyncDialog {
                     let stamp = inspect_sync_header(Path::new(&path_str))
                         .ok()
                         .map(|(_, st)| (st.len, st.modified_ms));
-                    Ok::<_, SyncError>((outcome, stamp, remembered))
+                    Ok::<_, SyncError>((outcome, stamp, remembered, path_warning))
                 })
                 .await;
             let _ = cx.update(crate::window_hub::on_manual_sync_finished);
@@ -1019,7 +1038,7 @@ impl SyncDialog {
                 .update(cx, |this, cx| {
                     let current = this.op_gen == op_gen;
                     match &res {
-                        Ok((outcome, _, remembered)) => {
+                        Ok((outcome, _, remembered, _)) => {
                             // Describes the secret store, not the dialog: always follows the outcome.
                             this.remembered_before =
                                 next_remembered_before(this.remembered_before, *remembered);
@@ -1051,7 +1070,7 @@ impl SyncDialog {
                 })
                 .unwrap_or(false);
             let fx = completion_effects(applied, dialog_current);
-            if let Ok((outcome, stamp, remembered)) = res {
+            if let Ok((outcome, stamp, remembered, path_warning)) = res {
                 let _ = cx.update(|cx| {
                     // Applied: the updates the status bar and Settings were waiting on are in.
                     // (The next check says so again if the file is still newer.)
@@ -1085,7 +1104,16 @@ impl SyncDialog {
                             text.push(' ');
                             text.push_str(&note);
                         }
-                        crate::window_hub::toast_active(ToastLevel::Success, text, cx);
+                        // The Done step shows the path warning; without it, say it here.
+                        let level = match path_warning.as_deref() {
+                            Some(w) if !fx.update_dialog => {
+                                text.push(' ');
+                                text.push_str(w);
+                                ToastLevel::Warning
+                            }
+                            _ => ToastLevel::Success,
+                        };
+                        crate::window_hub::toast_active(level, text, cx);
                     }
                 });
             }
@@ -2159,6 +2187,28 @@ mod tests {
             RememberOutcome::NotForgotten(RememberWhy::LockedDuringSync)
         );
         assert_eq!(stored(&v, &key).as_deref(), Some(PASS));
+    }
+
+    #[test]
+    fn sync_apply_reports_a_failed_path_write() {
+        // The applied data is in; the write that remembers the file and prunes the shortcut
+        // trust records failed: the Done step says so (and not the error text).
+        let warn = bookkeeping_warning(&Err(StoreError::Invalid("secret-detail".into())))
+            .expect("a failed write is reported");
+        assert!(warn.contains("sync file"), "{warn}");
+        assert!(!warn.contains("secret-detail"), "{warn}");
+        assert_eq!(bookkeeping_warning(&Ok(Vec::new())), None);
+    }
+
+    #[test]
+    fn the_applied_path_is_stored_and_reported_clean() {
+        let s = Store::open_in_memory().unwrap();
+        assert_eq!(record_applied_sync(&s, "/tmp/sync.neko"), None);
+        let st = s.settings().unwrap();
+        assert_eq!(
+            st.extra.get(SYNC_PATH_KEY).and_then(|v| v.as_str()),
+            Some("/tmp/sync.neko")
+        );
     }
 
     #[test]

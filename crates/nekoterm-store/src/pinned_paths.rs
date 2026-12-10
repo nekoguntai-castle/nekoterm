@@ -390,6 +390,42 @@ impl Store {
         Ok(result)
     }
 
+    /// Copy the pins of `from` that `to` does not have yet onto `to` (same path = `to`'s own pin
+    /// wins), keeping their order and labels. `from` stays as it is: other tabs may still use it.
+    /// Used when a quick-connect tab becomes a saved bookmark, so its pinned folders go with it.
+    /// Returns how many were copied; one that does not fit under the limits is left out.
+    pub fn copy_pinned_paths(&self, from: &str, to: &str) -> Result<usize> {
+        validate_host_key(from)?;
+        validate_host_key(to)?;
+        if from == to {
+            return Ok(0);
+        }
+        let copied = self.with_tx(|tx| {
+            let mut n = 0;
+            for pin in list_for_host_raw(tx, from)? {
+                if get_by_host_and_path_raw(tx, to, &pin.path)?.is_some() {
+                    continue;
+                }
+                let copy = PinnedPath {
+                    id: new_id(),
+                    host_key: to.to_string(),
+                    position: next_position_raw(tx, to)?,
+                    created_at: now_ms(),
+                    ..pin
+                };
+                if insert_raw(tx, &copy).is_err() {
+                    break;
+                }
+                n += 1;
+            }
+            Ok(n)
+        })?;
+        if copied > 0 {
+            self.notify_event(&crate::store::StoreEvent::PinnedPathsChanged);
+        }
+        Ok(copied)
+    }
+
     /// Update the display label of a pinned path (empty label clears the custom label).
     pub fn rename_pinned_path(&self, id: &str, label: &str) -> Result<()> {
         let clean_label = validate_label(label)?;
@@ -458,6 +494,37 @@ mod tests {
         );
         b.id = id.into();
         b
+    }
+
+    #[test]
+    fn pins_are_copied_to_the_bookmark_key_without_duplicates_or_loss() {
+        let s = Store::open_in_memory().unwrap();
+        let from = host_key_for_target("alice", "h.example", 22);
+        let to = host_key_for_bookmark("bm-1");
+        s.add_pinned_path(&from, "/var/log", "Logs").unwrap();
+        s.add_pinned_path(&from, "/srv/app", "").unwrap();
+        s.add_pinned_path(&to, "/srv/app", "Mine").unwrap();
+        assert_eq!(s.copy_pinned_paths(&from, &to).unwrap(), 1);
+        let got: Vec<_> = s
+            .list_pinned_paths(&to)
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.path, p.label))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("/srv/app".to_string(), "Mine".to_string()),
+                ("/var/log".to_string(), "Logs".to_string())
+            ],
+            "the bookmark's own pin wins; the missing one is copied"
+        );
+        assert_eq!(
+            s.list_pinned_paths(&from).unwrap().len(),
+            2,
+            "copied, not moved"
+        );
+        assert_eq!(s.copy_pinned_paths(&from, &to).unwrap(), 0, "idempotent");
     }
 
     #[test]

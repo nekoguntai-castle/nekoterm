@@ -2317,11 +2317,10 @@ impl SshView {
     }
 
     pub fn bookmark_id(&self) -> Option<&str> {
-        if self.down_state.edited() {
-            None
-        } else {
-            self.start.bookmark_id.as_deref()
-        }
+        crate::session_down::bookmark_if_unedited(
+            self.down_state.edited(),
+            self.start.bookmark_id.as_deref(),
+        )
     }
 
     /// Human-readable destination (`user@host[:port]` or `host[:port]`) for status display.

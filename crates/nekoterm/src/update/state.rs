@@ -758,13 +758,25 @@ pub fn same_exe(a: &str, b: &str, windows: bool) -> bool {
     !a.is_empty() && a == b
 }
 
-/// What the row means to the executable `this_exe` (None: its path is unknown) at `now`
-/// (seconds since the epoch):
+/// The rows a stored pending value holds: an array of rows (one per executable, audit 3 P8), or
+/// one row or bare version as earlier versions wrote it.
+fn pending_rows(value: &serde_json::Value) -> Vec<&serde_json::Value> {
+    match value {
+        serde_json::Value::Array(rows) => rows.iter().collect(),
+        one => vec![one],
+    }
+}
+
+/// What the stored pending value means to the executable `this_exe` (None: its path is unknown)
+/// at `now` (seconds since the epoch). It holds one row per executable that started an installer
+/// (the installed and a portable exe share one data folder). Per row:
 /// - a bare version (written before rows named their executable), or a row whose executable was
 ///   not known when it was written (`exe: null`): anyone's, the next start reports it once;
 /// - a row older than [`PENDING_ROW_DAYS`]: cleared without a notice, whoever starts;
 /// - a row written by another executable: [`Pending::NotMine`], left alone;
 /// - else by the version, parsed strictly. Anything malformed is cleared without a notice.
+///
+/// Over all rows: a not-installed update wins, then a silent clear, then "not mine".
 pub fn pending_outcome(
     stored: Option<&serde_json::Value>,
     running: &Version,
@@ -775,6 +787,28 @@ pub fn pending_outcome(
     let Some(value) = stored else {
         return Pending::Nothing;
     };
+    let mut best = Pending::Nothing;
+    for row in pending_rows(value) {
+        match row_outcome(row, Some(running), this_exe, windows, now) {
+            n @ Pending::NotInstalled(_) => return n,
+            Pending::ClearSilently => best = Pending::ClearSilently,
+            Pending::NotMine if best == Pending::Nothing => best = Pending::NotMine,
+            _ => {}
+        }
+    }
+    if matches!(value, serde_json::Value::Array(rows) if rows.is_empty()) {
+        return Pending::ClearSilently;
+    }
+    best
+}
+
+fn row_outcome(
+    value: &serde_json::Value,
+    running: Option<&Version>,
+    this_exe: Option<&str>,
+    windows: bool,
+    now: u64,
+) -> Pending {
     let text = match value {
         serde_json::Value::String(s) => s.as_str(),
         serde_json::Value::Object(o) => {
@@ -802,24 +836,81 @@ pub fn pending_outcome(
     };
     match Version::parse(text) {
         None => Pending::ClearSilently,
-        Some(v) if *running < v => Pending::NotInstalled(v),
+        Some(v) if running.is_some_and(|r| *r < v) => Pending::NotInstalled(v),
         Some(_) => Pending::ClearSilently,
     }
 }
 
-/// Remove the pending row only if it is still `read`, the row this start acted on: a row another
-/// executable wrote in between stays. True when it was removed.
-pub fn remove_pending_if_same(
+/// Store `row` under `key` next to the rows of other executables: a row of the same executable
+/// (or one whose executable is unknown, or a stale or malformed one) is replaced or dropped, the
+/// rest stay. One row per executable, so the installed and a portable exe no longer overwrite
+/// each other.
+pub fn upsert_pending(
     extra: &mut serde_json::Map<String, serde_json::Value>,
     key: &str,
-    read: &serde_json::Value,
-) -> bool {
-    if extra.get(key) == Some(read) {
-        extra.remove(key);
-        true
-    } else {
-        false
+    row: &PendingRow,
+    windows: bool,
+    now: u64,
+) {
+    let mut rows: Vec<serde_json::Value> = extra
+        .get(key)
+        .map(|v| pending_rows(v).into_iter().cloned().collect())
+        .unwrap_or_default();
+    rows.retain(|r| keep_row_beside(r, row.exe.as_deref(), windows, now));
+    rows.push(row.to_value());
+    extra.insert(key.to_string(), serde_json::Value::Array(rows));
+}
+
+/// Is `other` still worth keeping when `exe` writes a row of its own?
+fn keep_row_beside(other: &serde_json::Value, exe: Option<&str>, windows: bool, now: u64) -> bool {
+    let Some(o) = other.as_object() else {
+        return false;
+    };
+    let (Some(_), Some(written)) = (
+        o.get("version").and_then(|v| v.as_str()),
+        o.get("written").and_then(|v| v.as_u64()),
+    ) else {
+        return false;
+    };
+    if now.saturating_sub(written) > PENDING_ROW_DAYS * 24 * 60 * 60 {
+        return false;
     }
+    match (o.get("exe").and_then(|e| e.as_str()), exe) {
+        (Some(theirs), Some(mine)) => !same_exe(theirs, mine, windows),
+        (Some(_), None) => true,
+        // Unknown executable: anyone's row, replaced by this write.
+        (None, _) => false,
+    }
+}
+
+/// Remove the rows the executable `this_exe` acted on at its start: its own, anyone's (unknown
+/// executable or a bare version), and the stale or malformed ones. Rows of other executables
+/// stay; the key goes when none is left. True when the stored value changed.
+pub fn clear_pending_rows(
+    extra: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    this_exe: Option<&str>,
+    windows: bool,
+    now: u64,
+) -> bool {
+    let Some(value) = extra.get(key) else {
+        return false;
+    };
+    let all = pending_rows(value);
+    let kept: Vec<serde_json::Value> = all
+        .iter()
+        .filter(|r| row_outcome(r, None, this_exe, windows, now) == Pending::NotMine)
+        .map(|r| (*r).clone())
+        .collect();
+    if kept.len() == all.len() && value.is_array() {
+        return false;
+    }
+    if kept.is_empty() {
+        extra.remove(key);
+    } else {
+        extra.insert(key.to_string(), serde_json::Value::Array(kept));
+    }
+    true
 }
 
 /// A download finished and is verified: may the app go on to quit for the install by itself? Only
@@ -1610,18 +1701,133 @@ mod tests {
         );
     }
 
+    fn pending_row(exe: &str, version: &str, written: u64) -> PendingRow {
+        PendingRow {
+            version: version.into(),
+            exe: Some(exe.into()),
+            written,
+        }
+    }
+
     #[test]
-    fn only_the_row_that_was_read_is_removed() {
-        // Review L11 (e): another exe wrote a new row between this start's read and its
-        // removal: that row stays.
-        let read = row(Some("/a/nekoterm"), NOW);
+    fn each_exe_keeps_its_own_pending_row() {
+        // Audit 3 P8: the installed and a portable exe each started an installer. Both rows
+        // stay; each exe sees its own at its next start; writing again replaces only its own.
+        let installed = "/opt/NekoTerm/nekoterm";
+        let portable = "/home/u/portable/nekoterm";
         let mut extra = serde_json::Map::new();
-        extra.insert("k".into(), row(Some("/b/nekoterm"), NOW + 5));
-        assert!(!remove_pending_if_same(&mut extra, "k", &read));
-        assert!(extra.contains_key("k"));
-        extra.insert("k".into(), read.clone());
-        assert!(remove_pending_if_same(&mut extra, "k", &read));
-        assert!(!extra.contains_key("k"));
+        upsert_pending(
+            &mut extra,
+            "k",
+            &pending_row(installed, "0.2.0", NOW),
+            false,
+            NOW,
+        );
+        upsert_pending(
+            &mut extra,
+            "k",
+            &pending_row(portable, "0.3.0", NOW + 1),
+            false,
+            NOW + 1,
+        );
+        let stored = extra.get("k").cloned();
+        assert_eq!(
+            pending_outcome(
+                stored.as_ref(),
+                &v(0, 1, 0),
+                Some(installed),
+                false,
+                NOW + 2
+            ),
+            Pending::NotInstalled(v(0, 2, 0))
+        );
+        assert_eq!(
+            pending_outcome(stored.as_ref(), &v(0, 1, 0), Some(portable), false, NOW + 2),
+            Pending::NotInstalled(v(0, 3, 0))
+        );
+        assert_eq!(
+            pending_outcome(
+                stored.as_ref(),
+                &v(0, 1, 0),
+                Some("/else/nekoterm"),
+                false,
+                NOW + 2
+            ),
+            Pending::NotMine
+        );
+        // The installed exe was acted on: only its row goes.
+        assert!(clear_pending_rows(
+            &mut extra,
+            "k",
+            Some(installed),
+            false,
+            NOW + 2
+        ));
+        let left = extra.get("k").cloned();
+        assert_eq!(
+            pending_outcome(left.as_ref(), &v(0, 1, 0), Some(installed), false, NOW + 2),
+            Pending::NotMine
+        );
+        assert_eq!(
+            pending_outcome(left.as_ref(), &v(0, 1, 0), Some(portable), false, NOW + 2),
+            Pending::NotInstalled(v(0, 3, 0))
+        );
+        // The portable exe starts another installer: its row is replaced, not doubled.
+        upsert_pending(
+            &mut extra,
+            "k",
+            &pending_row(portable, "0.4.0", NOW + 9),
+            false,
+            NOW + 9,
+        );
+        assert_eq!(extra["k"].as_array().map(|a| a.len()), Some(1));
+        assert!(clear_pending_rows(
+            &mut extra,
+            "k",
+            Some(portable),
+            false,
+            NOW + 10
+        ));
+        assert!(
+            !extra.contains_key("k"),
+            "the last row takes the key with it"
+        );
+    }
+
+    #[test]
+    fn upsert_drops_rows_nobody_will_act_on_and_reads_the_old_single_row() {
+        let mut extra = serde_json::Map::new();
+        // A single row as an earlier version wrote it.
+        extra.insert(
+            "k".into(),
+            row(Some("/a/nekoterm"), NOW - PENDING_ROW_DAYS * DAY - 1),
+        );
+        upsert_pending(
+            &mut extra,
+            "k",
+            &pending_row("/b/nekoterm", "0.2.0", NOW),
+            false,
+            NOW,
+        );
+        assert_eq!(
+            extra["k"].as_array().map(|a| a.len()),
+            Some(1),
+            "the old row was stale"
+        );
+        let mut old = serde_json::Map::new();
+        old.insert("k".into(), row(Some("/a/nekoterm"), NOW));
+        upsert_pending(
+            &mut old,
+            "k",
+            &pending_row("/b/nekoterm", "0.3.0", NOW),
+            false,
+            NOW,
+        );
+        assert_eq!(
+            old["k"].as_array().map(|a| a.len()),
+            Some(2),
+            "a live old row is kept"
+        );
     }
 
     #[test]
