@@ -375,6 +375,30 @@ fn tmux_end_words(phase: TmuxGatewayPhase, end: &TmuxEnd) -> Option<(ToastLevel,
     })
 }
 
+/// Where a tmux pane runs, as one label (status bar and Fleet Diff): `tmux@<host> <window>`.
+/// `host_label` is the gateway's own label and `window` the tmux window's name as the tab shows it.
+pub(super) fn tmux_pane_label(host_label: &str, window: &str) -> String {
+    let base = format!("tmux@{}", tmux_rows::host_of_label(host_label));
+    if window.is_empty() {
+        base
+    } else {
+        format!("{base} {window}")
+    }
+}
+
+/// The status bar's protocol and destination for a tmux pane: the gateway's own protocol (SSH, or
+/// Local for a tmux on this computer) and where and what the pane is.
+pub(super) fn tmux_pane_status(
+    gateway_protocol: &str,
+    host_label: &str,
+    window: &str,
+) -> (String, String) {
+    (
+        gateway_protocol.to_string(),
+        tmux_pane_label(host_label, window),
+    )
+}
+
 /// The notice for output of tmux pane `pane` that came faster than it could be shown: `redrawn`
 /// when the pane was drawn again from tmux (so nothing is missing), else some output is lost.
 pub(super) fn output_overflow_text(pane: TmuxPaneId, redrawn: bool) -> String {
@@ -1148,6 +1172,24 @@ impl Root {
 
     /// The gateway pane that virtual pane `pane_id` belongs to (also while its tmux pane is moving
     /// to another window).
+    /// Where the tmux pane `pane_id` (state `ps`) runs: its gateway's protocol, and the label
+    /// `tmux@<host> <window>` (`tmux_pane_status`). None for a pane that is not a tmux pane.
+    pub(super) fn tmux_pane_origin(
+        &self,
+        pane_id: PaneId,
+        ps: &PaneState,
+        cx: &gpui::App,
+    ) -> Option<(String, String)> {
+        let gateway = self.tmux_gateway_of_pane(pane_id)?;
+        let host_label = &self.tmux_gateways.get(&gateway)?.host_label;
+        let protocol = match &self.ws.pane(gateway)?.view {
+            Pane::Ssh(_) => "SSH".to_string(),
+            Pane::Stream(v) => v.read(cx).protocol_label().to_string(),
+            _ => "Local".to_string(),
+        };
+        Some(tmux_pane_status(&protocol, host_label, &ps.title))
+    }
+
     pub(super) fn tmux_gateway_of_pane(&self, pane_id: PaneId) -> Option<PaneId> {
         self.tmux_gateways
             .iter()
@@ -2738,6 +2780,22 @@ mod tests {
         assert!(!switched.contains("tmux ended"), "{switched}");
         assert!(switched.contains("switched"), "{switched}");
         assert!(switched.contains("2 tmux windows"), "{switched}");
+    }
+
+    /// U3, U7: a tmux pane says where it runs (the gateway's protocol and host), not just the
+    /// tmux window's name.
+    #[test]
+    fn a_tmux_pane_is_labelled_with_its_gateways_host_and_protocol() {
+        assert_eq!(tmux_pane_label("ops@web-01", "build"), "tmux@web-01 build");
+        assert_eq!(tmux_pane_label("web-01", ""), "tmux@web-01");
+        assert_eq!(
+            tmux_pane_status("SSH", "ops@web-01", "build"),
+            ("SSH".to_string(), "tmux@web-01 build".to_string())
+        );
+        assert_eq!(
+            tmux_pane_status("Local", "pwsh", "logs"),
+            ("Local".to_string(), "tmux@pwsh logs".to_string())
+        );
     }
 
     #[test]
