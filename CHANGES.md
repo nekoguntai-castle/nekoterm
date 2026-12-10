@@ -5,6 +5,21 @@ section of its own version in a "What's new" tab, once, the first time it runs a
 and the notes of a release are taken from the same section. One heading per version, `## ` and
 the version exactly as `nekoterm --version` prints it; plain lines and `- ` bullets only.
 
+## 0.2.0-rc.5
+
+Fixes and additions for tmux sessions as tabs, on top of 0.2.0-rc.4.
+
+tmux sessions as tabs
+- A session's tab is titled "tmux@<host>". When two sessions of the same host are shown, each title also names its session.
+- Renaming a tmux window or session renames it in tmux: double-click a window in the second row (or Overview for the session), use the window's right-click menu ("Rename tmux window", "Close tmux window"), the session tab's "Rename tmux session", or the "Rename tab" action. A window renamed to nothing is named after its program again. Renames made in tmux show in NekoTerm as before.
+- The coloured strip along the top of a session's tab and its second row is replaced by an earmark, a small folded corner at the top left in the session's colour, on the session tab and on each item of the second row.
+- The second row follows "swap-window" and other reorders made in tmux, within about a second (tmux 3.2 or later).
+- After attaching, opening a window with "+" or attaching again, the cursor is no longer one column left of where tmux has it.
+- A window opened with "+" gets the size of the view at once instead of starting at 80x24 until it is shown again.
+- The session card of a short gateway pane stays inside its pane and scrolls, instead of drawing over the pane above.
+- A session tab with an activity dot keeps room for its title in a narrow window.
+- Closing a tab, pane or window, or quitting, with tmux attached says tmux is detached and its session keeps running on the server, instead of counting it among the sessions that closing ends.
+
 ## 0.2.0-rc.4
 
 tmux sessions as tabs, and many fixes for state that could go stale, on top of 0.2.0-rc.3.
