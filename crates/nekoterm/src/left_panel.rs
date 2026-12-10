@@ -4189,6 +4189,15 @@ pub fn sync_widths(
     out
 }
 
+/// Does `Root::show_sides_with` save the panel? Only when the user's choice changed (the saved
+/// sides, or what the panel remembers of them). The drawer's way back is derived from the saved
+/// layout on every call, so a change of it alone is not a reason to write: that write (and the
+/// reload it brings) can land after the sidebar was opened again and close it (a Files-icon click
+/// on the saved layout after a load collapsed the panel).
+pub fn show_sides_saves(save: bool, saved_changed: bool, memory_changed: bool) -> bool {
+    save && (saved_changed || memory_changed)
+}
+
 /// The Quick commands shortcut. `prev` is what the drawer's side goes back to when the drawer
 /// is alone there.
 /// * Shown in a pair: it is hidden from the pair (the other view stays).
@@ -9534,6 +9543,15 @@ mod tests {
         let both = held.rebase(base, other);
         assert_eq!(both.memory.quick, QuickBack::Was(PanelMode::RECENT));
         assert_eq!(both.layout.split, 0.4);
+    }
+
+    #[test]
+    fn a_reopen_of_the_saved_layout_writes_nothing_new() {
+        // Nothing the user chose changed: no save, whatever the derived way back is.
+        assert!(!show_sides_saves(true, false, false));
+        assert!(show_sides_saves(true, true, false));
+        assert!(show_sides_saves(true, false, true));
+        assert!(!show_sides_saves(false, true, true));
     }
 
     #[test]
