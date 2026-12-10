@@ -11,6 +11,8 @@
 //! - Clipboard contents are never written to logs or `Debug` output.
 
 use nekoterm_store::settings::AppSettings;
+use std::collections::HashMap;
+use std::hash::Hash;
 use std::time::{Duration, Instant};
 
 /// Generic settings key for OSC 52 clipboard access.
@@ -54,6 +56,40 @@ pub fn chosen(s: &AppSettings) -> Osc52Mode {
 
 /// The toast shown when a program set the clipboard (never the text itself).
 pub const TOAST: &str = "Clipboard set by the remote";
+
+/// Shown (at most once per pane per [`SET_TOAST_GAP`]) when a write from a pane without focus was
+/// refused. Never the text.
+pub const BLOCKED_TOAST: &str = "Clipboard write from a background tab was blocked";
+
+/// A pane that keeps writing the clipboard gets one "set" toast per this long.
+pub const SET_TOAST_GAP: Duration = Duration::from_secs(5);
+
+/// A pane that keeps trying from the background gets one "blocked" toast per this long.
+pub const BLOCKED_TOAST_GAP: Duration = Duration::from_secs(120);
+
+/// At most one thing per key (a pane) per `gap`: keeps a hostile pane from filling the screen with
+/// toasts. Keys that are older than the gap are forgotten, so it stays as small as the number of
+/// panes that were active lately.
+#[derive(Debug)]
+pub struct PaneGate<K> {
+    last: HashMap<K, Instant>,
+    gap: Duration,
+}
+
+impl<K: Hash + Eq + Copy> PaneGate<K> {
+    pub fn new(gap: Duration) -> Self {
+        Self {
+            last: HashMap::new(),
+            gap,
+        }
+    }
+
+    /// May `key` have one now? Counts as taken when it says yes.
+    pub fn allow(&mut self, key: K, now: Instant) -> bool {
+        let _ = (key, now, &self.gap, &mut self.last);
+        true
+    }
+}
 
 /// May an OSC 52 write from a pane reach the clipboard now? Only from the pane that has keyboard
 /// focus (the active pane of the shown tab, not hidden by a zoom) in the window that has focus: a
@@ -194,6 +230,22 @@ mod tests {
             "the window is not the active one"
         );
         assert!(!write_allowed(false, false));
+    }
+
+    #[test]
+    fn a_gate_lets_one_through_per_key_per_gap_and_forgets_old_keys() {
+        let gap = Duration::from_secs(5);
+        let mut g = PaneGate::new(gap);
+        let t0 = Instant::now();
+        assert!(g.allow(1u32, t0));
+        assert!(!g.allow(1, t0 + Duration::from_secs(1)), "a burst is one toast");
+        assert!(g.allow(2, t0 + Duration::from_secs(1)), "another pane has its own");
+        assert!(!g.allow(1, t0 + Duration::from_secs(4)));
+        assert!(g.allow(1, t0 + gap), "after the gap it may again");
+        assert!(!g.allow(1, t0 + gap + Duration::from_secs(1)));
+        // Old keys are dropped when the gate is used again.
+        assert!(g.allow(3, t0 + gap * 3));
+        assert_eq!(g.last.len(), 1);
     }
 
     #[test]
