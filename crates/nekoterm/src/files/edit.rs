@@ -388,6 +388,9 @@ pub struct EditSession {
     pub unsent_reason: Option<UnsentReason>,
     /// The file's stamp at the last poll, so the bar can show a state without touching the disk.
     pub local_now: Option<LocalStamp>,
+    /// An upload began on a connection that has since been replaced: if it fails, the file is
+    /// uploaded again on the new connection.
+    pub retry_when_idle: bool,
 }
 
 /// Why a saved edit has not reached the server.
@@ -515,6 +518,8 @@ pub struct EditManager {
     /// Held while this process owns `session_dir`, so a later start can tell a left-over folder
     /// from a live one.
     lock: Option<std::fs::File>,
+    /// When a folder with no lock last got its `alive` file written.
+    last_beat: Option<std::time::Instant>,
     session_dir: PathBuf,
     next_id: u64,
     epoch: u64,
@@ -546,6 +551,7 @@ impl EditManager {
             ephemeral: false,
             kept_root: data_dir.join("edit-kept"),
             lock: None,
+            last_beat: None,
             session_dir,
             next_id: 0,
             epoch: 1,
@@ -571,6 +577,7 @@ impl EditManager {
             ephemeral: true,
             kept_root: edit_tmp_root_for_kept,
             lock: None,
+            last_beat: None,
             session_dir,
             next_id: 0,
             epoch: 1,
@@ -630,6 +637,7 @@ impl EditManager {
     pub fn mark_uploaded(&mut self, id: u64, stamp: LocalStamp) {
         if let Some(s) = self.find_by_id_mut(id) {
             s.uploaded = Some(stamp);
+            s.retry_when_idle = false;
             s.unsent_reason = None;
             s.local_now = Some(stamp);
         }
@@ -648,7 +656,11 @@ impl EditManager {
     /// again (the upload still checks the server copy first).
     pub fn rearm_unsent(&mut self) {
         for s in &mut self.sessions {
-            if s.in_flight || s.conflict.is_some() {
+            if s.in_flight {
+                s.retry_when_idle = true;
+                continue;
+            }
+            if s.conflict.is_some() {
                 continue;
             }
             if s.uploaded.is_some() && s.local_handled != s.uploaded {
@@ -667,6 +679,21 @@ impl EditManager {
             .filter(|s| s.state_at(stamp_of(&s.local_path)).is_unsent())
             .map(|s| (s.display_name.clone(), s.local_path.clone()))
             .collect()
+    }
+
+    /// Called on each poll. A folder this process could not lock (or whose lock is missing) says
+    /// it is in use by rewriting an `alive` file now and then, so the sweep's age rule sees a
+    /// live folder as new however long one edit lasts.
+    pub fn heartbeat(&mut self) {
+        if self.lock.is_some() || self.ephemeral || !self.dir_created {
+            return;
+        }
+        let due = self
+            .last_beat
+            .is_none_or(|t| t.elapsed() >= HEARTBEAT_EVERY);
+        if due && std::fs::write(self.session_dir.join(ALIVE_NAME), b"").is_ok() {
+            self.last_beat = Some(std::time::Instant::now());
+        }
     }
 
     /// Hold the lock that marks this session folder as owned by this process.
@@ -806,6 +833,7 @@ impl EditManager {
             uploaded: local_stamp,
             unsent_reason: None,
             local_now: local_stamp,
+            retry_when_idle: false,
         });
         self.mark_synced_file(id);
         true
@@ -957,6 +985,9 @@ pub const LOCK_NAME: &str = "owner.lock";
 const SYNCED_SUFFIX: &str = ".synced";
 /// A session folder with no lock file (older versions) is swept only when this old.
 const NO_LOCK_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
+/// Written by a folder without a lock to show it is in use.
+const ALIVE_NAME: &str = "alive";
+const HEARTBEAT_EVERY: Duration = Duration::from_secs(10 * 60);
 
 /// The outcome of moving saved-but-unsent files to a kept folder.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -1096,11 +1127,15 @@ fn session_is_unowned(dir: &Path, meta: &std::fs::Metadata, now: SystemTime) -> 
     {
         // Dropping the handle releases the lock again.
         Ok(f) => f.try_lock().is_ok(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => meta
-            .modified()
-            .ok()
-            .and_then(|m| now.duration_since(m).ok())
-            .is_some_and(|age| age >= NO_LOCK_GRACE),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let alive = std::fs::metadata(dir.join(ALIVE_NAME))
+                .ok()
+                .and_then(|m| m.modified().ok());
+            let newest = [meta.modified().ok(), alive].into_iter().flatten().max();
+            newest
+                .and_then(|m| now.duration_since(m).ok())
+                .is_some_and(|age| age >= NO_LOCK_GRACE)
+        }
         Err(_) => false,
     }
 }
@@ -1117,15 +1152,15 @@ fn unsent_in_stale_session(dir: &Path) -> Vec<(String, PathBuf)> {
         let Some(id) = e.file_name().to_str().map(str::to_string) else {
             continue;
         };
-        if id.ends_with(SYNCED_SUFFIX) || !sub.is_dir() {
+        // Only the numbered folders hold edited files (`snaps` holds upload copies).
+        if id.parse::<u64>().is_err() || !sub.is_dir() {
             continue;
         }
-        let Some(marker) = std::fs::metadata(dir.join(format!("{id}{SYNCED_SUFFIX}")))
+        // No marker (a failed write, or a folder from an older version): nothing says the file
+        // matches the server, so it counts as unsent and is kept.
+        let marker = std::fs::metadata(dir.join(format!("{id}{SYNCED_SUFFIX}")))
             .ok()
-            .and_then(|m| m.modified().ok())
-        else {
-            continue;
-        };
+            .and_then(|m| m.modified().ok());
         let Ok(files) = std::fs::read_dir(&sub) else {
             continue;
         };
@@ -1135,7 +1170,7 @@ fn unsent_in_stale_session(dir: &Path) -> Vec<(String, PathBuf)> {
                 .ok()
                 .filter(|m| m.is_file())
                 .and_then(|m| m.modified().ok())
-                .is_some_and(|m| m != marker);
+                .is_some_and(|m| Some(m) != marker);
             if edited {
                 out.push((f.file_name().to_string_lossy().into_owned(), p));
             }
@@ -2502,6 +2537,75 @@ mod tests {
         );
         assert_eq!(std::fs::read(kept.join("old.txt")).unwrap(), b"keep me");
         drop(mgr.stop_all());
+    }
+
+    #[test]
+    fn sweep_keeps_a_file_with_no_marker_and_a_live_heartbeat_folder() {
+        let data = tempfile::tempdir().unwrap();
+        let root = data.path().join("edit-tmp");
+        let kept = data.path().join("edit-kept");
+        // lock present and free, but the marker is missing: the file might be unsent
+        let nomarker = write_session(&root, "dead-nomarker", "m.txt", false, true);
+        std::fs::remove_file(nomarker.join(format!("1{SYNCED_SUFFIX}"))).unwrap();
+        std::fs::create_dir_all(nomarker.join("snaps")).unwrap();
+        std::fs::write(nomarker.join("snaps").join("1-x.snap"), b"copy").unwrap();
+        // no lock, but an alive file written just now
+        let alive = write_session(&root, "nolock-alive", "n.txt", false, false);
+        let later = SystemTime::now() + NO_LOCK_GRACE + Duration::from_secs(60);
+        std::fs::write(alive.join(ALIVE_NAME), b"").unwrap();
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(alive.join(ALIVE_NAME))
+            .unwrap();
+        f.set_modified(later - Duration::from_secs(5)).unwrap();
+        drop(f);
+        let _ = std::fs::File::open(&alive);
+        let r = sweep_stale_sessions(&root, &kept, later);
+        assert!(
+            alive.exists(),
+            "a folder that wrote its alive file is in use"
+        );
+        assert!(!nomarker.exists());
+        assert_eq!(r.recovered, 1, "only the numbered file, not the snapshot");
+        let moved: Vec<_> = std::fs::read_dir(&kept).unwrap().flatten().collect();
+        assert_eq!(moved.len(), 1);
+        assert!(moved[0].path().join("m.txt").exists());
+    }
+
+    #[test]
+    fn link_back_retries_files_whose_upload_was_in_flight() {
+        let data = tempfile::tempdir().unwrap();
+        let (mut mgr, id, local, _s) = manager_with_file(data.path(), b"a.txt");
+        user_saves(&local, b"new");
+        let stamp = stamp_of(&local).unwrap();
+        {
+            let s = mgr.find_by_id_mut(id).unwrap();
+            s.in_flight = true;
+            s.local_handled = Some(stamp);
+        }
+        mgr.rearm_unsent();
+        let s = &mgr.sessions()[0];
+        assert!(
+            s.retry_when_idle,
+            "an upload on the old connection is marked"
+        );
+        assert!(s.in_flight);
+        mgr.mark_uploaded(id, stamp);
+        assert!(!mgr.sessions()[0].retry_when_idle);
+    }
+
+    #[test]
+    fn heartbeat_writes_alive_file_only_without_a_lock() {
+        let data = tempfile::tempdir().unwrap();
+        let (mut mgr, _id, _local, _s) = manager_with_file(data.path(), b"a.txt");
+        mgr.heartbeat();
+        assert!(
+            !mgr.session_dir().join(ALIVE_NAME).exists(),
+            "a locked folder needs no heartbeat"
+        );
+        mgr.lock = None;
+        mgr.heartbeat();
+        assert!(mgr.session_dir().join(ALIVE_NAME).exists());
     }
 
     #[test]

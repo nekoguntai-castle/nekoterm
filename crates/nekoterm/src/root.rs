@@ -22250,6 +22250,7 @@ mod gpui_tests {
                         waiting: 0,
                         failed: 0,
                         edits: 0,
+                        unsent: Vec::new(),
                         places: Vec::new(),
                     }
                 );
@@ -22306,6 +22307,7 @@ mod gpui_tests {
                         waiting: 0,
                         failed: 0,
                         edits: 0,
+                        unsent: Vec::new(),
                         places: Vec::new(),
                     }
                 );
