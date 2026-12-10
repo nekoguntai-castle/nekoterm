@@ -555,6 +555,7 @@ pub fn source_line(
     source: HostSource,
     status: &SourceStatus,
     count: usize,
+    cut: bool,
     aws: Option<&host_discovery::aws::AwsContext>,
 ) -> String {
     let context = match (aws, source) {
@@ -565,16 +566,50 @@ pub fn source_line(
     };
     match status {
         SourceStatus::Ok => format!(
-            "{}: {} {}{context}",
+            "{}: {} {}{}{context}",
             source.label(),
             count,
             if count == 1 { "host" } else { "hosts" },
+            cut_suffix(cut),
+        ),
+        SourceStatus::Partial(failed) => format!(
+            "{}: {} {}{}{context}; not listed: {}",
+            source.label(),
+            count,
+            if count == 1 { "host" } else { "hosts" },
+            cut_suffix(cut),
+            display_text(failed, 160),
         ),
         SourceStatus::Error(err) => {
             format!("{}: {}{context}", source.label(), display_text(err, 160))
         }
         SourceStatus::Unavailable(why) => format!("{}: {}", source.label(), display_text(why, 120)),
         SourceStatus::Disabled => format!("{}: disabled", source.label()),
+    }
+}
+
+/// Whether a listing made with `used` (None: never listed) is for other settings than `now`.
+pub fn listing_is_stale(used: Option<&DiscoveryConfig>, now: &DiscoveryConfig) -> bool {
+    used != Some(now)
+}
+
+/// What a source line adds when its list was cut at the cap.
+fn cut_suffix(cut: bool) -> String {
+    if cut {
+        format!(" (first {} shown)", host_discovery::MAX_ITEMS)
+    } else {
+        String::new()
+    }
+}
+
+/// How old a listing is, for the dialogs' footers. A listing never says "now" once it is older.
+pub fn listing_age_text(age: std::time::Duration) -> String {
+    let secs = age.as_secs();
+    match secs {
+        0..=9 => "Listed just now".to_string(),
+        10..=59 => format!("Listed {secs} s ago"),
+        60..=3599 => format!("Listed {} min ago", secs / 60),
+        _ => format!("Listed {} h ago", secs / 3600),
     }
 }
 
@@ -599,6 +634,11 @@ pub struct HostDiscoveryDialog {
     refresh_gen: u64,
     in_flight: crate::ui::in_flight::InFlight,
     snapshot: Option<DiscoverySnapshot>,
+    /// When the shown snapshot arrived: the footer says how old the listing is.
+    listed_at: Option<std::time::Instant>,
+    /// The configuration the latest listing was started with: a different one now (the store
+    /// became ready and loaded the real settings) means the shown list is for other settings.
+    listing_cfg: Option<DiscoveryConfig>,
     /// The current bookmarks' connection identities, the only input of the "Saved as" mark.
     /// Written only by [`Self::reload_saved`] (on open and on every bookmarks change), never
     /// by a discovery refresh.
@@ -637,6 +677,8 @@ impl HostDiscoveryDialog {
             refresh_gen: 0,
             in_flight: Default::default(),
             snapshot: None,
+            listed_at: None,
+            listing_cfg: None,
             saved: Vec::new(),
             saved_gen: 0,
             scroll: ScrollHandle::new(),
@@ -682,6 +724,7 @@ impl HostDiscoveryDialog {
         self.refresh_gen = self.refresh_gen.wrapping_add(1);
         let generation = self.refresh_gen;
         let cfg = config_from_settings(&crate::app::settings(cx));
+        self.listing_cfg = Some(cfg.clone());
         self.loading = true;
         cx.notify();
         bg(
@@ -705,7 +748,18 @@ impl HostDiscoveryDialog {
         }
         self.loading = false;
         self.snapshot = Some(snapshot);
+        self.listed_at = Some(std::time::Instant::now());
         cx.notify();
+    }
+
+    /// List again when the settings now in force are not the ones the latest listing used. Root
+    /// calls it when the store becomes ready: a dialog opened before that listed with the
+    /// defaults, and nothing else would ask again.
+    pub fn relist_if_settings_changed(&mut self, cx: &mut Context<Self>) {
+        let now = config_from_settings(&crate::app::settings(cx));
+        if listing_is_stale(self.listing_cfg.as_ref(), &now) {
+            self.refresh(cx);
+        }
     }
 
     fn connect_host(&mut self, host: &DiscoveredHost, cx: &mut Context<Self>) {
@@ -921,10 +975,16 @@ impl Render for HostDiscoveryDialog {
                         continue;
                     }
                     let count = snap.hosts.iter().filter(|h| h.source == *source).count();
+                    let cut = snap.cut.contains(source);
                     let (summary, color, show_settings) = match status {
                         SourceStatus::Ok => (
-                            source_line(*source, status, count, snap.aws.as_ref()),
+                            source_line(*source, status, count, cut, snap.aws.as_ref()),
                             p.text_dim,
+                            false,
+                        ),
+                        SourceStatus::Partial(_) => (
+                            source_line(*source, status, count, cut, snap.aws.as_ref()),
+                            p.warn,
                             false,
                         ),
                         SourceStatus::Disabled => {
@@ -957,7 +1017,7 @@ impl Render for HostDiscoveryDialog {
                             false,
                         ),
                         SourceStatus::Error(_) => (
-                            source_line(*source, status, count, snap.aws.as_ref()),
+                            source_line(*source, status, count, cut, snap.aws.as_ref()),
                             p.warn,
                             false,
                         ),
@@ -1148,7 +1208,19 @@ impl Render for HostDiscoveryDialog {
                     .child(list),
             );
 
-        let mut footer = div().flex().gap(px(8.0));
+        let mut footer = div().flex().items_center().gap(px(8.0));
+        if let Some(at) = self.listed_at {
+            footer = footer.child(
+                div()
+                    .id("host-discovery-age")
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(11.5))
+                    .text_color(hsla(p.text_dim))
+                    .child(listing_age_text(at.elapsed())),
+            );
+        }
         if services_ready {
             footer = footer.child(button(
                 "host-discovery-settings",
@@ -1652,7 +1724,7 @@ mod tests {
             region: Some("eu-west-1".into()),
         };
         assert_eq!(
-            source_line(HostSource::AwsEc2, &SourceStatus::Ok, 2, Some(&ctx)),
+            source_line(HostSource::AwsEc2, &SourceStatus::Ok, 2, false, Some(&ctx)),
             "AWS EC2: 2 hosts (profile team-a, region eu-west-1)"
         );
         // The error is about this context, so the line must say which one.
@@ -1661,6 +1733,7 @@ mod tests {
                 HostSource::AwsSsm,
                 &SourceStatus::Error("AccessDenied".into()),
                 0,
+                false,
                 Some(&ctx)
             ),
             "AWS SSM: AccessDenied (profile team-a, region eu-west-1)"
@@ -1671,6 +1744,7 @@ mod tests {
                 HostSource::AwsSsm,
                 &SourceStatus::Error("bad".into()),
                 0,
+                false,
                 None
             ),
             "AWS SSM: bad"
@@ -1680,10 +1754,61 @@ mod tests {
                 HostSource::Tailscale,
                 &SourceStatus::Error("down".into()),
                 0,
+                false,
                 Some(&ctx)
             ),
             "Tailscale: down"
         );
+    }
+
+    #[test]
+    fn source_lines_name_what_was_cut_and_what_failed() {
+        assert_eq!(
+            source_line(HostSource::Tailscale, &SourceStatus::Ok, 512, true, None),
+            "Tailscale: 512 hosts (first 512 shown)"
+        );
+        assert_eq!(
+            source_line(HostSource::Tailscale, &SourceStatus::Ok, 3, false, None),
+            "Tailscale: 3 hosts"
+        );
+        assert_eq!(
+            source_line(
+                HostSource::LocalVm,
+                &SourceStatus::Partial("WSL: timed out".into()),
+                2,
+                false,
+                None
+            ),
+            "Local VMs: 2 hosts; not listed: WSL: timed out"
+        );
+    }
+
+    #[test]
+    fn the_listing_age_never_says_now_once_it_is_older() {
+        use std::time::Duration;
+        assert_eq!(listing_age_text(Duration::from_secs(2)), "Listed just now");
+        assert_eq!(listing_age_text(Duration::from_secs(30)), "Listed 30 s ago");
+        assert_eq!(
+            listing_age_text(Duration::from_secs(300)),
+            "Listed 5 min ago"
+        );
+        assert_eq!(
+            listing_age_text(Duration::from_secs(7300)),
+            "Listed 2 h ago"
+        );
+    }
+
+    #[test]
+    fn a_listing_made_before_the_store_was_ready_is_stale_once_settings_load() {
+        let defaults = DiscoveryConfig::default();
+        let loaded = DiscoveryConfig {
+            aws_ec2: true,
+            aws_profile: Some("team-a".into()),
+            ..DiscoveryConfig::default()
+        };
+        assert!(listing_is_stale(None, &defaults));
+        assert!(listing_is_stale(Some(&defaults), &loaded));
+        assert!(!listing_is_stale(Some(&loaded), &loaded));
     }
 
     #[test]
@@ -1792,6 +1917,7 @@ mod ui_tests {
                 DiscoverySnapshot {
                     statuses: vec![],
                     hosts: vec![host.clone()],
+                    cut: vec![],
                     aws: None,
                 },
                 cx,
@@ -2006,6 +2132,7 @@ mod ui_tests {
                             },
                         })
                         .collect(),
+                    cut: vec![],
                     aws: None,
                 });
                 d

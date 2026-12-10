@@ -1,7 +1,7 @@
 //! Local VM discovery: WSL (Windows), Multipass (cross-platform), and Lima (Linux/macOS).
 
 use super::{
-    DiscoveredHost, HostConnect, HostPlatform, HostSource, LOCAL_TIMEOUT, MAX_ITEMS, RunOutcome,
+    DiscoveredHost, HostConnect, HostPlatform, HostSource, LOCAL_TIMEOUT, PROBE_ITEMS, RunOutcome,
     SourceStatus, run_bounded_cmd, sanitize_text, sort_hosts, validate_host_or_ip,
     validate_vm_name,
 };
@@ -46,7 +46,7 @@ pub fn parse_wsl_verbose(raw_bytes: &[u8]) -> Vec<DiscoveredHost> {
     let mut hosts = Vec::new();
 
     for raw_line in text.lines() {
-        if hosts.len() >= MAX_ITEMS {
+        if hosts.len() >= PROBE_ITEMS {
             break;
         }
         let line =
@@ -118,7 +118,7 @@ pub fn parse_multipass_json(stdout: &str) -> Result<Vec<DiscoveredHost>, String>
 
     let mut hosts = Vec::new();
     for inst in parsed.list {
-        if hosts.len() >= MAX_ITEMS {
+        if hosts.len() >= PROBE_ITEMS {
             break;
         }
         let Some(raw_name) = inst.name.as_deref() else {
@@ -184,7 +184,7 @@ pub fn parse_multipass_json(stdout: &str) -> Result<Vec<DiscoveredHost>, String>
 pub fn parse_lima_ndjson(stdout: &str) -> Result<Vec<DiscoveredHost>, String> {
     let mut hosts = Vec::new();
     for raw_line in stdout.lines() {
-        if hosts.len() >= MAX_ITEMS {
+        if hosts.len() >= PROBE_ITEMS {
             break;
         }
         let line = raw_line.trim();
@@ -310,15 +310,23 @@ pub(crate) fn merge_provider_results(
                 any_ok = true;
                 hosts.extend(list);
             }
+            SourceStatus::Partial(msg) => {
+                any_ok = true;
+                hosts.extend(list);
+                errors.push(msg);
+            }
             SourceStatus::Error(msg) => errors.push(msg),
             SourceStatus::Unavailable(_) | SourceStatus::Disabled => {}
         }
     }
 
     sort_hosts(&mut hosts);
-    hosts.truncate(MAX_ITEMS);
+    hosts.truncate(PROBE_ITEMS);
 
-    let status = if any_ok {
+    let status = if any_ok && !errors.is_empty() {
+        // Listed from the providers that answered; the failed ones stay named beside the count.
+        SourceStatus::Partial(errors.join("; "))
+    } else if any_ok {
         SourceStatus::Ok
     } else if !errors.is_empty() {
         SourceStatus::Error(errors.join("; "))
@@ -521,5 +529,40 @@ https://aka.ms/wslstore\r\n";
             (SourceStatus::Error("Multipass: timed out".into()), vec![]),
         ]);
         assert_eq!(st, SourceStatus::Error("Multipass: timed out".into()));
+    }
+
+    #[test]
+    fn a_vm_list_over_the_cap_still_shows_it_was_cut() {
+        let vms: Vec<String> = (0..600)
+            .map(|i| format!(r#"{{"name":"vm{i}","state":"Running","ipv4":["10.0.0.1"]}}"#))
+            .collect();
+        let json = format!(r#"{{"list":[{}]}}"#, vms.join(","));
+        let hosts = parse_multipass_json(&json).unwrap();
+        let (_, mut merged) = merge_provider_results(vec![(SourceStatus::Ok, hosts)]);
+        assert!(crate::host_discovery::cap_list(&mut merged));
+        assert_eq!(merged.len(), crate::host_discovery::MAX_ITEMS);
+    }
+
+    #[test]
+    fn merge_keeps_a_failed_provider_visible_when_another_is_ok() {
+        let (st, hosts) = merge_provider_results(vec![
+            (
+                SourceStatus::Ok,
+                parse_multipass_json(
+                    r#"{"list":[{"name":"vm1","state":"Running","ipv4":["10.0.0.5"]}]}"#,
+                )
+                .unwrap(),
+            ),
+            (SourceStatus::Error("WSL: timed out".into()), vec![]),
+            (SourceStatus::Unavailable("no lima".into()), vec![]),
+        ]);
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(st, SourceStatus::Partial("WSL: timed out".into()));
+        // All providers answering stays a plain Ok.
+        let (st, _) = merge_provider_results(vec![
+            (SourceStatus::Ok, vec![]),
+            (SourceStatus::Unavailable("no lima".into()), vec![]),
+        ]);
+        assert_eq!(st, SourceStatus::Ok);
     }
 }

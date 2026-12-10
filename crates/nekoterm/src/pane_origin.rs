@@ -119,14 +119,20 @@ impl RestoreTarget {
                 region,
                 ..
             } => {
-                let p = profile
-                    .as_deref()
-                    .map(|p| format!(", profile {p}"))
-                    .unwrap_or_default();
-                let r = region
-                    .as_deref()
-                    .map(|r| format!(", region {r}"))
-                    .unwrap_or_default();
+                // A profile or region that was not recorded is not an empty one: the session
+                // starts with whatever the environment and the AWS config say then, and the text
+                // says so.
+                let p = match profile.as_deref() {
+                    Some(p) => format!(", profile {p}"),
+                    None => ", no profile recorded: the AWS default (or AWS_PROFILE) applies"
+                        .to_string(),
+                };
+                let r = match region.as_deref() {
+                    Some(r) => format!(", region {r}"),
+                    None => {
+                        ", no region recorded: the region from the AWS config applies".to_string()
+                    }
+                };
                 format!("AWS SSM instance {instance}{p}{r}")
             }
             RestoreTarget::ShellProfile { id } => format!("shell {id}"),
@@ -458,6 +464,31 @@ mod tests {
     use super::*;
     use nekoterm_core::containers::attach_spawn_spec;
     use nekoterm_core::host_discovery::local_spawn_spec;
+
+    /// Audit 3 M-07: a restored SSM tab with no profile or region recorded says that the default
+    /// profile and the AWS config region apply, as a restored container tab says its context.
+    #[test]
+    fn a_restored_ssm_target_without_profile_or_region_says_the_defaults_apply() {
+        let t = RestoreTarget::Ssm {
+            instance: "i-0abc12345".into(),
+            profile: None,
+            region: None,
+            windows: false,
+        };
+        let text = t.describe();
+        assert!(text.contains("no profile recorded"), "{text}");
+        assert!(text.contains("no region recorded"), "{text}");
+        let t = RestoreTarget::Ssm {
+            instance: "i-0abc12345".into(),
+            profile: Some("team-a".into()),
+            region: Some("eu-west-1".into()),
+            windows: false,
+        };
+        assert_eq!(
+            t.describe(),
+            "AWS SSM instance i-0abc12345, profile team-a, region eu-west-1"
+        );
+    }
 
     /// Audit 3 M-15: an SSM session to a Windows instance is a PowerShell session, and the
     /// target remembers it across a restart.

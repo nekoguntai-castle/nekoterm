@@ -803,6 +803,9 @@ impl Root {
                 }
             }
             StartupAction::RestoreSession(snapshot) => {
+                if let Some(msg) = snapshot.left_out.message() {
+                    self.toast(ToastLevel::Info, msg, cx);
+                }
                 // The first saved window opens here; every further one opens as its own window
                 // (after this update, so the new windows never touch this one mid-update).
                 let mut saved = snapshot.into_windows().into_iter();
