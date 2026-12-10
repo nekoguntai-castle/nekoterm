@@ -3190,6 +3190,9 @@ impl Root {
                     ViewEvent::Notification { title, body } => {
                         this.pane_notification(id, title, body, window, cx)
                     }
+                    ViewEvent::ClipboardWrite(text) => {
+                        this.pane_clipboard_write(id, text.clone(), window, cx)
+                    }
                     ViewEvent::ScrollChanged => {
                         if this.ws.is_active(id) && crate::status_bar::enabled(&this.settings) {
                             cx.notify();
@@ -3345,6 +3348,9 @@ impl Root {
                     SshEvent::Notification { title, body } => {
                         this.pane_notification(id, title, body, window, cx)
                     }
+                    SshEvent::ClipboardWrite(text) => {
+                        this.pane_clipboard_write(id, text.clone(), window, cx)
+                    }
                     SshEvent::ScrollChanged => {
                         if this.ws.is_active(id) && crate::status_bar::enabled(&this.settings) {
                             cx.notify();
@@ -3467,6 +3473,9 @@ impl Root {
                     }
                     StreamEvent::Notification { title, body } => {
                         this.pane_notification(id, title, body, window, cx)
+                    }
+                    StreamEvent::ClipboardWrite(text) => {
+                        this.pane_clipboard_write(id, text.clone(), window, cx)
                     }
                     StreamEvent::ScrollChanged => {
                         if this.ws.is_active(id) && crate::status_bar::enabled(&this.settings) {
@@ -6216,6 +6225,32 @@ impl Root {
 
     /// A terminal notification (`OSC 9`, `OSC 777`, `OSC 99`) arrived from `pane`. Show a toast
     /// naming the tab when allowed by `ui.notifications` (never leaking raw untrusted text to logs).
+    /// A program in `pane` set the clipboard (`OSC 52`). It is written only when that pane is the
+    /// active one of the shown tab in the window that has focus (`osc52::write_allowed`), and a
+    /// toast says so. Any other pane is refused: a background pane or tab must not replace what
+    /// the user copied.
+    fn pane_clipboard_write(
+        &mut self,
+        pane: PaneId,
+        text: String,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focused_active = self.ws.tab_index_of(pane).is_some_and(|tab| {
+            let zoomed = self.ws.tabs.get(tab).and_then(|t| t.zoomed);
+            crate::tab_activity::on_screen(tab == self.ws.active, zoomed, pane)
+                && self.ws.is_active(pane)
+        });
+        if !crate::osc52::write_allowed(focused_active, window.is_window_active()) {
+            // Never the text itself.
+            #[cfg(debug_assertions)]
+            eprintln!("nekoterm: an OSC 52 write from a pane without focus was refused");
+            return;
+        }
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        self.toast(ToastLevel::Info, crate::osc52::TOAST.to_string(), cx);
+    }
+
     fn pane_notification(
         &mut self,
         pane: PaneId,
