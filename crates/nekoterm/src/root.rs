@@ -4537,8 +4537,12 @@ impl Root {
             return None;
         }
         let (protocol, destination, grid, scrollback, logging) =
-            if let Some((_, ps)) = self.ws.active_pane() {
+            if let Some((pane_id, ps)) = self.ws.active_pane() {
                 let (protocol, destination) = match &ps.view {
+                    // A tmux pane runs where its gateway does: say so, not "Local".
+                    Pane::Local(_) if self.tmux_gateway_of_pane(pane_id).is_some() => self
+                        .tmux_pane_origin(pane_id, ps, cx)
+                        .unwrap_or_else(|| ("Local".to_string(), ps.title.clone())),
                     Pane::Local(_) => {
                         let dest = if ps.open_label.is_empty() {
                             ps.title.clone()
@@ -6741,9 +6745,22 @@ impl Root {
             Some(s) => s.clone(),
             None => tv.read(cx).pre_submit_snapshot(false)?,
         };
-        let label = ps.stable_label(cx);
+        let tmux_gateway = self.tmux_gateway_of_pane(pane_id);
+        let label = match tmux_gateway {
+            Some(_) => self
+                .tmux_pane_origin(pane_id, ps, cx)
+                .map_or_else(|| ps.stable_label(cx), |(_, label)| label),
+            None => ps.stable_label(cx),
+        };
         let host_token = if ps.private {
             None
+        } else if let Some(gw) = tmux_gateway {
+            // The host is the gateway's, so rows of one host group together.
+            self.ws.pane(gw).and_then(|g| match &g.view {
+                Pane::Ssh(v) => extract_host_token(v.read(cx).current_destination().parts().0),
+                Pane::Stream(v) => extract_host_token(&v.read(cx).current_label()),
+                _ => None,
+            })
         } else {
             match &ps.view {
                 Pane::Local(_) | Pane::RemoteDesktop(_) | Pane::Notice(_) => None,
