@@ -2354,7 +2354,10 @@ mod tests {
             "an unsupported key type is not the passphrase's fault"
         );
         assert!(!is_wrong_passphrase(&E::CouldNotReadKey, false));
-        assert!(!is_wrong_passphrase(&E::IO(std::io::Error::other("x")), true));
+        assert!(!is_wrong_passphrase(
+            &E::IO(std::io::Error::other("x")),
+            true
+        ));
         assert!(is_wrong_passphrase(&E::KeyIsCorrupt, true));
         assert!(!is_wrong_passphrase(&E::KeyIsCorrupt, false));
     }

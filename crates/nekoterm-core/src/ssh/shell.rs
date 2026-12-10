@@ -172,25 +172,15 @@ impl Drop for ShellSession {
     }
 }
 
-/// Wait for the answer to a request: `Ok(true)` success, `Ok(false)` the server refused it, an
-/// error when the channel went away first.
-pub(crate) async fn request_reply(ch: &mut Channel<Msg>, what: &str) -> Result<bool, SshError> {
-    request_reply_within(ch, what, &mut LateReplies::default())
-        .await?
-        .ok_or_else(|| {
-        SshError::Channel(format!(
-            "no answer to the {what} request within {REQUEST_REPLY_TIMEOUT:?}"
-        ))
-    })
-}
-
 /// Replies still owed to requests on one channel that timed out. A reply has no id: the next
 /// answer read would be taken for the next request's. So each timed-out request is counted, and
 /// that many answers are read and dropped before the next one is believed.
 #[derive(Default)]
 pub(crate) struct LateReplies(usize);
 
-/// Like [`request_reply`], but `Ok(None)` when the server did not answer in time (and `late`
+/// Wait for the answer to a request: `Ok(Some(true))` success, `Ok(Some(false))` the server
+/// refused it, an error when the channel went away first, and `Ok(None)` when the server did not
+/// answer in time (and `late`
 /// then owes that answer). For the optional requests (X11, agent forwarding) that a refusal does
 /// not fail the shell: a silence is treated as a refusal there.
 pub(crate) async fn request_reply_within(
