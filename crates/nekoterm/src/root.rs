@@ -74,6 +74,7 @@ use opened_from::OpenedFrom;
 mod quick;
 mod strip;
 mod tab_menu;
+pub(crate) use tab_menu::quit_message;
 #[cfg(all(test, not(windows)))]
 mod tab_move_tests;
 mod tmux;
@@ -7134,10 +7135,27 @@ impl Root {
         cx.notify();
     }
 
+    /// Sessions that closing this window ends. An attached tmux gateway is not one: closing it
+    /// detaches tmux ([`Self::tmux_detached_count`]).
     pub(crate) fn live_session_count(&self, cx: &gpui::App) -> usize {
         self.ws
             .panes()
-            .filter(|(_, p)| p.view.needs_close_question(cx))
+            // An attached gateway and the panes mirrored from its tmux windows are detached by a
+            // close, not ended: they are counted by `tmux_detached_count` instead.
+            .filter(|(id, p)| {
+                !self.tmux_detaches_on_close(*id)
+                    && !self.is_tmux_pane(*id)
+                    && p.view.needs_close_question(cx)
+            })
+            .count()
+    }
+
+    /// Attached tmux gateways in this window: closing it detaches them, their tmux sessions keep
+    /// running on the server.
+    pub(crate) fn tmux_detached_count(&self) -> usize {
+        self.ws
+            .panes()
+            .filter(|(id, _)| self.tmux_detaches_on_close(*id))
             .count()
     }
 
@@ -7213,18 +7231,13 @@ impl Root {
             return;
         }
         let live = self.live_session_count(cx);
+        let tmux = self.tmux_detached_count();
         let mut all: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
         all.extend(self.docks.iter().map(|d| d.id));
         let transfers = self.transfers_note(&all, cx);
-        if (self.settings.confirm_on_close && live > 0) || transfers.is_some() {
+        if (self.settings.confirm_on_close && live + tmux > 0) || transfers.is_some() {
             let this = cx.entity();
-            let mut message = match live {
-                0 => String::new(),
-                1 => "One session is still running in this window. Closing it ends it.".to_string(),
-                n => {
-                    format!("{n} sessions are still running in this window. Closing it ends them.")
-                }
-            };
+            let mut message = tab_menu::window_close_message(live, tmux);
             if let Some(note) = &transfers {
                 message = format!("{message} {note}").trim().to_string();
             }
