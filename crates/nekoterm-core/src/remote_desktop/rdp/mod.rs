@@ -546,12 +546,6 @@ fn push_per_len(out: &mut Vec<u8>, len: usize) {
     }
 }
 
-/// Build GCC Conference Create Request + MCS Connect-Initial (T.124 / T.125) without SVCs.
-pub fn encode_mcs_connect_initial(width: u16, height: u16, use_tls: bool) -> Vec<u8> {
-    let proto = if use_tls { PROTOCOL_SSL } else { PROTOCOL_RDP };
-    encode_mcs_connect_initial_with_channels(width, height, proto, &[])
-}
-
 /// Build GCC Conference Create Request + MCS Connect-Initial (T.124 / T.125) with explicit
 /// `serverSelectedProtocol` (`CS_CORE[208..212]`) and Static Virtual Channels (`CS_NET`).
 pub fn encode_mcs_connect_initial_with_channels(
@@ -1283,6 +1277,37 @@ fn rle_decode_bgra(
             Ok(())
         };
 
+    // Consume FGBG mask bytes (one bit per pixel, `left` pixels in all): a set bit XORs the pixel
+    // above with the foreground, a clear bit copies it.
+    let fgbg_image = |src: &[u8],
+                      pos: &mut usize,
+                      mut left: usize,
+                      fg_pel: [u8; 4],
+                      buf: &mut [u8],
+                      idx: &mut usize,
+                      truncated: &str|
+     -> Result<(), RemoteDesktopError> {
+        while left > 0 && *idx < total_pixels {
+            if *pos >= src.len() {
+                return Err(RemoteDesktopError::Protocol(truncated.into()));
+            }
+            let mask = src[*pos];
+            *pos += 1;
+            let bits = left.min(8).min(total_pixels - *idx);
+            for bit in 0..bits {
+                let base = prev_row_px(buf, *idx);
+                let px = if (mask & (1 << bit)) != 0 {
+                    rle_xor_px(base, fg_pel)
+                } else {
+                    base
+                };
+                write_px(buf, idx, px)?;
+            }
+            left -= left.min(8);
+        }
+        Ok(())
+    };
+
     while pos < src.len() && px_idx < total_pixels {
         let code = src[pos];
         pos += 1;
@@ -1441,32 +1466,21 @@ fn rle_decode_bgra(
                         }
                         2 => {
                             // REGULAR_FGBG_IMAGE
-                            let mut left = if (code & 0x1F) == 0 {
+                            let left = if (code & 0x1F) == 0 {
                                 // MEGA_FGBG_IMAGE: 1 byte + 1
                                 count - 32 + 1
                             } else {
                                 count
                             };
-                            while left > 0 && px_idx < total_pixels {
-                                if pos >= src.len() {
-                                    return Err(RemoteDesktopError::Protocol(
-                                        "truncated FGBG mask".into(),
-                                    ));
-                                }
-                                let mask = src[pos];
-                                pos += 1;
-                                let bits = left.min(8).min(total_pixels - px_idx);
-                                for bit in 0..bits {
-                                    let base = prev_row_px(&bottom_up, px_idx);
-                                    let px = if (mask & (1 << bit)) != 0 {
-                                        rle_xor_px(base, fg_pel)
-                                    } else {
-                                        base
-                                    };
-                                    write_px(&mut bottom_up, &mut px_idx, px)?;
-                                }
-                                left -= left.min(8);
-                            }
+                            fgbg_image(
+                                src,
+                                &mut pos,
+                                left,
+                                fg_pel,
+                                &mut bottom_up,
+                                &mut px_idx,
+                                "truncated FGBG mask",
+                            )?;
                         }
                         3 => {
                             // REGULAR_COLOR_RUN
@@ -1503,32 +1517,21 @@ fn rle_decode_bgra(
                         }
                         0xD => {
                             // LITE_SET_FG_FGBG_IMAGE
-                            let mut left = if low4 == 0 {
+                            let left = if low4 == 0 {
                                 read_u8_count(src, &mut pos)? + 1
                             } else {
                                 low4 * 8
                             };
                             fg_pel = rle_read_pixel(src, &mut pos, bpp_bytes)?;
-                            while left > 0 && px_idx < total_pixels {
-                                if pos >= src.len() {
-                                    return Err(RemoteDesktopError::Protocol(
-                                        "truncated lite FGBG mask".into(),
-                                    ));
-                                }
-                                let mask = src[pos];
-                                pos += 1;
-                                let bits = left.min(8).min(total_pixels - px_idx);
-                                for bit in 0..bits {
-                                    let base = prev_row_px(&bottom_up, px_idx);
-                                    let px = if (mask & (1 << bit)) != 0 {
-                                        rle_xor_px(base, fg_pel)
-                                    } else {
-                                        base
-                                    };
-                                    write_px(&mut bottom_up, &mut px_idx, px)?;
-                                }
-                                left -= left.min(8);
-                            }
+                            fgbg_image(
+                                src,
+                                &mut pos,
+                                left,
+                                fg_pel,
+                                &mut bottom_up,
+                                &mut px_idx,
+                                "truncated lite FGBG mask",
+                            )?;
                         }
                         0xE => {
                             // LITE_DITHERED_RUN

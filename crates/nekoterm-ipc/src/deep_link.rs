@@ -123,13 +123,17 @@ impl Target {
         }
     }
 
-    /// `user@host:port` (port always shown), the exact ASCII destination the confirmation shows.
-    pub fn display(&self) -> String {
-        let user = self
-            .user
+    /// `user@` or nothing.
+    fn user_prefix(&self) -> String {
+        self.user
             .as_ref()
             .map(|u| format!("{u}@"))
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+
+    /// `user@host:port` (port always shown), the exact ASCII destination the confirmation shows.
+    pub fn display(&self) -> String {
+        let user = self.user_prefix();
         format!(
             "{user}{}:{}",
             self.host_for_display(),
@@ -143,22 +147,14 @@ impl Target {
     pub fn quick_text(&self) -> String {
         match self.scheme {
             Scheme::Ssh => {
-                let user = self
-                    .user
-                    .as_ref()
-                    .map(|u| format!("{u}@"))
-                    .unwrap_or_default();
+                let user = self.user_prefix();
                 match self.port {
                     Some(p) => format!("{user}{}:{p}", self.host_for_display()),
                     None => format!("{user}{}", self.host_for_display()),
                 }
             }
             Scheme::Sftp => {
-                let user = self
-                    .user
-                    .as_ref()
-                    .map(|u| format!("{u}@"))
-                    .unwrap_or_default();
+                let user = self.user_prefix();
                 format!(
                     "sftp://{user}{}:{}",
                     self.host_for_display(),
@@ -171,11 +167,7 @@ impl Target {
                 self.port_or_default()
             ),
             Scheme::Rdp => {
-                let user = self
-                    .user
-                    .as_ref()
-                    .map(|u| format!("{u}@"))
-                    .unwrap_or_default();
+                let user = self.user_prefix();
                 format!(
                     "rdp://{user}{}:{}",
                     self.host_for_display(),
