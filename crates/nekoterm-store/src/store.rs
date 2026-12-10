@@ -530,7 +530,10 @@ mod tests {
         let dir = t.path().join("data");
         let _store = Store::open_in_dir(&dir).unwrap();
         for name in ["nekoterm.db", "nekoterm.db-wal", "nekoterm.db-shm"] {
-            let mode = std::fs::metadata(dir.join(name)).unwrap().permissions().mode();
+            let mode = std::fs::metadata(dir.join(name))
+                .unwrap()
+                .permissions()
+                .mode();
             assert_eq!(mode & 0o777, 0o600, "{name} is {mode:o}");
         }
     }
