@@ -2292,7 +2292,9 @@ mod tests {
         // Nesting past the inspection depth fails closed when a guarded command is in there.
         must_hit.push(nested_bash("rm -rf /", 2));
         must_hit.push(nested_bash("rm -rf /", 6));
-        must_hit.push(format!("echo \"$(echo \"$(echo \"$(echo \"$(echo \"$(rm -rf /)\")\")\")\")\")"));
+        must_hit.push(
+            "echo \"$(echo \"$(echo \"$(echo \"$(echo \"$(rm -rf /)\")\")\")\")\")".to_string(),
+        );
         let mut missed = Vec::new();
         for cmd in &must_hit {
             if inspect_command(cmd, &[]).is_none() {
