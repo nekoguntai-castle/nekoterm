@@ -94,6 +94,7 @@ run (including conservative subsystem-to-E2E targeting for isolated modules unde
 files and unknown paths fail safe to all 4 E2E groups; nightly schedules and manual runs always run
 the full suite):
 - `lint`: format check and clippy (`--workspace --all-targets -- -D warnings`).
+- `audit`: `cargo audit` (pinned cargo-audit, built with `--locked`) against the RustSec database; runs on every event with no path filter and fails only on vulnerabilities, not on unmaintained, unsound or yanked warnings.
 - `build`: builds `libnekoterm` + `nekoterm` (`--features update-test-hooks` under
   `[profile.ci-test]`, with dependencies at `-O2`, workspace crates at `-O1`, and `NEKOTERM_GIT_COMMIT`
   pinned to a sentinel in CI so WebDAV `sccache` caches `libnekoterm` across commits), runs
@@ -143,7 +144,7 @@ live in `scripts/ci/`, including `scripts/ci/restore-third-party-mtime.sh`, a tw
 `nekoterm-ui`, plus independent `tests/` stamps) when the target cache's tree stamp matches so Cargo skips rebuilding
 unchanged dependencies after checkout, and `scripts/ci/setup-ci-build-env.sh`, which configures
 each Linux Rust build job:
-- **Fast linker selection** (`--linker=fast`): selects `mold` (`-C link-arg=-fuse-ld=mold`) automatically when installed, falling back to `lld` (`-C link-arg=-fuse-ld=lld`) when `mold` is not installed (`lint` and `cross-windows` use `--linker=none`).
+- **Fast linker selection** (`--linker=fast`): selects `mold` (`-C link-arg=-fuse-ld=mold`) automatically when installed, falling back to `lld` (`-C link-arg=-fuse-ld=lld`) when `mold` is not installed (`lint`, `audit` and `cross-windows` use `--linker=none`).
 - **Optional shared `sccache` WebDAV cache**: when `vars.SCCACHE_WEBDAV_ENDPOINT` is configured (with optional `secrets.SCCACHE_WEBDAV_USERNAME` and `secrets.SCCACHE_WEBDAV_PASSWORD`, scoped only to the `Configure CI build environment` step so subsequent build/test processes never receive the credentials) and `sccache` is installed in the image, starts the `sccache` server and exports `RUSTC_WRAPPER=sccache`, `SCCACHE_IDLE_TIMEOUT=0`, and `SCCACHE_IGNORE_SERVER_IO_ERROR=1` (never writing credentials to `$GITHUB_ENV` or logs), stopping the server and printing hit-rate stats via `sccache --stop-server` at job end. If the endpoint is unset, `sccache` is absent, or `sccache --start-server` fails, the helper logs a notice/warning and continues cleanly without `sccache`.
 
 A companion workflow (`.forgejo/workflows/cache-warm.yml`,
