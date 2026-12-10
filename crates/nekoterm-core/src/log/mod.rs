@@ -751,7 +751,8 @@ fn rotated_siblings_exist(path: &Path) -> bool {
 ///
 /// Unix: never through a symbolic link (`O_NOFOLLOW`), never blocking on a FIFO (`O_NONBLOCK`),
 /// and the result must be a regular file owned by us with one hard link; its mode is forced to
-/// 0600. Other systems: only the regular-file check.
+/// 0600. Windows: the protected owner-only DACL (`platform::restrict_file`) and the regular-file
+/// check. Other systems: only the regular-file check.
 fn open_private(path: &Path, exclusive: bool) -> io::Result<File> {
     let mut o = OpenOptions::new();
     o.append(true);
@@ -776,6 +777,9 @@ fn open_private(path: &Path, exclusive: bool) -> io::Result<File> {
             f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
     }
+    // Windows: the protected owner/SYSTEM/Administrators DACL (the per-OS seam; a no-op on Unix,
+    // where the mode above does the job). A volume without ACL support is accepted as is.
+    crate::platform::restrict_file(path)?;
     Ok(f)
 }
 
