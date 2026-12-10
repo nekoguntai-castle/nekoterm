@@ -181,3 +181,30 @@ fn notes_are_lines_of_their_own_in_order() {
         "ls\n[input not logged: echo off]\nPassword: \n[input not logged: echo off]\n\nok\n"
     );
 }
+
+#[test]
+fn many_sessions_with_one_planned_name_rotate_without_failing_each_other() {
+    // Rotation briefly leaves the planned name free (between moving the file aside and creating
+    // the new one); a session that opens in that gap must not take it from the one rotating.
+    let d = dir();
+    let p = d.path().join("shared.log");
+    let cfg = || LogConfig::new(&p).unique().rotate(300, 2);
+    for round in 0..40 {
+        let logs: Vec<SessionLog> = (0..8).map(|_| SessionLog::open_background(cfg())).collect();
+        for chunk in 0..10 {
+            for (i, l) in logs.iter().enumerate() {
+                l.output(
+                    format!(
+                        "round {round} session {i} chunk {chunk} {}\n",
+                        "x".repeat(80)
+                    )
+                    .as_bytes(),
+                );
+            }
+        }
+        for l in logs {
+            let s = l.finish();
+            assert_eq!(s.error, None, "round {round}: {s:?}");
+        }
+    }
+}

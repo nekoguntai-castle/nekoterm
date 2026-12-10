@@ -91,7 +91,7 @@ pub mod keys {
 /// How the two places of a side are laid out (part of [`PanelMode`], so it always speaks of the
 /// two places the side holds). With Server and This computer as the two places it is the files
 /// area's arrangement, as it was before any two places could sit side by side.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
 pub enum Arrange {
     /// The first place above the second.
     #[default]
@@ -629,7 +629,7 @@ pub fn plan_with_tabs(i: &DockInput) -> (DockInput, DockPlan, Vec<View>) {
 }
 
 /// One entry of the icon rail: a view the panel can show.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum View {
     Bookmarks,
     /// "Server": the remote browser of the active SSH tab's host. Stored as "files", the word
@@ -768,7 +768,7 @@ fn views_in(bits: u8) -> impl Iterator<Item = View> {
 
 /// One place on a side (a "cell"): the views it holds as tabs and the one drawn (the active
 /// tab). A cell with one member draws no tab row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Cell {
     active: View,
     /// The members, the active one included (bits over [`View::RAIL`]).
@@ -826,7 +826,7 @@ impl Cell {
 /// [`slots`]: PanelMode::slots
 /// [`members`]: PanelMode::members
 /// [`holds`]: PanelMode::holds
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PanelMode {
     first: View,
     second: Option<View>,
@@ -1549,7 +1549,7 @@ fn bottom_mode(mode: PanelMode) -> PanelMode {
 /// What each side shows: nothing, one view, or two stacked (the first above the second) or side
 /// by side; the bottom dock the same, always side by side. A view is on one side at most, and
 /// Bookmarks and Recent are never on different sides.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Sides {
     pub left: Option<PanelMode>,
     pub right: Option<PanelMode>,
@@ -1707,7 +1707,7 @@ impl Sides {
 /// And the file views the user closed (a tab's x, a view's own window closed: "its icon
 /// brings it back"), on no side and in no window since: the Files icon brings them back as tabs,
 /// until a file view is placed on purpose (then what is on screen is the truth).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
 pub struct LastSides {
     sides: [Side; 6],
     files: FilesBack,
@@ -1815,7 +1815,7 @@ impl LastSides {
 /// icon's next click brings back, and how each side's two places sat (stacked or side by side,
 /// the side's own arrangement: a side too narrow draws a pair stacked for now without
 /// changing it).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
 pub struct FilesBack {
     cells: [[Option<Cell>; 2]; 3],
     arrange: [Arrange; 3],
@@ -2092,7 +2092,7 @@ impl FilesBack {
 /// both: the window is named after the view that was put there, and the other one counts as in
 /// it too ([`Floats::holds`]). Shared by every terminal window (one window per view in the whole
 /// app) and saved as `ui.view_windows`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
 pub struct Floats(u8);
 
 impl Floats {
@@ -2189,7 +2189,7 @@ impl Floats {
 /// open (not collapsed to the rail by the toggle or a narrow window: collapsing keeps the views,
 /// so opening again brings them back), where each view was last, and which views are in a window
 /// of their own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RailState {
     pub sides: Sides,
     pub open: bool,
@@ -11675,6 +11675,12 @@ mod side_by_side_kept_tests {
     }
 
     /// The shortest sequence of `acts` (up to `depth`) after which the pair is lost.
+    ///
+    /// Breadth first over the states, each state expanded once: a step is a function of the
+    /// state alone, so a state met again by a longer path has the successors it had when the
+    /// shortest path reached it (with the most steps left), and expanding it again only repeats
+    /// checks already made. Every state any sequence of up to `depth` steps can reach is still
+    /// visited and checked, exactly the set that walking every sequence visits.
     fn first_loss(acts: &[Act], depth: usize) -> Option<String> {
         for s0 in starts() {
             assert_eq!(
@@ -11682,6 +11688,7 @@ mod side_by_side_kept_tests {
                 Some(Arrange::SideBySide),
                 "{s0:?}"
             );
+            let mut seen = std::collections::HashSet::from([s0]);
             let mut level = vec![(s0, Vec::<Act>::new())];
             for _ in 0..=depth {
                 let mut next = Vec::new();
@@ -11691,9 +11698,12 @@ mod side_by_side_kept_tests {
                         return Some(format!("{path:?}\nstart {s0:?}\nnow {s:?}"));
                     }
                     for a in acts {
-                        let mut p = path.clone();
-                        p.push(*a);
-                        next.push((step(s, *a), p));
+                        let n = step(s, *a);
+                        if seen.insert(n) {
+                            let mut p = path.clone();
+                            p.push(*a);
+                            next.push((n, p));
+                        }
                     }
                 }
                 level = next;
@@ -12156,7 +12166,7 @@ mod side_by_side_kept_tests {
 
     /// Where a file view hidden by a side effect was: its side, the file views of the side's
     /// other place, and how the side sat when that other place was a file place too.
-    #[derive(Clone, Copy, Debug)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     struct WasAt {
         side: Side,
         other: u8,
@@ -12167,7 +12177,7 @@ mod side_by_side_kept_tests {
     /// file views hidden by side effects since (they join, in their places) and the ones closed
     /// by the user (a tab's x, a window closed: they come back as tabs, until a placement on
     /// purpose: what is on screen then is the truth).
-    #[derive(Clone, Copy, Debug, Default)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
     struct Expect {
         at_hide: Option<Sides>,
         side_effects: u8,
@@ -12439,19 +12449,29 @@ mod side_by_side_kept_tests {
             last: LastSides::default().record(left_pair),
             floats: Floats::NONE,
         });
+        // Breadth first, each (state, model) expanded once: what a step and its check make of
+        // them depends on nothing else, so meeting them again by a longer path repeats checks
+        // already made (see `first_loss`). Every pair any sequence reaches is still checked.
         for s0 in starts {
+            let mut seen = std::collections::HashSet::from([(s0, Expect::default())]);
             let mut level = vec![(s0, Expect::default(), Vec::<Do>::new())];
             for _ in 0..depth {
                 let mut next = Vec::new();
                 for (s, e, path) in level {
                     for d in acts {
                         let n = act(s, *d);
-                        let mut p = path.clone();
-                        p.push(*d);
                         whole(n);
                         match expect_after(s, *d, n, e) {
-                            Ok(e) => next.push((n, e, p)),
+                            Ok(e) => {
+                                if seen.insert((n, e)) {
+                                    let mut p = path.clone();
+                                    p.push(*d);
+                                    next.push((n, e, p));
+                                }
+                            }
                             Err(why) => {
+                                let mut p = path.clone();
+                                p.push(*d);
                                 return Some(format!("{why}\n{p:?}\nstart {s0:?}\nnow {n:?}"));
                             }
                         }

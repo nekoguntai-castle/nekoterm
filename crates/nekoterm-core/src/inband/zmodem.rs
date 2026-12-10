@@ -1448,6 +1448,9 @@ impl Sender {
         self.cur = None;
         self.skip_cur = false;
         self.last_rpos = None;
+        // The grace period for a repeated ZRPOS belongs to one file: the next file's first ZRPOS(0)
+        // is a new request, not an echo of the last file's, however soon it comes.
+        self.restart = None;
         let Some(mut f) = self.files.pop_front() else {
             self.hex(io, ZFIN, 0);
             self.st = Tx::FinSent;

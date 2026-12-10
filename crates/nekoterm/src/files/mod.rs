@@ -5947,6 +5947,12 @@ impl FilesView {
             {
                 self.ask_cleaned(*id);
             }
+            // The queue's `CleanedUp` event and the answer to `ask_cleaned` race: the board takes the
+            // first and the other finds nothing to do. The row leaves the clean-up state either way, so
+            // the trace line comes from both places (the end-to-end script waits on it).
+            if let QueueEvent::CleanedUp { id } = &ev {
+                crate::stats::trace(&format!("files-row-cleaned id={}", id.0));
+            }
             // A finished transfer's report (failed files, links skipped, names changed).
             if let QueueEvent::State { id, state, .. } = &ev
                 && state.is_terminal()
