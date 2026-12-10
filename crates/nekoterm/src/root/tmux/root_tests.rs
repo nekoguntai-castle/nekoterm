@@ -411,8 +411,8 @@ fn a_name_the_person_gave_a_session_entry_shows_in_the_row_and_the_picker(cx: &m
         assert_eq!(automatic, "tmux@g");
         assert_eq!(picker_title(r, cx), automatic);
         assert!(r.ws.set_tab_name(g.tab_id, Some("deploys".into())));
-        assert_eq!(main_title(r, cx), "deploys");
-        assert_eq!(picker_title(r, cx), "deploys");
+        assert_eq!(main_title(r, cx), "deploys (tmux@g)");
+        assert_eq!(picker_title(r, cx), "deploys (tmux@g)");
         // Back to the automatic name: the session's title again.
         assert!(r.ws.set_tab_name(g.tab_id, None));
         assert_eq!(main_title(r, cx), automatic);
@@ -1255,9 +1255,26 @@ fn renaming_a_tmux_window_or_session_entry_renames_it_in_tmux(cx: &mut TestAppCo
             Some(TmuxRename::Session {
                 gateway: g.id,
                 session: TmuxSessionId(0),
+                entry_tab: None,
                 current: "work".into(),
             })
         );
+        // A tab the person named before (or since) shows the name and where the session runs;
+        // Rename starts with that name, and the tmux report of a new session name keeps it.
+        assert!(r.ws.set_tab_name(g.tab_id, Some("deploys".into())));
+        assert_eq!(
+            r.tmux_rename_target(g.tab_id),
+            Some(TmuxRename::Session {
+                gateway: g.id,
+                session: TmuxSessionId(0),
+                entry_tab: Some(g.tab_id),
+                current: "deploys".into(),
+            })
+        );
+        feed(r, &g, "%session-renamed $0 other\n", window, cx);
+        let i = r.ws.tab_index_of(g.id).expect("gateway tab");
+        assert_eq!(r.ws.tabs[i].name.as_deref(), Some("deploys"));
+        assert!(r.ws.set_tab_name(g.tab_id, None));
         let out = r
             .tmux_gateways
             .get_mut(&g.id)

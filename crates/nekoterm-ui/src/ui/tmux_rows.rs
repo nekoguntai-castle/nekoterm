@@ -106,6 +106,16 @@ pub fn session_title(host_label: &str, name: Option<&str>, with_name: bool) -> S
     }
 }
 
+/// What a session's entry in the main row shows: its title (`tmux@<host>`), or, when the person
+/// named the tab (before tmux attached, or since), their name followed by the title in brackets,
+/// so both the name they chose and where the session runs are in view.
+pub fn entry_title(tab_name: Option<&str>, session_title: &str) -> String {
+    match tab_name.map(str::trim) {
+        Some(n) if !n.is_empty() => format!("{n} ({session_title})"),
+        _ => session_title.to_string(),
+    }
+}
+
 /// One tmux window of a session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowItem {
@@ -594,6 +604,21 @@ pub fn second_row_view(
 mod tests {
     use super::*;
     use crate::tab_mark::hue_of;
+
+    #[test]
+    fn an_entry_the_person_named_shows_the_name_and_the_session_title() {
+        assert_eq!(entry_title(None, "tmux@web"), "tmux@web");
+        assert_eq!(
+            entry_title(Some("deploys"), "tmux@web"),
+            "deploys (tmux@web)"
+        );
+        assert_eq!(
+            entry_title(Some("deploys"), "tmux@web \u{b7} work"),
+            "deploys (tmux@web \u{b7} work)"
+        );
+        // A blank name is no name.
+        assert_eq!(entry_title(Some("  "), "tmux@web"), "tmux@web");
+    }
 
     fn win(tab_id: u64, label: &str) -> WindowItem {
         WindowItem {

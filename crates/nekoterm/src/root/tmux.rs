@@ -210,6 +210,9 @@ pub(super) enum TmuxRename {
     Session {
         gateway: PaneId,
         session: TmuxSessionId,
+        /// The entry's tab when the person named it: its name is what the prompt starts with and
+        /// what the answer replaces.
+        entry_tab: Option<u64>,
         current: String,
     },
     /// A session's entry before tmux has said which session it is: nothing to rename yet.
@@ -527,14 +530,24 @@ impl Root {
             .find(|s| s.gateway_tab == tab_id)?
             .gateway_pane;
         let controller = &self.tmux_gateways.get(&gateway)?.controller;
-        Some(match (controller.session_id(), controller.session_name()) {
-            (Some(session), Some(current)) => TmuxRename::Session {
-                gateway,
-                session,
-                current,
+        // A name the person gave the entry (before tmux attached, or since) is what it shows
+        // first: the prompt starts with it, and a new answer replaces it. Without one, the
+        // prompt starts with the session's name as tmux has it.
+        let label = self
+            .ws
+            .tab_index_by_id(tab_id)
+            .and_then(|i| self.ws.tabs[i].name.clone());
+        Some(
+            match (controller.session_id(), controller.session_raw_name()) {
+                (Some(session), Some(raw)) => TmuxRename::Session {
+                    gateway,
+                    session,
+                    entry_tab: label.is_some().then_some(tab_id),
+                    current: label.unwrap_or(raw),
+                },
+                _ => TmuxRename::SessionUnnamed,
             },
-            _ => TmuxRename::SessionUnnamed,
-        })
+        )
     }
 
     /// Ask for a new tmux name (a window's or the session's) and send it to tmux. The tab shows
@@ -596,6 +609,7 @@ impl Root {
             TmuxRename::Session {
                 gateway,
                 session,
+                entry_tab,
                 current,
             } => app::PromptSpec {
                 title: "Rename tmux session".into(),
@@ -603,7 +617,7 @@ impl Root {
                 initial: current.clone(),
                 allow_empty: false,
                 confirm_label: "Rename".into(),
-                then: Rc::new(move |name, _window, cx| {
+                then: Rc::new(move |name, window, cx| {
                     this.update(cx, |r, cx| {
                         if name == current {
                             return;
@@ -621,6 +635,11 @@ impl Root {
                             Some(out) => {
                                 r.write_tmux_gateway(gateway, &out, cx);
                                 r.show_tmux_notices(gateway, cx);
+                                // The name the person gave the entry follows the new one: it
+                                // is not erased, and it is not left saying the old name.
+                                if let Some(tab) = entry_tab {
+                                    r.set_tab_name(tab, &name, window, cx);
+                                }
                             }
                             None => r.toast(
                                 ToastLevel::Info,
@@ -831,10 +850,10 @@ impl Root {
             .map(|e| {
                 let mut s = all[e.tab_index].clone();
                 if let Some(b) = &e.session {
-                    // A name the person gave the tab (Rename tab) wins over the session's title.
-                    if self.ws.tabs[e.tab_index].name.is_none() {
-                        s.title = b.title.clone();
-                    }
+                    // A name the person gave the tab (Rename tab) comes first, with the
+                    // session's title after it.
+                    s.title =
+                        tmux_rows::entry_title(self.ws.tabs[e.tab_index].name.as_deref(), &b.title);
                     s.tmux = false;
                     s.session = Some(crate::ui::tabs::SessionSpec {
                         windows: b.windows,
@@ -870,10 +889,9 @@ impl Root {
         let n = rows.main.len();
         for (pos, e) in rows.main.iter().enumerate() {
             numbers[e.tab_index] = crate::ui::tab_number::label(pos, n);
-            if let Some(b) = &e.session
-                && self.ws.tabs[e.tab_index].name.is_none()
-            {
-                specs[e.tab_index].title = b.title.clone();
+            if let Some(b) = &e.session {
+                specs[e.tab_index].title =
+                    tmux_rows::entry_title(self.ws.tabs[e.tab_index].name.as_deref(), &b.title);
             }
         }
         for s in self.tmux_sessions(&specs) {
@@ -2096,14 +2114,8 @@ impl Root {
                     need_notify = true;
                 }
                 TmuxUiAction::SessionRenamed => {
-                    // The row title, the picker and the Overview read the name when drawn. The
-                    // name lives in tmux: a tab name given to the entry before would hide it.
-                    if let Some(i) = self.ws.tab_index_of(gateway_id) {
-                        let tab_id = self.ws.tabs[i].id;
-                        if self.ws.set_tab_name(tab_id, None) {
-                            self.schedule_session_save(cx);
-                        }
-                    }
+                    // The row title, the picker and the Overview read the name when drawn. A
+                    // name the person gave the entry stays: it shows with the session's title.
                     need_title_refresh = true;
                 }
                 TmuxUiAction::Exited { reason, torn_down } => {
