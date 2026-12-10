@@ -16,6 +16,7 @@
 # group   script (ordered longest-first within each group for E2E_JOBS scheduling)
 gui       e2e-autolock.sh
 gui       e2e-shell-integration.sh
+gui       e2e-tmux.sh
 gui       e2e-update.sh
 gui       e2e-keychain-wait.sh
 gui       e2e-bindings.sh

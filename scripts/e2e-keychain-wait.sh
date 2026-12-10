@@ -55,7 +55,7 @@ grep -q ready "$OUT/fake.log" || { echo "the fake secret service did not start (
 
 N=$((90 + RANDOM % 500)); while [ -e "/tmp/.X11-unix/X$N" ]; do N=$((N + 1)); done
 export DISPLAY=:$N
-Xvfb "$DISPLAY" -screen 0 1280x800x24 >"$OUT/xvfb.log" 2>&1 & XVFB=$!
+Xvfb "$DISPLAY" -screen 0 1280x800x24 -noreset >"$OUT/xvfb.log" 2>&1 & XVFB=$!
 trap 'kill ${POKER:-0} ${APP:-0} $XVFB $FAKE $BUS 2>/dev/null; rm -rf "$PRIV"' EXIT
 for _ in $(seq 50); do [ -e "/tmp/.X11-unix/X$N" ] && break; sleep 0.1; done
 XI="python3 $ROOT/scripts/xinput.py"
