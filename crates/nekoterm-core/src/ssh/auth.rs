@@ -844,6 +844,13 @@ fn is_wrong_passphrase(e: &russh::keys::Error, legacy_pem: bool) -> bool {
 
 const PROC_TYPE_ENCRYPTED: &[u8] = b"Proc-Type: 4,ENCRYPTED";
 
+/// Whether this is a legacy encrypted PEM: the marker is in the header block.
+fn is_legacy_encrypted_pem(bytes: &[u8]) -> bool {
+    bytes
+        .windows(PROC_TYPE_ENCRYPTED.len())
+        .any(|w| w == PROC_TYPE_ENCRYPTED)
+}
+
 async fn try_keys(
     handle: &mut Handle<ClientHandler>,
     ctx: &AuthCtx<'_>,
@@ -2301,5 +2308,35 @@ mod tests {
             MAX_PASSPHRASE_ATTEMPTS as usize,
             "asked again, like for any wrong passphrase"
         );
+    }
+
+    #[test]
+    fn only_decode_errors_of_a_legacy_pem_count_as_a_wrong_passphrase() {
+        use russh::keys::Error as E;
+        let unsupported = E::UnsupportedKeyType {
+            key_type_string: "DSA".into(),
+            key_type_raw: Vec::new(),
+        };
+        assert!(
+            !is_wrong_passphrase(&unsupported, true),
+            "an unsupported key type is not the passphrase's fault"
+        );
+        assert!(!is_wrong_passphrase(&E::CouldNotReadKey, false));
+        assert!(!is_wrong_passphrase(&E::IO(std::io::Error::other("x")), true));
+        assert!(is_wrong_passphrase(&E::KeyIsCorrupt, true));
+        assert!(!is_wrong_passphrase(&E::KeyIsCorrupt, false));
+    }
+
+    #[test]
+    fn the_legacy_marker_counts_only_in_the_header_block() {
+        let header = b"-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00\n\nAAAA\n-----END RSA PRIVATE KEY-----\n";
+        assert!(is_legacy_encrypted_pem(header));
+        let crlf = b"-----BEGIN RSA PRIVATE KEY-----\r\nProc-Type: 4,ENCRYPTED\r\nDEK-Info: AES-128-CBC,00\r\n\r\nAAAA\r\n-----END RSA PRIVATE KEY-----\r\n";
+        assert!(is_legacy_encrypted_pem(crlf));
+        // The same text elsewhere (a comment line before the key, the body) is not the header.
+        let elsewhere = b"# Proc-Type: 4,ENCRYPTED\n-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n";
+        assert!(!is_legacy_encrypted_pem(elsewhere));
+        let in_body = b"-----BEGIN RSA PRIVATE KEY-----\n\nProc-Type: 4,ENCRYPTED\n-----END RSA PRIVATE KEY-----\n";
+        assert!(!is_legacy_encrypted_pem(in_body));
     }
 }
