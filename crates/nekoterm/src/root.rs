@@ -3500,8 +3500,7 @@ impl Root {
                     RemoteDesktopViewEvent::Established => {
                         this.sync_pane_visibility(cx);
                         this.quick_established(id, cx);
-                        if !v.read(cx).is_edited()
-                            && let Some(b) = v.read(cx).bookmark_id().map(str::to_string)
+                        if let Some(b) = v.read(cx).bookmark_id().map(str::to_string)
                             && let Some((t, tgt, kind)) = ht.clone()
                         {
                             app::with_store(
@@ -6621,7 +6620,7 @@ impl Root {
                     }
                 }
                 Pane::Local(v) if now => v.update(cx, |v, _| v.set_viewport(sz, window)),
-                Pane::RemoteDesktop(v) => v.update(cx, |v, _| v.set_pane_size(sz)),
+                Pane::RemoteDesktop(v) => v.update(cx, |v, cx| v.set_pane_size(sz, cx)),
                 Pane::Local(_) | Pane::Notice(_) => {}
             }
         }
@@ -8915,6 +8914,7 @@ impl Root {
         // toolbar acts on.
         self.track_window_question(window, cx);
         self.follow_files_focus(window, cx);
+        self.sync_ai_private(cx);
         let owner = self.focus_state(window, cx).owner();
         self.publish_gate(window, cx);
         if let Some(intent) = self.intent.take()
@@ -9037,6 +9037,7 @@ impl Root {
             })
         });
         gate_stale
+            || self.ai_panel.read(cx).pane_private() != self.active_pane_is_private(cx)
             || (self.focus_target(owner, cx).is_some()
                 && self.focus_place(owner, window, cx) != Place::Owner)
     }
@@ -10983,6 +10984,16 @@ impl Root {
         }
     }
 
+    /// Tell the AI panel whether the active pane is Private (a display hint; the send path asks
+    /// Root again). Runs with the other state bookkeeping in `sync_focus_with`, and the frame's
+    /// safety net (`focus_needs_attention`) asks for it when the panel is behind; never from
+    /// `render`.
+    fn sync_ai_private(&mut self, cx: &mut Context<Self>) {
+        let active_private = self.active_pane_is_private(cx);
+        self.ai_panel
+            .update(cx, |panel, cx| panel.set_pane_private(active_private, cx));
+    }
+
     fn active_pane_is_private(&self, _cx: &gpui::App) -> bool {
         self.ws
             .tabs
@@ -12217,6 +12228,10 @@ impl Root {
         if panes::zoom_hides_prompt(Some(zoomed), &prompts) && self.ws.end_zoom(tab) {
             self.sync_pane_visibility(cx);
             self.apply_sizes(window, cx);
+            // Nothing the user pressed ended it: say why the view changed.
+            if let Some(text) = panes::zoom_end_notice(Some(zoomed), &prompts) {
+                self.toast(ToastLevel::Info, text, cx);
+            }
             cx.notify();
             return true;
         }
@@ -14656,6 +14671,7 @@ impl Root {
             },
             |root: &mut Root, found, window, cx| {
                 let mut adopted = Vec::new();
+                let mut pin_copies: Vec<(String, String)> = Vec::new();
                 for (pane, found_bm) in found {
                     root.quick_saves.resolved(pane, found_bm.is_some());
                     if let Some((b, fp)) = found_bm
@@ -14680,6 +14696,17 @@ impl Root {
                         if let Pane::Ssh(v) = &ps.view {
                             let v = v.clone();
                             v.update(cx, |v, cx| v.adopt_bookmark(b.id.clone(), dest.clone(), cx));
+                        }
+                        // The pinned folders of the quick-connect address go with the tab: the
+                        // bookmark has its own pin namespace (copied, not moved: another tab may
+                        // still use the old address).
+                        if let Some(old) = &old_host
+                            && let Some(from) = crate::files::pins::pin_host_key_for(old)
+                            && let Some(to) = crate::files::pins::pin_host_key_for(
+                                &files_toggle::HostKey::Bookmark(b.id.clone()),
+                            )
+                        {
+                            pin_copies.push((from, to));
                         }
                         // If a docked Files browser was open for the quick-connect host and no
                         // other tab pane still uses that quick-connect host key, adopt the dock
@@ -14745,6 +14772,33 @@ impl Root {
                 }
                 if !adopted.is_empty() {
                     root.apply_to_pane_ids(&adopted, window, cx);
+                }
+                if !pin_copies.is_empty()
+                    && let Some(svc) = app::services(cx)
+                {
+                    // The store tells every Files view to reload its pins when this lands.
+                    app::bg_in(
+                        window,
+                        cx,
+                        move || {
+                            pin_copies
+                                .iter()
+                                .filter(|(from, to)| {
+                                    svc.store().copy_pinned_paths(from, to).is_err()
+                                })
+                                .count()
+                        },
+                        |root: &mut Root, failed, _, cx| {
+                            if failed > 0 {
+                                root.toast(
+                                    ToastLevel::Warning,
+                                    "The pinned folders could not be copied to the new bookmark."
+                                        .into(),
+                                    cx,
+                                );
+                            }
+                        },
+                    );
                 }
                 cx.notify();
             },
@@ -17593,9 +17647,6 @@ impl Render for Root {
             ));
         });
         self.settle_activity();
-        let active_private = self.active_pane_is_private(cx);
-        self.ai_panel
-            .update(cx, |panel, _| panel.set_pane_private(active_private));
         if self.widgets_panel_visible {
             let fleet = self.fleet_summary(cx);
             self.widgets_panel.update(cx, |w, _| w.set_fleet(fleet));

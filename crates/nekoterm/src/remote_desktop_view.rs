@@ -542,6 +542,28 @@ pub struct SessionToggles {
     pub scale_to_fit: bool,
 }
 
+/// Reconnect keeps the toggles of this tab (`SessionToggles`), not the bookmark's. Each toggle
+/// whose state in the tab differs from what the bookmark starts a tab with is named, so the
+/// banner says what Reconnect will keep. `auto_resize` is skipped for VNC by the caller.
+fn toggle_difference_notes(tab: SessionToggles, bookmark: SessionToggles) -> Vec<String> {
+    let word = |on: bool| if on { "on" } else { "off" };
+    let mut notes = Vec::new();
+    for (name, now, saved) in [
+        ("Auto-resize", tab.auto_resize, bookmark.auto_resize),
+        ("View only", tab.view_only, bookmark.view_only),
+        ("Scale to fit", tab.scale_to_fit, bookmark.scale_to_fit),
+    ] {
+        if now != saved {
+            notes.push(format!(
+                "Reconnecting keeps {name} {} in this tab (the bookmark has it {}).",
+                word(now),
+                word(saved)
+            ));
+        }
+    }
+    notes
+}
+
 /// Where a desktop resize the client asked for stands (`ResizeState::phase`). The size the
 /// desktop has reached is the view's `fb_size`; this holds only what was asked, so "asked for"
 /// and "reached" are no longer one field. Every request ends: the session answers each
@@ -895,6 +917,9 @@ pub struct RemoteDesktopView {
     restart_guard: crate::streams::restart::RestartGuard,
     _poll_task: Option<Task<()>>,
     _resize_task: Option<Task<()>>,
+    /// Retries a `CancelResize` the full command channel refused, until it is given (or the
+    /// session ends). A timer, not a frame: nothing is delivered from `render`.
+    _owed_cancel_task: Option<Task<()>>,
     _dialog_focus_in: Option<Subscription>,
     _focus_in: Option<Subscription>,
     _focus_out: Option<Subscription>,
@@ -972,6 +997,7 @@ impl RemoteDesktopView {
             restart_guard: crate::streams::restart::RestartGuard::default(),
             _poll_task: None,
             _resize_task: None,
+            _owed_cancel_task: None,
             _dialog_focus_in: None,
             _focus_in: None,
             _focus_out: None,
@@ -1030,7 +1056,10 @@ impl RemoteDesktopView {
     }
 
     pub fn bookmark_id(&self) -> Option<&str> {
-        self.plan.bookmark_id.as_deref()
+        crate::session_down::bookmark_if_unedited(
+            self.down_state.edited(),
+            self.plan.bookmark_id.as_deref(),
+        )
     }
 
     pub fn title(&self) -> String {
@@ -1099,6 +1128,7 @@ impl RemoteDesktopView {
 
     fn reset_resize_state(&mut self) {
         self._resize_task = None;
+        self._owed_cancel_task = None;
         self.resize.reset();
     }
 
@@ -1160,8 +1190,7 @@ impl RemoteDesktopView {
     }
 
     fn schedule_dynamic_resize(&mut self, vw: f32, vh: f32, cx: &mut Context<Self>) {
-        // Called on every render: the tick on which an owed cancel goes out.
-        self.deliver_owed_cancel();
+        // Called when the size, the support or the toggles change (never from `render`).
         let allowed = self.resize_allowed();
         let Some((w, h)) = self
             .resize
@@ -1177,7 +1206,7 @@ impl RemoteDesktopView {
             cx.background_executor()
                 .timer(Duration::from_millis(250))
                 .await;
-            let _ = this.update(cx, |view, _cx| {
+            let _ = this.update(cx, |view, cx| {
                 // A cancel still owed goes before any new request.
                 view.deliver_owed_cancel();
                 // (Still owed means the channel is full: the request below fails too and ends.)
@@ -1201,13 +1230,22 @@ impl RemoteDesktopView {
                         asked: (w, h),
                         result: ResizeResult::Cancelled,
                     });
+                    // Nothing else would ask again (a frame used to): ask once more after the
+                    // debounce, so a full channel cannot leave the desktop at the wrong size.
+                    if let Some((vw, vh)) = view.viewport_pixels() {
+                        view.schedule_dynamic_resize(vw, vh, cx);
+                    }
                 }
             });
         }));
     }
 
-    pub fn set_pane_size(&mut self, size: gpui::Size<Pixels>) {
+    pub fn set_pane_size(&mut self, size: gpui::Size<Pixels>, cx: &mut Context<Self>) {
         self.pane_size = Some(size);
+        // The layout changed the pane: the resize wish is worked out here, not on a frame.
+        if let Some((vw, vh)) = self.viewport_pixels() {
+            self.schedule_dynamic_resize(vw, vh, cx);
+        }
     }
 
     pub fn apply(&mut self, settings: &TermSettings, theme: Arc<Theme>, cx: &mut Context<Self>) {
@@ -1534,6 +1572,10 @@ impl RemoteDesktopView {
                 // An answer to our request, or a resize the server started (`ResizeState`).
                 let old = std::mem::replace(&mut self.desktop_size, self.fb_size);
                 self.resize.resized(old, self.desktop_size);
+                // The server's own resize may leave the pane wanting another size.
+                if let Some((vw, vh)) = self.viewport_pixels() {
+                    self.schedule_dynamic_resize(vw, vh, cx);
+                }
                 cx.notify();
                 (true, false)
             }
@@ -1917,6 +1959,15 @@ impl RemoteDesktopView {
         {
             notes.push("Reconnecting sends the password you typed in this tab.".into());
         }
+        // An edited tab is no longer the bookmark's: there is nothing to compare with.
+        if self.bookmark_id().is_some() {
+            let mut start = self.plan.start_toggles;
+            if self.plan.protocol != RemoteDesktopProtocol::Rdp {
+                // Auto-resize is RDP-only; a VNC tab never shows it.
+                start.auto_resize = self.toggles.auto_resize;
+            }
+            notes.extend(toggle_difference_notes(self.toggles, start));
+        }
         f(DownBanner {
             shown: &shown,
             notes,
@@ -2077,7 +2128,7 @@ impl RemoteDesktopView {
             self.release_held_inputs();
         }
         self.toggles.view_only = view_only;
-        self.cancel_resize();
+        self.cancel_resize(cx);
         if !view_only && let Some((vw, vh)) = self.viewport_pixels() {
             self.schedule_dynamic_resize(vw, vh, cx);
         }
@@ -2103,14 +2154,36 @@ impl RemoteDesktopView {
 
     /// Stop resizing on both sides at once: the view's state and the session's queued or in-flight
     /// request (`RemoteDesktopCommand::CancelResize`). The only caller of `ResizeState::cancel`.
-    fn cancel_resize(&mut self) {
+    fn cancel_resize(&mut self, cx: &mut Context<Self>) {
         self.resize.cancel();
         self._resize_task = None;
         if let Some(s) = &self.session
             && !s.try_send(RemoteDesktopCommand::CancelResize)
         {
             self.resize.cancel_not_delivered();
+            self.retry_owed_cancel(cx);
         }
+    }
+
+    /// A timer that gives the session the `CancelResize` it refused, until it is given or the
+    /// session is gone (`reset_resize_state` drops the task).
+    fn retry_owed_cancel(&mut self, cx: &mut Context<Self>) {
+        self._owed_cancel_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let more = this
+                    .update(cx, |view, _| {
+                        view.deliver_owed_cancel();
+                        view.resize.cancel_owed() && view.session.is_some()
+                    })
+                    .unwrap_or(false);
+                if !more {
+                    break;
+                }
+            }
+        }));
     }
 
     /// Send a `CancelResize` the full command channel refused earlier (`CancelDelivery::Owed`).
@@ -2125,7 +2198,7 @@ impl RemoteDesktopView {
 
     fn toggle_auto_resize(&mut self, cx: &mut Context<Self>) {
         self.toggles.auto_resize = !self.toggles.auto_resize;
-        self.cancel_resize();
+        self.cancel_resize(cx);
         if self.toggles.auto_resize
             && let Some((vw, vh)) = self.viewport_pixels()
         {
@@ -2603,9 +2676,6 @@ impl Render for RemoteDesktopView {
         }
         if let Some(err) = self.pending_pw_prompt.take() {
             self.open_password_prompt(err, window, cx);
-        }
-        if let Some((vw, vh)) = self.viewport_pixels() {
-            self.schedule_dynamic_resize(vw, vh, cx);
         }
         let p = palette::current(cx);
         let bar = self.bar(&p, cx);
@@ -3233,6 +3303,24 @@ mod tests {
         );
     }
 
+    /// Review: a `RequestResize` the full command channel refused ends `Cancelled` and nothing
+    /// else would ask again (render used to): the refusal re-schedules the wish.
+    #[test]
+    fn a_refused_resize_request_asks_again() {
+        let mut r = supported();
+        let a = ask(&mut r, (1600, 1000), (800, 600));
+        r.outcome(out(a, (1600, 1000), ResizeResult::Cancelled));
+        assert_eq!(
+            r.want(Some((1600, 1000)), (800, 600), true),
+            Some((1600, 1000)),
+            "the state allows a new request"
+        );
+        let src = include_str!("remote_desktop_view.rs");
+        let at = src.find("if !given {").expect("the refused branch");
+        let body = &src[at..src.len().min(at + 700)];
+        assert!(body.contains("schedule_dynamic_resize"), "{body}");
+    }
+
     #[test]
     fn resize_state_ids_are_new_for_every_request() {
         let mut r = supported();
@@ -3540,6 +3628,53 @@ mod tests {
                 assert_eq!(sent, 1);
             }
         }
+    }
+
+    /// Audit 3 P6: Reconnect keeps the tab's toggles; the banner names each one that differs
+    /// from what the bookmark starts with.
+    #[test]
+    fn the_banner_names_a_toggle_the_bookmark_has_otherwise() {
+        let bm = SessionToggles {
+            auto_resize: true,
+            view_only: false,
+            scale_to_fit: true,
+        };
+        assert!(toggle_difference_notes(bm, bm).is_empty());
+        let tab = SessionToggles {
+            auto_resize: false,
+            view_only: true,
+            scale_to_fit: true,
+        };
+        let notes = toggle_difference_notes(tab, bm);
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert_eq!(
+            notes,
+            vec![
+                "Reconnecting keeps Auto-resize off in this tab (the bookmark has it on)."
+                    .to_string(),
+                "Reconnecting keeps View only on in this tab (the bookmark has it off)."
+                    .to_string(),
+            ]
+        );
+    }
+
+    /// Audit 3 P10: the render function does not advance the resize state or deliver an owed
+    /// cancel; those run from events and a timer.
+    #[test]
+    fn render_does_not_write_the_resize_state() {
+        let src = include_str!("remote_desktop_view.rs");
+        let at = src
+            .find("impl Render for RemoteDesktopView")
+            .expect("render impl");
+        // The whole impl: it holds `render` and nothing else, up to its closing brace.
+        let end = src[at..].find("\n}\n").map_or(src.len(), |e| at + e);
+        let body = &src[at..end];
+        assert!(body.len() > 1500, "the scan covers the whole render fn");
+        // The one use is the canvas prepaint, which defers it out of the frame on a size change.
+        assert_eq!(body.matches("schedule_dynamic_resize").count(), 1);
+        let use_at = body.find("schedule_dynamic_resize").unwrap_or(0);
+        assert!(body[use_at.saturating_sub(300)..use_at].contains("cx.defer("));
+        assert!(!body.contains("deliver_owed_cancel"), "{body}");
     }
 
     #[test]
