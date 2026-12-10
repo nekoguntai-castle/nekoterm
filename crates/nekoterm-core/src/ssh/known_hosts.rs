@@ -1652,15 +1652,22 @@ mod tests {
         let p = d.path().join("kh");
         let original = utf16le_file(&format!("@revoked legacy.example {K1}\r\n"));
         std::fs::write(&p, &original).expect("w");
-        let want = |e: &std::io::Error| e.to_string().contains("UTF-16") && e.to_string().contains("UTF-8");
-        let e = check(&p, "legacy.example", 22, &key(K1)).expect_err("a UTF-16 file is not read as empty");
+        let want = |e: &std::io::Error| {
+            e.to_string().contains("UTF-16") && e.to_string().contains("UTF-8")
+        };
+        let e = check(&p, "legacy.example", 22, &key(K1))
+            .expect_err("a UTF-16 file is not read as empty");
         assert!(want(&e), "{e}");
         let e = append(&p, "new.example", 22, &key(K2), false).expect_err("never appended to");
         assert!(want(&e), "{e}");
         let e = replace(&p, "legacy.example", 22, &key(K2), false).expect_err("never rewritten");
         assert!(want(&e), "{e}");
         assert!(list_entries(&p).is_err());
-        assert_eq!(std::fs::read(&p).expect("r"), original, "the file is untouched");
+        assert_eq!(
+            std::fs::read(&p).expect("r"),
+            original,
+            "the file is untouched"
+        );
         // A file with a NUL byte anywhere is not text either.
         std::fs::write(&p, b"# a\0b\n").expect("w");
         assert!(check(&p, "legacy.example", 22, &key(K1)).is_err());

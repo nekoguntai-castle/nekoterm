@@ -281,15 +281,14 @@ pub(crate) async fn start(
 ) -> Result<(ShellSession, mpsc::Receiver<ShellEvent>), SshError> {
     // Any failure of the requests (refusal, silence, lost connection) closes the channel: a
     // channel dropped without a close stays open on the server.
-    let (x11_grant, agent_grant) = match setup_requests(&mut channel, opts, x11, agent_forward)
-        .await
-    {
-        Ok(g) => g,
-        Err(e) => {
-            let _ = channel.close().await;
-            return Err(e);
-        }
-    };
+    let (x11_grant, agent_grant) =
+        match setup_requests(&mut channel, opts, x11, agent_forward).await {
+            Ok(g) => g,
+            Err(e) => {
+                let _ = channel.close().await;
+                return Err(e);
+            }
+        };
     start_io(channel, loss, torn_down, x11_grant, agent_grant)
 }
 
