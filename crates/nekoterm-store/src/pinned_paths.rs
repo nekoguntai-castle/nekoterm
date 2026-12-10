@@ -435,15 +435,6 @@ impl Store {
         }
         Ok(deleted)
     }
-
-    /// Remove all pinned paths associated with a bookmark id.
-    pub fn remove_pinned_paths_for_bookmark(&self, bookmark_id: &str) -> Result<()> {
-        let deleted = self.with_tx(|tx| delete_for_bookmark_raw(tx, bookmark_id))?;
-        if deleted > 0 {
-            self.notify_event(&crate::store::StoreEvent::PinnedPathsChanged);
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]

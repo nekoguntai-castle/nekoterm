@@ -897,9 +897,7 @@ fn strip_escape_sequences(raw: &str) -> String {
             skip_esc_sequence(&mut chars);
         } else if c == '\u{9B}' {
             skip_csi_body(&mut chars);
-        } else if c == '\u{9D}' {
-            skip_osc_body(&mut chars);
-        } else if matches!(c, '\u{90}' | '\u{98}' | '\u{9E}' | '\u{9F}') {
+        } else if matches!(c, '\u{90}' | '\u{98}' | '\u{9D}' | '\u{9E}' | '\u{9F}') {
             skip_string_terminated(&mut chars);
         } else {
             out.push(c);
@@ -919,7 +917,7 @@ fn skip_esc_sequence(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
         }
         ']' => {
             chars.next();
-            skip_osc_body(chars);
+            skip_string_terminated(chars);
         }
         'P' | 'X' | '^' | '_' => {
             chars.next();
@@ -953,18 +951,6 @@ fn skip_csi_body(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
             if (0x40..=0x7E).contains(&code) {
                 chars.next();
             }
-            break;
-        }
-    }
-}
-
-fn skip_osc_body(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
-    while let Some(c) = chars.next() {
-        if c == '\x07' || c == '\u{9C}' {
-            break;
-        }
-        if c == '\x1b' && chars.peek() == Some(&'\\') {
-            chars.next();
             break;
         }
     }
@@ -1012,7 +998,7 @@ pub fn sanitize_output(raw: &str) -> (Vec<String>, bool) {
             continue;
         }
         if c == '\u{9D}' {
-            skip_osc_body(&mut chars);
+            skip_string_terminated(&mut chars);
             continue;
         }
         if matches!(c, '\u{90}' | '\u{98}' | '\u{9E}' | '\u{9F}') {

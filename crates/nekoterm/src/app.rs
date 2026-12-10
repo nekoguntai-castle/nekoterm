@@ -497,6 +497,8 @@ pub enum AppRequest {
         bookmark_id: String,
     },
     Toast(ToastLevel, String),
+    /// A toast with an "Open folder" action that shows this folder in the file manager.
+    ToastOpenFolder(ToastLevel, String, std::path::PathBuf),
     /// Settings: forget a host that was allowed trusted X11 forwarding (by host key fingerprint).
     /// The root applies it to its own copy of the list at once and writes the store.
     RevokeX11Host(String),

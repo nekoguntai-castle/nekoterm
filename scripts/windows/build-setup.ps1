@@ -30,6 +30,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
+. (Join-Path $PSScriptRoot 'lib.ps1')
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 function Fail([string]$m) { throw "build-setup.ps1: $m" }
@@ -38,14 +39,6 @@ $Zip = & $full $Zip
 $OutDir = & $full $OutDir
 if (-not (Test-Path -LiteralPath $Zip -PathType Leaf)) { Fail "zip not found: $Zip" }
 $Triples = @{ arm64 = 'aarch64-pc-windows-msvc'; x64 = 'x86_64-pc-windows-msvc' }
-
-function Get-PeMachine([string]$Path) {
-    $b = [System.IO.File]::ReadAllBytes($Path)
-    if ($b.Length -lt 0x40 -or $b[0] -ne 0x4D -or $b[1] -ne 0x5A) { Fail "$Path is not a PE file" }
-    $pe = [BitConverter]::ToUInt32($b, 0x3C)
-    if ($pe + 6 -gt $b.Length -or [BitConverter]::ToUInt32($b, $pe) -ne 0x00004550) { Fail "$Path has no PE signature" }
-    switch ([BitConverter]::ToUInt16($b, $pe + 4)) { 0xAA64 { 'arm64' } 0x8664 { 'x64' } default { 'other' } }
-}
 
 # version.txt and arch.txt from the zip (one top-level folder).
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
