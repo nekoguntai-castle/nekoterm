@@ -27,7 +27,7 @@ rm -rf "$OUT/data"; export NEKOTERM_DATA_DIR=${NEKOTERM_DATA_DIR_OVERRIDE:-$OUT/
 N=$((90 + RANDOM % 500))
 while [ -e "/tmp/.X11-unix/X$N" ]; do N=$((N + 1)); done
 export DISPLAY=:$N
-Xvfb "$DISPLAY" -screen 0 1280x800x24 >"$OUT/xvfb.log" 2>&1 &
+Xvfb "$DISPLAY" -screen 0 1280x800x24 -noreset >"$OUT/xvfb.log" 2>&1 &
 XVFB=$!
 cleanup() { kill "${POKER:-0}" 2>/dev/null; kill "$XVFB" 2>/dev/null; }
 trap cleanup EXIT
