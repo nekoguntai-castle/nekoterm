@@ -1417,3 +1417,24 @@ fn closing_the_window_counts_an_attached_gateway_as_detached(cx: &mut TestAppCon
         );
     });
 }
+
+#[gpui::test]
+fn closing_a_background_session_entry_keeps_the_tab_that_was_shown(cx: &mut TestAppContext) {
+    let (root, cx) = test_root(cx);
+    root.update_in(cx, |r, window, cx| {
+        let (_, p) = add_plain_tab(r, "p", window, cx);
+        let g = add_gateway_tab(r, "g", window, cx);
+        attach(r, &g, window, cx);
+        let (_, _q) = add_plain_tab(r, "q", window, cx);
+        let p_idx = r.ws.tab_index_by_id(p).expect("p");
+        r.select(p_idx, window, cx);
+        assert_eq!(active_id(r), p);
+        let g_idx = r.ws.tab_index_by_id(g.tab_id).expect("g");
+        r.close_tab(g_idx, window, cx);
+        assert_eq!(
+            active_id(r),
+            p,
+            "closing a session entry in the background does not move the view"
+        );
+    });
+}
