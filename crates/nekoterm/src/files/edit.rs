@@ -176,26 +176,42 @@ impl RemoteBaseline {
     }
 
     /// Baseline for a download. `before` and `after` are the server attributes seen before the
-    /// read and after it.
+    /// read and after it. If they differ, the file changed while it was being read and the bytes
+    /// may be a mix of two versions, so no baseline is made (the caller refuses the download).
     pub fn from_download(
-        _before: &Attrs,
+        before: &Attrs,
         after: &Attrs,
         remote_hash: [u8; 32],
         observed_at: SystemTime,
-    ) -> RemoteBaseline {
-        RemoteBaseline::from_attrs(after, remote_hash, observed_at)
+    ) -> Result<RemoteBaseline, EditStartError> {
+        if before.size != after.size || before.mtime != after.mtime {
+            return Err(EditStartError::Rejected(
+                "The file changed on the server while it was being downloaded. Try again.",
+            ));
+        }
+        Ok(RemoteBaseline::from_attrs(after, remote_hash, observed_at))
     }
 
     /// True when size and mtime alone cannot prove the remote file is unchanged, so the content
     /// hash must be compared before an upload.
+    ///
+    /// A server mtime has one-second steps, so a same-size change within the second of the mtime we
+    /// saw leaves size and mtime as they were. That can only happen when the file was modified
+    /// close to the moment we looked at it; a file whose mtime lies further from `observed_at`
+    /// than the window cannot be changed in that way later. The test is therefore on how close the
+    /// mtime is to `observed_at`, not on how long ago the download was (a save after minutes is as
+    /// exposed as a save after one second). A server clock more than the window away from ours
+    /// defeats it: only then is size plus mtime trusted for a file changed in the second of the
+    /// baseline.
     pub fn needs_content_check(&self, a: &Attrs) -> bool {
-        let within_mtime_window = a.mtime.is_some()
-            && a.mtime == self.mtime
-            && self
-                .observed_at
-                .elapsed()
-                .is_ok_and(|d| d <= MTIME_HASH_WINDOW);
-        self.mtime.is_none() || self.size.is_none() || within_mtime_window
+        let (Some(_), Some(mtime)) = (self.size, self.mtime) else {
+            return true;
+        };
+        let Ok(observed) = self.observed_at.duration_since(std::time::UNIX_EPOCH) else {
+            return true;
+        };
+        a.mtime == Some(mtime)
+            && observed.as_secs().abs_diff(u64::from(mtime)) <= MTIME_HASH_WINDOW.as_secs()
     }
 
     /// True only when the remote entry is still a regular file with unchanged size and mtime.
@@ -1344,7 +1360,7 @@ async fn download_for_edit_with_opener(
     }
     let local_hash = sha256_bytes(&buf);
     let baseline =
-        RemoteBaseline::from_download(&before_attrs, &final_attrs, local_hash, SystemTime::now());
+        RemoteBaseline::from_download(&before_attrs, &final_attrs, local_hash, SystemTime::now())?;
 
     let lp = local_path.to_path_buf();
     let root = edit_tmp_root.to_path_buf();
@@ -1984,18 +2000,19 @@ mod tests {
     }
 
     #[test]
-    fn download_whose_attrs_changed_during_the_read_needs_a_content_check() {
+    fn download_whose_attrs_changed_during_the_read_is_refused() {
         let observed = SystemTime::now();
         let old = epoch_secs(observed) - 3600;
         let before = file_attrs(8, old);
         let after = file_attrs(9, old + 1);
-        let base = RemoteBaseline::from_download(&before, &after, sha256_bytes(b"x"), observed);
+        let res = RemoteBaseline::from_download(&before, &after, sha256_bytes(b"x"), observed);
         assert!(
-            base.needs_content_check(&after),
-            "an unstable baseline must force the hash check"
+            matches!(res, Err(EditStartError::Rejected(_))),
+            "a download whose attributes moved during the read must be refused"
         );
         // Unchanged attrs stay trusted.
-        let stable = RemoteBaseline::from_download(&before, &before, sha256_bytes(b"x"), observed);
+        let stable =
+            RemoteBaseline::from_download(&before, &before, sha256_bytes(b"x"), observed).unwrap();
         assert!(!stable.needs_content_check(&before));
     }
 
