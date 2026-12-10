@@ -855,7 +855,6 @@ impl Root {
     ) {
         let was_in_left = self.left_has_focus(window, cx);
         let changed = self.panel_saved != saved;
-        let quick_before = self.quick_drawer_prev_mode;
         // What the drawer's side goes back to when the drawer alone is toggled off
         // (`left_panel::quick_toggle`).
         let qc = View::QuickCommands;
@@ -891,11 +890,7 @@ impl Root {
         let floats_before = self.panel.floats;
         self.panel.floats = floats_before.off(sides).off(saved);
         self.floats_changed(floats_before, window, cx);
-        if save
-            && (changed
-                || self.view_last != last_before
-                || self.quick_drawer_prev_mode != quick_before)
-        {
+        if left_panel::show_sides_saves(save, changed, self.view_last != last_before) {
             self.save_panel(cx);
         }
         if !sides.shows(qc) && self.quick_drawer_opened_sidebar {
