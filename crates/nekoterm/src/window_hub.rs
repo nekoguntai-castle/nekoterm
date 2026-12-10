@@ -154,6 +154,15 @@ impl RegistryModel {
         self.order.len()
     }
 
+    /// The number the OS title of window `id` carries: its "Window N" number while more than one
+    /// window is open (a lone window needs no name), else None.
+    pub fn title_number(&self, id: WindowId) -> Option<usize> {
+        self.entries
+            .get(&id)
+            .filter(|_| self.order.len() > 1)
+            .map(|e| e.number)
+    }
+
     pub fn is_last(&self, id: WindowId) -> bool {
         self.order.len() <= 1 && self.entries.contains_key(&id)
     }
@@ -601,6 +610,31 @@ pub fn register_window(window: &Window, root: WeakEntity<Root>, cx: &mut App) {
             },
         );
     });
+    retitle_windows_later(cx);
+}
+
+/// The "Window N" number the OS title of `window` carries: Some while more than one window is
+/// open (the number the Move-to-window menu shows), else None.
+pub fn window_title_number(window: &Window, cx: &App) -> Option<usize> {
+    let id = window.window_handle().window_id();
+    cx.try_global::<AppRuntime>()?.registry.title_number(id)
+}
+
+/// Every terminal window sets its OS title again, after the window count changed (a lone window
+/// carries no number, two or more do). Deferred: the caller is inside a window's own update.
+fn retitle_windows_later(cx: &mut App) {
+    crate::view_window::later(
+        |cx| {
+            for (_, h, root) in live_roots(cx) {
+                let _ = h.update(cx, |_, window, cx| {
+                    if let Some(r) = root.upgrade() {
+                        r.update(cx, |r, cx| r.sync_os_title(window, cx));
+                    }
+                });
+            }
+        },
+        cx,
+    );
 }
 
 pub fn update_window_meta(window: &Window, title: String, tab_count: usize, cx: &mut App) {
@@ -746,6 +780,9 @@ pub fn prune_closed_windows(cx: &mut App) {
     }
     if sync_resumed {
         sync_auto_reconcile(true, cx);
+    }
+    if !gone.is_empty() {
+        retitle_windows_later(cx);
     }
     // A view window that went (closed by the system) or whose terminal windows all went.
     crate::view_window::prune(cx);
@@ -4897,6 +4934,11 @@ mod tests {
         assert_eq!(format_window_label(&others[0]), "Window 2 — beta");
         assert_eq!(format_window_label(&others[1]), "Window 3 — gamma (3 tabs)");
 
+        // The OS title carries the number only while there is more than one window.
+        assert_eq!(reg.title_number(w1), Some(1));
+        assert_eq!(reg.title_number(w2), Some(2));
+        assert_eq!(reg.title_number(WindowId::from(9)), None);
+
         reg.update_summary(w2, "prod".into(), 4);
         assert_eq!(
             format_window_label(reg.entry(w2).unwrap()),
@@ -4910,6 +4952,7 @@ mod tests {
 
         reg.unregister(w3);
         assert!(reg.is_last(w2));
+        assert_eq!(reg.title_number(w2), None, "a lone window is not numbered");
         assert_eq!(reg.active(), Some(w2));
 
         reg.unregister(w2);

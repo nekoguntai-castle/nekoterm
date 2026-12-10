@@ -1143,8 +1143,9 @@ impl Root {
         if self.focus_state(window, cx).blocks_content() || self.ws.tabs.is_empty() {
             return;
         }
-        let (specs, numbers) = self.picker_specs(cx);
-        let items = crate::ui::tabs::tab_picker_items_numbered(&specs, self.ws.active, &numbers);
+        // The main row's entries only: the list the button counts and the strip draws.
+        let (specs, active, numbers) = self.picker_list(cx);
+        let items = crate::ui::tabs::tab_picker_items_numbered(&specs, active, &numbers);
         self.show_tab_popup(TabMenuKind::Picker, items, at, window, cx);
     }
 
@@ -1190,7 +1191,7 @@ impl Root {
                     .and_then(|s| s.parse::<u64>().ok())
                     && self.ws.tab_index_by_id(tab_id).is_some()
                 {
-                    self.select_tmux_tab(tab_id, window, cx);
+                    self.select_main_entry(tab_id, window, cx);
                     self.tab_reveal = TAB_REVEAL_FRAMES;
                 }
             }

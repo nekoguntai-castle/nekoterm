@@ -311,6 +311,20 @@ pub fn main_tab_ids(rows: &Rows, tab_ids: &[u64]) -> Vec<u64> {
         .collect()
 }
 
+/// The number key each workspace tab has (index `i`: the tab at workspace place `i`), as the main
+/// row numbers them: by its place among the main-row entries, None for a tab the row leaves out
+/// (a session's window) and for the middle tabs of a long row (`tab_number::label`).
+pub fn numbers_by_tab_index(rows: &Rows, total: usize) -> Vec<Option<u8>> {
+    let n = rows.main.len();
+    let mut out = vec![None; total];
+    for (pos, e) in rows.main.iter().enumerate() {
+        if let Some(slot) = out.get_mut(e.tab_index) {
+            *slot = crate::ui::tab_number::label(pos, n);
+        }
+    }
+    out
+}
+
 /// The place of the workspace tab `tab_index` in the main row and the length of the row.
 pub fn menu_place(rows: &Rows, tab_index: usize) -> Option<(usize, usize)> {
     rows.main
@@ -739,6 +753,21 @@ mod tests {
         assert_eq!(at(0, -1), Some(3), "wraps");
         let single = build_rows(&[7], 0, &[]);
         assert_eq!(step_main(&single, 1), None);
+    }
+
+    #[test]
+    fn numbers_follow_the_main_row_place_not_the_workspace_place() {
+        // Workspace [1, G=2, w10, w11, 3]: the row is [1, G, 3]; the windows have no number.
+        let rows = build_rows(&TABS, 0, &one_session());
+        assert_eq!(
+            numbers_by_tab_index(&rows, TABS.len()),
+            vec![Some(1), Some(2), None, None, Some(3)]
+        );
+        let plain = build_rows(&[1, 2, 3], 0, &[]);
+        assert_eq!(
+            numbers_by_tab_index(&plain, 3),
+            vec![Some(1), Some(2), Some(3)]
+        );
     }
 
     #[test]

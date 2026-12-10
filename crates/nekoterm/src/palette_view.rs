@@ -122,7 +122,9 @@ impl LayoutEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TabEntry {
     pub tab_id: u64,
-    pub index: usize,
+    /// The number key the tab has in the main row (`tmux_rows::numbers_by_tab_index`); None for a
+    /// tab the row leaves out (a tmux window) and the middle tabs of a long row.
+    pub number: Option<u8>,
     pub title: String,
     pub protocol: String,
 }
@@ -138,10 +140,10 @@ impl TabEntry {
 
     pub fn hint(&self) -> String {
         let proto = crate::ui::display::display_text(&self.protocol, 24);
-        if proto.is_empty() {
-            format!("#{}", self.index + 1)
-        } else {
-            format!("#{} \u{b7} {}", self.index + 1, proto)
+        match (self.number, proto.is_empty()) {
+            (Some(n), true) => format!("#{n}"),
+            (Some(n), false) => format!("#{n} \u{b7} {proto}"),
+            (None, _) => proto,
         }
     }
 }
@@ -973,7 +975,7 @@ mod tests {
     fn tab(tab_id: u64, index: usize, title: &str, protocol: &str) -> TabEntry {
         TabEntry {
             tab_id,
-            index,
+            number: Some(index as u8 + 1),
             title: title.into(),
             protocol: protocol.into(),
         }
@@ -1034,6 +1036,18 @@ mod tests {
         // Hints and sanitization.
         assert_eq!(tabs[0].title(), "Switch to tab: prod-web");
         assert_eq!(tabs[0].hint(), "#1 \u{b7} SSH");
+        // A tab the main row leaves out (a tmux window) has no number; the main-row place wins
+        // over the workspace place.
+        let window = TabEntry {
+            number: None,
+            ..tab(12, 3, "main \u{203a} 1 editor", "SSH")
+        };
+        assert_eq!(window.hint(), "SSH");
+        let later = TabEntry {
+            number: Some(3),
+            ..tab(13, 4, "later", "")
+        };
+        assert_eq!(later.hint(), "#3");
         assert_eq!(bms[0].title(), "Connect: prod-db");
         assert_eq!(bms[0].hint(), "ops@10.0.1.5");
         let hostile = tab(99, 0, "a\nb\u{202e}c", "SSH\u{202e}");
@@ -1085,7 +1099,7 @@ mod tests {
                 p.set_tabs(
                     vec![TabEntry {
                         tab_id: 42,
-                        index: 0,
+                        number: Some(1),
                         title: "alpha-srv".into(),
                         protocol: "SSH".into(),
                     }],

@@ -860,16 +860,28 @@ impl Root {
         (specs, rows.active_main.unwrap_or(0), second)
     }
 
-    /// Every tab for the overflow picker, with the number key each main-row tab has: a tmux
-    /// window is listed as "<session> \u{203a} <window>" with no number (the main row leaves it
-    /// out, so no number key reaches it), and a session's gateway carries the session's title.
+    /// The overflow picker's list: exactly the main row's entries (the list the strip draws and
+    /// the picker button counts; a session's windows are on its second row, not here), the active
+    /// entry's place (a session's window counts as its session) and the number key each entry has.
+    pub(super) fn picker_list(&self, cx: &gpui::App) -> (Vec<TabSpec>, usize, Vec<Option<u8>>) {
+        let all = self.tab_specs(cx);
+        let rows = self.tmux_rows_for(&all);
+        let sessions = self.tmux_sessions(&all);
+        let (specs, active, _) = self.main_row_specs(&all, &rows, &sessions);
+        let n = specs.len();
+        let numbers = (0..n).map(|p| crate::ui::tab_number::label(p, n)).collect();
+        (specs, active, numbers)
+    }
+
+    /// Every tab for the palette, with the number key each main-row tab has: a tmux window is
+    /// listed as "<session> \u{203a} <window>" with no number (the main row leaves it out, so no
+    /// number key reaches it), and a session's gateway carries the session's title. The numbers
+    /// are the main row's (`tmux_rows::numbers_by_tab_index`), not the workspace places.
     pub(super) fn picker_specs(&self, cx: &gpui::App) -> (Vec<TabSpec>, Vec<Option<u8>>) {
         let mut specs = self.tab_specs(cx);
         let rows = self.tmux_rows_for(&specs);
-        let mut numbers = vec![None; specs.len()];
-        let n = rows.main.len();
-        for (pos, e) in rows.main.iter().enumerate() {
-            numbers[e.tab_index] = crate::ui::tab_number::label(pos, n);
+        let numbers = tmux_rows::numbers_by_tab_index(&rows, specs.len());
+        for e in &rows.main {
             if let Some(b) = &e.session
                 && self.ws.tabs[e.tab_index].name.is_none()
             {
