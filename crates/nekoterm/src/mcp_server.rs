@@ -218,4 +218,27 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert!(ds.search_bookmarks("nonexistent").unwrap().is_empty());
     }
+
+    #[test]
+    fn quick_command_text_never_leaves_over_mcp() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .create_quick_command(&nekoterm_store::QuickCommandInput {
+                name: "Deploy".into(),
+                text: "echo hunter2-token".into(),
+                enter: true,
+                description: "Runs the deploy".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let srv = McpServer::new(StoreDataSource::new(store));
+        let reply = srv
+            .handle_message(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_quick_commands","arguments":{}}}"#,
+            )
+            .unwrap();
+        assert!(!reply.contains("hunter2-token"), "{reply}");
+        assert!(reply.contains("Deploy"));
+        assert!(reply.contains("Runs the deploy"));
+    }
 }
