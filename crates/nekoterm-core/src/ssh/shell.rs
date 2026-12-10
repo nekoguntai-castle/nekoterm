@@ -221,7 +221,7 @@ pub(crate) const CHANNEL_OPEN_TIMEOUT: std::time::Duration = if cfg!(test) {
 
 /// How long after the timeout a channel open that finally succeeds is still closed again.
 const LATE_OPEN_GRACE: std::time::Duration = if cfg!(test) {
-    std::time::Duration::from_secs(10)
+    std::time::Duration::from_secs(3)
 } else {
     std::time::Duration::from_secs(120)
 };

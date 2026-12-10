@@ -917,6 +917,8 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
         answer_pty: bool,
         /// Answer the shell request with success.
         answer_shell: bool,
+        /// Answer the shell request with failure.
+        refuse_shell: bool,
         /// Wait this long before judging an agent-forward request (it then succeeds).
         agent_delay: Duration,
     }
@@ -976,6 +978,8 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
         ) -> Result<(), Self::Error> {
             if self.answer_shell {
                 session.channel_success(channel)?;
+            } else if self.refuse_shell {
+                session.channel_failure(channel)?;
             }
             Ok(())
         }
@@ -1216,6 +1220,85 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
             closes_seen(&closed, 1).await,
             "a channel that opened after the timeout is closed, not leaked"
         );
+        srv_task.abort();
+    }
+
+    /// The caller gives up (a cancelled tab, an aborted task) while the open is pending, and the
+    /// server answers afterwards: the channel it then opens is closed, not leaked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_open_that_the_server_answers_later_is_still_closed() {
+        let srv = SilentSrv {
+            hold_session: true,
+            ..SilentSrv::default()
+        };
+        let (held, closed) = (srv.held.clone(), srv.closed.clone());
+        let (conn, srv_task) = connect_to(srv, false).await;
+        let dropped = tokio::time::timeout(
+            Duration::from_millis(300),
+            conn.open_shell(&ShellOptions::default()),
+        )
+        .await;
+        assert!(dropped.is_err(), "the open was still pending when dropped");
+        let late = held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+            .expect("the held open");
+        late.accept().await;
+        assert!(
+            closes_seen(&closed, 1).await,
+            "a channel nobody waits for any more is closed"
+        );
+        srv_task.abort();
+    }
+
+    /// A dropped caller must not leave the open running for ever holding the connection handle.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_open_that_is_never_answered_gives_up_by_itself() {
+        let srv = SilentSrv {
+            hold_session: true,
+            ..SilentSrv::default()
+        };
+        let (conn, srv_task) = connect_to(srv, false).await;
+        let base = Arc::strong_count(&conn.handle);
+        let dropped = tokio::time::timeout(
+            Duration::from_millis(300),
+            conn.open_shell(&ShellOptions::default()),
+        )
+        .await;
+        assert!(dropped.is_err());
+        let mut gone = false;
+        // The bound is the open timeout plus the grace for a late answer (1.5 s + 3 s in tests).
+        for _ in 0..120 {
+            if Arc::strong_count(&conn.handle) == base {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(gone, "the open task still holds the connection handle");
+        srv_task.abort();
+    }
+
+    /// An optional request (agent forwarding) times out and is answered with success later;
+    /// then the shell request is refused. The late success is not the shell's answer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_reply_to_an_agent_request_is_not_taken_for_the_shell_answer() {
+        let srv = SilentSrv {
+            answer_pty: true,
+            refuse_shell: true,
+            agent_delay: Duration::from_millis(2200),
+            ..SilentSrv::default()
+        };
+        let (conn, srv_task) = connect_to(srv, true).await;
+        let r = tokio::time::timeout(
+            Duration::from_secs(20),
+            conn.open_shell(&ShellOptions::default()),
+        )
+        .await
+        .expect("the shell opens or fails by itself");
+        let err = r.err().expect("a refused shell must fail, not look accepted");
+        assert!(err.to_string().contains("refused"), "{err}");
         srv_task.abort();
     }
 }
