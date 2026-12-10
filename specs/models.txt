@@ -1,6 +1,6 @@
-# spec            config                         expected  when     (run by scripts/ci/tlc.sh)
+# spec            config                         expected  when     (expected: pass, or fail:<the one property TLC must report violated>)     (run by scripts/ci/tlc.sh)
 SshPool.tla       SshPool.cfg                    pass      pr
 SshPool.tla       SshPoolLive.cfg                pass      pr
 SshPool.tla       SshPoolBig.cfg                 pass      nightly
 LogRotation.tla   LogRotationOneProcess.cfg      pass      pr
-LogRotation.tla   LogRotationTwoProcesses.cfg    fail      pr
+LogRotation.tla   LogRotationTwoProcesses.cfg    fail:RotationNeverStops  pr
