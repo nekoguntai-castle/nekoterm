@@ -11,7 +11,7 @@ use crate::tmux_ui::{
 use crate::ui::display::tab_title_text;
 use crate::ui::flex::LayoutExt;
 use crate::ui::tmux_rows;
-use crate::ui::widgets::{ButtonKind, button};
+use crate::ui::widgets::Btn;
 use futures::StreamExt as _;
 use nekoterm_core::tmux_cc::{TmuxPaneId, TmuxSessionId, TmuxSplitAxis, TmuxWindowId};
 use nekoterm_store::Color;
@@ -1799,30 +1799,16 @@ impl Root {
                                 .flex_none()
                                 .hbox_center()
                                 .gap(px(6.0))
-                                .child(button(
-                                    ("tmux-ask-attach", pane_id.raw()),
-                                    "Attach native tabs",
-                                    ButtonKind::Primary,
-                                    true,
-                                    p,
-                                    move |_e, window, cx| {
+                                .child(Btn::primary(("tmux-ask-attach", pane_id.raw()), "Attach native tabs", p).on(move |_e, window, cx| {
                                         t_attach.update(cx, |r, cx| {
                                             r.attach_tmux_gateway(pane_id, window, cx);
                                         });
-                                    },
-                                ))
-                                .child(button(
-                                    ("tmux-ask-decline", pane_id.raw()),
-                                    "Detach / Keep raw",
-                                    ButtonKind::Secondary,
-                                    true,
-                                    p,
-                                    move |_e, window, cx| {
+                                    }))
+                                .child(Btn::secondary(("tmux-ask-decline", pane_id.raw()), "Detach / Keep raw", p).on(move |_e, window, cx| {
                                         t_decline.update(cx, |r, cx| {
                                             r.decline_tmux_gateway(pane_id, window, cx);
                                         });
-                                    },
-                                )),
+                                    })),
                         )
                         .into_any_element(),
                 )
@@ -1942,33 +1928,29 @@ impl Root {
                             .hbox_center()
                             .justify_end()
                             .gap(px(8.0))
-                            .child(button(
-                                ("tmux-gw-new-win", pane_id.raw()),
-                                "New tmux window",
-                                ButtonKind::Secondary,
-                                true,
-                                p,
-                                move |_e, _window, cx| {
+                            .child(
+                                Btn::secondary(
+                                    ("tmux-gw-new-win", pane_id.raw()),
+                                    "New tmux window",
+                                    p,
+                                )
+                                .on(move |_e, _window, cx| {
                                     t_new.update(cx, |r, cx| r.tmux_new_window(pane_id, cx));
-                                },
-                            ))
-                            .child(button(
-                                ("tmux-gw-detach", pane_id.raw()),
-                                "Detach tmux",
-                                ButtonKind::Danger,
-                                true,
-                                p,
-                                move |_e, window, cx| {
-                                    t_detach.update(cx, |r, cx| {
-                                        r.detach_tmux_gateway(
-                                            pane_id,
-                                            TmuxEnd::Detached,
-                                            window,
-                                            cx,
-                                        );
-                                    });
-                                },
-                            )),
+                                }),
+                            )
+                            .child(
+                                Btn::danger(("tmux-gw-detach", pane_id.raw()), "Detach tmux", p)
+                                    .on(move |_e, window, cx| {
+                                        t_detach.update(cx, |r, cx| {
+                                            r.detach_tmux_gateway(
+                                                pane_id,
+                                                TmuxEnd::Detached,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            ),
                     );
 
                 card = card.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {

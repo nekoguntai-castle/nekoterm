@@ -8,7 +8,7 @@ use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toast::ToastLevel;
-use crate::ui::widgets::{ButtonKind, button, checkbox, form_row, message, segment, segmented};
+use crate::ui::widgets::{Btn, checkbox, form_row, message, segment, segmented};
 use gpui::{
     App, AppContext, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, Styled,
@@ -476,12 +476,7 @@ impl Render for KeygenDialog {
                             .flex()
                             .flex_wrap()
                             .gap(px(8.0))
-                            .child(button(
-                                "kg-copy-pub",
-                                "Copy Public Key",
-                                ButtonKind::Secondary,
-                                true,
-                                &p,
+                            .child(Btn::secondary("kg-copy-pub", "Copy Public Key", &p).on(
                                 cx.listener(move |_this, _e, _w, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
                                         pub_copy.clone(),
@@ -492,18 +487,19 @@ impl Render for KeygenDialog {
                                     ));
                                 }),
                             ))
-                            .child(button(
-                                "kg-install-host",
-                                if self.copying {
-                                    gpui::SharedString::from("Installing...")
-                                } else {
-                                    install_label.into()
-                                },
-                                ButtonKind::Secondary,
-                                host_live.is_some() && !self.copying,
-                                &p,
-                                cx.listener(|this, _e, _w, cx| this.ask_install_on_host(cx)),
-                            )),
+                            .child(
+                                Btn::secondary(
+                                    "kg-install-host",
+                                    if self.copying {
+                                        gpui::SharedString::from("Installing...")
+                                    } else {
+                                        install_label.into()
+                                    },
+                                    &p,
+                                )
+                                .enabled(host_live.is_some() && !self.copying)
+                                .on(cx.listener(|this, _e, _w, cx| this.ask_install_on_host(cx))),
+                            ),
                     ),
             );
         }
@@ -517,26 +513,27 @@ impl Render for KeygenDialog {
         let footer = div()
             .flex()
             .gap(px(8.0))
-            .child(button(
-                "kg-generate",
-                if self.generating {
-                    "Generating..."
-                } else {
-                    "Generate"
-                },
-                ButtonKind::Primary,
-                !self.generating,
-                &p,
-                cx.listener(|this, _e, _w, cx| this.generate(cx)),
-            ))
-            .child(button(
-                "kg-close",
-                crate::i18n::t(locale, crate::i18n::Msg::BtnClose),
-                ButtonKind::Secondary,
-                true,
-                &p,
-                cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::CloseDialog)),
-            ));
+            .child(
+                Btn::primary(
+                    "kg-generate",
+                    if self.generating {
+                        "Generating..."
+                    } else {
+                        "Generate"
+                    },
+                    &p,
+                )
+                .enabled(!self.generating)
+                .on(cx.listener(|this, _e, _w, cx| this.generate(cx))),
+            )
+            .child(
+                Btn::secondary(
+                    "kg-close",
+                    crate::i18n::t(locale, crate::i18n::Msg::BtnClose),
+                    &p,
+                )
+                .on(cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::CloseDialog))),
+            );
 
         div()
             .id("keygen-dialog")

@@ -8,7 +8,7 @@ use crate::confirm::{confirm_click_in_grace, key_in_grace};
 use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
-use crate::ui::widgets::{ButtonKind, button};
+use crate::ui::widgets::Btn;
 use crate::x11::{Answer, allow_writes};
 use gpui::{
     Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
@@ -146,49 +146,31 @@ impl Render for X11TrustDialog {
             .flex()
             .gap(px(8.0))
             .child(
-                button(
-                    "x11-cancel",
-                    "Cancel the connection",
-                    ButtonKind::Secondary,
-                    true,
-                    &p,
-                    cx.listener(|this, e: &gpui::ClickEvent, window, cx| {
+                Btn::secondary("x11-cancel", "Cancel the connection", &p)
+                    .on(cx.listener(|this, e: &gpui::ClickEvent, window, cx| {
                         if !this.too_early(e) {
                             this.answer(Answer::Cancel, window, cx)
                         }
-                    }),
-                )
-                .track_focus(&self.cancel_focus),
+                    }))
+                    .track_focus(&self.cancel_focus),
             )
             .child(
-                button(
-                    "x11-restricted",
-                    "Use restricted this time",
-                    ButtonKind::Secondary,
-                    true,
-                    &p,
-                    cx.listener(|this, e: &gpui::ClickEvent, window, cx| {
+                Btn::secondary("x11-restricted", "Use restricted this time", &p)
+                    .on(cx.listener(|this, e: &gpui::ClickEvent, window, cx| {
                         if !this.too_early(e) {
                             this.answer(Answer::RestrictedThisTime, window, cx)
                         }
-                    }),
-                )
-                .track_focus(&self.restricted_focus),
+                    }))
+                    .track_focus(&self.restricted_focus),
             )
             .child(
-                button(
-                    "x11-allow",
-                    "Allow trusted for this host",
-                    ButtonKind::Danger,
-                    true,
-                    &p,
-                    cx.listener(|this, _e: &gpui::ClickEvent, window, cx| {
+                Btn::danger("x11-allow", "Allow trusted for this host", &p)
+                    .on(cx.listener(|this, _e: &gpui::ClickEvent, window, cx| {
                         if !confirm_click_in_grace(true, this.opened, std::time::Instant::now()) {
                             this.answer(Answer::TrustedAllowed, window, cx)
                         }
-                    }),
-                )
-                .track_focus(&self.allow_focus),
+                    }))
+                    .track_focus(&self.allow_focus),
             )
             .into_any_element();
         div()

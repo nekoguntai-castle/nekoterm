@@ -12,7 +12,7 @@ use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::tooltip::with_tooltip;
-use crate::ui::widgets::{ButtonKind, button, focus_ring_edge};
+use crate::ui::widgets::{Btn, focus_ring_edge};
 use gpui::{
     AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
     IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, StatefulInteractiveElement,
@@ -509,26 +509,20 @@ impl Render for QuickDrawer {
                 div()
                     .hbox()
                     .gap(px(4.0))
-                    .child(button(
-                        "quick-drawer-new",
-                        "+ New",
-                        ButtonKind::Secondary,
-                        true,
-                        &p,
-                        cx.listener(|_this, _e, _w, cx| {
-                            cx.emit(AppRequest::OpenQuickCommands { create: true });
-                        }),
-                    ))
-                    .child(button(
-                        "quick-drawer-manage",
-                        "Manage...",
-                        ButtonKind::Ghost,
-                        true,
-                        &p,
-                        cx.listener(|_this, _e, _w, cx| {
-                            cx.emit(AppRequest::OpenQuickCommands { create: false });
-                        }),
-                    )),
+                    .child(
+                        Btn::secondary("quick-drawer-new", "+ New", &p).on(cx.listener(
+                            |_this, _e, _w, cx| {
+                                cx.emit(AppRequest::OpenQuickCommands { create: true });
+                            },
+                        )),
+                    )
+                    .child(
+                        Btn::ghost("quick-drawer-manage", "Manage...", &p).on(cx.listener(
+                            |_this, _e, _w, cx| {
+                                cx.emit(AppRequest::OpenQuickCommands { create: false });
+                            },
+                        )),
+                    ),
             );
 
         let search_box = div().px(px(8.0)).pb(px(6.0)).child(self.search.clone());

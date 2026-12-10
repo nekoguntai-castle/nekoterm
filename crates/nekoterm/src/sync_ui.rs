@@ -22,7 +22,7 @@ use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toast::ToastLevel;
-use crate::ui::widgets::{ButtonKind, button, checkbox, message, segment, segmented_fit};
+use crate::ui::widgets::{Btn, ButtonKind, button, checkbox, message, segment, segmented_fit};
 use gpui::{
     AnyElement, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PathPromptOptions, Render,
@@ -1234,14 +1234,11 @@ impl SyncDialog {
                     .gap(px(8.0))
                     .w_full()
                     .child(div().flex_1().min_w(px(0.0)).child(self.path_field.clone()))
-                    .child(button(
-                        "sync-dialog-browse",
-                        "Browse...",
-                        ButtonKind::Secondary,
-                        !disabled,
-                        p,
-                        cx.listener(|this, _e, window, cx| this.browse(window, cx)),
-                    )),
+                    .child(
+                        Btn::secondary("sync-dialog-browse", "Browse...", p)
+                            .enabled(!disabled)
+                            .on(cx.listener(|this, _e, window, cx| this.browse(window, cx))),
+                    ),
             );
 
         match &self.target {
@@ -1349,18 +1346,15 @@ impl SyncDialog {
         if let Some((err, locked)) = &self.error {
             col = col.child(message(message_text(err), p.danger));
             if *locked {
-                col = col.child(div().flex().child(button(
-                    "sync-unlock",
-                    "Unlock vault...",
-                    ButtonKind::Secondary,
-                    true,
-                    p,
-                    cx.listener(|_this, _e, _w, cx| {
-                        cx.emit(AppRequest::Open(DialogKind::Unlock {
-                            reason: "Unlock the password vault to sync saved passwords.".into(),
-                        }));
-                    }),
-                )));
+                col = col.child(div().flex().child(
+                    Btn::secondary("sync-unlock", "Unlock vault...", p).on(cx.listener(
+                        |_this, _e, _w, cx| {
+                            cx.emit(AppRequest::Open(DialogKind::Unlock {
+                                reason: "Unlock the password vault to sync saved passwords.".into(),
+                            }));
+                        },
+                    )),
+                ));
             }
         }
         if busy {
@@ -1448,26 +1442,20 @@ impl SyncDialog {
                     div()
                         .flex()
                         .gap(px(6.0))
-                        .child(button(
-                            "sync-all-local",
-                            "All local",
-                            ButtonKind::Secondary,
-                            !applying,
-                            p,
-                            cx.listener(|this, _e, _w, cx| {
-                                this.set_all_conflicts(ConflictChoice::KeepLocal, cx)
-                            }),
-                        ))
-                        .child(button(
-                            "sync-all-remote",
-                            "All remote",
-                            ButtonKind::Secondary,
-                            !applying,
-                            p,
-                            cx.listener(|this, _e, _w, cx| {
-                                this.set_all_conflicts(ConflictChoice::KeepRemote, cx)
-                            }),
-                        )),
+                        .child(
+                            Btn::secondary("sync-all-local", "All local", p)
+                                .enabled(!applying)
+                                .on(cx.listener(|this, _e, _w, cx| {
+                                    this.set_all_conflicts(ConflictChoice::KeepLocal, cx)
+                                })),
+                        )
+                        .child(
+                            Btn::secondary("sync-all-remote", "All remote", p)
+                                .enabled(!applying)
+                                .on(cx.listener(|this, _e, _w, cx| {
+                                    this.set_all_conflicts(ConflictChoice::KeepRemote, cx)
+                                })),
+                        ),
                 );
             col = col.child(header);
 
@@ -1700,28 +1688,23 @@ impl SyncDialog {
         let mut col = div().vbox().w_full().gap(px(8.0));
         col = col.child(message(message_text(msg), p.danger));
         if locked {
-            col = col.child(div().flex().child(button(
-                "sync-fail-unlock",
-                "Unlock vault...",
-                ButtonKind::Secondary,
-                true,
-                p,
-                cx.listener(|_this, _e, _w, cx| {
-                    cx.emit(AppRequest::Open(DialogKind::Unlock {
-                        reason: "Unlock the password vault to continue syncing.".into(),
-                    }));
-                }),
-            )));
+            col = col.child(div().flex().child(
+                Btn::secondary("sync-fail-unlock", "Unlock vault...", p).on(cx.listener(
+                    |_this, _e, _w, cx| {
+                        cx.emit(AppRequest::Open(DialogKind::Unlock {
+                            reason: "Unlock the password vault to continue syncing.".into(),
+                        }));
+                    },
+                )),
+            ));
         }
         if remote_changed {
-            col = col.child(div().flex().child(button(
-                "sync-reload-review",
-                "Reload & review again",
-                ButtonKind::Primary,
-                true,
-                p,
-                cx.listener(|this, _e, window, cx| this.start_check(window, cx)),
-            )));
+            col = col.child(
+                div().flex().child(
+                    Btn::primary("sync-reload-review", "Reload & review again", p)
+                        .on(cx.listener(|this, _e, window, cx| this.start_check(window, cx))),
+                ),
+            );
         }
         col.into_any_element()
     }
@@ -1772,26 +1755,23 @@ impl Render for SyncDialog {
                     .flex()
                     .justify_end()
                     .gap(px(8.0))
-                    .child(button(
-                        "sync-cancel",
-                        "Cancel",
-                        ButtonKind::Secondary,
-                        true,
-                        &p,
-                        cx.listener(|this, _e, _w, cx| this.close(cx)),
-                    ))
-                    .child(button(
-                        "sync-check",
-                        if busy {
-                            "Checking..."
-                        } else {
-                            "Check & preview"
-                        },
-                        ButtonKind::Primary,
-                        !busy && !self.temporary,
-                        &p,
-                        cx.listener(|this, _e, window, cx| this.start_check(window, cx)),
-                    ))
+                    .child(
+                        Btn::secondary("sync-cancel", "Cancel", &p)
+                            .on(cx.listener(|this, _e, _w, cx| this.close(cx))),
+                    )
+                    .child(
+                        Btn::primary(
+                            "sync-check",
+                            if busy {
+                                "Checking..."
+                            } else {
+                                "Check & preview"
+                            },
+                            &p,
+                        )
+                        .enabled(!busy && !self.temporary)
+                        .on(cx.listener(|this, _e, window, cx| this.start_check(window, cx))),
+                    )
                     .into_any_element()
             }
             SyncStage::Preview | SyncStage::Applying => {
@@ -1803,22 +1783,16 @@ impl Render for SyncDialog {
                     .flex()
                     .justify_between()
                     .gap(px(8.0))
-                    .child(button(
-                        "sync-back",
-                        "Back",
-                        ButtonKind::Secondary,
-                        !applying,
-                        &p,
-                        cx.listener(|this, _e, _w, cx| this.back_to_passphrase(cx)),
-                    ));
-                let mut right = div().flex().gap(px(8.0)).child(button(
-                    "sync-cancel-preview",
-                    "Cancel",
-                    ButtonKind::Secondary,
-                    !applying,
-                    &p,
-                    cx.listener(|this, _e, _w, cx| this.close(cx)),
-                ));
+                    .child(
+                        Btn::secondary("sync-back", "Back", &p)
+                            .enabled(!applying)
+                            .on(cx.listener(|this, _e, _w, cx| this.back_to_passphrase(cx))),
+                    );
+                let mut right = div().flex().gap(px(8.0)).child(
+                    Btn::secondary("sync-cancel-preview", "Cancel", &p)
+                        .enabled(!applying)
+                        .on(cx.listener(|this, _e, _w, cx| this.close(cx))),
+                );
                 if has_changes {
                     right = right.child(button(
                         "sync-apply",
@@ -1844,36 +1818,24 @@ impl Render for SyncDialog {
                 .debug_selector(|| "sync-modal-footer".to_string())
                 .flex()
                 .justify_end()
-                .child(button(
-                    "sync-done-close",
-                    "Done",
-                    ButtonKind::Primary,
-                    true,
-                    &p,
-                    cx.listener(|this, _e, _w, cx| this.close(cx)),
-                ))
+                .child(
+                    Btn::primary("sync-done-close", "Done", &p)
+                        .on(cx.listener(|this, _e, _w, cx| this.close(cx))),
+                )
                 .into_any_element(),
             SyncStage::Failed { .. } => div()
                 .debug_selector(|| "sync-modal-footer".to_string())
                 .flex()
                 .justify_between()
                 .gap(px(8.0))
-                .child(button(
-                    "sync-fail-back",
-                    "Back",
-                    ButtonKind::Secondary,
-                    true,
-                    &p,
-                    cx.listener(|this, _e, _w, cx| this.back_to_passphrase(cx)),
-                ))
-                .child(button(
-                    "sync-fail-close",
-                    "Close",
-                    ButtonKind::Secondary,
-                    true,
-                    &p,
-                    cx.listener(|this, _e, _w, cx| this.close(cx)),
-                ))
+                .child(
+                    Btn::secondary("sync-fail-back", "Back", &p)
+                        .on(cx.listener(|this, _e, _w, cx| this.back_to_passphrase(cx))),
+                )
+                .child(
+                    Btn::secondary("sync-fail-close", "Close", &p)
+                        .on(cx.listener(|this, _e, _w, cx| this.close(cx))),
+                )
                 .into_any_element(),
         };
 

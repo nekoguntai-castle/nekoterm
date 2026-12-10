@@ -12,7 +12,7 @@ use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
-use crate::ui::widgets::{ButtonKind, button};
+use crate::ui::widgets::Btn;
 use gpui::{
     AppContext, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, Styled,
@@ -136,29 +136,19 @@ impl Render for ShortcutsDialog {
         let footer = div()
             .flex()
             .gap(px(8.0))
-            .child(button(
-                "shortcuts-edit",
-                "Edit shortcuts",
-                ButtonKind::Secondary,
-                true,
-                &p,
-                cx.listener(|_this, _e: &gpui::ClickEvent, _w, cx| {
-                    cx.emit(AppRequest::CloseDialog);
-                    cx.emit(AppRequest::Open(DialogKind::Settings(
-                        SettingsSection::Keybindings,
-                    )));
-                }),
-            ))
-            .child(button(
-                "shortcuts-close",
-                "Close",
-                ButtonKind::Primary,
-                true,
-                &p,
-                cx.listener(|_this, _e: &gpui::ClickEvent, _w, cx| {
-                    cx.emit(AppRequest::CloseDialog)
-                }),
-            ));
+            .child(
+                Btn::secondary("shortcuts-edit", "Edit shortcuts", &p).on(cx.listener(
+                    |_this, _e: &gpui::ClickEvent, _w, cx| {
+                        cx.emit(AppRequest::CloseDialog);
+                        cx.emit(AppRequest::Open(DialogKind::Settings(
+                            SettingsSection::Keybindings,
+                        )));
+                    },
+                )),
+            )
+            .child(Btn::primary("shortcuts-close", "Close", &p).on(cx.listener(
+                |_this, _e: &gpui::ClickEvent, _w, cx| cx.emit(AppRequest::CloseDialog),
+            )));
         div()
             .id("shortcuts-dialog")
             .track_focus(&self.focus)
@@ -225,41 +215,26 @@ impl Render for AboutDialog {
         let footer = div()
             .flex()
             .gap(px(8.0))
-            .child(button(
-                "about-copy",
-                "Copy",
-                ButtonKind::Secondary,
-                true,
-                &p,
-                cx.listener(move |_this, _e: &gpui::ClickEvent, _w, cx| {
+            .child(Btn::secondary("about-copy", "Copy", &p).on(cx.listener(
+                move |_this, _e: &gpui::ClickEvent, _w, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                     cx.emit(AppRequest::Toast(
                         crate::ui::toast::ToastLevel::Success,
                         "Copied to clipboard".into(),
                     ));
-                }),
-            ))
-            .child(button(
-                "about-check",
-                "Check for updates",
-                ButtonKind::Secondary,
-                true,
-                &p,
-                cx.listener(|_this, _e: &gpui::ClickEvent, _w, cx| {
-                    cx.emit(AppRequest::CloseDialog);
-                    cx.emit(AppRequest::Run(crate::actions::Action::CheckForUpdates));
-                }),
-            ))
-            .child(button(
-                "about-close",
-                "Close",
-                ButtonKind::Primary,
-                true,
-                &p,
-                cx.listener(|_this, _e: &gpui::ClickEvent, _w, cx| {
-                    cx.emit(AppRequest::CloseDialog)
-                }),
-            ));
+                },
+            )))
+            .child(
+                Btn::secondary("about-check", "Check for updates", &p).on(cx.listener(
+                    |_this, _e: &gpui::ClickEvent, _w, cx| {
+                        cx.emit(AppRequest::CloseDialog);
+                        cx.emit(AppRequest::Run(crate::actions::Action::CheckForUpdates));
+                    },
+                )),
+            )
+            .child(Btn::primary("about-close", "Close", &p).on(cx.listener(
+                |_this, _e: &gpui::ClickEvent, _w, cx| cx.emit(AppRequest::CloseDialog),
+            )));
         div()
             .id("about-dialog")
             .track_focus(&self.focus)

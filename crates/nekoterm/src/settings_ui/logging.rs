@@ -11,8 +11,7 @@ use crate::ui::number::{NumberEvent, NumberField};
 use crate::ui::palette::{Palette, hsla};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::{
-    ButtonKind, button, checkbox, form_row, form_row_stacked, message, section_title, segment,
-    segmented,
+    Btn, checkbox, form_row, form_row_stacked, message, section_title, segment, segmented,
 };
 use gpui::{AppContext, Context, Div, Entity, ParentElement, Styled, Subscription, div, px};
 use nekoterm_store::model::{LogKind, LogSettings};
@@ -276,7 +275,7 @@ impl SettingsDialog {
             .child(self.setting_row("session_log.rotate_mib", form_row("Rotate at (MiB)", Some("0 = never".into()), self.log_ui.rotate.clone(), p), p, cx))
             .child(self.setting_row("session_log.keep", form_row("Rotated files kept", Some("At least 1".into()), self.log_ui.keep.clone(), p), p, cx))
             .child(div().text_size(px(11.0)).text_color(hsla(p.text_dim)).child("Every session writes its own file. When the name is already taken (two tabs to the same host, or an earlier log), a short unique part is added: name-3fa09c.log. Rotation is per session: a full file becomes name.log.1, the older ones shift up."))
-            .child(div().flex().py(px(4.0)).child(button("log-open", "Open the log folder", ButtonKind::Secondary, true, p, cx.listener(|this, _e, _w, cx| this.open_log_dir(cx)))))
+            .child(div().flex().py(px(4.0)).child(Btn::secondary("log-open", "Open the log folder", p).on(cx.listener(|this, _e, _w, cx| this.open_log_dir(cx)))))
             .child(section_title("Typed input", p))
             .child(self.setting_row("session_log.log_input", form_row("Log what I type", None, checkbox("log-input", "Also write my keystrokes to the log", inp, true, p, cx.listener(move |this, _e, _w, cx| this.queue("session_log.log_input", move |s| s.session_log.log_input = !inp, cx))), p), p, cx));
         if inp {

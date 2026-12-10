@@ -6,7 +6,7 @@ use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::text_field::{FieldEvent, TextField};
-use crate::ui::widgets::{ButtonKind, button, checkbox};
+use crate::ui::widgets::{Btn, checkbox};
 use gpui::{
     AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
     IntoElement, KeyDownEvent, ParentElement, Render, Styled, Subscription, Window, div, px,
@@ -393,22 +393,15 @@ impl Render for ChmodDialog {
         let footer = div()
             .flex()
             .gap(px(8.0))
-            .child(button(
-                "chmod-cancel",
-                "Cancel",
-                ButtonKind::Secondary,
-                true,
-                &p,
-                cx.listener(|this, _e, _w, cx| this.cancel(cx)),
-            ))
-            .child(button(
-                "chmod-apply",
-                "Apply",
-                ButtonKind::Primary,
-                self.state.valid,
-                &p,
-                cx.listener(|this, _e, _w, cx| this.apply(cx)),
-            ))
+            .child(
+                Btn::secondary("chmod-cancel", "Cancel", &p)
+                    .on(cx.listener(|this, _e, _w, cx| this.cancel(cx))),
+            )
+            .child(
+                Btn::primary("chmod-apply", "Apply", &p)
+                    .enabled(self.state.valid)
+                    .on(cx.listener(|this, _e, _w, cx| this.apply(cx))),
+            )
             .into_any_element();
 
         div()

@@ -18,7 +18,7 @@ use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toast::ToastLevel;
-use crate::ui::widgets::{ButtonKind, button};
+use crate::ui::widgets::Btn;
 
 pub const MAX_SCRATCHPAD_BYTES: usize = 8 * 1024;
 
@@ -194,14 +194,7 @@ impl WidgetsPanel {
                     .text_color(hsla(p.text))
                     .child(title),
             )
-            .child(button(
-                id,
-                if open { "Hide" } else { "Show" },
-                ButtonKind::Ghost,
-                true,
-                p,
-                cx.listener(on_toggle),
-            ))
+            .child(Btn::ghost(id, if open { "Hide" } else { "Show" }, p).on(cx.listener(on_toggle)))
     }
 }
 
@@ -231,14 +224,10 @@ impl Render for WidgetsPanel {
                     .text_color(hsla(p.text))
                     .child("Widgets"),
             )
-            .child(button(
-                "widgets-close",
-                "×",
-                ButtonKind::Ghost,
-                true,
-                &p,
-                cx.listener(|_t, _e, _w, cx| cx.emit(WidgetsPanelEvent::Close)),
-            ));
+            .child(
+                Btn::ghost("widgets-close", "×", &p)
+                    .on(cx.listener(|_t, _e, _w, cx| cx.emit(WidgetsPanelEvent::Close))),
+            );
 
         let mut fleet_card = div()
             .vbox()
@@ -330,34 +319,28 @@ impl Render for WidgetsPanel {
                         div()
                             .hbox()
                             .gap(px(4.0))
-                            .child(button(
-                                "w-notes-copy",
-                                "Copy",
-                                ButtonKind::Secondary,
-                                !cur.is_empty(),
-                                &p,
-                                cx.listener(move |this, _e, _w, cx| {
-                                    let text = sanitize_notes(this.notes.read(cx).text());
-                                    if !text.is_empty() {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(text));
-                                        cx.emit(WidgetsPanelEvent::Toast(
-                                            ToastLevel::Info,
-                                            "Copied scratchpad notes.".into(),
-                                        ));
-                                    }
-                                }),
-                            ))
-                            .child(button(
-                                "w-notes-clear",
-                                "Clear",
-                                ButtonKind::Ghost,
-                                !cur.is_empty(),
-                                &p,
-                                cx.listener(|this, _e, _w, cx| {
-                                    this.notes.update(cx, |f, cx| f.clear(cx));
-                                    cx.notify();
-                                }),
-                            )),
+                            .child(
+                                Btn::secondary("w-notes-copy", "Copy", &p)
+                                    .enabled(!cur.is_empty())
+                                    .on(cx.listener(move |this, _e, _w, cx| {
+                                        let text = sanitize_notes(this.notes.read(cx).text());
+                                        if !text.is_empty() {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                            cx.emit(WidgetsPanelEvent::Toast(
+                                                ToastLevel::Info,
+                                                "Copied scratchpad notes.".into(),
+                                            ));
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Btn::ghost("w-notes-clear", "Clear", &p)
+                                    .enabled(!cur.is_empty())
+                                    .on(cx.listener(|this, _e, _w, cx| {
+                                        this.notes.update(cx, |f, cx| f.clear(cx));
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             );
         }

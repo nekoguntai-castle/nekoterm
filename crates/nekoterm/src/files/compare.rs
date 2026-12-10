@@ -7,7 +7,7 @@ use crate::ui::flex::LayoutExt;
 use crate::ui::list::{SCROLLBAR_GUTTER, virtual_list};
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, Palette, hsla};
-use crate::ui::widgets::{ButtonKind, button, checkbox, segment, segmented};
+use crate::ui::widgets::{Btn, ButtonKind, button, checkbox, segment, segmented};
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
@@ -782,14 +782,10 @@ impl Render for CompareDialog {
             .justify_between()
             .gap(px(8.0))
             .child(segmented("compare-direction", &p, dir_segments))
-            .child(button(
-                "compare-refresh",
-                "Refresh",
-                ButtonKind::Secondary,
-                true,
-                &p,
-                cx.listener(|this, _e, _w, cx| this.start_scan(cx)),
-            ));
+            .child(
+                Btn::secondary("compare-refresh", "Refresh", &p)
+                    .on(cx.listener(|this, _e, _w, cx| this.start_scan(cx))),
+            );
 
         let is_ready = self.state.phase == ScanPhase::Ready;
         let is_mirror = self.state.direction.is_mirror();
@@ -877,28 +873,22 @@ impl Render for CompareDialog {
                 div()
                     .hbox_center()
                     .gap(px(6.0))
-                    .child(button(
-                        "compare-select-all",
-                        "Select all",
-                        ButtonKind::Ghost,
-                        is_ready,
-                        &p,
-                        cx.listener(|this, _e, _w, cx| {
-                            this.state.select_all();
-                            cx.notify();
-                        }),
-                    ))
-                    .child(button(
-                        "compare-select-none",
-                        "Select none",
-                        ButtonKind::Ghost,
-                        is_ready,
-                        &p,
-                        cx.listener(|this, _e, _w, cx| {
-                            this.state.select_none();
-                            cx.notify();
-                        }),
-                    )),
+                    .child(
+                        Btn::ghost("compare-select-all", "Select all", &p)
+                            .enabled(is_ready)
+                            .on(cx.listener(|this, _e, _w, cx| {
+                                this.state.select_all();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Btn::ghost("compare-select-none", "Select none", &p)
+                            .enabled(is_ready)
+                            .on(cx.listener(|this, _e, _w, cx| {
+                                this.state.select_none();
+                                cx.notify();
+                            })),
+                    ),
             );
 
         let table_header = div()
@@ -1095,15 +1085,9 @@ impl Render for CompareDialog {
                     .flex_none()
                     .gap(px(8.0))
                     .child(
-                        button(
-                            "compare-close",
-                            "Close",
-                            ButtonKind::Secondary,
-                            true,
-                            &p,
-                            cx.listener(|this, _e, _w, cx| this.close(cx)),
-                        )
-                        .track_focus(&self.close_focus),
+                        Btn::secondary("compare-close", "Close", &p)
+                            .on(cx.listener(|this, _e, _w, cx| this.close(cx)))
+                            .track_focus(&self.close_focus),
                     )
                     .child(button(
                         "compare-apply",

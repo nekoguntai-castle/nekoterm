@@ -11,7 +11,7 @@ use crate::theme::Theme;
 use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::text_field::{FieldEvent, TextField};
-use crate::ui::widgets::{ButtonKind, button, checkbox, message};
+use crate::ui::widgets::{Btn, checkbox, message};
 use crate::view::TermSettings;
 use gpui::{
     AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, Corners, Entity,
@@ -2676,24 +2676,14 @@ impl Render for RemoteDesktopView {
                                     .hbox()
                                     .justify_end()
                                     .gap(px(8.0))
-                                    .child(button(
-                                        "rd-pw-cancel",
-                                        "Cancel",
-                                        ButtonKind::Secondary,
-                                        true,
-                                        &p,
+                                    .child(Btn::secondary("rd-pw-cancel", "Cancel", &p).on(
                                         cx.listener(|this, _e, _w, cx| {
                                             this.phase = Phase::Down(Reason::Cancelled);
                                             cx.emit(RemoteDesktopViewEvent::WantsFocus);
                                             cx.notify();
                                         }),
                                     ))
-                                    .child(button(
-                                        "rd-pw-ok",
-                                        "Connect",
-                                        ButtonKind::Primary,
-                                        true,
-                                        &p,
+                                    .child(Btn::primary("rd-pw-ok", "Connect", &p).on(
                                         cx.listener(|this, _e, w, cx| {
                                             this.submit_password_prompt(w, cx);
                                         }),

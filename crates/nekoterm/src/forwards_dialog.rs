@@ -16,7 +16,7 @@ use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_buffer::Charset;
 use crate::ui::text_field::{FieldEvent, TextField};
-use crate::ui::widgets::{ButtonKind, badge, button, message, segment, segmented_fit};
+use crate::ui::widgets::{Btn, badge, message, segment, segmented_fit};
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
     IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, SharedString, Styled,
@@ -386,14 +386,15 @@ impl PortForwardsDialog {
                             .child(s.endpoints.clone()),
                     )
                     .child(badge(s.state_label, state_bg, state_fg))
-                    .child(button(
-                        ("fwd-remove", id),
-                        if busy { "Stopping..." } else { s.action_label },
-                        ButtonKind::Secondary,
-                        can_remove,
-                        p,
-                        cx.listener(move |this, _e, _w, cx| this.remove_forward(id, cx)),
-                    )),
+                    .child(
+                        Btn::secondary(
+                            ("fwd-remove", id),
+                            if busy { "Stopping..." } else { s.action_label },
+                            p,
+                        )
+                        .enabled(can_remove)
+                        .on(cx.listener(move |this, _e, _w, cx| this.remove_forward(id, cx))),
+                    ),
             )
             .child(
                 div()
@@ -518,15 +519,10 @@ impl Render for PortForwardsDialog {
                 .text_color(hsla(p.text_dim))
                 .child(t)
         };
-        let add_btn = button(
-            "fwd-add",
-            if self.adding { "Adding..." } else { "Add" },
-            ButtonKind::Primary,
-            !form_disabled,
-            &p,
-            cx.listener(|this, _e, _w, cx| this.try_add(cx)),
-        )
-        .debug_selector(|| "fwd-add".to_string());
+        let add_btn = Btn::primary("fwd-add", if self.adding { "Adding..." } else { "Add" }, &p)
+            .enabled(!form_disabled)
+            .on(cx.listener(|this, _e, _w, cx| this.try_add(cx)))
+            .debug_selector(|| "fwd-add".to_string());
 
         let bind_host_box = div()
             .debug_selector(|| "fwd-bind-host-wrap".to_string())
@@ -646,15 +642,9 @@ impl Render for PortForwardsDialog {
             )
             .child(add_box);
 
-        let footer = button(
-            "fwd-close",
-            "Close",
-            ButtonKind::Secondary,
-            true,
-            &p,
-            cx.listener(|this, _e, _w, cx| this.close(cx)),
-        )
-        .debug_selector(|| "fwd-close".to_string());
+        let footer = Btn::secondary("fwd-close", "Close", &p)
+            .on(cx.listener(|this, _e, _w, cx| this.close(cx)))
+            .debug_selector(|| "fwd-close".to_string());
 
         div()
             .id("port-forwards-dialog")

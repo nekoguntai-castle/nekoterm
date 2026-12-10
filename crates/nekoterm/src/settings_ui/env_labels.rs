@@ -10,7 +10,7 @@ use crate::tab_mark;
 use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{Palette, hsla};
 use crate::ui::text_field::{FieldEvent, TextField};
-use crate::ui::widgets::{ButtonKind, button, checkbox, section_title};
+use crate::ui::widgets::{Btn, checkbox, section_title};
 use gpui::{
     AppContext, Context, Div, Entity, Focusable, ParentElement, Styled, Subscription, Window, div,
     px,
@@ -698,14 +698,14 @@ impl SettingsDialog {
                             cx.notify();
                         }),
                     ))
-                    .child(button(
-                        gpui::ElementId::Name(format!("env-del-{id}").into()),
-                        "Delete",
-                        ButtonKind::Secondary,
-                        true,
-                        p,
-                        cx.listener(move |this, _e, _w, cx| this.env_delete(&id_d, cx)),
-                    )),
+                    .child(
+                        Btn::secondary(
+                            gpui::ElementId::Name(format!("env-del-{id}").into()),
+                            "Delete",
+                            p,
+                        )
+                        .on(cx.listener(move |this, _e, _w, cx| this.env_delete(&id_d, cx))),
+                    ),
             );
             if let Some(why) = why {
                 col = col.child(
@@ -716,14 +716,13 @@ impl SettingsDialog {
                 );
             }
         }
-        col.child(div().flex().child(button(
-            "env-add",
-            "Add a label",
-            ButtonKind::Secondary,
-            self.env.rows.len() < MAX_CUSTOM,
-            p,
-            cx.listener(|this, _e, _w, cx| this.env_add(cx)),
-        )))
+        col.child(
+            div().flex().child(
+                Btn::secondary("env-add", "Add a label", p)
+                    .enabled(self.env.rows.len() < MAX_CUSTOM)
+                    .on(cx.listener(|this, _e, _w, cx| this.env_add(cx))),
+            ),
+        )
     }
 }
 
