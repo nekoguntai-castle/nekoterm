@@ -1092,9 +1092,9 @@ impl Render for HostDiscoveryDialog {
                                 &p,
                             )
                             .enabled(!self.in_flight.is_running())
-                            .on(cx.listener(move |this, _e, _w, cx| {
-                                this.update_address(up.clone(), cx)
-                            })),
+                            .on(cx.listener(
+                                move |this, _e, _w, cx| this.update_address(up.clone(), cx),
+                            )),
                         );
                     }
                     actions = actions.child(

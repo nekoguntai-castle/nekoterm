@@ -1639,6 +1639,7 @@ impl Root {
             Pane::Local(_) | Pane::Notice(_) => return,
         };
         let transfers = self.transfers_note(&[pane], cx);
+        let tmux = self.tmux_detaches_on_close(pane);
         let needs_confirm = pane_needs_reconnect_confirm(
             is_files_pane,
             files_failed_or_ended,
@@ -1651,7 +1652,7 @@ impl Root {
             } else {
                 term_live
             };
-            let message = reconnect_confirm_message(&title, live, transfers.as_deref())
+            let message = reconnect_confirm_message(&title, live, transfers.as_deref(), tmux)
                 .unwrap_or_else(|| format!("\"{title}\": Reconnecting ends the current session."));
             let this = cx.entity();
             let spec = app::ConfirmSpec {
@@ -1801,7 +1802,18 @@ pub(super) fn reconnect_confirm_message(
     title: &str,
     live: bool,
     transfers_note: Option<&str>,
+    tmux: bool,
 ) -> Option<String> {
+    if tmux {
+        // The same words as the close question: tmux is detached, its session keeps running.
+        let base = format!(
+            "\"{title}\" has tmux attached. Reconnecting detaches tmux and starts a new connection; its session keeps running on the server."
+        );
+        return Some(match transfers_note {
+            Some(note) => format!("{base} {note}"),
+            None => base,
+        });
+    }
     match (live, transfers_note) {
         (false, None) => None,
         (true, None) => Some(format!(
@@ -2224,17 +2236,38 @@ mod tests {
         assert!(pane_needs_reconnect_confirm(true, false, false, true));
         assert!(!pane_needs_reconnect_confirm(true, true, false, false));
 
-        let msg_live = reconnect_confirm_message("files", true, Some("2 transfers running."))
-            .expect("live with transfers");
+        let msg_live =
+            reconnect_confirm_message("files", true, Some("2 transfers running."), false)
+                .expect("live with transfers");
         assert!(msg_live.contains("running session"));
         assert!(msg_live.contains("2 transfers running."));
 
         let msg_dead_transfers =
-            reconnect_confirm_message("files", false, Some("1 transfer running."))
+            reconnect_confirm_message("files", false, Some("1 transfer running."), false)
                 .expect("disconnected with transfers");
         assert!(msg_dead_transfers.contains("1 transfer running."));
 
-        assert_eq!(reconnect_confirm_message("files", false, None), None);
+        assert_eq!(reconnect_confirm_message("files", false, None, false), None);
+    }
+
+    /// U6: reconnecting a tmux session's entry detaches tmux first, and the question says so in
+    /// the words of the close question (the session keeps running), not "ends it".
+    #[test]
+    fn reconnecting_a_tmux_entry_is_worded_like_closing_it() {
+        let msg = reconnect_confirm_message("tmux@web", true, None, true).expect("asks");
+        assert!(!msg.contains("ends it"), "{msg}");
+        assert!(msg.contains("detach"), "{msg}");
+        assert!(msg.contains("keeps running on the server"), "{msg}");
+        let with_transfers =
+            reconnect_confirm_message("tmux@web", true, Some("2 transfers running."), true)
+                .expect("asks");
+        assert!(
+            with_transfers.contains("2 transfers running."),
+            "{with_transfers}"
+        );
+        // Not tmux: the words do not change.
+        let plain = reconnect_confirm_message("web", true, None, false).expect("asks");
+        assert!(plain.contains("ends it"), "{plain}");
     }
 
     #[test]
