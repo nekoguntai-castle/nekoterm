@@ -61,6 +61,55 @@ pub fn live_pattern_status(
     triggers::compile_pattern(pattern, is_regex, case_sensitive).map(|_| ())
 }
 
+/// One change the dialog makes to the stored rule list. It is applied to the list as stored at
+/// that moment, matched by rule id, never to the copy the dialog opened with.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum RuleEdit {
+    /// Replace the rule with this id, or append it when there is none.
+    Upsert(TriggerRule),
+    /// Flip `enabled` of the rule with this id.
+    Toggle(String),
+    /// Remove the rule with this id.
+    Delete(String),
+}
+
+/// Apply `edit` to the stored list. A rule another window removed meanwhile cannot be toggled
+/// (that is an error, not a silent re-add); deleting one already gone is fine.
+pub(crate) fn apply_edit(
+    stored: Vec<TriggerRule>,
+    edit: &RuleEdit,
+) -> Result<Vec<TriggerRule>, String> {
+    let mut next = stored;
+    match edit {
+        RuleEdit::Upsert(rule) => {
+            if let Some(slot) = next.iter_mut().find(|r| r.id == rule.id) {
+                *slot = rule.clone();
+            } else if next.len() >= MAX_RULES {
+                return Err(format!("Maximum of {MAX_RULES} rules reached."));
+            } else {
+                next.push(rule.clone());
+            }
+        }
+        RuleEdit::Toggle(id) => match next.iter_mut().find(|r| &r.id == id) {
+            Some(r) => r.enabled = !r.enabled,
+            None => return Err("That rule was removed elsewhere.".to_string()),
+        },
+        RuleEdit::Delete(id) => next.retain(|r| &r.id != id),
+    }
+    Ok(next)
+}
+
+/// The line shown next to a rule's Bell flag when the Bell setting makes it do nothing.
+pub(crate) fn bell_flag_note(mode: crate::view::BellMode) -> Option<&'static str> {
+    (mode == crate::view::BellMode::Off).then_some("Bell is off in Settings: this does nothing.")
+}
+
+/// The line shown next to a rule's Notify flag when the Notifications setting makes it do nothing.
+pub(crate) fn notify_flag_note(mode: crate::notifications::NotifyMode) -> Option<&'static str> {
+    (mode == crate::notifications::NotifyMode::Off)
+        .then_some("Notifications are off in Settings: this does nothing.")
+}
+
 fn optional_hex(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -205,30 +254,22 @@ impl TriggersDialog {
             cx.notify();
             return;
         }
-        let mut next = self.rules.clone();
-        if let Some(pos) = next.iter().position(|r| r.id == id) {
-            next[pos] = candidate;
-        } else {
-            if next.len() >= MAX_RULES {
-                self.form_error = Some(format!("Maximum of {MAX_RULES} rules reached."));
-                cx.notify();
-                return;
-            }
-            next.push(candidate);
+        if let Err(err) = apply_edit(self.rules.clone(), &RuleEdit::Upsert(candidate.clone())) {
+            self.form_error = Some(err);
+            cx.notify();
+            return;
         }
         self.editor = None;
         self.form_error = None;
-        self.persist_rules(next, cx);
+        self.persist_rules(RuleEdit::Upsert(candidate), cx);
     }
 
     fn toggle_rule(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.saving {
             return;
         }
-        let mut next = self.rules.clone();
-        if let Some(r) = next.iter_mut().find(|r| r.id == id) {
-            r.enabled = !r.enabled;
-            self.persist_rules(next, cx);
+        if self.rules.iter().any(|r| r.id == id) {
+            self.persist_rules(RuleEdit::Toggle(id.to_string()), cx);
         }
     }
 
@@ -236,33 +277,45 @@ impl TriggersDialog {
         if self.saving {
             return;
         }
-        let mut next = self.rules.clone();
-        let before = next.len();
-        next.retain(|r| r.id != id);
-        if next.len() != before {
+        if self.rules.iter().any(|r| r.id == id) {
             if self.editor.as_ref().and_then(|e| e.editing_id.as_deref()) == Some(id) {
                 self.editor = None;
             }
-            self.persist_rules(next, cx);
+            self.persist_rules(RuleEdit::Delete(id.to_string()), cx);
         }
     }
 
-    fn persist_rules(&mut self, next: Vec<TriggerRule>, cx: &mut Context<Self>) {
+    /// Store one change. The change is applied to the list as stored when the write runs (inside
+    /// the settings transaction, matched by rule id), so a rule another window added or changed
+    /// meanwhile is kept; the dialog then shows the list that was written.
+    fn persist_rules(&mut self, edit: RuleEdit, cx: &mut Context<Self>) {
         if self.saving {
             return;
         }
-        let prev = std::mem::replace(&mut self.rules, next.clone());
+        // Shown at once; replaced by what was written, or put back on a failure.
+        let prev = self.rules.clone();
+        if let Ok(shown) = apply_edit(prev.clone(), &edit) {
+            self.rules = shown;
+        }
         self.saving = true;
         cx.notify();
         with_store(
             cx,
             move |svc| {
-                if next.is_empty() {
-                    svc.store().reset_setting(SETTING_KEY)
-                } else {
-                    svc.store()
-                        .set_setting_raw(SETTING_KEY, triggers::to_setting(&next))
-                }
+                let mut outcome: Result<Vec<TriggerRule>, String> = Ok(Vec::new());
+                let written = svc.store().update_settings(|s| {
+                    let stored = triggers::load_rules(s.extra.get(SETTING_KEY));
+                    outcome = apply_edit(stored, &edit);
+                    if let Ok(list) = &outcome {
+                        if list.is_empty() {
+                            s.extra.remove(SETTING_KEY);
+                        } else {
+                            s.extra
+                                .insert(SETTING_KEY.to_string(), triggers::to_setting(list));
+                        }
+                    }
+                });
+                written.map(|_| outcome)
             },
             move |this, res, cx| this.finish_persist(prev, res, cx),
         );
@@ -271,12 +324,19 @@ impl TriggersDialog {
     fn finish_persist(
         &mut self,
         prev: Vec<TriggerRule>,
-        res: Option<nekoterm_store::Result<()>>,
+        res: Option<nekoterm_store::Result<Result<Vec<TriggerRule>, String>>>,
         cx: &mut Context<Self>,
     ) {
         self.saving = false;
         match res {
-            Some(Ok(())) => {}
+            Some(Ok(Ok(written))) => self.rules = written,
+            Some(Ok(Err(why))) => {
+                self.rules = prev;
+                cx.emit(AppRequest::Toast(
+                    ToastLevel::Warning,
+                    format!("Triggers not saved: {why}"),
+                ));
+            }
             Some(Err(e)) => {
                 self.rules = prev;
                 cx.emit(AppRequest::Toast(
@@ -472,6 +532,17 @@ impl Render for TriggersDialog {
             let enabled = ed.enabled;
             let notify = ed.notify;
             let bell = ed.bell;
+            let now = crate::app::settings(cx);
+            let flag_notes: Vec<&str> = [
+                notify
+                    .then(|| notify_flag_note(crate::notifications::chosen(&now)))
+                    .flatten(),
+                bell.then(|| bell_flag_note(crate::view::bell_chosen(&now)))
+                    .flatten(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
             let fg_preview = optional_hex(self.fg_field.read(cx).text())
                 .as_deref()
                 .and_then(triggers::parse_color);
@@ -576,6 +647,7 @@ impl Render for TriggersDialog {
                             }),
                         )),
                 )
+                .children(flag_notes.into_iter().map(|n| message(n, p.warn)))
                 .child(form_row(
                     "Highlight fg",
                     None,
@@ -669,6 +741,92 @@ impl Render for TriggersDialog {
                 body.into_any_element(),
                 Some(footer.into_any_element()),
             ))
+    }
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+    use crate::notifications::NotifyMode;
+    use crate::view::BellMode;
+
+    fn rule(id: &str, pattern: &str) -> TriggerRule {
+        TriggerRule {
+            id: id.into(),
+            name: format!("Rule {id}"),
+            enabled: true,
+            pattern: pattern.into(),
+            is_regex: false,
+            case_sensitive: false,
+            highlight_fg: None,
+            highlight_bg: None,
+            notify: false,
+            bell: false,
+        }
+    }
+
+    fn ids(v: &[TriggerRule]) -> Vec<&str> {
+        v.iter().map(|r| r.id.as_str()).collect()
+    }
+
+    #[test]
+    fn an_edit_keeps_rules_another_window_added() {
+        // The dialog opened with t-1; another window stored t-2 meanwhile.
+        let stored = vec![rule("t-1", "ERR"), rule("t-2", "WARN")];
+        let mut edited = rule("t-1", "ERROR");
+        edited.notify = true;
+        let out = apply_edit(stored, &RuleEdit::Upsert(edited.clone())).unwrap();
+        assert_eq!(ids(&out), ["t-1", "t-2"]);
+        assert_eq!(out[0], edited);
+    }
+
+    #[test]
+    fn a_new_rule_is_appended_to_what_is_stored() {
+        let stored = vec![rule("t-1", "ERR"), rule("t-2", "WARN")];
+        let out = apply_edit(stored, &RuleEdit::Upsert(rule("t-3", "FAIL"))).unwrap();
+        assert_eq!(ids(&out), ["t-1", "t-2", "t-3"]);
+    }
+
+    #[test]
+    fn a_new_rule_past_the_limit_is_refused() {
+        let stored: Vec<_> = (0..MAX_RULES)
+            .map(|i| rule(&format!("t-{i}"), "x"))
+            .collect();
+        assert!(apply_edit(stored, &RuleEdit::Upsert(rule("new", "y"))).is_err());
+    }
+
+    #[test]
+    fn toggle_flips_the_stored_value_not_the_dialogs_copy() {
+        let mut off = rule("t-1", "ERR");
+        off.enabled = false;
+        let out = apply_edit(vec![off, rule("t-2", "W")], &RuleEdit::Toggle("t-1".into())).unwrap();
+        assert!(out[0].enabled);
+        assert_eq!(ids(&out), ["t-1", "t-2"]);
+    }
+
+    #[test]
+    fn toggling_a_rule_removed_elsewhere_is_an_error_and_adds_nothing() {
+        let err = apply_edit(vec![rule("t-2", "W")], &RuleEdit::Toggle("t-1".into()));
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn delete_removes_only_that_rule_and_is_fine_when_already_gone() {
+        let stored = vec![rule("t-1", "A"), rule("t-2", "B")];
+        let out = apply_edit(stored.clone(), &RuleEdit::Delete("t-1".into())).unwrap();
+        assert_eq!(ids(&out), ["t-2"]);
+        let out = apply_edit(stored, &RuleEdit::Delete("t-9".into())).unwrap();
+        assert_eq!(ids(&out), ["t-1", "t-2"]);
+    }
+
+    #[test]
+    fn the_bell_and_notify_flags_say_when_their_setting_silences_them() {
+        assert!(bell_flag_note(BellMode::Off).unwrap().contains("off"));
+        assert!(bell_flag_note(BellMode::Visual).is_none());
+        assert!(bell_flag_note(BellMode::Audible).is_none());
+        assert!(notify_flag_note(NotifyMode::Off).unwrap().contains("off"));
+        assert!(notify_flag_note(NotifyMode::Background).is_none());
+        assert!(notify_flag_note(NotifyMode::Always).is_none());
     }
 }
 

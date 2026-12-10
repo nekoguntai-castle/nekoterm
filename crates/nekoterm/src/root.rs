@@ -3148,7 +3148,7 @@ impl Root {
                         this.apply_sizes(window, cx);
                     }
                     ViewEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
-                    ViewEvent::TriggerAlert(n) => this.trigger_alert(n.clone(), cx),
+                    ViewEvent::TriggerAlert(n) => this.trigger_alert(id, n.clone(), window, cx),
                     ViewEvent::Notification { title, body } => {
                         this.pane_notification(id, title, body, window, cx)
                     }
@@ -3301,7 +3301,7 @@ impl Root {
                     // The file browser inside asks for a dialog or a toast.
                     SshEvent::App(r) => this.handle_request(r.clone(), None, window, cx),
                     SshEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
-                    SshEvent::TriggerAlert(n) => this.trigger_alert(n.clone(), cx),
+                    SshEvent::TriggerAlert(n) => this.trigger_alert(id, n.clone(), window, cx),
                     SshEvent::Notification { title, body } => {
                         this.pane_notification(id, title, body, window, cx)
                     }
@@ -3422,7 +3422,7 @@ impl Root {
                         this.connect_pane_again(id, *auto, window, cx)
                     }
                     StreamEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
-                    StreamEvent::TriggerAlert(n) => this.trigger_alert(n.clone(), cx),
+                    StreamEvent::TriggerAlert(n) => this.trigger_alert(id, n.clone(), window, cx),
                     StreamEvent::Notification { title, body } => {
                         this.pane_notification(id, title, body, window, cx)
                     }
@@ -4348,8 +4348,36 @@ impl Root {
     }
 
     /// Surface a rate-limited trigger alert toast from any terminal pane.
-    fn trigger_alert(&mut self, rule_name: String, cx: &mut Context<Self>) {
-        self.toast(ToastLevel::Info, format!("Trigger: {rule_name}"), cx);
+    /// It follows the Notifications setting like a terminal notification (`pane_notification`)
+    /// and names the tab it came from.
+    fn trigger_alert(
+        &mut self,
+        pane: PaneId,
+        rule_name: String,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.ws.tab_index_of(pane) else {
+            return;
+        };
+        let zoomed = self.ws.tabs.get(tab).and_then(|t| t.zoomed);
+        let shown = crate::tab_activity::on_screen(tab == self.ws.active, zoomed, pane);
+        let focused_active = shown && self.ws.is_active(pane);
+        let tab_label = self
+            .ws
+            .tabs
+            .get(tab)
+            .map(|t| t.title.as_str())
+            .unwrap_or("Terminal");
+        if let Some(text) = crate::notifications::trigger_toast(
+            crate::notifications::chosen(&self.settings),
+            focused_active,
+            window.is_window_active(),
+            tab_label,
+            &rule_name,
+        ) {
+            self.toast(ToastLevel::Info, text, cx);
+        }
     }
 
     fn active_right_drawer_width(&self, window: &Window) -> f32 {
