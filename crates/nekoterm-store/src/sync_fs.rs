@@ -133,6 +133,16 @@ pub(crate) fn read_regular_bounded(
 
 #[cfg(unix)]
 fn create_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    create_private_with(path, bytes, |f| f.sync_all())
+}
+
+/// `create_private` with the last step (the flush to disk) given, so a test can make it fail.
+#[cfg(unix)]
+fn create_private_with(
+    path: &Path,
+    bytes: &[u8],
+    finish: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let mut f = OpenOptions::new()
@@ -141,7 +151,7 @@ fn create_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .mode(0o600)
         .open(path)?;
     f.write_all(bytes)?;
-    f.sync_all()
+    finish(&f)
 }
 
 #[cfg(not(unix))]
