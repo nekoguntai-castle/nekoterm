@@ -18050,13 +18050,13 @@ impl Render for Root {
             .child(activity_capture)
             .child(tab_bar);
         // The second row of a tmux session, right under the main row.
-        if let Some((row, strip)) = &tmux_second {
+        if let Some((row, color)) = &tmux_second {
             let (r_sel, r_close, r_new) = (this.clone(), this.clone(), this.clone());
             let (r_rename, r_menu) = (this.clone(), this.clone());
             let gateway_pane = row.gateway_pane;
             root = root.child(crate::ui::tmux_rows::second_row_view(
                 row,
-                *strip,
+                *color,
                 &p,
                 move |id, window, cx| {
                     r_sel.update(cx, |r, cx| {
