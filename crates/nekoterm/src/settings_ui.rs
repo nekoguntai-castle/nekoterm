@@ -38,7 +38,8 @@ use crate::ui::widgets::{
 use gpui::{
     App, AppContext, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PathPromptOptions, Render,
-    ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Task, Window, div, px,
+    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, Task,
+    Window, div, px,
 };
 use nekoterm_store::settings::{AppSettings, CursorStyle, SecretBackendChoice, UpdateChannel};
 use nekoterm_store::{Color, Theme};
@@ -2350,6 +2351,36 @@ impl SettingsDialog {
         cx.notify();
     }
 
+    /// A row that is one check box (see [`bool_box`]).
+    #[allow(clippy::too_many_arguments)]
+    fn bool_row(
+        &self,
+        key: &'static str,
+        id: &'static str,
+        label: impl Into<SharedString>,
+        on: bool,
+        set: impl Fn(&mut AppSettings, bool) + Send + Sync + Copy + 'static,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        self.check_row(key, bool_box(key, id, label, on, set, p, cx), p, cx)
+    }
+
+    /// A row that is one `extra` flag check box (see [`flag_box`]).
+    #[allow(clippy::too_many_arguments)]
+    fn flag_row(
+        &self,
+        key: &'static str,
+        id: &'static str,
+        label: impl Into<SharedString>,
+        on: bool,
+        default: bool,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        self.check_row(key, flag_box(key, id, label, on, default, p, cx), p, cx)
+    }
+
     fn flush(&mut self, cx: &mut Context<Self>) {
         self.flush_task = None;
         if self.pending.is_empty() {
@@ -3523,73 +3554,44 @@ impl SettingsDialog {
         let reopen_tabs = s.reopen_tabs_after_update;
         let hist = s.history_enabled;
         let ssh_sharing = s.ssh_connection_sharing;
-        let uc = self.s.update_channel;
-        let uc_seg =
-            |id: &'static str, label: &'static str, v: UpdateChannel, cx: &mut Context<Self>| {
-                segment(
-                    id,
-                    label,
-                    uc == v,
-                    p,
-                    cx.listener(move |this, _e, _w, cx| {
-                        this.queue("update_channel", move |s| s.update_channel = v, cx)
-                    }),
-                )
-            };
-        let uc_segs: Vec<crate::ui::widgets::Seg> = vec![
-            uc_seg("uc-follow", "Follow this build", UpdateChannel::Follow, cx),
-            uc_seg("uc-stable", "Stable", UpdateChannel::Stable, cx),
-            uc_seg("uc-rc", "Release candidates", UpdateChannel::Rc, cx),
-        ];
+        let uc_segs = choice_segs(
+            "update_channel",
+            self.s.update_channel,
+            &[
+                ("uc-follow", "Follow this build", UpdateChannel::Follow),
+                ("uc-stable", "Stable", UpdateChannel::Stable),
+                ("uc-rc", "Release candidates", UpdateChannel::Rc),
+            ],
+            |s, v| s.update_channel = v,
+            p,
+            cx,
+        );
         let sr_mode = crate::layouts_ui::StartupRestoreMode::from_settings(s);
-        let sr_seg = |id: &'static str,
-                      label: &'static str,
-                      v: crate::layouts_ui::StartupRestoreMode,
-                      cx: &mut Context<Self>| {
-            segment(
-                id,
-                label,
-                sr_mode == v,
-                p,
-                cx.listener(move |this, _e, _w, cx| {
-                    let val = v.as_str();
-                    this.queue(
-                        crate::layouts_ui::STARTUP_RESTORE_KEY,
-                        move |s| {
-                            if val == "off" {
-                                s.extra.remove(crate::layouts_ui::STARTUP_RESTORE_KEY);
-                            } else {
-                                s.extra.insert(
-                                    crate::layouts_ui::STARTUP_RESTORE_KEY.to_string(),
-                                    serde_json::json!(val),
-                                );
-                            }
-                        },
-                        cx,
-                    )
-                }),
-            )
-        };
-        let sr_segs: Vec<crate::ui::widgets::Seg> = vec![
-            sr_seg(
-                "sr-off",
-                "Fresh shell",
-                crate::layouts_ui::StartupRestoreMode::Off,
-                cx,
-            ),
-            sr_seg(
-                "sr-last",
-                "Last session",
-                crate::layouts_ui::StartupRestoreMode::LastSession,
-                cx,
-            ),
-            sr_seg(
-                "sr-layout",
-                "Saved layout",
-                crate::layouts_ui::StartupRestoreMode::Layout,
-                cx,
-            ),
-        ];
+        let sr_segs = extra_choice_segs(
+            crate::layouts_ui::STARTUP_RESTORE_KEY,
+            sr_mode,
+            crate::layouts_ui::StartupRestoreMode::Off,
+            |v| v.as_str(),
+            &[
+                (
+                    "sr-off",
+                    "Fresh shell",
+                    crate::layouts_ui::StartupRestoreMode::Off,
+                ),
+                (
+                    "sr-last",
+                    "Last session",
+                    crate::layouts_ui::StartupRestoreMode::LastSession,
+                ),
+                (
+                    "sr-layout",
+                    "Saved layout",
+                    crate::layouts_ui::StartupRestoreMode::Layout,
+                ),
+            ],
+            p,
+            cx,
+        );
         self.startup_layout.update(cx, |sel, _| sel.set_palette(*p));
         let layout_row = (sr_mode == crate::layouts_ui::StartupRestoreMode::Layout).then(|| {
             let chosen = crate::layouts_ui::startup_layout_id(&self.s);
@@ -3628,158 +3630,22 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
-            .child(self.check_row("confirm_on_close", checkbox(
-                    "confirm-close",
-                    t(locale, Msg::ConfirmOnClose),
-                    confirm,
-                    true,
-                    p,
-                    cx.listener(move |this, _e, _w, cx| {
-                        this.queue(
-                            "confirm_on_close",
-                            move |s| s.confirm_on_close = !confirm,
-                            cx,
-                        )
-                    }),
-                ),
-                p,
-                cx,
-            ))
-            .child(self.check_row(
-                crate::ui::tab_number::KEY,
-                checkbox(
-                    "tab-numbers",
-                    t(locale, Msg::ShowTabNumbers),
-                    crate::ui::tab_number::enabled(&self.s),
-                    true,
-                    p,
-                    cx.listener(move |this, _e, _w, cx| {
-                        let on = !crate::ui::tab_number::enabled(&this.s);
-                        this.queue(
-                            crate::ui::tab_number::KEY,
-                            move |s| {
-                                if on {
-                                    s.extra.remove(crate::ui::tab_number::KEY);
-                                } else {
-                                    s.extra
-                                        .insert(crate::ui::tab_number::KEY.to_string(), false.into());
-                                }
-                            },
-                            cx,
-                        )
-                    }),
-                ),
-                p,
-                cx,
-            ))
-            .child(self.check_row(
-                crate::tab_activity::KEY,
-                checkbox(
-                    "tab-activity",
-                    t(locale, Msg::ShowTabActivity),
-                    crate::tab_activity::enabled(&self.s),
-                    true,
-                    p,
-                    cx.listener(move |this, _e, _w, cx| {
-                        let on = !crate::tab_activity::enabled(&this.s);
-                        this.queue(
-                            crate::tab_activity::KEY,
-                            move |s| {
-                                if on {
-                                    s.extra.remove(crate::tab_activity::KEY);
-                                } else {
-                                    s.extra
-                                        .insert(crate::tab_activity::KEY.to_string(), false.into());
-                                }
-                            },
-                            cx,
-                        )
-                    }),
-                ),
-                p,
-                cx,
-            ))
+            .child(self.bool_row("confirm_on_close", "confirm-close", t(locale, Msg::ConfirmOnClose), confirm, |s, v| s.confirm_on_close = v, p, cx))
+            .child(self.flag_row(crate::ui::tab_number::KEY, "tab-numbers", t(locale, Msg::ShowTabNumbers), crate::ui::tab_number::enabled(&self.s), true, p, cx))
+            .child(self.flag_row(crate::tab_activity::KEY, "tab-activity", t(locale, Msg::ShowTabActivity), crate::tab_activity::enabled(&self.s), true, p, cx))
             .child(self.setting_row(
                 crate::ui::titlebar::KEY,
                 form_row(
                     "Title bar",
                     Some("Applies to new windows; restart to take effect.".into()),
-                    checkbox(
-                        "custom-titlebar",
-                        "Custom title bar with tabs",
-                        crate::ui::titlebar::enabled(&self.s),
-                        true,
-                        p,
-                        cx.listener(move |this, _e, _w, cx| {
-                            let on = !crate::ui::titlebar::enabled(&this.s);
-                            this.queue(
-                                crate::ui::titlebar::KEY,
-                                move |s| {
-                                    if on {
-                                        s.extra.remove(crate::ui::titlebar::KEY);
-                                    } else {
-                                        s.extra.insert(
-                                            crate::ui::titlebar::KEY.to_string(),
-                                            false.into(),
-                                        );
-                                    }
-                                },
-                                cx,
-                            )
-                        }),
-                    ),
+                    flag_box(crate::ui::titlebar::KEY, "custom-titlebar", "Custom title bar with tabs", crate::ui::titlebar::enabled(&self.s), true, p, cx),
                     p,
                 ),
                 p,
                 cx,
             ))
-            .child(self.check_row(
-                crate::status_bar::KEY,
-                checkbox(
-                    "status-bar",
-                    "Show bottom status bar",
-                    crate::status_bar::enabled(&self.s),
-                    true,
-                    p,
-                    cx.listener(move |this, _e, _w, cx| {
-                        let on = !crate::status_bar::enabled(&this.s);
-                        this.queue(
-                            crate::status_bar::KEY,
-                            move |s| crate::status_bar::set_enabled(s, on),
-                            cx,
-                        )
-                    }),
-                ),
-                p,
-                cx,
-            ))
-            .child(self.check_row(
-                crate::rail_place::keys::LABELS,
-                checkbox(
-                    "rail-labels",
-                    "Show names on the view toolbar",
-                    crate::rail_window::labels_in(&self.s),
-                    true,
-                    p,
-                    cx.listener(move |this, _e, _w, cx| {
-                        let on = !crate::rail_window::labels_in(&this.s);
-                        this.queue(
-                            crate::rail_place::keys::LABELS,
-                            move |s| {
-                                if on {
-                                    s.extra
-                                        .insert(crate::rail_place::keys::LABELS.to_string(), true.into());
-                                } else {
-                                    s.extra.remove(crate::rail_place::keys::LABELS);
-                                }
-                            },
-                            cx,
-                        )
-                    }),
-                ),
-                p,
-                cx,
-            ))
+            .child(self.bool_row(crate::status_bar::KEY, "status-bar", "Show bottom status bar", crate::status_bar::enabled(&self.s), crate::status_bar::set_enabled, p, cx))
+            .child(self.flag_row(crate::rail_place::keys::LABELS, "rail-labels", "Show names on the view toolbar", crate::rail_window::labels_in(&self.s), false, p, cx))
             .child(self.toolbar_row(p, cx))
             .child(section_title("Startup", p))
             .child(self.setting_row_stacked(
@@ -3797,26 +3663,7 @@ impl SettingsDialog {
             ,
             SettingsSection::Connections => page
             .child(section_title("Connections", p))
-            .child(self.check_row(
-                crate::reconnect::AUTO_RECONNECT_KEY,
-                checkbox(
-                    "auto-reconnect",
-                    "Automatically reconnect dropped SSH and telnet sessions",
-                    crate::reconnect::enabled(&self.s),
-                    true,
-                    p,
-                    cx.listener(move |this, _e, _w, cx| {
-                        let on = !crate::reconnect::enabled(&this.s);
-                        this.queue(
-                            crate::reconnect::AUTO_RECONNECT_KEY,
-                            move |s| crate::reconnect::set_enabled(s, on),
-                            cx,
-                        )
-                    }),
-                ),
-                p,
-                cx,
-            ))
+            .child(self.bool_row(crate::reconnect::AUTO_RECONNECT_KEY, "auto-reconnect", "Automatically reconnect dropped SSH and telnet sessions", crate::reconnect::enabled(&self.s), crate::reconnect::set_enabled, p, cx))
             .child(self.setting_row(
                 crate::connect::mapping::SSH_CONNECT_TIMEOUT_KEY,
                 form_row(
@@ -3839,39 +3686,9 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
-            .child(self.check_row(
-                "ssh.connection_sharing",
-                checkbox(
-                    "ssh-connection-sharing",
-                    "Share SSH connections across panes and Files",
-                    ssh_sharing,
-                    true,
-                    p,
-                    cx.listener(move |this, _e, _w, cx| {
-                        this.queue(
-                            "ssh.connection_sharing",
-                            move |s| s.ssh_connection_sharing = !ssh_sharing,
-                            cx,
-                        )
-                    }),
-                ),
-                p,
-                cx,
-            ))
+            .child(self.bool_row("ssh.connection_sharing", "ssh-connection-sharing", "Share SSH connections across panes and Files", ssh_sharing, |s, v| s.ssh_connection_sharing = v, p, cx))
             .child(section_title(t(locale, Msg::HistorySection), p))
-            .child(self.check_row("history_enabled", checkbox(
-                    "history-enabled",
-                    t(locale, Msg::HistoryEnabled),
-                    hist,
-                    true,
-                    p,
-                    cx.listener(move |this, _e, _w, cx| {
-                        this.queue("history_enabled", move |s| s.history_enabled = !hist, cx)
-                    }),
-                ),
-                p,
-                cx,
-            ))
+            .child(self.bool_row("history_enabled", "history-enabled", t(locale, Msg::HistoryEnabled), hist, |s, v| s.history_enabled = v, p, cx))
             .child(self.setting_row(
                 "history_max_connections",
                 form_row(t(locale, Msg::ConnectionsKept), None, self.hist_conn.clone(), p),
@@ -3915,40 +3732,8 @@ impl SettingsDialog {
                 .child(self.render_env_labels(p, cx)),
             SettingsSection::Updates => page
             .child(section_title(t(locale, Msg::UpdatesSection), p))
-            .child(self.check_row("check_updates", checkbox(
-                    "check-updates",
-                    t(locale, Msg::CheckUpdates),
-                    check_updates,
-                    true,
-                    p,
-                    cx.listener(move |this, _e, _w, cx| {
-                        this.queue(
-                            "check_updates",
-                            move |s| s.check_updates = !check_updates,
-                            cx,
-                        )
-                    }),
-                ),
-                p,
-                cx,
-            ))
-            .child(self.check_row("reopen_tabs_after_update", checkbox(
-                    "reopen-tabs-after-update",
-                    t(locale, Msg::ReopenTabsAfterUpdate),
-                    reopen_tabs,
-                    true,
-                    p,
-                    cx.listener(move |this, _e, _w, cx| {
-                        this.queue(
-                            "reopen_tabs_after_update",
-                            move |s| s.reopen_tabs_after_update = !reopen_tabs,
-                            cx,
-                        )
-                    }),
-                ),
-                p,
-                cx,
-            ))
+            .child(self.bool_row("check_updates", "check-updates", t(locale, Msg::CheckUpdates), check_updates, |s, v| s.check_updates = v, p, cx))
+            .child(self.bool_row("reopen_tabs_after_update", "reopen-tabs-after-update", t(locale, Msg::ReopenTabsAfterUpdate), reopen_tabs, |s, v| s.reopen_tabs_after_update = v, p, cx))
             .child(self.setting_row_stacked(
                 "update_channel",
                 form_row_stacked(
@@ -4154,107 +3939,39 @@ impl SettingsDialog {
             .flex()
             .flex_col()
             .child(section_title("Host discovery", p))
-            .child(self.check_row(
+            .child(self.flag_row(
                 crate::host_discovery_ui::KEY_TAILSCALE,
-                checkbox(
-                    "discovery-tailscale",
-                    "Discover Tailscale peers",
-                    ts_on,
-                    true,
-                    p,
-                    cx.listener(move |this, _e, _w, cx| {
-                        this.queue(
-                            crate::host_discovery_ui::KEY_TAILSCALE,
-                            move |s| {
-                                crate::host_discovery_ui::set_bool_key(
-                                    s,
-                                    crate::host_discovery_ui::KEY_TAILSCALE,
-                                    true,
-                                    !ts_on,
-                                );
-                            },
-                            cx,
-                        )
-                    }),
-                ),
+                "discovery-tailscale",
+                "Discover Tailscale peers",
+                ts_on,
+                true,
                 p,
                 cx,
             ))
-            .child(self.check_row(
+            .child(self.flag_row(
                 crate::host_discovery_ui::KEY_LOCAL_VMS,
-                checkbox(
-                    "discovery-local-vms",
-                    "Discover local VMs (WSL, Multipass, Lima)",
-                    vm_on,
-                    true,
-                    p,
-                    cx.listener(move |this, _e, _w, cx| {
-                        this.queue(
-                            crate::host_discovery_ui::KEY_LOCAL_VMS,
-                            move |s| {
-                                crate::host_discovery_ui::set_bool_key(
-                                    s,
-                                    crate::host_discovery_ui::KEY_LOCAL_VMS,
-                                    true,
-                                    !vm_on,
-                                );
-                            },
-                            cx,
-                        )
-                    }),
-                ),
+                "discovery-local-vms",
+                "Discover local VMs (WSL, Multipass, Lima)",
+                vm_on,
+                true,
                 p,
                 cx,
             ))
-            .child(self.check_row(
+            .child(self.flag_row(
                 crate::host_discovery_ui::KEY_AWS_EC2,
-                checkbox(
-                    "discovery-aws-ec2",
-                    "Discover AWS EC2 instances (opt-in)",
-                    ec2_on,
-                    true,
-                    p,
-                    cx.listener(move |this, _e, _w, cx| {
-                        this.queue(
-                            crate::host_discovery_ui::KEY_AWS_EC2,
-                            move |s| {
-                                crate::host_discovery_ui::set_bool_key(
-                                    s,
-                                    crate::host_discovery_ui::KEY_AWS_EC2,
-                                    false,
-                                    !ec2_on,
-                                );
-                            },
-                            cx,
-                        )
-                    }),
-                ),
+                "discovery-aws-ec2",
+                "Discover AWS EC2 instances (opt-in)",
+                ec2_on,
+                false,
                 p,
                 cx,
             ))
-            .child(self.check_row(
+            .child(self.flag_row(
                 crate::host_discovery_ui::KEY_AWS_SSM,
-                checkbox(
-                    "discovery-aws-ssm",
-                    "Discover AWS SSM managed instances (opt-in)",
-                    ssm_on,
-                    true,
-                    p,
-                    cx.listener(move |this, _e, _w, cx| {
-                        this.queue(
-                            crate::host_discovery_ui::KEY_AWS_SSM,
-                            move |s| {
-                                crate::host_discovery_ui::set_bool_key(
-                                    s,
-                                    crate::host_discovery_ui::KEY_AWS_SSM,
-                                    false,
-                                    !ssm_on,
-                                );
-                            },
-                            cx,
-                        )
-                    }),
-                ),
+                "discovery-aws-ssm",
+                "Discover AWS SSM managed instances (opt-in)",
+                ssm_on,
+                false,
                 p,
                 cx,
             ))
@@ -4285,72 +4002,37 @@ impl SettingsDialog {
     fn render_ai_mcp(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
         use nekoterm_core::ai::{AiKeySource, AiProvider};
         let (provider, _ep, _model, key_source) = crate::ai_panel::read_ai_settings(&self.s);
-        let prov_seg =
-            |id: &'static str, label: &'static str, v: AiProvider, cx: &mut Context<Self>| {
-                segment(
-                    id,
-                    label,
-                    provider == v,
-                    p,
-                    cx.listener(move |this, _e, _w, cx| {
-                        this.queue(
-                            crate::ai_panel::AI_PROVIDER_KEY,
-                            move |s| {
-                                if v == AiProvider::Disabled {
-                                    s.extra.remove(crate::ai_panel::AI_PROVIDER_KEY);
-                                } else {
-                                    s.extra.insert(
-                                        crate::ai_panel::AI_PROVIDER_KEY.into(),
-                                        v.as_str().into(),
-                                    );
-                                }
-                            },
-                            cx,
-                        )
-                    }),
-                )
-            };
-        let prov_segs = vec![
-            prov_seg("ai-prov-off", "Disabled", AiProvider::Disabled, cx),
-            prov_seg(
-                "ai-prov-openai",
-                "OpenAI-compatible",
-                AiProvider::OpenAiCompat,
-                cx,
-            ),
-            prov_seg("ai-prov-ant", "Anthropic", AiProvider::Anthropic, cx),
-        ];
+        let prov_segs = extra_choice_segs(
+            crate::ai_panel::AI_PROVIDER_KEY,
+            provider,
+            AiProvider::Disabled,
+            |v| v.as_str(),
+            &[
+                ("ai-prov-off", "Disabled", AiProvider::Disabled),
+                (
+                    "ai-prov-openai",
+                    "OpenAI-compatible",
+                    AiProvider::OpenAiCompat,
+                ),
+                ("ai-prov-ant", "Anthropic", AiProvider::Anthropic),
+            ],
+            p,
+            cx,
+        );
 
-        let ks_seg =
-            |id: &'static str, label: &'static str, v: AiKeySource, cx: &mut Context<Self>| {
-                segment(
-                    id,
-                    label,
-                    key_source == v,
-                    p,
-                    cx.listener(move |this, _e, _w, cx| {
-                        this.queue(
-                            crate::ai_panel::AI_KEY_SOURCE_KEY,
-                            move |s| {
-                                if v == AiKeySource::None {
-                                    s.extra.remove(crate::ai_panel::AI_KEY_SOURCE_KEY);
-                                } else {
-                                    s.extra.insert(
-                                        crate::ai_panel::AI_KEY_SOURCE_KEY.into(),
-                                        v.as_str().into(),
-                                    );
-                                }
-                            },
-                            cx,
-                        )
-                    }),
-                )
-            };
-        let ks_segs = vec![
-            ks_seg("ai-ks-none", "None", AiKeySource::None, cx),
-            ks_seg("ai-ks-vault", "Vault / Keychain", AiKeySource::Vault, cx),
-            ks_seg("ai-ks-env", "Env variable", AiKeySource::Env, cx),
-        ];
+        let ks_segs = extra_choice_segs(
+            crate::ai_panel::AI_KEY_SOURCE_KEY,
+            key_source,
+            AiKeySource::None,
+            |v| v.as_str(),
+            &[
+                ("ai-ks-none", "None", AiKeySource::None),
+                ("ai-ks-vault", "Vault / Keychain", AiKeySource::Vault),
+                ("ai-ks-env", "Env variable", AiKeySource::Env),
+            ],
+            p,
+            cx,
+        );
 
         let mut ep_col = div()
             .flex()
@@ -4894,183 +4576,84 @@ impl SettingsDialog {
         let cs = self.s.cursor_style;
         let blink = self.s.cursor_blink;
         let cos = self.s.copy_on_select;
-        let seg =
-            |id: &'static str, label: &'static str, v: CursorStyle, cx: &mut Context<Self>| {
-                segment(
-                    id,
-                    label,
-                    cs == v,
-                    p,
-                    cx.listener(move |this, _e, _w, cx| {
-                        this.queue("cursor_style", move |s| s.cursor_style = v, cx)
-                    }),
-                )
-            };
-        let segs: Vec<crate::ui::widgets::Seg> = vec![
-            seg("cur-block", "Block", CursorStyle::Block, cx),
-            seg("cur-beam", "Beam", CursorStyle::Beam, cx),
-            seg("cur-underline", "Underline", CursorStyle::Underline, cx),
-        ];
+        let segs = choice_segs(
+            "cursor_style",
+            cs,
+            &[
+                ("cur-block", "Block", CursorStyle::Block),
+                ("cur-beam", "Beam", CursorStyle::Beam),
+                ("cur-underline", "Underline", CursorStyle::Underline),
+            ],
+            |s, v| s.cursor_style = v,
+            p,
+            cx,
+        );
         let rc_chosen = crate::term_menu::chosen(&self.s);
-        let rc_seg = |id: &'static str,
-                      label: &'static str,
-                      v: crate::term_menu::RightClick,
-                      cx: &mut Context<Self>| {
-            segment(
-                id,
-                label,
-                rc_chosen == v,
-                p,
-                cx.listener(move |this, _e, _w, cx| {
-                    this.queue(
-                        crate::term_menu::KEY,
-                        move |s| {
-                            if v == crate::term_menu::RightClick::Menu {
-                                s.extra.remove(crate::term_menu::KEY);
-                            } else {
-                                s.extra.insert(
-                                    crate::term_menu::KEY.to_string(),
-                                    crate::term_menu::serialize(v).into(),
-                                );
-                            }
-                        },
-                        cx,
-                    )
-                }),
-            )
-        };
-        let rc_segs: Vec<crate::ui::widgets::Seg> = vec![
-            rc_seg("rc-menu", "Menu", crate::term_menu::RightClick::Menu, cx),
-            rc_seg(
-                "rc-copy",
-                "Copy / paste",
-                crate::term_menu::RightClick::Copy,
-                cx,
-            ),
-        ];
+        let rc_segs = extra_choice_segs(
+            crate::term_menu::KEY,
+            rc_chosen,
+            crate::term_menu::RightClick::Menu,
+            crate::term_menu::serialize,
+            &[
+                ("rc-menu", "Menu", crate::term_menu::RightClick::Menu),
+                (
+                    "rc-copy",
+                    "Copy / paste",
+                    crate::term_menu::RightClick::Copy,
+                ),
+            ],
+            p,
+            cx,
+        );
         let osc52_chosen = crate::osc52::chosen(&self.s);
-        let osc52_seg = |id: &'static str,
-                         label: &'static str,
-                         v: crate::osc52::Osc52Mode,
-                         cx: &mut Context<Self>| {
-            segment(
-                id,
-                label,
-                osc52_chosen == v,
-                p,
-                cx.listener(move |this, _e, _w, cx| {
-                    this.queue(
-                        crate::osc52::KEY,
-                        move |s| {
-                            if v == crate::osc52::Osc52Mode::Write {
-                                s.extra.remove(crate::osc52::KEY);
-                            } else {
-                                s.extra.insert(
-                                    crate::osc52::KEY.to_string(),
-                                    crate::osc52::serialize(v).into(),
-                                );
-                            }
-                        },
-                        cx,
-                    )
-                }),
-            )
-        };
-        let osc52_segs: Vec<crate::ui::widgets::Seg> = vec![
-            osc52_seg("osc52-off", "Off", crate::osc52::Osc52Mode::Off, cx),
-            osc52_seg(
-                "osc52-write",
-                "Write only",
-                crate::osc52::Osc52Mode::Write,
-                cx,
-            ),
-        ];
+        let osc52_segs = extra_choice_segs(
+            crate::osc52::KEY,
+            osc52_chosen,
+            crate::osc52::Osc52Mode::Write,
+            crate::osc52::serialize,
+            &[
+                ("osc52-off", "Off", crate::osc52::Osc52Mode::Off),
+                ("osc52-write", "Write only", crate::osc52::Osc52Mode::Write),
+            ],
+            p,
+            cx,
+        );
         let notif_chosen = crate::notifications::chosen(&self.s);
-        let notif_seg = |id: &'static str,
-                         label: &'static str,
-                         v: crate::notifications::NotifyMode,
-                         cx: &mut Context<Self>| {
-            segment(
-                id,
-                label,
-                notif_chosen == v,
-                p,
-                cx.listener(move |this, _e, _w, cx| {
-                    this.queue(
-                        crate::notifications::KEY,
-                        move |s| {
-                            if v == crate::notifications::NotifyMode::Background {
-                                s.extra.remove(crate::notifications::KEY);
-                            } else {
-                                s.extra.insert(
-                                    crate::notifications::KEY.to_string(),
-                                    crate::notifications::serialize(v).into(),
-                                );
-                            }
-                        },
-                        cx,
-                    )
-                }),
-            )
-        };
-        let notif_segs: Vec<crate::ui::widgets::Seg> = vec![
-            notif_seg(
-                "notif-off",
-                "Off",
-                crate::notifications::NotifyMode::Off,
-                cx,
-            ),
-            notif_seg(
-                "notif-bg",
-                "Background tabs",
-                crate::notifications::NotifyMode::Background,
-                cx,
-            ),
-            notif_seg(
-                "notif-always",
-                "Always",
-                crate::notifications::NotifyMode::Always,
-                cx,
-            ),
-        ];
+        let notif_segs = extra_choice_segs(
+            crate::notifications::KEY,
+            notif_chosen,
+            crate::notifications::NotifyMode::Background,
+            crate::notifications::serialize,
+            &[
+                ("notif-off", "Off", crate::notifications::NotifyMode::Off),
+                (
+                    "notif-bg",
+                    "Background tabs",
+                    crate::notifications::NotifyMode::Background,
+                ),
+                (
+                    "notif-always",
+                    "Always",
+                    crate::notifications::NotifyMode::Always,
+                ),
+            ],
+            p,
+            cx,
+        );
         let bell_chosen = crate::view::bell_chosen(&self.s);
-        let bell_seg = |id: &'static str,
-                        label: &'static str,
-                        v: crate::view::BellMode,
-                        cx: &mut Context<Self>| {
-            segment(
-                id,
-                label,
-                bell_chosen == v,
-                p,
-                cx.listener(move |this, _e, _w, cx| {
-                    this.queue(
-                        crate::view::BELL_KEY,
-                        move |s| {
-                            if v == crate::view::BellMode::Visual {
-                                s.extra.remove(crate::view::BELL_KEY);
-                            } else {
-                                s.extra.insert(
-                                    crate::view::BELL_KEY.to_string(),
-                                    crate::view::serialize_bell(v).into(),
-                                );
-                            }
-                        },
-                        cx,
-                    )
-                }),
-            )
-        };
-        let bell_segs: Vec<crate::ui::widgets::Seg> = vec![
-            bell_seg("bell-off", "Off", crate::view::BellMode::Off, cx),
-            bell_seg("bell-visual", "Visual", crate::view::BellMode::Visual, cx),
-            bell_seg(
-                "bell-audible",
-                "Audible",
-                crate::view::BellMode::Audible,
-                cx,
-            ),
-        ];
+        let bell_segs = extra_choice_segs(
+            crate::view::BELL_KEY,
+            bell_chosen,
+            crate::view::BellMode::Visual,
+            crate::view::serialize_bell,
+            &[
+                ("bell-off", "Off", crate::view::BellMode::Off),
+                ("bell-visual", "Visual", crate::view::BellMode::Visual),
+                ("bell-audible", "Audible", crate::view::BellMode::Audible),
+            ],
+            p,
+            cx,
+        );
         let mut font_col = div()
             .flex()
             .flex_col()
@@ -5185,23 +4768,12 @@ impl SettingsDialog {
                     p,
                     cx,
                 ))
-                .child(self.check_row(
+                .child(self.bool_row(
                     crate::ligatures::KEY,
-                    checkbox(
-                        "font-ligatures",
-                        "Font ligatures",
-                        crate::ligatures::enabled(&self.s),
-                        true,
-                        p,
-                        cx.listener(move |this, _e, _w, cx| {
-                            let on = !crate::ligatures::enabled(&this.s);
-                            this.queue(
-                                crate::ligatures::KEY,
-                                move |s| crate::ligatures::set_enabled(s, on),
-                                cx,
-                            )
-                        }),
-                    ),
+                    "font-ligatures",
+                    "Font ligatures",
+                    crate::ligatures::enabled(&self.s),
+                    crate::ligatures::set_enabled,
                     p,
                     cx,
                 ))
@@ -5216,18 +4788,12 @@ impl SettingsDialog {
                     p,
                     cx,
                 ))
-                .child(self.check_row(
+                .child(self.bool_row(
                     "cursor_blink",
-                    checkbox(
-                        "cursor-blink",
-                        t(locale, Msg::CursorBlink),
-                        blink,
-                        true,
-                        p,
-                        cx.listener(move |this, _e, _w, cx| {
-                            this.queue("cursor_blink", move |s| s.cursor_blink = !blink, cx)
-                        }),
-                    ),
+                    "cursor-blink",
+                    t(locale, Msg::CursorBlink),
+                    blink,
+                    |s, v| s.cursor_blink = v,
                     p,
                     cx,
                 )),
@@ -5247,61 +4813,21 @@ impl SettingsDialog {
                 )),
             SettingsSection::Shell => page
                 .child(section_title(t(locale, Msg::ShellIntegrationSection), p))
-                .child(self.check_row(
+                .child(self.flag_row(
                     crate::appearance::STICKY_PROMPT_KEY,
-                    checkbox(
-                        "sticky-prompt",
-                        "Show sticky prompt header when scrolled inside a command block",
-                        crate::appearance::sticky_prompt(&self.s),
-                        true,
-                        p,
-                        cx.listener(move |this, _e, _w, cx| {
-                            let on = !crate::appearance::sticky_prompt(&this.s);
-                            this.queue(
-                                crate::appearance::STICKY_PROMPT_KEY,
-                                move |s| {
-                                    if on {
-                                        s.extra.remove(crate::appearance::STICKY_PROMPT_KEY);
-                                    } else {
-                                        s.extra.insert(
-                                            crate::appearance::STICKY_PROMPT_KEY.to_string(),
-                                            false.into(),
-                                        );
-                                    }
-                                },
-                                cx,
-                            )
-                        }),
-                    ),
+                    "sticky-prompt",
+                    "Show sticky prompt header when scrolled inside a command block",
+                    crate::appearance::sticky_prompt(&self.s),
+                    true,
                     p,
                     cx,
                 ))
-                .child(self.check_row(
-                    "ui.shell_new_in_cwd",
-                    checkbox(
-                        "shell-new-in-cwd",
-                        t(locale, Msg::NewInCwd),
-                        crate::shell_ui::new_in_cwd(&self.s),
-                        true,
-                        p,
-                        cx.listener(move |this, _e, _w, cx| {
-                            let on = !crate::shell_ui::new_in_cwd(&this.s);
-                            this.queue(
-                                crate::shell_ui::NEW_IN_CWD_KEY,
-                                move |s| {
-                                    if on {
-                                        s.extra.remove(crate::shell_ui::NEW_IN_CWD_KEY);
-                                    } else {
-                                        s.extra.insert(
-                                            crate::shell_ui::NEW_IN_CWD_KEY.to_string(),
-                                            false.into(),
-                                        );
-                                    }
-                                },
-                                cx,
-                            )
-                        }),
-                    ),
+                .child(self.flag_row(
+                    crate::shell_ui::NEW_IN_CWD_KEY,
+                    "shell-new-in-cwd",
+                    t(locale, Msg::NewInCwd),
+                    crate::shell_ui::new_in_cwd(&self.s),
+                    true,
                     p,
                     cx,
                 ))
@@ -5420,59 +4946,9 @@ impl SettingsDialog {
                 mouse_preset_row,
                 p,
             ))
-            .child(self.check_row("copy_on_select", checkbox(
-                    "copy-on-select",
-                    t(locale, Msg::CopyOnSelect),
-                    cos,
-                    true,
-                    p,
-                    cx.listener(move |this, _e, _w, cx| {
-                        this.queue("copy_on_select", move |s| s.copy_on_select = !cos, cx)
-                    }),
-                ),
-                p,
-                cx,
-            ))
-            .child(self.check_row(
-                crate::paste_confirm::KEY,
-                checkbox(
-                    "paste-confirm",
-                    t(locale, Msg::PasteConfirm),
-                    crate::paste_confirm::enabled(&self.s),
-                    true,
-                    p,
-                    cx.listener(move |this, _e, _w, cx| {
-                        let on = !crate::paste_confirm::enabled(&this.s);
-                        this.queue(
-                            crate::paste_confirm::KEY,
-                            move |s| crate::paste_confirm::set_enabled(s, on),
-                            cx,
-                        )
-                    }),
-                ),
-                p,
-                cx,
-            ))
-            .child(self.check_row(
-                crate::inband_ui::SETTING_KEY,
-                checkbox(
-                    "inband-transfers",
-                    "In-band file transfers (ZMODEM, XMODEM, YMODEM, trzsz)",
-                    crate::inband_ui::enabled(&self.s),
-                    true,
-                    p,
-                    cx.listener(move |this, _e, _w, cx| {
-                        let on = !crate::inband_ui::enabled(&this.s);
-                        this.queue(
-                            crate::inband_ui::SETTING_KEY,
-                            move |s| crate::inband_ui::set_enabled(s, on),
-                            cx,
-                        )
-                    }),
-                ),
-                p,
-                cx,
-            ))
+            .child(self.bool_row("copy_on_select", "copy-on-select", t(locale, Msg::CopyOnSelect), cos, |s, v| s.copy_on_select = v, p, cx))
+            .child(self.bool_row(crate::paste_confirm::KEY, "paste-confirm", t(locale, Msg::PasteConfirm), crate::paste_confirm::enabled(&self.s), crate::paste_confirm::set_enabled, p, cx))
+            .child(self.bool_row(crate::inband_ui::SETTING_KEY, "inband-transfers", "In-band file transfers (ZMODEM, XMODEM, YMODEM, trzsz)", crate::inband_ui::enabled(&self.s), crate::inband_ui::set_enabled, p, cx))
             .child(self.setting_row_stacked(
                 "ui.right_click",
                 form_row_stacked(
@@ -5484,35 +4960,7 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
-            .child(self.check_row(
-                crate::appearance::TERMINAL_GRAPHICS_KEY,
-                checkbox(
-                    "terminal-graphics",
-                    "Show inline terminal images (Kitty, iTerm2, Sixel)",
-                    crate::appearance::terminal_graphics(&self.s),
-                    true,
-                    p,
-                    cx.listener(move |this, _e, _w, cx| {
-                        let on = !crate::appearance::terminal_graphics(&this.s);
-                        this.queue(
-                            crate::appearance::TERMINAL_GRAPHICS_KEY,
-                            move |s| {
-                                if on {
-                                    s.extra.remove(crate::appearance::TERMINAL_GRAPHICS_KEY);
-                                } else {
-                                    s.extra.insert(
-                                        crate::appearance::TERMINAL_GRAPHICS_KEY.to_string(),
-                                        false.into(),
-                                    );
-                                }
-                            },
-                            cx,
-                        )
-                    }),
-                ),
-                p,
-                cx,
-            ))
+            .child(self.flag_row(crate::appearance::TERMINAL_GRAPHICS_KEY, "terminal-graphics", "Show inline terminal images (Kitty, iTerm2, Sixel)", crate::appearance::terminal_graphics(&self.s), true, p, cx))
             .child(self.setting_row(
                 crate::app::ui_keys::TRIGGERS,
                 form_row(
@@ -6714,6 +6162,91 @@ fn section_msg(s: SettingsSection) -> crate::i18n::Msg {
         SettingsSection::QuickCommands => Msg::SecQuickCommands,
         SettingsSection::Profiles => Msg::SecProfiles,
     }
+}
+
+/// A check box that flips a setting: `set` writes the new value, queued under `key`.
+fn bool_box(
+    key: &'static str,
+    id: &'static str,
+    label: impl Into<SharedString>,
+    on: bool,
+    set: impl Fn(&mut AppSettings, bool) + Send + Sync + Copy + 'static,
+    p: &Palette,
+    cx: &mut Context<SettingsDialog>,
+) -> Stateful<Div> {
+    checkbox(
+        id,
+        label,
+        on,
+        true,
+        p,
+        cx.listener(move |this, _e, _w, cx| this.queue(key, move |s| set(s, !on), cx)),
+    )
+}
+
+/// [`bool_box`] for a flag stored under an `extra` key; the key is absent while the value is
+/// `default`.
+fn flag_box(
+    key: &'static str,
+    id: &'static str,
+    label: impl Into<SharedString>,
+    on: bool,
+    default: bool,
+    p: &Palette,
+    cx: &mut Context<SettingsDialog>,
+) -> Stateful<Div> {
+    bool_box(
+        key,
+        id,
+        label,
+        on,
+        move |s, v| crate::host_discovery_ui::set_bool_key(s, key, default, v),
+        p,
+        cx,
+    )
+}
+
+/// Segments for a choice written by `set`: one per `(id, label, value)`, the one equal to
+/// `cur` selected; picking one queues `set` under `key`.
+fn choice_segs<T: Copy + PartialEq + Send + Sync + 'static>(
+    key: &'static str,
+    cur: T,
+    opts: &[(&'static str, &'static str, T)],
+    set: impl Fn(&mut AppSettings, T) + Send + Sync + Copy + 'static,
+    p: &Palette,
+    cx: &mut Context<SettingsDialog>,
+) -> Vec<crate::ui::widgets::Seg> {
+    opts.iter()
+        .map(|&(id, label, v)| {
+            segment(
+                id,
+                label,
+                cur == v,
+                p,
+                cx.listener(move |this, _e, _w, cx| this.queue(key, move |s| set(s, v), cx)),
+            )
+        })
+        .collect()
+}
+
+/// [`choice_segs`] for a choice stored as text under an `extra` key (removed for `default`).
+fn extra_choice_segs<T: Copy + PartialEq + Send + Sync + 'static>(
+    key: &'static str,
+    cur: T,
+    default: T,
+    ser: fn(T) -> &'static str,
+    opts: &[(&'static str, &'static str, T)],
+    p: &Palette,
+    cx: &mut Context<SettingsDialog>,
+) -> Vec<crate::ui::widgets::Seg> {
+    let set = move |s: &mut AppSettings, v: T| {
+        if v == default {
+            s.extra.remove(key);
+        } else {
+            s.extra.insert(key.to_string(), ser(v).into());
+        }
+    };
+    choice_segs(key, cur, opts, set, p, cx)
 }
 
 impl Render for SettingsDialog {
