@@ -34,7 +34,8 @@ use windows as os;
 #[cfg(feature = "ssh")]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod x11_peer;
-#[cfg(all(windows, test, feature = "ssh"))]
+#[cfg(all(windows, test))]
+#[allow(unused_imports)]
 pub(crate) use windows::test_support;
 #[cfg(all(windows, test))]
 pub(crate) use windows::{directory_of_pid, foreground_now, group_now};
