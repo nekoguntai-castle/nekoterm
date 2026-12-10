@@ -2323,6 +2323,13 @@ impl SshView {
         )
     }
 
+    /// The host and port this pane is connected (or being connected) to now: what "Edit and retry"
+    /// pointed it at, whatever bookmark it was opened from. A session colour is told apart by it.
+    pub fn endpoint(&self) -> (String, u16) {
+        let t = &self.start.opts.target;
+        (t.host.clone(), t.port)
+    }
+
     /// Human-readable destination (`user@host[:port]` or `host[:port]`) for status display.
     pub fn target_display(&self) -> String {
         let t = &self.start.opts.target;
