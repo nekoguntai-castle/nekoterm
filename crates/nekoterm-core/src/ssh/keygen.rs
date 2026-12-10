@@ -689,6 +689,41 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_pub_install_with_overwrite_restores_the_old_private_key_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let priv_path = dir.path().join("id_pair");
+        std::fs::write(&priv_path, b"OLD PRIVATE").unwrap();
+        // The .pub target is a directory: renaming the new file over it fails.
+        let pub_path = public_path_for(&priv_path);
+        std::fs::create_dir(&pub_path).unwrap();
+        let spec = KeygenSpec {
+            algorithm: KeyAlgorithm::Ed25519,
+            comment: "pair@test".into(),
+            passphrase: None,
+            private_path: priv_path.clone(),
+            overwrite: true,
+        };
+        let err = generate_and_write(&spec).expect_err("the .pub install must fail");
+        assert_eq!(
+            std::fs::read(&priv_path).unwrap(),
+            b"OLD PRIVATE",
+            "the old private key is back, not a key without its .pub"
+        );
+        assert!(pub_path.is_dir(), "the old .pub is untouched");
+        let text = err.to_string();
+        assert!(
+            text.contains("previous") && text.contains("restored"),
+            "the error says what happened: {text}"
+        );
+        let left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with('.'))
+            .collect();
+        assert!(left.is_empty(), "no temporary or backup files: {left:?}");
+    }
+
+    #[test]
     fn copy_public_key_command_ensures_trailing_newline_before_append() {
         let cmd = copy_public_key_command();
         assert!(
