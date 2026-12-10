@@ -3676,6 +3676,12 @@ impl Root {
         let Some(notice) = notice else {
             return;
         };
+        // The label the placeholder shows is the tab's title; it goes into the reopened tab.
+        let label = notice
+            .read(cx)
+            .restored_target()
+            .map(|(_, l)| l.to_string())
+            .unwrap_or_default();
         if !notice.update(cx, |v, cx| v.begin_reconnect(cx)) {
             return;
         }
@@ -3716,12 +3722,12 @@ impl Root {
             );
             return;
         }
-        let result = if let Some(a) = target.attach_target() {
-            self.attach_container_at(&a, at, window, cx)
-        } else if let Some(c) = target.host_connect() {
-            self.open_discovered_local_at(String::new(), &c, at, window, cx)
-        } else {
-            Err("This target is not valid, so it cannot be opened.".to_string())
+        let result = match restored_open(&target, &label) {
+            Some(RestoredOpen::Container(a)) => self.attach_container_at(&a, at, window, cx),
+            Some(RestoredOpen::Discovered { title, connect }) => {
+                self.open_discovered_local_at(title, &connect, at, window, cx)
+            }
+            None => Err("This target is not valid, so it cannot be opened.".to_string()),
         };
         match result {
             Ok(Some(_)) => {}
@@ -18483,6 +18489,60 @@ fn paste_targets_for(src: PaneId, broadcast: bool, receivers: Vec<PaneId>) -> Ve
         go.extend(receivers);
     }
     go
+}
+
+/// What Reconnect of a restored container or discovered-host placeholder opens. One decision
+/// from the structured target and the placeholder's label, so the reopened tab keeps the title
+/// the placeholder showed (the label is sanitised where the tab is built).
+#[derive(Debug, PartialEq, Eq)]
+enum RestoredOpen {
+    Container(nekoterm_core::containers::AttachTarget),
+    Discovered {
+        title: String,
+        connect: nekoterm_core::host_discovery::HostConnect,
+    },
+}
+
+fn restored_open(target: &crate::pane_origin::RestoreTarget, label: &str) -> Option<RestoredOpen> {
+    if let Some(a) = target.attach_target() {
+        Some(RestoredOpen::Container(a))
+    } else {
+        target
+            .host_connect()
+            .map(|connect| RestoredOpen::Discovered {
+                title: label.to_string(),
+                connect,
+            })
+    }
+}
+
+#[cfg(test)]
+mod restored_open_tests {
+    use super::*;
+    use crate::pane_origin::RestoreTarget;
+
+    /// Audit 3 M-03: Reconnect of a restored discovered host opens the tab under the label the
+    /// placeholder showed, not under the validator's fallback title ("ssm: i-...").
+    #[test]
+    fn reconnecting_a_restored_discovered_host_keeps_its_label() {
+        let target = RestoreTarget::Ssm {
+            instance: "i-0abc12345".into(),
+            profile: None,
+            region: None,
+        };
+        match restored_open(&target, "bastion") {
+            Some(RestoredOpen::Discovered { title, connect }) => {
+                assert_eq!(title, "bastion");
+                assert_eq!(Some(connect), target.host_connect());
+            }
+            other => panic!("expected a discovered host, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_target_that_opens_nothing_stays_none() {
+        assert_eq!(restored_open(&RestoreTarget::Unknown, "x"), None);
+    }
 }
 
 #[cfg(test)]
