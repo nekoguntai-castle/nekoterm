@@ -22,6 +22,9 @@ pub const MAX_CUSTOM_RULE_CHARS: usize = 200;
 /// refused when it still names a guarded command (`inspect_nested`).
 const MAX_SUBSHELL_DEPTH: usize = 3;
 
+/// How many `$(` may open inside double quotes inside `$( )` before the scan gives up.
+const MAX_SUBSTITUTION_NESTING: usize = 32;
+
 /// What happens when starting a broadcast that mixes Production and non-Production panes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum BroadcastGuardMode {
@@ -768,7 +771,12 @@ fn split_segments_with(line: &str, shell: bool) -> Vec<String> {
 /// Index of the `)` that closes a `$(` whose contents start at `start`, or `chars.len()` when it
 /// never closes. Quotes, `$'...'` strings, escapes and nested `$(` inside double quotes are
 /// respected, so a `)` in a string does not end the substitution early.
-fn substitution_end(chars: &[char], start: usize) -> usize {
+fn substitution_end(chars: &[char], start: usize, level: usize) -> usize {
+    // Nested `"$(` this deep is not a command line: treat it as never closing, so the whole rest
+    // is inspected as the payload and the recursion stays bounded.
+    if level >= MAX_SUBSTITUTION_NESTING {
+        return chars.len();
+    }
     let (mut j, mut nest) = (start, 1usize);
     let (mut in_single, mut in_double, mut in_ansi) = (false, false, false);
     while j < chars.len() {
@@ -787,7 +795,7 @@ fn substitution_end(chars: &[char], start: usize) -> usize {
             if c == '"' {
                 in_double = false;
             } else if c == '$' && chars.get(j + 1) == Some(&'(') {
-                j = substitution_end(chars, j + 2);
+                j = substitution_end(chars, j + 2, level + 1);
             }
         } else if c == '\'' {
             in_single = true;
@@ -847,7 +855,7 @@ fn quoted_substitutions(line: &str) -> Vec<String> {
             i = j;
         } else if in_double && c == '$' && chars.get(i + 1) == Some(&'(') {
             let start = i + 2;
-            let end = substitution_end(&chars, start);
+            let end = substitution_end(&chars, start, 0);
             out.push(chars[start..end.min(chars.len())].iter().collect());
             i = end;
         }
@@ -886,7 +894,17 @@ fn strip_keywords(mut tokens: &[String]) -> &[String] {
 /// How many words a leading redirection takes (`>file`, `2>&1`: one; `>`, `2>>`, `<<<`, then the
 /// target: two), or `None` when the word is not a redirection.
 fn redirection_words(tok: &str) -> Option<usize> {
-    let t = tok.trim_start_matches(|c: char| c.is_ascii_digit());
+    // `{name}>file`: a named descriptor in place of the number.
+    let named = tok
+        .strip_prefix('{')
+        .and_then(|r| r.split_once('}'))
+        .filter(|(name, _)| {
+            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        });
+    let t = match named {
+        Some((_, after)) => after,
+        None => tok.trim_start_matches(|c: char| c.is_ascii_digit()),
+    };
     let t = t
         .strip_prefix('&')
         .filter(|r| r.starts_with('>'))
@@ -983,8 +1001,11 @@ fn push_ansi_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, cur: &
         }
         '0'..='7' => take_digits(chars, 8, 3),
         'c' => {
+            // `\cX` is a control character; it never swallows the closing quote.
             chars.next();
-            chars.next();
+            if chars.peek() != Some(&'\'') {
+                chars.next();
+            }
             return;
         }
         _ => {
@@ -1106,6 +1127,24 @@ fn is_env_assignment(tok: &str) -> bool {
         && !name.starts_with(|c: char| c.is_ascii_digit())
 }
 
+/// Skip the options of a wrapper command. `value_flags` take the next word as their value;
+/// every other word that starts with `-` is a flag on its own (`--name=value` included).
+fn skip_options<'a>(mut tokens: &'a [String], value_flags: &[&str]) -> &'a [String] {
+    while let Some(arg) = tokens.first() {
+        if arg == "--" {
+            return &tokens[1..];
+        }
+        if value_flags.contains(&arg.as_str()) {
+            tokens = tokens.get(2..).unwrap_or(&[]);
+        } else if arg.starts_with('-') && arg.len() > 1 {
+            tokens = &tokens[1..];
+        } else {
+            break;
+        }
+    }
+    tokens
+}
+
 /// Strip leading `VAR=val`, `sudo`, `doas`, `env`, `nohup`, `time`, `command`, `exec`, `nice`,
 /// `ionice`, and `timeout` wrappers so destructive commands underneath are still caught.
 fn strip_wrappers<'a>(mut tokens: &'a [String], payloads: &mut Vec<String>) -> &'a [String] {
@@ -1123,40 +1162,35 @@ fn strip_wrappers<'a>(mut tokens: &'a [String], payloads: &mut Vec<String>) -> &
         let cmd = command_basename(first);
         match cmd {
             "sudo" => {
-                tokens = &tokens[1..];
-                while let Some(arg) = tokens.first() {
-                    if arg == "--" {
-                        tokens = &tokens[1..];
-                        break;
-                    }
-                    if matches!(
-                        arg.as_str(),
-                        "-u" | "-g" | "-h" | "-p" | "-r" | "-t" | "-C" | "-T" | "-D" | "-R" | "-U"
-                    ) {
-                        tokens = tokens.get(2..).unwrap_or(&[]);
-                    } else if arg.starts_with('-') {
-                        tokens = &tokens[1..];
-                    } else {
-                        break;
-                    }
-                }
+                tokens = skip_options(
+                    &tokens[1..],
+                    &[
+                        "-u",
+                        "-g",
+                        "-h",
+                        "-p",
+                        "-r",
+                        "-t",
+                        "-C",
+                        "-T",
+                        "-D",
+                        "-R",
+                        "-U",
+                        "--user",
+                        "--group",
+                        "--host",
+                        "--prompt",
+                        "--role",
+                        "--type",
+                        "--chdir",
+                        "--chroot",
+                        "--close-from",
+                        "--command-timeout",
+                        "--other-user",
+                    ],
+                );
             }
-            "doas" => {
-                tokens = &tokens[1..];
-                while let Some(arg) = tokens.first() {
-                    if arg == "--" {
-                        tokens = &tokens[1..];
-                        break;
-                    }
-                    if matches!(arg.as_str(), "-u" | "-C") {
-                        tokens = tokens.get(2..).unwrap_or(&[]);
-                    } else if arg.starts_with('-') {
-                        tokens = &tokens[1..];
-                    } else {
-                        break;
-                    }
-                }
-            }
+            "doas" => tokens = skip_options(&tokens[1..], &["-u", "-C"]),
             "env" => {
                 tokens = &tokens[1..];
                 while let Some(arg) = tokens.first() {
@@ -1174,7 +1208,7 @@ fn strip_wrappers<'a>(mut tokens: &'a [String], payloads: &mut Vec<String>) -> &
                     {
                         payloads.push(p.to_string());
                         tokens = &tokens[1..];
-                    } else if matches!(arg.as_str(), "-u" | "-C") {
+                    } else if matches!(arg.as_str(), "-u" | "-C" | "--unset" | "--chdir") {
                         tokens = tokens.get(2..).unwrap_or(&[]);
                     } else if arg.starts_with('-') || is_env_assignment(arg) {
                         tokens = &tokens[1..];
@@ -1185,26 +1219,32 @@ fn strip_wrappers<'a>(mut tokens: &'a [String], payloads: &mut Vec<String>) -> &
             }
             // `busybox APPLET args`: the applet is the command.
             "busybox" => tokens = &tokens[1..],
-            "xargs" | "stdbuf" => {
-                let value_flags: &[&str] = if cmd == "xargs" {
-                    &["-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s"]
-                } else {
-                    &["-i", "-o", "-e"]
-                };
-                tokens = &tokens[1..];
-                while let Some(arg) = tokens.first() {
-                    if arg == "--" {
-                        tokens = &tokens[1..];
-                        break;
-                    }
-                    if value_flags.contains(&arg.as_str()) {
-                        tokens = tokens.get(2..).unwrap_or(&[]);
-                    } else if arg.starts_with('-') {
-                        tokens = &tokens[1..];
-                    } else {
-                        break;
-                    }
-                }
+            "xargs" => {
+                tokens = skip_options(
+                    &tokens[1..],
+                    &[
+                        "-a",
+                        "-d",
+                        "-E",
+                        "-I",
+                        "-L",
+                        "-n",
+                        "-P",
+                        "-s",
+                        "--arg-file",
+                        "--delimiter",
+                        "--max-args",
+                        "--max-chars",
+                        "--max-procs",
+                        "--process-slot-var",
+                    ],
+                );
+            }
+            "stdbuf" => {
+                tokens = skip_options(
+                    &tokens[1..],
+                    &["-i", "-o", "-e", "--input", "--output", "--error"],
+                );
             }
             "flock" => {
                 tokens = &tokens[1..];
@@ -1237,81 +1277,31 @@ fn strip_wrappers<'a>(mut tokens: &'a [String], payloads: &mut Vec<String>) -> &
                     tokens = &[];
                 }
             }
-            "nohup" | "time" | "exec" | "setsid" => {
-                tokens = &tokens[1..];
-                while let Some(arg) = tokens.first() {
-                    if arg == "--" {
-                        tokens = &tokens[1..];
-                        break;
-                    }
-                    if arg.starts_with('-') {
-                        tokens = &tokens[1..];
-                    } else {
-                        break;
-                    }
-                }
+            "nohup" | "setsid" | "command" => tokens = skip_options(&tokens[1..], &[]),
+            "time" => {
+                tokens = skip_options(&tokens[1..], &["-f", "-o", "--format", "--output"]);
             }
-            "command" => {
-                tokens = &tokens[1..];
-                while let Some(arg) = tokens.first() {
-                    if arg == "--" {
-                        tokens = &tokens[1..];
-                        break;
-                    }
-                    if arg.starts_with('-') {
-                        tokens = &tokens[1..];
-                    } else {
-                        break;
-                    }
-                }
-            }
-            "nice" => {
-                tokens = &tokens[1..];
-                while let Some(arg) = tokens.first() {
-                    if arg == "--" {
-                        tokens = &tokens[1..];
-                        break;
-                    }
-                    if arg == "-n" {
-                        tokens = tokens.get(2..).unwrap_or(&[]);
-                    } else if arg.starts_with('-') {
-                        tokens = &tokens[1..];
-                    } else {
-                        break;
-                    }
-                }
-            }
+            "exec" => tokens = skip_options(&tokens[1..], &["-a"]),
+            "nice" => tokens = skip_options(&tokens[1..], &["-n", "--adjustment"]),
             "ionice" => {
-                tokens = &tokens[1..];
-                while let Some(arg) = tokens.first() {
-                    if arg == "--" {
-                        tokens = &tokens[1..];
-                        break;
-                    }
-                    if matches!(arg.as_str(), "-c" | "-n") {
-                        tokens = tokens.get(2..).unwrap_or(&[]);
-                    } else if arg.starts_with('-') {
-                        tokens = &tokens[1..];
-                    } else {
-                        break;
-                    }
-                }
+                tokens = skip_options(
+                    &tokens[1..],
+                    &[
+                        "-c",
+                        "-n",
+                        "-p",
+                        "-P",
+                        "-u",
+                        "--class",
+                        "--classdata",
+                        "--pid",
+                        "--pgid",
+                        "--uid",
+                    ],
+                );
             }
             "timeout" => {
-                tokens = &tokens[1..];
-                while let Some(arg) = tokens.first() {
-                    if arg == "--" {
-                        tokens = &tokens[1..];
-                        break;
-                    }
-                    if matches!(arg.as_str(), "-k" | "-s") {
-                        tokens = tokens.get(2..).unwrap_or(&[]);
-                    } else if arg.starts_with('-') {
-                        tokens = &tokens[1..];
-                    } else {
-                        break;
-                    }
-                }
+                tokens = skip_options(&tokens[1..], &["-k", "-s", "--kill-after", "--signal"]);
                 // Drop the duration argument itself if present.
                 if !tokens.is_empty() {
                     tokens = &tokens[1..];
