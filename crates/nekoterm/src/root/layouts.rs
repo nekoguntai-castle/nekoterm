@@ -963,8 +963,10 @@ impl Root {
                 return;
             };
             cx.background_spawn(async move {
-                if let Ok(dir) = nekoterm_store::default_data_dir() {
-                    let _ = session_restore::sync_file_gen(&dir, Some(&snap), snap_gen);
+                if let Ok(dir) = nekoterm_store::default_data_dir()
+                    && let Err(e) = session_restore::sync_file_gen(&dir, Some(&snap), snap_gen)
+                {
+                    eprintln!("nekoterm: could not save session-restore snapshot: {e}");
                 }
             })
             .await;
