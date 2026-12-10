@@ -11,7 +11,7 @@
 #   E2E_SETTLE          fixed pause after the window shows, instead of waiting for E2E_READY in app.log
 #   E2E_READY_SECS      how long to wait for E2E_READY (5); E2E_READY_SLEEP the pause after it (0.2)
 #   E2E_READY_SIDEBAR   also wait for "E2E_READY sidebar"
-#   E2E_NO_ENSURE       ensure_xvfb once here, not in every start_app
+#   E2E_ENSURE_ONCE     ensure_xvfb once here, not in every start_app
 #   E2E_KEEP_SHELL      leave SHELL as it is (default /bin/bash)
 . "$ROOT/scripts/lib-xvfb.sh"
 BIN=${NEKOTERM_BIN:-$ROOT/target/release/nekoterm}
@@ -32,7 +32,7 @@ cleanup_lib() {
 trap cleanup_lib EXIT
 for _ in $(seq 50); do [ -e "/tmp/.X11-unix/X$N" ] && break; sleep 0.1; done
 XI="python3 $ROOT/scripts/xinput.py"
-[ -z "${E2E_NO_ENSURE:-}" ] || ensure_xvfb || exit 1
+if [ -n "${E2E_ENSURE_ONCE:-}" ]; then ensure_xvfb || exit 1; fi
 MASTER="correct horse battery staple"
 FAIL=0
 check() { if eval "$2"; then echo "ok:   $1"; else echo "FAIL: $1"; FAIL=1; fi; }
@@ -43,7 +43,7 @@ seed() { # seed [VAR=value ...]: write the stream bookmarks into the throwaway d
   ( cd "$ROOT" && env "$@" NEKOTERM_DATA_DIR="$DATA" cargo test -q --release -p nekoterm-seed seed_stream_bookmarks -- --ignored >"$OUT/seed.log" 2>&1 ) || { cat "$OUT/seed.log"; exit 1; }
 }
 start_app() {
-  [ -n "${E2E_NO_ENSURE:-}" ] || ensure_xvfb || exit 1
+  [ -n "${E2E_ENSURE_ONCE:-}" ] || ensure_xvfb || exit 1
   local r0 s0 secs=${E2E_READY_SECS:-5}; r0=$(log_count "E2E_READY window"); s0=$(log_count "E2E_READY sidebar")
   "$BIN" ${APP_ARGS:-} "$@" >>"$OUT/app.log" 2>&1 & APP=$!
   W=""; for _ in $(seq "${E2E_WIN_TRIES:-300}"); do W=$(xwininfo -root -tree | grep -E "${E2E_WIN_RE:-1000x640|1100x700}" | grep -oE '0x[0-9a-f]+' | head -1); [ -n "$W" ] && break; sleep "${E2E_WIN_SLEEP:-0.05}"; done
