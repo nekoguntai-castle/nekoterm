@@ -381,6 +381,116 @@ pub struct EditSession {
     pub local_hash: [u8; 32],
     pub in_flight: bool,
     pub conflict: Option<ActiveConflict>,
+    /// Stamp of the local file when its content last matched the server: the downloaded file,
+    /// then each successful upload. The file is unsent exactly when its stamp differs.
+    pub uploaded: Option<LocalStamp>,
+    /// Why the last saved version was not uploaded (cleared by an upload).
+    pub unsent_reason: Option<UnsentReason>,
+    /// The file's stamp at the last poll, so the bar can show a state without touching the disk.
+    pub local_now: Option<LocalStamp>,
+    /// An upload began on a connection that has since been replaced: if it fails, the file is
+    /// uploaded again on the new connection.
+    pub retry_when_idle: bool,
+}
+
+/// Why a saved edit has not reached the server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnsentReason {
+    /// Saved; the upload has not started yet (or waits for the connection).
+    Saved,
+    /// The upload failed (it is tried again when the file is saved again or the link is back).
+    Failed,
+    /// The server changed the file and the user chose not to overwrite it.
+    Declined,
+    /// The server entry is no longer a regular file.
+    ServerChanged,
+    /// The edited file is over the size limit.
+    TooLarge,
+}
+
+impl UnsentReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            UnsentReason::Saved => "saved, not uploaded yet",
+            UnsentReason::Failed => "upload failed",
+            UnsentReason::Declined => "server copy kept",
+            UnsentReason::ServerChanged => "server entry changed",
+            UnsentReason::TooLarge => "over the 10 MB limit",
+        }
+    }
+}
+
+/// What a remote-edit session is, derived from its fields and the file's current stamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditState {
+    /// The local file matches what the server has.
+    Synced,
+    /// An upload is running.
+    Uploading,
+    /// The local file has changes the server does not have.
+    NotUploaded(UnsentReason),
+    /// The server changed the file too: waiting for the user's choice.
+    Conflict,
+}
+
+impl EditState {
+    pub fn label(self) -> String {
+        match self {
+            EditState::Synced => "uploaded".into(),
+            EditState::Uploading => "uploading".into(),
+            EditState::NotUploaded(r) => format!("NOT uploaded: {}", r.label()),
+            EditState::Conflict => "NOT uploaded: server changed, waiting for you".into(),
+        }
+    }
+
+    pub fn is_unsent(self) -> bool {
+        !matches!(self, EditState::Synced)
+    }
+}
+
+/// Pure: the state of one session. `current` is the local file's stamp now (`None`: the file is
+/// gone, so nothing is left to lose); `uploaded` the stamp it had when it last matched the server.
+pub fn derive_edit_state(
+    in_flight: bool,
+    has_conflict: bool,
+    uploaded: Option<LocalStamp>,
+    current: Option<LocalStamp>,
+    reason: Option<UnsentReason>,
+) -> EditState {
+    if current.is_none() || (current == uploaded && !has_conflict) {
+        EditState::Synced
+    } else if has_conflict {
+        EditState::Conflict
+    } else if in_flight {
+        EditState::Uploading
+    } else {
+        EditState::NotUploaded(reason.unwrap_or(UnsentReason::Saved))
+    }
+}
+
+impl EditSession {
+    /// An upload ended, however it ended. Returns whether the connection was replaced while it
+    /// ran (so a failure should leave the file for the new connection); the mark is spent here.
+    pub fn end_upload(&mut self) -> bool {
+        self.in_flight = false;
+        std::mem::take(&mut self.retry_when_idle)
+    }
+
+    /// The state against a stamp read now.
+    pub fn state_at(&self, current: Option<LocalStamp>) -> EditState {
+        derive_edit_state(
+            self.in_flight,
+            self.conflict.is_some(),
+            self.uploaded,
+            current,
+            self.unsent_reason,
+        )
+    }
+
+    /// The state against the stamp of the last poll (for drawing, no disk access).
+    pub fn state(&self) -> EditState {
+        self.state_at(self.local_now)
+    }
 }
 
 #[derive(Debug)]
@@ -410,6 +520,13 @@ pub struct EditManager {
     edit_tmp_root: PathBuf,
     #[cfg_attr(not(test), allow(dead_code))]
     ephemeral: bool,
+    /// Where saved edits that never reached the server are moved (never swept).
+    kept_root: PathBuf,
+    /// Held while this process owns `session_dir`, so a later start can tell a left-over folder
+    /// from a live one.
+    lock: Option<std::fs::File>,
+    /// When a folder with no lock last got its `alive` file written.
+    last_beat: Option<std::time::Instant>,
     session_dir: PathBuf,
     next_id: u64,
     epoch: u64,
@@ -439,6 +556,9 @@ impl EditManager {
         EditManager {
             edit_tmp_root,
             ephemeral: false,
+            kept_root: data_dir.join("edit-kept"),
+            lock: None,
+            last_beat: None,
             session_dir,
             next_id: 0,
             epoch: 1,
@@ -458,9 +578,13 @@ impl EditManager {
             random_session_id()
         ));
         let session_dir = edit_tmp_root.join(random_session_id());
+        let edit_tmp_root_for_kept = edit_tmp_root.join("kept");
         EditManager {
             edit_tmp_root,
             ephemeral: true,
+            kept_root: edit_tmp_root_for_kept,
+            lock: None,
+            last_beat: None,
             session_dir,
             next_id: 0,
             epoch: 1,
@@ -493,6 +617,120 @@ impl EditManager {
 
     pub fn session_dir(&self) -> &Path {
         &self.session_dir
+    }
+
+    /// Write the marker the start-up sweep reads: its modified time is the stamp the file had when
+    /// it last matched the server, so a later edit shows as a different file time.
+    fn mark_synced_file(&self, id: u64) {
+        let Some(s) = self.sessions.iter().find(|s| s.id == id) else {
+            return;
+        };
+        let Some((mtime, _)) = s.uploaded else {
+            return;
+        };
+        let path = self.session_dir.join(format!("{id}{SYNCED_SUFFIX}"));
+        let done = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .and_then(|f| f.set_modified(mtime));
+        if done.is_err() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    /// The saved file now matches the server (an upload landed, or the content is the same).
+    pub fn mark_uploaded(&mut self, id: u64, stamp: LocalStamp) {
+        if let Some(s) = self.find_by_id_mut(id) {
+            s.uploaded = Some(stamp);
+            s.retry_when_idle = false;
+            s.unsent_reason = None;
+            s.local_now = Some(stamp);
+        }
+        self.mark_synced_file(id);
+    }
+
+    /// Say why the saved version of `id` was not uploaded.
+    #[cfg(test)]
+    pub fn note_unsent(&mut self, id: u64, reason: UnsentReason) {
+        if let Some(s) = self.find_by_id_mut(id) {
+            s.unsent_reason = Some(reason);
+        }
+    }
+
+    /// The connection is back: let every file with an unsent change be picked up and uploaded
+    /// again (the upload still checks the server copy first).
+    pub fn rearm_unsent(&mut self) {
+        for s in &mut self.sessions {
+            if s.in_flight {
+                s.retry_when_idle = true;
+                continue;
+            }
+            if s.conflict.is_some() {
+                continue;
+            }
+            if s.uploaded.is_some() && s.local_handled != s.uploaded {
+                s.local_handled = s.uploaded;
+                s.local_seen = None;
+                s.unsent_reason = Some(UnsentReason::Saved);
+            }
+        }
+    }
+
+    /// Sessions whose file has changes the server does not have, read from the disk now:
+    /// display name and local path.
+    pub fn unsent_files(&self) -> Vec<(String, PathBuf)> {
+        self.sessions
+            .iter()
+            .filter(|s| s.state_at(stamp_of(&s.local_path)).is_unsent())
+            .map(|s| (s.display_name.clone(), s.local_path.clone()))
+            .collect()
+    }
+
+    /// Called on each poll. A folder this process could not lock (or whose lock is missing) says
+    /// it is in use by rewriting an `alive` file now and then, so the sweep's age rule sees a
+    /// live folder as new however long one edit lasts.
+    pub fn heartbeat(&mut self) {
+        if self.lock.is_some() || self.ephemeral || !self.dir_created {
+            return;
+        }
+        let due = self
+            .last_beat
+            .is_none_or(|t| t.elapsed() >= HEARTBEAT_EVERY);
+        if due && std::fs::write(self.session_dir.join(ALIVE_NAME), b"").is_ok() {
+            self.last_beat = Some(std::time::Instant::now());
+        }
+    }
+
+    /// Hold the lock that marks this session folder as owned by this process.
+    fn hold_lock(&mut self) {
+        if self.lock.is_some() || self.ephemeral {
+            return;
+        }
+        if create_owner_only_dir(&self.session_dir).is_err() {
+            return;
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        nekoterm_core::platform::private_file(&mut opts);
+        if let Ok(f) = opts.open(self.session_dir.join(LOCK_NAME))
+            && f.try_lock().is_ok()
+        {
+            self.lock = Some(f);
+        }
+    }
+
+    /// Like [`Self::stop_all`], but saved edits the server does not have are moved to the kept
+    /// folder first. When one could not be moved its session folder is left in place.
+    pub fn stop_all_keeping(&mut self, now: SystemTime) -> (StopOutcome, KeepReport) {
+        let files = self.unsent_files();
+        let report = keep_files(&files, &self.kept_root, "", now);
+        let mut outcome = self.stop_all();
+        if !report.failed.is_empty() {
+            outcome.old_session_dir = None;
+        }
+        (outcome, report)
     }
 
     pub fn find_by_path(&self, path: &RemotePath) -> Option<&EditSession> {
@@ -535,6 +773,7 @@ impl EditManager {
                 abort: None,
             },
         );
+        self.hold_lock();
         self.dir_created = true;
         Ok((id, self.epoch, local_path, cancel))
     }
@@ -598,7 +837,12 @@ impl EditManager {
             local_hash,
             in_flight: false,
             conflict: None,
+            uploaded: local_stamp,
+            unsent_reason: None,
+            local_now: local_stamp,
+            retry_when_idle: false,
         });
+        self.mark_synced_file(id);
         true
     }
 
@@ -649,6 +893,7 @@ impl EditManager {
         }
         self.sessions.clear();
         self.dir_created = false;
+        self.lock = None;
         let old_session_dir = had.then(|| self.session_dir.clone());
         self.session_dir = self.edit_tmp_root.join(random_session_id());
         StopOutcome {
@@ -681,6 +926,264 @@ impl EditManager {
 pub fn cleanup_session_dir(dir: &Path, root: &Path) {
     let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_dir(root);
+}
+
+/// What a change of the connection does to the edit sessions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkStep {
+    /// Nothing: sessions and files stay as they are.
+    Nothing,
+    /// The connection is back: files with unsent changes are uploaded again.
+    Resume,
+    /// The connection ended: stop, keeping every file the server does not have.
+    StopKeepingUnsent,
+}
+
+/// Pure: the step for a link change. `was_up`: the link was up before.
+pub fn link_step(was_up: bool, to: &super::Link) -> LinkStep {
+    match to {
+        super::Link::Connecting => LinkStep::Nothing,
+        super::Link::Up if was_up => LinkStep::Nothing,
+        super::Link::Up => LinkStep::Resume,
+        super::Link::Down(_) => LinkStep::StopKeepingUnsent,
+    }
+}
+
+/// What "Stop editing" does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopPlan {
+    /// Every file matches the server: stop and remove the temporary files.
+    JustStop,
+    /// Some file has changes the server does not have: ask first.
+    Ask,
+}
+
+/// Pure: `unsent` is the number of files with changes the server does not have.
+pub fn stop_plan(unsent: usize) -> StopPlan {
+    if unsent == 0 {
+        StopPlan::JustStop
+    } else {
+        StopPlan::Ask
+    }
+}
+
+/// The toast after stopping, naming what was kept and where.
+pub fn stopped_text(lead: &str, report: &KeepReport) -> String {
+    let mut text = match &report.dir {
+        Some(dir) if !report.kept.is_empty() => format!(
+            "{lead} Not uploaded, kept in {}: {}.",
+            dir.display(),
+            report.kept.join(", ")
+        ),
+        _ => format!("{lead} Removed temporary files."),
+    };
+    if !report.failed.is_empty() {
+        text.push_str(&format!(
+            " Could not move {}: left in the temporary folder.",
+            report.failed.join(", ")
+        ));
+    }
+    text
+}
+
+/// The file a process holds a lock on while it owns an `edit-tmp/<session>` folder.
+pub const LOCK_NAME: &str = "owner.lock";
+/// Per-file marker beside the files of a session folder (see `EditManager::mark_synced_file`).
+const SYNCED_SUFFIX: &str = ".synced";
+/// A session folder with no lock file (older versions) is swept only when this old.
+const NO_LOCK_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
+/// Written by a folder without a lock to show it is in use.
+const ALIVE_NAME: &str = "alive";
+const HEARTBEAT_EVERY: Duration = Duration::from_secs(10 * 60);
+
+/// The outcome of moving saved-but-unsent files to a kept folder.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct KeepReport {
+    /// The folder the files went to (`None` when there was nothing to keep).
+    pub dir: Option<PathBuf>,
+    /// File names now in `dir`.
+    pub kept: Vec<String>,
+    /// Display names that could not be moved (their files were left where they were).
+    pub failed: Vec<String>,
+}
+
+/// Move `files` (display name, path) into a new `<parent>/<prefix><date>-<time>` folder. An
+/// existing file of the same name is never replaced.
+pub fn keep_files(
+    files: &[(String, PathBuf)],
+    parent: &Path,
+    prefix: &str,
+    now: SystemTime,
+) -> KeepReport {
+    let mut report = KeepReport::default();
+    if files.is_empty() {
+        return report;
+    }
+    let (date, time) = crate::streams::logging::date_time(now);
+    let dir = parent.join(format!("{prefix}{date}-{time}"));
+    if create_owner_only_dir(&dir).is_err() {
+        report.failed = files.iter().map(|(n, _)| n.clone()).collect();
+        return report;
+    }
+    for (display, path) in files {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("edited-file")
+            .to_string();
+        let mut target = dir.join(&name);
+        let mut n = 1;
+        while target.exists() {
+            n += 1;
+            target = dir.join(format!("{n}-{name}"));
+        }
+        let moved = std::fs::rename(path, &target).or_else(|_| {
+            std::fs::copy(path, &target).and_then(|_| {
+                let _ = nekoterm_core::platform::restrict_file(&target);
+                std::fs::remove_file(path)
+            })
+        });
+        match moved {
+            Ok(()) => report.kept.push(
+                target
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&name)
+                    .to_string(),
+            ),
+            Err(_) => report.failed.push(display.clone()),
+        }
+    }
+    if !report.kept.is_empty() {
+        report.dir = Some(dir);
+    }
+    report
+}
+
+/// What the start-up sweep did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SweepReport {
+    /// Session folders removed.
+    pub removed: usize,
+    /// Unsent files moved to the kept folder first.
+    pub recovered: usize,
+    /// Session folders that a running process owns (left alone).
+    pub live: usize,
+}
+
+/// Remove `edit-tmp` session folders no running process owns (left by a crash or a kill). A file
+/// edited after it last matched the server is moved to `kept_root` first. Never touches
+/// `kept_root` itself.
+pub fn sweep_stale_sessions(root: &Path, kept_root: &Path, now: SystemTime) -> SweepReport {
+    let mut report = SweepReport::default();
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return report;
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            continue;
+        }
+        if !session_is_unowned(&dir, &meta, now) {
+            report.live += 1;
+            continue;
+        }
+        let unsent = unsent_in_stale_session(&dir);
+        let kept = keep_files(&unsent, kept_root, "recovered-", now);
+        if !kept.failed.is_empty() {
+            continue;
+        }
+        if std::fs::remove_dir_all(&dir).is_ok() {
+            report.removed += 1;
+            report.recovered += kept.kept.len();
+        }
+    }
+    report
+}
+
+/// Once per process, off the UI thread: sweep the session folders of earlier runs under
+/// `data_dir/edit-tmp` and log the counts (file names and contents are never logged).
+#[cfg_attr(test, allow(dead_code))]
+pub fn sweep_once_in_background(data_dir: &Path) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    let root = data_dir.join("edit-tmp");
+    let kept = data_dir.join("edit-kept");
+    ONCE.call_once(move || {
+        let _ = std::thread::Builder::new()
+            .name("edit-sweep".into())
+            .spawn(move || {
+                let r = sweep_stale_sessions(&root, &kept, SystemTime::now());
+                eprintln!(
+                    "remote edit: start-up sweep removed {} left-over session folder(s), moved {} unsent file(s) to the kept folder, {} in use by another process",
+                    r.removed, r.recovered, r.live
+                );
+            });
+    });
+}
+
+/// True when no running process owns the session folder: its lock can be taken, or it has no
+/// lock file (an older version) and is old.
+fn session_is_unowned(dir: &Path, meta: &std::fs::Metadata, now: SystemTime) -> bool {
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.join(LOCK_NAME))
+    {
+        // Dropping the handle releases the lock again.
+        Ok(f) => f.try_lock().is_ok(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let alive = std::fs::metadata(dir.join(ALIVE_NAME))
+                .ok()
+                .and_then(|m| m.modified().ok());
+            let newest = [meta.modified().ok(), alive].into_iter().flatten().max();
+            newest
+                .and_then(|m| now.duration_since(m).ok())
+                .is_some_and(|age| age >= NO_LOCK_GRACE)
+        }
+        Err(_) => false,
+    }
+}
+
+/// Files of a left-over session folder edited after they last matched the server: their
+/// modified time differs from the one the marker was given then.
+fn unsent_in_stale_session(dir: &Path) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for e in entries.flatten() {
+        let sub = e.path();
+        let Some(id) = e.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        // Only the numbered folders hold edited files (`snaps` holds upload copies).
+        if id.parse::<u64>().is_err() || !sub.is_dir() {
+            continue;
+        }
+        // No marker (a failed write, or a folder from an older version): nothing says the file
+        // matches the server, so it counts as unsent and is kept.
+        let marker = std::fs::metadata(dir.join(format!("{id}{SYNCED_SUFFIX}")))
+            .ok()
+            .and_then(|m| m.modified().ok());
+        let Ok(files) = std::fs::read_dir(&sub) else {
+            continue;
+        };
+        for f in files.flatten() {
+            let p = f.path();
+            let edited = std::fs::metadata(&p)
+                .ok()
+                .filter(|m| m.is_file())
+                .and_then(|m| m.modified().ok())
+                .is_some_and(|m| Some(m) != marker);
+            if edited {
+                out.push((f.file_name().to_string_lossy().into_owned(), p));
+            }
+        }
+    }
+    out
 }
 
 #[derive(Debug)]
@@ -1808,5 +2311,335 @@ mod tests {
 
         drop(client);
         proxy_task.abort();
+    }
+
+    // ---- unsent edits (audit 3, S1-S3) ------------------------------------------------------
+
+    fn edit_baseline() -> RemoteBaseline {
+        RemoteBaseline {
+            size: Some(5),
+            mtime: Some(100),
+            mode: Some(0o644),
+            remote_hash: sha256_bytes(b"hello"),
+            observed_at: SystemTime::now(),
+        }
+    }
+
+    /// A manager with one active session on a file with content "hello".
+    fn manager_with_file(
+        data: &Path,
+        name: &[u8],
+    ) -> (EditManager, u64, PathBuf, Option<LocalStamp>) {
+        let mut mgr = EditManager::new(data);
+        let remote = RemotePath::from(format!("/srv/{}", String::from_utf8_lossy(name)).as_str());
+        let (id, epoch, local_path, _c) = mgr.begin_download(&remote, name).unwrap();
+        create_owner_only_dir(mgr.edit_tmp_root()).unwrap();
+        create_owner_only_dir(mgr.session_dir()).unwrap();
+        write_owner_only_atomic(&local_path, b"hello").unwrap();
+        let stamp = stamp_of(&local_path);
+        assert!(mgr.activate(
+            id,
+            epoch,
+            remote,
+            String::from_utf8_lossy(name).into_owned(),
+            local_path.clone(),
+            edit_baseline(),
+            stamp,
+            sha256_bytes(b"hello"),
+        ));
+        (mgr, id, local_path, stamp)
+    }
+
+    /// The user saves new content in the editor (a different modified time and length).
+    fn user_saves(path: &Path, text: &[u8]) {
+        std::fs::write(path, text).unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        f.set_modified(SystemTime::now() + Duration::from_secs(30))
+            .unwrap();
+    }
+
+    #[test]
+    fn edit_state_for_each_combination() {
+        let a = Some(st(10, 5));
+        let b = Some(st(20, 7));
+        // matches the server
+        assert_eq!(
+            derive_edit_state(false, false, a, a, None),
+            EditState::Synced
+        );
+        // file gone: nothing to lose
+        assert_eq!(
+            derive_edit_state(false, false, a, None, None),
+            EditState::Synced
+        );
+        // saved, nothing tried yet
+        assert_eq!(
+            derive_edit_state(false, false, a, b, None),
+            EditState::NotUploaded(UnsentReason::Saved)
+        );
+        // a failure is named
+        assert_eq!(
+            derive_edit_state(false, false, a, b, Some(UnsentReason::Failed)),
+            EditState::NotUploaded(UnsentReason::Failed)
+        );
+        // an upload running
+        assert_eq!(
+            derive_edit_state(true, false, a, b, None),
+            EditState::Uploading
+        );
+        // the server changed too
+        assert_eq!(
+            derive_edit_state(false, true, a, b, None),
+            EditState::Conflict
+        );
+        // conflict wins over an upload flag
+        assert_eq!(
+            derive_edit_state(true, true, a, b, None),
+            EditState::Conflict
+        );
+        // never uploaded and no baseline stamp: kept, not guessed synced
+        assert!(derive_edit_state(false, false, None, b, None).is_unsent());
+        assert!(!EditState::Synced.is_unsent());
+        assert!(EditState::Uploading.is_unsent());
+        assert!(EditState::Conflict.label().contains("NOT uploaded"));
+    }
+
+    #[test]
+    fn connecting_does_not_stop_and_down_keeps_unsent() {
+        use super::super::Link;
+        assert_eq!(link_step(true, &Link::Connecting), LinkStep::Nothing);
+        assert_eq!(link_step(false, &Link::Connecting), LinkStep::Nothing);
+        assert_eq!(
+            link_step(true, &Link::Down("x".into())),
+            LinkStep::StopKeepingUnsent
+        );
+        assert_eq!(link_step(false, &Link::Up), LinkStep::Resume);
+        assert_eq!(link_step(true, &Link::Up), LinkStep::Nothing);
+    }
+
+    #[test]
+    fn stop_editing_asks_when_something_is_unsent() {
+        assert_eq!(stop_plan(0), StopPlan::JustStop);
+        assert_eq!(stop_plan(1), StopPlan::Ask);
+        assert_eq!(stop_plan(3), StopPlan::Ask);
+    }
+
+    #[test]
+    fn failed_upload_then_link_down_keeps_the_file_and_names_it() {
+        let data = tempfile::tempdir().unwrap();
+        let (mut mgr, id, local, uploaded) = manager_with_file(data.path(), b"notes.txt");
+        assert_eq!(mgr.sessions()[0].uploaded, uploaded);
+        user_saves(&local, b"hello, edited");
+        // the upload failed: the stamp is "handled" so it does not retry, and a reason is set
+        let now_stamp = stamp_of(&local);
+        mgr.find_by_id_mut(id).unwrap().local_handled = now_stamp;
+        mgr.note_unsent(id, UnsentReason::Failed);
+        assert_eq!(
+            mgr.sessions()[0].state_at(now_stamp),
+            EditState::NotUploaded(UnsentReason::Failed)
+        );
+        assert_eq!(mgr.unsent_files().len(), 1);
+
+        let (stop, report) = mgr.stop_all_keeping(SystemTime::now());
+        if let Some(dir) = &stop.old_session_dir {
+            cleanup_session_dir(dir, &stop.edit_tmp_root);
+        }
+        let kept_dir = report.dir.clone().expect("a kept folder");
+        assert!(kept_dir.starts_with(data.path().join("edit-kept")));
+        assert_eq!(report.kept, vec!["notes.txt".to_string()]);
+        assert!(report.failed.is_empty());
+        assert_eq!(
+            std::fs::read(kept_dir.join("notes.txt")).unwrap(),
+            b"hello, edited"
+        );
+        assert!(!local.exists(), "the temporary copy is gone");
+        let text = stopped_text("Disconnected: stopped local editing.", &report);
+        assert!(text.contains("notes.txt"), "{text}");
+        assert!(text.contains(&kept_dir.display().to_string()), "{text}");
+    }
+
+    #[test]
+    fn synced_file_is_not_kept_on_stop() {
+        let data = tempfile::tempdir().unwrap();
+        let (mut mgr, _id, local, _s) = manager_with_file(data.path(), b"a.txt");
+        let (stop, report) = mgr.stop_all_keeping(SystemTime::now());
+        if let Some(dir) = &stop.old_session_dir {
+            cleanup_session_dir(dir, &stop.edit_tmp_root);
+        }
+        assert_eq!(report, KeepReport::default());
+        assert!(!local.exists());
+        assert!(!data.path().join("edit-kept").exists());
+        assert!(stopped_text("Stopped.", &report).contains("Removed"));
+    }
+
+    #[test]
+    fn upload_marks_file_synced_and_rearm_retries_unsent() {
+        let data = tempfile::tempdir().unwrap();
+        let (mut mgr, id, local, _s) = manager_with_file(data.path(), b"a.txt");
+        user_saves(&local, b"new");
+        let st1 = stamp_of(&local).unwrap();
+        mgr.find_by_id_mut(id).unwrap().local_handled = Some(st1);
+        mgr.note_unsent(id, UnsentReason::Failed);
+        mgr.rearm_unsent();
+        let s = &mgr.sessions()[0];
+        assert_eq!(
+            s.local_handled, s.uploaded,
+            "the poll sees the file as new again"
+        );
+        mgr.mark_uploaded(id, st1);
+        assert_eq!(mgr.sessions()[0].state_at(Some(st1)), EditState::Synced);
+        assert!(mgr.unsent_files().is_empty());
+    }
+
+    fn write_session(root: &Path, name: &str, file: &str, edited: bool, lock: bool) -> PathBuf {
+        let dir = root.join(name);
+        std::fs::create_dir_all(dir.join("1")).unwrap();
+        let path = dir.join("1").join(file);
+        std::fs::write(&path, b"hello").unwrap();
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let marker = dir.join(format!("1{SYNCED_SUFFIX}"));
+        let m = std::fs::File::create(&marker).unwrap();
+        m.set_modified(mtime).unwrap();
+        if edited {
+            user_saves(&path, b"edited");
+        }
+        if lock {
+            std::fs::write(dir.join(LOCK_NAME), b"").unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn start_sweep_removes_unowned_folders_and_keeps_live_ones() {
+        let data = tempfile::tempdir().unwrap();
+        let root = data.path().join("edit-tmp");
+        let kept = data.path().join("edit-kept");
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(kept.join("old.txt"), b"keep me").unwrap();
+        let synced = write_session(&root, "dead-synced", "a.txt", false, true);
+        let edited = write_session(&root, "dead-edited", "b.txt", true, true);
+        // a live one: this process holds the lock
+        let (mut mgr, _id, live_file, _s) = manager_with_file(data.path(), b"live.txt");
+        // no lock file and fresh: an older version may own it, so it stays
+        let fresh = write_session(&root, "fresh-nolock", "c.txt", false, false);
+
+        let r = sweep_stale_sessions(&root, &kept, SystemTime::now());
+        assert!(!synced.exists(), "unowned synced folder removed");
+        assert!(!edited.exists(), "unowned edited folder removed");
+        assert!(live_file.exists(), "a folder a live process owns stays");
+        assert!(fresh.exists(), "a fresh folder without a lock stays");
+        assert_eq!(r.removed, 2);
+        assert_eq!(r.recovered, 1);
+        assert_eq!(r.live, 2);
+        // the edited file was moved, not lost; edit-kept itself is never swept
+        let recovered: Vec<_> = std::fs::read_dir(&kept)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .collect();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(
+            std::fs::read(recovered[0].path().join("b.txt")).unwrap(),
+            b"edited"
+        );
+        assert_eq!(std::fs::read(kept.join("old.txt")).unwrap(), b"keep me");
+        drop(mgr.stop_all());
+    }
+
+    #[test]
+    fn sweep_keeps_a_file_with_no_marker_and_a_live_heartbeat_folder() {
+        let data = tempfile::tempdir().unwrap();
+        let root = data.path().join("edit-tmp");
+        let kept = data.path().join("edit-kept");
+        // lock present and free, but the marker is missing: the file might be unsent
+        let nomarker = write_session(&root, "dead-nomarker", "m.txt", false, true);
+        std::fs::remove_file(nomarker.join(format!("1{SYNCED_SUFFIX}"))).unwrap();
+        std::fs::create_dir_all(nomarker.join("snaps")).unwrap();
+        std::fs::write(nomarker.join("snaps").join("1-x.snap"), b"copy").unwrap();
+        // no lock, but an alive file written just now
+        let alive = write_session(&root, "nolock-alive", "n.txt", false, false);
+        let later = SystemTime::now() + NO_LOCK_GRACE + Duration::from_secs(60);
+        std::fs::write(alive.join(ALIVE_NAME), b"").unwrap();
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(alive.join(ALIVE_NAME))
+            .unwrap();
+        f.set_modified(later - Duration::from_secs(5)).unwrap();
+        drop(f);
+        let r = sweep_stale_sessions(&root, &kept, later);
+        assert!(
+            alive.exists(),
+            "a folder that wrote its alive file is in use"
+        );
+        assert!(!nomarker.exists());
+        assert_eq!(r.recovered, 1, "only the numbered file, not the snapshot");
+        let moved: Vec<_> = std::fs::read_dir(&kept).unwrap().flatten().collect();
+        assert_eq!(moved.len(), 1);
+        assert!(moved[0].path().join("m.txt").exists());
+    }
+
+    #[test]
+    fn link_back_retries_files_whose_upload_was_in_flight() {
+        let data = tempfile::tempdir().unwrap();
+        let (mut mgr, id, local, _s) = manager_with_file(data.path(), b"a.txt");
+        user_saves(&local, b"new");
+        let stamp = stamp_of(&local).unwrap();
+        {
+            let s = mgr.find_by_id_mut(id).unwrap();
+            s.in_flight = true;
+            s.local_handled = Some(stamp);
+        }
+        mgr.rearm_unsent();
+        let s = &mgr.sessions()[0];
+        assert!(
+            s.retry_when_idle,
+            "an upload on the old connection is marked"
+        );
+        assert!(s.in_flight);
+        mgr.mark_uploaded(id, stamp);
+        assert!(!mgr.sessions()[0].retry_when_idle);
+    }
+
+    #[test]
+    fn retry_mark_is_spent_when_the_upload_ends_any_way() {
+        let data = tempfile::tempdir().unwrap();
+        let (mut mgr, id, local, _s) = manager_with_file(data.path(), b"a.txt");
+        user_saves(&local, b"new");
+        mgr.find_by_id_mut(id).unwrap().in_flight = true;
+        mgr.rearm_unsent();
+        assert!(mgr.sessions()[0].retry_when_idle);
+        // The upload ends in a conflict (no mark_uploaded, no failure arm).
+        let s = mgr.find_by_id_mut(id).unwrap();
+        assert!(s.end_upload(), "the first end sees the mark");
+        // A later upload on the same connection fails: it must not count as retryable.
+        s.in_flight = true;
+        assert!(!s.end_upload(), "the mark was spent by the first end");
+        assert!(!s.retry_when_idle);
+    }
+
+    #[test]
+    fn heartbeat_writes_alive_file_only_without_a_lock() {
+        let data = tempfile::tempdir().unwrap();
+        let (mut mgr, _id, _local, _s) = manager_with_file(data.path(), b"a.txt");
+        mgr.heartbeat();
+        assert!(
+            !mgr.session_dir().join(ALIVE_NAME).exists(),
+            "a locked folder needs no heartbeat"
+        );
+        mgr.lock = None;
+        mgr.heartbeat();
+        assert!(mgr.session_dir().join(ALIVE_NAME).exists());
+    }
+
+    #[test]
+    fn no_lock_folder_is_swept_once_old_enough() {
+        let data = tempfile::tempdir().unwrap();
+        let root = data.path().join("edit-tmp");
+        let kept = data.path().join("edit-kept");
+        let old = write_session(&root, "old-nolock", "c.txt", false, false);
+        let later = SystemTime::now() + NO_LOCK_GRACE + Duration::from_secs(60);
+        let r = sweep_stale_sessions(&root, &kept, later);
+        assert!(!old.exists());
+        assert_eq!(r.removed, 1);
     }
 }

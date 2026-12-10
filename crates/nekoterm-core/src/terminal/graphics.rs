@@ -1177,10 +1177,6 @@ impl GraphicsStore {
         }
     }
 
-    pub fn has_pending_kitty(&self) -> bool {
-        !self.pending_kitty.is_empty()
-    }
-
     /// Synchronize with the terminal grid's epoch, alternate-screen state, and oldest scrollback
     /// line. Evicts placements scrolled past history, clears alt-screen placements on exit or
     /// `alt_screen_epoch` advance, and clears everything on terminal reset (`epoch` advance).

@@ -69,9 +69,6 @@ impl Color {
         (0.2126 * f32::from(self.r) + 0.7152 * f32::from(self.g) + 0.0722 * f32::from(self.b))
             / 255.0
     }
-    pub fn to_tuple(self) -> (u8, u8, u8) {
-        (self.r, self.g, self.b)
-    }
 }
 
 impl From<(u8, u8, u8)> for Color {

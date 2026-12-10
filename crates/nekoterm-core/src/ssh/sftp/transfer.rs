@@ -466,9 +466,6 @@ impl FileControl {
             tx.send_replace(true);
         }
     }
-    pub fn is_skipped(&self, path: &str) -> bool {
-        self.lock().skipped.contains(path)
-    }
     /// Register a starting file; `None` when it was skipped already.
     pub(crate) fn begin(&self, path: &str, ctl: &ControlToken) -> Option<ControlToken> {
         let mut g = self.lock();

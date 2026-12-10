@@ -10,17 +10,9 @@
 param([string]$RepoRoot = '')
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
+. (Join-Path $PSScriptRoot 'lib.ps1')
 if (-not $RepoRoot) { $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path }
 
-function Get-TomlTableValue([string]$File, [string]$Table, [string]$Key) {
-    $in = $false
-    foreach ($line in (Get-Content -LiteralPath $File)) {
-        $t = $line.Trim()
-        if ($t -match '^\[\[?\s*([^\]]+?)\s*\]\]?\s*(#.*)?$') { $in = ($Matches[1] -eq $Table); continue }
-        if ($in -and $t -match ('^' + [regex]::Escape($Key) + '\s*=\s*(.+?)\s*(#.*)?$')) { return $Matches[1] }
-    }
-    return $null
-}
 $crateToml = Join-Path $RepoRoot 'crates\nekoterm\Cargo.toml'
 $raw = Get-TomlTableValue $crateToml 'package' 'version'
 $ws = Get-TomlTableValue $crateToml 'package' 'version.workspace'
