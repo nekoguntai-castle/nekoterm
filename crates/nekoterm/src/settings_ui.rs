@@ -2373,12 +2373,13 @@ impl SettingsDialog {
         key: &'static str,
         id: &'static str,
         label: impl Into<SharedString>,
-        on: bool,
+        read: fn(&AppSettings) -> bool,
         default: bool,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> Div {
-        self.check_row(key, flag_box(key, id, label, on, default, p, cx), p, cx)
+        let flag = flag_box(key, id, label, read, default, &self.s, p, cx);
+        self.check_row(key, flag, p, cx)
     }
 
     fn flush(&mut self, cx: &mut Context<Self>) {
@@ -3631,21 +3632,21 @@ impl SettingsDialog {
                 cx,
             ))
             .child(self.bool_row("confirm_on_close", "confirm-close", t(locale, Msg::ConfirmOnClose), confirm, |s, v| s.confirm_on_close = v, p, cx))
-            .child(self.flag_row(crate::ui::tab_number::KEY, "tab-numbers", t(locale, Msg::ShowTabNumbers), crate::ui::tab_number::enabled(&self.s), true, p, cx))
-            .child(self.flag_row(crate::tab_activity::KEY, "tab-activity", t(locale, Msg::ShowTabActivity), crate::tab_activity::enabled(&self.s), true, p, cx))
+            .child(self.flag_row(crate::ui::tab_number::KEY, "tab-numbers", t(locale, Msg::ShowTabNumbers), crate::ui::tab_number::enabled, true, p, cx))
+            .child(self.flag_row(crate::tab_activity::KEY, "tab-activity", t(locale, Msg::ShowTabActivity), crate::tab_activity::enabled, true, p, cx))
             .child(self.setting_row(
                 crate::ui::titlebar::KEY,
                 form_row(
                     "Title bar",
                     Some("Applies to new windows; restart to take effect.".into()),
-                    flag_box(crate::ui::titlebar::KEY, "custom-titlebar", "Custom title bar with tabs", crate::ui::titlebar::enabled(&self.s), true, p, cx),
+                    flag_box(crate::ui::titlebar::KEY, "custom-titlebar", "Custom title bar with tabs", crate::ui::titlebar::enabled, true, &self.s, p, cx),
                     p,
                 ),
                 p,
                 cx,
             ))
             .child(self.bool_row(crate::status_bar::KEY, "status-bar", "Show bottom status bar", crate::status_bar::enabled(&self.s), crate::status_bar::set_enabled, p, cx))
-            .child(self.flag_row(crate::rail_place::keys::LABELS, "rail-labels", "Show names on the view toolbar", crate::rail_window::labels_in(&self.s), false, p, cx))
+            .child(self.flag_row(crate::rail_place::keys::LABELS, "rail-labels", "Show names on the view toolbar", crate::rail_window::labels_in, false, p, cx))
             .child(self.toolbar_row(p, cx))
             .child(section_title("Startup", p))
             .child(self.setting_row_stacked(
@@ -3902,11 +3903,6 @@ impl SettingsDialog {
     }
 
     fn render_host_discovery_section(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
-        let ts_on = crate::host_discovery_ui::tailscale_enabled(&self.s);
-        let vm_on = crate::host_discovery_ui::local_vms_enabled(&self.s);
-        let ec2_on = crate::host_discovery_ui::aws_ec2_enabled(&self.s);
-        let ssm_on = crate::host_discovery_ui::aws_ssm_enabled(&self.s);
-
         let mut profile_col = div()
             .flex()
             .flex_col()
@@ -3943,7 +3939,7 @@ impl SettingsDialog {
                 crate::host_discovery_ui::KEY_TAILSCALE,
                 "discovery-tailscale",
                 "Discover Tailscale peers",
-                ts_on,
+                crate::host_discovery_ui::tailscale_enabled,
                 true,
                 p,
                 cx,
@@ -3952,7 +3948,7 @@ impl SettingsDialog {
                 crate::host_discovery_ui::KEY_LOCAL_VMS,
                 "discovery-local-vms",
                 "Discover local VMs (WSL, Multipass, Lima)",
-                vm_on,
+                crate::host_discovery_ui::local_vms_enabled,
                 true,
                 p,
                 cx,
@@ -3961,7 +3957,7 @@ impl SettingsDialog {
                 crate::host_discovery_ui::KEY_AWS_EC2,
                 "discovery-aws-ec2",
                 "Discover AWS EC2 instances (opt-in)",
-                ec2_on,
+                crate::host_discovery_ui::aws_ec2_enabled,
                 false,
                 p,
                 cx,
@@ -3970,7 +3966,7 @@ impl SettingsDialog {
                 crate::host_discovery_ui::KEY_AWS_SSM,
                 "discovery-aws-ssm",
                 "Discover AWS SSM managed instances (opt-in)",
-                ssm_on,
+                crate::host_discovery_ui::aws_ssm_enabled,
                 false,
                 p,
                 cx,
@@ -4817,7 +4813,7 @@ impl SettingsDialog {
                     crate::appearance::STICKY_PROMPT_KEY,
                     "sticky-prompt",
                     "Show sticky prompt header when scrolled inside a command block",
-                    crate::appearance::sticky_prompt(&self.s),
+                    crate::appearance::sticky_prompt,
                     true,
                     p,
                     cx,
@@ -4826,7 +4822,7 @@ impl SettingsDialog {
                     crate::shell_ui::NEW_IN_CWD_KEY,
                     "shell-new-in-cwd",
                     t(locale, Msg::NewInCwd),
-                    crate::shell_ui::new_in_cwd(&self.s),
+                    crate::shell_ui::new_in_cwd,
                     true,
                     p,
                     cx,
@@ -4960,7 +4956,7 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
-            .child(self.flag_row(crate::appearance::TERMINAL_GRAPHICS_KEY, "terminal-graphics", "Show inline terminal images (Kitty, iTerm2, Sixel)", crate::appearance::terminal_graphics(&self.s), true, p, cx))
+            .child(self.flag_row(crate::appearance::TERMINAL_GRAPHICS_KEY, "terminal-graphics", "Show inline terminal images (Kitty, iTerm2, Sixel)", crate::appearance::terminal_graphics, true, p, cx))
             .child(self.setting_row(
                 crate::app::ui_keys::TRIGGERS,
                 form_row(
@@ -6184,25 +6180,34 @@ fn bool_box(
     )
 }
 
-/// [`bool_box`] for a flag stored under an `extra` key; the key is absent while the value is
-/// `default`.
+/// A check box for a flag stored under an `extra` key; the key is absent while the value is
+/// `default`. `read` gives the value: the box shows it as of this render, and a click flips the
+/// value as it is at the click, so a click before the next render never writes a stale value.
+#[allow(clippy::too_many_arguments)]
 fn flag_box(
     key: &'static str,
     id: &'static str,
     label: impl Into<SharedString>,
-    on: bool,
+    read: fn(&AppSettings) -> bool,
     default: bool,
+    s: &AppSettings,
     p: &Palette,
     cx: &mut Context<SettingsDialog>,
 ) -> Stateful<Div> {
-    bool_box(
-        key,
+    checkbox(
         id,
         label,
-        on,
-        move |s, v| crate::host_discovery_ui::set_bool_key(s, key, default, v),
+        read(s),
+        true,
         p,
-        cx,
+        cx.listener(move |this, _e, _w, cx| {
+            let v = !read(&this.s);
+            this.queue(
+                key,
+                move |s| crate::host_discovery_ui::set_bool_key(s, key, default, v),
+                cx,
+            )
+        }),
     )
 }
 

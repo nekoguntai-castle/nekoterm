@@ -11,15 +11,17 @@ Identical rendering and behaviour, fewer lines. Net lines removed so far:
 
 - scripts: -828 (PR 310)
 - library crates: -528 (PR 312)
-- tests: -1647 (queued, PR 316)
-- app UI layout helpers and `Btn` builder: -1112 (queued, PR 317)
-- this PR: -761 (settings rows -471, `Msg` table -217, dialog root and footer -73)
+- tests: -1647 (PR 316)
+- app UI layout helpers and `Btn` builder: -1112 (PR 317)
+- this PR: about -755 of code (settings rows about -465, `Msg` table -217, dialog root and footer -73)
 
 What this PR changes:
 
 - `settings_ui.rs`: `bool_row` / `flag_row` (check box rows), `choice_segs` / `extra_choice_segs`
   (segmented choices) replace the closures each row spelled out. The key queued and the value
-  written are the same as before.
+  written are the same as before. Flag check boxes read the current value when clicked, as the
+  Window and Shell rows did before; the host discovery rows used the value from the last render
+  and now read it at the click too.
 - `i18n.rs`: one `messages!` table generates `Msg`, `Msg::ALL`, `en()` and `ja()`.
 - `ui::modal`: `dialog_root` and `dialog_footer` next to `modal_frame`; used where the code was
   an exact match.
