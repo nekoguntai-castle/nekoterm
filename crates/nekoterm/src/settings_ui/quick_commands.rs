@@ -343,6 +343,11 @@ impl SettingsDialog {
                         this.set_quick_commands_meta(&list);
                         this.quick.list = Some(list);
                         this.quick_reconcile_selection(cx);
+                        #[cfg(feature = "test-hooks")]
+                        eprintln!(
+                            "E2E_EVENT quick_list n={}",
+                            this.quick.list.as_ref().map_or(0, Vec::len)
+                        );
                     }
                     Some(Err(e)) => {
                         this.quick.list.get_or_insert_with(Vec::new);
@@ -431,6 +436,8 @@ impl SettingsDialog {
         });
         self.quick.msg = None;
         self.quick.name.update(cx, |f, _| f.focus(window));
+        #[cfg(feature = "test-hooks")]
+        eprintln!("E2E_EVENT quick_editor_open");
         cx.notify();
     }
 
@@ -499,6 +506,8 @@ impl SettingsDialog {
                             this.quick.editing = None;
                             this.quick.text.update(cx, |f, cx| f.clear(cx));
                             this.quick.msg = Some((true, "Saved.".into()));
+                            #[cfg(feature = "test-hooks")]
+                            eprintln!("E2E_EVENT quick_saved");
                         }
                         this.upsert_quick_command_meta(&q);
                         cx.emit(AppRequest::QuickCommandsChanged);

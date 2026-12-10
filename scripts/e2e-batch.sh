@@ -52,7 +52,7 @@ Host *
 CFG
 export NEKOTERM_SSH_CONFIG="$OUT/ssh_config" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts" O="$OUT"
 unset SSH_AUTH_SOCK
-until_ok() { for _ in $(seq $(( ${2:-15} * 5 ))); do eval "$1" >/dev/null 2>&1 && return 0; sleep 0.2; done; return 1; }
+until_ok() { local end=$((SECONDS + ${2:-15})); while :; do eval "$1" >/dev/null 2>&1 && return 0; [ "$SECONDS" -ge "$end" ] && return 1; sleep 0.2; done; }  # a deadline, not a count: a slow check (a screenshot) cannot stretch it
 wait_for() { for _ in $(seq $(( ${3:-15} * 5 ))); do grep -aqF -- "$2" "$1" 2>/dev/null && return 0; sleep 0.2; done; return 1; }
 run() { $XI seq type "$1" key Return sleep "${2:-0.3}"; }
 pid_alive() { [ -s "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null; }
@@ -307,7 +307,8 @@ check "the broadcast of the shown tab is still on ($(bcpx b22-background-tab-clo
 run "echo M10 >> \"\$O/bc.\$(tty | tr / _)\"" 0.2
 until_ok '[ "$(cnt bc 7)" = 2 ] && [ "$(cnt bc 8)" = 1 ]' 10; sleep 0.2
 check "it reached its two members and not the pane made after it began ($(cnt bc 7), $(cnt bc 8), $(cnt bc 9))" '[ "$(cnt bc 7)" = 2 ] && [ "$(cnt bc 8)" = 1 ] && [ "$(cnt bc 9)" = 0 ]'
-key ctrl+Tab 0.6
+key ctrl+Tab 0.3
+until_ok 'shot_png b23-switched-tabs; [ "$(bcpx b23-switched-tabs)" = 0 ]' 20
 shot_png b23-switched-tabs
 check "showing another tab ended the tab-scope broadcast ($(bcpx b23-switched-tabs) px)" '[ "$(bcpx b23-switched-tabs)" = 0 ]'
 key ctrl+shift+Tab 0.6
@@ -316,7 +317,9 @@ key ctrl+shift+Tab 0.6
 run "read -s S; echo got-\$S > \"\$O/secret.out\"" 0.5
 palette "broadcast typing to this" 0.5
 $XI seq type "SECRETXYZ" key Return
-wait_for "$OUT/secret.out" "got-SECRETXYZ" 10; sleep 1.0   # let lavapipe paint cleared broadcast borders
+wait_for "$OUT/secret.out" "got-SECRETXYZ" 10
+# The border colour goes when the next frame is painted (lavapipe, a loaded runner): look until it is gone.
+until_ok 'shot_png b24-secret-not-broadcast; [ "$(bcpx b24-secret-not-broadcast)" = 0 ]' 20
 shot_png b24-secret-not-broadcast
 check "the typing pane got its own secret" 'grep -qx "got-SECRETXYZ" "$OUT/secret.out"'
 check "the broadcast ended: the two others left, and no broadcast colour is left ($(bcpx b24-secret-not-broadcast) px)" '[ "$(bcpx b24-secret-not-broadcast)" = 0 ]'

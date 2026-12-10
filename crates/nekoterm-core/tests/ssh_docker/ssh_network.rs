@@ -25,6 +25,16 @@ fn bastion_ep(fx: &Fx) -> Endpoint {
     e
 }
 
+/// What the bastion sees of the inner host right now. A refused onward channel (`ConnectFailed`) is the
+/// bastion failing to reach `inner:22`; this says whether the name resolves and the port answers, so a
+/// failure under load shows which of the two it was.
+fn inner_probe(fx: &Fx) -> String {
+    fx.exec(
+        &fx.bastion,
+        "getent hosts inner; nc -z -w 2 inner 22 2>&1; echo nc-rc=$?",
+    )
+}
+
 async fn hostname(c: &SshConnection) -> String {
     let mut sh = shell(c).await;
     sh.run("hostname").await.trim().to_string()
@@ -52,7 +62,9 @@ async fn jump_host_chain() {
     // One jump.
     o.opts.jumps = vec![bastion_ep(fx)];
     let p = Arc::new(Script::new().accepting());
-    let c = connect(&o.opts, &p).await.expect("via one jump");
+    let c = connect(&o.opts, &p)
+        .await
+        .unwrap_or_else(|e| panic!("via one jump: {e:?}\nbastion -> inner: {}", inner_probe(fx)));
     assert_eq!(hostname(&c).await, inner_name);
     assert_eq!(
         p.unknown_asked.load(SeqCst),
@@ -150,7 +162,11 @@ async fn unknown_host_key_on_an_inner_hop_gets_no_credentials() {
             matches!(*source, SshError::HostKeyRejected { .. }),
             "{source}"
         ),
-        other => panic!("expected a refusal on hop 1, got {:?}", other.err()),
+        other => panic!(
+            "expected a refusal on hop 1, got {:?}\nbastion -> inner: {}",
+            other.err(),
+            inner_probe(fx)
+        ),
     }
     assert_eq!(p.unknown_asked.load(SeqCst), 1);
     assert_eq!(
@@ -192,7 +208,11 @@ async fn changed_host_key_on_an_inner_hop_gets_no_credentials() {
             matches!(*source, SshError::HostKeyChanged { .. }),
             "{source}"
         ),
-        other => panic!("expected a refusal on hop 1, got {:?}", other.err()),
+        other => panic!(
+            "expected a refusal on hop 1, got {:?}\nbastion -> inner: {}",
+            other.err(),
+            inner_probe(fx)
+        ),
     }
     assert_eq!(p.changed_asked.load(SeqCst), 1);
     assert_eq!(

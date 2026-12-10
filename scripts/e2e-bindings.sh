@@ -41,6 +41,23 @@ unset SSH_AUTH_SOCK
 export DBUS_SESSION_BUS_ADDRESS=unix:path="$OUT/no-session-bus"
 click() { $XI click $((WX+$1)) $((WY+$2)); sleep "${3:-0.6}"; }
 dbq() { python3 -c 'import sqlite3,sys; r=sqlite3.connect(sys.argv[1]).execute(sys.argv[2]).fetchone(); print(r[0] if r else "")' "$DATA/nekoterm.db" "$1"; }
+# The question is a dialog that ignores Tab for 1500 ms after it opened (UNATTENDED_TAB_GRACE). A fixed
+# sleep after the chord counts from the key press, not from the dialog (a busy app opens it late), so the
+# script waits for the app's own "modals" line and sleeps the grace from there.
+modal_lines() { local n; n=$(grep -acF "E2E_EVENT modals" "$OUT/app.log" 2>/dev/null); echo "${n:-0}"; }
+# The number of open dialogs in the app's last "modals" line (0 when there is none yet). The waits below
+# check this state, not just "a line came", so a late line from an earlier step cannot end them early.
+modal_open() { local n; n=$(grep -aF "E2E_EVENT modals n=" "$OUT/app.log" 2>/dev/null | tail -1 | sed -n 's/.*modals n=\([0-9]*\).*/\1/p'); echo "${n:-0}"; }
+wait_question() { # wait_question PREV: a dialog opened since PREV lines and is still open, then past the Tab grace
+  for _ in $(seq 300); do [ "$(modal_lines)" -gt "$1" ] && [ "$(modal_open)" -ge 1 ] && break; sleep 0.05; done
+  sleep 1.7
+}
+wait_marker() { for _ in $(seq 300); do [ -e "$1" ] && return 0; sleep 0.05; done; return 1; }
+answer_question() { # Tab to the confirm button, Enter, then wait for the dialog to go
+  local m; m=$(modal_lines); key Tab 0.4; key Return 0.2
+  for _ in $(seq 200); do [ "$(modal_lines)" -gt "$m" ] && [ "$(modal_open)" = 0 ] && break; sleep 0.05; done
+  sleep 0.5
+}
 
 # The export file: a bookmark that starts a local program (which leaves a marker), and the shortcuts.
 MARK="$OUT/bookmark-ran"
@@ -119,15 +136,15 @@ check "nothing ran before the confirmation" '[ ! -e "$MARK" ]'
 key Escape 1.0
 shot 07-after-cancel
 check "cancelling ran nothing" '[ ! -e "$MARK" ]'
-key ctrl+alt+j 2.0   # wait past UNATTENDED_TAB_GRACE (1500 ms) so Tab is not swallowed
-key Tab 0.4; key Return 3.0
+M=$(modal_lines); key ctrl+alt+j 0.1; wait_question "$M"
+answer_question
 shot 08-confirmed-and-run
-check "confirming ran the bookmark" '[ -e "$MARK" ]'
+check "confirming ran the bookmark" 'wait_marker "$MARK"'
 check "the confirmation is stored on this machine" '[ "$(dbq "SELECT count(*) FROM settings WHERE key = '"'"'ui.confirmed_bindings'"'"' AND value LIKE '"'"'%ctrl-alt-j open_bookmark:id=bm-e2e%'"'"'")" = 1 ]'
 rm -f "$MARK"
-key ctrl+alt+j 3.0
+key ctrl+alt+j 0.3
 shot 09-second-use-runs-without-asking
-check "the second press ran it without asking" '[ -e "$MARK" ]'
+check "the second press ran it without asking" 'wait_marker "$MARK"'
 
 # --- 4. a refused chord does nothing
 alive && check "the app is alive" alive
@@ -136,9 +153,9 @@ rm -f "$MARK"
 
 # --- 5. the confirmation survives a restart (and is not part of an export)
 start_app
-key ctrl+alt+j 3.0
+key ctrl+alt+j 0.3
 shot 10-after-restart-still-confirmed
-check "after a restart the confirmed shortcut still runs without asking" '[ -e "$MARK" ]'
+check "after a restart the confirmed shortcut still runs without asking" 'wait_marker "$MARK"'
 stop_app
 
 # --- 6. the dialog shows a ProxyCommand and typed input; Enter right after the chord runs nothing
@@ -171,9 +188,9 @@ check "the key is not in the settings" '[ "$(dbq "SELECT count(*) FROM settings 
 # --- 7. a jump host bookmark changed under a confirmed shortcut asks again
 rm -f "$HMARK"
 start_app
-key ctrl+alt+l 2.0   # wait past UNATTENDED_TAB_GRACE (1500 ms) so Tab is not swallowed
+M=$(modal_lines); key ctrl+alt+l 0.1; wait_question "$M"
 shot 13-jump-first-use
-key Tab 0.4; key Return 3.0
+answer_question
 shot 14-jump-confirmed-and-failed
 check "the plain hop ran nothing of its own" '[ ! -e "$HMARK" ]'
 stop_app
@@ -194,10 +211,10 @@ key Return 1.0
 check "Enter alone did not confirm it" '[ ! -e "$HMARK" ]'
 key Escape 1.0
 check "cancelling ran nothing" '[ ! -e "$HMARK" ]'
-key ctrl+alt+l 2.0   # wait past UNATTENDED_TAB_GRACE (1500 ms) so Tab is not swallowed
-key Tab 0.4; key Return 3.0
+M=$(modal_lines); key ctrl+alt+l 0.1; wait_question "$M"
+answer_question
 shot 16-jump-host-confirmed
-check "confirming ran it (the jump host's proxy command is what the dialog showed)" '[ -e "$HMARK" ]'
+check "confirming ran it (the jump host's proxy command is what the dialog showed)" 'wait_marker "$HMARK"'
 
 # --- 8. a tab opened from a bookmark that has changed since asks before it reconnects
 rm -f "$HMARK"
@@ -210,14 +227,14 @@ d["session"]["startup_input"] = "echo changed-behind-the-tab"
 c.execute("UPDATE bookmarks SET data = ? WHERE id = 'bm-jt'", (json.dumps(d),))
 c.commit()
 PY
-key Return 1.5
+M=$(modal_lines); key Return 0.1; wait_question "$M"
 shot 17-reconnect-asks-bookmark-changed
 check "the changed bookmark was not started before the question was answered" '[ ! -e "$HMARK" ]'
 key Escape 1.0
 check "cancelling the reconnect ran nothing" '[ ! -e "$HMARK" ]'
-key Return 2.0   # wait past UNATTENDED_TAB_GRACE (1500 ms) so Tab is not swallowed
-key Tab 0.4; key Return 3.0
-check "confirming the reconnect started the changed bookmark" '[ -e "$HMARK" ]'
+M=$(modal_lines); key Return 0.1; wait_question "$M"
+answer_question
+check "confirming the reconnect started the changed bookmark" 'wait_marker "$HMARK"'
 shot 18-reconnect-confirmed
 stop_app
 

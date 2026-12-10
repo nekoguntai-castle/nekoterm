@@ -736,6 +736,17 @@ mod tests {
     }
 
     #[cfg(not(windows))]
+    impl TerminalView {
+        /// Run the slices of the search until it ends. One slice works for at most
+        /// [`find::SLICE`] of the clock, so how many a search takes depends on how busy the
+        /// machine is: a test that needs the result runs slices until there are none left
+        /// instead of assuming the first one is the last.
+        fn drain_find_slices(&mut self, cx: &mut gpui::Context<Self>) {
+            while self.find_slice(cx) {}
+        }
+    }
+
+    #[cfg(not(windows))]
     struct DummySession;
     #[cfg(not(windows))]
     impl crate::session::Session for DummySession {
@@ -812,6 +823,7 @@ mod tests {
                 let f = v.find.as_mut().expect("find bar");
                 f.finder.set_query("alpha");
                 v.find_start(false, cx);
+                v.drain_find_slices(cx);
             });
         });
 
@@ -837,7 +849,7 @@ mod tests {
                 assert_eq!(f.finder.current_index(), before_idx);
 
                 // Finishing the slice executes the deferred step on "beta" matches.
-                assert!(!v.find_slice(cx));
+                v.drain_find_slices(cx);
                 let f = v.find.as_ref().expect("find bar");
                 assert_eq!(f.pending_step, None);
                 assert!(f.finder.current().is_some());
@@ -869,7 +881,7 @@ mod tests {
                 shared.bytes.fetch_add(10, Ordering::Relaxed);
                 let f = v.find.as_mut().expect("find bar");
                 f.finder.begin(anchor);
-                assert!(!v.find_slice(cx));
+                v.drain_find_slices(cx);
                 let f = v.find.as_ref().expect("find bar");
                 assert!(
                     f.refresh_task.is_some()
