@@ -428,12 +428,22 @@ pub fn generate_and_write(spec: &KeygenSpec) -> Result<GeneratedKey, KeygenError
     if let Err(e) = install_temp_file(&tmp_priv, &private_path, spec.overwrite) {
         let _ = std::fs::remove_file(&tmp_pub);
         let restored = restore_private(backup.as_deref(), &private_path);
-        return Err(with_restore_note(e, "private key", backup.as_deref(), restored));
+        return Err(with_restore_note(
+            e,
+            "private key",
+            backup.as_deref(),
+            restored,
+        ));
     }
     if let Err(e) = install_temp_file(&tmp_pub, &public_path, spec.overwrite) {
         let _ = std::fs::remove_file(&private_path);
         let restored = restore_private(backup.as_deref(), &private_path);
-        return Err(with_restore_note(e, "public key", backup.as_deref(), restored));
+        return Err(with_restore_note(
+            e,
+            "public key",
+            backup.as_deref(),
+            restored,
+        ));
     }
     if let Some(b) = &backup {
         let _ = std::fs::remove_file(b);

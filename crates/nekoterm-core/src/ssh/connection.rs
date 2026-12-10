@@ -1008,7 +1008,9 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
             .find(|f| f.id == id)
             .expect("forward")
             .bound_port;
-        let mut c = TcpStream::connect(("127.0.0.1", port)).await.expect("connect");
+        let mut c = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
         let mut buf = [0u8; 8];
         // The client sees the connection closed once the open gave up.
         let n = tokio::time::timeout(Duration::from_secs(20), c.read(&mut buf))

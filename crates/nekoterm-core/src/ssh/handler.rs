@@ -664,7 +664,10 @@ mod tests {
     }
 
     impl Prompter for HostKeyAsker {
-        fn password(&self, _: PasswordRequest) -> futures_util::future::BoxFuture<'_, Option<Secret>> {
+        fn password(
+            &self,
+            _: PasswordRequest,
+        ) -> futures_util::future::BoxFuture<'_, Option<Secret>> {
             Box::pin(async { None })
         }
         fn key_passphrase(
@@ -679,7 +682,10 @@ mod tests {
         ) -> futures_util::future::BoxFuture<'_, Option<Vec<Secret>>> {
             Box::pin(async { None })
         }
-        fn confirm_unknown_host(&self, info: UnknownHost) -> futures_util::future::BoxFuture<'_, bool> {
+        fn confirm_unknown_host(
+            &self,
+            info: UnknownHost,
+        ) -> futures_util::future::BoxFuture<'_, bool> {
             self.unknown_asked
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -769,7 +775,10 @@ mod tests {
         h.prompter = asker.clone();
         assert!(rt.block_on(h.verify(&offered)).expect("accepted"));
         assert_eq!(
-            std::fs::read_to_string(&path).expect("read").lines().count(),
+            std::fs::read_to_string(&path)
+                .expect("read")
+                .lines()
+                .count(),
             2
         );
 

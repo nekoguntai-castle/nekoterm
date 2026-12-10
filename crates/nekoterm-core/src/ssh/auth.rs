@@ -2167,8 +2167,11 @@ mod tests {
         let odd = PrivateKey::from_bytes(&bytes).expect("still parses");
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("id_odd");
-        std::fs::write(&path, odd.to_openssh(LineEnding::LF).expect("pem").as_bytes())
-            .expect("write");
+        std::fs::write(
+            &path,
+            odd.to_openssh(LineEnding::LF).expect("pem").as_bytes(),
+        )
+        .expect("write");
 
         let ep = Endpoint::new("host.example", 22, "alice");
         let prompter = AnsweringPrompter::new("right", 0);
