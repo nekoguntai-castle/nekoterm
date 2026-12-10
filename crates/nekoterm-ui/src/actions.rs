@@ -1295,8 +1295,10 @@ impl KeyRepeat {
     /// a 2 s hold ran a command twice) the release is delivered. So a press that follows the
     /// release of the same key by less than this is a repeat, not a new press. Nobody lets go of
     /// a key and presses it again this fast; the two events of a repeat are handled one after the
-    /// other, with at most a frame drawn between them.
-    pub const BOUNCE: std::time::Duration = std::time::Duration::from_millis(100);
+    /// other, with a frame drawn between them. A software-rendered frame on a loaded CI machine can take
+    /// more than the 100 ms this once was (2 s holds ran a command twice in CI); the key repeat itself
+    /// comes every 33 ms or so, and a deliberate tap after a release is 240 ms or more away in the tests.
+    pub const BOUNCE: std::time::Duration = std::time::Duration::from_millis(200);
 
     /// A press of `key` with `mods` at `now`: is it a repeat of a press that is still held?
     pub fn press(&mut self, key: &str, mods: ModKeys, now: std::time::Instant) -> bool {
@@ -5030,7 +5032,7 @@ mod tests {
         }
         // The real release at the end of that hold, then a press: new.
         k.release("r", ms(2000));
-        assert!(!k.press("r", ca, ms(2000 + 100)));
+        assert!(!k.press("r", ca, ms(2000 + 250)));
     }
 
     #[test]

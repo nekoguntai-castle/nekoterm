@@ -208,10 +208,11 @@ key ctrl+d 0.6
 # --- 7: rapid tab switching with a prompt arriving in a background tab, then stacked modals and a tab that
 # ends underneath (the guarantees of true modals under the changed model). A fresh app, so the tab count is known.
 kill $APP 2>/dev/null; wait $APP 2>/dev/null; kill $POKER 2>/dev/null; sleep 0.15
+ensure_xvfb || exit 1
 R0=$(log_count "E2E_READY window")
 "$BIN" >>"$OUT/app.log" 2>&1 & APP=$!
 W=""; for _ in $(seq 300); do W=$(xwininfo -root -tree | grep -E '1000x640' | grep -oE '0x[0-9a-f]+' | head -1); [ -n "$W" ] && break; sleep 0.05; done
-[ -z "$W" ] && { echo "no window"; exit 1; }
+[ -z "$W" ] && { echo "no window"; tail -n 40 "$OUT/app.log"; exit 1; }
 ( while kill -0 $APP 2>/dev/null; do xprop -id "$W" -set WM_NAME poke 2>/dev/null; sleep 0.1; done ) & POKER=$!
 WX=$(xwininfo -id "$W" | awk '/Absolute upper-left X/{print $4}'); WY=$(xwininfo -id "$W" | awk '/Absolute upper-left Y/{print $4}')
 if wait_log_gt "E2E_READY window" "$R0" 10; then sleep 0.2; else sleep 1.0; fi
@@ -237,9 +238,13 @@ RW=$(xwininfo -root | awk '/Window id/{print $4}')
 rm -f "$OUT/rel7" "$OUT/exited7"
 key ctrl+shift+t 1.0
 $XI type "while [ ! -f \"\$O/rel7\" ]; do sleep 0.05; done; touch \"\$O/exited7\"; exit"; key Return 0.3
-key ctrl+shift+o 1.2
+M0=$(log_count "E2E_EVENT modals")
+key ctrl+shift+o 0.2
+wait_log_gt "E2E_EVENT modals" "$M0" 10; sleep 0.5   # the editor is open
 $XI type "edtitle"; sleep 0.3
-key Escape 0.9
+M0=$(log_count "E2E_EVENT modals")
+key Escape 0.2
+wait_log_gt "E2E_EVENT modals" "$M0" 10; sleep 0.5   # the discard question is over it
 shot 20-confirm-over-the-editor
 $XI type "stk1"; sleep 0.25
 touch "$OUT/rel7"
@@ -251,10 +256,19 @@ $XI focus "$W"; sleep 0.9
 $XI type "stk4"; sleep 0.25
 check "7: alive after a tab ended and the window was deactivated under stacked modals" alive
 check "7: no re-entrancy panic" '! grep -q "already being updated\|panicked" "$OUT/app.log"'
-key Escape 0.8
-key Escape 0.8
-# The discard question starts on Cancel: Tab to its button, then Enter.
-key Tab 0.5; key Return 1.0
+M0=$(log_count "E2E_EVENT modals")
+key Escape 0.2
+wait_log_gt "E2E_EVENT modals" "$M0" 5; sleep 0.5
+M0=$(log_count "E2E_EVENT modals")
+key Escape 0.2
+wait_log_gt "E2E_EVENT modals" "$M0" 5; sleep 0.5
+# The discard question starts on Cancel: Tab to its button, then Enter. The app says when no dialog is left.
+key Tab 0.5; key Return 0.3
+for _ in $(seq 200); do
+  [ "$(grep -a "E2E_EVENT modals n=" "$OUT/app.log" | tail -1)" = "E2E_EVENT modals n=0" ] && break
+  sleep 0.05
+done
+sleep 0.5
 shot 21-everything-closed
 check "7: no key typed under the stacked dialogs reached a shell" '! grep -q "stk1\|stk2\|stk3\|stk4" "$OUT/t1.txt" "$OUT/t2.txt" "$OUT/leak1.txt" "$OUT/bg.txt" 2>/dev/null'
 

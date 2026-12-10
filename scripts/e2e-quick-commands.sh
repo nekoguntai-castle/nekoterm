@@ -73,7 +73,18 @@ waitfile() { for _ in $(seq $(( ${2:-5} * 5 ))); do [ -e "$1" ] && return 0; sle
 # Settings dialog, Quick commands category (the row after Keybindings). The buttons under the list sit
 # 46 px lower for every row in it (247 for an empty list: its message is a little shorter).
 # Settings has a search field above the pages (the content sits 40 px lower than without it).
-open_quick() { key ctrl+comma 1.8; click 165 392 0.8; }
+# The page loads its list asynchronously and the Add button sits lower for every row in it, so every step
+# waits for the app's own E2E_EVENT lines (test-hooks build): the list is shown (quick_list), the editor is
+# open and focused (quick_editor_open), the save is stored and the list read back (quick_saved, quick_list).
+open_quick() {
+  local n i; n=$(log_count "E2E_EVENT quick_list")
+  key ctrl+comma 1.8
+  for i in 1 2 3; do
+    click 165 392 0.3
+    wait_log_gt "E2E_EVENT quick_list" "$n" 5 && break
+  done
+  sleep 0.3
+}
 # Find the vertical centre of the primary blue "Add" button (same row as Delete) directly from
 # the window so font wrapping in the intro/empty-state text cannot shift clicks off the row.
 btn_y() {
@@ -102,7 +113,12 @@ close_settings() { click 843 578 0.8; }
 # line wrapping under different system fonts cannot shift clicks off the checkbox or Save button.
 new_command() { # new_command NAME DESC ENTER LINES TEXT...
   local name=$1 desc=$2 enter=$3 _lines=$4; shift 4
-  click 295 "$(btn_y)" 0.8
+  local e0 i; e0=$(log_count "E2E_EVENT quick_editor_open")
+  for i in 1 2 3; do
+    click 295 "$(btn_y)" 0.3
+    wait_log_gt "E2E_EVENT quick_editor_open" "$e0" 5 && break
+  done
+  sleep 0.3
   local args=(type "$name" key Tab sleep 0.25)
   local first=1
   for l in "$@"; do
@@ -115,7 +131,11 @@ new_command() { # new_command NAME DESC ENTER LINES TEXT...
   args+=(key Tab sleep 0.25)
   if [ -n "$desc" ]; then args+=(type "$desc" sleep 0.25); fi
   args+=(key Return sleep 0.9)
+  local s0 l0; s0=$(log_count "E2E_EVENT quick_saved"); l0=$(log_count "E2E_EVENT quick_list")
   $XI seq "${args[@]}"
+  # Stored (the button sits at its new place once the list was read back), not just typed.
+  wait_log_gt "E2E_EVENT quick_saved" "$s0" 15 && wait_log_gt "E2E_EVENT quick_list" "$l0" 15
+  sleep 0.3
 }
 
 start_app

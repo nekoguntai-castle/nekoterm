@@ -149,6 +149,16 @@ wait_log_gt "E2E_EVENT ssh_state=closed" "$CLS_EV" 15; sleep 0.25
 # 9-kbd-server-prompt and 11-kbd-second-round: yellow "SERVER ... asks" badge, "| " and "> " prefixes),
 # unlike NekoTerm's own blue password dialog (2-password-prompt, 13-cancel-prompt).
 sshd_log() { docker exec "$1" sh -c "grep -c 'Accepted keyboard-interactive' /tmp/sshd_2204.conf.log 2>/dev/null || true" | tr -d '\r\n'; }
+# A live session asks before its tab closes (the question starts on Close). Enter must reach the question,
+# not the shell under it, so wait for the app's own line that a dialog opened (and for the one that it went).
+close_live_tab() {
+  local m; m=$(log_count "E2E_EVENT modals")
+  $XI key ctrl+shift+w
+  wait_log_gt "E2E_EVENT modals" "$m" 10; sleep 0.5
+  m=$(log_count "E2E_EVENT modals")
+  $XI key Return
+  wait_log_gt "E2E_EVENT modals" "$m" 10; sleep 0.5
+}
 KBD0=$(sshd_log "$BASTION_CONTAINER"); MP0=$(sshd_log "$MP_CONTAINER")
 HK_EV=$(log_count "E2E_EVENT ssh_prompt kind=host_key")
 $XI key ctrl+shift+g; sleep 0.7; $XI type "kbd"; $XI key Return
@@ -163,8 +173,7 @@ wait_log_gt "E2E_EVENT ssh_state=connected" "$CONN_EV" 15; sleep 0.35
 $XI type 'echo KBD-TAB-$((5*5))'; $XI key Return; sleep 0.6
 shot 10-kbd-connected
 check "keyboard-interactive login succeeded on the server" "[ \"\$(sshd_log $BASTION_CONTAINER)\" -gt \"$KBD0\" ]"
-$XI key ctrl+shift+w; sleep 0.8
-$XI key Return; sleep 0.8   # a live session asks before its tab closes; the question starts on Close
+close_live_tab
 # Two rounds (password, then a verification code).
 HK_EV=$(log_count "E2E_EVENT ssh_prompt kind=host_key")
 $XI key ctrl+shift+g; sleep 0.7; $XI type "kbdmulti"; $XI key Return
@@ -182,8 +191,7 @@ wait_log_gt "E2E_EVENT ssh_state=connected" "$CONN_EV" 15; sleep 0.35
 $XI type 'echo MULTI-TAB'; $XI key Return; sleep 0.6
 shot 12-kbd-multi-connected
 check "two-round keyboard-interactive login succeeded on the server" "[ \"\$(sshd_log $MP_CONTAINER)\" -gt \"$MP0\" ]"
-$XI key ctrl+shift+w; sleep 0.8
-$XI key Return; sleep 0.8
+close_live_tab
 # Cancelling a prompt: Esc on NekoTerm's password dialog ends the attempt, sends nothing, and the tab offers a retry.
 PW0=$(docker exec "$BASTION_CONTAINER" sh -c "grep -c 'Accepted password' /tmp/sshd_2201.conf.log 2>/dev/null || true" | tr -d '\r\n')
 PW_EV=$(log_count "E2E_EVENT ssh_prompt kind=password")
