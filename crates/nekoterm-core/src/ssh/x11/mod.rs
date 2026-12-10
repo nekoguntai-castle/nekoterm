@@ -30,7 +30,7 @@ use super::error::SshError;
 use super::flow::{Item, Pipe};
 use super::options::ConnectOptions;
 use super::prompter::Untrusted;
-use super::shell::request_reply_within;
+use super::shell::{LateReplies, request_reply_within};
 use crate::platform::{self, LocalIo};
 use bytes::Bytes;
 use russh::Channel;
@@ -944,6 +944,7 @@ impl X11Forwarder {
     pub(crate) async fn begin_session(
         &self,
         channel: &mut Channel<Msg>,
+        late: &mut LateReplies,
     ) -> Result<Option<X11Grant>, SshError> {
         let i = &self.inner;
         {
@@ -992,7 +993,7 @@ impl X11Forwarder {
                 .await
                 .map_err(SshError::from)?;
             // No answer in time counts as a refusal: the shell goes on without X11.
-            request_reply_within(channel, "x11")
+            request_reply_within(channel, "x11", late)
                 .await
                 .map(|r| r.unwrap_or(false))
         }
