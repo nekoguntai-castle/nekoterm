@@ -598,6 +598,29 @@ impl TmuxClient {
         self.queue_command(&cmd)
     }
 
+    /// Enqueues `rename-window -t @<window> '<name>'`, or, for a name with nothing printable,
+    /// `automatic-rename on` (tmux names the window after its running program again).
+    pub fn rename_window(
+        &mut self,
+        window: TmuxWindowId,
+        name: &str,
+    ) -> Result<CommandId, TmuxError> {
+        let cmd = codec::encode_rename_window(window, name)
+            .unwrap_or_else(|| codec::encode_automatic_rename(window));
+        self.queue_command(&cmd)
+    }
+
+    /// Enqueues `rename-session -t '$<session>' '<name>'`; None (nothing sent) for a name with
+    /// nothing printable: a tmux session always has a name.
+    pub fn rename_session(
+        &mut self,
+        session: TmuxSessionId,
+        name: &str,
+    ) -> Option<Result<CommandId, TmuxError>> {
+        let cmd = codec::encode_rename_session(session, name)?;
+        Some(self.queue_command(&cmd))
+    }
+
     /// Enqueues `detach-client`.
     pub fn detach(&mut self) -> Result<CommandId, TmuxError> {
         let cmd = codec::encode_detach_client();
