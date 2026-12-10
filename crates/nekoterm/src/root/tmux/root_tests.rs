@@ -400,7 +400,7 @@ fn a_name_the_person_gave_a_session_entry_shows_in_the_row_and_the_picker(cx: &m
             main[0].title.clone()
         };
         let picker_title = |r: &Root, cx: &gpui::App| {
-            let (specs, _) = r.picker_specs(cx);
+            let (specs, _, _) = r.picker_list(cx);
             specs
                 .iter()
                 .find(|s| s.id == g.tab_id)
@@ -411,11 +411,84 @@ fn a_name_the_person_gave_a_session_entry_shows_in_the_row_and_the_picker(cx: &m
         assert_eq!(automatic, "tmux@g");
         assert_eq!(picker_title(r, cx), automatic);
         assert!(r.ws.set_tab_name(g.tab_id, Some("deploys".into())));
-        assert_eq!(main_title(r, cx), "deploys");
-        assert_eq!(picker_title(r, cx), "deploys");
+        assert_eq!(main_title(r, cx), "deploys (tmux@g)");
+        assert_eq!(picker_title(r, cx), "deploys (tmux@g)");
         // Back to the automatic name: the session's title again.
         assert!(r.ws.set_tab_name(g.tab_id, None));
         assert_eq!(main_title(r, cx), automatic);
+    });
+}
+
+/// Audit 3 item 8: every list that numbers or counts tabs is the main row's.
+#[gpui::test]
+fn the_picker_the_palette_numbers_and_the_widgets_count_use_the_main_row(cx: &mut TestAppContext) {
+    let (root, cx) = test_root(cx);
+    root.update_in(cx, |r, window, cx| {
+        // Workspace [a, G, w1, w2, b]: the row is [a, G, b].
+        let (_, a) = add_plain_tab(r, "a", window, cx);
+        let g = add_gateway_tab(r, "g", window, cx);
+        attach(r, &g, window, cx);
+        add_tmux_window(r, &g, 2, window, cx);
+        let (_, b) = add_plain_tab(r, "b", window, cx);
+        let main = r.main_row_tab_ids();
+        assert_eq!(main, vec![a, g.tab_id, b]);
+        // The picker: the same entries as the strip, numbered by place.
+        let (specs, _, numbers) = r.picker_list(cx);
+        assert_eq!(
+            specs.iter().map(|s| s.id).collect::<Vec<_>>(),
+            main,
+            "no window in the picker"
+        );
+        assert_eq!(numbers, vec![Some(1), Some(2), Some(3)]);
+        // The palette: b is number 3 (its main-row place), not 5 (its workspace place); a window
+        // has none.
+        let (all, nums) = r.picker_specs(cx);
+        let num_of = |id: u64| {
+            let i = all.iter().position(|s| s.id == id).expect("listed");
+            nums[i]
+        };
+        assert_eq!(num_of(b), Some(3));
+        for w in r.tmux_window_tabs() {
+            assert_eq!(num_of(w.0), None);
+        }
+        // The widgets panel counts the row, and a window added to the session changes neither
+        // the tab count nor the pane counts (its mirrored panes are not local shells).
+        let before = r.fleet_summary_for_test(cx);
+        assert_eq!(before.tabs, 3);
+        assert!(mirrored_panes(r) > 0);
+        add_tmux_window(r, &g, 3, window, cx);
+        let after = r.fleet_summary_for_test(cx);
+        assert_eq!(after.tabs, 3);
+        assert_eq!(
+            (after.local_panes, after.ssh_panes),
+            (before.local_panes, before.ssh_panes)
+        );
+    });
+}
+
+fn mirrored_panes(r: &Root) -> usize {
+    r.ws.panes().filter(|(id, _)| r.is_tmux_pane(*id)).count()
+}
+
+/// Audit 3 item 8 (U9): the window's name in the Move-to-window menu is the tab bar's name of the
+/// active entry, a session's title, not the name of its active tmux window.
+#[gpui::test]
+fn the_window_is_named_after_the_main_row_entry_not_the_tmux_window(cx: &mut TestAppContext) {
+    let (root, cx) = test_root(cx);
+    root.update_in(cx, |r, window, cx| {
+        let g = add_gateway_tab(r, "g", window, cx);
+        attach(r, &g, window, cx);
+        add_tmux_window(r, &g, 2, window, cx);
+        let idx = r.ws.tab_index_by_id(tab_of(r, 2)).expect("window tab");
+        r.select(idx, window, cx);
+        let (specs, active, _) = r.picker_list(cx);
+        assert_eq!(specs[active].id, g.tab_id);
+        assert_eq!(specs[active].title, "tmux@g");
+        let titles: Vec<String> = specs.iter().map(|s| s.title.clone()).collect();
+        assert_eq!(
+            crate::root::tab_menu::window_meta_title(&titles, active),
+            "tmux@g"
+        );
     });
 }
 
@@ -917,8 +990,22 @@ pub(super) fn add_tmux_window_listed(
     }
     let lay = layout(&format!("80x24,0,0,{n}"));
     let first_lay = layout("80x24,0,0,1");
+    // A good listing names every window the session has (a window it leaves out is closed), so
+    // the windows this helper added before are listed again.
+    let mut others: Vec<u64> = r
+        .tmux_window_tabs()
+        .into_iter()
+        .filter(|(_, g, w)| *g == gw.id && w.0 != 1 && w.0 != n)
+        .map(|(_, _, w)| w.0)
+        .collect();
+    others.sort_unstable();
+    let mut earlier = String::new();
+    for k in others {
+        let l = layout(&format!("80x24,0,0,{k}"));
+        earlier.push_str(&format!("@{k} 0 {} {l} new\n", k - 1));
+    }
     reply.push_str(&format!(
-        "%begin 9 99 1\n@1 {} 0 {first_lay} one\n@{n} {} {} {lay} new\n%end 9 99 1\n",
+        "%begin 9 99 1\n@1 {} 0 {first_lay} one\n{earlier}@{n} {} {} {lay} new\n%end 9 99 1\n",
         u8::from(!active),
         u8::from(active),
         n - 1
@@ -1255,9 +1342,26 @@ fn renaming_a_tmux_window_or_session_entry_renames_it_in_tmux(cx: &mut TestAppCo
             Some(TmuxRename::Session {
                 gateway: g.id,
                 session: TmuxSessionId(0),
+                entry_tab: None,
                 current: "work".into(),
             })
         );
+        // A tab the person named before (or since) shows the name and where the session runs;
+        // Rename starts with that name, and the tmux report of a new session name keeps it.
+        assert!(r.ws.set_tab_name(g.tab_id, Some("deploys".into())));
+        assert_eq!(
+            r.tmux_rename_target(g.tab_id),
+            Some(TmuxRename::Session {
+                gateway: g.id,
+                session: TmuxSessionId(0),
+                entry_tab: Some(g.tab_id),
+                current: "deploys".into(),
+            })
+        );
+        feed(r, &g, "%session-renamed $0 other\n", window, cx);
+        let i = r.ws.tab_index_of(g.id).expect("gateway tab");
+        assert_eq!(r.ws.tabs[i].name.as_deref(), Some("deploys"));
+        assert!(r.ws.set_tab_name(g.tab_id, None));
         let out = r
             .tmux_gateways
             .get_mut(&g.id)
@@ -1405,13 +1509,13 @@ fn closing_the_window_counts_an_attached_gateway_as_detached(cx: &mut TestAppCon
     let (root, cx) = test_root(cx);
     root.update_in(cx, |r, window, cx| {
         let g = add_gateway_tab(r, "g", window, cx);
-        let before = r.live_session_count(cx);
+        let before = r.live_session_titles(None, cx).len();
         attach(r, &g, window, cx);
         assert_eq!(r.tmux_detached_count(), 1);
         let mirrored = r.ws.panes().filter(|(id, _)| r.is_tmux_pane(*id)).count();
         assert!(mirrored >= 1, "the attach shows tmux window @1 as a tab");
         assert_eq!(
-            r.live_session_count(cx),
+            r.live_session_titles(None, cx).len(),
             before.saturating_sub(1),
             "the gateway is no longer a session the close ends"
         );

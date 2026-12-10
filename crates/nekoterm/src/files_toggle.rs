@@ -107,6 +107,54 @@ pub fn decide(
     FilesToggle::Focus(files.id)
 }
 
+/// Does the docked browser, connected to `dock`, serve a pane connected to `pane`? A dock is
+/// found by [`HostKey`] (the bookmark's id), but what it is connected to can differ: the bookmark
+/// was edited (another host or port) after the dock opened, and a tab opened since goes to the
+/// new place. Such a dock is not that tab's Server view; the host key alone must not decide.
+pub fn dock_serves(dock: &nekoterm_store::Destination, pane: &nekoterm_store::Destination) -> bool {
+    same_place(dock, pane)
+}
+
+/// What a bookmark reload does about a dock that may be stale, given whether the question to
+/// close it was already asked (and not answered by a close, or the dock matching again).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StaleDock {
+    /// Ask now, and remember that it was asked.
+    Ask,
+    /// Asked already: the question stands (or was declined), do not ask again.
+    Wait,
+    /// Not stale: forget that it was asked.
+    Forget,
+}
+
+pub fn stale_dock_step(outdated: bool, asked: bool) -> StaleDock {
+    match (outdated, asked) {
+        (true, false) => StaleDock::Ask,
+        (true, true) => StaleDock::Wait,
+        (false, _) => StaleDock::Forget,
+    }
+}
+
+/// The same host and port: the user name is not part of a place (it may be asked for, typed in the
+/// tab, or come from ssh_config).
+fn same_place(a: &nekoterm_store::Destination, b: &nekoterm_store::Destination) -> bool {
+    let (ah, ap, _) = a.parts();
+    let (bh, bp, _) = b.parts();
+    ah == bh && ap == bp
+}
+
+/// Is a dock connected to `dock` out of date for a bookmark that now says `stored`? Only the host
+/// and the port are compared: the user name may be asked for or come from ssh_config, so it
+/// says nothing about an edit.
+pub fn dock_outdated(
+    dock: &nekoterm_store::Destination,
+    stored: &nekoterm_store::Destination,
+) -> bool {
+    let (dh, dp, _) = dock.parts();
+    let (sh, sp, _) = stored.parts();
+    dh != sh || dp != sp
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,5 +386,47 @@ mod tests {
             decide(&panes, &bm("a"), Some(t.id), true),
             FilesToggle::Focus(f1.id)
         );
+    }
+}
+
+#[cfg(test)]
+mod dock_identity_tests {
+    use super::*;
+    use nekoterm_store::Destination;
+
+    fn d(host: &str, port: u16, user: &str) -> Destination {
+        Destination::new(host, port, user)
+    }
+
+    #[test]
+    fn a_dock_for_a_bookmark_whose_host_was_edited_is_not_shared_with_a_new_tab() {
+        let old = d("old.example", 22, "alice");
+        assert!(dock_serves(&old, &d("old.example", 22, "alice")));
+        assert!(dock_serves(&old, &d("OLD.example", 22, "alice")));
+        assert!(!dock_serves(&old, &d("new.example", 22, "alice")));
+        assert!(!dock_serves(&old, &d("old.example", 2222, "alice")));
+        // The user name is not compared: a tab at the user prompt, or with another typed user,
+        // is still the same place (as `dock_outdated`).
+        assert!(dock_serves(&old, &d("old.example", 22, "bob")));
+        assert!(dock_serves(&old, &d("old.example", 22, "")));
+    }
+
+    #[test]
+    fn a_stale_dock_asks_once_until_it_closes_or_matches_again() {
+        assert_eq!(stale_dock_step(true, false), StaleDock::Ask);
+        assert_eq!(stale_dock_step(true, true), StaleDock::Wait);
+        assert_eq!(stale_dock_step(false, true), StaleDock::Forget);
+        assert_eq!(stale_dock_step(false, false), StaleDock::Forget);
+    }
+
+    #[test]
+    fn a_dock_is_retired_when_its_bookmarks_host_or_port_changed() {
+        let dock = d("old.example", 22, "alice");
+        assert!(!dock_outdated(&dock, &d("old.example", 22, "alice")));
+        assert!(dock_outdated(&dock, &d("new.example", 22, "alice")));
+        assert!(dock_outdated(&dock, &d("old.example", 2200, "alice")));
+        // The user name alone is not an edit of the place (asked for, or from ssh_config).
+        assert!(!dock_outdated(&dock, &d("old.example", 22, "")));
+        assert!(!dock_outdated(&dock, &d("old.example", 22, "bob")));
     }
 }

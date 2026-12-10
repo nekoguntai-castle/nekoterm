@@ -537,6 +537,7 @@ pub enum AppRequest {
     OpenDiscoveredLocal {
         title: String,
         connect: nekoterm_core::host_discovery::HostConnect,
+        platform: nekoterm_core::host_discovery::HostPlatform,
     },
     /// Open a new local tab running a discovered shell profile.
     OpenShellProfile(nekoterm_core::shell::ShellProfile),

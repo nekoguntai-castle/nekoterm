@@ -69,6 +69,21 @@ pub fn format_toast(tab_label: &str, title: &str, body: &str) -> String {
     crate::ui::display::message_text(&raw)
 }
 
+/// The toast for a trigger rule's Notify flag: the same rule as a terminal notification (the
+/// Notifications setting and whether the pane is being looked at), naming the tab it came from.
+/// `None` when it must stay quiet.
+pub fn trigger_toast(
+    mode: NotifyMode,
+    pane_focused_and_active: bool,
+    window_active: bool,
+    tab_label: &str,
+    rule_name: &str,
+) -> Option<String> {
+    should_notify(mode, pane_focused_and_active, window_active).then(|| {
+        crate::ui::display::message_text(&format!("{tab_label}: trigger \"{rule_name}\" matched"))
+    })
+}
+
 /// Per-pane bounded, rate-limited notification queue.
 #[derive(Default)]
 pub struct NotificationQueue {
@@ -124,6 +139,22 @@ mod tests {
         assert_eq!(chosen(&s), NotifyMode::Always);
         s.extra.insert(KEY.into(), json!("background"));
         assert_eq!(chosen(&s), NotifyMode::Background);
+    }
+
+    #[test]
+    fn trigger_toast_follows_the_notifications_setting_and_names_the_tab() {
+        assert_eq!(
+            trigger_toast(NotifyMode::Off, false, false, "build", "Errors"),
+            None
+        );
+        assert_eq!(
+            trigger_toast(NotifyMode::Background, true, true, "build", "Errors"),
+            None
+        );
+        let t = trigger_toast(NotifyMode::Background, false, true, "build", "Errors").unwrap();
+        assert!(t.contains("build") && t.contains("Errors"), "{t}");
+        let t = trigger_toast(NotifyMode::Always, true, true, "build", "Errors").unwrap();
+        assert!(t.contains("build") && t.contains("Errors"), "{t}");
     }
 
     #[test]

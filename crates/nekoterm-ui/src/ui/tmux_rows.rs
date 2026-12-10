@@ -106,6 +106,16 @@ pub fn session_title(host_label: &str, name: Option<&str>, with_name: bool) -> S
     }
 }
 
+/// What a session's entry in the main row shows: its title (`tmux@<host>`), or, when the person
+/// named the tab (before tmux attached, or since), their name followed by the title in brackets,
+/// so both the name they chose and where the session runs are in view.
+pub fn entry_title(tab_name: Option<&str>, session_title: &str) -> String {
+    match tab_name.map(str::trim) {
+        Some(n) if !n.is_empty() => format!("{n} ({session_title})"),
+        _ => session_title.to_string(),
+    }
+}
+
 /// One tmux window of a session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowItem {
@@ -309,6 +319,20 @@ pub fn main_tab_ids(rows: &Rows, tab_ids: &[u64]) -> Vec<u64> {
         .iter()
         .filter_map(|e| tab_ids.get(e.tab_index).copied())
         .collect()
+}
+
+/// The number key each workspace tab has (index `i`: the tab at workspace place `i`), as the main
+/// row numbers them: by its place among the main-row entries, None for a tab the row leaves out
+/// (a session's window) and for the middle tabs of a long row (`tab_number::label`).
+pub fn numbers_by_tab_index(rows: &Rows, total: usize) -> Vec<Option<u8>> {
+    let n = rows.main.len();
+    let mut out = vec![None; total];
+    for (pos, e) in rows.main.iter().enumerate() {
+        if let Some(slot) = out.get_mut(e.tab_index) {
+            *slot = crate::ui::tab_number::label(pos, n);
+        }
+    }
+    out
 }
 
 /// The place of the workspace tab `tab_index` in the main row and the length of the row.
@@ -595,6 +619,21 @@ mod tests {
     use super::*;
     use crate::tab_mark::hue_of;
 
+    #[test]
+    fn an_entry_the_person_named_shows_the_name_and_the_session_title() {
+        assert_eq!(entry_title(None, "tmux@web"), "tmux@web");
+        assert_eq!(
+            entry_title(Some("deploys"), "tmux@web"),
+            "deploys (tmux@web)"
+        );
+        assert_eq!(
+            entry_title(Some("deploys"), "tmux@web \u{b7} work"),
+            "deploys (tmux@web \u{b7} work)"
+        );
+        // A blank name is no name.
+        assert_eq!(entry_title(Some("  "), "tmux@web"), "tmux@web");
+    }
+
     fn win(tab_id: u64, label: &str) -> WindowItem {
         WindowItem {
             tab_id,
@@ -739,6 +778,21 @@ mod tests {
         assert_eq!(at(0, -1), Some(3), "wraps");
         let single = build_rows(&[7], 0, &[]);
         assert_eq!(step_main(&single, 1), None);
+    }
+
+    #[test]
+    fn numbers_follow_the_main_row_place_not_the_workspace_place() {
+        // Workspace [1, G=2, w10, w11, 3]: the row is [1, G, 3]; the windows have no number.
+        let rows = build_rows(&TABS, 0, &one_session());
+        assert_eq!(
+            numbers_by_tab_index(&rows, TABS.len()),
+            vec![Some(1), Some(2), None, None, Some(3)]
+        );
+        let plain = build_rows(&[1, 2, 3], 0, &[]);
+        assert_eq!(
+            numbers_by_tab_index(&plain, 3),
+            vec![Some(1), Some(2), Some(3)]
+        );
     }
 
     #[test]
