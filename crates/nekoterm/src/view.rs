@@ -1157,6 +1157,13 @@ impl TerminalView {
         )
     }
 
+    /// How many commands the shell has started in this terminal, as its prompt marks say; None
+    /// when there is no session. It does not move without shell integration.
+    pub fn command_started_seq(&self) -> Option<u64> {
+        let s = self.lifecycle.running()?;
+        Some(s.terminal.shared.fleet_snapshot_meta().0)
+    }
+
     /// Shell integration says a command is running in this terminal (a command started and no
     /// new prompt followed). False without integration: an unmarked shell looks like an idle one.
     pub fn command_is_running(&self) -> bool {
@@ -2676,9 +2683,9 @@ impl TerminalView {
     }
 
     fn on_bell(&mut self, cx: &mut Context<Self>) {
-        match self.settings.bell {
-            BellMode::Off => {}
-            BellMode::Visual => {
+        match crate::bell::effect(self.settings.bell, crate::bell::HAS_SOUND) {
+            crate::bell::Effect::None => {}
+            crate::bell::Effect::Flash => {
                 self.bell_gen = self.bell_gen.wrapping_add(1);
                 let bell_gen = self.bell_gen;
                 self.bell_at = Some(Instant::now());
@@ -2693,7 +2700,7 @@ impl TerminalView {
                     });
                 }));
             }
-            BellMode::Audible => {
+            crate::bell::Effect::Sound => {
                 let now = Instant::now();
                 let due = self
                     .last_audible_bell

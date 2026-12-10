@@ -5008,7 +5008,13 @@ impl SettingsDialog {
                 "ui.bell",
                 form_row_stacked(
                     "Bell",
-                    Some("Visual flashes the pane; Audible plays the system alert sound where supported".into()),
+                    Some(
+                        crate::bell::audible_note(crate::bell::HAS_SOUND)
+                            .unwrap_or(
+                                "Visual flashes the pane; Audible plays the system alert sound",
+                            )
+                            .into(),
+                    ),
                     segmented("bell-mode", p, bell_segs),
                     p,
                 ),
@@ -5075,7 +5081,7 @@ impl SettingsDialog {
                     crate::tmux_ui::SETTING_KEY,
                     form_row_stacked(
                         "tmux control mode",
-                        Some("How to handle tmux -CC control mode sequences. Ask confirms before opening native tabs; Off passes bytes straight through; Auto attaches immediately".into()),
+                        Some(crate::tmux_ui::MODE_HELP.into()),
                         segmented("tmux-cc-mode", p, tmux_segs),
                         p,
                     ),

@@ -13,8 +13,8 @@
 //! pure; `root/layouts.rs` and `root.rs` only move their results into the structures they own.
 
 use nekoterm_core::containers::AttachTarget;
-use nekoterm_core::host_discovery::HostConnect;
 use nekoterm_core::host_discovery::aws::build_ssm_start_session_args;
+use nekoterm_core::host_discovery::{HostConnect, HostPlatform};
 use serde::{Deserialize, Serialize};
 
 /// The structured, serialisable identity of a pane that cannot be reopened by id. Names and ids
@@ -53,6 +53,9 @@ pub enum RestoreTarget {
         profile: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         region: Option<String>,
+        /// The instance runs Windows (its session is PowerShell). Older files have no such field.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        windows: bool,
     },
     /// A shell from the shell list, by its stable id (`pwsh`, `wsl:Ubuntu`, ...).
     ShellProfile { id: String },
@@ -114,6 +117,7 @@ impl RestoreTarget {
                 instance,
                 profile,
                 region,
+                ..
             } => {
                 let p = profile
                     .as_deref()
@@ -210,7 +214,7 @@ impl RestoreTarget {
     /// (`host_discovery::local_spawn_spec` still validates it before anything starts).
     pub fn host_connect(&self) -> Option<HostConnect> {
         let (program, args) = match self {
-            RestoreTarget::Wsl { name } => ("wsl.exe", vec!["-d".to_string(), name.clone()]),
+            RestoreTarget::Wsl { name } => ("wsl.exe", nekoterm_core::shell::wsl_args(name)),
             RestoreTarget::Multipass { name } => {
                 ("multipass", vec!["shell".to_string(), name.clone()])
             }
@@ -219,6 +223,7 @@ impl RestoreTarget {
                 instance,
                 profile,
                 region,
+                ..
             } => (
                 "aws",
                 build_ssm_start_session_args(instance, profile.as_deref(), region.as_deref())
@@ -232,14 +237,24 @@ impl RestoreTarget {
         })
     }
 
+    /// What the far side runs: only an SSM instance can say it is Windows.
+    pub fn platform(&self) -> HostPlatform {
+        match self {
+            RestoreTarget::Ssm { windows: true, .. } => HostPlatform::Windows,
+            _ => HostPlatform::Unix,
+        }
+    }
+
     /// The target a live discovered-host connect had. Only a connect that rebuilds to exactly
     /// itself counts, so what is kept is what [`RestoreTarget::host_connect`] would start.
-    pub fn from_connect(c: &HostConnect) -> Option<RestoreTarget> {
+    pub fn from_connect(c: &HostConnect, platform: HostPlatform) -> Option<RestoreTarget> {
         let HostConnect::LocalPty { program, args } = c else {
             return None;
         };
         let t = match (program.as_str(), args.as_slice()) {
-            ("wsl.exe", [d, n]) if d == "-d" => RestoreTarget::Wsl { name: n.clone() },
+            ("wsl.exe", [d, n, cd, home]) if d == "-d" && cd == "--cd" && home == "~" => {
+                RestoreTarget::Wsl { name: n.clone() }
+            }
             ("multipass", [s, n]) if s == "shell" => RestoreTarget::Multipass { name: n.clone() },
             ("limactl", [s, n]) if s == "shell" => RestoreTarget::Lima { name: n.clone() },
             ("aws", [a, b, c, id, rest @ ..])
@@ -258,11 +273,44 @@ impl RestoreTarget {
                     instance: id.clone(),
                     profile,
                     region,
+                    windows: platform == HostPlatform::Windows,
                 }
             }
             _ => return None,
         };
         (t.host_connect().as_ref() == Some(c)).then_some(t)
+    }
+}
+
+/// A WSL entry of the shell list, as the discovered host it is: the same target, so the same
+/// arguments, tab title, restore kind and log host as the discovery dialog gives that distro.
+/// None for any other shell, or a distro name discovery would not open.
+pub fn wsl_profile_target(p: &nekoterm_core::shell::ShellProfile) -> Option<RestoreTarget> {
+    if p.kind != nekoterm_core::shell::ShellKind::Wsl {
+        return None;
+    }
+    let name = p.id.strip_prefix("wsl:")?;
+    let t = RestoreTarget::Wsl {
+        name: name.to_string(),
+    };
+    let c = t.host_connect()?;
+    nekoterm_core::host_discovery::local_spawn_spec(&c, 80, 24).ok()?;
+    Some(t)
+}
+
+/// The shell kind of a discovered host's local pane: the program decides for WSL, the instance's
+/// platform for a session started through the AWS CLI.
+pub fn discovered_shell_kind(
+    program: &str,
+    platform: HostPlatform,
+) -> nekoterm_core::shell::ShellKind {
+    use nekoterm_core::shell::ShellKind;
+    if program.eq_ignore_ascii_case("wsl.exe") {
+        ShellKind::Wsl
+    } else if platform == HostPlatform::Windows {
+        ShellKind::PowerShell
+    } else {
+        ShellKind::Posix
     }
 }
 
@@ -411,6 +459,81 @@ mod tests {
     use nekoterm_core::containers::attach_spawn_spec;
     use nekoterm_core::host_discovery::local_spawn_spec;
 
+    /// Audit 3 M-15: an SSM session to a Windows instance is a PowerShell session, and the
+    /// target remembers it across a restart.
+    #[test]
+    fn ssm_to_a_windows_instance_is_a_powershell_pane_and_is_remembered() {
+        use nekoterm_core::shell::ShellKind;
+        assert_eq!(
+            discovered_shell_kind("aws", HostPlatform::Windows),
+            ShellKind::PowerShell
+        );
+        assert_eq!(
+            discovered_shell_kind("aws", HostPlatform::Unix),
+            ShellKind::Posix
+        );
+        assert_eq!(
+            discovered_shell_kind("wsl.exe", HostPlatform::Unix),
+            ShellKind::Wsl
+        );
+        let c = HostConnect::LocalPty {
+            program: "aws".into(),
+            args: build_ssm_start_session_args("i-0abc12345", None, None).expect("args"),
+        };
+        let t = RestoreTarget::from_connect(&c, HostPlatform::Windows).expect("target");
+        assert_eq!(t.platform(), HostPlatform::Windows);
+        assert_eq!(t.host_connect().as_ref(), Some(&c));
+        let json = serde_json::to_string(&t).expect("json");
+        let back: RestoreTarget = serde_json::from_str(&json).expect("back");
+        assert_eq!(back.platform(), HostPlatform::Windows);
+        // A file written before the field existed is a Unix instance.
+        let old: RestoreTarget =
+            serde_json::from_str(r#"{"kind":"ssm","instance":"i-0abc12345"}"#).expect("old");
+        assert_eq!(old.platform(), HostPlatform::Unix);
+        assert!(
+            !serde_json::to_string(&old)
+                .expect("json")
+                .contains("windows")
+        );
+    }
+
+    #[test]
+    fn a_wsl_shell_list_entry_is_the_discovered_distro() {
+        let profile = |id: &str, kind| nekoterm_core::shell::ShellProfile {
+            id: id.into(),
+            name: "Ubuntu (WSL)".into(),
+            exec: r"C:\Windows\System32\wsl.exe".into(),
+            args: nekoterm_core::shell::wsl_args("Ubuntu"),
+            kind,
+        };
+        let p = profile("wsl:Ubuntu", nekoterm_core::shell::ShellKind::Wsl);
+        let t = wsl_profile_target(&p).expect("target");
+        assert_eq!(
+            t,
+            RestoreTarget::Wsl {
+                name: "Ubuntu".into()
+            }
+        );
+        let c = t.host_connect().expect("connect");
+        let HostConnect::LocalPty { args, .. } = &c else {
+            panic!("local pty");
+        };
+        assert_eq!(args, &p.args);
+        assert_eq!(RestoreTarget::from_connect(&c, HostPlatform::Unix), Some(t));
+        assert_eq!(
+            wsl_profile_target(&profile("pwsh", nekoterm_core::shell::ShellKind::Wsl)),
+            None
+        );
+        assert_eq!(
+            wsl_profile_target(&profile("wsl:x", nekoterm_core::shell::ShellKind::Posix)),
+            None
+        );
+        assert_eq!(
+            wsl_profile_target(&profile("wsl:-evil", nekoterm_core::shell::ShellKind::Wsl)),
+            None
+        );
+    }
+
     fn docker() -> RestoreTarget {
         RestoreTarget::Docker {
             context: None,
@@ -431,6 +554,7 @@ mod tests {
             instance: "i-0abc12345".into(),
             profile: Some("prod".into()),
             region: Some("eu-west-1".into()),
+            windows: false,
         }
     }
 
@@ -705,7 +829,7 @@ mod tests {
         let live = [
             HostConnect::LocalPty {
                 program: "wsl.exe".into(),
-                args: vec!["-d".into(), "Ubuntu".into()],
+                args: nekoterm_core::shell::wsl_args("Ubuntu"),
             },
             HostConnect::LocalPty {
                 program: "multipass".into(),
@@ -726,7 +850,7 @@ mod tests {
             },
         ];
         for c in live {
-            let t = RestoreTarget::from_connect(&c).expect("target");
+            let t = RestoreTarget::from_connect(&c, HostPlatform::Unix).expect("target");
             assert_eq!(t.kind(), TargetKind::Discovered);
             let back = t.host_connect().expect("connect");
             assert_eq!(back, c);
@@ -740,7 +864,23 @@ mod tests {
             program: "sh".into(),
             args: vec!["-c".into(), "x".into()],
         };
-        assert_eq!(RestoreTarget::from_connect(&other), None);
+        assert_eq!(
+            RestoreTarget::from_connect(&other, HostPlatform::Unix),
+            None
+        );
+        // A WSL command with anything after the known arguments is not that distro.
+        let extra = HostConnect::LocalPty {
+            program: "wsl.exe".into(),
+            args: [
+                nekoterm_core::shell::wsl_args("Ubuntu"),
+                vec!["--exec".into()],
+            ]
+            .concat(),
+        };
+        assert_eq!(
+            RestoreTarget::from_connect(&extra, HostPlatform::Unix),
+            None
+        );
     }
 
     #[test]
@@ -783,11 +923,13 @@ mod tests {
                 instance: "i-0abc12345".into(),
                 profile: Some("--endpoint-url".into()),
                 region: None,
+                windows: false,
             },
             RestoreTarget::Ssm {
                 instance: "--target".into(),
                 profile: None,
                 region: None,
+                windows: false,
             },
         ] {
             assert_eq!(t.host_connect(), None, "{t:?}");

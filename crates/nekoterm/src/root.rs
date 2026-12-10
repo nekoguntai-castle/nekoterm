@@ -74,7 +74,7 @@ use opened_from::OpenedFrom;
 mod quick;
 mod strip;
 mod tab_menu;
-pub(crate) use tab_menu::quit_message;
+pub(crate) use tab_menu::{quit_message, running_detail_lines};
 #[cfg(all(test, not(windows)))]
 mod tab_move_tests;
 mod tmux;
@@ -1297,6 +1297,9 @@ pub struct Root {
     docks: Vec<left::Dock>,
     /// Hosts whose docked browser is being opened (a connect, a question), and since when.
     dock_opening: HashMap<files_toggle::HostKey, Instant>,
+    /// Docks whose "close this stale Server view" question was asked (once per dock, until it
+    /// closes or matches its bookmark again): `files_toggle::stale_dock_step`.
+    stale_dock_asked: std::collections::HashSet<files_toggle::HostKey>,
     /// Confirmed SSH terminal-drop uploads waiting for a host's docked browser to be installed.
     pending_drop_uploads: HashMap<files_toggle::HostKey, Vec<left::PendingDropUpload>>,
     /// The views the user chose for each side (what is saved); `panel.sides` may show more for
@@ -1985,6 +1988,7 @@ impl Root {
             panel: Default::default(),
             docks: Vec::new(),
             dock_opening: HashMap::new(),
+            stale_dock_asked: Default::default(),
             pending_drop_uploads: HashMap::new(),
             panel_saved: Default::default(),
             view_last: Default::default(),
@@ -2682,6 +2686,7 @@ impl Root {
         self.reload_all_files_pins(cx);
         self.revalidate_offers(cx);
         self.refresh_tints(window, cx);
+        self.retire_outdated_docks(window, cx);
         self.refresh_toolbar_refs(cx);
         self.reload_discovery_saved_marks(cx);
         self.sync_focus(window, cx);
@@ -3148,7 +3153,7 @@ impl Root {
                         this.apply_sizes(window, cx);
                     }
                     ViewEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
-                    ViewEvent::TriggerAlert(n) => this.trigger_alert(n.clone(), cx),
+                    ViewEvent::TriggerAlert(n) => this.trigger_alert(id, n.clone(), window, cx),
                     ViewEvent::Notification { title, body } => {
                         this.pane_notification(id, title, body, window, cx)
                     }
@@ -3301,7 +3306,7 @@ impl Root {
                     // The file browser inside asks for a dialog or a toast.
                     SshEvent::App(r) => this.handle_request(r.clone(), None, window, cx),
                     SshEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
-                    SshEvent::TriggerAlert(n) => this.trigger_alert(n.clone(), cx),
+                    SshEvent::TriggerAlert(n) => this.trigger_alert(id, n.clone(), window, cx),
                     SshEvent::Notification { title, body } => {
                         this.pane_notification(id, title, body, window, cx)
                     }
@@ -3422,7 +3427,7 @@ impl Root {
                         this.connect_pane_again(id, *auto, window, cx)
                     }
                     StreamEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
-                    StreamEvent::TriggerAlert(n) => this.trigger_alert(n.clone(), cx),
+                    StreamEvent::TriggerAlert(n) => this.trigger_alert(id, n.clone(), window, cx),
                     StreamEvent::Notification { title, body } => {
                         this.pane_notification(id, title, body, window, cx)
                     }
@@ -3723,11 +3728,20 @@ impl Root {
                         );
                         return;
                     };
-                    if this
-                        .open_profile_at(&profile, None, Placement::ReplaceInPlace(id), window, cx)
-                        .is_none()
-                    {
-                        this.fail_target_reconnect(id, "The shell could not be opened.".into(), cx);
+                    match this.open_profile_at(
+                        &profile,
+                        None,
+                        Placement::ReplaceInPlace(id),
+                        window,
+                        cx,
+                    ) {
+                        Ok(Some(_)) => {}
+                        Ok(None) => this.fail_target_reconnect(
+                            id,
+                            "The shell could not be opened.".into(),
+                            cx,
+                        ),
+                        Err(e) => this.fail_target_reconnect(id, e, cx),
                     }
                 },
             );
@@ -3735,9 +3749,11 @@ impl Root {
         }
         let result = match restored_open(&target, &label) {
             Some(RestoredOpen::Container(a)) => self.attach_container_at(&a, at, window, cx),
-            Some(RestoredOpen::Discovered { title, connect }) => {
-                self.open_discovered_local_at(title, &connect, at, window, cx)
-            }
+            Some(RestoredOpen::Discovered {
+                title,
+                connect,
+                platform,
+            }) => self.open_discovered_local_at(title, &connect, platform, at, window, cx),
             None => Err("This target is not valid, so it cannot be opened.".to_string()),
         };
         match result {
@@ -4348,8 +4364,36 @@ impl Root {
     }
 
     /// Surface a rate-limited trigger alert toast from any terminal pane.
-    fn trigger_alert(&mut self, rule_name: String, cx: &mut Context<Self>) {
-        self.toast(ToastLevel::Info, format!("Trigger: {rule_name}"), cx);
+    /// It follows the Notifications setting like a terminal notification (`pane_notification`)
+    /// and names the tab it came from.
+    fn trigger_alert(
+        &mut self,
+        pane: PaneId,
+        rule_name: String,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.ws.tab_index_of(pane) else {
+            return;
+        };
+        let zoomed = self.ws.tabs.get(tab).and_then(|t| t.zoomed);
+        let shown = crate::tab_activity::on_screen(tab == self.ws.active, zoomed, pane);
+        let focused_active = shown && self.ws.is_active(pane);
+        let tab_label = self
+            .ws
+            .tabs
+            .get(tab)
+            .map(|t| t.title.as_str())
+            .unwrap_or("Terminal");
+        if let Some(text) = crate::notifications::trigger_toast(
+            crate::notifications::chosen(&self.settings),
+            focused_active,
+            window.is_window_active(),
+            tab_label,
+            &rule_name,
+        ) {
+            self.toast(ToastLevel::Info, text, cx);
+        }
     }
 
     fn active_right_drawer_width(&self, window: &Window) -> f32 {
@@ -4537,8 +4581,12 @@ impl Root {
             return None;
         }
         let (protocol, destination, grid, scrollback, logging) =
-            if let Some((_, ps)) = self.ws.active_pane() {
+            if let Some((pane_id, ps)) = self.ws.active_pane() {
                 let (protocol, destination) = match &ps.view {
+                    // A tmux pane runs where its gateway does: say so, not "Local".
+                    Pane::Local(_) if self.tmux_gateway_of_pane(pane_id).is_some() => self
+                        .tmux_pane_origin(pane_id, ps, cx)
+                        .unwrap_or_else(|| ("Local".to_string(), ps.title.clone())),
                     Pane::Local(_) => {
                         let dest = if ps.open_label.is_empty() {
                             ps.title.clone()
@@ -4840,10 +4888,13 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let start_dir = self.start_dir_for_new_shell(cx);
-        self.open_profile_at(profile, start_dir, Placement::NewTab, window, cx);
+        if let Err(e) = self.open_profile_at(profile, start_dir, Placement::NewTab, window, cx) {
+            self.toast(ToastLevel::Error, e, cx);
+        }
     }
 
     /// A shell from the shell list at `at`. The new pane's id, or None when it could not be placed.
+    /// `Err`: a WSL distro that did not pass the discovery validators (nothing was started).
     fn open_profile_at(
         &mut self,
         profile: &nekoterm_core::shell::ShellProfile,
@@ -4851,9 +4902,23 @@ impl Root {
         at: Placement,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<PaneId> {
+    ) -> Result<Option<PaneId>, String> {
+        // A WSL distro is one target: it opens as the discovery dialog opens it.
+        if let Some(target) = crate::pane_origin::wsl_profile_target(profile)
+            && let crate::pane_origin::RestoreTarget::Wsl { name } = &target
+            && let Some(connect) = target.host_connect()
+        {
+            return self.open_discovered_local_at(
+                name.clone(),
+                &connect,
+                nekoterm_core::host_discovery::HostPlatform::Unix,
+                at,
+                window,
+                cx,
+            );
+        }
         let local = crate::shell_picker::local_session_for(profile);
-        self.new_local_at_with_kind(
+        Ok(self.new_local_at_with_kind(
             Some(local),
             Some(profile.kind),
             None,
@@ -4868,7 +4933,7 @@ impl Root {
             at,
             window,
             cx,
-        )
+        ))
     }
 
     /// Where a new local shell opened from the active pane starts, when the setting is on: the
@@ -5049,11 +5114,12 @@ impl Root {
         &mut self,
         title: String,
         connect: nekoterm_core::host_discovery::HostConnect,
+        platform: nekoterm_core::host_discovery::HostPlatform,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Err(e) =
-            self.open_discovered_local_at(title, &connect, Placement::NewTab, window, cx)
+            self.open_discovered_local_at(title, &connect, platform, Placement::NewTab, window, cx)
         {
             self.toast(ToastLevel::Error, e, cx);
         }
@@ -5065,6 +5131,7 @@ impl Root {
         &mut self,
         title: String,
         connect: &nekoterm_core::host_discovery::HostConnect,
+        platform: nekoterm_core::host_discovery::HostPlatform,
         at: Placement,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -5072,9 +5139,10 @@ impl Root {
         let (base_spec, fallback_title) =
             nekoterm_core::host_discovery::local_spawn_spec(connect, 80, 24)
                 .map_err(|e| e.to_string())?;
-        let target = crate::pane_origin::RestoreTarget::from_connect(connect).ok_or_else(|| {
-            "this host cannot be opened again from a saved description".to_string()
-        })?;
+        let target = crate::pane_origin::RestoreTarget::from_connect(connect, platform)
+            .ok_or_else(|| {
+                "this host cannot be opened again from a saved description".to_string()
+            })?;
         let tab_title = {
             let clean = nekoterm_core::host_discovery::sanitize_text(&title, 64);
             if clean.is_empty() {
@@ -5083,11 +5151,10 @@ impl Root {
                 clean
             }
         };
-        let shell_kind = if base_spec.exec.eq_ignore_ascii_case("wsl.exe") {
-            Some(nekoterm_core::shell::ShellKind::Wsl)
-        } else {
-            Some(nekoterm_core::shell::ShellKind::Posix)
-        };
+        let shell_kind = Some(crate::pane_origin::discovered_shell_kind(
+            &base_spec.exec,
+            target.platform(),
+        ));
         let origin = LocalOrigin::Discovered {
             target,
             title: tab_title.clone(),
@@ -6307,6 +6374,17 @@ impl Root {
             return;
         }
         self.broadcast_reconcile(true, cx);
+        // A pane that is a tmux gateway ends tmux first (the question said so): its windows go
+        // and the session keeps running, instead of the connection dropping under live tabs.
+        if self.tmux_gateways.contains_key(&pane) {
+            self.end_tmux_gateway(
+                pane,
+                tmux::TmuxEnd::Detached,
+                tmux::AfterDetach::KeepView,
+                window,
+                cx,
+            );
+        }
         let Some(ps) = self.ws.pane(pane) else {
             return;
         };
@@ -6589,12 +6667,11 @@ impl Root {
         self.finish_title_refresh(window, cx);
     }
 
-    fn finish_title_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Every path that renames or moves a tab or pane ends here, after the titles are set.
-        self.sync_share_roster(cx);
-        // The window is named after the application and the active pane's working directory. A
-        // title set by the shell or the server (OSC 0/2) labels its tab only: it is untrusted text
-        // and often noise.
+    /// The OS title of the window: the application, "Window N" while more than one window is open
+    /// (the number the Move-to-window menu uses) and the active pane's working directory. A title
+    /// set by the shell or the server (OSC 0/2) labels its tab only: it is untrusted text and
+    /// often noise. Run again for every window when a window opens or closes (`window_hub`).
+    pub(crate) fn sync_os_title(&self, window: &mut Window, cx: &mut Context<Self>) {
         let dir = self
             .ws
             .active_pane()
@@ -6603,16 +6680,22 @@ impl Root {
         window.set_window_title(&crate::shell_ui::window_title(
             dir.as_ref(),
             crate::shell_ui::home_text().as_deref(),
+            crate::window_hub::window_title_number(window, cx),
         ));
+    }
+
+    fn finish_title_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Every path that renames or moves a tab or pane ends here, after the titles are set.
+        self.sync_share_roster(cx);
+        self.sync_os_title(window, cx);
         self.sync_quick_drawer_bookmark(cx);
-        let tab_title = self
-            .ws
-            .tabs
-            .get(self.ws.active)
-            .map(|t| t.title.clone())
-            .unwrap_or_else(|| "NekoTerm".into());
-        // The count is of the entries the main row shows (a session is one).
-        let entries = self.main_row_tab_ids().len();
+        // What the window is called in the Move-to-window menu: the title of the main-row entry
+        // that holds the active tab (a tmux session's title, not its window's name), as the tab
+        // bar shows it, and the count of the entries the main row shows (a session is one).
+        let (main_specs, main_active, _) = self.picker_list(cx);
+        let titles: Vec<String> = main_specs.iter().map(|s| s.title.clone()).collect();
+        let tab_title = tab_menu::window_meta_title(&titles, main_active);
+        let entries = main_specs.len();
         crate::window_hub::update_window_meta(window, tab_title, entries, cx);
         self.sync_focus(window, cx);
         cx.notify();
@@ -6730,9 +6813,22 @@ impl Root {
             Some(s) => s.clone(),
             None => tv.read(cx).pre_submit_snapshot(false)?,
         };
-        let label = ps.stable_label(cx);
+        let tmux_gateway = self.tmux_gateway_of_pane(pane_id);
+        let label = match tmux_gateway {
+            Some(_) => self
+                .tmux_pane_origin(pane_id, ps, cx)
+                .map_or_else(|| ps.stable_label(cx), |(_, label)| label),
+            None => ps.stable_label(cx),
+        };
         let host_token = if ps.private {
             None
+        } else if let Some(gw) = tmux_gateway {
+            // The host is the gateway's, so rows of one host group together.
+            self.ws.pane(gw).and_then(|g| match &g.view {
+                Pane::Ssh(v) => extract_host_token(v.read(cx).current_destination().parts().0),
+                Pane::Stream(v) => extract_host_token(&v.read(cx).current_label()),
+                _ => None,
+            })
         } else {
             match &ps.view {
                 Pane::Local(_) | Pane::RemoteDesktop(_) | Pane::Notice(_) => None,
@@ -6922,17 +7018,8 @@ impl Root {
         // Titles of the panes whose session is still running (already sanitised at the boundary).
         // An attached tmux gateway is not one of them: closing it detaches tmux, whose session
         // keeps running on the server.
-        let tmux = panes
-            .iter()
-            .filter(|&&p| self.tmux_detaches_on_close(p))
-            .count();
-        let live: Vec<String> = self
-            .ws
-            .panes_of(idx)
-            .iter()
-            .filter(|(id, p)| !self.tmux_detaches_on_close(*id) && p.view.needs_close_question(cx))
-            .map(|(_, p)| p.title.clone())
-            .collect();
+        let tmux = self.tmux_detached_tabs(&[tab_id]);
+        let live: Vec<String> = self.live_session_titles(Some(&[idx]), cx);
         let mut panes_for_transfers = panes.clone();
         if self.is_last_main_row_tab(tab_id) {
             panes_for_transfers.extend(self.docks.iter().map(|d| d.id));
@@ -6942,34 +7029,8 @@ impl Root {
         {
             let this = cx.entity();
             let n = panes.len();
-            let (mut message, details) = if live.is_empty() && tmux > 0 {
-                (
-                    format!(
-                        "Closing \"{title}\" detaches tmux; its session keeps running on the server."
-                    ),
-                    Vec::new(),
-                )
-            } else if n == 1 {
-                (
-                    format!("\"{title}\" still has a running session. Closing the tab ends it."),
-                    Vec::new(),
-                )
-            } else if live.len() == 1 {
-                (
-                    format!(
-                        "\"{title}\" has {n} panes; 1 session is still running. Closing the tab ends it."
-                    ),
-                    live.clone(),
-                )
-            } else {
-                (
-                    format!(
-                        "\"{title}\" has {n} panes; {} sessions are still running. Closing the tab ends them.",
-                        live.len()
-                    ),
-                    live.clone(),
-                )
-            };
+            let tmux_window = self.tmux_virtual_tab(tab_id).is_some();
+            let mut message = tab_menu::tab_close_message(&title, n, live.len(), tmux, tmux_window);
             if !live.is_empty()
                 && let Some(s) = tab_menu::tmux_close_sentence(tmux)
             {
@@ -6990,15 +7051,11 @@ impl Root {
                 unattended: false,
                 quiet_period: false,
                 alt: None,
-                details: details
-                    .into_iter()
-                    .take(8)
-                    .map(|t| crate::binding_trust::DetailLine {
-                        label: "Running".into(),
-                        text: t,
-                        danger: false,
-                    })
-                    .collect(),
+                details: if n > 1 {
+                    tab_menu::running_detail_lines(&live)
+                } else {
+                    Vec::new()
+                },
                 require_phrase: None,
                 then: std::rc::Rc::new(move |window, cx| {
                     this.update(cx, |r, cx| {
@@ -7181,28 +7238,66 @@ impl Root {
         cx.notify();
     }
 
-    /// Sessions that closing this window ends. An attached tmux gateway is not one: closing it
-    /// detaches tmux ([`Self::tmux_detached_count`]).
-    pub(crate) fn live_session_count(&self, cx: &gpui::App) -> usize {
-        self.ws
-            .panes()
-            // An attached gateway and the panes mirrored from its tmux windows are detached by a
-            // close, not ended: they are counted by `tmux_detached_count` instead.
-            .filter(|(id, p)| {
-                !self.tmux_detaches_on_close(*id)
-                    && !self.is_tmux_pane(*id)
+    /// The titles of the live sessions a close ends: the one list behind the count and the
+    /// detail lines of every close and quit question. `tabs` are workspace places: the sessions
+    /// of those tabs (a tab close or a batch close); None is the whole window (a window close or
+    /// a quit). An attached gateway is not one: closing it detaches tmux
+    /// ([`Self::tmux_detached_count`]). The panes mirrored from a session's tmux windows are not
+    /// ended by closing the window or quitting (they detach with the session), but closing the tab
+    /// of a window kills the window, so there they count.
+    pub(crate) fn live_session_titles(
+        &self,
+        tabs: Option<&[usize]>,
+        cx: &gpui::App,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut add = |panes: Vec<(PaneId, &PaneState)>, mirrored_end: bool| {
+            for (id, p) in panes {
+                if !self.tmux_detaches_on_close(id)
+                    && (mirrored_end || !self.is_tmux_pane(id))
                     && p.view.needs_close_question(cx)
-            })
-            .count()
+                {
+                    out.push(p.title.clone());
+                }
+            }
+        };
+        match tabs {
+            Some(places) => {
+                for &i in places {
+                    add(self.ws.panes_of(i), true);
+                }
+            }
+            None => add(self.ws.panes().collect(), false),
+        }
+        out
     }
 
-    /// Attached tmux gateways in this window: closing it detaches them, their tmux sessions keep
-    /// running on the server.
+    /// The tabs of this window that hold an attached tmux gateway: closing the window detaches
+    /// them, their tmux sessions keep running on the server. Counted in tabs, as the question
+    /// says "in N tabs".
     pub(crate) fn tmux_detached_count(&self) -> usize {
-        self.ws
-            .panes()
-            .filter(|(id, _)| self.tmux_detaches_on_close(*id))
-            .count()
+        self.tmux_detached_tabs(
+            self.ws
+                .tabs
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>()
+                .as_slice(),
+        )
+    }
+
+    /// How many of the tabs `ids` hold an attached tmux gateway.
+    pub(crate) fn tmux_detached_tabs(&self, ids: &[u64]) -> usize {
+        tab_menu::tabs_with_any(ids.iter().filter_map(|&id| {
+            let idx = self.ws.tab_index_by_id(id)?;
+            Some(
+                self.ws
+                    .panes_of(idx)
+                    .into_iter()
+                    .map(|(p, _)| self.tmux_detaches_on_close(p))
+                    .collect::<Vec<_>>(),
+            )
+        }))
     }
 
     pub(crate) fn transfer_close_decisions(&self, cx: &gpui::App) -> Vec<board::CloseDecision> {
@@ -7239,6 +7334,7 @@ impl Root {
         confirm_label: String,
         install: bool,
         starts_on_confirm: bool,
+        details: Vec<crate::binding_trust::DetailLine>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -7251,7 +7347,7 @@ impl Root {
             unattended: false,
             quiet_period: false,
             alt: None,
-            details: Vec::new(),
+            details,
             require_phrase: None,
             then: std::rc::Rc::new(move |_window, cx| {
                 cx.defer(move |cx| {
@@ -7276,7 +7372,8 @@ impl Root {
             });
             return;
         }
-        let live = self.live_session_count(cx);
+        let live_titles = self.live_session_titles(None, cx);
+        let live = live_titles.len();
         let tmux = self.tmux_detached_count();
         let transfers = self.unfinished_transfers(cx).note();
         if (self.settings.confirm_on_close && live + tmux > 0) || transfers.is_some() {
@@ -7294,7 +7391,7 @@ impl Root {
                 unattended: false,
                 quiet_period: false,
                 alt: None,
-                details: Vec::new(),
+                details: tab_menu::running_detail_lines(&live_titles),
                 require_phrase: None,
                 then: std::rc::Rc::new(move |window, cx| {
                     this.update(cx, |r, cx| r.close_window_preserving_app(window, cx));
@@ -9218,11 +9315,15 @@ impl Root {
                 self.connect_recent(text, window, cx);
             }
             AppRequest::AttachContainer(target) => self.attach_container(target, window, cx),
-            AppRequest::OpenDiscoveredLocal { title, connect } => {
+            AppRequest::OpenDiscoveredLocal {
+                title,
+                connect,
+                platform,
+            } => {
                 if let Some(id) = source {
                     self.remove_modal(id, window, cx);
                 }
-                self.open_discovered_local(title, connect, window, cx);
+                self.open_discovered_local(title, connect, platform, window, cx);
             }
             AppRequest::OpenShellProfile(profile) => {
                 self.new_local_tab_with_profile(&profile, window, cx)
@@ -10722,15 +10823,14 @@ impl Root {
                             );
                             return;
                         };
-                        if this
-                            .open_profile_at(&profile, start_dir, at, window, cx)
-                            .is_none()
-                        {
-                            this.toast(
+                        match this.open_profile_at(&profile, start_dir, at, window, cx) {
+                            Ok(Some(_)) => {}
+                            Ok(None) => this.toast(
                                 ToastLevel::Warning,
                                 "The shell could not be opened here.".into(),
                                 cx,
-                            );
+                            ),
+                            Err(e) => this.toast(ToastLevel::Warning, e, cx),
                         }
                     },
                 );
@@ -10740,7 +10840,7 @@ impl Root {
                 if let Some(a) = t.attach_target() {
                     self.attach_container_at(&a, at, window, cx)
                 } else if let Some(c) = t.host_connect() {
-                    self.open_discovered_local_at(title.clone(), &c, at, window, cx)
+                    self.open_discovered_local_at(title.clone(), &c, t.platform(), at, window, cx)
                 } else {
                     Err("This target is not valid, so it cannot be opened.".to_string())
                 }
@@ -11179,7 +11279,8 @@ impl Root {
 
     fn fleet_summary(&self, cx: &gpui::App) -> crate::widgets_panel::FleetSummary {
         let mut out = crate::widgets_panel::FleetSummary {
-            tabs: self.ws.tabs.len(),
+            // The main row's tabs: a session's windows are not among them (it shows the session once).
+            tabs: self.main_row_tab_ids().len(),
             broadcast_label: match self.effective_broadcast(cx).scope() {
                 None => "Off".into(),
                 Some(broadcast::Scope::Tab) => "This tab".into(),
@@ -11187,7 +11288,11 @@ impl Root {
             },
             ..Default::default()
         };
-        for (_, ps) in self.ws.panes() {
+        for (id, ps) in self.ws.panes() {
+            // A pane mirrored from a tmux window is the session's, not a local shell of its own.
+            if self.is_tmux_pane(id) {
+                continue;
+            }
             match &ps.view {
                 Pane::Local(_) => out.local_panes += 1,
                 Pane::Ssh(v) => {
@@ -14091,12 +14196,11 @@ impl Root {
             .and_then(|(_, ps)| ps.view.terminal(cx))
             .is_some_and(|v| !v.read(cx).session_live());
         // A tmux window is listed as "<session> › <window>".
-        let listed: HashMap<u64, String> = self
-            .picker_specs(cx)
-            .0
-            .into_iter()
-            .map(|s| (s.id, s.title))
-            .collect();
+        // The numbers are the main row's (what the strip shows and Ctrl+Alt+N reaches), and a
+        // window has none.
+        let (listed_specs, numbers) = self.picker_specs(cx);
+        let listed: HashMap<u64, String> =
+            listed_specs.into_iter().map(|s| (s.id, s.title)).collect();
         let tab_entries: Vec<crate::palette_view::TabEntry> = self
             .ws
             .tabs
@@ -14104,7 +14208,7 @@ impl Root {
             .enumerate()
             .map(|(i, t)| crate::palette_view::TabEntry {
                 tab_id: t.id,
-                index: i,
+                number: numbers.get(i).copied().flatten(),
                 title: listed
                     .get(&t.id)
                     .cloned()
@@ -15297,13 +15401,15 @@ impl Root {
                     return;
                 }
                 if let nekoterm_store::Session::Local(l) = &bookmark.session
-                    && let Some(pane) = self.new_local_at(
+                    && let Some(pane) = self.new_local_at_with_kind(
                         Some((l.clone(), bookmark.title.clone())),
+                        crate::host_discovery_ui::bookmark_shell_kind(&bookmark),
                         Some(bookmark.id.clone()),
                         Layers::of(&bookmark),
                         bookmark.log.clone(),
                         None,
                         None,
+                        LocalOrigin::DefaultShell,
                         dest.placement(),
                         window,
                         cx,
@@ -18609,6 +18715,7 @@ enum RestoredOpen {
     Discovered {
         title: String,
         connect: nekoterm_core::host_discovery::HostConnect,
+        platform: nekoterm_core::host_discovery::HostPlatform,
     },
 }
 
@@ -18621,6 +18728,7 @@ fn restored_open(target: &crate::pane_origin::RestoreTarget, label: &str) -> Opt
             .map(|connect| RestoredOpen::Discovered {
                 title: label.to_string(),
                 connect,
+                platform: target.platform(),
             })
     }
 }
@@ -18638,14 +18746,33 @@ mod restored_open_tests {
             instance: "i-0abc12345".into(),
             profile: None,
             region: None,
+            windows: false,
         };
         match restored_open(&target, "bastion") {
-            Some(RestoredOpen::Discovered { title, connect }) => {
+            Some(RestoredOpen::Discovered { title, connect, .. }) => {
                 assert_eq!(title, "bastion");
                 assert_eq!(Some(connect), target.host_connect());
             }
             other => panic!("expected a discovered host, got {other:?}"),
         }
+    }
+
+    /// Audit 3 M-15: Reconnect of a restored Windows SSM host opens it as a Windows host.
+    #[test]
+    fn reconnecting_a_restored_windows_ssm_host_keeps_its_platform() {
+        let target = RestoreTarget::Ssm {
+            instance: "i-0abc12345".into(),
+            profile: None,
+            region: None,
+            windows: true,
+        };
+        assert!(matches!(
+            restored_open(&target, "win"),
+            Some(RestoredOpen::Discovered {
+                platform: nekoterm_core::host_discovery::HostPlatform::Windows,
+                ..
+            })
+        ));
     }
 
     #[test]

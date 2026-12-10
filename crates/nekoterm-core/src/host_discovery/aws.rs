@@ -4,7 +4,7 @@
 //! in [`DiscoveryConfig`].
 
 use super::{
-    AWS_TIMEOUT, DiscoveredHost, DiscoveryConfig, HostConnect, HostSource, MAX_ITEMS,
+    AWS_TIMEOUT, DiscoveredHost, DiscoveryConfig, HostConnect, HostPlatform, HostSource, MAX_ITEMS,
     MAX_TAGS_PER_HOST, RunOutcome, SourceStatus, run_bounded_cmd, sanitize_text, sort_hosts,
     validate_aws_cli_value, validate_aws_instance_id, validate_host_or_ip,
 };
@@ -68,6 +68,8 @@ struct SsmInstanceInfo {
     computer_name: Option<String>,
     #[serde(rename = "Name", default)]
     name: Option<String>,
+    #[serde(rename = "PlatformType", default)]
+    platform_type: Option<String>,
     #[serde(rename = "PlatformName", default)]
     platform_name: Option<String>,
     #[serde(rename = "PlatformVersion", default)]
@@ -308,6 +310,7 @@ pub fn parse_ec2_instances(stdout: &str) -> Result<Vec<DiscoveredHost>, String> 
                 detail,
                 tags,
                 online,
+                platform: HostPlatform::Unix,
                 connect: HostConnect::Ssh {
                     host: ip.to_string(),
                     port: 22,
@@ -398,9 +401,18 @@ pub fn parse_ssm_instances(
             id: format!("ssm:{id}"),
             name,
             address,
-            detail,
             tags: vec!["ssm".into()],
             online: true,
+            detail,
+            platform: if info
+                .platform_type
+                .as_deref()
+                .is_some_and(|p| p.trim().eq_ignore_ascii_case("windows"))
+            {
+                HostPlatform::Windows
+            } else {
+                HostPlatform::Unix
+            },
             connect: HostConnect::LocalPty {
                 program: "aws".into(),
                 args,
@@ -660,6 +672,19 @@ mod tests {
                 ],
             }
         );
+    }
+
+    #[test]
+    fn ssm_to_a_windows_instance_says_so() {
+        let json = r#"{"InstanceInformationList":[
+            {"InstanceId":"i-0123456789abcdef0","PingStatus":"Online","PlatformType":"Windows"},
+            {"InstanceId":"i-0123456789abcdef1","PingStatus":"Online","PlatformType":"Linux"},
+            {"InstanceId":"i-0123456789abcdef2","PingStatus":"Online"}]}"#;
+        let hosts = parse_ssm_instances(json, None, None).unwrap();
+        let platform = |id: &str| hosts.iter().find(|h| h.id == id).unwrap().platform;
+        assert_eq!(platform("ssm:i-0123456789abcdef0"), HostPlatform::Windows);
+        assert_eq!(platform("ssm:i-0123456789abcdef1"), HostPlatform::Unix);
+        assert_eq!(platform("ssm:i-0123456789abcdef2"), HostPlatform::Unix);
     }
 
     fn env_of(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
