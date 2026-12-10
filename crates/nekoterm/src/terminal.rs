@@ -1664,10 +1664,15 @@ fn parse_batch(
     // again for a grid that stayed as it was.
     let mut mutated = false;
     for (seg, ev) in segments {
+        // The rest of an OSC that was cancelled: the emulator never sees it.
+        if matches!(ev, Some(StreamEvent::Discard)) {
+            continue;
+        }
+        let abort_osc = matches!(ev, Some(StreamEvent::AbortOsc));
         let (mut shell_ev, gfx_ev) = match ev {
             Some(StreamEvent::Shell(sev)) => (Some(sev), None),
             Some(StreamEvent::Graphics(gev)) => (None, Some(gev)),
-            None => (None, None),
+            _ => (None, None),
         };
         if seg.is_empty() {
             if let Some(sev) = shell_ev {
@@ -1715,6 +1720,16 @@ fn parse_batch(
                     held_since = Instant::now();
                 }
             }
+        }
+        if abort_osc {
+            // The VT parser holds the OSC whole; a CAN or ESC would make it act on that. A new
+            // parser drops it unread (see `StreamEvent::AbortOsc`). Held synchronized-update
+            // bytes are applied first so none are lost with the old one.
+            mutated = true;
+            if parser.processor.sync_bytes_count() > 0 {
+                parser.processor.stop_sync(&mut *guard);
+            }
+            parser.processor = Processor::new();
         }
         if let Some(gev) = gfx_ev
             && shared.terminal_graphics.load(Ordering::Acquire)
@@ -3128,6 +3143,26 @@ mod tests {
         r.send(&format!("\x1b]52;c;{big}\x07\x1b[5n"));
         r.next_wake();
         assert!(r.term.shared.take_clipboard().is_none());
+    }
+
+    #[test]
+    fn an_unterminated_osc_from_the_peer_is_cancelled_and_text_after_it_prints() {
+        let mut r = rig();
+        let mut payload = String::from("\x1b]0;");
+        payload.push_str(&"A".repeat(64 * 1024 * 1024));
+        payload.push_str("\x07tail-ok");
+        r.send(&payload);
+        settle(&mut r);
+        assert_eq!(
+            lock(&r.term.shared.title).as_ref().map(String::len),
+            None,
+            "the 64 MiB title must never reach the emulator as one OSC"
+        );
+        assert!(
+            grid_lines(&r.term).iter().any(|l| l.contains("tail-ok")),
+            "text after the terminator must print: {:?}",
+            grid_lines(&r.term)
+        );
     }
 
     #[test]

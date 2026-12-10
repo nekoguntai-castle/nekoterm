@@ -740,6 +740,8 @@ pub enum SshEvent {
         title: String,
         body: String,
     },
+    /// A program set the clipboard (`OSC 52`); the host decides whether it may.
+    ClipboardWrite(String),
     /// Scrollback offset (`scrollback_offset()`) changed in the embedded terminal.
     ScrollChanged,
     /// Unfinished transfer count changed in the embedded file browser.
@@ -4159,6 +4161,7 @@ impl SshView {
                 title: title.clone(),
                 body: body.clone(),
             }),
+            ViewEvent::ClipboardWrite(text) => cx.emit(SshEvent::ClipboardWrite(text.clone())),
             ViewEvent::ScrollChanged => cx.emit(SshEvent::ScrollChanged),
             ViewEvent::InbandTransferChanged => cx.emit(SshEvent::TransfersChanged),
             ViewEvent::Pointed => cx.emit(SshEvent::Pointed),
