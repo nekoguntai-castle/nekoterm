@@ -3,6 +3,7 @@
 //! lying sizes, hostile names. The server is `common::hostile` with an SFTP handler.
 
 use super::common;
+use super::support::*;
 use common::hostile::sftp_frames::*;
 use common::hostile::{Behavior, Hostile, SftpHandler, SftpReq};
 use common::*;
@@ -329,12 +330,10 @@ async fn download(
     dst: &std::path::Path,
     o: TransferOptions,
 ) -> Result<TransferResult, SftpError> {
-    run_transfer(
+    xfer(
         &Place::Remote(s.clone(), RemotePath::from("/f")),
         &Place::Local(dst.to_path_buf()),
         o,
-        ControlToken::new(),
-        |_| {},
     )
     .await
 }
@@ -635,12 +634,10 @@ async fn a_tree_download_from_a_server_listing_traversal_names_stays_inside() {
     let (_h, _c, s) = client(h).await;
     let tmp = tempfile::tempdir().unwrap();
     let out = tmp.path().join("deep/out");
-    let r = run_transfer(
+    let r = xfer(
         &Place::Remote(s.clone(), RemotePath::from("/r")),
         &Place::Local(out.clone()),
         quiet(),
-        ControlToken::new(),
-        |_| {},
     )
     .await
     .unwrap();

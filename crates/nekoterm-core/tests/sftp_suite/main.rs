@@ -4,6 +4,8 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod support;
+
 mod sftp_hostile;
 mod sftp_pipeline_fstat;
 #[cfg(all(feature = "ssh", unix))]

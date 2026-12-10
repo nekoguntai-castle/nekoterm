@@ -1,18 +1,10 @@
 //! Sixth review: resume after a failed or lost pipelined write, files at our temporary names, probe files.
 use super::common;
+use super::support::*;
 use common::scripted_sftp::*;
 use nekoterm_core::ssh::sftp::*;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
-
-fn opts() -> TransferOptions {
-    TransferOptions {
-        name_rules: LocalNameRules::UNIX,
-        progress_interval: Duration::from_millis(10),
-        ..TransferOptions::default()
-    }
-}
 
 /// A directory where the account may create but not delete: the case probe leaves its file, and
 /// `find_orphans` must list it (its name is of the `.NAME.<16 hex>.nekopart` form of our temporary names).
@@ -20,31 +12,22 @@ fn opts() -> TransferOptions {
 async fn r6_case_probe_left_in_no_delete_dir_is_not_listed() {
     let mem = Mem::new();
     mem.dir("/up/t");
-    let (c, _h) = serve(
-        &mem,
-        ServerCfg {
-            posix_rename: true,
-            ..ServerCfg::default()
-        },
-        |r: &Req| {
-            if r.ty == REMOVE && r.path.as_deref().is_some_and(|p| p.contains(".probe.")) {
-                return Hook::Reply(vec![status(r.id, FX_PERMISSION_DENIED)]);
-            }
-            Hook::Pass
-        },
-    )
+    let (c, _h) = serve(&mem, posix(), |r: &Req| {
+        if r.ty == REMOVE && r.path.as_deref().is_some_and(|p| p.contains(".probe.")) {
+            return Hook::Reply(vec![status(r.id, FX_PERMISSION_DENIED)]);
+        }
+        Hook::Pass
+    })
     .await;
     let d = tempfile::tempdir().unwrap();
     let root = d.path().join("t");
     std::fs::create_dir_all(root.join("s1")).unwrap();
     std::fs::write(root.join("a"), b"x").unwrap();
     std::fs::write(root.join("s1/b"), b"y").unwrap();
-    let r = run_transfer(
+    let r = xfer(
         &Place::Local(root),
         &Place::Remote(c.clone(), "/up/t".into()),
         opts(),
-        ControlToken::new(),
-        |_| {},
     )
     .await;
     eprintln!("result {r:?}");
@@ -88,19 +71,12 @@ async fn r6_resume_after_a_failed_write_publishes_a_hole() {
     std::fs::write(&src, &src_bytes).unwrap();
     let once = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let o2 = once.clone();
-    let (c1, _h1) = serve(
-        &mem,
-        ServerCfg {
-            posix_rename: true,
-            ..ServerCfg::default()
-        },
-        move |r: &Req| {
-            if r.ty == WRITE && r.offset == 5 * 32768 && !o2.swap(true, Ordering::SeqCst) {
-                return Hook::Reply(vec![status(r.id, FX_FAILURE)]);
-            }
-            Hook::Pass
-        },
-    )
+    let (c1, _h1) = serve(&mem, posix(), move |r: &Req| {
+        if r.ty == WRITE && r.offset == 5 * 32768 && !o2.swap(true, Ordering::SeqCst) {
+            return Hook::Reply(vec![status(r.id, FX_FAILURE)]);
+        }
+        Hook::Pass
+    })
     .await;
     let temps = TempFiles::new();
     let hooks = || TransferHooks {
@@ -149,25 +125,18 @@ async fn r6_resume_after_lost_connection_publishes_a_hole() {
     std::fs::write(&src, &src_bytes).unwrap();
     let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let f2 = flag.clone();
-    let (c1, _h1) = serve(
-        &mem,
-        ServerCfg {
-            posix_rename: true,
-            ..ServerCfg::default()
-        },
-        move |r: &Req| {
-            if f2.load(Ordering::SeqCst) {
-                return Hook::Kill;
-            }
-            if r.ty == WRITE && r.offset == 5 * 32768 {
-                return Hook::Silence; // not executed (still queued in a worker when the connection died)
-            }
-            if r.ty == WRITE && r.offset == 20 * 32768 {
-                f2.store(true, Ordering::SeqCst);
-            }
-            Hook::Pass
-        },
-    )
+    let (c1, _h1) = serve(&mem, posix(), move |r: &Req| {
+        if f2.load(Ordering::SeqCst) {
+            return Hook::Kill;
+        }
+        if r.ty == WRITE && r.offset == 5 * 32768 {
+            return Hook::Silence; // not executed (still queued in a worker when the connection died)
+        }
+        if r.ty == WRITE && r.offset == 20 * 32768 {
+            f2.store(true, Ordering::SeqCst);
+        }
+        Hook::Pass
+    })
     .await;
     let temps = TempFiles::new();
     let hooks = || TransferHooks {
@@ -183,15 +152,7 @@ async fn r6_resume_after_lost_connection_publishes_a_hole() {
     )
     .await;
     eprintln!("first: {r1:?}; files: {:?}", mem.all());
-    let (c2, _h2) = serve(
-        &mem,
-        ServerCfg {
-            posix_rename: true,
-            ..ServerCfg::default()
-        },
-        pass_all,
-    )
-    .await;
+    let (c2, _h2) = serve(&mem, posix(), pass_all).await;
     let r2 = run_transfer_with(
         &Place::Local(src.clone()),
         &Place::Remote(c2, "/up/x".into()),
@@ -219,35 +180,26 @@ async fn r6_a_file_at_our_remote_temporary_name_is_not_removed() {
     mem.dir("/up");
     let planted = Arc::new(std::sync::Mutex::new(None::<String>));
     let (m2, p2) = (mem.clone(), planted.clone());
-    let (c, _h) = serve(
-        &mem,
-        ServerCfg {
-            posix_rename: true,
-            ..ServerCfg::default()
-        },
-        move |r: &Req| {
-            let p = r.path.as_deref().unwrap_or("");
-            if r.ty == OPEN && p.contains(".nekopart") && !p.contains(".probe.") {
-                let mut g = p2.lock().unwrap();
-                if g.is_none() {
-                    m2.file(p, b"THE USER'S FILE".to_vec(), 0o600, 0);
-                    *g = Some(p.to_string());
-                }
+    let (c, _h) = serve(&mem, posix(), move |r: &Req| {
+        let p = r.path.as_deref().unwrap_or("");
+        if r.ty == OPEN && p.contains(".nekopart") && !p.contains(".probe.") {
+            let mut g = p2.lock().unwrap();
+            if g.is_none() {
+                m2.file(p, b"THE USER'S FILE".to_vec(), 0o600, 0);
+                *g = Some(p.to_string());
             }
-            Hook::Pass
-        },
-    )
+        }
+        Hook::Pass
+    })
     .await;
     let d = tempfile::tempdir().unwrap();
     let src = d.path().join("x");
     let body: Vec<u8> = (0..100_000usize).map(|i| (i % 251) as u8 + 1).collect();
     std::fs::write(&src, &body).unwrap();
-    let r = run_transfer(
+    let r = xfer(
         &Place::Local(src),
         &Place::Remote(c, "/up/x".into()),
         opts(),
-        ControlToken::new(),
-        |_| {},
     )
     .await;
     assert!(r.is_ok(), "{r:?}");
@@ -277,26 +229,17 @@ async fn r6_a_new_ledger_does_not_continue_or_remove_a_leftover() {
     std::fs::write(&src, &src_bytes).unwrap();
     let once = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let o2 = once.clone();
-    let (c, _h) = serve(
-        &mem,
-        ServerCfg {
-            posix_rename: true,
-            ..ServerCfg::default()
-        },
-        move |r: &Req| {
-            if r.ty == WRITE && r.offset == 5 * 32768 && !o2.swap(true, Ordering::SeqCst) {
-                return Hook::Reply(vec![status(r.id, FX_FAILURE)]);
-            }
-            Hook::Pass
-        },
-    )
+    let (c, _h) = serve(&mem, posix(), move |r: &Req| {
+        if r.ty == WRITE && r.offset == 5 * 32768 && !o2.swap(true, Ordering::SeqCst) {
+            return Hook::Reply(vec![status(r.id, FX_FAILURE)]);
+        }
+        Hook::Pass
+    })
     .await;
-    let r1 = run_transfer(
+    let r1 = xfer(
         &Place::Local(src.clone()),
         &Place::Remote(c.clone(), "/up/x".into()),
         opts(),
-        ControlToken::new(),
-        |_| {},
     )
     .await;
     eprintln!("first: {r1:?}");
@@ -309,12 +252,10 @@ async fn r6_a_new_ledger_does_not_continue_or_remove_a_leftover() {
         .iter()
         .map(|n| (n.clone(), mem.read(n).map_or(0, |b| b.len())))
         .collect();
-    let r2 = run_transfer(
+    let r2 = xfer(
         &Place::Local(src),
         &Place::Remote(c, "/up/x".into()),
         opts(),
-        ControlToken::new(),
-        |_| {},
     )
     .await;
     assert!(r2.is_ok(), "{r2:?}");
@@ -367,14 +308,7 @@ async fn r6_a_replace_sends_posix_rename_without_further_lookups() {
         conflict: ConflictPolicy::Overwrite,
         ..opts()
     };
-    let r = run_transfer(
-        &Place::Local(src),
-        &Place::Remote(c, "/up/x".into()),
-        o,
-        ControlToken::new(),
-        |_| {},
-    )
-    .await;
+    let r = xfer(&Place::Local(src), &Place::Remote(c, "/up/x".into()), o).await;
     assert!(r.is_ok(), "{r:?}");
     assert_eq!(mem.read("/up/x").unwrap_or_default(), body);
     assert_eq!(
@@ -397,21 +331,14 @@ async fn r6_a_link_swapped_in_at_the_remote_temporary_name_is_not_published() {
             mem.file("/up/x", b"OLD".to_vec(), 0o644, 1_000);
         }
         let m2 = mem.clone();
-        let (c, _h) = serve(
-            &mem,
-            ServerCfg {
-                posix_rename: true,
-                ..ServerCfg::default()
-            },
-            move |r: &Req| {
-                let p = r.path.as_deref().unwrap_or("");
-                if r.ty == LSTAT && p.contains(".nekopart") && m2.kind(p) == Some(Node::File) {
-                    m2.remove(p);
-                    m2.symlink(p, "/up/victim");
-                }
-                Hook::Pass
-            },
-        )
+        let (c, _h) = serve(&mem, posix(), move |r: &Req| {
+            let p = r.path.as_deref().unwrap_or("");
+            if r.ty == LSTAT && p.contains(".nekopart") && m2.kind(p) == Some(Node::File) {
+                m2.remove(p);
+                m2.symlink(p, "/up/victim");
+            }
+            Hook::Pass
+        })
         .await;
         let d = tempfile::tempdir().unwrap();
         let src = d.path().join("x");
@@ -420,14 +347,7 @@ async fn r6_a_link_swapped_in_at_the_remote_temporary_name_is_not_published() {
             conflict: ConflictPolicy::Overwrite,
             ..opts()
         };
-        let r = run_transfer(
-            &Place::Local(src),
-            &Place::Remote(c, "/up/x".into()),
-            o,
-            ControlToken::new(),
-            |_| {},
-        )
-        .await;
+        let r = xfer(&Place::Local(src), &Place::Remote(c, "/up/x".into()), o).await;
         eprintln!("replace={replace}: {r:?}");
         assert_eq!(mem.read("/up/victim").as_deref(), Some(&b"VICTIM"[..]));
         assert_ne!(
@@ -456,49 +376,40 @@ async fn r6_a_case_probe_whose_removal_was_refused_once_is_removed_later() {
     mem.dir("/up/t");
     let denied = Arc::new(std::sync::Mutex::new((None::<String>, false)));
     let d2 = denied.clone();
-    let (c, _h) = serve(
-        &mem,
-        ServerCfg {
-            posix_rename: true,
-            ..ServerCfg::default()
-        },
-        move |r: &Req| {
-            let p = r.path.as_deref().unwrap_or("");
-            let mut g = d2.lock().unwrap();
-            // (The case probe looks up the upper-case spelling of its file; that names the probe.)
-            if r.ty == LSTAT
-                && p.rsplit('/')
-                    .next()
-                    .is_some_and(|n| n.starts_with(".PROBE."))
-                && g.0.is_none()
-            {
-                let leaf = p.rsplit('/').next().unwrap_or("").to_lowercase();
-                g.0 = Some(
-                    p.rsplit_once('/')
-                        .map_or(String::new(), |(d, _)| d.to_string())
-                        + "/"
-                        + &leaf,
-                );
-            }
-            if r.ty == REMOVE && !g.1 && g.0.as_deref() == Some(p) {
-                g.1 = true;
-                return Hook::Reply(vec![status(r.id, FX_FAILURE)]);
-            }
-            Hook::Pass
-        },
-    )
+    let (c, _h) = serve(&mem, posix(), move |r: &Req| {
+        let p = r.path.as_deref().unwrap_or("");
+        let mut g = d2.lock().unwrap();
+        // (The case probe looks up the upper-case spelling of its file; that names the probe.)
+        if r.ty == LSTAT
+            && p.rsplit('/')
+                .next()
+                .is_some_and(|n| n.starts_with(".PROBE."))
+            && g.0.is_none()
+        {
+            let leaf = p.rsplit('/').next().unwrap_or("").to_lowercase();
+            g.0 = Some(
+                p.rsplit_once('/')
+                    .map_or(String::new(), |(d, _)| d.to_string())
+                    + "/"
+                    + &leaf,
+            );
+        }
+        if r.ty == REMOVE && !g.1 && g.0.as_deref() == Some(p) {
+            g.1 = true;
+            return Hook::Reply(vec![status(r.id, FX_FAILURE)]);
+        }
+        Hook::Pass
+    })
     .await;
     let d = tempfile::tempdir().unwrap();
     let root = d.path().join("t");
     std::fs::create_dir_all(root.join("s1")).unwrap();
     std::fs::write(root.join("a"), b"x").unwrap();
     std::fs::write(root.join("s1/b"), b"y").unwrap();
-    let r = run_transfer(
+    let r = xfer(
         &Place::Local(root),
         &Place::Remote(c, "/up/t".into()),
         opts(),
-        ControlToken::new(),
-        |_| {},
     )
     .await;
     assert!(r.is_ok(), "{r:?}");

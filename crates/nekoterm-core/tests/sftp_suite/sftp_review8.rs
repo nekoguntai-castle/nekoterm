@@ -3,6 +3,7 @@
 //! wrote is disowned, and no removal path (the next attempt, a sweep, a clean-up) touches it. The temporary file is
 //! compared with the bytes the engine wrote, not with the stat size of the source.
 use super::common;
+use super::support::*;
 use common::scripted_sftp::*;
 use nekoterm_core::ssh::sftp::*;
 use std::sync::Arc;
@@ -15,13 +16,6 @@ fn opts(rate: Option<u64>) -> TransferOptions {
         progress_interval: Duration::from_millis(10),
         rate_limit: rate,
         ..TransferOptions::default()
-    }
-}
-
-fn posix() -> ServerCfg {
-    ServerCfg {
-        posix_rename: true,
-        ..ServerCfg::default()
     }
 }
 
@@ -142,12 +136,10 @@ async fn r8_a_source_that_reports_size_zero_but_has_content_is_published() {
     })
     .await;
     let (c2, _h2) = serve(&mem, posix(), common::scripted_sftp::pass_all).await;
-    let r = run_transfer(
+    let r = xfer(
         &Place::Remote(c1, "/src/x".into()),
         &Place::Remote(c2, "/up/x".into()),
         opts(None),
-        ControlToken::new(),
-        |_| {},
     )
     .await;
     assert!(r.is_ok(), "{r:?}");

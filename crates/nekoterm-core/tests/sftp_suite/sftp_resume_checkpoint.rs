@@ -9,6 +9,7 @@
 //!    falling back cleanly to a fresh transfer (`resumed_from == 0`).
 
 use super::common::scripted_sftp::*;
+use super::support::*;
 use nekoterm_core::ssh::sftp::*;
 use std::sync::Arc;
 use std::time::Duration;
@@ -42,6 +43,13 @@ fn base_opts(resume_key: Vec<u8>) -> TransferOptions {
     }
 }
 
+/// A fresh queue with one endpoint (concurrency 1) on `client`.
+fn queue_on(client: SftpClient) -> (TransferQueue, EndpointId) {
+    let q = TransferQueue::new(QueueConfig::default()).unwrap();
+    let ep = q.add_endpoint(Arc::new(FixedClient(client)), 1);
+    (q, ep)
+}
+
 /// Start a download on a fresh queue, let a few chunks commit, then pause it and return the
 /// persisted [`ResumeCheckpoint`] after queue 1 is dropped (simulating an app restart).
 async fn run_paused_download(
@@ -50,28 +58,18 @@ async fn run_paused_download(
     local_dst: &std::path::Path,
     resume_key: Vec<u8>,
 ) -> ResumeCheckpoint {
-    let (client, _handle) = serve(
-        mem,
-        ServerCfg {
-            posix_rename: true,
-            ..ServerCfg::default()
-        },
-        |_| Hook::Pass,
-    )
-    .await;
+    let (client, _handle) = serve(mem, posix(), |_| Hook::Pass).await;
 
-    let q1 = TransferQueue::new(QueueConfig::default()).unwrap();
-    let ep1 = q1.add_endpoint(Arc::new(FixedClient(client)), 1);
+    let (q1, ep1) = queue_on(client);
     let events = q1.events();
     let mut opts = base_opts(resume_key);
     opts.rate_limit = Some(32 * 1024);
     let id1 = q1
-        .enqueue(TransferSpec {
-            source: Location::Remote(ep1, remote_path.into()),
-            destination: Location::Local(local_dst.to_path_buf()),
-            options: opts,
-            priority: 0,
-        })
+        .enqueue(job(
+            Location::Remote(ep1, remote_path.into()),
+            Location::Local(local_dst.to_path_buf()),
+            opts,
+        ))
         .unwrap();
 
     // Wait until at least 2 chunks have been written and acknowledged, then pause.
@@ -125,26 +123,16 @@ async fn sftp_resume_checkpoint_download_continues_across_fresh_queue() {
     );
 
     // Fresh queue 2 with fresh TempFiles and the same durable resume_key + seeded checkpoint.
-    let (c2, _h2) = serve(
-        &mem,
-        ServerCfg {
-            posix_rename: true,
-            ..ServerCfg::default()
-        },
-        |_| Hook::Pass,
-    )
-    .await;
-    let q2 = TransferQueue::new(QueueConfig::default()).unwrap();
-    let ep2 = q2.add_endpoint(Arc::new(FixedClient(c2)), 1);
+    let (c2, _h2) = serve(&mem, posix(), |_| Hook::Pass).await;
+    let (q2, ep2) = queue_on(c2);
     let mut opts = base_opts(key);
     opts.resume_checkpoint = Some(cp.clone());
     let id2 = q2
-        .enqueue(TransferSpec {
-            source: Location::Remote(ep2, "/srv/archive.bin".into()),
-            destination: Location::Local(dst.clone()),
-            options: opts,
-            priority: 0,
-        })
+        .enqueue(job(
+            Location::Remote(ep2, "/srv/archive.bin".into()),
+            Location::Local(dst.clone()),
+            opts,
+        ))
         .unwrap();
 
     let st = q2.wait(id2).await.unwrap();
@@ -184,26 +172,16 @@ async fn sftp_resume_checkpoint_wrong_key_refuses_and_preserves_existing_partial
 
     // Fresh queue 2 with a DIFFERENT resume_key must refuse the seeded checkpoint.
     let wrong_key = vec![0x99u8; 16];
-    let (c2, _h2) = serve(
-        &mem,
-        ServerCfg {
-            posix_rename: true,
-            ..ServerCfg::default()
-        },
-        |_| Hook::Pass,
-    )
-    .await;
-    let q2 = TransferQueue::new(QueueConfig::default()).unwrap();
-    let ep2 = q2.add_endpoint(Arc::new(FixedClient(c2)), 1);
+    let (c2, _h2) = serve(&mem, posix(), |_| Hook::Pass).await;
+    let (q2, ep2) = queue_on(c2);
     let mut opts = base_opts(wrong_key);
     opts.resume_checkpoint = Some(cp);
     let id2 = q2
-        .enqueue(TransferSpec {
-            source: Location::Remote(ep2, "/srv/file.bin".into()),
-            destination: Location::Local(dst.clone()),
-            options: opts,
-            priority: 0,
-        })
+        .enqueue(job(
+            Location::Remote(ep2, "/srv/file.bin".into()),
+            Location::Local(dst.clone()),
+            opts,
+        ))
         .unwrap();
 
     assert_eq!(q2.wait(id2).await.unwrap(), TransferState::Completed);
@@ -247,26 +225,16 @@ async fn sftp_resume_checkpoint_extended_or_swapped_file_refuses_safely() {
         tampered.extend_from_slice(b"FOREIGN-APPEND");
         std::fs::write(&part_path, &tampered).unwrap();
 
-        let (c2, _h2) = serve(
-            &mem,
-            ServerCfg {
-                posix_rename: true,
-                ..ServerCfg::default()
-            },
-            |_| Hook::Pass,
-        )
-        .await;
-        let q2 = TransferQueue::new(QueueConfig::default()).unwrap();
-        let ep2 = q2.add_endpoint(Arc::new(FixedClient(c2)), 1);
+        let (c2, _h2) = serve(&mem, posix(), |_| Hook::Pass).await;
+        let (q2, ep2) = queue_on(c2);
         let mut opts = base_opts(key);
         opts.resume_checkpoint = Some(cp);
         let id2 = q2
-            .enqueue(TransferSpec {
-                source: Location::Remote(ep2, "/srv/safe.bin".into()),
-                destination: Location::Local(dst.clone()),
-                options: opts,
-                priority: 0,
-            })
+            .enqueue(job(
+                Location::Remote(ep2, "/srv/safe.bin".into()),
+                Location::Local(dst.clone()),
+                opts,
+            ))
             .unwrap();
 
         assert_eq!(q2.wait(id2).await.unwrap(), TransferState::Completed);
@@ -303,26 +271,16 @@ async fn sftp_resume_checkpoint_extended_or_swapped_file_refuses_safely() {
         let (dev, ino) = cp.local_id.expect("local_id recorded");
         cp.local_id = Some((dev, ino.wrapping_add(1)));
 
-        let (c2, _h2) = serve(
-            &mem,
-            ServerCfg {
-                posix_rename: true,
-                ..ServerCfg::default()
-            },
-            |_| Hook::Pass,
-        )
-        .await;
-        let q2 = TransferQueue::new(QueueConfig::default()).unwrap();
-        let ep2 = q2.add_endpoint(Arc::new(FixedClient(c2)), 1);
+        let (c2, _h2) = serve(&mem, posix(), |_| Hook::Pass).await;
+        let (q2, ep2) = queue_on(c2);
         let mut opts = base_opts(key);
         opts.resume_checkpoint = Some(cp);
         let id2 = q2
-            .enqueue(TransferSpec {
-                source: Location::Remote(ep2, "/srv/safe.bin".into()),
-                destination: Location::Local(dst.clone()),
-                options: opts,
-                priority: 0,
-            })
+            .enqueue(job(
+                Location::Remote(ep2, "/srv/safe.bin".into()),
+                Location::Local(dst.clone()),
+                opts,
+            ))
             .unwrap();
 
         assert_eq!(q2.wait(id2).await.unwrap(), TransferState::Completed);
@@ -356,28 +314,18 @@ async fn sftp_resume_checkpoint_upload_continues_across_fresh_queue() {
     std::fs::write(&src, &data).unwrap();
     let key = durable_key();
 
-    let (c1, _h1) = serve(
-        &mem,
-        ServerCfg {
-            posix_rename: true,
-            ..ServerCfg::default()
-        },
-        |_| Hook::Pass,
-    )
-    .await;
+    let (c1, _h1) = serve(&mem, posix(), |_| Hook::Pass).await;
 
-    let q1 = TransferQueue::new(QueueConfig::default()).unwrap();
-    let ep1 = q1.add_endpoint(Arc::new(FixedClient(c1)), 1);
+    let (q1, ep1) = queue_on(c1);
     let events = q1.events();
     let mut opts1 = base_opts(key.clone());
     opts1.rate_limit = Some(32 * 1024);
     let id1 = q1
-        .enqueue(TransferSpec {
-            source: Location::Local(src.clone()),
-            destination: Location::Remote(ep1, "/up/upload.bin".into()),
-            options: opts1,
-            priority: 0,
-        })
+        .enqueue(job(
+            Location::Local(src.clone()),
+            Location::Remote(ep1, "/up/upload.bin".into()),
+            opts1,
+        ))
         .unwrap();
 
     let mut paused = false;
@@ -409,26 +357,16 @@ async fn sftp_resume_checkpoint_upload_continues_across_fresh_queue() {
     assert!(cp.local_id.is_none());
     drop(q1);
 
-    let (c2, _h2) = serve(
-        &mem,
-        ServerCfg {
-            posix_rename: true,
-            ..ServerCfg::default()
-        },
-        |_| Hook::Pass,
-    )
-    .await;
-    let q2 = TransferQueue::new(QueueConfig::default()).unwrap();
-    let ep2 = q2.add_endpoint(Arc::new(FixedClient(c2)), 1);
+    let (c2, _h2) = serve(&mem, posix(), |_| Hook::Pass).await;
+    let (q2, ep2) = queue_on(c2);
     let mut opts = base_opts(key);
     opts.resume_checkpoint = Some(cp.clone());
     let id2 = q2
-        .enqueue(TransferSpec {
-            source: Location::Local(src),
-            destination: Location::Remote(ep2, "/up/upload.bin".into()),
-            options: opts,
-            priority: 0,
-        })
+        .enqueue(job(
+            Location::Local(src),
+            Location::Remote(ep2, "/up/upload.bin".into()),
+            opts,
+        ))
         .unwrap();
 
     assert_eq!(q2.wait(id2).await.unwrap(), TransferState::Completed);
@@ -461,27 +399,17 @@ async fn sftp_resume_checkpoint_remote_mutated_between_tail_and_open_is_rejected
     let key = durable_key();
 
     // 1. Start upload on queue 1 and pause partway so a real remote .nekopart exists.
-    let (c1, _h1) = serve(
-        &mem,
-        ServerCfg {
-            posix_rename: true,
-            ..ServerCfg::default()
-        },
-        |_| Hook::Pass,
-    )
-    .await;
-    let q1 = TransferQueue::new(QueueConfig::default()).unwrap();
-    let ep1 = q1.add_endpoint(Arc::new(FixedClient(c1)), 1);
+    let (c1, _h1) = serve(&mem, posix(), |_| Hook::Pass).await;
+    let (q1, ep1) = queue_on(c1);
     let events = q1.events();
     let mut opts1 = base_opts(key.clone());
     opts1.rate_limit = Some(32 * 1024);
     let id1 = q1
-        .enqueue(TransferSpec {
-            source: Location::Local(src.clone()),
-            destination: Location::Remote(ep1, "/up/toctou.bin".into()),
-            options: opts1,
-            priority: 0,
-        })
+        .enqueue(job(
+            Location::Local(src.clone()),
+            Location::Remote(ep1, "/up/toctou.bin".into()),
+            opts1,
+        ))
         .unwrap();
 
     let mut paused = false;
@@ -527,39 +455,30 @@ async fn sftp_resume_checkpoint_remote_mutated_between_tail_and_open_is_rejected
     let saw_r = saw_tail_read.clone();
     let did_m = mutated.clone();
 
-    let (c2, _h2) = serve(
-        &mem,
-        ServerCfg {
-            posix_rename: true,
-            ..ServerCfg::default()
-        },
-        move |req| {
-            if req.ty == READ && req.path.as_deref() == Some(partial_hook.as_str()) {
-                saw_r.store(true, Ordering::SeqCst);
-            } else if saw_r.load(Ordering::SeqCst)
-                && !did_m.load(Ordering::SeqCst)
-                && req.path.as_deref() == Some(partial_hook.as_str())
-                && (req.ty == LSTAT || (req.ty == OPEN && (req.flags & 0x02) != 0))
-            {
-                did_m.store(true, Ordering::SeqCst);
-                mem_hook.file(&partial_hook, mutated_payload.clone(), 0o600, 999_999);
-            }
-            Hook::Pass
-        },
-    )
+    let (c2, _h2) = serve(&mem, posix(), move |req| {
+        if req.ty == READ && req.path.as_deref() == Some(partial_hook.as_str()) {
+            saw_r.store(true, Ordering::SeqCst);
+        } else if saw_r.load(Ordering::SeqCst)
+            && !did_m.load(Ordering::SeqCst)
+            && req.path.as_deref() == Some(partial_hook.as_str())
+            && (req.ty == LSTAT || (req.ty == OPEN && (req.flags & 0x02) != 0))
+        {
+            did_m.store(true, Ordering::SeqCst);
+            mem_hook.file(&partial_hook, mutated_payload.clone(), 0o600, 999_999);
+        }
+        Hook::Pass
+    })
     .await;
 
-    let q2 = TransferQueue::new(QueueConfig::default()).unwrap();
-    let ep2 = q2.add_endpoint(Arc::new(FixedClient(c2)), 1);
+    let (q2, ep2) = queue_on(c2);
     let mut opts2 = base_opts(key.clone());
     opts2.resume_checkpoint = Some(cp.clone());
     let id2 = q2
-        .enqueue(TransferSpec {
-            source: Location::Local(src.clone()),
-            destination: Location::Remote(ep2, "/up/toctou.bin".into()),
-            options: opts2,
-            priority: 0,
-        })
+        .enqueue(job(
+            Location::Local(src.clone()),
+            Location::Remote(ep2, "/up/toctou.bin".into()),
+            opts2,
+        ))
         .unwrap();
 
     assert_eq!(q2.wait(id2).await.unwrap(), TransferState::Completed);
@@ -600,27 +519,17 @@ async fn sftp_resume_checkpoint_remote_deleted_then_foreign_planted_is_never_unl
     std::fs::write(&src, &data).unwrap();
     let key = durable_key();
 
-    let (c1, _h1) = serve(
-        &mem,
-        ServerCfg {
-            posix_rename: true,
-            ..ServerCfg::default()
-        },
-        |_| Hook::Pass,
-    )
-    .await;
-    let q1 = TransferQueue::new(QueueConfig::default()).unwrap();
-    let ep1 = q1.add_endpoint(Arc::new(FixedClient(c1)), 1);
+    let (c1, _h1) = serve(&mem, posix(), |_| Hook::Pass).await;
+    let (q1, ep1) = queue_on(c1);
     let events = q1.events();
     let mut opts1 = base_opts(key.clone());
     opts1.rate_limit = Some(32 * 1024);
     let id1 = q1
-        .enqueue(TransferSpec {
-            source: Location::Local(src.clone()),
-            destination: Location::Remote(ep1, "/up/plant.bin".into()),
-            options: opts1,
-            priority: 0,
-        })
+        .enqueue(job(
+            Location::Local(src.clone()),
+            Location::Remote(ep1, "/up/plant.bin".into()),
+            opts1,
+        ))
         .unwrap();
 
     let mut paused = false;
@@ -667,47 +576,38 @@ async fn sftp_resume_checkpoint_remote_deleted_then_foreign_planted_is_never_unl
     let did_rm = removed.clone();
     let did_pl = planted.clone();
 
-    let (c2, _h2) = serve(
-        &mem,
-        ServerCfg {
-            posix_rename: true,
-            ..ServerCfg::default()
-        },
-        move |req| {
-            if req.ty == READ && req.path.as_deref() == Some(partial_hook.as_str()) {
-                saw_r.store(true, Ordering::SeqCst);
-            } else if saw_r.load(Ordering::SeqCst)
-                && !did_rm.load(Ordering::SeqCst)
-                && req.ty == LSTAT
-                && req.path.as_deref() == Some(partial_hook.as_str())
-            {
-                did_rm.store(true, Ordering::SeqCst);
-                mem_hook.remove(&partial_hook);
-            } else if did_rm.load(Ordering::SeqCst)
-                && !did_pl.load(Ordering::SeqCst)
-                && req.ty == OPEN
-                && (req.flags & 0x20) != 0
-                && req.path.as_deref() == Some(partial_hook.as_str())
-            {
-                did_pl.store(true, Ordering::SeqCst);
-                mem_hook.file(&partial_hook, planted_payload.clone(), 0o600, 888_888);
-            }
-            Hook::Pass
-        },
-    )
+    let (c2, _h2) = serve(&mem, posix(), move |req| {
+        if req.ty == READ && req.path.as_deref() == Some(partial_hook.as_str()) {
+            saw_r.store(true, Ordering::SeqCst);
+        } else if saw_r.load(Ordering::SeqCst)
+            && !did_rm.load(Ordering::SeqCst)
+            && req.ty == LSTAT
+            && req.path.as_deref() == Some(partial_hook.as_str())
+        {
+            did_rm.store(true, Ordering::SeqCst);
+            mem_hook.remove(&partial_hook);
+        } else if did_rm.load(Ordering::SeqCst)
+            && !did_pl.load(Ordering::SeqCst)
+            && req.ty == OPEN
+            && (req.flags & 0x20) != 0
+            && req.path.as_deref() == Some(partial_hook.as_str())
+        {
+            did_pl.store(true, Ordering::SeqCst);
+            mem_hook.file(&partial_hook, planted_payload.clone(), 0o600, 888_888);
+        }
+        Hook::Pass
+    })
     .await;
 
-    let q2 = TransferQueue::new(QueueConfig::default()).unwrap();
-    let ep2 = q2.add_endpoint(Arc::new(FixedClient(c2)), 1);
+    let (q2, ep2) = queue_on(c2);
     let mut opts2 = base_opts(key);
     opts2.resume_checkpoint = Some(cp);
     let id2 = q2
-        .enqueue(TransferSpec {
-            source: Location::Local(src),
-            destination: Location::Remote(ep2, "/up/plant.bin".into()),
-            options: opts2,
-            priority: 0,
-        })
+        .enqueue(job(
+            Location::Local(src),
+            Location::Remote(ep2, "/up/plant.bin".into()),
+            opts2,
+        ))
         .unwrap();
 
     assert_eq!(q2.wait(id2).await.unwrap(), TransferState::Completed);
