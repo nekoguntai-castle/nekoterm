@@ -3736,14 +3736,19 @@ impl Root {
             cwd,
         } = target
         {
-            // The directory it was in, when it still is one (as a plain shell's is checked).
-            let start_dir = crate::session_restore::validated_cwd(cwd.as_deref());
             // The shell list is probed off the UI thread, as the new tab menu does.
             app::bg_in(
                 window,
                 cx,
-                nekoterm_core::shell::discover,
-                move |this, profiles, window, cx| {
+                move || {
+                    // The shell list, and whether the directory it was in still is one: both off
+                    // the UI thread.
+                    (
+                        nekoterm_core::shell::discover(),
+                        crate::session_restore::validated_cwd(cwd.as_deref()),
+                    )
+                },
+                move |this, (profiles, start_dir), window, cx| {
                     if this.ws.pane(id).is_none() {
                         // The tab moved to another window or closed: that notice is not ours to
                         // leave waiting.

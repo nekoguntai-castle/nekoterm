@@ -609,6 +609,26 @@ fn cut_suffix(cut: bool) -> String {
     }
 }
 
+/// How often a dialog showing a listing redraws, so its age line does not stay at "just now".
+pub const AGE_TICK: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The task that redraws a dialog every [`AGE_TICK`]. The dialog keeps it in one field: dropping
+/// the dialog drops the task (the loop ends), and a field that is already set is not set again
+/// (one loop at a time).
+pub fn ensure_age_tick<V: 'static>(slot: &mut Option<gpui::Task<()>>, cx: &mut Context<V>) {
+    if slot.is_some() {
+        return;
+    }
+    *slot = Some(cx.spawn(async move |this, cx| {
+        loop {
+            cx.background_executor().timer(AGE_TICK).await;
+            if this.update(cx, |_, cx| cx.notify()).is_err() {
+                break;
+            }
+        }
+    }));
+}
+
 /// How old a listing is, for the dialogs' footers. A listing never says "now" once it is older.
 pub fn listing_age_text(age: std::time::Duration) -> String {
     let secs = age.as_secs();
@@ -618,6 +638,18 @@ pub fn listing_age_text(age: std::time::Duration) -> String {
         60..=3599 => format!("Listed {} min ago", secs / 60),
         _ => format!("Listed {} h ago", secs / 3600),
     }
+}
+
+/// The problem with a value that is already stored (loaded when Settings opens, not typed): it
+/// was not refused on entry, it is refused when the listing and connect read it.
+pub fn aws_stored_problem(raw: &str, label: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() || validate_aws_cli_value(t) {
+        return None;
+    }
+    Some(format!(
+        "This stored {label} is refused by the listing and connect: a {label} is 1–128 characters with no spaces and no leading '-'."
+    ))
 }
 
 /// How the dialog names the AWS context a listing ran in.
@@ -646,6 +678,8 @@ pub struct HostDiscoveryDialog {
     /// The configuration the latest listing was started with: a different one now (the store
     /// became ready and loaded the real settings) means the shown list is for other settings.
     listing_cfg: Option<DiscoveryConfig>,
+    /// Redraws the footer's age line while a listing is shown ([`ensure_age_tick`]).
+    age_tick: Option<gpui::Task<()>>,
     /// The current bookmarks' connection identities, the only input of the "Saved as" mark.
     /// Written only by [`Self::reload_saved`] (on open and on every bookmarks change), never
     /// by a discovery refresh.
@@ -686,6 +720,7 @@ impl HostDiscoveryDialog {
             snapshot: None,
             listed_at: None,
             listing_cfg: None,
+            age_tick: None,
             saved: Vec::new(),
             saved_gen: 0,
             scroll: ScrollHandle::new(),
@@ -756,6 +791,7 @@ impl HostDiscoveryDialog {
         self.loading = false;
         self.snapshot = Some(snapshot);
         self.listed_at = Some(std::time::Instant::now());
+        ensure_age_tick(&mut self.age_tick, cx);
         cx.notify();
     }
 
@@ -1818,6 +1854,17 @@ mod tests {
         assert!(!listing_is_stale(Some(&loaded), &loaded));
     }
 
+    /// A value already stored (loaded, not typed) that the listing refuses is not "not saved".
+    #[test]
+    fn a_stored_invalid_aws_value_is_described_as_stored() {
+        let why = aws_stored_problem("two words", "AWS profile").expect("refused");
+        assert!(
+            why.starts_with("This stored AWS profile is refused by the listing and connect"),
+            "{why}"
+        );
+        assert_eq!(aws_stored_problem("me:x", "AWS profile"), None);
+    }
+
     /// Audit 3 M-10: Settings accepts the names the listing and connect accept, and a refused
     /// value says which one stays in force.
     #[test]
@@ -1962,6 +2009,39 @@ mod ui_tests {
         cx.run_until_parked();
         assert_eq!(connects.get(), 1);
         assert_eq!(closes.get(), 1);
+    }
+
+    #[gpui::test]
+    fn a_shown_listing_keeps_one_age_redraw_loop(cx: &mut TestAppContext) {
+        let (dialog, cx): (_, &mut VisualTestContext) =
+            cx.add_window_view(HostDiscoveryDialog::new);
+        dialog.update(cx, |d, cx| {
+            let g = d.refresh_gen;
+            d.apply_snapshot(
+                g,
+                DiscoverySnapshot {
+                    statuses: vec![],
+                    hosts: vec![],
+                    cut: vec![],
+                    aws: None,
+                },
+                cx,
+            );
+            assert!(d.age_tick.is_some(), "a shown listing redraws its age line");
+            let first = d.age_tick.is_some();
+            let g = d.refresh_gen;
+            d.apply_snapshot(
+                g,
+                DiscoverySnapshot {
+                    statuses: vec![],
+                    hosts: vec![],
+                    cut: vec![],
+                    aws: None,
+                },
+                cx,
+            );
+            assert!(first && d.age_tick.is_some());
+        });
     }
 
     #[gpui::test]
