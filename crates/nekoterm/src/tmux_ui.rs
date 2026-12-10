@@ -9,10 +9,11 @@ use crate::session::{Connected, EventSource, Session, SessionEnd, SessionEvent};
 use crate::ui::display::{message_text, tab_title_text};
 use crate::ui::panes::{self, Axis, Layout, PaneId};
 use bytes::Bytes;
+use nekoterm_core::tmux_cc::codec::WINDOW_ORDER_SUBSCRIPTION;
 use nekoterm_core::tmux_cc::{
-    CommandId, MAX_INFLIGHT_COMMANDS, MAX_SEND_KEYS_CHUNK_BYTES, MAX_TMUX_PANES, TmuxClient,
-    TmuxError, TmuxEvent, TmuxLayout, TmuxLayoutNode, TmuxPaneId, TmuxPhase, TmuxSessionId,
-    TmuxSplitAxis, TmuxWindowId, parse_layout, unescape_octal,
+    CommandId, MAX_INFLIGHT_COMMANDS, MAX_SEND_KEYS_CHUNK_BYTES, MAX_TMUX_PANES, MAX_TMUX_WINDOWS,
+    TmuxClient, TmuxError, TmuxEvent, TmuxLayout, TmuxLayoutNode, TmuxPaneId, TmuxPhase,
+    TmuxSessionId, TmuxSplitAxis, TmuxWindowId, parse_layout, unescape_octal,
 };
 use nekoterm_store::settings::AppSettings;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -978,6 +979,9 @@ enum InflightKind {
     /// A `send-keys` chunk of typed/pasted input for this pane; an `%error` reply drops the pane's
     /// queued input and is reported once.
     Input(TmuxPaneId),
+    /// The `refresh-client -B` window-order subscription. tmux older than 3.2 answers `%error`:
+    /// harmless, the order then follows the window events only.
+    SubscribeOrder,
     /// The automatic `refresh-client -C :CxR` after a viewport change. Needs tmux 3.2+, so a
     /// failure is reported once per gateway rather than per resize.
     Resize,
@@ -1299,6 +1303,39 @@ impl TmuxController {
         };
     }
 
+    /// Whether a window-order report (`@id.index @id.index `) names a window whose tmux index
+    /// differs from the one this controller last had listed. Windows it has no index for are left
+    /// to the window events and the listings they ask for. A report that does not parse, or
+    /// names more windows than tmux is tracked for, is ignored.
+    fn window_order_changed(&self, value: &str) -> bool {
+        let mut seen = 0usize;
+        let mut changed = false;
+        for token in value.split_ascii_whitespace() {
+            seen += 1;
+            if seen > MAX_TMUX_WINDOWS {
+                return false;
+            }
+            let Some((window, index)) = token.split_once('.') else {
+                return false;
+            };
+            let (Some(window), Ok(index)) = (TmuxWindowId::parse(window), index.parse::<u32>())
+            else {
+                return false;
+            };
+            if self.closed_windows.contains(&window) {
+                continue;
+            }
+            if self
+                .window_indexes
+                .get(&window)
+                .is_some_and(|known| *known != index)
+            {
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// The window `tp` is in (as tmux last reported it), if any.
     fn window_of(&self, tp: TmuxPaneId) -> Option<TmuxWindowId> {
         self.window_panes
@@ -1424,6 +1461,11 @@ impl TmuxController {
                         self.inflight.insert(id, InflightKind::FlowControl);
                     }
                     self.request_listing();
+                    // tmux sends no notice for `swap-window`: have it report the window order.
+                    // After the listing, so the attach replies keep their order.
+                    if let Ok(id) = self.client.subscribe_window_order() {
+                        self.inflight.insert(id, InflightKind::SubscribeOrder);
+                    }
                     actions.push(TmuxUiAction::Entered);
                 }
                 TmuxEvent::SessionChanged { session, .. } => {
@@ -1531,7 +1573,9 @@ impl TmuxController {
                         && let Some(kind) = self.inflight.remove(&cmd_id)
                     {
                         match kind {
-                            InflightKind::FlowControl | InflightKind::Unused => {}
+                            InflightKind::FlowControl
+                            | InflightKind::Unused
+                            | InflightKind::SubscribeOrder => {}
                             InflightKind::Input(pane) => {
                                 if !ok {
                                     // Later chunks of this pane's input would be out of order
@@ -1717,6 +1761,19 @@ impl TmuxController {
                 | TmuxEvent::UnlinkedWindowClose(_)
                 | TmuxEvent::UnlinkedWindowRenamed { .. }
                 | TmuxEvent::SessionsChanged => {}
+                TmuxEvent::SubscriptionChanged {
+                    name,
+                    session,
+                    value,
+                } => {
+                    if name == WINDOW_ORDER_SUBSCRIPTION
+                        && session.is_some()
+                        && session == self.current_session
+                        && self.window_order_changed(&value)
+                    {
+                        self.request_listing();
+                    }
+                }
                 TmuxEvent::SessionRenamed { session, .. } => {
                     // The notification covers every session on the server; only ours is shown.
                     if self.session_id() == Some(session) {
@@ -2648,6 +2705,149 @@ mod tests {
         assert_eq!(ctl.active_window(), Some(TmuxWindowId(2)));
     }
 
+    /// The subscription tmux is asked for on attach (tmux sends no notice for `swap-window`).
+    const ORDER_SUBSCRIPTION: &str =
+        "refresh-client -B \"nekoterm-order::#{W:#{window_id}.#{window_index} }\"\n";
+
+    /// Answer every command still in flight with an empty `%end` reply.
+    fn answer_all(ctl: &mut TmuxController) -> Vec<TmuxUiAction> {
+        let mut out = Vec::new();
+        for n in 100..100 + ctl.client.pending_command_count() {
+            out.extend(
+                ctl.feed_wire_bytes(format!("%begin {n} {n} 1\n%end {n} {n} 1\n").as_bytes()),
+            );
+        }
+        out
+    }
+
+    /// `attached_with_one_window` plus window `@2` (index 1), listed and answered.
+    fn attached_with_two_windows() -> TmuxController {
+        let mut ctl = attached_with_one_window();
+        let (lay1, lay2) = (with_checksum("80x24,0,0,5"), with_checksum("80x24,0,0,6"));
+        let _ = ctl.feed_wire_bytes(b"%window-add @2\n");
+        let reply = format!("%begin 4 4 1\n@1 1 0 {lay1} a\n@2 0 1 {lay2} b\n%end 4 4 1\n");
+        let _ = ctl.feed_wire_bytes(reply.as_bytes());
+        let _ = answer_all(&mut ctl);
+        assert_eq!(ctl.client.pending_command_count(), 0);
+        ctl
+    }
+
+    fn summary_order(ctl: &TmuxController) -> Vec<(u64, Option<u32>)> {
+        ctl.gateway_summary()
+            .windows
+            .iter()
+            .map(|w| (w.window.as_u64(), w.index))
+            .collect()
+    }
+
+    #[test]
+    fn attach_subscribes_to_the_window_order() {
+        let mut ctl = TmuxController::new(None);
+        let wire = wire_of(&ctl.feed_wire_bytes(b"\x1bP1000p"));
+        assert!(wire.contains(ORDER_SUBSCRIPTION), "{wire:?}");
+        // A second attach on the same controller subscribes again (a new tmux client).
+        let _ = ctl.feed_wire_bytes(b"%exit\n");
+        let wire = wire_of(&ctl.feed_wire_bytes(b"\x1bP1000p"));
+        assert!(wire.contains(ORDER_SUBSCRIPTION), "{wire:?}");
+    }
+
+    #[test]
+    fn an_error_reply_to_the_subscription_leaves_later_replies_matched() {
+        // tmux older than 3.2 has no `refresh-client -B`: it answers `%error`.
+        let mut ctl = TmuxController::new(None);
+        let _ = ctl.feed_wire_bytes(b"\x1bP1000p");
+        let lay = with_checksum("80x24,0,0,5");
+        // Replies in the order the commands were sent: attach block, flow control, then every
+        // command after it; the subscription fails and the listing still lands on its own reply.
+        let wire = ctl.client.pending_command_count();
+        assert!(wire >= 3, "flow control, listing and subscription: {wire}");
+        let mut replies = String::from("%begin 1 1 0\n%end 1 1 0\n%begin 2 2 1\n%end 2 2 1\n");
+        replies.push_str(&format!("%begin 3 3 1\n@1 1 0 {lay} a\n%end 3 3 1\n"));
+        replies.push_str("%begin 4 4 1\nunknown flag -B\n%error 4 4 1\n");
+        let actions = ctl.feed_wire_bytes(replies.as_bytes());
+        assert_eq!(
+            ctl.all_virtual_tab_ids().len(),
+            1,
+            "the listing reply applied"
+        );
+        assert!(
+            !actions.iter().any(|a| matches!(
+                a,
+                TmuxUiAction::CommandFailed { .. } | TmuxUiAction::Aborted { .. }
+            )),
+            "a refused subscription is harmless"
+        );
+        let _ = answer_all(&mut ctl);
+        assert_eq!(ctl.client.pending_command_count(), 0);
+    }
+
+    #[test]
+    fn a_new_window_order_from_tmux_is_listed_and_reorders_the_summary() {
+        let mut ctl = attached_with_two_windows();
+        assert_eq!(summary_order(&ctl), vec![(1, Some(0)), (2, Some(1))]);
+        // `swap-window` sends no notice; the subscription reports the new order.
+        let actions =
+            ctl.feed_wire_bytes(b"%subscription-changed nekoterm-order $0 - - - : @2.0 @1.1 \n");
+        assert!(wire_of(&actions).contains("list-windows -F"));
+        let (lay1, lay2) = (with_checksum("80x24,0,0,5"), with_checksum("80x24,0,0,6"));
+        let reply = format!("%begin 5 5 1\n@2 0 0 {lay2} b\n@1 1 1 {lay1} a\n%end 5 5 1\n");
+        let actions = ctl.feed_wire_bytes(reply.as_bytes());
+        assert_eq!(summary_order(&ctl), vec![(2, Some(0)), (1, Some(1))]);
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, TmuxUiAction::ActiveWindowChanged)),
+            "the tab row repaints"
+        );
+        assert_eq!(ctl.all_virtual_tab_ids().len(), 2, "no tab is duplicated");
+    }
+
+    #[test]
+    fn an_unchanged_or_unrelated_subscription_notice_asks_for_nothing() {
+        let mut ctl = attached_with_two_windows();
+        for line in [
+            // The order the controller already has (the first notice after subscribing).
+            "%subscription-changed nekoterm-order $0 - - - : @1.0 @2.1 \n",
+            // Another name, another session, a window-scoped notice: not ours.
+            "%subscription-changed other $0 - - - : @2.0 @1.1 \n",
+            "%subscription-changed nekoterm-order $7 - - - : @2.0 @1.1 \n",
+            // Garbage and oversized values never panic and never list.
+            "%subscription-changed\n",
+            "%subscription-changed nekoterm-order\n",
+            "%subscription-changed nekoterm-order $0 - - - :\n",
+            "%subscription-changed nekoterm-order $0 - - - : @x.y @1 .2 @3.-1 zz\n",
+            "%subscription-changed nekoterm-order $0 - - - : @9.4 \n",
+        ] {
+            let actions = ctl.feed_wire_bytes(line.as_bytes());
+            assert!(!wire_of(&actions).contains("list-windows"), "{line:?}");
+            assert!(
+                !actions
+                    .iter()
+                    .any(|a| matches!(a, TmuxUiAction::Aborted { .. })),
+                "{line:?}"
+            );
+        }
+        let long = format!(
+            "%subscription-changed nekoterm-order $0 - - - : {}\n",
+            "@1.0 ".repeat(20_000)
+        );
+        let actions = ctl.feed_wire_bytes(long.as_bytes());
+        assert!(!wire_of(&actions).contains("list-windows"));
+        assert_eq!(summary_order(&ctl), vec![(1, Some(0)), (2, Some(1))]);
+    }
+
+    #[test]
+    fn a_burst_of_order_notices_shares_one_listing() {
+        let mut ctl = attached_with_two_windows();
+        let first =
+            ctl.feed_wire_bytes(b"%subscription-changed nekoterm-order $0 - - - : @2.0 @1.1 \n");
+        assert_eq!(wire_of(&first).matches("list-windows").count(), 1);
+        // Its reply has not come: a further change waits for it (one more listing follows).
+        let again =
+            ctl.feed_wire_bytes(b"%subscription-changed nekoterm-order $0 - - - : @1.0 @2.1 \n");
+        assert_eq!(wire_of(&again).matches("list-windows").count(), 0);
+    }
+
     #[test]
     fn settings_mode_defaults_to_ask_and_round_trips() {
         let mut s = AppSettings::default();
@@ -2898,7 +3098,7 @@ mod tests {
         // then list-windows reply (flags=1).
         let lay5 = with_checksum("80x24,0,0,5");
         let response = format!(
-            "%begin 1 1 0\n%end 1 1 0\n%begin 2 2 1\n%end 2 2 1\n%begin 3 3 1\n@1 1 0 {lay5} main shell\n%end 3 3 1\n"
+            "%begin 1 1 0\n%end 1 1 0\n%begin 2 2 1\n%end 2 2 1\n%begin 3 3 1\n@1 1 0 {lay5} main shell\n%end 3 3 1\n%begin 9 9 1\n%end 9 9 1\n"
         );
         let actions = ctl.feed_wire_bytes(response.as_bytes());
         let mut pane5 = None;
@@ -3062,7 +3262,7 @@ mod tests {
         // superseded by capture-pane rather than duplicated ahead of scrollback.
         let lay5 = with_checksum("80x24,0,0,5");
         let list_reply = format!(
-            "%output %5 stale-pre\n%begin 1 1 0\n%end 1 1 0\n%begin 2 2 1\n%end 2 2 1\n%begin 3 3 1\n@1 1 0 {lay5} work\n%end 3 3 1\n"
+            "%output %5 stale-pre\n%begin 1 1 0\n%end 1 1 0\n%begin 2 2 1\n%end 2 2 1\n%begin 3 3 1\n@1 1 0 {lay5} work\n%end 3 3 1\n%begin 9 9 1\n%end 9 9 1\n"
         );
         let actions = ctl.feed_wire_bytes(list_reply.as_bytes());
         let mut pane5 = actions
@@ -3134,7 +3334,7 @@ mod tests {
         let _ = ctl.feed_wire_bytes(b"\x1bP1000p");
         let lay5 = with_checksum("80x24,0,0,5");
         let list_reply = format!(
-            "%output %5 pre-buf\n%begin 1 1 0\n%end 1 1 0\n%begin 2 2 1\n%end 2 2 1\n%begin 3 3 1\n@1 1 0 {lay5} work\n%end 3 3 1\n"
+            "%output %5 pre-buf\n%begin 1 1 0\n%end 1 1 0\n%begin 2 2 1\n%end 2 2 1\n%begin 3 3 1\n@1 1 0 {lay5} work\n%end 3 3 1\n%begin 9 9 1\n%end 9 9 1\n"
         );
         let actions = ctl.feed_wire_bytes(list_reply.as_bytes());
         let mut pane5 = actions
