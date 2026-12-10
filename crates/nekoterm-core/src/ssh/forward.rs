@@ -31,6 +31,15 @@ pub const MAX_FORWARD_CONNECTIONS: usize = 256;
 pub const MAX_SERVER_OPENED_CHANNELS: usize = 64;
 /// A SOCKS5 client must finish its handshake in this long.
 const SOCKS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the server may take to answer a direct-tcpip channel open, and how long connecting
+/// to the destination of a remote forward may take. Without a limit an unanswered open (or a
+/// destination that drops packets) holds one of the forward's connection slots until the
+/// connection dies, which is never when keepalives are off. Short under test.
+const CHANNEL_OPEN_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(1500)
+} else {
+    Duration::from_secs(30)
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForwardState {
@@ -438,13 +447,24 @@ impl ForwardRegistry {
         self.spawn_conn(async move {
             let _slot = slot;
             let _g = CountGuard::new(&stats);
-            match TcpStream::connect((dest_host.as_str(), dest_port)).await {
-                Ok(tcp) => {
+            let connected = tokio::time::timeout(
+                CHANNEL_OPEN_TIMEOUT,
+                TcpStream::connect((dest_host.as_str(), dest_port)),
+            )
+            .await;
+            match connected {
+                Ok(Ok(tcp)) => {
                     let _ = tcp.set_nodelay(true);
                     pump(tcp, channel, &stats).await;
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     stats.fail(format!("cannot connect to {dest_host}:{dest_port}: {e}"));
+                    let _ = channel.close().await;
+                }
+                Err(_) => {
+                    stats.fail(format!(
+                        "no answer from {dest_host}:{dest_port} within {CHANNEL_OPEN_TIMEOUT:?}"
+                    ));
                     let _ = channel.close().await;
                 }
             }
@@ -848,16 +868,27 @@ async fn accept_loop(
                     }
                 },
             };
-            let opened = handle
-                .channel_open_direct_tcpip(
+            let opened = tokio::time::timeout(
+                CHANNEL_OPEN_TIMEOUT,
+                handle.channel_open_direct_tcpip(
                     host.clone(),
                     u32::from(port),
                     peer.ip().to_string(),
                     u32::from(peer.port()),
-                )
-                .await;
+                ),
+            )
+            .await;
             match opened {
-                Ok(ch) => {
+                Err(_) => {
+                    stats.fail(format!(
+                        "no answer from the server to the open for {host}:{port} within {CHANNEL_OPEN_TIMEOUT:?}"
+                    ));
+                    if socks {
+                        // 4 = host unreachable
+                        let _ = tcp.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                    }
+                }
+                Ok(Ok(ch)) => {
                     if socks
                         && tcp
                             .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
@@ -868,7 +899,7 @@ async fn accept_loop(
                     }
                     pump(tcp, ch, &stats).await;
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     stats.fail(format!("server refused {host}:{port}: {e}"));
                     if socks {
                         // 5 = connection refused

@@ -635,7 +635,10 @@ impl SshConnection {
         }
     }
 
-    /// Send an SSH keepalive now; an error means the connection is dead.
+    /// Send an SSH keepalive now (a global request that asks for no reply). An error means the
+    /// request could not be queued because the connection is already gone. `Ok` proves nothing
+    /// about the peer: a silent or half-dead peer still gives `Ok`. Dead peers are found by the
+    /// keepalive settings of [`ConnectOptions`] (which count unanswered keepalives), not by this call.
     pub async fn ping(&self) -> Result<(), SshError> {
         self.handle
             .send_keepalive(false)

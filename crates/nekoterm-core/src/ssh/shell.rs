@@ -175,19 +175,38 @@ impl Drop for ShellSession {
 /// Wait for the answer to a request: `Ok(true)` success, `Ok(false)` the server refused it, an
 /// error when the channel went away first.
 pub(crate) async fn request_reply(ch: &mut Channel<Msg>, what: &str) -> Result<bool, SshError> {
-    loop {
-        match ch.wait().await {
-            Some(ChannelMsg::Success) => return Ok(true),
-            Some(ChannelMsg::Failure) => return Ok(false),
-            Some(ChannelMsg::Close) | None => {
-                return Err(SshError::Channel(format!(
-                    "channel closed during {what} request"
-                )));
+    let wait = async {
+        loop {
+            match ch.wait().await {
+                Some(ChannelMsg::Success) => return Ok(true),
+                Some(ChannelMsg::Failure) => return Ok(false),
+                Some(ChannelMsg::Close) | None => {
+                    return Err(SshError::Channel(format!(
+                        "channel closed during {what} request"
+                    )));
+                }
+                Some(_) => {}
             }
-            Some(_) => {}
         }
-    }
+    };
+    // A server that never answers must not hold the caller (and its channel) until a keepalive
+    // kills the whole connection, which never happens with keepalives off.
+    tokio::time::timeout(REQUEST_REPLY_TIMEOUT, wait)
+        .await
+        .unwrap_or_else(|_| {
+            Err(SshError::Channel(format!(
+                "no answer to the {what} request within {REQUEST_REPLY_TIMEOUT:?}"
+            )))
+        })
 }
+
+/// How long the server may take to answer a channel request (pty, shell, exec, x11, agent
+/// forwarding). Short under test so the timeout path can run.
+pub(crate) const REQUEST_REPLY_TIMEOUT: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(1500)
+} else {
+    std::time::Duration::from_secs(30)
+};
 
 pub(crate) async fn expect_reply(ch: &mut Channel<Msg>, what: &str) -> Result<(), SshError> {
     if request_reply(ch, what).await? {
