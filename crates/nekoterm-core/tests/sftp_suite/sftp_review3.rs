@@ -3,40 +3,13 @@
 //! item it guards; the doc comment says what it did before the fix.
 
 use super::common;
+use super::support::*;
 use common::scripted_sftp::*;
 use nekoterm_core::ssh::sftp::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-fn opts() -> TransferOptions {
-    TransferOptions {
-        name_rules: LocalNameRules::UNIX,
-        progress_interval: Duration::from_millis(10),
-        ..TransferOptions::default()
-    }
-}
-fn pat(n: usize, seed: u8) -> Vec<u8> {
-    (0..n)
-        .map(|i| {
-            (i as u8)
-                .wrapping_mul(31)
-                .wrapping_add(seed)
-                .wrapping_add((i >> 8) as u8)
-        })
-        .collect()
-}
-fn ls(d: &std::path::Path) -> Vec<String> {
-    let mut v: Vec<String> = std::fs::read_dir(d)
-        .map(|r| {
-            r.filter_map(|e| e.ok())
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default();
-    v.sort();
-    v
-}
 /// A server that refuses to create hidden temporary names (a web root the user cannot create in).
 fn deny_hidden(r: &Req) -> Hook {
     if r.ty == OPEN && r.path.as_deref().is_some_and(|p| p.ends_with(".nekopart")) {
@@ -44,13 +17,6 @@ fn deny_hidden(r: &Req) -> Hook {
     }
     Hook::Pass
 }
-fn hooks(temps: &TempFiles) -> TransferHooks {
-    TransferHooks {
-        temps: temps.clone(),
-        ..TransferHooks::default()
-    }
-}
-
 // ---- F1: the in-place fallback ------------------------------------------------------------------
 
 /// F1. Default options, the server refuses the temporary name, the destination exists. Before: the
@@ -60,15 +26,7 @@ fn hooks(temps: &TempFiles) -> TransferHooks {
 async fn f1_fallback_over_an_existing_file_fails_instead_of_truncating_it() {
     let mem = Mem::new();
     mem.file("/up/x", b"USER ORIGINAL".to_vec(), 0o644, 5);
-    let (c, _h) = serve(
-        &mem,
-        ServerCfg {
-            posix_rename: true,
-            ..ServerCfg::default()
-        },
-        deny_hidden,
-    )
-    .await;
+    let (c, _h) = serve(&mem, posix(), deny_hidden).await;
     let d = tempfile::tempdir().unwrap();
     let src = d.path().join("x");
     std::fs::write(&src, pat(2_000_000, 1)).unwrap();
@@ -104,29 +62,20 @@ async fn f1_fallback_then_connection_loss_leaves_the_original() {
     mem.file("/up/x", b"USER ORIGINAL".to_vec(), 0o644, 5);
     let n = Arc::new(AtomicUsize::new(0));
     let n2 = n.clone();
-    let (c, _h) = serve(
-        &mem,
-        ServerCfg {
-            posix_rename: true,
-            ..ServerCfg::default()
-        },
-        move |r: &Req| {
-            if r.ty == WRITE && n2.fetch_add(1, Ordering::SeqCst) == 5 {
-                return Hook::Kill;
-            }
-            deny_hidden(r)
-        },
-    )
+    let (c, _h) = serve(&mem, posix(), move |r: &Req| {
+        if r.ty == WRITE && n2.fetch_add(1, Ordering::SeqCst) == 5 {
+            return Hook::Kill;
+        }
+        deny_hidden(r)
+    })
     .await;
     let d = tempfile::tempdir().unwrap();
     let src = d.path().join("x");
     std::fs::write(&src, pat(4_000_000, 1)).unwrap();
-    let r = run_transfer(
+    let r = xfer(
         &Place::Local(src),
         &Place::Remote(c, "/up/x".into()),
         opts(),
-        ControlToken::new(),
-        |_| {},
     )
     .await;
     assert!(r.is_err());
@@ -139,15 +88,7 @@ async fn f1_fallback_then_connection_loss_leaves_the_original() {
 async fn f1_a_new_name_fails_too_and_nothing_is_created() {
     let mem = Mem::new();
     mem.dir("/up");
-    let (c, _h) = serve(
-        &mem,
-        ServerCfg {
-            posix_rename: true,
-            ..ServerCfg::default()
-        },
-        deny_hidden,
-    )
-    .await;
+    let (c, _h) = serve(&mem, posix(), deny_hidden).await;
     let d = tempfile::tempdir().unwrap();
     let src = d.path().join("x");
     std::fs::write(&src, pat(300_000, 3)).unwrap();
@@ -190,14 +131,7 @@ async fn a_local_directory_that_refuses_a_temporary_fails_the_file_and_leaves_th
         std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755)).unwrap();
         return;
     }
-    let r = run_transfer(
-        &Place::Local(src),
-        &Place::Local(dst.join("x")),
-        opts(),
-        ControlToken::new(),
-        |_| {},
-    )
-    .await;
+    let r = xfer(&Place::Local(src), &Place::Local(dst.join("x")), opts()).await;
     std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(
         matches!(r, Err(SftpError::AtomicUnavailable { .. })),
@@ -490,15 +424,7 @@ async fn f3_a_skip_answer_is_about_the_file_that_was_kept() {
 async fn f4_a_different_remote_file_of_the_same_size_is_not_finished() {
     let mem = Mem::new();
     mem.dir("/up");
-    let (c, _h) = serve(
-        &mem,
-        ServerCfg {
-            posix_rename: true,
-            ..ServerCfg::default()
-        },
-        pass_all,
-    )
-    .await;
+    let (c, _h) = serve(&mem, posix(), pass_all).await;
     let d = tempfile::tempdir().unwrap();
     let src = d.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
@@ -634,12 +560,10 @@ async fn a_server_without_posix_rename_refuses_to_replace_and_touches_nothing() 
     std::fs::write(src.join("x"), pat(300_000, 1)).unwrap();
     std::fs::write(src.join("y"), pat(1000, 2)).unwrap();
     // A single file.
-    let r = run_transfer(
+    let r = xfer(
         &Place::Local(src.join("x")),
         &Place::Remote(c.clone(), "/up/x".into()),
         opts(),
-        ControlToken::new(),
-        |_| {},
     )
     .await;
     assert!(
@@ -654,12 +578,10 @@ async fn a_server_without_posix_rename_refuses_to_replace_and_touches_nothing() 
         mem.all()
     );
     // A tree: the file that exists fails, the new one is copied.
-    let r = run_transfer(
+    let r = xfer(
         &Place::Local(src.clone()),
         &Place::Remote(c.clone(), "/up".into()),
         opts(),
-        ControlToken::new(),
-        |_| {},
     )
     .await
     .unwrap();
@@ -682,12 +604,10 @@ async fn a_server_without_posix_rename_refuses_to_replace_and_touches_nothing() 
             conflict: policy,
             ..opts()
         };
-        let r = run_transfer(
+        let r = xfer(
             &Place::Local(src.join("x")),
             &Place::Remote(c.clone(), "/up/x".into()),
             o,
-            ControlToken::new(),
-            |_| {},
         )
         .await
         .unwrap();
@@ -724,24 +644,14 @@ async fn a_source_file_named_like_a_generated_copy_name_is_not_refused() {
         pass_all,
     )
     .await;
-    let (b, _hb) = serve(
-        &mem,
-        ServerCfg {
-            posix_rename: true,
-            ..ServerCfg::default()
-        },
-        pass_all,
-    )
-    .await;
+    let (b, _hb) = serve(&mem, posix(), pass_all).await;
     let mut o = opts();
     o.conflict = ConflictPolicy::Rename;
     o.tree_concurrency = 1;
-    let r = run_transfer(
+    let r = xfer(
         &Place::Remote(a, "/src".into()),
         &Place::Remote(b, "/dst".into()),
         o,
-        ControlToken::new(),
-        |_| {},
     )
     .await
     .unwrap();

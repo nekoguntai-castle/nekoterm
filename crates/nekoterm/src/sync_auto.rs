@@ -587,6 +587,24 @@ mod tests {
 
     const WEAK: KdfParams = KdfParams::weak_for_tests();
 
+    /// `prepare_sync` without secrets; panics on error.
+    fn prep(
+        store: &Store,
+        file: &std::path::Path,
+        dir: &std::path::Path,
+        pass: &str,
+    ) -> nekoterm_store::sync::SyncPlan {
+        let opts = SyncOptions {
+            sync_path: file,
+            state_dir: dir,
+            passphrase: pass,
+            include_secrets: false,
+            secret_store: None,
+            kdf: WEAK,
+        };
+        prepare_sync(store, &opts).unwrap()
+    }
+
     #[test]
     fn should_auto_sync_checks_every_precondition() {
         assert!(should_auto_sync(true, true, false, false, true, false, 0));
@@ -784,18 +802,7 @@ mod tests {
             .unwrap();
 
         // Non-existent remote file refuses unattended creation when allow_create_new == false.
-        let p_missing = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let p_missing = prep(&store_a, &sync_file, &dir_a, "pw");
         assert_eq!(
             decide_auto_apply(&p_missing, false),
             AutoDecision::NeedsInitialSync
@@ -804,85 +811,30 @@ mod tests {
 
         // Initialize remote from A, pull onto B cleanly.
         apply_sync(&store_a, &p_missing, "pw", None, None).unwrap();
-        let p_b1 = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let p_b1 = prep(&store_b, &sync_file, &dir_b, "pw");
         assert_eq!(decide_auto_apply(&p_b1, false), AutoDecision::Apply);
         apply_sync(&store_b, &p_b1, "pw", None, None).unwrap();
 
         // Idle re-check -> UpToDate.
-        let p_b_idle = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let p_b_idle = prep(&store_b, &sync_file, &dir_b, "pw");
         assert_eq!(decide_auto_apply(&p_b_idle, false), AutoDecision::UpToDate);
 
         // Diverge same setting on A and B -> Conflict, never Apply!
         store_a.update_settings(|s| s.cursor_blink = true).unwrap();
-        let p_a2 = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let p_a2 = prep(&store_a, &sync_file, &dir_a, "pw");
         apply_sync(&store_a, &p_a2, "pw", None, None).unwrap();
         store_b.update_settings(|s| s.font_size = 18.0).unwrap();
         store_b.update_settings(|s| s.cursor_blink = false).unwrap();
         // Force a real conflict by toggling font_size differently on A too.
         store_a.update_settings(|s| s.font_size = 20.0).unwrap();
-        let p_a3 = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let p_a3 = prep(&store_a, &sync_file, &dir_a, "pw");
         let mut p_a3 = p_a3;
         for c in &mut p_a3.conflicts {
             c.resolution = ConflictChoice::KeepLocal;
         }
         apply_sync(&store_a, &p_a3, "pw", None, None).unwrap();
 
-        let p_b_conf = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let p_b_conf = prep(&store_b, &sync_file, &dir_b, "pw");
         assert!(matches!(
             decide_auto_apply(&p_b_conf, false),
             AutoDecision::Conflict { count, .. } if count >= 1
@@ -950,18 +902,7 @@ mod tests {
             .unwrap();
 
         // Push from remote_store.
-        let p_push = prepare_sync(
-            &remote_store,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_r,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let p_push = prep(&remote_store, &sync_file, &dir_r, "pw");
         apply_sync(&remote_store, &p_push, "pw", None, None).unwrap();
 
         // Simulate watch-folder 2-poll stabilization then auto-sync pull onto local_store.
@@ -971,18 +912,7 @@ mod tests {
         assert_eq!(guard.observe_remote_stamp(pair), RemoteChange::Settling);
         assert_eq!(guard.observe_remote_stamp(pair), RemoteChange::Ready);
 
-        let p_pull = prepare_sync(
-            &local_store,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_l,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let p_pull = prep(&local_store, &sync_file, &dir_l, "pw");
         assert_eq!(decide_auto_apply(&p_pull, false), AutoDecision::Apply);
         apply_sync(&local_store, &p_pull, "pw", None, None).unwrap();
 

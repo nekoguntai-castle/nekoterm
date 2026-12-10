@@ -3,6 +3,7 @@
 //! names the item it guards.
 
 use super::common;
+use super::support::*;
 use common::scripted_sftp::*;
 use nekoterm_core::ssh::sftp::*;
 use std::path::Path;
@@ -10,46 +11,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-fn opts() -> TransferOptions {
-    TransferOptions {
-        name_rules: LocalNameRules::UNIX,
-        progress_interval: Duration::from_millis(10),
-        ..TransferOptions::default()
-    }
-}
-fn pat(n: usize, seed: u8) -> Vec<u8> {
-    (0..n)
-        .map(|i| {
-            (i as u8)
-                .wrapping_mul(31)
-                .wrapping_add(seed)
-                .wrapping_add((i >> 8) as u8)
-        })
-        .collect()
-}
 fn spec(src: &Path, dst: &Path, o: TransferOptions) -> TransferSpec {
-    TransferSpec {
-        source: Location::Local(src.into()),
-        destination: Location::Local(dst.into()),
-        options: o,
-        priority: 0,
-    }
+    job(Location::Local(src.into()), Location::Local(dst.into()), o)
 }
 async fn next(ev: &QueueEvents) -> QueueEvent {
     tokio::time::timeout(Duration::from_secs(30), ev.recv())
         .await
         .expect("event")
-}
-fn ls(d: &Path) -> Vec<String> {
-    let mut v: Vec<String> = std::fs::read_dir(d)
-        .map(|r| {
-            r.filter_map(|e| e.ok())
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default();
-    v.sort();
-    v
 }
 fn partials(d: &Path) -> Vec<String> {
     ls(d)
@@ -229,12 +197,11 @@ async fn item2_a_retry_continues_its_own_temporary_file_instead_of_asking_or_ski
         o.conflict = policy;
         o.chunk_size = 32 * 1024;
         let id = q
-            .enqueue(TransferSpec {
-                source: Location::Remote(ep, "/f".into()),
-                destination: Location::Local(d.path().join("f")),
-                options: o,
-                priority: 0,
-            })
+            .enqueue(job(
+                Location::Remote(ep, "/f".into()),
+                Location::Local(d.path().join("f")),
+                o,
+            ))
             .unwrap();
         let mut asked = 0;
         let st = loop {
@@ -301,12 +268,11 @@ async fn item3_a_new_run_after_a_cancel_is_ordered_after_the_cleanup() {
             let mut o = opts();
             o.tree_concurrency = 8;
             o.rate_limit = rate;
-            TransferSpec {
-                source: Location::Local(src.clone()),
-                destination: Location::Remote(ep, "/up".into()),
-                options: o,
-                priority: 0,
-            }
+            job(
+                Location::Local(src.clone()),
+                Location::Remote(ep, "/up".into()),
+                o,
+            )
         };
         let id = q.enqueue(mk(Some(400_000))).unwrap();
         loop {
@@ -439,12 +405,11 @@ async fn item5_cancel_outside_the_pump_does_not_wait_for_the_server() {
     let q = TransferQueue::new(QueueConfig::default()).unwrap();
     let ep = q.add_endpoint(Arc::new(FixedClient(c)), 4);
     let id = q
-        .enqueue(TransferSpec {
-            source: Location::Local(a),
-            destination: Location::Remote(ep, "/up/a".into()),
-            options: opts(),
-            priority: 0,
-        })
+        .enqueue(job(
+            Location::Local(a),
+            Location::Remote(ep, "/up/a".into()),
+            opts(),
+        ))
         .unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
     let t = std::time::Instant::now();
@@ -488,12 +453,11 @@ async fn item5_cancel_while_the_destination_root_is_being_made_is_prompt() {
     let q = TransferQueue::new(QueueConfig::default()).unwrap();
     let ep = q.add_endpoint(Arc::new(FixedClient(c)), 4);
     let id = q
-        .enqueue(TransferSpec {
-            source: Location::Local(src),
-            destination: Location::Remote(ep, "/up/new/deeper".into()),
-            options: opts(),
-            priority: 0,
-        })
+        .enqueue(job(
+            Location::Local(src),
+            Location::Remote(ep, "/up/new/deeper".into()),
+            opts(),
+        ))
         .unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
     let t = std::time::Instant::now();
@@ -645,12 +609,10 @@ async fn item7_a_hard_link_at_the_temporary_name_is_not_written_through() {
     std::fs::create_dir(&dst).unwrap();
     let id = ident(b"x", b"/x", Some(data.len() as u64), Some(9), "stream");
     std::fs::hard_link(&victim, dst.join(format!(".x.{id}.nekopart"))).unwrap();
-    let r = run_transfer(
+    let r = xfer(
         &Place::Remote(c, "/x".into()),
         &Place::Local(dst.join("x")),
         opts(),
-        ControlToken::new(),
-        |_| {},
     )
     .await;
     assert!(r.is_ok(), "{r:?}");
@@ -694,12 +656,10 @@ async fn item8_small_but_steady_replies_are_not_a_protocol_error() {
         if let Some(ch) = chunk {
             o.chunk_size = ch;
         }
-        let r = run_transfer(
+        let r = xfer(
             &Place::Remote(c, "/f".into()),
             &Place::Local(tmp.path().join("f")),
             o,
-            ControlToken::new(),
-            |_| {},
         )
         .await;
         assert!(r.is_ok(), "limits={lim:?} reply={reply}: {r:?}");
@@ -724,12 +684,10 @@ async fn item8_a_one_byte_flood_is_still_refused() {
     let tmp = tempfile::tempdir().unwrap();
     let r = tokio::time::timeout(
         Duration::from_secs(30),
-        run_transfer(
+        xfer(
             &Place::Remote(c, "/f".into()),
             &Place::Local(tmp.path().join("f")),
             opts(),
-            ControlToken::new(),
-            |_| {},
         ),
     )
     .await
@@ -1203,14 +1161,7 @@ async fn max_total_bytes_refuses_a_transfer_over_the_cap() {
     }
     let mut o = opts();
     o.max_total_bytes = Some(250_000);
-    let r = run_transfer(
-        &Place::Local(src.clone()),
-        &Place::Local(dst),
-        o.clone(),
-        ControlToken::new(),
-        |_| {},
-    )
-    .await;
+    let r = xfer(&Place::Local(src.clone()), &Place::Local(dst), o.clone()).await;
     assert!(
         matches!(r, Err(SftpError::Limit(_)))
             || matches!(&r, Ok(TransferResult::Tree { report, .. }) if report.failures_total > 0),
@@ -1218,14 +1169,7 @@ async fn max_total_bytes_refuses_a_transfer_over_the_cap() {
     );
     let one = d.path().join("one");
     std::fs::write(&one, pat(300_000, 1)).unwrap();
-    let r = run_transfer(
-        &Place::Local(one),
-        &Place::Local(d.path().join("out")),
-        o,
-        ControlToken::new(),
-        |_| {},
-    )
-    .await;
+    let r = xfer(&Place::Local(one), &Place::Local(d.path().join("out")), o).await;
     assert!(matches!(r, Err(SftpError::Limit(_))), "{r:?}");
     assert!(!d.path().join("out").exists());
 }
