@@ -3,45 +3,13 @@
 //! went wrong before.
 
 use super::common;
+use super::support::*;
 use common::scripted_sftp::*;
 use futures_util::future::BoxFuture;
 use nekoterm_core::ssh::sftp::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-
-fn opts() -> TransferOptions {
-    TransferOptions {
-        name_rules: LocalNameRules::UNIX,
-        progress_interval: Duration::from_millis(10),
-        ..TransferOptions::default()
-    }
-}
-
-fn pat(n: usize, seed: u8) -> Vec<u8> {
-    (0..n)
-        .map(|i| {
-            (i as u8)
-                .wrapping_mul(31)
-                .wrapping_add(seed)
-                .wrapping_add((i >> 8) as u8)
-        })
-        .collect()
-}
-
-fn hooks(temps: &TempFiles) -> TransferHooks {
-    TransferHooks {
-        temps: temps.clone(),
-        ..TransferHooks::default()
-    }
-}
-
-fn posix() -> ServerCfg {
-    ServerCfg {
-        posix_rename: true,
-        ..ServerCfg::default()
-    }
-}
 
 /// Our hidden temporary files in a directory of the scripted server (probe files excluded).
 fn temps_in(mem: &Mem, dir: &str) -> Vec<String> {
@@ -274,12 +242,10 @@ async fn f5_the_probe_finds_out_what_rename_does_and_cleans_up() {
         let d = tempfile::tempdir().unwrap();
         let src = d.path().join("x");
         std::fs::write(&src, pat(50_000, 1)).unwrap();
-        run_transfer(
+        xfer(
             &Place::Local(src),
             &Place::Remote(c.clone(), "/up/x".into()),
             opts(),
-            ControlToken::new(),
-            |_| {},
         )
         .await
         .unwrap();
@@ -322,15 +288,13 @@ async fn f5_a_server_whose_rename_replaces_never_replaces_a_file_nobody_decided_
             },
         )
         .await;
-        let r = run_transfer(
+        let r = xfer(
             &Place::Local(src.clone()),
             &Place::Remote(c, "/up/x".into()),
             TransferOptions {
                 conflict: ConflictPolicy::Skip,
                 ..opts()
             },
-            ControlToken::new(),
-            |_| {},
         )
         .await;
         if hardlink {
@@ -429,12 +393,10 @@ async fn f6_a_source_that_changes_during_the_read_is_never_published_mixed() {
                     })
                     .await;
                     let dst = d.path().join("out");
-                    result = run_transfer(
+                    result = xfer(
                         &Place::Remote(c, "/src/x".into()),
                         &Place::Local(dst.clone()),
                         opts(),
-                        ControlToken::new(),
-                        |_| {},
                     )
                     .await;
                     got = std::fs::read(&dst).unwrap_or_default();
@@ -458,12 +420,10 @@ async fn f6_a_source_that_changes_during_the_read_is_never_published_mixed() {
                         Hook::Pass
                     })
                     .await;
-                    result = run_transfer(
+                    result = xfer(
                         &Place::Local(src),
                         &Place::Remote(c, "/up/out".into()),
                         opts(),
-                        ControlToken::new(),
-                        |_| {},
                     )
                     .await;
                     got = mem.read("/up/out").unwrap_or_default();
@@ -590,12 +550,10 @@ async fn a_case_folding_remote_directory_makes_a_and_a_a_reported_collision() {
         std::fs::create_dir(&root).unwrap();
         std::fs::write(root.join("A"), b"UPPER").unwrap();
         std::fs::write(root.join("a"), b"lower").unwrap();
-        let r = run_transfer(
+        let r = xfer(
             &Place::Local(root),
             &Place::Remote(c, "/up/t".into()),
             opts(),
-            ControlToken::new(),
-            |_| {},
         )
         .await;
         let names = mem.list("/up/t");
@@ -704,12 +662,10 @@ async fn f6_a_source_changed_between_the_listing_and_the_open_is_planned_again()
     .await;
     let d = tempfile::tempdir().unwrap();
     let dst = d.path().join("out");
-    let r = run_transfer(
+    let r = xfer(
         &Place::Remote(c, "/src/x".into()),
         &Place::Local(dst.clone()),
         opts(),
-        ControlToken::new(),
-        |_| {},
     )
     .await;
     assert!(r.is_ok(), "{r:?}");

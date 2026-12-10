@@ -3,6 +3,7 @@
 //! the finding it guards.
 
 use super::common;
+use super::support::*;
 use common::scripted_sftp::*;
 use futures_util::future::BoxFuture;
 use nekoterm_core::ssh::sftp::*;
@@ -14,14 +15,6 @@ use std::time::Duration;
 
 // ---- helpers -----------------------------------------------------------------------------------
 
-fn opts() -> TransferOptions {
-    TransferOptions {
-        name_rules: LocalNameRules::UNIX,
-        progress_interval: Duration::from_millis(10),
-        ..TransferOptions::default()
-    }
-}
-
 fn remote(c: &SftpClient, p: &str) -> Place {
     Place::Remote(c.clone(), p.into())
 }
@@ -31,12 +24,9 @@ fn local(p: &Path) -> Place {
 }
 
 async fn run(src: &Place, dst: &Place, o: TransferOptions) -> Result<TransferResult, SftpError> {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        run_transfer(src, dst, o, ControlToken::new(), |_| {}),
-    )
-    .await
-    .expect("transfer hung")
+    tokio::time::timeout(Duration::from_secs(60), xfer(src, dst, o))
+        .await
+        .expect("transfer hung")
 }
 
 fn partials(dir: &Path) -> Vec<PathBuf> {
@@ -46,17 +36,6 @@ fn partials(dir: &Path) -> Vec<PathBuf> {
     rd.filter_map(|e| e.ok())
         .filter(|e| is_partial_name(e.file_name().to_string_lossy().as_bytes()))
         .map(|e| e.path())
-        .collect()
-}
-
-fn pat(n: usize, seed: u8) -> Vec<u8> {
-    (0..n)
-        .map(|i| {
-            (i as u8)
-                .wrapping_mul(31)
-                .wrapping_add(seed)
-                .wrapping_add((i >> 8) as u8)
-        })
         .collect()
 }
 
@@ -91,12 +70,11 @@ async fn wait_state(
 }
 
 fn spec_local(src: &Path, dst: &Path) -> TransferSpec {
-    TransferSpec {
-        source: Location::Local(src.into()),
-        destination: Location::Local(dst.into()),
-        options: opts(),
-        priority: 0,
-    }
+    job(
+        Location::Local(src.into()),
+        Location::Local(dst.into()),
+        opts(),
+    )
 }
 
 // ---- finding 2: x and x.nekopart -------------------------------------------------------------------
@@ -385,13 +363,7 @@ async fn finding6_a_tree_walk_ends_when_every_listed_name_is_invalid() {
     let t0 = std::time::Instant::now();
     let r = tokio::time::timeout(
         Duration::from_secs(20),
-        run_transfer(
-            &remote(&c, "/src"),
-            &local(&tmp.path().join("d")),
-            opts(),
-            ControlToken::new(),
-            |_| {},
-        ),
+        xfer(&remote(&c, "/src"), &local(&tmp.path().join("d")), opts()),
     )
     .await;
     assert!(
@@ -444,13 +416,7 @@ async fn finding3_fail_fast_in_a_tree_of_several_hundred_files_ends() {
     o.fail_fast = true;
     let r = tokio::time::timeout(
         Duration::from_secs(20),
-        run_transfer(
-            &remote(&c, "/src"),
-            &local(&tmp.path().join("d")),
-            o,
-            ControlToken::new(),
-            |_| {},
-        ),
+        xfer(&remote(&c, "/src"), &local(&tmp.path().join("d")), o),
     )
     .await;
     let r = r.expect("fail_fast tree hung");
@@ -480,13 +446,7 @@ async fn finding3_losing_the_connection_in_a_big_tree_ends_with_a_transient_erro
     let tmp = tempfile::tempdir().unwrap();
     let r = tokio::time::timeout(
         Duration::from_secs(20),
-        run_transfer(
-            &remote(&c, "/src"),
-            &local(&tmp.path().join("d")),
-            opts(),
-            ControlToken::new(),
-            |_| {},
-        ),
+        xfer(&remote(&c, "/src"), &local(&tmp.path().join("d")), opts()),
     )
     .await;
     let r = r.expect("a tree hung after the connection was lost");
@@ -646,12 +606,11 @@ async fn finding4_and_attempt_budget_pause_cycles_do_not_consume_retries_and_nev
     let mut o = opts();
     o.tree_concurrency = 2;
     let id = q
-        .enqueue(TransferSpec {
-            source: Location::Remote(ep, "/src".into()),
-            destination: Location::Local(dst.clone()),
-            options: o,
-            priority: 0,
-        })
+        .enqueue(job(
+            Location::Remote(ep, "/src".into()),
+            Location::Local(dst.clone()),
+            o,
+        ))
         .unwrap();
     // Collect events on the side.
     let collector = tokio::spawn(async move {
@@ -776,12 +735,11 @@ async fn finding8_cancel_of_a_paused_transfer_is_immediate_with_a_hanging_provid
     let mut o = opts();
     o.rate_limit = Some(500_000);
     let id = q
-        .enqueue(TransferSpec {
-            source: Location::Remote(ep, "/f".into()),
-            destination: Location::Local(tmp.path().join("out")),
-            options: o,
-            priority: 0,
-        })
+        .enqueue(job(
+            Location::Remote(ep, "/f".into()),
+            Location::Local(tmp.path().join("out")),
+            o,
+        ))
         .unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(q.pause(id));
@@ -834,12 +792,11 @@ async fn implicit_state_pause_and_cancel_work_while_the_provider_is_hanging() {
     let ev = q.events();
     let tmp = tempfile::tempdir().unwrap();
     let id = q
-        .enqueue(TransferSpec {
-            source: Location::Remote(ep, "/f".into()),
-            destination: Location::Local(tmp.path().join("out")),
-            options: opts(),
-            priority: 0,
-        })
+        .enqueue(job(
+            Location::Remote(ep, "/f".into()),
+            Location::Local(tmp.path().join("out")),
+            opts(),
+        ))
         .unwrap();
     wait_state(&ev, id, |s| *s == TransferState::Running, 5).await;
     assert!(q.pause(id));
@@ -914,12 +871,11 @@ async fn finding9_an_overwrite_retry_never_skips_a_different_file_of_the_same_si
     let mut o = opts();
     o.conflict = ConflictPolicy::Overwrite;
     let id = q
-        .enqueue(TransferSpec {
-            source: Location::Remote(ep, "/f".into()),
-            destination: Location::Local(out.clone()),
-            options: o,
-            priority: 0,
-        })
+        .enqueue(job(
+            Location::Remote(ep, "/f".into()),
+            Location::Local(out.clone()),
+            o,
+        ))
         .unwrap();
     let end = tokio::time::timeout(Duration::from_secs(30), q.wait(id))
         .await
@@ -1161,13 +1117,7 @@ async fn finding13_a_request_the_server_ignores_fails_the_transfer_not_hangs_it(
     let tmp = tempfile::tempdir().unwrap();
     let r = tokio::time::timeout(
         Duration::from_secs(20),
-        run_transfer(
-            &remote(&c, "/f"),
-            &local(&tmp.path().join("o")),
-            opts(),
-            ControlToken::new(),
-            |_| {},
-        ),
+        xfer(&remote(&c, "/f"), &local(&tmp.path().join("o")), opts()),
     )
     .await;
     let r = r.expect("hung on a request the server never answers");
@@ -1227,15 +1177,7 @@ async fn finding15_a_copy_onto_itself_is_refused_and_the_source_survives() {
     let mem = Mem::new();
     mem.file("/d/f", pat(50_000, 2), 0o644, 5);
     mem.symlink("/d/link", "f");
-    let (c, _h) = serve(
-        &mem,
-        ServerCfg {
-            posix_rename: true,
-            ..ServerCfg::default()
-        },
-        pass_all,
-    )
-    .await;
+    let (c, _h) = serve(&mem, posix(), pass_all).await;
     let o = opts();
     for dst in ["/d/f", "/d//f", "/d/./f", "/d/link", "/d/sub/../f"] {
         let e = run(&remote(&c, "/d/f"), &remote(&c, dst), o.clone())
@@ -1385,12 +1327,11 @@ async fn implicit_state_a_panicking_resolver_or_provider_fails_the_transfer_and_
     // The single slot is free again.
     let ep = q.add_endpoint(Arc::new(PanickyProvider), 1);
     let id2 = q
-        .enqueue(TransferSpec {
-            source: Location::Remote(ep, "/f".into()),
-            destination: Location::Local(tmp.path().join("o2")),
-            options: opts(),
-            priority: 0,
-        })
+        .enqueue(job(
+            Location::Remote(ep, "/f".into()),
+            Location::Local(tmp.path().join("o2")),
+            opts(),
+        ))
         .unwrap();
     let st = wait_state(&ev, id2, TransferState::is_terminal, 10).await;
     assert!(
@@ -1614,12 +1555,11 @@ async fn queue_pause_all_cancel_all_remove_endpoint_and_shutdown() {
     .await;
     let ep = q2.add_endpoint(Arc::new(FixedClient(c)), 1);
     let id = q2
-        .enqueue(TransferSpec {
-            source: Location::Remote(ep, "/f".into()),
-            destination: Location::Local(tmp.path().join("r")),
-            options: opts(),
-            priority: 0,
-        })
+        .enqueue(job(
+            Location::Remote(ep, "/f".into()),
+            Location::Local(tmp.path().join("r")),
+            opts(),
+        ))
         .unwrap();
     assert!(q2.remove_endpoint(ep).is_err());
     q2.wait(id).await;

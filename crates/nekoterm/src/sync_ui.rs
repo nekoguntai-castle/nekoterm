@@ -2142,6 +2142,24 @@ mod gpui_tests {
     use nekoterm_store::Store;
     use nekoterm_store::model::Bookmark;
 
+    /// `prepare_sync` without secrets; panics on error.
+    fn prep(
+        store: &Store,
+        file: &std::path::Path,
+        dir: &std::path::Path,
+        pass: &str,
+    ) -> nekoterm_store::sync::SyncPlan {
+        let opts = SyncOptions {
+            sync_path: file,
+            state_dir: dir,
+            passphrase: pass,
+            include_secrets: false,
+            secret_store: None,
+            kdf: KdfParams::weak_for_tests(),
+        };
+        prepare_sync(store, &opts).unwrap()
+    }
+
     struct Host {
         dialog: Entity<SyncDialog>,
     }
@@ -2167,18 +2185,7 @@ mod gpui_tests {
             .create_bookmark(Bookmark::ssh("Server", "a.example", "u"))
             .unwrap();
         store_a.update_settings(|s| s.font_size = 16.0).unwrap();
-        let p_a = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "sync-pass-1",
-                include_secrets: false,
-                secret_store: None,
-                kdf: KdfParams::weak_for_tests(),
-            },
-        )
-        .unwrap();
+        let p_a = prep(&store_a, &sync_file, &dir_a, "sync-pass-1");
         apply_sync(&store_a, &p_a, "sync-pass-1", None, None).unwrap();
 
         let store_b = Store::open_in_memory().unwrap();
@@ -2186,18 +2193,7 @@ mod gpui_tests {
         bm_b.title = "Server Local".into();
         store_b.create_bookmark(bm_b).unwrap();
         store_b.update_settings(|s| s.font_size = 18.0).unwrap();
-        let plan_b = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "sync-pass-1",
-                include_secrets: false,
-                secret_store: None,
-                kdf: KdfParams::weak_for_tests(),
-            },
-        )
-        .unwrap();
+        let plan_b = prep(&store_b, &sync_file, &dir_b, "sync-pass-1");
 
         let (host, vcx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
             let dialog = cx.new(|cx| SyncDialog::new(window, cx));
@@ -2292,18 +2288,7 @@ mod gpui_tests {
         store_a
             .create_bookmark(Bookmark::ssh("Alpha", "a.example", "u"))
             .unwrap();
-        let plan = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "sync-pass-1",
-                include_secrets: false,
-                secret_store: None,
-                kdf: KdfParams::weak_for_tests(),
-            },
-        )
-        .unwrap();
+        let plan = prep(&store_a, &sync_file, &dir_a, "sync-pass-1");
 
         let (host, vcx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
             let dialog = cx.new(|cx| SyncDialog::new(window, cx));
@@ -2430,33 +2415,11 @@ mod gpui_tests {
             });
         }
         store_a.create_bookmark(bm).unwrap();
-        let pa = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "sync-pass-1",
-                include_secrets: false,
-                secret_store: None,
-                kdf: KdfParams::weak_for_tests(),
-            },
-        )
-        .unwrap();
+        let pa = prep(&store_a, &sync_file, &dir_a, "sync-pass-1");
         apply_sync(&store_a, &pa, "sync-pass-1", None, None).unwrap();
 
         let store_b = Store::open_in_dir(&dir_b).unwrap();
-        let plan_b = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "sync-pass-1",
-                include_secrets: false,
-                secret_store: None,
-                kdf: KdfParams::weak_for_tests(),
-            },
-        )
-        .unwrap();
+        let plan_b = prep(&store_b, &sync_file, &dir_b, "sync-pass-1");
         assert!(plan_b.is_dangerous());
 
         cx.update(|cx| cx.set_global(Services::new(store_b.clone())));
@@ -2545,32 +2508,10 @@ mod gpui_tests {
             bm_b.description = "B".into();
             store_b.create_bookmark(bm_b).unwrap();
         }
-        let pa = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: KdfParams::weak_for_tests(),
-            },
-        )
-        .unwrap();
+        let pa = prep(&store_a, &sync_file, &dir_a, "pw");
         apply_sync(&store_a, &pa, "pw", None, None).unwrap();
 
-        let plan_b = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: KdfParams::weak_for_tests(),
-            },
-        )
-        .unwrap();
+        let plan_b = prep(&store_b, &sync_file, &dir_b, "pw");
         assert_eq!(plan_b.conflicts.len(), 20);
 
         let (host, vcx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
@@ -2630,33 +2571,11 @@ mod gpui_tests {
         store_a
             .create_bookmark(Bookmark::ssh("Alpha", "a.example", "u"))
             .unwrap();
-        let pa = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: KdfParams::weak_for_tests(),
-            },
-        )
-        .unwrap();
+        let pa = prep(&store_a, &sync_file, &dir_a, "pw");
         apply_sync(&store_a, &pa, "pw", None, None).unwrap();
 
         let store_b = Store::open_in_dir(&dir_b).unwrap();
-        let plan_b = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: KdfParams::weak_for_tests(),
-            },
-        )
-        .unwrap();
+        let plan_b = prep(&store_b, &sync_file, &dir_b, "pw");
 
         cx.update(|cx| cx.set_global(Services::new(store_b)));
         let (host, vcx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {

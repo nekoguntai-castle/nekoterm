@@ -3,33 +3,11 @@
 //! the bug it guards; the doc comment says what happened before. Scripted in-memory server.
 
 use super::common;
+use super::support::*;
 use common::scripted_sftp::*;
 use nekoterm_core::ssh::sftp::*;
 use std::time::Duration;
 
-fn opts() -> TransferOptions {
-    TransferOptions {
-        name_rules: LocalNameRules::UNIX,
-        progress_interval: Duration::from_millis(10),
-        ..TransferOptions::default()
-    }
-}
-fn pat(n: usize, seed: u8) -> Vec<u8> {
-    (0..n)
-        .map(|i| {
-            (i as u8)
-                .wrapping_mul(31)
-                .wrapping_add(seed)
-                .wrapping_add((i >> 8) as u8)
-        })
-        .collect()
-}
-fn hooks(temps: &TempFiles) -> TransferHooks {
-    TransferHooks {
-        temps: temps.clone(),
-        ..TransferHooks::default()
-    }
-}
 fn hidden(mem: &Mem, dir: &str) -> Vec<String> {
     mem.list(dir)
         .into_iter()
@@ -60,15 +38,7 @@ async fn a_cleanup_after_a_lost_publish_answer_keeps_the_file_as_finished() {
             Hook::Pass
         }
     };
-    let (c1, h1) = serve(
-        &mem,
-        ServerCfg {
-            posix_rename: true,
-            ..ServerCfg::default()
-        },
-        publish,
-    )
-    .await;
+    let (c1, h1) = serve(&mem, posix(), publish).await;
     let temps = TempFiles::new();
     let (s2, o2, t2) = (src.clone(), o.clone(), hooks(&temps));
     let c1b = c1.clone();
@@ -100,15 +70,7 @@ async fn a_cleanup_after_a_lost_publish_answer_keeps_the_file_as_finished() {
         "the server did publish"
     );
     // The cancel's clean-up, through a fresh session.
-    let (c2, _h2) = serve(
-        &mem,
-        ServerCfg {
-            posix_rename: true,
-            ..ServerCfg::default()
-        },
-        pass_all,
-    )
-    .await;
+    let (c2, _h2) = serve(&mem, posix(), pass_all).await;
     let cr = temps
         .remove_all_with(Duration::from_secs(5), std::slice::from_ref(&c2))
         .await;
@@ -234,15 +196,7 @@ async fn a_temporary_file_of_another_ledger_is_not_continued() {
     // Same on a server.
     let mem = Mem::new();
     mem.dir("/up");
-    let (c, _h) = serve(
-        &mem,
-        ServerCfg {
-            posix_rename: true,
-            ..ServerCfg::default()
-        },
-        pass_all,
-    )
-    .await;
+    let (c, _h) = serve(&mem, posix(), pass_all).await;
     let ctl = ControlToken::new();
     let o = TransferOptions {
         rate_limit: Some(1_000_000),
@@ -394,28 +348,14 @@ async fn a_remote_file_that_changed_since_the_answer_is_not_replaced() {
         }
         Hook::Pass
     };
-    let (c, _h) = serve(
-        &mem,
-        ServerCfg {
-            posix_rename: true,
-            ..ServerCfg::default()
-        },
-        hook,
-    )
-    .await;
+    let (c, _h) = serve(&mem, posix(), hook).await;
     let resolver = std::sync::Arc::new(OverwriteOnce(std::sync::atomic::AtomicUsize::new(0)));
     let mut o = opts();
     o.conflict = ConflictPolicy::Ask;
     o.resolver = Some(resolver.clone());
-    let r = run_transfer(
-        &Place::Local(src),
-        &Place::Remote(c, "/up/x".into()),
-        o,
-        ControlToken::new(),
-        |_| {},
-    )
-    .await
-    .unwrap();
+    let r = xfer(&Place::Local(src), &Place::Remote(c, "/up/x".into()), o)
+        .await
+        .unwrap();
     assert!(
         matches!(r, TransferResult::File(FileOutcome::Skipped(_))),
         "{r:?}"
