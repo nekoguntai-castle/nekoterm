@@ -1951,4 +1951,254 @@ mod tests {
             "encrypted security key must not prompt for passphrase"
         );
     }
+
+    // ------------------------------------------------- A-2 / A-3
+
+    /// Answers every passphrase / password question with a fixed text and counts the questions.
+    struct AnsweringPrompter {
+        text: &'static str,
+        passphrases: std::sync::atomic::AtomicUsize,
+        passwords: std::sync::atomic::AtomicUsize,
+        /// Stop answering after this many password questions (a loop guard for the test).
+        password_limit: usize,
+    }
+
+    impl AnsweringPrompter {
+        fn new(text: &'static str, password_limit: usize) -> Self {
+            Self {
+                text,
+                passphrases: std::sync::atomic::AtomicUsize::new(0),
+                passwords: std::sync::atomic::AtomicUsize::new(0),
+                password_limit,
+            }
+        }
+    }
+
+    impl Prompter for AnsweringPrompter {
+        fn password(
+            &self,
+            _: PasswordRequest,
+        ) -> futures_util::future::BoxFuture<'_, Option<Secret>> {
+            let n = self
+                .passwords
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            let answer = (n <= self.password_limit).then(|| Secret::new(self.text));
+            Box::pin(async move { answer })
+        }
+        fn key_passphrase(
+            &self,
+            _: PassphraseRequest,
+        ) -> futures_util::future::BoxFuture<'_, Option<Secret>> {
+            self.passphrases
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let s = Secret::new(self.text);
+            Box::pin(async move { Some(s) })
+        }
+        fn keyboard_interactive(
+            &self,
+            _: KbdIntRequest,
+        ) -> futures_util::future::BoxFuture<'_, Option<Vec<Secret>>> {
+            Box::pin(async { None })
+        }
+        fn confirm_unknown_host(
+            &self,
+            _: super::super::prompter::UnknownHost,
+        ) -> futures_util::future::BoxFuture<'_, bool> {
+            Box::pin(async { false })
+        }
+        fn confirm_changed_host_key(
+            &self,
+            _: super::super::prompter::ChangedHostKey,
+        ) -> futures_util::future::BoxFuture<'_, bool> {
+            Box::pin(async { false })
+        }
+    }
+
+    /// A server that wants a password or keyboard-interactive and answers every attempt with
+    /// "partial success" (each method alone never completes the login).
+    #[derive(Clone)]
+    struct AlwaysPartial;
+
+    impl russh::server::Server for AlwaysPartial {
+        type Handler = AlwaysPartial;
+        fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self {
+            self.clone()
+        }
+    }
+
+    impl russh::server::Handler for AlwaysPartial {
+        type Error = russh::Error;
+
+        async fn auth_none(&mut self, _user: &str) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Reject {
+                proceed_with_methods: Some(russh::MethodSet::from(
+                    &[MethodKind::Password, MethodKind::KeyboardInteractive][..],
+                )),
+                partial_success: false,
+            })
+        }
+
+        async fn auth_password(
+            &mut self,
+            _user: &str,
+            _password: &str,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Reject {
+                proceed_with_methods: Some(russh::MethodSet::from(
+                    &[MethodKind::Password, MethodKind::KeyboardInteractive][..],
+                )),
+                partial_success: true,
+            })
+        }
+
+        async fn auth_keyboard_interactive<'a>(
+            &'a mut self,
+            _user: &str,
+            _submethods: &str,
+            _response: Option<russh::server::Response<'a>>,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Reject {
+                proceed_with_methods: Some(russh::MethodSet::from(
+                    &[MethodKind::Password, MethodKind::KeyboardInteractive][..],
+                )),
+                partial_success: true,
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_that_always_answers_partial_success_does_not_prompt_forever() {
+        use super::super::{ConnectOptions, SshConnection, StrictHostKeyChecking};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("key");
+        let cfg = Arc::new(russh::server::Config {
+            keys: vec![host_key],
+            auth_rejection_time: Duration::from_millis(1),
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            ..Default::default()
+        });
+        let srv = tokio::spawn(async move {
+            use russh::server::Server as _;
+            let mut s = AlwaysPartial;
+            if let Ok((stream, addr)) = listener.accept().await {
+                let handler = s.new_client(Some(addr));
+                let _ = russh::server::run_stream(cfg, stream, handler).await;
+            }
+        });
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut opts = ConnectOptions::new("127.0.0.1", port, "tester");
+        opts.target.auth = vec![AuthMethod::Password, AuthMethod::KeyboardInteractive];
+        opts.target.identities_only = true;
+        opts.target.agent_socket = Some("/nonexistent/agent.sock".into());
+        opts.known_hosts = Some(tmp.path().join("known_hosts"));
+        opts.strict_host_key_checking = StrictHostKeyChecking::No;
+        opts.connect_timeout_secs = 10;
+        // The guard stops a loop that never ends: after 60 questions the prompter says "cancel".
+        let prompter = Arc::new(AnsweringPrompter::new("pw", 60));
+        let r = SshConnection::connect(&opts, prompter.clone()).await;
+        let asked = prompter.passwords.load(std::sync::atomic::Ordering::SeqCst);
+        match r {
+            Err(SshError::AuthFailed { tried }) => {
+                assert!(
+                    tried.iter().any(|t| t.contains("partial")),
+                    "the error says why: {tried:?}"
+                );
+            }
+            Err(e) => panic!("expected AuthFailed, got {e} after {asked} password questions"),
+            Ok(_) => panic!("a server that never accepts must not let the login succeed"),
+        }
+        assert!(asked <= 10, "{asked} password questions");
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn a_key_that_fails_for_another_reason_than_the_passphrase_is_skipped_with_that_reason() {
+        use russh::keys::ssh_key::LineEnding;
+        let mut rng = rand::rng();
+        let a = PrivateKey::random(&mut rng, Algorithm::Ed25519).expect("a");
+        let b = PrivateKey::random(&mut rng, Algorithm::Ed25519).expect("b");
+        let enc = a.encrypt(&mut rng, "right").expect("encrypt");
+        // Put another key's public half into the (unencrypted) header: the passphrase
+        // is right, the decrypted pair does not match the header.
+        let mut bytes = enc.to_bytes().expect("bytes").to_vec();
+        // (The binary form is edited, then written out again as PEM text.)
+        let pa = a.public_key().key_data().ed25519().expect("ed").0;
+        let pb = b.public_key().key_data().ed25519().expect("ed").0;
+        let at = bytes
+            .windows(32)
+            .position(|w| w == pa)
+            .expect("header holds the public key");
+        bytes[at..at + 32].copy_from_slice(&pb);
+        let odd = PrivateKey::from_bytes(&bytes).expect("still parses");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("id_odd");
+        std::fs::write(&path, odd.to_openssh(LineEnding::LF).expect("pem").as_bytes())
+            .expect("write");
+
+        let ep = Endpoint::new("host.example", 22, "alice");
+        let prompter = AnsweringPrompter::new("right", 0);
+        let ctx = AuthCtx {
+            ep: &ep,
+            prompter: &prompter,
+            net_timeout: Duration::from_secs(5),
+            hop: test_hop(),
+            legacy: false,
+            loss: no_loss(),
+        };
+        match load_key(&ctx, &path).await.expect("load_key") {
+            Loaded::Skip(msg) => assert!(
+                !msg.contains("wrong passphrase"),
+                "the real reason is shown: {msg}"
+            ),
+            Loaded::Key(_) => panic!("a mismatched key must not load"),
+        }
+        assert_eq!(
+            prompter
+                .passphrases
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a right passphrase is not asked for again"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wrong_passphrase_is_asked_again_and_then_reported_as_wrong() {
+        let mut rng = rand::rng();
+        let a = PrivateKey::random(&mut rng, Algorithm::Ed25519).expect("a");
+        let enc = a.encrypt(&mut rng, "right").expect("encrypt");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("id_enc");
+        std::fs::write(
+            &path,
+            enc.to_openssh(russh::keys::ssh_key::LineEnding::LF)
+                .expect("pem")
+                .as_bytes(),
+        )
+        .expect("write");
+        let ep = Endpoint::new("host.example", 22, "alice");
+        let prompter = AnsweringPrompter::new("wrong", 0);
+        let ctx = AuthCtx {
+            ep: &ep,
+            prompter: &prompter,
+            net_timeout: Duration::from_secs(5),
+            hop: test_hop(),
+            legacy: false,
+            loss: no_loss(),
+        };
+        match load_key(&ctx, &path).await.expect("load_key") {
+            Loaded::Skip(msg) => assert!(msg.contains("wrong passphrase"), "{msg}"),
+            Loaded::Key(_) => panic!("wrong passphrase must not load"),
+        }
+        assert_eq!(
+            prompter
+                .passphrases
+                .load(std::sync::atomic::Ordering::SeqCst),
+            MAX_PASSPHRASE_ATTEMPTS as usize
+        );
+    }
 }
