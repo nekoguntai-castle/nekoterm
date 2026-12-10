@@ -8,12 +8,13 @@ use crate::app::{
     AppRequest, ConfirmSpec, DialogKind, Services, bg, describe_store_error,
     describe_store_error_for, services,
 };
+use crate::ui::flex::LayoutExt;
 use crate::ui::list::virtual_list;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toast::ToastLevel;
-use crate::ui::widgets::{ButtonKind, button, message};
+use crate::ui::widgets::{Btn, message};
 use gpui::{
     AnyElement, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, Styled, Subscription,
@@ -304,8 +305,7 @@ fn strength_meter(s: Strength, p: &Palette) -> AnyElement {
         );
     }
     div()
-        .flex()
-        .flex_col()
+        .vbox()
         .gap(px(2.0))
         .child(
             div().flex().gap(px(8.0)).items_center().child(bars).child(
@@ -714,7 +714,7 @@ impl Render for UnlockDialog {
             UnlockPhase::Unlock => ("Unlock saved passwords", Some("Unlock")),
             _ => ("Saved passwords", None),
         };
-        let mut body = div().flex().flex_col().gap(px(8.0));
+        let mut body = div().vbox().gap(px(8.0));
         // "Unlock the vault to ..." is the wrong sentence for a dialog that creates the master password:
         // there, the explanation below the title says what the password is for.
         let creating = matches!(self.phase, UnlockPhase::Create);
@@ -769,54 +769,38 @@ impl Render for UnlockDialog {
         }
         let mut footer = div().flex().gap(px(8.0));
         if self.can_reset && !busy {
-            footer = footer.child(button(
-                "reset",
-                "Reset vault...",
-                ButtonKind::Danger,
-                true,
-                &p,
-                cx.listener(|this, _e, _w, cx| this.ask_reset(cx)),
-            ));
+            footer = footer.child(
+                Btn::danger("reset", "Reset vault...", &p)
+                    .on(cx.listener(|this, _e, _w, cx| this.ask_reset(cx))),
+            );
         }
         if self.error.is_some()
             && matches!(self.phase, UnlockPhase::Unlock | UnlockPhase::Create)
             && !busy
         {
-            footer = footer.child(button(
-                "retry",
-                "Try again",
-                ButtonKind::Secondary,
-                true,
-                &p,
-                cx.listener(|this, _e, window, cx| {
+            footer = footer.child(Btn::secondary("retry", "Try again", &p).on(cx.listener(
+                |this, _e, window, cx| {
                     this.error = None;
                     this.pw.update(cx, |f, _| f.focus(window));
                     cx.notify();
-                }),
-            ));
+                },
+            )));
         }
         let cancel_label = if footer_primary.is_some() {
             "Cancel"
         } else {
             "Close"
         };
-        footer = footer.child(button(
-            "cancel",
-            cancel_label,
-            ButtonKind::Secondary,
-            true,
-            &p,
-            cx.listener(|_t, _e, _w, cx| cx.emit(AppRequest::CloseDialog)),
-        ));
+        footer = footer.child(
+            Btn::secondary("cancel", cancel_label, &p)
+                .on(cx.listener(|_t, _e, _w, cx| cx.emit(AppRequest::CloseDialog))),
+        );
         if let Some(label) = footer_primary {
-            footer = footer.child(button(
-                "go",
-                label,
-                ButtonKind::Primary,
-                !busy,
-                &p,
-                cx.listener(|this, _e, window, cx| this.submit(window, cx)),
-            ));
+            footer = footer.child(
+                Btn::primary("go", label, &p)
+                    .enabled(!busy)
+                    .on(cx.listener(|this, _e, window, cx| this.submit(window, cx))),
+            );
         }
         div()
             .id("unlock-dialog")
@@ -1498,8 +1482,7 @@ impl SecretsManagerDialog {
                     .w_full()
                     .h(px(ROW_H))
                     .px(px(8.0))
-                    .flex()
-                    .items_center()
+                    .flex_items_center()
                     .gap(px(8.0))
                     .border_b_1()
                     .border_color(hsla(p.border))
@@ -1507,8 +1490,7 @@ impl SecretsManagerDialog {
                         div()
                             .flex_1()
                             .min_w(px(0.0))
-                            .flex()
-                            .flex_col()
+                            .vbox()
                             .child(div().truncate().child(row.title.clone()))
                             .children(row.unusable_note().map(|n| {
                                 div()
@@ -1528,37 +1510,26 @@ impl SecretsManagerDialog {
                     )
                     .children(unusable.then(|| {
                         // The way out of a "will not be used" row: open the connection, enter the password once more.
-                        button(
-                            ("edit-conn", ix),
-                            "Edit connection",
-                            ButtonKind::Secondary,
-                            true,
-                            &p,
-                            cx.listener(move |_this, _e, _w, cx| {
+                        Btn::secondary(("edit-conn", ix), "Edit connection", &p).on(cx.listener(
+                            move |_this, _e, _w, cx| {
                                 cx.emit(AppRequest::Open(DialogKind::Editor(
                                     crate::app::EditTarget::Existing(o3.clone()),
                                 )));
-                            }),
-                        )
+                            },
+                        ))
                     }))
-                    .child(button(
-                        ("reveal", ix),
-                        "Reveal",
-                        ButtonKind::Secondary,
-                        reveal_ok,
-                        &p,
-                        cx.listener(move |this, _e, window, cx| {
-                            this.start_reveal(owner.clone(), window, cx)
-                        }),
-                    ))
-                    .child(button(
-                        ("delete", ix),
-                        "Delete",
-                        ButtonKind::Danger,
-                        true,
-                        &p,
-                        cx.listener(move |this, _e, _w, cx| this.ask_delete(o2.clone(), cx)),
-                    ))
+                    .child(
+                        Btn::secondary(("reveal", ix), "Reveal", &p)
+                            .enabled(reveal_ok)
+                            .on(cx.listener(move |this, _e, window, cx| {
+                                this.start_reveal(owner.clone(), window, cx)
+                            })),
+                    )
+                    .child(
+                        Btn::danger(("delete", ix), "Delete", &p)
+                            .on(cx
+                                .listener(move |this, _e, _w, cx| this.ask_delete(o2.clone(), cx))),
+                    )
                     .into_any_element(),
             );
         }
@@ -1613,8 +1584,7 @@ impl Render for SecretsManagerDialog {
             Some(_) => "Saved passwords use the encrypted vault: locked.".to_string(),
         };
         let mut body = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(8.0))
             .h(px(BODY_H))
             .child(div().text_color(hsla(p.text)).child(backend_text));
@@ -1627,43 +1597,32 @@ impl Render for SecretsManagerDialog {
             });
             let mut actions = div().flex().gap(px(8.0));
             if i.unlocked {
-                actions = actions.child(button(
-                    "lock",
-                    "Lock now",
-                    ButtonKind::Secondary,
-                    true,
-                    &p,
-                    cx.listener(|this, _e, _w, cx| this.lock_now(cx)),
-                ));
-                actions = actions.child(button(
-                    "change",
-                    "Change master password...",
-                    ButtonKind::Secondary,
-                    matches!(self.mode, Mode::Main) && !self.change_in_flight,
-                    &p,
-                    cx.listener(|this, _e, window, cx| this.start_change(window, cx)),
-                ));
+                actions = actions.child(
+                    Btn::secondary("lock", "Lock now", &p)
+                        .on(cx.listener(|this, _e, _w, cx| this.lock_now(cx))),
+                );
+                actions = actions.child(
+                    Btn::secondary("change", "Change master password...", &p)
+                        .enabled(matches!(self.mode, Mode::Main) && !self.change_in_flight)
+                        .on(cx.listener(|this, _e, window, cx| this.start_change(window, cx))),
+                );
             } else {
                 let label = if i.initialised {
                     "Unlock..."
                 } else {
                     "Create master password..."
                 };
-                actions = actions.child(button(
-                    "unlock",
-                    label,
-                    ButtonKind::Primary,
-                    true,
-                    &p,
-                    cx.listener(|this, _e, _w, cx| this.open_unlock(cx)),
-                ));
+                actions = actions.child(
+                    Btn::primary("unlock", label, &p)
+                        .on(cx.listener(|this, _e, _w, cx| this.open_unlock(cx))),
+                );
             }
             body = body.child(actions);
         }
 
         // The panel area (reveal, change password, revealed secret) sits under the list and takes its room from
         // the list (the body has a fixed height), so opening a panel moves nothing above it.
-        let mut slot = div().flex().flex_col().flex_none().gap(px(6.0));
+        let mut slot = div().vbox().flex_none().gap(px(6.0));
         match &self.mode {
             Mode::ChangePassword => {
                 let s = password_strength(self.new_pw.read(cx).text());
@@ -1681,22 +1640,18 @@ impl Render for SecretsManagerDialog {
                         div()
                             .flex()
                             .gap(px(8.0))
-                            .child(button(
-                                "chg-cancel",
-                                "Cancel",
-                                ButtonKind::Secondary,
-                                !self.is_busy(),
-                                &p,
-                                cx.listener(|this, _e, window, cx| this.back(window, cx)),
-                            ))
-                            .child(button(
-                                "chg-go",
-                                "Change",
-                                ButtonKind::Primary,
-                                !self.is_busy(),
-                                &p,
-                                cx.listener(|this, _e, window, cx| this.do_change(window, cx)),
-                            )),
+                            .child(
+                                Btn::secondary("chg-cancel", "Cancel", &p)
+                                    .enabled(!self.is_busy())
+                                    .on(cx.listener(|this, _e, window, cx| this.back(window, cx))),
+                            )
+                            .child(
+                                Btn::primary("chg-go", "Change", &p)
+                                    .enabled(!self.is_busy())
+                                    .on(cx.listener(|this, _e, window, cx| {
+                                        this.do_change(window, cx)
+                                    })),
+                            ),
                     );
             }
             Mode::Reveal { owner } => {
@@ -1708,8 +1663,7 @@ impl Render for SecretsManagerDialog {
                     .to_string();
                 let vault = info.is_some_and(|i| i.backend == BackendKind::Vault);
                 let mut panel = div()
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .gap(px(6.0))
                     .p(px(8.0))
                     .border_1()
@@ -1727,26 +1681,24 @@ impl Render for SecretsManagerDialog {
                     div()
                         .flex()
                         .gap(px(8.0))
-                        .child(button(
-                            "rev-cancel",
-                            "Cancel",
-                            ButtonKind::Secondary,
-                            !self.is_busy(),
-                            &p,
-                            cx.listener(|this, _e, window, cx| this.back(window, cx)),
-                        ))
-                        .child(button(
-                            "rev-go",
-                            if !vault && self.reveal_confirmed {
-                                "Yes, show it"
-                            } else {
-                                "Reveal"
-                            },
-                            ButtonKind::Primary,
-                            !self.is_busy(),
-                            &p,
-                            cx.listener(|this, _e, window, cx| this.do_reveal(window, cx)),
-                        )),
+                        .child(
+                            Btn::secondary("rev-cancel", "Cancel", &p)
+                                .enabled(!self.is_busy())
+                                .on(cx.listener(|this, _e, window, cx| this.back(window, cx))),
+                        )
+                        .child(
+                            Btn::primary(
+                                "rev-go",
+                                if !vault && self.reveal_confirmed {
+                                    "Yes, show it"
+                                } else {
+                                    "Reveal"
+                                },
+                                &p,
+                            )
+                            .enabled(!self.is_busy())
+                            .on(cx.listener(|this, _e, window, cx| this.do_reveal(window, cx))),
+                        ),
                 );
                 slot = slot.child(panel);
             }
@@ -1761,8 +1713,7 @@ impl Render for SecretsManagerDialog {
                 .map_or("", |x| x.title.as_str())
                 .to_string();
             let mut panel = div()
-                .flex()
-                .flex_col()
+                .vbox()
                 .gap(px(4.0))
                 .p(px(8.0))
                 .border_1()
@@ -1799,19 +1750,15 @@ impl Render for SecretsManagerDialog {
                         .child(div().flex_1().child(shown)),
                 );
             }
-            panel = panel.child(button(
-                "rev-toggle",
-                if r.shown { "Hide" } else { "Show" },
-                ButtonKind::Secondary,
-                true,
-                &p,
-                cx.listener(|this, _e, _w, cx| {
-                    if let Some(r) = this.revealed.as_mut() {
-                        r.shown = !r.shown;
-                    }
-                    cx.notify();
-                }),
-            ));
+            panel = panel.child(
+                Btn::secondary("rev-toggle", if r.shown { "Hide" } else { "Show" }, &p).on(cx
+                    .listener(|this, _e, _w, cx| {
+                        if let Some(r) = this.revealed.as_mut() {
+                            r.shown = !r.shown;
+                        }
+                        cx.notify();
+                    })),
+            );
             slot = slot.child(panel);
         }
 
@@ -1850,19 +1797,11 @@ impl Render for SecretsManagerDialog {
             Scan::Failed(e) => {
                 let mut b = list_box
                     .p(px(8.0))
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .gap(px(8.0))
                     .child(message(e.clone(), p.danger));
                 if self.keychain_silent {
-                    b = b.child(button(
-                        "keychain-retry",
-                        "Try again",
-                        ButtonKind::Secondary,
-                        true,
-                        &p,
-                        cx.listener(|this, _e, _w, cx| this.retry_keychain(cx)),
-                    ));
+                    b = b.child(Btn::secondary("keychain-retry", "Try again", &p).on(cx.listener(|this, _e, _w, cx| this.retry_keychain(cx))));
                 }
                 b.into_any_element()
             }
@@ -1896,22 +1835,14 @@ impl Render for SecretsManagerDialog {
         if self.auto_silent {
             body = body.child(
                 div()
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .gap(px(6.0))
                     .py(px(6.0))
                     .child(message(
                         "The system keychain did not answer, so the built-in vault is used for now. Nothing is decided yet: when the keychain answers again NekoTerm uses it, unless you create the vault first.",
                         p.warn,
                     ))
-                    .child(button(
-                        "keychain-retry-auto",
-                        "Try again",
-                        ButtonKind::Secondary,
-                        true,
-                        &p,
-                        cx.listener(|this, _e, _w, cx| this.retry_keychain(cx)),
-                    )),
+                    .child(Btn::secondary("keychain-retry-auto", "Try again", &p).on(cx.listener(|this, _e, _w, cx| this.retry_keychain(cx)))),
             );
         }
         body = body.child(list);
@@ -1920,15 +1851,9 @@ impl Render for SecretsManagerDialog {
         if let Some(s) = self.status_line(&p) {
             body = body.child(s);
         }
-        let footer = button(
-            "close",
-            "Close",
-            ButtonKind::Primary,
-            true,
-            &p,
-            cx.listener(|_t, _e, _w, cx| cx.emit(AppRequest::CloseDialog)),
-        )
-        .into_any_element();
+        let footer = Btn::primary("close", "Close", &p)
+            .on(cx.listener(|_t, _e, _w, cx| cx.emit(AppRequest::CloseDialog)))
+            .into_any_element();
         div()
             .id("secrets-dialog")
             .track_focus(&self.focus)

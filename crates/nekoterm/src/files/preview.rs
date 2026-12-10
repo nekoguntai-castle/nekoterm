@@ -6,6 +6,7 @@ use super::preview_model::{
     BinaryPreview, ClassifiedPreview, FileStamp, PreviewLine, TextDocument, TextPreview, TokenKind,
     classify_fetch, fetch_stamp,
 };
+use crate::ui::flex::LayoutExt;
 use crate::ui::icons;
 use crate::ui::list::virtual_list;
 use crate::ui::palette::{Palette, hsla};
@@ -610,8 +611,7 @@ fn header_button(
         .id(id)
         .h(px(20.0))
         .px(px(6.0))
-        .flex()
-        .items_center()
+        .flex_items_center()
         .rounded(px(3.0))
         .border_1()
         .border_color(hsla(if active { p.accent } else { p.border }))
@@ -662,9 +662,7 @@ pub fn render_preview_pane(
         describe_active(active);
 
     let mut title_row = div()
-        .flex()
-        .flex_row()
-        .items_center()
+        .hbox_center()
         .gap(px(6.0))
         .min_w(px(0.0))
         .flex_1()
@@ -710,12 +708,7 @@ pub fn render_preview_pane(
         );
     }
 
-    let mut controls = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(4.0))
-        .flex_none();
+    let mut controls = div().hbox_center().gap(px(4.0)).flex_none();
     if active.is_stale() {
         controls = controls.child(header_button(
             "files-preview-reload",
@@ -792,9 +785,7 @@ pub fn render_preview_pane(
         .id("files-preview-close")
         .w(px(20.0))
         .h(px(20.0))
-        .flex()
-        .items_center()
-        .justify_center()
+        .flex_center()
         .rounded(px(3.0))
         .cursor_pointer()
         .hover(move |s| s.bg(hsla(hover)))
@@ -805,8 +796,7 @@ pub fn render_preview_pane(
 
     let header = div()
         .flex_none()
-        .flex()
-        .flex_col()
+        .vbox()
         .gap(px(3.0))
         .px(px(8.0))
         .py(px(5.0))
@@ -815,9 +805,7 @@ pub fn render_preview_pane(
         .border_color(hsla(p.border))
         .child(
             div()
-                .flex()
-                .flex_row()
-                .items_center()
+                .hbox_center()
                 .justify_between()
                 .gap(px(6.0))
                 .child(title_row)
@@ -883,9 +871,7 @@ pub fn render_preview_pane(
             .flex_1()
             .min_h(px(0.0))
             .p(px(8.0))
-            .flex()
-            .items_center()
-            .justify_center()
+            .flex_center()
             .overflow_hidden()
             .child(
                 img(image.clone())
@@ -951,8 +937,7 @@ pub fn render_preview_pane(
 
     let mut pane = div()
         .id("files-preview-pane")
-        .flex()
-        .flex_col()
+        .vbox()
         .min_h(px(0.0))
         .min_w(px(0.0))
         .bg(hsla(p.bg))
@@ -1018,9 +1003,7 @@ pub fn render_text_line_rows(
                 div()
                     .id(("files-preview-line", ix))
                     .h(px(PREVIEW_ROW_HEIGHT))
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .hbox_center()
                     .font_family("monospace")
                     .text_size(px(12.0))
                     .whitespace_nowrap()
@@ -1062,8 +1045,7 @@ pub fn render_hex_line_rows(
                     .id(("files-preview-hex-row", ix))
                     .h(px(PREVIEW_ROW_HEIGHT))
                     .px(px(8.0))
-                    .flex()
-                    .items_center()
+                    .flex_items_center()
                     .font_family("monospace")
                     .text_size(px(12.0))
                     .whitespace_nowrap()

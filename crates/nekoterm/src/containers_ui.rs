@@ -8,11 +8,12 @@
 
 use crate::app::{AppRequest, bg};
 use crate::ui::display::display_text;
+use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
-use crate::ui::widgets::{ButtonKind, button, message, section_title};
+use crate::ui::widgets::{Btn, message, section_title};
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
     IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, Styled, Subscription, Window,
@@ -195,8 +196,7 @@ impl ContainersDialog {
         let mut info = div()
             .flex_1()
             .min_w_0()
-            .flex()
-            .flex_col()
+            .vbox()
             .child(div().truncate().child(name))
             .child(
                 div()
@@ -205,17 +205,18 @@ impl ContainersDialog {
                     .text_color(hsla(p.text_dim))
                     .child(detail),
             );
-        let mut controls = div().flex().flex_row().flex_wrap().gap(px(6.0));
+        let mut controls = div().hbox().flex_wrap().gap(px(6.0));
         match what {
             RowAttach::One(target) => {
-                controls = controls.child(button(
-                    gpui::ElementId::Name(format!("{key}-attach").into()),
-                    "Attach shell",
-                    ButtonKind::Secondary,
-                    enabled,
-                    p,
-                    cx.listener(move |this, _e, _w, cx| this.attach(target.clone(), cx)),
-                ));
+                controls = controls.child(
+                    Btn::secondary(
+                        gpui::ElementId::Name(format!("{key}-attach").into()),
+                        "Attach shell",
+                        p,
+                    )
+                    .enabled(enabled)
+                    .on(cx.listener(move |this, _e, _w, cx| this.attach(target.clone(), cx))),
+                );
             }
             RowAttach::Pick(choices) => {
                 info = info.child(
@@ -225,14 +226,15 @@ impl ContainersDialog {
                         .child("Several containers: pick one for the shell."),
                 );
                 for (j, (label, target)) in choices.into_iter().enumerate() {
-                    controls = controls.child(button(
-                        gpui::ElementId::Name(format!("{key}-attach-{j}").into()),
-                        format!("Shell in {}", display_text(&label, 32)),
-                        ButtonKind::Secondary,
-                        enabled,
-                        p,
-                        cx.listener(move |this, _e, _w, cx| this.attach(target.clone(), cx)),
-                    ));
+                    controls = controls.child(
+                        Btn::secondary(
+                            gpui::ElementId::Name(format!("{key}-attach-{j}").into()),
+                            format!("Shell in {}", display_text(&label, 32)),
+                            p,
+                        )
+                        .enabled(enabled)
+                        .on(cx.listener(move |this, _e, _w, cx| this.attach(target.clone(), cx))),
+                    );
                 }
             }
             RowAttach::Unavailable(why) => {
@@ -246,9 +248,7 @@ impl ContainersDialog {
         }
         div()
             .id(id)
-            .flex()
-            .flex_row()
-            .items_center()
+            .hbox_center()
             .gap(px(8.0))
             .px(px(8.0))
             .py(px(6.0))
@@ -269,8 +269,7 @@ impl Render for ContainersDialog {
         let query = self.filter.read(cx).text().to_string();
 
         let mut list = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(8.0))
             .pr(px(crate::ui::list::SCROLLBAR_GUTTER));
 
@@ -369,8 +368,7 @@ impl Render for ContainersDialog {
         }
 
         let body = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .flex_1()
             .min_h_0()
             .gap(px(8.0))
@@ -386,26 +384,27 @@ impl Render for ContainersDialog {
         let footer = div()
             .flex()
             .gap(px(8.0))
-            .child(button(
-                "containers-refresh",
-                if self.loading {
-                    "Refreshing..."
-                } else {
-                    crate::i18n::t(locale, crate::i18n::Msg::BtnRefresh)
-                },
-                ButtonKind::Secondary,
-                !self.loading,
-                &p,
-                cx.listener(|this, _e, _w, cx| this.refresh(cx)),
-            ))
-            .child(button(
-                "containers-close",
-                crate::i18n::t(locale, crate::i18n::Msg::BtnClose),
-                ButtonKind::Primary,
-                true,
-                &p,
-                cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::CloseDialog)),
-            ));
+            .child(
+                Btn::secondary(
+                    "containers-refresh",
+                    if self.loading {
+                        "Refreshing..."
+                    } else {
+                        crate::i18n::t(locale, crate::i18n::Msg::BtnRefresh)
+                    },
+                    &p,
+                )
+                .enabled(!self.loading)
+                .on(cx.listener(|this, _e, _w, cx| this.refresh(cx))),
+            )
+            .child(
+                Btn::primary(
+                    "containers-close",
+                    crate::i18n::t(locale, crate::i18n::Msg::BtnClose),
+                    &p,
+                )
+                .on(cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::CloseDialog))),
+            );
 
         div()
             .id("containers-dialog")

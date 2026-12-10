@@ -6,7 +6,7 @@
 use crate::confirm::in_grace;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
-use crate::ui::widgets::{ButtonKind, button};
+use crate::ui::widgets::Btn;
 use futures::future::BoxFuture;
 use gpui::{
     Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
@@ -1736,26 +1736,16 @@ impl Render for EditConflictDialog {
             .flex()
             .gap(px(8.0))
             .child(
-                button(
-                    "edit-conflict-cancel",
-                    "Cancel",
-                    ButtonKind::Secondary,
-                    true,
-                    &p,
-                    cx.listener(|this, _e, _w, cx| this.choose(EditConflictChoice::Cancel, cx)),
-                )
-                .track_focus(&self.cancel_focus),
+                Btn::secondary("edit-conflict-cancel", "Cancel", &p)
+                    .on(cx.listener(|this, _e, _w, cx| this.choose(EditConflictChoice::Cancel, cx)))
+                    .track_focus(&self.cancel_focus),
             )
             .child(
-                button(
-                    "edit-conflict-overwrite",
-                    "Overwrite remote",
-                    ButtonKind::Danger,
-                    true,
-                    &p,
-                    cx.listener(|this, _e, _w, cx| this.choose(EditConflictChoice::Overwrite, cx)),
-                )
-                .track_focus(&self.confirm_focus),
+                Btn::danger("edit-conflict-overwrite", "Overwrite remote", &p)
+                    .on(cx.listener(|this, _e, _w, cx| {
+                        this.choose(EditConflictChoice::Overwrite, cx)
+                    }))
+                    .track_focus(&self.confirm_focus),
             )
             .into_any_element();
         div()

@@ -7,13 +7,12 @@
 
 use crate::app::{AppRequest, DialogKind, EditTarget, SettingsSection, bg};
 use crate::ui::display::display_text;
+use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
-use crate::ui::widgets::{
-    ButtonKind, button, checkbox, message, section_title, segment, segmented,
-};
+use crate::ui::widgets::{Btn, checkbox, message, section_title, segment, segmented};
 use gpui::{
     App, AppContext, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, Styled,
@@ -659,8 +658,7 @@ impl Render for HostDiscoveryDialog {
         ];
 
         let controls = div()
-            .flex()
-            .flex_row()
+            .hbox()
             .flex_wrap()
             .items_center()
             .justify_between()
@@ -679,8 +677,7 @@ impl Render for HostDiscoveryDialog {
             ));
 
         let mut list = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(8.0))
             .pr(px(crate::ui::list::SCROLLBAR_GUTTER));
 
@@ -694,7 +691,7 @@ impl Render for HostDiscoveryDialog {
             }
             Some(snap) => {
                 list = list.child(section_title("Sources", &p));
-                let mut status_box = div().flex().flex_col().gap(px(4.0));
+                let mut status_box = div().vbox().gap(px(4.0));
                 let aws_both_disabled = matches!(
                     snap.status_of(HostSource::AwsEc2),
                     Some(SourceStatus::Disabled)
@@ -751,21 +748,20 @@ impl Render for HostDiscoveryDialog {
                     };
 
                     let mut row = div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
+                        .hbox_center()
                         .justify_between()
                         .gap(px(8.0))
                         .child(div().flex_1().min_w_0().child(message(summary, color)));
                     if show_settings && services_ready {
-                        row = row.child(button(
-                            ElementId::Name(format!("hd-open-settings-{source:?}").into()),
-                            "Settings\u{2026}",
-                            ButtonKind::Secondary,
-                            !self.in_flight.is_running(),
-                            &p,
-                            cx.listener(|this, _e, _w, cx| this.open_discovery_settings(cx)),
-                        ));
+                        row = row.child(
+                            Btn::secondary(
+                                ElementId::Name(format!("hd-open-settings-{source:?}").into()),
+                                "Settings\u{2026}",
+                                &p,
+                            )
+                            .enabled(!self.in_flight.is_running())
+                            .on(cx.listener(|this, _e, _w, cx| this.open_discovery_settings(cx))),
+                        );
                     }
                     status_box = status_box.child(row);
                 }
@@ -816,14 +812,11 @@ impl Render for HostDiscoveryDialog {
                     let mut info_col = div()
                         .flex_1()
                         .min_w_0()
-                        .flex()
-                        .flex_col()
+                        .vbox()
                         .gap(px(2.0))
                         .child(
                             div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
+                                .hbox_center()
                                 .gap(px(6.0))
                                 .child(
                                     div()
@@ -864,36 +857,36 @@ impl Render for HostDiscoveryDialog {
                         );
                     }
 
-                    let mut actions = div().flex().flex_row().items_center().gap(px(6.0));
+                    let mut actions = div().hbox_center().gap(px(6.0));
                     if services_ready && saved_as.is_none() {
-                        actions = actions.child(button(
-                            ElementId::Name(format!("hd-save-{i}").into()),
-                            "Save",
-                            ButtonKind::Secondary,
-                            !self.in_flight.is_running(),
-                            &p,
-                            cx.listener(move |this, _e, _w, cx| {
-                                this.save_as_bookmark(&host_for_save, cx)
-                            }),
-                        ));
+                        actions = actions.child(
+                            Btn::secondary(
+                                ElementId::Name(format!("hd-save-{i}").into()),
+                                "Save",
+                                &p,
+                            )
+                            .enabled(!self.in_flight.is_running())
+                            .on(cx.listener(
+                                move |this, _e, _w, cx| this.save_as_bookmark(&host_for_save, cx),
+                            )),
+                        );
                     }
-                    actions = actions.child(button(
-                        ElementId::Name(format!("hd-connect-{i}").into()),
-                        "Connect",
-                        ButtonKind::Primary,
-                        !self.in_flight.is_running(),
-                        &p,
-                        cx.listener(move |this, _e, _w, cx| {
+                    actions = actions.child(
+                        Btn::primary(
+                            ElementId::Name(format!("hd-connect-{i}").into()),
+                            "Connect",
+                            &p,
+                        )
+                        .enabled(!self.in_flight.is_running())
+                        .on(cx.listener(move |this, _e, _w, cx| {
                             this.connect_host(&host_for_connect, cx)
-                        }),
-                    ));
+                        })),
+                    );
 
                     list = list.child(
                         div()
                             .id(("hd-host-row", i))
-                            .flex()
-                            .flex_row()
-                            .items_center()
+                            .hbox_center()
                             .gap(px(8.0))
                             .px(px(8.0))
                             .py(px(6.0))
@@ -908,8 +901,7 @@ impl Render for HostDiscoveryDialog {
         }
 
         let body = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .flex_1()
             .min_h_0()
             .gap(px(8.0))
@@ -925,36 +917,34 @@ impl Render for HostDiscoveryDialog {
 
         let mut footer = div().flex().gap(px(8.0));
         if services_ready {
-            footer = footer.child(button(
-                "host-discovery-settings",
-                "Settings\u{2026}",
-                ButtonKind::Secondary,
-                !self.in_flight.is_running(),
-                &p,
-                cx.listener(|this, _e, _w, cx| this.open_discovery_settings(cx)),
-            ));
+            footer = footer.child(
+                Btn::secondary("host-discovery-settings", "Settings\u{2026}", &p)
+                    .enabled(!self.in_flight.is_running())
+                    .on(cx.listener(|this, _e, _w, cx| this.open_discovery_settings(cx))),
+            );
         }
         footer = footer
-            .child(button(
-                "host-discovery-refresh",
-                if self.loading {
-                    "Refreshing..."
-                } else {
-                    crate::i18n::t(locale, crate::i18n::Msg::BtnRefresh)
-                },
-                ButtonKind::Secondary,
-                !self.loading,
-                &p,
-                cx.listener(|this, _e, _w, cx| this.refresh(cx)),
-            ))
-            .child(button(
-                "host-discovery-close",
-                crate::i18n::t(locale, crate::i18n::Msg::BtnClose),
-                ButtonKind::Primary,
-                true,
-                &p,
-                cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::CloseDialog)),
-            ));
+            .child(
+                Btn::secondary(
+                    "host-discovery-refresh",
+                    if self.loading {
+                        "Refreshing..."
+                    } else {
+                        crate::i18n::t(locale, crate::i18n::Msg::BtnRefresh)
+                    },
+                    &p,
+                )
+                .enabled(!self.loading)
+                .on(cx.listener(|this, _e, _w, cx| this.refresh(cx))),
+            )
+            .child(
+                Btn::primary(
+                    "host-discovery-close",
+                    crate::i18n::t(locale, crate::i18n::Msg::BtnClose),
+                    &p,
+                )
+                .on(cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::CloseDialog))),
+            );
 
         div()
             .id("host-discovery-dialog")

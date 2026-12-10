@@ -245,6 +245,76 @@ pub fn button(
     }
 }
 
+/// Builder for [`button`]: `Btn::secondary(id, label, p).enabled(ok).on(listener)` is exactly
+/// `button(id, label, ButtonKind::Secondary, ok, p, listener)` (enabled unless `.enabled` says
+/// otherwise).
+pub struct Btn<'a> {
+    id: ElementId,
+    label: SharedString,
+    kind: ButtonKind,
+    enabled: bool,
+    p: &'a Palette,
+}
+
+impl<'a> Btn<'a> {
+    pub fn new(
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        kind: ButtonKind,
+        p: &'a Palette,
+    ) -> Self {
+        Btn {
+            id: id.into(),
+            label: label.into(),
+            kind,
+            enabled: true,
+            p,
+        }
+    }
+    pub fn primary(
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        p: &'a Palette,
+    ) -> Self {
+        Self::new(id, label, ButtonKind::Primary, p)
+    }
+    pub fn secondary(
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        p: &'a Palette,
+    ) -> Self {
+        Self::new(id, label, ButtonKind::Secondary, p)
+    }
+    pub fn danger(
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        p: &'a Palette,
+    ) -> Self {
+        Self::new(id, label, ButtonKind::Danger, p)
+    }
+    pub fn ghost(id: impl Into<ElementId>, label: impl Into<SharedString>, p: &'a Palette) -> Self {
+        Self::new(id, label, ButtonKind::Ghost, p)
+    }
+    pub fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+    /// Build the button with its click handler.
+    pub fn on(
+        self,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Stateful<Div> {
+        button(
+            self.id,
+            self.label,
+            self.kind,
+            self.enabled,
+            self.p,
+            on_click,
+        )
+    }
+}
+
 /// Check box with a label. `checked` is the owner's state; the click handler flips it.
 pub fn checkbox(
     id: impl Into<ElementId>,

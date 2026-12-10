@@ -7,9 +7,10 @@
 use super::SettingsDialog;
 use crate::app::{AppRequest, ConfirmSpec, DialogKind, with_store};
 use crate::tab_mark;
+use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{Palette, hsla};
 use crate::ui::text_field::{FieldEvent, TextField};
-use crate::ui::widgets::{ButtonKind, button, checkbox, section_title};
+use crate::ui::widgets::{Btn, checkbox, section_title};
 use gpui::{
     AppContext, Context, Div, Entity, Focusable, ParentElement, Styled, Subscription, Window, div,
     px,
@@ -606,8 +607,7 @@ impl SettingsDialog {
                 .child(t.to_string())
         };
         let mut col = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(6.0))
             .child(section_title("Environment labels", p))
             .child(dim(
@@ -618,9 +618,7 @@ impl SettingsDialog {
             let m = tab_mark::visible(l.color, p);
             col = col.child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .hbox_center()
                     .gap(px(8.0))
                     .child(div().w(px(3.0)).h(px(18.0)).bg(hsla(m)))
                     .child(div().w(px(110.0)).child(l.name.clone()))
@@ -680,9 +678,7 @@ impl SettingsDialog {
             });
             col = col.child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .hbox_center()
                     .gap(px(8.0))
                     .child(div().w(px(3.0)).h(px(18.0)).bg(hsla(swatch)))
                     .child(div().w(px(150.0)).child(name))
@@ -702,14 +698,14 @@ impl SettingsDialog {
                             cx.notify();
                         }),
                     ))
-                    .child(button(
-                        gpui::ElementId::Name(format!("env-del-{id}").into()),
-                        "Delete",
-                        ButtonKind::Secondary,
-                        true,
-                        p,
-                        cx.listener(move |this, _e, _w, cx| this.env_delete(&id_d, cx)),
-                    )),
+                    .child(
+                        Btn::secondary(
+                            gpui::ElementId::Name(format!("env-del-{id}").into()),
+                            "Delete",
+                            p,
+                        )
+                        .on(cx.listener(move |this, _e, _w, cx| this.env_delete(&id_d, cx))),
+                    ),
             );
             if let Some(why) = why {
                 col = col.child(
@@ -720,14 +716,13 @@ impl SettingsDialog {
                 );
             }
         }
-        col.child(div().flex().child(button(
-            "env-add",
-            "Add a label",
-            ButtonKind::Secondary,
-            self.env.rows.len() < MAX_CUSTOM,
-            p,
-            cx.listener(|this, _e, _w, cx| this.env_add(cx)),
-        )))
+        col.child(
+            div().flex().child(
+                Btn::secondary("env-add", "Add a label", p)
+                    .enabled(self.env.rows.len() < MAX_CUSTOM)
+                    .on(cx.listener(|this, _e, _w, cx| this.env_add(cx))),
+            ),
+        )
     }
 }
 

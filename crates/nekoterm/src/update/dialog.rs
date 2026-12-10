@@ -11,10 +11,11 @@
 use super::UpdateController;
 use super::state::Phase;
 use crate::app::AppRequest;
+use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
-use crate::ui::widgets::{ButtonKind, button};
+use crate::ui::widgets::Btn;
 use gpui::{
     ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
     IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, Styled, Subscription, Window,
@@ -118,11 +119,7 @@ impl Render for UpdateDialog {
             None => "No update".to_string(),
         };
 
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .text_color(hsla(p.text));
+        let mut body = div().vbox().gap(px(8.0)).text_color(hsla(p.text));
         body = body.child(div().child(match version {
             Some(v) => match running {
                 Some(r) => format!("Version {v} is available. You have {r}."),
@@ -134,7 +131,7 @@ impl Render for UpdateDialog {
             body = body.child(div().text_color(hsla(p.text_dim)).child(title));
         }
         // The notes: plain text, one block per line, in a box that scrolls.
-        let mut lines = div().flex().flex_col().px_2().py_1().text_size(px(12.0));
+        let mut lines = div().vbox().px_2().py_1().text_size(px(12.0));
         for line in notes.lines() {
             lines = lines.child(div().min_h(px(8.0)).child(line.to_string()));
         }
@@ -219,59 +216,50 @@ impl Render for UpdateDialog {
         }
 
         let has_offer = version.is_some();
-        let later = button(
+        let later = Btn::secondary(
             "update-dlg-later",
             if has_offer { "Later" } else { "Close" },
-            ButtonKind::Secondary,
-            true,
             &p,
-            cx.listener(move |this, _e: &gpui::ClickEvent, _w, cx| {
-                if has_offer {
-                    this.ctl.update(cx, |c, cx| c.later(cx));
-                }
-                this.close(cx);
-            }),
         )
+        .on(cx.listener(move |this, _e: &gpui::ClickEvent, _w, cx| {
+            if has_offer {
+                this.ctl.update(cx, |c, cx| c.later(cx));
+            }
+            this.close(cx);
+        }))
         .track_focus(&self.later_focus);
         let footer = match phase {
-            Phase::Downloading => div().flex().gap(px(8.0)).child(button(
-                "update-dlg-cancel",
-                "Cancel",
-                ButtonKind::Secondary,
-                cancellable,
-                &p,
-                cx.listener(|this, _e: &gpui::ClickEvent, _w, cx| {
-                    this.ctl.update(cx, |c, cx| c.cancel_download(cx))
-                }),
-            )),
+            Phase::Downloading => div().flex().gap(px(8.0)).child(
+                Btn::secondary("update-dlg-cancel", "Cancel", &p)
+                    .enabled(cancellable)
+                    .on(cx.listener(|this, _e: &gpui::ClickEvent, _w, cx| {
+                        this.ctl.update(cx, |c, cx| c.cancel_download(cx))
+                    })),
+            ),
             _ => {
                 let mut f = div().flex().gap(px(8.0));
                 if version.is_some() {
                     if ready || installable {
                         f = f.child(
-                            button(
+                            Btn::primary(
                                 "update-dlg-install",
                                 if ready {
                                     "Install and close"
                                 } else {
                                     "Install"
                                 },
-                                ButtonKind::Primary,
-                                !checking && matches!(phase, Phase::Idle | Phase::Checking { .. }),
                                 &p,
-                                cx.listener(|this, _e: &gpui::ClickEvent, _w, cx| {
-                                    this.ctl.update(cx, |c, cx| c.install(cx))
-                                }),
                             )
+                            .enabled(
+                                !checking && matches!(phase, Phase::Idle | Phase::Checking { .. }),
+                            )
+                            .on(cx.listener(|this, _e: &gpui::ClickEvent, _w, cx| {
+                                this.ctl.update(cx, |c, cx| c.install(cx))
+                            }))
                             .track_focus(&self.install_focus),
                         );
                     } else {
-                        f = f.child(button(
-                            "update-dlg-copy",
-                            "Copy address",
-                            ButtonKind::Primary,
-                            true,
-                            &p,
+                        f = f.child(Btn::primary("update-dlg-copy", "Copy address", &p).on(
                             cx.listener(|_this, _e: &gpui::ClickEvent, _w, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                     UpdateController::releases_page().to_string(),
@@ -283,18 +271,12 @@ impl Render for UpdateDialog {
                 f = f.child(later);
                 if phase == Phase::Idle && version.is_some() {
                     f = f.child(
-                        button(
-                            "update-dlg-skip",
-                            "Skip this version",
-                            ButtonKind::Secondary,
-                            true,
-                            &p,
-                            cx.listener(|this, _e: &gpui::ClickEvent, _w, cx| {
+                        Btn::secondary("update-dlg-skip", "Skip this version", &p)
+                            .on(cx.listener(|this, _e: &gpui::ClickEvent, _w, cx| {
                                 this.ctl.update(cx, |c, cx| c.skip(cx));
                                 this.close(cx);
-                            }),
-                        )
-                        .track_focus(&self.skip_focus),
+                            }))
+                            .track_focus(&self.skip_focus),
                     );
                 }
                 f

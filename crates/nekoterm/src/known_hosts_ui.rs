@@ -6,12 +6,13 @@
 
 use crate::app::{AppRequest, ConfirmSpec, DialogKind, bg};
 use crate::ui::display::{display_text, message_text};
+use crate::ui::flex::LayoutExt;
 use crate::ui::list::virtual_list;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toast::ToastLevel;
-use crate::ui::widgets::{ButtonKind, button, message, message_slot};
+use crate::ui::widgets::{Btn, message, message_slot};
 use gpui::{
     AnyElement, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, Styled, Subscription,
@@ -285,8 +286,7 @@ impl KnownHostsDialog {
                     .w_full()
                     .h(px(ROW_H))
                     .px(px(8.0))
-                    .flex()
-                    .items_center()
+                    .flex_items_center()
                     .gap(px(8.0))
                     .border_b_1()
                     .border_color(hsla(p.border))
@@ -294,14 +294,12 @@ impl KnownHostsDialog {
                         div()
                             .flex_1()
                             .min_w(px(0.0))
-                            .flex()
-                            .flex_col()
+                            .vbox()
                             .justify_center()
                             .gap(px(2.0))
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
+                                    .flex_items_center()
                                     .gap(px(8.0))
                                     .child(div().truncate().text_color(hsla(p.text)).child(host))
                                     .child(
@@ -327,14 +325,13 @@ impl KnownHostsDialog {
                                     .child(fp),
                             ),
                     )
-                    .child(button(
-                        ("known-host-remove", ix),
-                        "Remove",
-                        ButtonKind::Danger,
-                        !disabled,
-                        &p,
-                        cx.listener(move |this, _e, _w, cx| this.ask_remove(entry.clone(), cx)),
-                    ))
+                    .child(
+                        Btn::danger(("known-host-remove", ix), "Remove", &p)
+                            .enabled(!disabled)
+                            .on(cx.listener(move |this, _e, _w, cx| {
+                                this.ask_remove(entry.clone(), cx)
+                            })),
+                    )
                     .into_any_element(),
             );
         }
@@ -421,8 +418,7 @@ impl Render for KnownHostsDialog {
         };
 
         let body = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(8.0))
             .child(
                 div()
@@ -432,31 +428,21 @@ impl Render for KnownHostsDialog {
             )
             .child(
                 div()
-                    .flex()
-                    .items_center()
+                    .flex_items_center()
                     .gap(px(8.0))
                     .child(div().flex_1().child(self.filter.clone()))
-                    .child(button(
-                        "known-hosts-refresh",
-                        "Refresh",
-                        ButtonKind::Secondary,
-                        !self.loading && !self.removing,
-                        &p,
-                        cx.listener(|this, _e, _w, cx| this.on_refresh(cx)),
-                    )),
+                    .child(
+                        Btn::secondary("known-hosts-refresh", "Refresh", &p)
+                            .enabled(!self.loading && !self.removing)
+                            .on(cx.listener(|this, _e, _w, cx| this.on_refresh(cx))),
+                    ),
             )
             .child(list)
             .child(self.status_line(&p));
 
-        let footer = button(
-            "known-hosts-close",
-            "Close",
-            ButtonKind::Primary,
-            true,
-            &p,
-            cx.listener(|_t, _e, _w, cx| cx.emit(AppRequest::CloseDialog)),
-        )
-        .into_any_element();
+        let footer = Btn::primary("known-hosts-close", "Close", &p)
+            .on(cx.listener(|_t, _e, _w, cx| cx.emit(AppRequest::CloseDialog)))
+            .into_any_element();
 
         div()
             .id("known-hosts-dialog")

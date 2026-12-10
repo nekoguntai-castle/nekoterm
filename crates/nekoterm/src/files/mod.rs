@@ -27,6 +27,7 @@ pub mod rows;
 
 use crate::app::{AppRequest, ConfirmSpec, DialogKind, PromptSpec};
 use crate::transfer_strip::StripRoute;
+use crate::ui::flex::LayoutExt;
 use crate::ui::list::{scroll_to, virtual_list};
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::scroll::scroll_container;
@@ -5049,9 +5050,7 @@ impl FilesView {
         Some(
             div()
                 .id("files-active-edits")
-                .flex()
-                .flex_row()
-                .items_center()
+                .hbox_center()
                 .gap(px(8.0))
                 .px(px(8.0))
                 .h(px(24.0))
@@ -6288,8 +6287,7 @@ impl FilesView {
             .id(id)
             .px(px(7.0))
             .h(px(22.0))
-            .flex()
-            .items_center()
+            .flex_items_center()
             .rounded(px(3.0))
             .border_1()
             .border_color(hsla(p.border))
@@ -6511,9 +6509,7 @@ impl FilesView {
 
     fn status_line(&self, picked: usize, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let mut line = div()
-            .flex()
-            .flex_row()
-            .items_center()
+            .hbox_center()
             .gap(px(8.0))
             .px(px(8.0))
             .h(px(if self.docked.is_some() {
@@ -6617,9 +6613,7 @@ impl FilesView {
         let any_finished = rows.iter().any(|r| r.state.is_finished());
         let header = div()
             .id("files-transfers-head")
-            .flex()
-            .flex_row()
-            .items_center()
+            .hbox_center()
             .gap(px(8.0))
             .px(px(8.0))
             .h(px(26.0))
@@ -6673,7 +6667,7 @@ impl FilesView {
                     *p,
                 )),
             );
-        let mut panel = div().flex().flex_col().flex_none().child(header);
+        let mut panel = div().vbox().flex_none().child(header);
         if !open || rows.is_empty() {
             if open && rows.is_empty() {
                 panel = panel.child(
@@ -6689,8 +6683,7 @@ impl FilesView {
         }
         let mut list = scroll_container("files-transfers-list", &self.panel_scroll, p)
             .max_h(px(170.0))
-            .flex()
-            .flex_col();
+            .vbox();
         for r in rows.iter().rev().take(200) {
             list = list.child(self.transfer_row(r, p, cx));
         }
@@ -6718,7 +6711,7 @@ impl FilesView {
             RowState::Retrying | RowState::WaitingForAnswer => p.warn,
             _ => p.text,
         };
-        let mut buttons = div().flex().flex_row().gap(px(4.0)).flex_none();
+        let mut buttons = div().hbox().gap(px(4.0)).flex_none();
         if r.state.can_pause() {
             buttons = buttons.child(self.small_button(
                 ("files-pause", id.0 as usize),
@@ -6766,9 +6759,7 @@ impl FilesView {
         }
         let state = r.state_text(self.link == Link::Up);
         let top = div()
-            .flex()
-            .flex_row()
-            .items_center()
+            .hbox_center()
             .gap(px(6.0))
             .child(div().flex_none().child(r.direction.arrow()))
             .child(
@@ -6788,8 +6779,7 @@ impl FilesView {
             .child(buttons);
         let mut col = div()
             .id(("files-trow", id.0 as usize))
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(2.0))
             .px(px(8.0))
             .py(px(3.0))
@@ -7009,8 +6999,7 @@ impl Render for FilesView {
                 .border_1()
                 .border_color(hsla(p.border))
                 .bg(hsla(p.input_bg))
-                .flex()
-                .flex_row()
+                .hbox()
                 .flex_wrap()
                 .items_center()
                 .text_size(px(13.0))
@@ -7106,9 +7095,7 @@ impl Render for FilesView {
                     .id("files-pin-current")
                     .px(px(7.0))
                     .h(px(22.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .hbox_center()
                     .gap(px(4.0))
                     .rounded(px(3.0))
                     .border_1()
@@ -7150,8 +7137,7 @@ impl Render for FilesView {
         let preview_will_close = self.preview_button_closes();
         let can_preview = preview_open || (connected && self.previewable_target(None).is_some());
         let actions = div()
-            .flex()
-            .flex_row()
+            .hbox()
             .flex_wrap()
             .items_center()
             .gap(px(4.0))
@@ -7237,9 +7223,7 @@ impl Render for FilesView {
             ));
 
         let mut header = div()
-            .flex()
-            .flex_row()
-            .items_center()
+            .hbox_center()
             .gap(px(6.0))
             .px(px(6.0))
             .h(px(if compact {
@@ -7344,8 +7328,7 @@ impl Render for FilesView {
                 .relative()
                 .flex_1()
                 .min_h(px(0.0))
-                .flex()
-                .flex_col()
+                .vbox()
                 .child(measure_list)
                 .child(body)
                 .into_any_element()
@@ -7372,8 +7355,7 @@ impl Render for FilesView {
             .id("files-view")
             .relative()
             .size_full()
-            .flex()
-            .flex_col()
+            .vbox()
             .bg(hsla(if compact { p.remote_tint } else { p.bg }))
             .text_color(hsla(p.text))
             .track_focus(&self.focus)
@@ -7427,9 +7409,7 @@ impl Render for FilesView {
                         div()
                             .id("files-dock-prod-lock")
                             .flex_none()
-                            .flex()
-                            .flex_row()
-                            .items_center()
+                            .hbox_center()
                             .gap(px(6.0))
                             .px(px(6.0))
                             .py(px(2.0))
@@ -7526,16 +7506,14 @@ impl Render for FilesView {
                 div()
                     .flex_1()
                     .min_h(px(0.0))
-                    .flex()
-                    .flex_row()
+                    .hbox()
                     .overflow_hidden()
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(260.0))
                             .min_h(px(0.0))
-                            .flex()
-                            .flex_col()
+                            .vbox()
                             .overflow_hidden()
                             .child(header)
                             .child(body),

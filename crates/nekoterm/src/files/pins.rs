@@ -15,6 +15,7 @@ use nekoterm_store::pinned_paths::{
 use crate::files::model::path_text;
 use crate::files_toggle::HostKey;
 use crate::ui::display::display_text;
+use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{Palette, hsla};
 use crate::ui::tooltip::tooltip;
 
@@ -231,8 +232,7 @@ pub fn render_pin_strip(
             "files-pins-strip"
         })
         .flex_none()
-        .flex()
-        .flex_row()
+        .hbox()
         .flex_wrap()
         .items_center()
         .gap(px(if compact { 3.0 } else { 4.0 }))
@@ -295,9 +295,7 @@ pub fn render_pin_strip(
                 },
                 idx,
             ))
-            .flex()
-            .flex_row()
-            .items_center()
+            .hbox_center()
             .gap(px(3.0))
             .h(px(if compact { 18.0 } else { 20.0 }))
             .px(px(if compact { 5.0 } else { 6.0 }))

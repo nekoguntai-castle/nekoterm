@@ -29,6 +29,7 @@ use crate::transfers_view::{
     LiveSource, RowAction, UnifiedTransferRow, action_key, detail_line, panel_detail_line,
     progress_fraction, row_actions, small_btn, status_color,
 };
+use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::panes::PaneId;
 use crate::ui::tooltip::chrome_tooltip;
@@ -403,12 +404,7 @@ impl TransferStrip {
 
     fn render_row(&self, row: &UnifiedTransferRow, live: bool, p: &Palette) -> AnyElement {
         let color = status_color(row.status, p);
-        let mut actions = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(3.0))
-            .flex_none();
+        let mut actions = div().hbox_center().gap(px(3.0)).flex_none();
         if live {
             for action in row_actions(row).into_iter().filter(|a| {
                 matches!(
@@ -451,9 +447,7 @@ impl TransferStrip {
             );
         }
         let first = div()
-            .flex()
-            .flex_row()
-            .items_center()
+            .hbox_center()
             .gap(px(4.0))
             .w_full()
             .child(
@@ -475,7 +469,7 @@ impl TransferStrip {
                     .child(row.name.clone()),
             )
             .child(actions);
-        let mut col = div().flex().flex_col().gap(px(2.0)).w_full().child(first);
+        let mut col = div().vbox().gap(px(2.0)).w_full().child(first);
         if is_running(row.status)
             && let Some(frac) = progress_fraction(row)
         {
@@ -546,8 +540,7 @@ impl Render for TransferStrip {
             .debug_selector(move || format!("transfer-strip-{key}"))
             .flex_none()
             .w_full()
-            .flex()
-            .flex_col()
+            .vbox()
             .bg(hsla(p.panel))
             .border_t_1()
             .border_color(hsla(p.border));
@@ -563,8 +556,7 @@ impl Render for TransferStrip {
                     .w_full()
                     .max_h(px(expanded_max_h(f32::from(window.viewport_size().height))))
                     .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .children(drawn_rows),
             );
         } else {

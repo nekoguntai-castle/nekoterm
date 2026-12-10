@@ -17,6 +17,7 @@ use super::rows::{self, DragData, DragSource, Hooks, ResolvedDrag};
 use crate::app::{AppRequest, ConfirmSpec, DialogKind, PromptSpec};
 use crate::left_panel::Nav;
 use crate::transfer_strip::StripRoute;
+use crate::ui::flex::LayoutExt;
 use crate::ui::list::{scroll_to, virtual_list};
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::text_field::{FieldEvent, TextField};
@@ -1641,9 +1642,7 @@ impl Render for LocalView {
 
         let header = div()
             .debug_selector(|| "local-header".to_string())
-            .flex()
-            .flex_row()
-            .items_center()
+            .hbox_center()
             .gap(px(6.0))
             .px(px(6.0))
             .h(px(crate::left_panel::metrics::HEADER))
@@ -1723,9 +1722,7 @@ impl Render for LocalView {
         }
         let mut status = div()
             .debug_selector(|| "local-status".to_string())
-            .flex()
-            .flex_row()
-            .items_center()
+            .hbox_center()
             .gap(px(8.0))
             .px(px(8.0))
             .h(px(crate::left_panel::metrics::STATUS))
@@ -1765,8 +1762,7 @@ impl Render for LocalView {
             .id("local-view")
             .relative()
             .size_full()
-            .flex()
-            .flex_col()
+            .vbox()
             .overflow_hidden()
             .bg(hsla(p.local_tint))
             .text_color(hsla(p.text))

@@ -9,10 +9,11 @@
 
 use crate::app::{self, AppRequest};
 use crate::quick_form::{self, Fields, PROTOCOLS, Protocol};
+use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{self, hsla};
 use crate::ui::text_buffer::Charset;
 use crate::ui::text_field::{FieldEvent, TextField};
-use crate::ui::widgets::{ButtonKind, button, checkbox, segment, segmented_fit};
+use crate::ui::widgets::{Btn, checkbox, segment, segmented_fit};
 use gpui::{
     AppContext, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
@@ -471,12 +472,11 @@ impl Render for QuickConnect {
         }
         let field_box = |f: &Entity<TextField>, w: f32| div().w(px(w)).flex_none().child(f.clone());
         let dim = |t: &'static str| div().flex_none().text_color(hsla(p.text_dim)).child(t);
-        let mut options = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .child(segmented_fit("qc-protocol", &p, segs));
+        let mut options =
+            div()
+                .hbox_center()
+                .gap(px(8.0))
+                .child(segmented_fit("qc-protocol", &p, segs));
         if proto.uses_user() {
             options = options
                 .child(dim("User"))
@@ -505,20 +505,15 @@ impl Render for QuickConnect {
                     cx.notify();
                 }),
             ))
-            .child(button(
-                "qc-connect",
-                "Connect",
-                ButtonKind::Primary,
-                true,
-                &p,
-                cx.listener(|this, _e, _w, cx| this.submit(cx)),
-            ));
+            .child(
+                Btn::primary("qc-connect", "Connect", &p)
+                    .on(cx.listener(|this, _e, _w, cx| this.submit(cx))),
+            );
         let mut col = div()
             .id("quick-connect")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
-            .flex()
-            .flex_col()
+            .vbox()
             .w_full()
             .px(px(10.0))
             .py(px(6.0))
@@ -531,9 +526,7 @@ impl Render for QuickConnect {
             .text_color(hsla(p.text))
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .hbox_center()
                     .gap(px(8.0))
                     .child(
                         div()
@@ -543,13 +536,8 @@ impl Render for QuickConnect {
                     )
                     .child(div().flex_1().child(self.host.clone()))
                     .child(
-                        button(
-                            "qc-save",
-                            "Save as bookmark",
-                            ButtonKind::Secondary,
-                            true,
-                            &p,
-                            cx.listener(|this, _e, _w, cx| {
+                        Btn::secondary("qc-save", "Save as bookmark", &p)
+                            .on(cx.listener(|this, _e, _w, cx| {
                                 let f = this.fields(cx);
                                 if f.host.trim().is_empty() {
                                     return;
@@ -558,9 +546,8 @@ impl Render for QuickConnect {
                                     Ok(t) => cx.emit(AppRequest::SaveQuickAsBookmark(t)),
                                     Err(e) => this.compose_failed(e, cx),
                                 }
-                            }),
-                        )
-                        .debug_selector(|| "qc-save".to_string()),
+                            }))
+                            .debug_selector(|| "qc-save".to_string()),
                     )
                     .child(
                         div()
@@ -602,9 +589,7 @@ impl Render for QuickConnect {
                 .py(px(2.0))
                 .rounded(px(3.0))
                 .cursor_pointer()
-                .flex()
-                .flex_row()
-                .items_center()
+                .hbox_center()
                 .justify_between()
                 .gap(px(8.0))
                 .bg(hsla(if sel { p.selected } else { p.raised }))

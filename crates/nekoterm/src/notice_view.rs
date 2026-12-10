@@ -9,9 +9,10 @@
 //! text, never as markup or a link.
 
 use crate::pane_origin::RestoreTarget;
+use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
-use crate::ui::widgets::{ButtonKind, button};
+use crate::ui::widgets::{Btn, ButtonKind, button};
 use crate::update::restore::{TabKind, TabRecord};
 use crate::whats_new::WhatsNew;
 use gpui::{
@@ -314,8 +315,7 @@ impl Render for NoticeView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
         let mut col = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(10.0))
             .p(px(24.0))
             .max_w(px(760.0))
@@ -339,7 +339,7 @@ impl Render for NoticeView {
                             .child("This release has no notes."),
                     );
                 } else {
-                    let mut lines = div().flex().flex_col().px_2().py_1().text_size(px(13.0));
+                    let mut lines = div().vbox().px_2().py_1().text_size(px(13.0));
                     for line in w.notes.lines() {
                         lines = lines.child(div().min_h(px(8.0)).child(line.to_string()));
                     }
@@ -368,9 +368,7 @@ impl Render for NoticeView {
                             action: WelcomeAction,
                             cx: &mut Context<Self>| {
                     div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
+                        .hbox_center()
                         .justify_between()
                         .gap(px(12.0))
                         .px(px(12.0))
@@ -381,8 +379,7 @@ impl Render for NoticeView {
                         .bg(hsla(p.panel))
                         .child(
                             div()
-                                .flex()
-                                .flex_col()
+                                .vbox()
                                 .gap(px(2.0))
                                 .child(div().text_size(px(13.0)).child(label))
                                 .child(
@@ -405,8 +402,7 @@ impl Render for NoticeView {
                 };
                 col = col.child(
                     div()
-                        .flex()
-                        .flex_col()
+                        .vbox()
                         .gap(px(8.0))
                         .pt(px(6.0))
                         .child(card(
@@ -452,9 +448,7 @@ impl Render for NoticeView {
                 );
                 col = col.child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
+                        .hbox_center()
                         .justify_between()
                         .pt(px(6.0))
                         .child(
@@ -462,16 +456,9 @@ impl Render for NoticeView {
                                 "Tip: press Ctrl+Shift+P anytime for the Command Palette, or Ctrl+Shift+W to close this tab.",
                             ),
                         )
-                        .child(button(
-                            "welcome-close",
-                            "Close tab",
-                            ButtonKind::Secondary,
-                            true,
-                            &p,
-                            cx.listener(|_this, _e: &gpui::ClickEvent, _w, cx| {
+                        .child(Btn::secondary("welcome-close", "Close tab", &p).on(cx.listener(|_this, _e: &gpui::ClickEvent, _w, cx| {
                                 cx.emit(NoticeEvent::Close);
-                            }),
-                        )),
+                            }))),
                 );
             }
             NoticeKind::Reconnect(r) => {
@@ -483,26 +470,22 @@ impl Render for NoticeView {
                 if let Some(a) = address_of(r) {
                     col = col.child(div().child(format!("Address: {a}")));
                 }
-                col = col.child(
-                    div()
-                        .flex()
-                        .gap(px(8.0))
-                        .child(button(
-                            "restored-reconnect",
-                            "Reconnect",
-                            ButtonKind::Primary,
-                            true,
-                            &p,
-                            cx.listener(|_this, _e: &gpui::ClickEvent, _w, cx| {
-                                cx.emit(NoticeEvent::Reconnect)
-                            }),
-                        ))
-                        .child(
-                            div()
-                                .text_color(hsla(p.text_dim))
-                                .child("or press Enter. Ctrl+Shift+W closes this tab."),
-                        ),
-                );
+                col =
+                    col.child(
+                        div()
+                            .flex()
+                            .gap(px(8.0))
+                            .child(Btn::primary("restored-reconnect", "Reconnect", &p).on(
+                                cx.listener(|_this, _e: &gpui::ClickEvent, _w, cx| {
+                                    cx.emit(NoticeEvent::Reconnect)
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .text_color(hsla(p.text_dim))
+                                    .child("or press Enter. Ctrl+Shift+W closes this tab."),
+                            ),
+                    );
             }
             NoticeKind::SessionReconnect { record: r, error } => {
                 let connecting = self.gate.is_busy();
@@ -522,35 +505,33 @@ impl Render for NoticeView {
                     }
                 }
                 let mut row = div()
-                    .flex()
-                    .items_center()
+                    .flex_items_center()
                     .gap(px(8.0))
-                    .child(button(
-                        "session-reconnect",
-                        if connecting {
-                            "Connecting..."
-                        } else {
-                            "Reconnect"
-                        },
-                        ButtonKind::Primary,
-                        !connecting,
-                        &p,
-                        cx.listener(|this, _e: &gpui::ClickEvent, _w, cx| {
-                            if !this.gate.is_busy() {
-                                cx.emit(NoticeEvent::Reconnect);
-                            }
-                        }),
-                    ))
-                    .child(button(
-                        "session-reconnect-close",
-                        "Close pane",
-                        ButtonKind::Secondary,
-                        true,
-                        &p,
-                        cx.listener(|_this, _e: &gpui::ClickEvent, _w, cx| {
-                            cx.emit(NoticeEvent::Close)
-                        }),
-                    ));
+                    .child(
+                        Btn::primary(
+                            "session-reconnect",
+                            if connecting {
+                                "Connecting..."
+                            } else {
+                                "Reconnect"
+                            },
+                            &p,
+                        )
+                        .enabled(!connecting)
+                        .on(cx.listener(
+                            |this, _e: &gpui::ClickEvent, _w, cx| {
+                                if !this.gate.is_busy() {
+                                    cx.emit(NoticeEvent::Reconnect);
+                                }
+                            },
+                        )),
+                    )
+                    .child(
+                        Btn::secondary("session-reconnect-close", "Close pane", &p)
+                            .on(cx.listener(|_this, _e: &gpui::ClickEvent, _w, cx| {
+                                cx.emit(NoticeEvent::Close)
+                            })),
+                    );
                 if !connecting {
                     row = row.child(
                         div()
@@ -579,47 +560,45 @@ impl Render for NoticeView {
                         col = col.child(div().text_color(hsla(p.danger)).child(clean));
                     }
                 }
-                let mut row = div().flex().items_center().gap(px(8.0));
+                let mut row = div().flex_items_center().gap(px(8.0));
                 if invalid.is_none() {
-                    row = row.child(button(
-                        "restored-target-reconnect",
-                        if connecting {
-                            "Connecting..."
-                        } else {
-                            "Reconnect"
-                        },
-                        ButtonKind::Primary,
-                        !connecting,
-                        &p,
-                        cx.listener(|this, _e: &gpui::ClickEvent, _w, cx| {
-                            if !this.gate.is_busy() {
-                                cx.emit(NoticeEvent::Reconnect);
-                            }
-                        }),
-                    ));
+                    row = row.child(
+                        Btn::primary(
+                            "restored-target-reconnect",
+                            if connecting {
+                                "Connecting..."
+                            } else {
+                                "Reconnect"
+                            },
+                            &p,
+                        )
+                        .enabled(!connecting)
+                        .on(cx.listener(
+                            |this, _e: &gpui::ClickEvent, _w, cx| {
+                                if !this.gate.is_busy() {
+                                    cx.emit(NoticeEvent::Reconnect);
+                                }
+                            },
+                        )),
+                    );
                 }
-                row = row.child(button(
-                    "notice-restored-target-close",
-                    "Close pane",
-                    ButtonKind::Secondary,
-                    true,
-                    &p,
-                    cx.listener(|_this, _e: &gpui::ClickEvent, _w, cx| cx.emit(NoticeEvent::Close)),
-                ));
+                row = row.child(
+                    Btn::secondary("notice-restored-target-close", "Close pane", &p)
+                        .on(cx.listener(|_this, _e: &gpui::ClickEvent, _w, cx| {
+                            cx.emit(NoticeEvent::Close)
+                        })),
+                );
                 col = col.child(row);
             }
             NoticeKind::Unavailable { title, message } => {
                 let (clean_title, clean_msg) = sanitize_unavailable(title, message);
                 col = col.child(div().text_size(px(20.0)).child(clean_title));
                 col = col.child(div().text_color(hsla(p.text_dim)).child(clean_msg));
-                col = col.child(div().flex().gap(px(8.0)).child(button(
-                    "notice-unavailable-close",
-                    "Close pane",
-                    ButtonKind::Secondary,
-                    true,
-                    &p,
-                    cx.listener(|_this, _e: &gpui::ClickEvent, _w, cx| cx.emit(NoticeEvent::Close)),
-                )));
+                col = col.child(div().flex().gap(px(8.0)).child(
+                    Btn::secondary("notice-unavailable-close", "Close pane", &p).on(cx.listener(
+                        |_this, _e: &gpui::ClickEvent, _w, cx| cx.emit(NoticeEvent::Close),
+                    )),
+                ));
             }
         }
         let mut root = div()

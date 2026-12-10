@@ -4,6 +4,7 @@
 //! asks for the Details dialog, nothing else.
 
 use super::{UpdateController, UpdateEvent};
+use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{Palette, hsla};
 use crate::ui::tooltip::chrome_tooltip;
 use gpui::{
@@ -69,15 +70,12 @@ pub fn mark_button(
     div()
         .id(id)
         .flex_none()
-        .flex()
-        .items_center()
+        .flex_items_center()
         .child(
             div()
                 .w(px(18.0))
                 .h(px(18.0))
-                .flex()
-                .items_center()
-                .justify_center()
+                .flex_center()
                 .rounded(px(9.0))
                 .border_1()
                 .border_color(hsla(p.accent))

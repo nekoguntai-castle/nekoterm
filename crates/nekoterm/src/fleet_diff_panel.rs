@@ -16,11 +16,12 @@ use crate::ui::fleet_diff::{
     DiffLine, DiffResult, FleetDiffStore, FleetRound, NormOptions, PaneClusterKind, PaneEntry,
     PaneOutcome, RoundAnalysis, analyze_round, compute_unified_diff, format_unified_diff,
 };
+use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{self, Palette, hsla, hsla_a, text_on};
 use crate::ui::panes::PaneId;
 use crate::ui::scroll::scroll_container;
 use crate::ui::toast::ToastLevel;
-use crate::ui::widgets::{ButtonKind, badge, button};
+use crate::ui::widgets::{Btn, badge};
 
 /// Default bottom drawer height in logical pixels.
 pub const DEFAULT_HEIGHT: f32 = 240.0;
@@ -466,9 +467,7 @@ impl FleetDiffPanel {
             .w_full()
             .px(px(8.0))
             .py(px(5.0))
-            .flex()
-            .flex_row()
-            .items_center()
+            .hbox_center()
             .gap(px(6.0))
             .bg(row_bg)
             .hover(|s| if selected { s } else { s.bg(hsla(p.hover)) })
@@ -634,9 +633,7 @@ impl FleetDiffPanel {
         };
 
         let mut hdr = div()
-            .flex()
-            .flex_row()
-            .items_center()
+            .hbox_center()
             .justify_between()
             .gap(px(8.0))
             .px(px(10.0))
@@ -655,20 +652,15 @@ impl FleetDiffPanel {
                     .child(header_title),
             );
 
-        let mut actions = div().flex().flex_row().items_center().gap(px(6.0));
+        let mut actions = div().hbox_center().gap(px(6.0));
         if can_set_baseline {
             let lbl = if is_override {
                 "Reset baseline"
             } else {
                 "Use as baseline"
             };
-            actions = actions.child(button(
-                "fleet-use-baseline",
-                lbl,
-                ButtonKind::Ghost,
-                true,
-                p,
-                cx.listener(move |this, _e, _w, cx| {
+            actions = actions.child(Btn::ghost("fleet-use-baseline", lbl, p).on(cx.listener(
+                move |this, _e, _w, cx| {
                     let next = if is_override { None } else { Some(pid) };
                     crate::window_hub::fleet_set_baseline_override(
                         Some(this.window_id),
@@ -678,22 +670,17 @@ impl FleetDiffPanel {
                     );
                     cx.emit(FleetDiffPanelEvent::StateChanged);
                     cx.notify();
-                }),
-            ));
-            actions = actions.child(button(
-                "fleet-copy-output",
-                "Copy output",
-                ButtonKind::Ghost,
-                true,
-                p,
-                cx.listener(|this, _e, _w, cx| this.copy_selected(true, cx)),
-            ));
+                },
+            )));
+            actions = actions.child(
+                Btn::ghost("fleet-copy-output", "Copy output", p)
+                    .on(cx.listener(|this, _e, _w, cx| this.copy_selected(true, cx))),
+            );
         }
         hdr = hdr.child(actions);
 
         let mut body = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .w_full()
             .p(px(8.0))
             .gap(px(4.0))
@@ -708,16 +695,9 @@ impl FleetDiffPanel {
                             .text_color(hsla(p.text_dim))
                             .child("Shell integration (OSC 133) was not detected in this pane, so command output could not be captured."),
                     )
-                    .child(div().flex().pt(px(4.0)).child(button(
-                        "fleet-setup-shell",
-                        "Setup Shell Integration…",
-                        ButtonKind::Primary,
-                        true,
-                        p,
-                        cx.listener(|_this, _e, _w, cx| {
+                    .child(div().flex().pt(px(4.0)).child(Btn::primary("fleet-setup-shell", "Setup Shell Integration…", p).on(cx.listener(|_this, _e, _w, cx| {
                             cx.emit(FleetDiffPanelEvent::OpenShellSetup);
-                        }),
-                    )));
+                        }))));
             }
             PaneOutcome::RedactedHidden => {
                 body = body.child(
@@ -785,16 +765,18 @@ impl FleetDiffPanel {
                             .text_color(hsla(p.text))
                             .child(msg),
                     )
-                    .child(div().flex().pt(px(4.0)).child(button(
-                        "fleet-setup-shell-partial",
-                        "Setup Shell Integration…",
-                        ButtonKind::Secondary,
-                        true,
-                        p,
-                        cx.listener(|_this, _e, _w, cx| {
-                            cx.emit(FleetDiffPanelEvent::OpenShellSetup);
-                        }),
-                    )));
+                    .child(
+                        div().flex().pt(px(4.0)).child(
+                            Btn::secondary(
+                                "fleet-setup-shell-partial",
+                                "Setup Shell Integration…",
+                                p,
+                            )
+                            .on(cx.listener(|_this, _e, _w, cx| {
+                                cx.emit(FleetDiffPanelEvent::OpenShellSetup);
+                            })),
+                        ),
+                    );
             }
             PaneOutcome::Completed {
                 exit_code,
@@ -895,8 +877,7 @@ impl FleetDiffPanel {
                     for (idx, line) in raw_lines.iter().enumerate() {
                         body = body.child(
                             div()
-                                .flex()
-                                .flex_row()
+                                .hbox()
                                 .gap(px(8.0))
                                 .whitespace_nowrap()
                                 .child(
@@ -918,8 +899,7 @@ impl FleetDiffPanel {
             .min_w_0()
             .min_h_0()
             .h_full()
-            .flex()
-            .flex_col()
+            .vbox()
             .bg(hsla(p.bg))
             .child(hdr)
             .child(
@@ -1069,9 +1049,7 @@ impl Render for FleetDiffPanel {
             .unwrap_or_else(|| "Run a command during broadcast to compare outputs".to_string());
 
         let top_bar = div()
-            .flex()
-            .flex_row()
-            .items_center()
+            .hbox_center()
             .gap(px(8.0))
             .px(px(10.0))
             .py(px(5.0))
@@ -1087,18 +1065,13 @@ impl Render for FleetDiffPanel {
             )
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .hbox_center()
                     .gap(px(3.0))
-                    .child(button(
-                        "fleet-round-prev",
-                        "\u{25C4}",
-                        ButtonKind::Ghost,
-                        can_prev,
-                        &p,
-                        cx.listener(|this, _e, _w, cx| this.step_round(-1, cx)),
-                    ))
+                    .child(
+                        Btn::ghost("fleet-round-prev", "\u{25C4}", &p)
+                            .enabled(can_prev)
+                            .on(cx.listener(|this, _e, _w, cx| this.step_round(-1, cx))),
+                    )
                     .child(
                         div()
                             .px(px(4.0))
@@ -1106,14 +1079,11 @@ impl Render for FleetDiffPanel {
                             .text_color(hsla(p.text_dim))
                             .child(step_label),
                     )
-                    .child(button(
-                        "fleet-round-next",
-                        "\u{25BA}",
-                        ButtonKind::Ghost,
-                        can_next,
-                        &p,
-                        cx.listener(|this, _e, _w, cx| this.step_round(1, cx)),
-                    )),
+                    .child(
+                        Btn::ghost("fleet-round-next", "\u{25BA}", &p)
+                            .enabled(can_next)
+                            .on(cx.listener(|this, _e, _w, cx| this.step_round(1, cx))),
+                    ),
             )
             .child(
                 div()
@@ -1151,59 +1121,49 @@ impl Render for FleetDiffPanel {
                 |o| o.ignore_hosts_ips = !o.ignore_hosts_ips,
                 cx,
             ))
-            .child(button(
-                "fleet-view-mode",
-                match self.view_mode {
-                    ViewMode::Diff => "Diff",
-                    ViewMode::Raw => "Raw",
-                },
-                ButtonKind::Secondary,
-                true,
-                &p,
-                cx.listener(|this, _e, _w, cx| {
+            .child(
+                Btn::secondary(
+                    "fleet-view-mode",
+                    match self.view_mode {
+                        ViewMode::Diff => "Diff",
+                        ViewMode::Raw => "Raw",
+                    },
+                    &p,
+                )
+                .on(cx.listener(|this, _e, _w, cx| {
                     this.view_mode = match this.view_mode {
                         ViewMode::Diff => ViewMode::Raw,
                         ViewMode::Raw => ViewMode::Diff,
                     };
                     cx.notify();
-                }),
-            ))
-            .child(button(
-                "fleet-copy-diff",
-                "Copy Diff",
-                ButtonKind::Ghost,
-                round_opt.is_some(),
-                &p,
-                cx.listener(|this, _e, _w, cx| this.copy_selected(false, cx)),
-            ))
-            .child(button(
-                "fleet-clear",
-                "Clear",
-                ButtonKind::Ghost,
-                round_count > 0,
-                &p,
-                cx.listener(|this, _e, _w, cx| {
-                    crate::window_hub::fleet_clear(Some(this.window_id), cx);
-                    this.selected_round_id = None;
-                    this.selected_pane_id = None;
-                    this.pinned_to_older = false;
-                    this.render_cache = None;
-                    cx.emit(FleetDiffPanelEvent::StateChanged);
-                    cx.notify();
-                }),
-            ))
-            .child(button(
-                "fleet-close",
-                "×",
-                ButtonKind::Ghost,
-                true,
-                &p,
-                cx.listener(|_this, _e, _w, cx| cx.emit(FleetDiffPanelEvent::Close)),
-            ));
+                })),
+            )
+            .child(
+                Btn::ghost("fleet-copy-diff", "Copy Diff", &p)
+                    .enabled(round_opt.is_some())
+                    .on(cx.listener(|this, _e, _w, cx| this.copy_selected(false, cx))),
+            )
+            .child(
+                Btn::ghost("fleet-clear", "Clear", &p)
+                    .enabled(round_count > 0)
+                    .on(cx.listener(|this, _e, _w, cx| {
+                        crate::window_hub::fleet_clear(Some(this.window_id), cx);
+                        this.selected_round_id = None;
+                        this.selected_pane_id = None;
+                        this.pinned_to_older = false;
+                        this.render_cache = None;
+                        cx.emit(FleetDiffPanelEvent::StateChanged);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Btn::ghost("fleet-close", "×", &p)
+                    .on(cx.listener(|_this, _e, _w, cx| cx.emit(FleetDiffPanelEvent::Close))),
+            );
 
         let content = match (round_opt, analysis_opt, selected_pane_id) {
             (Some(round), Some(analysis), Some(selected_pid)) => {
-                let mut host_col = div().flex().flex_col().w_full();
+                let mut host_col = div().vbox().w_full();
                 for &idx in ordered_indices {
                     let entry = &round.panes[idx];
                     let kind = analysis
@@ -1225,8 +1185,7 @@ impl Render for FleetDiffPanel {
                     .w(px(HOST_LIST_WIDTH))
                     .flex_none()
                     .h_full()
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .border_r_1()
                     .border_color(hsla(p.border))
                     .child(
@@ -1246,8 +1205,7 @@ impl Render for FleetDiffPanel {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .flex()
-                    .flex_row()
+                    .hbox()
                     .child(left_list)
                     .children(right_pane)
                     .into_any_element()
@@ -1256,9 +1214,7 @@ impl Render for FleetDiffPanel {
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .flex()
-                .items_center()
-                .justify_center()
+                .flex_center()
                 .text_size(px(12.0))
                 .text_color(hsla(p.text_dim))
                 .child("No broadcast rounds captured yet. Start broadcast typing and run a command to compare outputs across hosts.")
@@ -1270,8 +1226,7 @@ impl Render for FleetDiffPanel {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .size_full()
-            .flex()
-            .flex_col()
+            .vbox()
             .bg(p.chrome(p.panel))
             .text_color(hsla(p.text))
             .child(top_bar)

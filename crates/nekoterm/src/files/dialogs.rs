@@ -5,9 +5,10 @@
 use super::board::describe_sizes;
 use super::model::format_mtime;
 use crate::confirm::in_grace;
+use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
-use crate::ui::widgets::{ButtonKind, button, checkbox};
+use crate::ui::widgets::{Btn, checkbox};
 use gpui::{
     Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
     ParentElement, Render, Styled, Window, div, px,
@@ -114,11 +115,7 @@ impl Render for ConflictDialog {
         }
         let p = palette::current(cx);
         let c = &self.conflict;
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .text_color(hsla(p.text));
+        let mut body = div().vbox().gap(px(8.0)).text_color(hsla(p.text));
         if self.prod_lock {
             body = body.child(
                 div()
@@ -200,40 +197,27 @@ impl Render for ConflictDialog {
             .flex()
             .gap(px(8.0))
             .child(
-                button(
-                    "conflict-skip",
-                    "Skip",
-                    ButtonKind::Primary,
-                    true,
-                    &p,
-                    cx.listener(|this, _e, _w, cx| this.choose(ConflictAction::Skip, cx)),
-                )
-                .track_focus(&self.skip_focus),
+                Btn::primary("conflict-skip", "Skip", &p)
+                    .on(cx.listener(|this, _e, _w, cx| this.choose(ConflictAction::Skip, cx)))
+                    .track_focus(&self.skip_focus),
             )
-            .child(button(
-                "conflict-rename",
-                "Keep both",
-                ButtonKind::Secondary,
-                true,
-                &p,
-                cx.listener(|this, _e, _w, cx| this.choose(ConflictAction::Rename, cx)),
-            ))
-            .child(button(
-                "conflict-overwrite",
-                "Overwrite",
-                ButtonKind::Danger,
-                Self::action_allowed(ConflictAction::Overwrite, self.prod_lock, self.prod_armed),
-                &p,
-                cx.listener(|this, _e, _w, cx| this.choose(ConflictAction::Overwrite, cx)),
-            ))
-            .child(button(
-                "conflict-cancel",
-                "Cancel transfer",
-                ButtonKind::Secondary,
-                true,
-                &p,
-                cx.listener(|this, _e, _w, cx| this.choose(ConflictAction::Cancel, cx)),
-            ))
+            .child(
+                Btn::secondary("conflict-rename", "Keep both", &p)
+                    .on(cx.listener(|this, _e, _w, cx| this.choose(ConflictAction::Rename, cx))),
+            )
+            .child(
+                Btn::danger("conflict-overwrite", "Overwrite", &p)
+                    .enabled(Self::action_allowed(
+                        ConflictAction::Overwrite,
+                        self.prod_lock,
+                        self.prod_armed,
+                    ))
+                    .on(cx.listener(|this, _e, _w, cx| this.choose(ConflictAction::Overwrite, cx))),
+            )
+            .child(
+                Btn::secondary("conflict-cancel", "Cancel transfer", &p)
+                    .on(cx.listener(|this, _e, _w, cx| this.choose(ConflictAction::Cancel, cx))),
+            )
             .into_any_element();
         div()
             .id("conflict-dialog")

@@ -4,11 +4,12 @@
 //! `modal_frame`; the root shows it in a backdrop and traps Tab inside it.
 
 use crate::app::{AppRequest, ConfirmSpec, PromptSpec};
+use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
-use crate::ui::widgets::{ButtonKind, button};
+use crate::ui::widgets::{Btn, ButtonKind, button};
 use gpui::{
     AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
     IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, Styled, Subscription, Window,
@@ -465,8 +466,7 @@ impl Render for ConfirmDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
         let mut body = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .flex_1()
             .min_h_0()
             .gap(px(8.0))
@@ -476,8 +476,7 @@ impl Render for ConfirmDialog {
             let mut list = scroll_container("confirm-details", &self.scroll, &p)
                 .flex_1()
                 .min_h_0()
-                .flex()
-                .flex_col()
+                .vbox()
                 .gap(px(6.0))
                 .p(px(8.0))
                 .border_1()
@@ -488,8 +487,7 @@ impl Render for ConfirmDialog {
                 let color = if l.danger { p.danger } else { p.text };
                 list = list.child(
                     div()
-                        .flex()
-                        .flex_col()
+                        .vbox()
                         .child(
                             div()
                                 .text_size(px(11.0))
@@ -505,8 +503,7 @@ impl Render for ConfirmDialog {
             field.update(cx, |f, _| f.set_palette(p));
             body = body.child(
                 div()
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .gap(px(4.0))
                     .child(
                         div()
@@ -519,13 +516,8 @@ impl Render for ConfirmDialog {
         }
         let confirm_enabled = self.phrase_ready(cx);
         let alt_button = self.spec.alt.as_ref().map(|alt| {
-            button(
-                "alt",
-                crate::ui::display::display_text(&alt.label, 80),
-                ButtonKind::Secondary,
-                true,
-                &p,
-                cx.listener(|this, _e: &gpui::ClickEvent, window, cx| {
+            Btn::secondary("alt", crate::ui::display::display_text(&alt.label, 80), &p)
+                .on(cx.listener(|this, _e: &gpui::ClickEvent, window, cx| {
                     if !confirm_click_in_grace(
                         this.spec.danger,
                         this.opened,
@@ -533,28 +525,21 @@ impl Render for ConfirmDialog {
                     ) {
                         this.choose_alt(window, cx)
                     }
-                }),
-            )
-            .track_focus(&self.alt_focus)
+                }))
+                .track_focus(&self.alt_focus)
         });
         let footer = div()
             .flex()
             .gap(px(8.0))
             .child(
-                button(
-                    "cancel",
-                    "Cancel",
-                    ButtonKind::Secondary,
-                    true,
-                    &p,
-                    cx.listener(|this, e: &gpui::ClickEvent, _w, cx| {
+                Btn::secondary("cancel", "Cancel", &p)
+                    .on(cx.listener(|this, e: &gpui::ClickEvent, _w, cx| {
                         // The key-up of a key typed before the dialog appeared must not click.
                         if !this.keyboard_click_too_early(e) {
                             cx.emit(AppRequest::CloseDialog)
                         }
-                    }),
-                )
-                .track_focus(&self.cancel_focus),
+                    }))
+                    .track_focus(&self.cancel_focus),
             )
             .children(alt_button)
             .child(
@@ -675,8 +660,7 @@ impl Render for PromptDialog {
         let p = palette::current(cx);
         self.field.update(cx, |f, _| f.set_palette(p));
         let mut body = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(6.0))
             .child(
                 div()
@@ -691,22 +675,14 @@ impl Render for PromptDialog {
         let footer = div()
             .flex()
             .gap(px(8.0))
-            .child(button(
-                "cancel",
-                "Cancel",
-                ButtonKind::Secondary,
-                true,
-                &p,
-                cx.listener(|_t, _e, _w, cx| cx.emit(AppRequest::CloseDialog)),
-            ))
-            .child(button(
-                "ok",
-                self.spec.confirm_label.clone(),
-                ButtonKind::Primary,
-                true,
-                &p,
-                cx.listener(|this, _e, window, cx| this.accept(window, cx)),
-            ))
+            .child(
+                Btn::secondary("cancel", "Cancel", &p)
+                    .on(cx.listener(|_t, _e, _w, cx| cx.emit(AppRequest::CloseDialog))),
+            )
+            .child(
+                Btn::primary("ok", self.spec.confirm_label.clone(), &p)
+                    .on(cx.listener(|this, _e, window, cx| this.accept(window, cx))),
+            )
             .into_any_element();
         div()
             .id("prompt-dialog")

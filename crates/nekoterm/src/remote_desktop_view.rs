@@ -8,9 +8,10 @@ use crate::disconnect::{self, Action, FormKind, KeyOutcome, Mods, Reason};
 use crate::pane_question::{Kind, Question, QuestionId};
 use crate::session_down::StartKind;
 use crate::theme::Theme;
+use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::text_field::{FieldEvent, TextField};
-use crate::ui::widgets::{ButtonKind, button, checkbox, message};
+use crate::ui::widgets::{Btn, checkbox, message};
 use crate::view::TermSettings;
 use gpui::{
     AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, Corners, Entity,
@@ -2436,9 +2437,7 @@ impl RemoteDesktopView {
         div()
             .h(px(BAR_HEIGHT))
             .w_full()
-            .flex()
-            .flex_row()
-            .items_center()
+            .hbox_center()
             .gap(px(6.0))
             .px(px(8.0))
             .bg(hsla(p.panel))
@@ -2629,9 +2628,7 @@ impl Render for RemoteDesktopView {
                 div()
                     .flex_1()
                     .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
+                    .flex_center()
                     .bg(hsla(p.bg))
                     .child(
                         div()
@@ -2641,8 +2638,7 @@ impl Render for RemoteDesktopView {
                             .border_1()
                             .border_color(hsla(p.border))
                             .rounded(px(6.0))
-                            .flex()
-                            .flex_col()
+                            .vbox()
                             .gap(px(10.0))
                             .child(
                                 div()
@@ -2677,28 +2673,17 @@ impl Render for RemoteDesktopView {
                             })
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_row()
+                                    .hbox()
                                     .justify_end()
                                     .gap(px(8.0))
-                                    .child(button(
-                                        "rd-pw-cancel",
-                                        "Cancel",
-                                        ButtonKind::Secondary,
-                                        true,
-                                        &p,
+                                    .child(Btn::secondary("rd-pw-cancel", "Cancel", &p).on(
                                         cx.listener(|this, _e, _w, cx| {
                                             this.phase = Phase::Down(Reason::Cancelled);
                                             cx.emit(RemoteDesktopViewEvent::WantsFocus);
                                             cx.notify();
                                         }),
                                     ))
-                                    .child(button(
-                                        "rd-pw-ok",
-                                        "Connect",
-                                        ButtonKind::Primary,
-                                        true,
-                                        &p,
+                                    .child(Btn::primary("rd-pw-ok", "Connect", &p).on(
                                         cx.listener(|this, _e, w, cx| {
                                             this.submit_password_prompt(w, cx);
                                         }),
@@ -2710,9 +2695,7 @@ impl Render for RemoteDesktopView {
             Phase::Connecting => div()
                 .flex_1()
                 .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
+                .flex_center()
                 .bg(hsla(p.bg))
                 .text_color(hsla(p.text_dim))
                 .child(format!(
@@ -2821,8 +2804,7 @@ impl Render for RemoteDesktopView {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_key_up(cx.listener(Self::on_key_up))
             .size_full()
-            .flex()
-            .flex_col()
+            .vbox()
             .bg(hsla(p.bg))
             .child(bar)
             .child(body)
