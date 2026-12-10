@@ -2,7 +2,7 @@
 
 Back to the [README](../README.md) · Live engineering tracker: [TRACKER.md](TRACKER.md) · Future releases: [ROADMAP.md](ROADMAP.md).
 
-This page summarizes what is working and verified in the `v0.1.1` codebase, along with known limits and unverified areas. Where details differ, [TRACKER.md](TRACKER.md) is the authoritative engineering record.
+This page summarizes what is working and verified in the `v0.1.1` codebase, along with known limits and unverified areas. Where details differ, [TRACKER.md](TRACKER.md), with the newer item files in [tracker/](tracker/README.md), is the authoritative engineering record.
 
 ## Working and verified
 
