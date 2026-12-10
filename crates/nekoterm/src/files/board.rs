@@ -893,6 +893,8 @@ pub enum CloseDecision {
         failed: usize,
         /// Active or pending remote-edit sessions open in a local editor.
         edits: usize,
+        /// Names of edited files whose changes the server does not have (a copy is kept).
+        unsent: Vec<String>,
         /// Folders where a hidden partial file may stay if the clean-up does not finish in time.
         places: Vec<String>,
     },
@@ -924,6 +926,7 @@ pub fn close_decision(rows: &[Row]) -> CloseDecision {
             waiting,
             failed,
             edits: 0,
+            unsent: Vec::new(),
             places,
         }
     }
@@ -947,6 +950,7 @@ impl CloseDecision {
     pub fn merge(all: impl IntoIterator<Item = CloseDecision>) -> CloseDecision {
         let (mut ru, mut qu, mut pa, mut wa, mut fa, mut ed) = (0, 0, 0, 0, 0, 0);
         let mut places: Vec<String> = Vec::new();
+        let mut unsent: Vec<String> = Vec::new();
         for d in all {
             if let CloseDecision::Ask {
                 running,
@@ -955,9 +959,11 @@ impl CloseDecision {
                 waiting,
                 failed,
                 edits,
+                unsent: u,
                 places: p,
             } = d
             {
+                unsent.extend(u);
                 ru += running;
                 qu += queued;
                 pa += paused;
@@ -981,6 +987,7 @@ impl CloseDecision {
                 waiting: wa,
                 failed: fa,
                 edits: ed,
+                unsent,
                 places,
             }
         }
@@ -1000,6 +1007,7 @@ impl CloseDecision {
                 waiting: 0,
                 failed: 0,
                 edits: 0,
+                unsent: Vec::new(),
                 places: Vec::new(),
             },
             CloseDecision::Ask {
@@ -1009,6 +1017,7 @@ impl CloseDecision {
                 waiting,
                 failed,
                 edits,
+                unsent,
                 places,
             } => CloseDecision::Ask {
                 running,
@@ -1017,6 +1026,7 @@ impl CloseDecision {
                 waiting,
                 failed,
                 edits,
+                unsent,
                 places,
             },
         }
@@ -1031,6 +1041,7 @@ impl CloseDecision {
             waiting,
             failed,
             edits,
+            unsent,
             places,
         } = self
         else {
@@ -1041,6 +1052,18 @@ impl CloseDecision {
             out.push(format!(
                 "{edits} remote file{} open in a local editor. Closing stops editing and removes temporary copies.",
                 if *edits == 1 { " is" } else { "s are" }
+            ));
+        }
+        if !unsent.is_empty() {
+            let shown: Vec<&str> = unsent.iter().take(3).map(String::as_str).collect();
+            out.push(format!(
+                "Changes to {}{} are not uploaded yet: a copy is kept in the edit-kept folder.",
+                shown.join(", "),
+                if unsent.len() > 3 {
+                    format!(" and {} more", unsent.len() - 3)
+                } else {
+                    String::new()
+                }
             ));
         }
         let n = self.unfinished();
@@ -2006,6 +2029,7 @@ mod tests {
                 waiting: 0,
                 failed: 0,
                 edits: 0,
+                unsent: Vec::new(),
                 places: vec![]
             }
         );
@@ -2037,6 +2061,7 @@ mod tests {
                 waiting: 0,
                 failed: 1,
                 edits: 0,
+                unsent: Vec::new(),
                 places: vec!["/home/x/Downloads".into()]
             }
         );
@@ -2065,6 +2090,7 @@ mod tests {
             waiting: 0,
             failed: 1,
             edits: 1,
+            unsent: Vec::new(),
             places: vec!["/a".into()],
         };
         let b = CloseDecision::Ask {
@@ -2074,6 +2100,7 @@ mod tests {
             waiting: 0,
             failed: 0,
             edits: 2,
+            unsent: Vec::new(),
             places: vec!["/a".into(), "/b".into()],
         };
         assert_eq!(
@@ -2085,6 +2112,7 @@ mod tests {
                 waiting: 0,
                 failed: 1,
                 edits: 3,
+                unsent: Vec::new(),
                 places: vec!["/a".into(), "/b".into()]
             }
         );
@@ -2095,8 +2123,29 @@ mod tests {
             waiting: 0,
             failed: 0,
             edits: 1,
+            unsent: Vec::new(),
             places: vec![],
         };
+        let with_unsent = CloseDecision::Ask {
+            running: 0,
+            queued: 0,
+            paused: 0,
+            waiting: 0,
+            failed: 0,
+            edits: 1,
+            unsent: vec!["notes.txt".into()],
+            places: vec![],
+        };
+        let text = with_unsent.describe(5);
+        assert!(
+            text.contains("notes.txt") && text.contains("kept"),
+            "{text}"
+        );
+        assert!(
+            CloseDecision::merge([with_unsent.clone(), with_unsent])
+                .describe(5)
+                .contains("notes.txt, notes.txt")
+        );
         let desc = edits_only.describe(5);
         assert!(desc.contains("1 remote file is open in a local editor"));
         assert!(!desc.contains(".nekopart"));
@@ -2334,6 +2383,7 @@ mod tests {
                 waiting: 0,
                 failed: 0,
                 edits: 0,
+                unsent: Vec::new(),
                 places: Vec::new(),
             }
         );
@@ -2346,6 +2396,7 @@ mod tests {
             waiting: 0,
             failed: 0,
             edits: 0,
+            unsent: Vec::new(),
             places: vec!["/srv".into()],
         }
         .with_extra_queued(3);
@@ -2358,6 +2409,7 @@ mod tests {
                 waiting: 0,
                 failed: 0,
                 edits: 0,
+                unsent: Vec::new(),
                 places: vec!["/srv".into()],
             }
         );

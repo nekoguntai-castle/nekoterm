@@ -3371,6 +3371,14 @@ impl SshView {
                 // browser so its Slot and TransferQueue can never upload to or delete on the new host.
                 dropped_files_pending = f.read(cx).has_pending_uploads();
                 f.update(cx, |f, _| f.drop_gpu_images(window));
+                let note = f.update(cx, |f, _| {
+                    f.keep_unsent_before_drop(
+                        "The connection target changed: stopped local editing.",
+                    )
+                });
+                if let Some(note) = note {
+                    cx.emit(SshEvent::Notice(note));
+                }
                 self.files = None;
                 self._files_sub = None;
             } else {
@@ -4646,6 +4654,14 @@ impl SshView {
             if let Some((_, f)) = self.files.take() {
                 let imgs = f.update(cx, |f, _| f.take_gpu_images());
                 self.retired_files_images.extend(imgs);
+                let note = f.update(cx, |f, _| {
+                    f.keep_unsent_before_drop(
+                        "The connection target changed: stopped local editing.",
+                    )
+                });
+                if let Some(note) = note {
+                    cx.emit(SshEvent::Notice(note));
+                }
             }
             self._files_sub = None;
         }
@@ -4673,6 +4689,14 @@ impl SshView {
                     f.read(cx).has_unfinished_work() || !self.pending_drop_uploads.is_empty();
                 let imgs = f.update(cx, |f, _| f.take_gpu_images());
                 self.retired_files_images.extend(imgs);
+                let note = f.update(cx, |f, _| {
+                    f.keep_unsent_before_drop(
+                        "The connection route changed: stopped local editing.",
+                    )
+                });
+                if let Some(note) = note {
+                    cx.emit(SshEvent::Notice(note));
+                }
                 self.files = None;
                 self._files_sub = None;
                 self.pending_drop_uploads.clear();

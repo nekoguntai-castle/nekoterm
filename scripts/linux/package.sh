@@ -122,7 +122,7 @@ if [ "$SKIP_NOTICES" -eq 0 ]; then
     [ -f "$NOTICES" ] || { echo "package.sh: --notices not found: $NOTICES" >&2; exit 1; }
     cp "$NOTICES" "$STAGE/licenses/THIRD-PARTY-RUST.txt"
   else
-    python3 "$ROOT/scripts/linux/gen-third-party.py" \
+    python3 "$ROOT/scripts/gen-third-party.py" --platform linux \
       --target "$TRIPLE" \
       --output "$STAGE/licenses/THIRD-PARTY-RUST.txt"
   fi
