@@ -1460,5 +1460,13 @@ fn the_restart_records_hold_a_session_once_whatever_its_tmux_windows(cx: &mut Te
             attached, before,
             "tmux panes add no record and the gateway keeps what it was opened as"
         );
+        // Shutdown empties the gateway map, after which the tmux panes read as plain local
+        // panes: records taken then would hold them. This is why the restart reads first.
+        let _ = r.begin_window_shutdown(cx);
+        let after_shutdown = r.restore_records_public(cx);
+        assert_ne!(
+            after_shutdown, attached,
+            "records read after shutdown would include the tmux panes"
+        );
     });
 }
