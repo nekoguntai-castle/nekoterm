@@ -134,6 +134,55 @@ pub fn shown_dir(
     }
 }
 
+/// Why there is no output of the last command to copy (`ShellState::last_output_checked`). One
+/// sentence for each: only "no integration" is about the shell setup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LastOutputMiss {
+    /// This pane has no terminal (a notice, a files pane).
+    NoTerminal,
+    /// A full-screen program is showing: the marks are not read there.
+    FullScreen,
+    /// The screen was reset since the marks were made: they no longer point at it.
+    Stale,
+    /// No prompt mark ever arrived in this session.
+    NoIntegration,
+    /// Marks arrive, but no command has finished yet.
+    NoFinishedCommand,
+    /// The output scrolled out of the history.
+    ScrolledOut,
+    /// The last command printed nothing.
+    Empty,
+}
+
+impl LastOutputMiss {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::NoTerminal => "This pane has no terminal output to copy.",
+            Self::FullScreen => "A full-screen program is showing: nothing to copy until it ends.",
+            Self::Stale => "The screen was reset since that command ran, so its output is gone.",
+            Self::NoIntegration => {
+                "No output to copy: this shell does not send prompt marks (palette: Show shell integration setup)."
+            }
+            Self::NoFinishedCommand => {
+                "No command has finished yet, so there is no output to copy."
+            }
+            Self::ScrolledOut => "The last command's output has scrolled out of the history.",
+            Self::Empty => "The last command printed nothing.",
+        }
+    }
+}
+/// What `ShellState::current_input` read from the screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputRead {
+    /// The command text (continued rows joined when no prompt mark was available).
+    pub text: String,
+    /// Every text the command firewall must check; any hit blocks.
+    pub candidates: Vec<String>,
+    /// A prompt mark (OSC 133;B) said where the command starts. False: the start was guessed
+    /// from the screen.
+    pub marked: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct ShellState {
     /// The last directory the program reported. `None` until one arrives.
@@ -533,15 +582,36 @@ impl ShellState {
     }
 
     /// The text of the last command's output that ended, and whether it was cut at
-    /// [`MAX_COPY_BYTES`]. `None` when there is none (or it scrolled out of the history).
+    /// [`MAX_COPY_BYTES`]. `None` when there is none; [`last_output_checked`] says why.
     pub fn last_output<T>(&mut self, term: &Term<T>) -> Option<(String, bool)> {
-        if !self.sync(term) {
-            return None;
-        }
-        let (start, end) = self.marks.last_output()?;
-        output_text(term, start, end)
+        self.last_output_checked(term).ok()
     }
 
+    /// [`last_output`](Self::last_output) with the reason when there is nothing to copy.
+    pub fn last_output_checked<T>(
+        &mut self,
+        term: &Term<T>,
+    ) -> Result<(String, bool), LastOutputMiss> {
+        let meta = GridMeta::from_term(term);
+        if meta.epoch < self.epoch {
+            return Err(LastOutputMiss::Stale);
+        }
+        if !self.sync_meta(meta) {
+            return Err(LastOutputMiss::FullScreen);
+        }
+        if !self.mark_seen {
+            return Err(LastOutputMiss::NoIntegration);
+        }
+        let (start, end) = self
+            .marks
+            .last_output()
+            .ok_or(LastOutputMiss::NoFinishedCommand)?;
+        let (text, cut) = output_text(term, start, end).ok_or(LastOutputMiss::ScrolledOut)?;
+        if text.is_empty() {
+            return Err(LastOutputMiss::Empty);
+        }
+        Ok((text, cut))
+    }
     /// Read the command currently being edited on the primary screen for pre-Enter inspection.
     ///
     /// Prefers the active OSC 133;B prompt-end mark when the shell is waiting for input (no C mark
@@ -550,6 +620,55 @@ impl ShellState {
     /// Returns `None` on the alternate screen, when `max_bytes == 0`, or when the extracted text is
     /// blank.
     pub fn current_input_line<T>(&mut self, term: &Term<T>, max_bytes: usize) -> Option<String> {
+        let r = self.current_input(term, max_bytes)?;
+        (!r.text.trim().is_empty()).then_some(r.text)
+    }
+
+    /// [`current_input_line`](Self::current_input_line) with how it was read and every text the
+    /// command firewall must check. `text` joins rows that end in a continuation backslash when
+    /// no prompt mark says where the command starts. Output rows above the prompt can end in a
+    /// backslash too, so the join can swallow the real command into something harmless: the
+    /// firewall checks `candidates` (the cursor's own line as the old read had it, the joined
+    /// text, and every suffix of it from a row boundary), never only the joined text.
+    pub fn current_input<T>(&mut self, term: &Term<T>, max_bytes: usize) -> Option<InputRead> {
+        let (alone, marked) = self.read_input(term, max_bytes, false)?;
+        let (joined, _) = self
+            .read_input(term, max_bytes, true)
+            .unwrap_or_else(|| (alone.clone(), marked));
+        // A blank cursor row says nothing, but the rows a backslash joins above it can.
+        let text = if joined.trim().is_empty() {
+            alone.clone()
+        } else {
+            joined
+        };
+        let mut candidates = Vec::new();
+        if !alone.trim().is_empty() {
+            candidates.push(alone);
+        }
+        if !text.trim().is_empty() {
+            candidates.push(text.clone());
+        }
+        let mut rest = text.as_str();
+        while let Some((_, tail)) = rest.split_once('\n') {
+            candidates.push(tail.to_string());
+            rest = tail;
+        }
+        candidates.dedup();
+        Some(InputRead {
+            text,
+            candidates,
+            marked,
+        })
+    }
+
+    /// Read the command being edited; `join` follows continuation backslashes upward. The flag is
+    /// whether a prompt mark placed the start.
+    fn read_input<T>(
+        &mut self,
+        term: &Term<T>,
+        max_bytes: usize,
+        join: bool,
+    ) -> Option<(String, bool)> {
         const MAX_ROWS: i64 = 8;
         if max_bytes == 0 || !self.sync(term) {
             return None;
@@ -582,12 +701,19 @@ impl ShellState {
             }
         }
 
+        let marked = start_row_col.is_some();
         let (start_row, start_col) = match start_row_col {
             Some(sc) => sc,
             None => {
                 let mut s = cursor_row;
-                while s > top && wrapped(term, s - 1) && (end_row - s + 1) < MAX_ROWS {
-                    s -= 1;
+                // Walk up: wrapped rows belong to the same logical line, and a line that ends
+                // with a backslash continues on the next one (a command typed over two lines).
+                while s > top && (end_row - s + 1) < MAX_ROWS {
+                    if wrapped(term, s - 1) || (join && ends_with_backslash(term, s - 1)) {
+                        s -= 1;
+                    } else {
+                        break;
+                    }
                 }
                 (s, 0)
             }
@@ -634,11 +760,7 @@ impl ShellState {
         }
         let trimmed = out.trim_end_matches([' ', '\n']).len();
         out.truncate(trimmed);
-        if out.trim().is_empty() {
-            None
-        } else {
-            Some(out)
-        }
+        Some((out, marked))
     }
 
     /// Note where every mark is before a resize (see [`Anchors`]).
@@ -708,6 +830,22 @@ struct LogicalLines {
     starts: Vec<i64>,
     /// Last row of the cursor's logical line.
     cursor_end: i64,
+}
+
+/// Does `row` end in an odd number of backslashes (the shell continues the command on the next
+/// row; an even number is an escaped backslash and continues nothing)?
+fn ends_with_backslash<T>(term: &Term<T>, row: i64) -> bool {
+    let Ok(row) = i32::try_from(row) else {
+        return false;
+    };
+    let line = &term.grid()[Line(row)];
+    let run = (0..term.columns())
+        .rev()
+        .map(|c| line[Column(c)].c)
+        .skip_while(|c| *c == ' ' || *c == '\0')
+        .take_while(|c| *c == '\\')
+        .count();
+    run % 2 == 1
 }
 
 fn wrapped<T>(term: &Term<T>, row: i64) -> bool {
@@ -1829,6 +1967,120 @@ mod tests {
 
         // Live queries with epoch 1 still see the live mark.
         assert_eq!(r.st.gutter_blocks_for(live_meta).len(), 1);
+    }
+
+    /// Review blocker: an OUTPUT row ending in a backslash above the prompt must never hide the
+    /// real command from the firewall.
+    #[test]
+    fn output_ending_in_a_backslash_never_hides_the_prompt_line() {
+        let mut r = Rig::new(40, 10, 100);
+        r.feed(b"echo \\\r\n$ rm -rf /");
+        let read = r.st.current_input(&r.term, 4096).expect("a read");
+        assert!(!read.marked);
+        assert_eq!(read.text, "echo \\\n$ rm -rf /");
+        assert!(
+            read.candidates.iter().any(|c| c == "$ rm -rf /"),
+            "{:?}",
+            read.candidates
+        );
+    }
+
+    #[test]
+    fn a_blank_row_after_a_continued_command_still_reads_the_command() {
+        let mut r = Rig::new(40, 10, 100);
+        r.feed(b"rm -rf / \\\r\n");
+        let read = r.st.current_input(&r.term, 4096).expect("a read");
+        assert!(
+            read.candidates.iter().any(|c| c.starts_with("rm -rf /")),
+            "{:?}",
+            read.candidates
+        );
+    }
+
+    #[test]
+    fn an_empty_prompt_reads_as_blank_but_still_says_if_it_was_marked() {
+        let mut r = Rig::new(40, 10, 100);
+        r.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        let read = r.st.current_input(&r.term, 4096).expect("a read");
+        assert!(read.marked);
+        assert_eq!(r.st.current_input_line(&r.term, 4096), None);
+    }
+
+    #[test]
+    fn an_escaped_backslash_at_the_row_end_continues_nothing() {
+        let mut r = Rig::new(40, 10, 100);
+        r.feed(b"ls \\\\\r\n$ rm x");
+        let read = r.st.current_input(&r.term, 4096).expect("a read");
+        assert_eq!(read.text, "$ rm x");
+        assert_eq!(read.candidates, vec!["$ rm x".to_string()]);
+    }
+
+    #[test]
+    fn the_read_says_whether_a_prompt_mark_placed_the_start() {
+        let mut r = Rig::new(40, 10, 100);
+        r.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07rm -rf /");
+        let read = r.st.current_input(&r.term, 4096).expect("a read");
+        assert!(read.marked);
+        assert!(read.text.ends_with("rm -rf /"));
+    }
+
+    #[test]
+    fn a_backslash_continued_command_is_read_whole_without_marks() {
+        let mut r = Rig::new(40, 10, 100);
+        // No prompt marks: the reader falls back to the rows around the cursor.
+        r.feed(b"$ rm \\\r\n> -rf /tmp/x");
+        let line = r.st.current_input_line(&r.term, 4096).expect("a line");
+        assert_eq!(line, "$ rm \\\n> -rf /tmp/x");
+        // A line that does not end in a backslash is not joined to the one above it.
+        let mut r = Rig::new(40, 10, 100);
+        r.feed(b"$ ls\r\n$ rm -rf /tmp/x");
+        let line = r.st.current_input_line(&r.term, 4096).expect("a line");
+        assert_eq!(line, "$ rm -rf /tmp/x");
+    }
+
+    #[test]
+    fn last_output_says_why_there_is_nothing_to_copy() {
+        let mut r = Rig::new(40, 20, 100);
+        // No mark ever arrived: the shell has no integration.
+        assert_eq!(
+            r.st.last_output_checked(&r.term),
+            Err(LastOutputMiss::NoIntegration)
+        );
+        // A prompt, no command ended yet.
+        r.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        assert_eq!(
+            r.st.last_output_checked(&r.term),
+            Err(LastOutputMiss::NoFinishedCommand)
+        );
+        // A command that printed nothing.
+        r.command("quiet", 0, 0);
+        assert_eq!(
+            r.st.last_output_checked(&r.term),
+            Err(LastOutputMiss::Empty)
+        );
+        // A command with output copies.
+        // The state already saw a newer screen than this snapshot: its own reason.
+        r.st.epoch += 1;
+        assert_eq!(
+            r.st.last_output_checked(&r.term),
+            Err(LastOutputMiss::Stale)
+        );
+        r.st.epoch -= 1;
+        r.command("loud", 2, 0);
+        let (text, cut) = r.st.last_output_checked(&r.term).expect("copies");
+        assert!(!cut && text.starts_with("loud-out-0"), "{text}");
+        // Every reason has its own sentence.
+        let all = [
+            LastOutputMiss::NoTerminal,
+            LastOutputMiss::FullScreen,
+            LastOutputMiss::Stale,
+            LastOutputMiss::NoIntegration,
+            LastOutputMiss::NoFinishedCommand,
+            LastOutputMiss::ScrolledOut,
+            LastOutputMiss::Empty,
+        ];
+        let texts: std::collections::HashSet<_> = all.iter().map(|m| m.message()).collect();
+        assert_eq!(texts.len(), all.len());
     }
 
     #[test]

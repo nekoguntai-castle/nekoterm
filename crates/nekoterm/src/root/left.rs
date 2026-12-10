@@ -3976,7 +3976,13 @@ impl Root {
 
     /// The tooltip of a rail icon: its name and shortcut, whether it is shown, and what a click
     /// does.
-    fn rail_tip(&self, icon: Icon, shown: bool, attention: bool, running: usize) -> String {
+    fn rail_tip(
+        &self,
+        icon: Icon,
+        shown: bool,
+        attention: bool,
+        running: crate::transfers_view::TransferCounts,
+    ) -> String {
         match icon {
             Icon::One(v) => self.view_tip(v, shown),
             Icon::Files => self.files_tip(shown, attention, running),
@@ -4009,7 +4015,12 @@ impl Root {
 
     /// The tooltip of the Files icon: the views it stands for with their shortcuts, whether
     /// they are shown, the running transfers, and what a click and a drag do.
-    fn files_tip(&self, shown: bool, attention: bool, running: usize) -> String {
+    fn files_tip(
+        &self,
+        shown: bool,
+        attention: bool,
+        running: crate::transfers_view::TransferCounts,
+    ) -> String {
         let server = crate::discover::action_tip(&self.keymap, "Server", &Action::OpenFiles);
         let history =
             crate::discover::action_tip(&self.keymap, "History", &Action::ToggleTransfers);
@@ -4558,7 +4569,7 @@ impl Root {
             // A number, not a colour alone: how many transfers run, in every window (History is
             // a tab of the Files icon); a failure waiting for its terminal turns it the failure
             // colour with a "!" (`files_badge`).
-            if files && let Some(el) = self.files_badge(running, unfocused, &p) {
+            if files && let Some(el) = self.files_badge(running.unfinished, unfocused, &p) {
                 item = item.child(el);
             }
             col = col.child(item);

@@ -734,12 +734,14 @@ pub enum SshEvent {
         bell: bool,
     },
     /// A rate-limited trigger alert matched terminal output.
-    TriggerAlert(String),
+    TriggerAlert(String, usize),
     /// A sanitized terminal notification (`OSC 9`, `OSC 777`, `OSC 99`).
     Notification {
         title: String,
         body: String,
     },
+    /// A program set the clipboard (`OSC 52`); the host decides whether it may.
+    ClipboardWrite(String),
     /// Scrollback offset (`scrollback_offset()`) changed in the embedded terminal.
     ScrollChanged,
     /// Unfinished transfer count changed in the embedded file browser.
@@ -1752,6 +1754,11 @@ impl SshView {
         )
     }
 
+    /// The forwards this pane's start lists (from its bookmark), as the live ones are compared to.
+    pub fn configured_forwards(&self) -> Vec<nekoterm_core::ssh::ForwardSpec> {
+        self.start.opts.forwards.clone()
+    }
+
     /// Live port-forwarding backend for this running SSH pane (`None` when not connected).
     pub fn forwards_backend(&self) -> Option<Arc<dyn crate::forwards_ui::ForwardBackend>> {
         if !matches!(self.state, State::Running) {
@@ -2317,11 +2324,17 @@ impl SshView {
     }
 
     pub fn bookmark_id(&self) -> Option<&str> {
-        if self.down_state.edited() {
-            None
-        } else {
-            self.start.bookmark_id.as_deref()
-        }
+        crate::session_down::bookmark_if_unedited(
+            self.down_state.edited(),
+            self.start.bookmark_id.as_deref(),
+        )
+    }
+
+    /// The host and port this pane is connected (or being connected) to now: what "Edit and retry"
+    /// pointed it at, whatever bookmark it was opened from. A session colour is told apart by it.
+    pub fn endpoint(&self) -> (String, u16) {
+        let t = &self.start.opts.target;
+        (t.host.clone(), t.port)
     }
 
     /// Human-readable destination (`user@host[:port]` or `host[:port]`) for status display.
@@ -4141,11 +4154,14 @@ impl SshView {
             }
             ViewEvent::Ended(end) => this.on_end(end.clone(), cx),
             ViewEvent::Activity { bell } => cx.emit(SshEvent::Activity { bell: *bell }),
-            ViewEvent::TriggerAlert(name) => cx.emit(SshEvent::TriggerAlert(name.clone())),
+            ViewEvent::TriggerAlert(name, more) => {
+                cx.emit(SshEvent::TriggerAlert(name.clone(), *more))
+            }
             ViewEvent::Notification { title, body } => cx.emit(SshEvent::Notification {
                 title: title.clone(),
                 body: body.clone(),
             }),
+            ViewEvent::ClipboardWrite(text) => cx.emit(SshEvent::ClipboardWrite(text.clone())),
             ViewEvent::ScrollChanged => cx.emit(SshEvent::ScrollChanged),
             ViewEvent::InbandTransferChanged => cx.emit(SshEvent::TransfersChanged),
             ViewEvent::Pointed => cx.emit(SshEvent::Pointed),

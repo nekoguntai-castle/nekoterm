@@ -97,6 +97,12 @@ pub enum CaptureSource {
     Private,
     Files,
     Notice,
+    /// A tmux window's pane (the window belongs to the tmux session, not to a layout).
+    Tmux,
+    /// A container, discovered-host or shell-list shell: no template opens it again.
+    Target,
+    /// A connection or shell with no address a layout could open again.
+    NoAddress,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -105,11 +111,39 @@ pub struct CaptureStats {
     pub skipped_private: usize,
     pub skipped_files: usize,
     pub skipped_notice: usize,
+    pub skipped_tmux: usize,
+    pub skipped_target: usize,
+    pub skipped_no_address: usize,
 }
 
 impl CaptureStats {
     pub fn skipped_any(self) -> bool {
-        self.skipped_private > 0 || self.skipped_files > 0 || self.skipped_notice > 0
+        self.skipped_private > 0
+            || self.skipped_files > 0
+            || self.skipped_notice > 0
+            || self.skipped_tmux > 0
+            || self.skipped_target > 0
+            || self.skipped_no_address > 0
+    }
+
+    /// What was left out, by kind of pane, for the dialog (one entry per kind that occurred).
+    pub fn skipped_kinds(self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut add = |n: usize, what: &str| {
+            if n > 0 {
+                out.push(format!("{n} {what}"));
+            }
+        };
+        add(self.skipped_private, "private");
+        add(self.skipped_files, "Files");
+        add(self.skipped_notice, "notice");
+        add(self.skipped_tmux, "tmux window");
+        add(self.skipped_target, "container, host or shell-list shell");
+        add(
+            self.skipped_no_address,
+            "session with no address to open again",
+        );
+        out
     }
 }
 
@@ -286,6 +320,18 @@ pub fn capture_tree(
                 }
                 CaptureSource::Notice => {
                     stats.skipped_notice += 1;
+                    None
+                }
+                CaptureSource::Tmux => {
+                    stats.skipped_tmux += 1;
+                    None
+                }
+                CaptureSource::Target => {
+                    stats.skipped_target += 1;
+                    None
+                }
+                CaptureSource::NoAddress => {
+                    stats.skipped_no_address += 1;
                     None
                 }
             },
@@ -634,16 +680,7 @@ impl Render for SaveLayoutDialog {
             if pane_n == 1 { "" } else { "s" }
         );
         if self.stats.skipped_any() {
-            let mut skipped = Vec::new();
-            if self.stats.skipped_private > 0 {
-                skipped.push(format!("{} private", self.stats.skipped_private));
-            }
-            if self.stats.skipped_files > 0 {
-                skipped.push(format!("{} Files", self.stats.skipped_files));
-            }
-            if self.stats.skipped_notice > 0 {
-                skipped.push(format!("{} notice", self.stats.skipped_notice));
-            }
+            let skipped = self.stats.skipped_kinds();
             summary.push_str(&format!(
                 " Left out (never saved): {} pane(s).",
                 skipped.join(", ")
@@ -980,6 +1017,40 @@ impl Render for LayoutParamsDialog {
 mod tests {
     use super::*;
     use crate::ui::panes::PaneId;
+
+    /// Audit 3 M-12: a pane left out of a layout is named by its kind, not called a notice.
+    #[test]
+    fn capture_names_the_kind_of_every_pane_it_skips() {
+        let ids: Vec<PaneId> = (0..4).map(|_| PaneId::alloc()).collect();
+        let tree = Layout::Split {
+            axis: Axis::Horizontal,
+            children: ids.iter().map(|id| (Layout::Leaf(*id), 0.25)).collect(),
+        };
+        let (captured, stats) = capture_tree(&tree, &|id| {
+            if id == ids[0] {
+                CaptureSource::Target
+            } else if id == ids[1] {
+                CaptureSource::Tmux
+            } else if id == ids[2] {
+                CaptureSource::NoAddress
+            } else {
+                CaptureSource::Notice
+            }
+        });
+        assert!(captured.is_none());
+        assert!(stats.skipped_any());
+        let kinds = stats.skipped_kinds();
+        assert_eq!(
+            kinds,
+            vec![
+                "1 notice",
+                "1 tmux window",
+                "1 container, host or shell-list shell",
+                "1 session with no address to open again"
+            ]
+        );
+        assert_eq!(stats.skipped_notice, 1);
+    }
 
     #[test]
     fn capture_skips_private_and_files_and_collapses_single_child_splits() {

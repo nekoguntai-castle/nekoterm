@@ -93,12 +93,14 @@ pub enum StreamEvent {
         bell: bool,
     },
     /// A rate-limited trigger alert matched terminal output.
-    TriggerAlert(String),
+    TriggerAlert(String, usize),
     /// A sanitized terminal notification (`OSC 9`, `OSC 777`, `OSC 99`).
     Notification {
         title: String,
         body: String,
     },
+    /// A program set the clipboard (`OSC 52`); the host decides whether it may.
+    ClipboardWrite(String),
     /// Scrollback offset (`scrollback_offset()`) changed in the embedded terminal.
     ScrollChanged,
     /// Active in-band transfer state changed in the embedded terminal.
@@ -694,11 +696,16 @@ impl StreamView {
                 ViewEvent::Notice(n) => this.note(n.clone(), false, cx),
                 ViewEvent::Ended(end) => this.on_end(end.clone(), window, cx),
                 ViewEvent::Activity { bell } => cx.emit(StreamEvent::Activity { bell: *bell }),
-                ViewEvent::TriggerAlert(name) => cx.emit(StreamEvent::TriggerAlert(name.clone())),
+                ViewEvent::TriggerAlert(name, more) => {
+                    cx.emit(StreamEvent::TriggerAlert(name.clone(), *more))
+                }
                 ViewEvent::Notification { title, body } => cx.emit(StreamEvent::Notification {
                     title: title.clone(),
                     body: body.clone(),
                 }),
+                ViewEvent::ClipboardWrite(text) => {
+                    cx.emit(StreamEvent::ClipboardWrite(text.clone()))
+                }
                 ViewEvent::ScrollChanged => cx.emit(StreamEvent::ScrollChanged),
                 ViewEvent::InbandTransferChanged => cx.emit(StreamEvent::TransfersChanged),
                 ViewEvent::Pointed => cx.emit(StreamEvent::Pointed),
