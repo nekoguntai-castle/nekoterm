@@ -70,8 +70,8 @@ configure these optional repository secrets:
   `APPLE_API_ISSUER_ID`)
 
 The `build-macos` job only imports signing credentials on tag pushes (`github.event_name == 'push'`),
-deletes the temporary keychain in an `always()` step, and never has access to the `release`
-environment's minisign signing key (`NEKOTERM_RELEASE_SIGNING_KEY` stays restricted to `publish`).
+deletes the temporary keychain in an `always()` step, and never sees the minisign release key: no job in the
+workflow does (the DMGs are minisign-signed on the release machine by `add-unix-release-assets.ps1`).
 
 ## Deep links
 

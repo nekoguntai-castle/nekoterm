@@ -59,6 +59,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
 . (Join-Path $PSScriptRoot 'publish-lib.ps1')
+$Arches = Split-ArchList $Arches '-Arches'
 $MacOsArches = Split-ArchList $MacOsArches '-MacOsArches'
 $LinuxArches = Split-ArchList $LinuxArches '-LinuxArches'
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
@@ -192,6 +193,13 @@ try {
         }
         $files = @(Get-ChildItem -LiteralPath $dl -File | Sort-Object Name)
         # The expected release files (assets and signatures) are verified like a folder release; any other asset is mirrored as it is.
+        # A GitHub release may carry macOS and Linux files too: without -MacOsArches/-LinuxArches, take those it has, so they are
+        # signature-checked like the Windows files instead of being mirrored as extra assets.
+        if (-not ($MacOsArches.Count + $LinuxArches.Count)) {
+            $ghNames = @($files | ForEach-Object Name)
+            $MacOsArches = @(@('arm64', 'x64') | Where-Object { $ghNames -ccontains "NekoTerm-$Version-macos-$_.dmg" })
+            $LinuxArches = @(@('x64', 'arm64') | Where-Object { $ghNames -ccontains "NekoTerm-$Version-linux-$_.tar.gz" })
+        }
         $expect = @(Get-ReleaseAssetNames $Version $Arches $MacOsArches $LinuxArches)
         $expect = $expect + @($expect | ForEach-Object { "$_.minisig" })
         $vd = Join-Path $stage 'verify'

@@ -47,6 +47,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
 . (Join-Path $PSScriptRoot 'publish-lib.ps1')
+$Arches = Split-ArchList $Arches '-Arches'
 $MacOsArches = Split-ArchList $MacOsArches '-MacOsArches'
 $LinuxArches = Split-ArchList $LinuxArches '-LinuxArches'
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
@@ -126,10 +127,11 @@ Write-Host "run $($run.run_number) ($($run.conclusion)): the tag check and the $
 
 $arts = @((& $HttpInvoker -Method GET -Url "$api/actions/runs/$($run.id)/artifacts?per_page=100").artifacts)
 function Get-RunArtifact([string]$Name) {
-    $m = @($arts | Where-Object { $_.name -ceq $Name })
+    # Expired ones are left out first: after "Re-run all jobs" on an old tag run, the run may list both.
+    $m = @($arts | Where-Object { $_.name -ceq $Name -and -not $_.expired })
+    if ($m.Count -eq 0 -and @($arts | Where-Object { $_.name -ceq $Name }).Count) { throw "artifact $Name of run $($run.run_number) has expired (artifacts of a tag run are kept 7 days; re-run all jobs of that run on GitHub, then run this again)" }
     if ($m.Count -ne 1) { throw "run $($run.run_number) has $($m.Count) artifacts named $Name, expected 1" }
     $a = $m[0]
-    if ($a.expired) { throw "artifact $Name of run $($run.run_number) has expired (artifacts of a tag run are kept 7 days)" }
     if ($a.PSObject.Properties['workflow_run'] -and $a.workflow_run -and $a.workflow_run.head_sha -cne $ExpectedCommit) { throw "artifact $Name was built from $($a.workflow_run.head_sha), not $ExpectedCommit" }
     $a
 }
@@ -148,7 +150,10 @@ function Expand-OneEntry([string]$Zip, [string]$Name, [string]$OutFile) {
 
 $stage = Join-Path ([IO.Path]::GetTempPath()) ('nekoterm-unix-assets-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $stage | Out-Null
+# Names this run may have put into -Dir. Recorded BEFORE each copy (none of them existed: checked above), and removed in
+# `finally` unless the run got to the end: `catch` does not run on Ctrl+C, `finally` does.
 $copied = [System.Collections.Generic.List[string]]::new()
+$done = $false
 try {
     Write-Host "`n== Download and check =="
     foreach ($w in $wanted) {
@@ -172,21 +177,22 @@ try {
 
     Write-Host "`n== Sign =="
     foreach ($w in $wanted) {
-        Copy-Item -LiteralPath (Join-Path $stage $w.Name) -Destination $Dir
         $copied.Add($w.Name)
         $copied.Add("$($w.Name).minisig")
+        Copy-Item -LiteralPath (Join-Path $stage $w.Name) -Destination $Dir
     }
     $signArgs = @{ Dir = $Dir; Version = $Version; Minisign = $Minisign; Arches = @(); MacOsArches = $MacOsArches; LinuxArches = $LinuxArches; KeyId = $KeyId; KeyFromStore = $true }
     if ($KeyStorePath) { $signArgs.StorePath = $KeyStorePath }
     & (Join-Path $RepoRoot 'scripts\ci\sign-release-assets.ps1') @signArgs
     & $verify -Dir $Dir -Version $Version -Minisign $Minisign -Arches $Arches -MacOsArches $MacOsArches -LinuxArches $LinuxArches -KeyId $KeyId -PubKeyFile $pubFile
-    $copied.Clear()
+    $done = $true
+    $extra = if ($AllowFinal) { ' -AllowFinal' } else { '' }
     Write-Host "`nAdded and signed $($wanted.Count) files in $Dir. Publish with:" -ForegroundColor Green
-    Write-Host "  publish-github-release.ps1 -Dir $Dir -Version $Version -MacOsArches $($MacOsArches -join ',') -LinuxArches $($LinuxArches -join ',')"
-} catch {
-    foreach ($n in $copied) { Remove-Item -LiteralPath (Join-Path $Dir $n) -Force -ErrorAction SilentlyContinue }
-    if ($copied.Count) { Write-Host "removed the added files again; $Dir holds the Windows files only" -ForegroundColor Yellow }
-    throw
+    Write-Host "  publish-github-release.ps1 -Dir `"$Dir`" -Version $Version -Arches $($Arches -join ',') -MacOsArches $($MacOsArches -join ',') -LinuxArches $($LinuxArches -join ',')$extra"
 } finally {
+    if (-not $done -and $copied.Count) {
+        foreach ($n in $copied) { Remove-Item -LiteralPath (Join-Path $Dir $n) -Force -ErrorAction SilentlyContinue }
+        Write-Host "removed the added files again; $Dir holds the Windows files only" -ForegroundColor Yellow
+    }
     Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
 }
