@@ -252,7 +252,9 @@ impl RestoreTarget {
             return None;
         };
         let t = match (program.as_str(), args.as_slice()) {
-            ("wsl.exe", [d, n, ..]) if d == "-d" => RestoreTarget::Wsl { name: n.clone() },
+            ("wsl.exe", [d, n, cd, home]) if d == "-d" && cd == "--cd" && home == "~" => {
+                RestoreTarget::Wsl { name: n.clone() }
+            }
             ("multipass", [s, n]) if s == "shell" => RestoreTarget::Multipass { name: n.clone() },
             ("limactl", [s, n]) if s == "shell" => RestoreTarget::Lima { name: n.clone() },
             ("aws", [a, b, c, id, rest @ ..])
@@ -864,6 +866,19 @@ mod tests {
         };
         assert_eq!(
             RestoreTarget::from_connect(&other, HostPlatform::Unix),
+            None
+        );
+        // A WSL command with anything after the known arguments is not that distro.
+        let extra = HostConnect::LocalPty {
+            program: "wsl.exe".into(),
+            args: [
+                nekoterm_core::shell::wsl_args("Ubuntu"),
+                vec!["--exec".into()],
+            ]
+            .concat(),
+        };
+        assert_eq!(
+            RestoreTarget::from_connect(&extra, HostPlatform::Unix),
             None
         );
     }

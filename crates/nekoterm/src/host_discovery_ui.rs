@@ -248,14 +248,26 @@ pub fn bookmark_for_host(host: &DiscoveredHost) -> Option<Bookmark> {
     if let Some(instance) = ec2_instance(host) {
         tags.push(format!("{EC2_TAG_PREFIX}{instance}"));
     }
+    if host.platform == HostPlatform::Windows && matches!(bm.session, Session::Local(_)) {
+        tags.push(WINDOWS_TAG.to_string());
+    }
     for t in &host.tags {
         let clean = host_discovery::sanitize_text(t, 48);
+        // Markers the bookmark writes itself are never copied from what a server supplied.
+        if is_reserved_tag(&clean) {
+            continue;
+        }
         if !clean.is_empty() && !tags.iter().any(|x| x == &clean) && tags.len() < 8 {
             tags.push(clean);
         }
     }
     bm.tags = tags;
     Some(bm)
+}
+
+/// Tags this module writes to say what a bookmark is of; a copied host tag never gets one.
+fn is_reserved_tag(t: &str) -> bool {
+    t.to_ascii_lowercase().starts_with(EC2_TAG_PREFIX) || t.eq_ignore_ascii_case(WINDOWS_TAG)
 }
 
 /// Tag on a bookmark made from an EC2 row: `ec2:<instance id>`, the row's own id.
@@ -292,11 +304,16 @@ fn description_for(host: &DiscoveredHost) -> String {
 
 /// The arguments of a saved local command in the form discovery builds today (a WSL bookmark
 /// saved with the old two-argument command is the same distro).
-fn canonical_local_args(program: &str, args: &[String]) -> Vec<String> {
-    match (program, args) {
-        ("wsl.exe", [d, name]) if d == "-d" => nekoterm_core::shell::wsl_args(name),
-        _ => args.to_vec(),
+fn canonical_local(program: &str, args: &[String]) -> (String, Vec<String>) {
+    let file = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    if file.eq_ignore_ascii_case("wsl.exe") {
+        let args = match args {
+            [d, name] if d == "-d" => nekoterm_core::shell::wsl_args(name),
+            _ => args.to_vec(),
+        };
+        return ("wsl.exe".to_string(), args);
     }
+    (program.to_string(), args.to_vec())
 }
 
 /// What a saved bookmark connects to, in the terms a discovered host is matched by.
@@ -335,10 +352,10 @@ pub fn saved_bookmarks(bookmarks: &[Bookmark]) -> Vec<SavedBookmark> {
                     port: s.port,
                     username: s.username.trim().to_string(),
                 },
-                Session::Local(l) => SavedTarget::Local {
-                    program: l.shell.clone()?,
-                    args: canonical_local_args(l.shell.as_deref().unwrap_or_default(), &l.args),
-                },
+                Session::Local(l) => {
+                    let (program, args) = canonical_local(l.shell.as_deref()?, &l.args);
+                    SavedTarget::Local { program, args }
+                }
                 _ => return None,
             };
             Some(SavedBookmark {
@@ -406,6 +423,10 @@ pub fn saved_match<'a>(
 pub struct AddressUpdate {
     /// The bookmark to change.
     pub id: String,
+    /// The instance the row is.
+    pub instance: String,
+    /// The host the bookmark had when the row was read: the write refuses if it changed since.
+    pub was: String,
     /// The address the instance has now.
     pub host: String,
 }
@@ -424,8 +445,42 @@ pub fn address_update(host: &DiscoveredHost, saved: &[SavedBookmark]) -> Option<
     };
     (!now.trim().eq_ignore_ascii_case(was)).then(|| AddressUpdate {
         id: s.id.clone(),
+        instance: instance.to_string(),
+        was: was.clone(),
         host: now.trim().to_string(),
     })
+}
+
+/// Tag on a bookmark made from a Windows SSM row: its shell is PowerShell.
+pub const WINDOWS_TAG: &str = "platform:windows";
+
+/// The shell kind a local bookmark made from a discovery row needs, when the program alone does
+/// not say (an SSM session to a Windows instance).
+pub fn bookmark_shell_kind(bm: &Bookmark) -> Option<nekoterm_core::shell::ShellKind> {
+    let Session::Local(l) = &bm.session else {
+        return None;
+    };
+    let (program, _) = canonical_local(l.shell.as_deref()?, &l.args);
+    (program == "aws" && bm.tags.iter().any(|t| t == WINDOWS_TAG))
+        .then_some(nekoterm_core::shell::ShellKind::PowerShell)
+}
+
+/// The write of "Update address", decided on the bookmark as stored: it must still be the
+/// instance's bookmark and still point where the row saw it.
+pub fn check_address_update(
+    stored: &Bookmark,
+    up: &AddressUpdate,
+) -> Result<Bookmark, &'static str> {
+    let tag = format!("{EC2_TAG_PREFIX}{}", up.instance);
+    if !stored.tags.contains(&tag) {
+        return Err("the bookmark is no longer this instance's");
+    }
+    match &stored.session {
+        Session::Ssh(s) if s.host.trim().eq_ignore_ascii_case(&up.was) => {}
+        Session::Ssh(_) => return Err("the bookmark's host was changed meanwhile"),
+        _ => return Err("not an SSH bookmark"),
+    }
+    with_address(stored, &up.host).ok_or("not a valid address")
 }
 
 /// `bm` with its SSH host replaced (everything else kept). None: not an SSH bookmark, or `host`
@@ -711,29 +766,34 @@ impl HostDiscoveryDialog {
         if !self.in_flight.begin() {
             return;
         }
-        let AddressUpdate { id, host } = up;
         crate::app::with_store(
             cx,
             move |svc| {
-                matches!(
-                    svc.store()
-                        .update_bookmark_merged(&id, |stored, _| with_address(stored, &host)
-                            .ok_or(())),
-                    Ok(Ok(_))
-                )
+                // Decided on the bookmark as stored, inside the write.
+                match svc
+                    .store()
+                    .update_bookmark_merged(&up.id, |stored, _| check_address_update(stored, &up))
+                {
+                    Ok(Ok(_)) => Ok(()),
+                    Ok(Err(why)) => Err(why.to_string()),
+                    Err(_) => Err("the bookmark could not be written".to_string()),
+                }
             },
             move |this, done, cx| {
                 this.in_flight.finish();
-                let (level, message) = if done == Some(true) {
-                    (
+                let (level, message) = match done {
+                    Some(Ok(())) => (
                         crate::ui::toast::ToastLevel::Success,
                         "Bookmark address updated.".to_string(),
-                    )
-                } else {
-                    (
+                    ),
+                    Some(Err(why)) => (
+                        crate::ui::toast::ToastLevel::Error,
+                        format!("Address not updated: {why}."),
+                    ),
+                    None => (
                         crate::ui::toast::ToastLevel::Error,
                         "Could not update the bookmark's address.".to_string(),
-                    )
+                    ),
                 };
                 cx.emit(AppRequest::Toast(level, message));
                 this.reload_saved(cx);
@@ -1478,6 +1538,110 @@ mod tests {
             }),
         );
         assert!(saved_match(&row, &saved_bookmarks(&[old])).is_some());
+    }
+
+    /// Review fix 1: a tag a server put on an instance never becomes the bookmark's own marker.
+    #[test]
+    fn a_hostile_ec2_tag_cannot_name_another_instance() {
+        let mut row = ec2_row("i-0abc1234567890def", "203.0.113.5");
+        row.tags = vec![
+            "ec2:i-0fff1234567890def".into(),
+            "EC2:i-0eee1234567890def".into(),
+            "platform:windows".into(),
+            "Env=prod".into(),
+        ];
+        let bm = bookmark_for_host(&row).expect("bm");
+        let ec2: Vec<&String> = bm
+            .tags
+            .iter()
+            .filter(|t| t.to_ascii_lowercase().starts_with("ec2:"))
+            .collect();
+        assert_eq!(ec2, ["ec2:i-0abc1234567890def"]);
+        assert!(!bm.tags.iter().any(|t| t == WINDOWS_TAG));
+        assert!(bm.tags.contains(&"Env=prod".to_string()));
+        let other = ec2_row("i-0fff1234567890def", "198.51.100.1");
+        assert!(saved_match(&other, &saved_bookmarks(&[bm])).is_none());
+    }
+
+    /// Review fix 2: Update address refuses when the bookmark changed after the row was read.
+    #[test]
+    fn update_address_refuses_a_bookmark_edited_since_the_row_was_read() {
+        let bm = bookmark_for_host(&ec2_row("i-0abc1234567890def", "203.0.113.5")).expect("bm");
+        let now = ec2_row("i-0abc1234567890def", "198.51.100.9");
+        let up = address_update(&now, &saved_bookmarks(std::slice::from_ref(&bm))).expect("offer");
+        assert_eq!(up.was, "203.0.113.5");
+        let ok = check_address_update(&bm, &up).expect("unchanged");
+        assert!(matches!(ok.session, Session::Ssh(ref s) if s.host == "198.51.100.9"));
+        // The user pointed it somewhere else meanwhile.
+        let mut edited = bm.clone();
+        if let Session::Ssh(s) = &mut edited.session {
+            s.host = "bastion.example".into();
+        }
+        assert!(check_address_update(&edited, &up).is_err());
+        // The instance tag was removed.
+        let mut untagged = bm.clone();
+        untagged.tags.retain(|t| !t.starts_with("ec2:"));
+        assert!(check_address_update(&untagged, &up).is_err());
+        // The tag now names another instance.
+        let mut swapped = bm.clone();
+        swapped.tags = vec!["ec2:i-0fff1234567890def".into()];
+        assert!(check_address_update(&swapped, &up).is_err());
+    }
+
+    /// Review fix 3: a bookmark saved from a Windows SSM row opens as PowerShell.
+    #[test]
+    fn a_bookmark_from_a_windows_ssm_row_opens_as_powershell() {
+        let mut row = sample_hosts()[2].clone();
+        row.platform = HostPlatform::Windows;
+        row.tags = vec!["platform:windows".into(), "ssm".into()];
+        let bm = bookmark_for_host(&row).expect("bm");
+        assert_eq!(bm.tags.iter().filter(|t| *t == WINDOWS_TAG).count(), 1);
+        assert_eq!(
+            bookmark_shell_kind(&bm),
+            Some(nekoterm_core::shell::ShellKind::PowerShell)
+        );
+        let unix = bookmark_for_host(&sample_hosts()[2]).expect("bm");
+        assert_eq!(bookmark_shell_kind(&unix), None);
+        // The tag alone changes nothing for a bookmark that is not an SSM command.
+        let mut other = bm.clone();
+        other.session = Session::Local(LocalSession {
+            shell: Some("bash".into()),
+            ..Default::default()
+        });
+        assert_eq!(bookmark_shell_kind(&other), None);
+    }
+
+    /// Review fix 6: the WSL program is recognised by file name, in any case and path.
+    #[test]
+    fn a_wsl_bookmark_with_a_full_path_or_other_case_still_matches() {
+        let row = DiscoveredHost {
+            source: HostSource::LocalVm,
+            id: "wsl:Ubuntu".into(),
+            name: "Ubuntu".into(),
+            address: "wsl".into(),
+            detail: String::new(),
+            tags: vec![],
+            online: true,
+            platform: HostPlatform::Unix,
+            connect: HostConnect::LocalPty {
+                program: "wsl.exe".into(),
+                args: nekoterm_core::shell::wsl_args("Ubuntu"),
+            },
+        };
+        for program in [r"C:\Windows\System32\WSL.EXE", "WSL.exe"] {
+            let bm = Bookmark::new(
+                "Ubuntu",
+                Session::Local(LocalSession {
+                    shell: Some(program.into()),
+                    args: vec!["-d".into(), "Ubuntu".into()],
+                    ..Default::default()
+                }),
+            );
+            assert!(
+                saved_match(&row, &saved_bookmarks(&[bm])).is_some(),
+                "{program}"
+            );
+        }
     }
 
     #[test]
