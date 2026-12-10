@@ -243,7 +243,7 @@ What happens next:
 * Closing a window in the second row closes that tmux window: its item goes at once, and tmux is asked to close it. If tmux refuses, the window comes back with a notice. If tmux ends before it could be asked, a notice says how many windows were not closed on the server; they show again when you next attach. Detaching, or closing the session's tab, leaves the session running, and you can attach again later.
 * A session's windows and panes stay in its rows: they cannot be dragged to another tab, split off or moved to another window. The session's own tab moves to another window only after **Detach tmux** (it says "Detach tmux first").
 
-Known limit: tmux does not announce `swap-window` or other reordering, so after one the second row's order and index labels are corrected at the next window add, close or window change, not at once.
+After `swap-window` or another reordering, tmux sends no notice of its own, so NekoTerm asks tmux to report the session's window order (a format subscription, which is why tmux 3.2 is needed) and the second row's order and index labels follow within about a second.
 
 The setting is Settings, Terminal, **tmux control mode**: *Off* (never offered; the menu entries say so and do nothing), *Ask* (the banner above, the default) or *Auto* (attach at once).
 

@@ -2583,15 +2583,16 @@ mod gpui_tests {
                 r.close_tab(idx, window, cx);
                 feed(r, gw, &change(1, "80x24,0,0,1"), window, cx);
                 assert!(tmux_tabs(r).is_empty());
-                // In flight: refresh-client, list-windows, kill-pane (answered in that order).
+                // In flight: refresh-client, list-windows, the window-order subscription,
+                // kill-pane (answered in that order).
                 feed(
                     r,
                     gw,
-                    "%begin 1 1 1\n%end 1 1 1\n%begin 2 2 1\n%end 2 2 1\n",
+                    "%begin 1 1 1\n%end 1 1 1\n%begin 2 2 1\n%end 2 2 1\n%begin 3 3 1\n%end 3 3 1\n",
                     window,
                     cx,
                 );
-                feed(r, gw, "%begin 3 3 1\nno\n%error 3 3 1\n", window, cx);
+                feed(r, gw, "%begin 4 4 1\nno\n%error 4 4 1\n", window, cx);
                 let tabs = tmux_tabs(r);
                 assert_eq!(tabs.len(), 1, "window @1 shows again");
                 assert_ne!(tabs[0].0, old_tab);
