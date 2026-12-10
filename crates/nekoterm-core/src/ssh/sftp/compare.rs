@@ -856,7 +856,6 @@ fn remove_rel_inner(
         _ => NowKind::Other,
     };
     if let Some(scanned) = scanned
-        && meta.kind == localfs::Kind::File
         && changed_since_scan(scanned, now, Some(meta.size), meta.mtime.map(i64::from))
     {
         return Ok(RemoveOutcome::SkippedChanged);
@@ -880,19 +879,20 @@ fn remove_rel_inner(
 }
 
 /// True when what is at the path now no longer matches what the scan saw, so a delete planned
-/// from the scan must not run. Directories are never "changed" (a delete of one is non-recursive
-/// and fails by itself when it still has content).
+/// from the scan must not run: another kind of thing (a folder replaced by a file, a file by a
+/// folder or a link), or for a file another size or mtime. A folder that is still a folder is not
+/// "changed" (its delete is non-recursive and fails by itself when it still has content).
 pub fn changed_since_scan(
     scanned: &EntryMeta,
     now: NowKind,
     size: Option<u64>,
     mtime_secs: Option<i64>,
 ) -> bool {
-    let _ = now;
-    if scanned.is_dir {
-        return false;
+    match (scanned.is_dir, now) {
+        (true, NowKind::Dir) => false,
+        (false, NowKind::File) => size != Some(scanned.size) || mtime_secs != scanned.mtime_secs,
+        _ => true,
     }
-    size != Some(scanned.size) || mtime_secs != scanned.mtime_secs
 }
 
 /// What kind of thing is at a path now, for [`changed_since_scan`].
@@ -916,10 +916,11 @@ impl KeptTracker {
         self.kept.push(path.to_vec());
     }
 
-    /// True when a kept path lies below `dir`.
+    /// True when a kept path lies below `dir` (`dir` itself does not count).
     pub fn blocks_dir(&self, dir: &[u8]) -> bool {
-        let _ = dir;
-        false
+        self.kept
+            .iter()
+            .any(|k| k.len() > dir.len() && k.starts_with(dir) && k[dir.len()] == b'/')
     }
 }
 
@@ -945,6 +946,7 @@ pub fn local_remove_batch(
             break;
         }
         if kept.blocks_dir(rel.as_bytes()) {
+            kept.note_kept(rel.as_bytes());
             continue;
         }
         match local_remove_rel_checked(root, &rel, scanned.as_ref()) {
