@@ -23,15 +23,13 @@
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${1:-$ROOT/target/e2e-keychain-wait}
-BIN=${NEKOTERM_BIN:-$ROOT/target/release/nekoterm}
-. "$ROOT/scripts/lib-test-hooks.sh"
 rm -rf "$OUT"; mkdir -p "$OUT"
 for t in dbus-daemon python3 openssl Xvfb; do command -v "$t" >/dev/null || { echo "missing: $t"; exit 1; }; done
-DATA="$OUT/data"
-export NEKOTERM_DATA_DIR="$DATA" NEKOTERM_SSH_CONFIG="$OUT/ssh_config" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts" SHELL=/bin/bash
-export NEKOTERM_NO_SHELL_HINT=1   # the one-time shell integration toast would cover the top of screenshots
+E2E_WIN_RE=1000x640 E2E_WIN_TRIES=150 E2E_WIN_SLEEP=0.1 E2E_SETTLE=2.5
+. "$ROOT/scripts/lib-e2e.sh"
+cleanup_extra() { kill ${BUS:-} ${FAKE:-} 2>/dev/null; rm -rf "${PRIV:-}"; }
+export NEKOTERM_SSH_CONFIG="$OUT/ssh_config" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts"
 unset SSH_AUTH_SOCK
-export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}
 PASSWORD="kc-wait-pw-1"
 
 # Private bus and the fake secret service on it. The bus has NO service directories at all
@@ -40,7 +38,6 @@ PASSWORD="kc-wait-pw-1"
 # activated, so a real keyring daemon is never started against the developer's keyring files.
 # (a short path under /tmp: a socket path is limited to about 100 characters)
 PRIV=$(mktemp -d /tmp/nekoterm-kcw.XXXXXX); mkdir -p "$PRIV/run" "$PRIV/home" "$PRIV/data"; chmod 700 "$PRIV/run"
-trap 'kill ${BUS:-0} ${FAKE:-0} 2>/dev/null; rm -rf "$PRIV"' EXIT
 PRIVENV=(XDG_RUNTIME_DIR="$PRIV/run" HOME="$PRIV/home" XDG_DATA_HOME="$PRIV/data")
 env -u DBUS_SESSION_BUS_ADDRESS "${PRIVENV[@]}" dbus-daemon --config-file="$ROOT/crates/nekoterm-store/tests/support/private-bus.conf" --nofork --print-address=3 3>"$OUT/bus.addr" >/dev/null 2>&1 & BUS=$!
 for _ in $(seq 50); do [ -s "$OUT/bus.addr" ] && break; sleep 0.1; done
@@ -53,28 +50,10 @@ env "${PRIVENV[@]}" python3 "$ROOT/crates/nekoterm-store/tests/support/fake_secr
 for _ in $(seq 50); do grep -q ready "$OUT/fake.log" && break; sleep 0.1; done
 grep -q ready "$OUT/fake.log" || { echo "the fake secret service did not start (python3-dbus, python3-gi?)"; kill $BUS $FAKE; exit 1; }
 
-N=$((90 + RANDOM % 500)); while [ -e "/tmp/.X11-unix/X$N" ]; do N=$((N + 1)); done
-export DISPLAY=:$N
-Xvfb "$DISPLAY" -screen 0 1280x800x24 -noreset >"$OUT/xvfb.log" 2>&1 & XVFB=$!
-trap 'kill ${POKER:-0} ${APP:-0} $XVFB $FAKE $BUS 2>/dev/null; rm -rf "$PRIV"' EXIT
-for _ in $(seq 50); do [ -e "/tmp/.X11-unix/X$N" ] && break; sleep 0.1; done
-XI="python3 $ROOT/scripts/xinput.py"
-FAIL=0
-check() { if eval "$2"; then echo "ok:   $1"; else echo "FAIL: $1"; FAIL=1; fi; }
-. "$ROOT/scripts/lib-shot.sh"
-key() { $XI key "$1"; sleep "${2:-0.25}"; }
 dbc() { python3 -c 'import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute(sys.argv[2]).fetchone()[0])' "$DATA/nekoterm.db" "$1"; }
 tab() { for _ in $(seq "$1"); do $XI key Tab; sleep 0.12; done; }
 . "$ROOT/scripts/lib-editor.sh"
-. "$ROOT/scripts/lib-xvfb.sh"
-ensure_xvfb || exit 1
-"$BIN" >>"$OUT/app.log" 2>&1 & APP=$!
-W=""; for _ in $(seq 150); do W=$(xwininfo -root -tree | grep -E '1000x640' | grep -oE '0x[0-9a-f]+' | head -1); [ -n "$W" ] && break; sleep 0.1; done
-[ -z "$W" ] && { echo "no window"; cat "$OUT/app.log"; exit 1; }
-( while kill -0 $APP 2>/dev/null; do xprop -id "$W" -set WM_NAME poke 2>/dev/null; sleep 0.1; done ) & POKER=$!
-WX=$(xwininfo -id "$W" | awk '/Absolute upper-left X/{print $4}'); WY=$(xwininfo -id "$W" | awk '/Absolute upper-left Y/{print $4}')
-sleep 2.5
-$XI move $((WX+600)) $((WY+300))
+start_app
 
 # A bookmark with a typed password, saved with Ctrl+Enter.
 new_bookmark() {

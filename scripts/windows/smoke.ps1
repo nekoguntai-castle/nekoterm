@@ -43,6 +43,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 3
+. (Join-Path $PSScriptRoot 'lib.ps1')
 
 if (-not $ResultsDir) { $ResultsDir = Join-Path $ScratchDir 'results' }
 if (-not (Test-Path $Exe)) { Write-Error "exe not found: $Exe"; exit 2 }
@@ -53,7 +54,7 @@ Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
-public static class NtWin {
+public static class PsWin {
     delegate bool EnumProc(IntPtr h, IntPtr l);
     [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc p, IntPtr l);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
@@ -140,16 +141,6 @@ function Start-Nekoterm([string[]]$ArgList, [hashtable]$Env) {
     @{ Proc = $p; Watch = $sw; Err = $p.StandardError.ReadToEndAsync() }
 }
 
-function Wait-Window($run, [int]$TimeoutMs = 20000) {
-    while ($run.Watch.ElapsedMilliseconds -lt $TimeoutMs) {
-        if ($run.Proc.HasExited) { return $null }
-        $h = [NtWin]::FindMain([uint32]$run.Proc.Id)
-        if ($h -ne [IntPtr]::Zero) { return @{ Hwnd = $h; Ms = $run.Watch.Elapsed.TotalMilliseconds } }
-        Start-Sleep -Milliseconds 5
-    }
-    $null
-}
-
 # Memory in MiB; $null when the process has exited (or cannot be read) instead of throwing.
 function Get-Mem($proc) {
     try {
@@ -167,7 +158,7 @@ function Get-Mem($proc) {
 function Stop-Nekoterm($run, $hwnd, [int]$GraceMs = 6000) {
     $p = $run.Proc
     if ($p.HasExited) { return [pscustomobject]@{ how = 'closed'; ms = 0; exit = $p.ExitCode } }
-    if ($hwnd -and $hwnd -ne [IntPtr]::Zero) { [void][NtWin]::PostMessage($hwnd, $WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero) }
+    if ($hwnd -and $hwnd -ne [IntPtr]::Zero) { [void][PsWin]::PostMessage($hwnd, $WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero) }
     $t = [Diagnostics.Stopwatch]::StartNew()
     if ($p.WaitForExit($GraceMs)) {
         return [pscustomobject]@{ how = 'closed'; ms = [math]::Round($t.Elapsed.TotalMilliseconds); exit = $p.ExitCode }
