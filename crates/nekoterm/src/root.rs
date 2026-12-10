@@ -6589,12 +6589,11 @@ impl Root {
         self.finish_title_refresh(window, cx);
     }
 
-    fn finish_title_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Every path that renames or moves a tab or pane ends here, after the titles are set.
-        self.sync_share_roster(cx);
-        // The window is named after the application and the active pane's working directory. A
-        // title set by the shell or the server (OSC 0/2) labels its tab only: it is untrusted text
-        // and often noise.
+    /// The OS title of the window: the application, "Window N" while more than one window is open
+    /// (the number the Move-to-window menu uses) and the active pane's working directory. A title
+    /// set by the shell or the server (OSC 0/2) labels its tab only: it is untrusted text and
+    /// often noise. Run again for every window when a window opens or closes (`window_hub`).
+    pub(crate) fn sync_os_title(&self, window: &mut Window, cx: &mut Context<Self>) {
         let dir = self
             .ws
             .active_pane()
@@ -6603,16 +6602,23 @@ impl Root {
         window.set_window_title(&crate::shell_ui::window_title(
             dir.as_ref(),
             crate::shell_ui::home_text().as_deref(),
+            crate::window_hub::window_title_number(window, cx),
         ));
+    }
+
+    fn finish_title_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Every path that renames or moves a tab or pane ends here, after the titles are set.
+        self.sync_share_roster(cx);
+        self.sync_os_title(window, cx);
         self.sync_quick_drawer_bookmark(cx);
-        let tab_title = self
-            .ws
-            .tabs
-            .get(self.ws.active)
-            .map(|t| t.title.clone())
-            .unwrap_or_else(|| "NekoTerm".into());
-        // The count is of the entries the main row shows (a session is one).
-        let entries = self.main_row_tab_ids().len();
+        // What the window is called in the Move-to-window menu: the title of the main-row entry
+        // that holds the active tab (a tmux session's title, not its window's name), as the tab
+        // bar shows it, and the count of the entries the main row shows (a session is one).
+        let (main_specs, main_active, _) = self.picker_list(cx);
+        let tab_title = main_specs
+            .get(main_active)
+            .map_or_else(|| "NekoTerm".into(), |s| s.title.clone());
+        let entries = main_specs.len();
         crate::window_hub::update_window_meta(window, tab_title, entries, cx);
         self.sync_focus(window, cx);
         cx.notify();
@@ -11173,7 +11179,8 @@ impl Root {
 
     fn fleet_summary(&self, cx: &gpui::App) -> crate::widgets_panel::FleetSummary {
         let mut out = crate::widgets_panel::FleetSummary {
-            tabs: self.ws.tabs.len(),
+            // The main row's tabs: a session's windows are not among them (it shows the session once).
+            tabs: self.main_row_tab_ids().len(),
             broadcast_label: match self.effective_broadcast(cx).scope() {
                 None => "Off".into(),
                 Some(broadcast::Scope::Tab) => "This tab".into(),
@@ -11181,7 +11188,11 @@ impl Root {
             },
             ..Default::default()
         };
-        for (_, ps) in self.ws.panes() {
+        for (id, ps) in self.ws.panes() {
+            // A pane mirrored from a tmux window is the session's, not a local shell of its own.
+            if self.is_tmux_pane(id) {
+                continue;
+            }
             match &ps.view {
                 Pane::Local(_) => out.local_panes += 1,
                 Pane::Ssh(v) => {
@@ -14085,12 +14096,11 @@ impl Root {
             .and_then(|(_, ps)| ps.view.terminal(cx))
             .is_some_and(|v| !v.read(cx).session_live());
         // A tmux window is listed as "<session> › <window>".
-        let listed: HashMap<u64, String> = self
-            .picker_specs(cx)
-            .0
-            .into_iter()
-            .map(|s| (s.id, s.title))
-            .collect();
+        // The numbers are the main row's (what the strip shows and Ctrl+Alt+N reaches), and a
+        // window has none.
+        let (listed_specs, numbers) = self.picker_specs(cx);
+        let listed: HashMap<u64, String> =
+            listed_specs.into_iter().map(|s| (s.id, s.title)).collect();
         let tab_entries: Vec<crate::palette_view::TabEntry> = self
             .ws
             .tabs
@@ -14098,7 +14108,7 @@ impl Root {
             .enumerate()
             .map(|(i, t)| crate::palette_view::TabEntry {
                 tab_id: t.id,
-                index: i,
+                number: numbers.get(i).copied().flatten(),
                 title: listed
                     .get(&t.id)
                     .cloned()

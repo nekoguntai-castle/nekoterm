@@ -31,18 +31,25 @@ pub fn new_in_cwd(s: &AppSettings) -> bool {
         .unwrap_or(true)
 }
 
-/// The window title for the active pane's directory: "NekoTerm — <directory>", with a local
+/// The window title for the active pane's directory: "NekoTerm — <directory>" (and "Window N" before
+/// it while several windows are open), with a local
 /// home shortened to `~` and a remote path as host:path. Without a directory, "NekoTerm".
-pub fn window_title(dir: Option<&(WorkingDir, bool)>, home: Option<&str>) -> String {
-    let Some((w, local)) = dir else {
-        return WINDOW_TITLE.to_string();
-    };
-    let shown = crate::ui::display::display_text(&w.display(home, *local), TITLE_DIR_MAX);
-    if shown.is_empty() {
-        WINDOW_TITLE.to_string()
-    } else {
-        format!("{WINDOW_TITLE} \u{2014} {shown}")
+pub fn window_title(
+    dir: Option<&(WorkingDir, bool)>,
+    home: Option<&str>,
+    window_number: Option<usize>,
+) -> String {
+    let mut parts = vec![WINDOW_TITLE.to_string()];
+    if let Some(n) = window_number {
+        parts.push(format!("Window {n}"));
     }
+    if let Some((w, local)) = dir {
+        let shown = crate::ui::display::display_text(&w.display(home, *local), TITLE_DIR_MAX);
+        if !shown.is_empty() {
+            parts.push(shown);
+        }
+    }
+    parts.join(" \u{2014} ")
 }
 
 /// The home directory as text, for shortening paths.
@@ -285,27 +292,54 @@ mod tests {
     #[test]
     fn the_window_title_shows_the_directory() {
         let home = Some("/home/u");
-        assert_eq!(window_title(None, home), "NekoTerm");
+        assert_eq!(window_title(None, home, None), "NekoTerm");
         let d = (WorkingDir::local("/home/u/src"), true);
-        assert_eq!(window_title(Some(&d), home), "NekoTerm \u{2014} ~/src");
-        let d = (WorkingDir::local("/etc"), true);
-        assert_eq!(window_title(Some(&d), home), "NekoTerm \u{2014} /etc");
         assert_eq!(
-            window_title(Some(&remote()), home),
+            window_title(Some(&d), home, None),
+            "NekoTerm \u{2014} ~/src"
+        );
+        let d = (WorkingDir::local("/etc"), true);
+        assert_eq!(window_title(Some(&d), home, None), "NekoTerm \u{2014} /etc");
+        assert_eq!(
+            window_title(Some(&remote()), home, None),
             "NekoTerm \u{2014} web:/srv/app"
         );
         // An ssh tab: its path is never shortened with the local home.
         let d = (WorkingDir::local("/home/u/x"), false);
-        assert_eq!(window_title(Some(&d), home), "NekoTerm \u{2014} /home/u/x");
+        assert_eq!(
+            window_title(Some(&d), home, None),
+            "NekoTerm \u{2014} /home/u/x"
+        );
+    }
+
+    #[test]
+    fn the_window_title_names_the_window_when_there_are_several() {
+        let home = Some("/home/u");
+        assert_eq!(
+            window_title(None, home, Some(2)),
+            "NekoTerm \u{2014} Window 2"
+        );
+        let d = (WorkingDir::local("/home/u/src"), true);
+        assert_eq!(
+            window_title(Some(&d), home, Some(3)),
+            "NekoTerm \u{2014} Window 3 \u{2014} ~/src"
+        );
+        assert_eq!(
+            window_title(Some(&d), home, None),
+            "NekoTerm \u{2014} ~/src"
+        );
     }
 
     #[test]
     fn the_window_title_is_bounded_and_clean() {
         let long = (WorkingDir::local(format!("/{}", "a".repeat(5000))), true);
-        let t = window_title(Some(&long), None);
+        let t = window_title(Some(&long), None, None);
         assert!(t.chars().count() <= WINDOW_TITLE.len() + 3 + TITLE_DIR_MAX);
         let weird = (WorkingDir::local("/a\u{200b}b  c"), true);
-        assert_eq!(window_title(Some(&weird), None), "NekoTerm \u{2014} /ab c");
+        assert_eq!(
+            window_title(Some(&weird), None, None),
+            "NekoTerm \u{2014} /ab c"
+        );
     }
 
     #[test]
