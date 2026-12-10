@@ -1105,4 +1105,46 @@ mod tests {
         let _ = child.wait().expect("reap child");
         assert!(matches!(open_exit_watch(pid), ExitWatch::AlreadyExited));
     }
+
+    /// E-5: a writer parked on a full pty ends when the child exits by itself (the final state
+    /// is recorded by the reaper, not by `begin_close`).
+    #[test]
+    fn writer_blocked_on_a_full_pty_ends_when_the_child_exits_on_its_own() {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: pipe fills two valid descriptors.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: both descriptors are fresh and owned here.
+        let (read_end, write_end) =
+            unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        // SAFETY: plain fcntl on our own descriptor.
+        unsafe {
+            let fl = libc::fcntl(write_end.as_raw_fd(), libc::F_GETFL);
+            libc::fcntl(write_end.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK);
+        }
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .expect("spawn child");
+        let c = Arc::new(Core {
+            pid: child.id() as i32,
+            state: Mutex::new(State::Running),
+            reader_wake: Wake::new().expect("pipe"),
+            writer_wake: Wake::new().expect("pipe"),
+        });
+        let (tx, rx) = mpsc::channel(2);
+        let c2 = c.clone();
+        let h = std::thread::spawn(move || writer_main(write_end, rx, c2));
+        // Far more than a pipe holds, and nobody reads: the writer parks on POLLOUT.
+        assert!(tx.try_send(Bytes::from(vec![b'x'; 4 << 20])).is_ok());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!h.is_finished(), "the writer should be parked");
+        // The child exits on its own; the reaper records the final state.
+        let end = Instant::now() + Duration::from_secs(5);
+        while matches!(c.reap(None), Reaped::Not) {
+            assert!(Instant::now() < end, "child was not reaped");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        within(h);
+        drop(read_end);
+    }
 }
