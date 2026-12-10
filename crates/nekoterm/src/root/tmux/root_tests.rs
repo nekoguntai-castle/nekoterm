@@ -678,11 +678,8 @@ fn the_first_attached_gateway_of_a_tab_owns_its_entry(cx: &mut TestAppContext) {
             let sessions = r.tmux_sessions(&[]);
             assert_eq!(sessions.len(), 1);
             assert_eq!(sessions[0].gateway_pane, first.id);
-            assert!(
-                sessions[0].title.starts_with("first"),
-                "{}",
-                sessions[0].title
-            );
+            let first_host = if first_is_upper { "upper" } else { "lower" };
+            assert_eq!(sessions[0].title, format!("tmux@{first_host}"));
             // The later gateway's window stays an ordinary tab of the main row.
             let main = r.main_row_tab_ids();
             let second_window = r
