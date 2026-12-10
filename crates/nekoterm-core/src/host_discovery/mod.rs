@@ -85,6 +85,16 @@ pub enum HostConnect {
     },
 }
 
+/// What runs on the far side of a discovered host, where that changes how its shell is driven.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HostPlatform {
+    /// A POSIX shell (also the answer when the source does not say).
+    #[default]
+    Unix,
+    /// A Windows host: a PowerShell session.
+    Windows,
+}
+
 /// A sanitized host discovered from a local or cloud source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredHost {
@@ -95,6 +105,7 @@ pub struct DiscoveredHost {
     pub detail: String,
     pub tags: Vec<String>,
     pub online: bool,
+    pub platform: HostPlatform,
     pub connect: HostConnect,
 }
 
@@ -354,12 +365,13 @@ pub fn local_spawn_spec(
 }
 
 fn validate_wsl_args(args: &[String]) -> Result<&str, DiscoveryError> {
-    if args.len() != 2 || args[0] != "-d" {
-        return Err(DiscoveryError::InvalidArg(
-            "expected `wsl.exe -d <distro>`".into(),
-        ));
+    let expected = || DiscoveryError::InvalidArg("expected `wsl.exe -d <distro> --cd ~`".into());
+    let Some(name) = args.get(1).map(String::as_str) else {
+        return Err(expected());
+    };
+    if args != crate::shell::wsl_args(name) {
+        return Err(expected());
     }
-    let name = args[1].as_str();
     if !validate_vm_name(name) {
         return Err(DiscoveryError::InvalidArg(
             "invalid WSL distribution name".into(),
@@ -738,14 +750,14 @@ mod tests {
         let (spec, title) = local_spawn_spec(
             &HostConnect::LocalPty {
                 program: "wsl.exe".into(),
-                args: vec!["-d".into(), "Ubuntu-24.04".into()],
+                args: crate::shell::wsl_args("Ubuntu-24.04"),
             },
             100,
             30,
         )
         .unwrap();
         assert_eq!(spec.exec, "wsl.exe");
-        assert_eq!(spec.args, vec!["-d", "Ubuntu-24.04"]);
+        assert_eq!(spec.args, vec!["-d", "Ubuntu-24.04", "--cd", "~"]);
         assert_eq!(spec.cols, 100);
         assert_eq!(spec.rows, 30);
         assert_eq!(title, "wsl: Ubuntu-24.04");

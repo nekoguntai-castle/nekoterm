@@ -1,8 +1,9 @@
 //! Tailscale peer discovery via `tailscale status --json`.
 
 use super::{
-    DiscoveredHost, HostConnect, HostSource, LOCAL_TIMEOUT, MAX_ITEMS, MAX_TAGS_PER_HOST,
-    RunOutcome, SourceStatus, run_bounded_cmd, sanitize_text, sort_hosts, validate_host_or_ip,
+    DiscoveredHost, HostConnect, HostPlatform, HostSource, LOCAL_TIMEOUT, MAX_ITEMS,
+    MAX_TAGS_PER_HOST, RunOutcome, SourceStatus, run_bounded_cmd, sanitize_text, sort_hosts,
+    validate_host_or_ip,
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -157,7 +158,9 @@ pub fn parse_status_json(stdout: &str) -> Result<(SourceStatus, Vec<DiscoveredHo
                     .to_string()
             });
 
-            let address = ip.unwrap_or_else(|| connect_host.clone());
+            // The row shows the host Connect uses (the DNS name when there is one); the address the
+            // tailnet gave it goes to the detail line.
+            let address = connect_host.clone();
             let os = peer
                 .os
                 .as_deref()
@@ -172,6 +175,9 @@ pub fn parse_status_json(stdout: &str) -> Result<(SourceStatus, Vec<DiscoveredHo
                 detail_parts.push("exit node".into());
             } else if peer.exit_node_option.unwrap_or(false) {
                 detail_parts.push("exit node option".into());
+            }
+            if let Some(ip) = ip.as_deref().filter(|ip| *ip != connect_host) {
+                detail_parts.push(ip.to_string());
             }
             let detail = detail_parts.join(" \u{b7} ");
 
@@ -192,6 +198,7 @@ pub fn parse_status_json(stdout: &str) -> Result<(SourceStatus, Vec<DiscoveredHo
                 detail,
                 tags,
                 online: peer.online.unwrap_or(false),
+                platform: HostPlatform::Unix,
                 connect: HostConnect::Ssh {
                     host: connect_host,
                     port: 22,
@@ -296,8 +303,9 @@ mod tests {
         // Online peer comes first.
         assert_eq!(hosts[0].id, "ts:peer-a");
         assert_eq!(hosts[0].name, "web-01");
-        assert_eq!(hosts[0].address, "100.64.0.10");
-        assert_eq!(hosts[0].detail, "linux \u{b7} exit node");
+        // The row shows the host Connect uses; the Tailscale address moves to the detail.
+        assert_eq!(hosts[0].address, "web-01.tailnet.ts.net");
+        assert_eq!(hosts[0].detail, "linux \u{b7} exit node \u{b7} 100.64.0.10");
         assert_eq!(hosts[0].tags, vec!["tag:prod", "tag:web"]);
         assert!(hosts[0].online);
         assert_eq!(

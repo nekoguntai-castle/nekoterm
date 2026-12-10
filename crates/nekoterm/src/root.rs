@@ -3735,9 +3735,11 @@ impl Root {
         }
         let result = match restored_open(&target, &label) {
             Some(RestoredOpen::Container(a)) => self.attach_container_at(&a, at, window, cx),
-            Some(RestoredOpen::Discovered { title, connect }) => {
-                self.open_discovered_local_at(title, &connect, at, window, cx)
-            }
+            Some(RestoredOpen::Discovered {
+                title,
+                connect,
+                platform,
+            }) => self.open_discovered_local_at(title, &connect, platform, at, window, cx),
             None => Err("This target is not valid, so it cannot be opened.".to_string()),
         };
         match result {
@@ -4852,6 +4854,23 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<PaneId> {
+        // A WSL distro is one target: it opens as the discovery dialog opens it.
+        if let Some(target) = crate::pane_origin::wsl_profile_target(profile)
+            && let crate::pane_origin::RestoreTarget::Wsl { name } = &target
+            && let Some(connect) = target.host_connect()
+        {
+            return self
+                .open_discovered_local_at(
+                    name.clone(),
+                    &connect,
+                    nekoterm_core::host_discovery::HostPlatform::Unix,
+                    at,
+                    window,
+                    cx,
+                )
+                .ok()
+                .flatten();
+        }
         let local = crate::shell_picker::local_session_for(profile);
         self.new_local_at_with_kind(
             Some(local),
@@ -5049,11 +5068,12 @@ impl Root {
         &mut self,
         title: String,
         connect: nekoterm_core::host_discovery::HostConnect,
+        platform: nekoterm_core::host_discovery::HostPlatform,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Err(e) =
-            self.open_discovered_local_at(title, &connect, Placement::NewTab, window, cx)
+            self.open_discovered_local_at(title, &connect, platform, Placement::NewTab, window, cx)
         {
             self.toast(ToastLevel::Error, e, cx);
         }
@@ -5065,6 +5085,7 @@ impl Root {
         &mut self,
         title: String,
         connect: &nekoterm_core::host_discovery::HostConnect,
+        platform: nekoterm_core::host_discovery::HostPlatform,
         at: Placement,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -5072,9 +5093,10 @@ impl Root {
         let (base_spec, fallback_title) =
             nekoterm_core::host_discovery::local_spawn_spec(connect, 80, 24)
                 .map_err(|e| e.to_string())?;
-        let target = crate::pane_origin::RestoreTarget::from_connect(connect).ok_or_else(|| {
-            "this host cannot be opened again from a saved description".to_string()
-        })?;
+        let target = crate::pane_origin::RestoreTarget::from_connect(connect, platform)
+            .ok_or_else(|| {
+                "this host cannot be opened again from a saved description".to_string()
+            })?;
         let tab_title = {
             let clean = nekoterm_core::host_discovery::sanitize_text(&title, 64);
             if clean.is_empty() {
@@ -5083,11 +5105,10 @@ impl Root {
                 clean
             }
         };
-        let shell_kind = if base_spec.exec.eq_ignore_ascii_case("wsl.exe") {
-            Some(nekoterm_core::shell::ShellKind::Wsl)
-        } else {
-            Some(nekoterm_core::shell::ShellKind::Posix)
-        };
+        let shell_kind = Some(crate::pane_origin::discovered_shell_kind(
+            &base_spec.exec,
+            target.platform(),
+        ));
         let origin = LocalOrigin::Discovered {
             target,
             title: tab_title.clone(),
@@ -9218,11 +9239,15 @@ impl Root {
                 self.connect_recent(text, window, cx);
             }
             AppRequest::AttachContainer(target) => self.attach_container(target, window, cx),
-            AppRequest::OpenDiscoveredLocal { title, connect } => {
+            AppRequest::OpenDiscoveredLocal {
+                title,
+                connect,
+                platform,
+            } => {
                 if let Some(id) = source {
                     self.remove_modal(id, window, cx);
                 }
-                self.open_discovered_local(title, connect, window, cx);
+                self.open_discovered_local(title, connect, platform, window, cx);
             }
             AppRequest::OpenShellProfile(profile) => {
                 self.new_local_tab_with_profile(&profile, window, cx)
@@ -10734,7 +10759,7 @@ impl Root {
                 if let Some(a) = t.attach_target() {
                     self.attach_container_at(&a, at, window, cx)
                 } else if let Some(c) = t.host_connect() {
-                    self.open_discovered_local_at(title.clone(), &c, at, window, cx)
+                    self.open_discovered_local_at(title.clone(), &c, t.platform(), at, window, cx)
                 } else {
                     Err("This target is not valid, so it cannot be opened.".to_string())
                 }
@@ -18603,6 +18628,7 @@ enum RestoredOpen {
     Discovered {
         title: String,
         connect: nekoterm_core::host_discovery::HostConnect,
+        platform: nekoterm_core::host_discovery::HostPlatform,
     },
 }
 
@@ -18615,6 +18641,7 @@ fn restored_open(target: &crate::pane_origin::RestoreTarget, label: &str) -> Opt
             .map(|connect| RestoredOpen::Discovered {
                 title: label.to_string(),
                 connect,
+                platform: target.platform(),
             })
     }
 }
@@ -18632,14 +18659,33 @@ mod restored_open_tests {
             instance: "i-0abc12345".into(),
             profile: None,
             region: None,
+            windows: false,
         };
         match restored_open(&target, "bastion") {
-            Some(RestoredOpen::Discovered { title, connect }) => {
+            Some(RestoredOpen::Discovered { title, connect, .. }) => {
                 assert_eq!(title, "bastion");
                 assert_eq!(Some(connect), target.host_connect());
             }
             other => panic!("expected a discovered host, got {other:?}"),
         }
+    }
+
+    /// Audit 3 M-15: Reconnect of a restored Windows SSM host opens it as a Windows host.
+    #[test]
+    fn reconnecting_a_restored_windows_ssm_host_keeps_its_platform() {
+        let target = RestoreTarget::Ssm {
+            instance: "i-0abc12345".into(),
+            profile: None,
+            region: None,
+            windows: true,
+        };
+        assert!(matches!(
+            restored_open(&target, "win"),
+            Some(RestoredOpen::Discovered {
+                platform: nekoterm_core::host_discovery::HostPlatform::Windows,
+                ..
+            })
+        ));
     }
 
     #[test]

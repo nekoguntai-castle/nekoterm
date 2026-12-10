@@ -1,8 +1,9 @@
 //! Local VM discovery: WSL (Windows), Multipass (cross-platform), and Lima (Linux/macOS).
 
 use super::{
-    DiscoveredHost, HostConnect, HostSource, LOCAL_TIMEOUT, MAX_ITEMS, RunOutcome, SourceStatus,
-    run_bounded_cmd, sanitize_text, sort_hosts, validate_host_or_ip, validate_vm_name,
+    DiscoveredHost, HostConnect, HostPlatform, HostSource, LOCAL_TIMEOUT, MAX_ITEMS, RunOutcome,
+    SourceStatus, run_bounded_cmd, sanitize_text, sort_hosts, validate_host_or_ip,
+    validate_vm_name,
 };
 use serde::Deserialize;
 
@@ -98,9 +99,10 @@ pub fn parse_wsl_verbose(raw_bytes: &[u8]) -> Vec<DiscoveredHost> {
             detail,
             tags,
             online,
+            platform: HostPlatform::Unix,
             connect: HostConnect::LocalPty {
                 program: "wsl.exe".into(),
-                args: vec!["-d".into(), name.to_string()],
+                args: crate::shell::wsl_args(name),
             },
         });
     }
@@ -166,6 +168,7 @@ pub fn parse_multipass_json(stdout: &str) -> Result<Vec<DiscoveredHost>, String>
             detail: detail_parts.join(" \u{b7} "),
             tags: vec!["multipass".into()],
             online,
+            platform: HostPlatform::Unix,
             connect: HostConnect::LocalPty {
                 program: "multipass".into(),
                 args: vec!["shell".into(), name.to_string()],
@@ -234,6 +237,7 @@ pub fn parse_lima_ndjson(stdout: &str) -> Result<Vec<DiscoveredHost>, String> {
             detail: detail_parts.join(" \u{b7} "),
             tags: vec!["lima".into()],
             online,
+            platform: HostPlatform::Unix,
             connect: HostConnect::LocalPty {
                 program: "limactl".into(),
                 args: vec!["shell".into(), name.to_string()],
@@ -389,7 +393,7 @@ mod tests {
             hosts[0].connect,
             HostConnect::LocalPty {
                 program: "wsl.exe".into(),
-                args: vec!["-d".into(), "Ubuntu-24.04".into()],
+                args: crate::shell::wsl_args("Ubuntu-24.04"),
             }
         );
 
