@@ -278,6 +278,58 @@ pub fn after_close(active: usize, closed: usize, new_len: usize) -> usize {
     a.min(new_len - 1)
 }
 
+/// The room a tab's label keeps however many marks and badges the tab has: a few letters and the
+/// ellipsis ("work…").
+pub const LABEL_MIN: f32 = 48.0;
+
+/// The narrowest a tab may get: [`TAB_MIN`], or more when its marks and badges (fixed widths)
+/// would leave its label less than [`LABEL_MIN`]. A tmux session entry with an activity dot used
+/// to share the strip like a plain tab and had no room left for its title at all (rc.4 on-screen
+/// run, 1400 px window). Text widths are estimated on the generous side (0.6 em a character);
+/// a tab only gets wider than it needs, never narrower.
+pub fn tab_min_width(t: &TabSpec, numbered: bool) -> f32 {
+    const GAP: f32 = 8.0; // `gap_2`
+    const PADDING: f32 = 24.0; // `px_3`
+    let text = |chars: usize, size: f32| chars as f32 * size * 0.6;
+    let chip = |chars: usize| 8.0 + 2.0 + text(chars, 10.0); // px 4, border 1, 10 px text
+    let mut parts: Vec<f32> = Vec::new();
+    if numbered {
+        parts.push(text(1, 11.0));
+    }
+    if t.attention {
+        parts.push(text(1, 13.0));
+    }
+    if t.kind_icon.is_some() {
+        parts.push(crate::ui::icons::SIZE);
+    }
+    if let Some(b) = t.mark.badge.as_ref() {
+        parts.push(chip(b.chars().count().min(12)));
+    }
+    if t.private {
+        parts.push(14.0); // the mask
+    }
+    if t.activity.tooltip().is_some() {
+        parts.push(ACTIVITY_BOX);
+    }
+    parts.push(LABEL_MIN);
+    if t.private {
+        parts.push(chip("Private".len()));
+    }
+    if t.tmux || t.session.is_some() {
+        let badge = match &t.session {
+            Some(s) => format!("tmux \u{b7} {}", s.windows).chars().count(),
+            None => "tmux".len(),
+        };
+        parts.push(chip(badge));
+    }
+    if t.zoomed {
+        parts.push(chip("zoom".len()));
+    }
+    parts.push(8.0 + text(1, 13.0)); // the close button: px_1 and "×"
+    let gaps = GAP * parts.len().saturating_sub(1) as f32;
+    (parts.iter().sum::<f32>() + gaps + PADDING).max(TAB_MIN)
+}
+
 /// The strip. `focused` draws a focus ring on the active tab (keyboard cycling with
 /// Ctrl+Tab is an app shortcut; the tabs themselves are not focusable so a click on a tab
 /// never takes the keyboard from the terminal).
@@ -346,6 +398,8 @@ pub fn tab_strip(
                 if is_active { p.text } else { p.text_dim },
             ),
         };
+        let numbered = hooks.numbers && tab_number::label(i, tabs.len()).is_some();
+        let min_w = tab_min_width(t, numbered);
         let mut tab = div()
             .id(("tab", tid))
             .flex()
@@ -359,8 +413,8 @@ pub fn tab_strip(
             .flex_basis(px(TAB_BASIS))
             .h(px(TAB_BAR_HEIGHT - 2.0))
             .px_3()
-            .min_w(px(TAB_MIN))
-            .max_w(px(TAB_MAX))
+            .min_w(px(min_w))
+            .max_w(px(TAB_MAX.max(min_w)))
             .text_size(px(13.0))
             .cursor_pointer()
             .border_b_2()
@@ -831,6 +885,29 @@ mod tint_precedence_tests {
             mark: crate::tab_mark::Mark::NONE,
             private,
         }
+    }
+
+    #[test]
+    fn a_session_entry_with_an_activity_dot_keeps_room_for_its_title() {
+        // rc.4 on-screen run: at 1400 px the strip gave the session entry about 150 px; its
+        // number, dot, "tmux · 3" badge and close button left nothing for "main · …".
+        let mut s = spec(false, None);
+        s.session = Some(SessionSpec {
+            windows: 3,
+            color: nekoterm_store::Color::new(212, 94, 153),
+        });
+        s.activity = crate::tab_activity::Activity::Output;
+        let with_dot = tab_min_width(&s, true);
+        assert!(with_dot >= 190.0, "{with_dot}");
+        s.activity = Default::default();
+        let without = tab_min_width(&s, true);
+        assert!(
+            with_dot > without,
+            "the dot takes its own room, not the label's"
+        );
+        // A plain tab keeps the strip's own minimum.
+        assert!(tab_min_width(&spec(false, None), false) <= TAB_MIN);
+        assert!(tab_min_width(&spec(false, None), true) < TAB_MIN + 1.0);
     }
 
     #[test]
