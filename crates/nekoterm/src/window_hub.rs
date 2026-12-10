@@ -154,6 +154,15 @@ impl RegistryModel {
         self.order.len()
     }
 
+    /// The number the OS title of window `id` carries: its "Window N" number while more than one
+    /// window is open (a lone window needs no name), else None.
+    pub fn title_number(&self, id: WindowId) -> Option<usize> {
+        self.entries
+            .get(&id)
+            .filter(|_| self.order.len() > 1)
+            .map(|e| e.number)
+    }
+
     pub fn is_last(&self, id: WindowId) -> bool {
         self.order.len() <= 1 && self.entries.contains_key(&id)
     }
@@ -601,6 +610,31 @@ pub fn register_window(window: &Window, root: WeakEntity<Root>, cx: &mut App) {
             },
         );
     });
+    retitle_windows_later(cx);
+}
+
+/// The "Window N" number the OS title of `window` carries: Some while more than one window is
+/// open (the number the Move-to-window menu shows), else None.
+pub fn window_title_number(window: &Window, cx: &App) -> Option<usize> {
+    let id = window.window_handle().window_id();
+    cx.try_global::<AppRuntime>()?.registry.title_number(id)
+}
+
+/// Every terminal window sets its OS title again, after the window count changed (a lone window
+/// carries no number, two or more do). Deferred: the caller is inside a window's own update.
+fn retitle_windows_later(cx: &mut App) {
+    crate::view_window::later(
+        |cx| {
+            for (_, h, root) in live_roots(cx) {
+                let _ = h.update(cx, |_, window, cx| {
+                    if let Some(r) = root.upgrade() {
+                        r.update(cx, |r, cx| r.sync_os_title(window, cx));
+                    }
+                });
+            }
+        },
+        cx,
+    );
 }
 
 pub fn update_window_meta(window: &Window, title: String, tab_count: usize, cx: &mut App) {
@@ -746,6 +780,9 @@ pub fn prune_closed_windows(cx: &mut App) {
     }
     if sync_resumed {
         sync_auto_reconcile(true, cx);
+    }
+    if !gone.is_empty() {
+        retitle_windows_later(cx);
     }
     // A view window that went (closed by the system) or whose terminal windows all went.
     crate::view_window::prune(cx);
@@ -2239,6 +2276,8 @@ fn on_update_event(ev: &crate::update::UpdateEvent, cx: &mut App) {
 pub(crate) struct QuitQuestion {
     pub(crate) message: String,
     pub(crate) has_transfers: bool,
+    /// The sessions quitting ends, by title (the first few, then how many more).
+    pub(crate) details: Vec<crate::binding_trust::DetailLine>,
 }
 
 /// The one decision of whether quitting asks, from everything the windows add up to. Any
@@ -2247,23 +2286,24 @@ pub(crate) struct QuitQuestion {
 pub(crate) fn quit_question(
     install: bool,
     confirm_on_close: bool,
-    live: usize,
+    live: &[String],
     tmux: usize,
     unfinished: &crate::root::UnfinishedTransfers,
 ) -> Option<QuitQuestion> {
     let transfers = unfinished.note();
     let ask_for_sessions =
-        crate::update::state::ask_about_sessions(install, confirm_on_close, live + tmux);
+        crate::update::state::ask_about_sessions(install, confirm_on_close, live.len() + tmux);
     if !ask_for_sessions && transfers.is_none() {
         return None;
     }
-    let mut message = crate::root::quit_message(live, tmux);
+    let mut message = crate::root::quit_message(live.len(), tmux);
     if let Some(note) = &transfers {
         message = format!("{message} {note}").trim().to_string();
     }
     Some(QuitQuestion {
         message,
         has_transfers: transfers.is_some(),
+        details: crate::root::running_detail_lines(live),
     })
 }
 
@@ -2279,30 +2319,50 @@ mod quit_question_tests {
         }
     }
 
+    fn titles(n: usize) -> Vec<String> {
+        (1..=n).map(|i| format!("session {i}")).collect()
+    }
+
+    /// Audit 3 N1: the quit question lists what it counts: as many lines as sessions in the text.
+    #[test]
+    fn the_quit_question_lists_the_sessions_it_counts() {
+        let q = quit_question(false, true, &titles(3), 0, &unfinished(0, 0)).expect("asks");
+        assert!(q.message.contains("3 sessions"), "{}", q.message);
+        let texts: Vec<_> = q.details.iter().map(|d| d.text.as_str()).collect();
+        assert_eq!(texts, ["session 1", "session 2", "session 3"]);
+        let many = quit_question(false, true, &titles(10), 0, &unfinished(0, 0)).expect("asks");
+        assert!(many.message.contains("10 sessions"), "{}", many.message);
+        assert_eq!(many.details.len(), 9);
+        assert_eq!(many.details[8].text, "and 2 more");
+    }
+
     /// Audit 3 N2: in-band only, "confirm on close" off: quit still asks and names it.
     #[test]
     fn inband_only_with_confirm_off_asks_and_mentions_it() {
-        let q = quit_question(false, false, 0, 0, &unfinished(0, 1)).expect("asks");
+        let q = quit_question(false, false, &[], 0, &unfinished(0, 1)).expect("asks");
         assert!(q.message.contains("in-band"), "{}", q.message);
         assert!(q.has_transfers);
     }
 
     #[test]
     fn nothing_with_confirm_off_does_not_ask() {
-        assert_eq!(quit_question(false, false, 0, 0, &unfinished(0, 0)), None);
-        assert_eq!(quit_question(false, false, 3, 0, &unfinished(0, 0)), None);
+        assert_eq!(quit_question(false, false, &[], 0, &unfinished(0, 0)), None);
+        assert_eq!(
+            quit_question(false, false, &titles(3), 0, &unfinished(0, 0)),
+            None
+        );
     }
 
     #[test]
     fn sftp_and_inband_are_both_in_the_text() {
-        let q = quit_question(false, false, 0, 0, &unfinished(2, 1)).expect("asks");
+        let q = quit_question(false, false, &[], 0, &unfinished(2, 1)).expect("asks");
         assert!(q.message.contains("2 waiting"), "{}", q.message);
         assert!(q.message.contains("in-band"), "{}", q.message);
     }
 
     #[test]
     fn sessions_alone_ask_only_with_confirm_on() {
-        let q = quit_question(false, true, 1, 0, &unfinished(0, 0)).expect("asks");
+        let q = quit_question(false, true, &titles(1), 0, &unfinished(0, 0)).expect("asks");
         assert!(!q.has_transfers);
         assert!(q.message.contains("One session"), "{}", q.message);
     }
@@ -2317,14 +2377,14 @@ pub fn request_app_quit(install: bool, anchor_window: WindowId, cx: &mut App) {
         cx.quit();
         return;
     }
-    let mut live_count = 0usize;
+    let mut live_titles: Vec<String> = Vec::new();
     let mut tmux_count = 0usize;
     let mut unfinished = crate::root::UnfinishedTransfers::default();
     for (_, handle, _) in &windows {
         let _ = handle.update(cx, |view, _, cx| {
             if let Ok(root) = view.downcast::<Root>() {
                 let r = root.read(cx);
-                live_count += r.live_session_count(cx);
+                live_titles.extend(r.live_session_titles(None, cx));
                 tmux_count += r.tmux_detached_count();
                 unfinished.add(r.unfinished_transfers(cx));
             }
@@ -2336,11 +2396,12 @@ pub fn request_app_quit(install: bool, anchor_window: WindowId, cx: &mut App) {
     if let Some(question) = quit_question(
         install,
         confirm_on_close,
-        live_count,
+        &live_titles,
         tmux_count,
         &unfinished,
     ) {
         let message = question.message;
+        let details = question.details;
         let transfers_unfinished = question.has_transfers;
         let (title, confirm_label) = if install {
             (
@@ -2365,6 +2426,7 @@ pub fn request_app_quit(install: bool, anchor_window: WindowId, cx: &mut App) {
                             install,
                             // The user asked to quit: Enter quits, unless transfers would be cut.
                             !transfers_unfinished,
+                            details,
                             window,
                             cx,
                         );
@@ -4897,6 +4959,11 @@ mod tests {
         assert_eq!(format_window_label(&others[0]), "Window 2 — beta");
         assert_eq!(format_window_label(&others[1]), "Window 3 — gamma (3 tabs)");
 
+        // The OS title carries the number only while there is more than one window.
+        assert_eq!(reg.title_number(w1), Some(1));
+        assert_eq!(reg.title_number(w2), Some(2));
+        assert_eq!(reg.title_number(WindowId::from(9)), None);
+
         reg.update_summary(w2, "prod".into(), 4);
         assert_eq!(
             format_window_label(reg.entry(w2).unwrap()),
@@ -4910,6 +4977,7 @@ mod tests {
 
         reg.unregister(w3);
         assert!(reg.is_last(w2));
+        assert_eq!(reg.title_number(w2), None, "a lone window is not numbered");
         assert_eq!(reg.active(), Some(w2));
 
         reg.unregister(w2);
