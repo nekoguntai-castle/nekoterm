@@ -2,26 +2,12 @@
 //! retry goes under another name); the temporary file must be exactly as long as the source; the look at the
 //! temporary name is the last thing before the rename, and ignores the modification time.
 use super::common;
+use super::support::*;
 use common::scripted_sftp::*;
 use nekoterm_core::ssh::sftp::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-
-fn opts() -> TransferOptions {
-    TransferOptions {
-        name_rules: LocalNameRules::UNIX,
-        progress_interval: Duration::from_millis(10),
-        ..TransferOptions::default()
-    }
-}
-
-fn posix() -> ServerCfg {
-    ServerCfg {
-        posix_rename: true,
-        ..ServerCfg::default()
-    }
-}
 
 fn body(n: usize) -> Vec<u8> {
     (0..n).map(|i| (i % 251) as u8 + 1).collect()
@@ -129,12 +115,10 @@ async fn r7_a_same_size_regular_file_swapped_in_is_published_known_gap() {
     let d = tempfile::tempdir().unwrap();
     let src = d.path().join("x");
     std::fs::write(&src, body(50_000)).unwrap();
-    let r = run_transfer(
+    let r = xfer(
         &Place::Local(src),
         &Place::Remote(c, "/up/x".into()),
         opts(),
-        ControlToken::new(),
-        |_| {},
     )
     .await;
     assert!(r.is_ok(), "{r:?}");
@@ -170,12 +154,10 @@ async fn r7_a_changed_modification_time_of_the_temporary_file_does_not_stop_the_
     let src = d.path().join("x");
     let data = body(50_000);
     std::fs::write(&src, &data).unwrap();
-    let r = run_transfer(
+    let r = xfer(
         &Place::Local(src),
         &Place::Remote(c, "/up/x".into()),
         opts(),
-        ControlToken::new(),
-        |_| {},
     )
     .await;
     assert!(r.is_ok(), "{r:?}");
@@ -321,14 +303,7 @@ async fn r7_the_look_at_the_temporary_name_comes_before_the_look_at_the_target()
         conflict: ConflictPolicy::Overwrite,
         ..opts()
     };
-    let r = run_transfer(
-        &Place::Local(src),
-        &Place::Remote(c, "/up/x".into()),
-        o,
-        ControlToken::new(),
-        |_| {},
-    )
-    .await;
+    let r = xfer(&Place::Local(src), &Place::Remote(c, "/up/x".into()), o).await;
     assert!(r.is_ok(), "{r:?}");
     let seq = seq.lock().unwrap().clone();
     let at = seq

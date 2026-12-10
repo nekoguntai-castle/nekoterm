@@ -1,6 +1,7 @@
 //! Regression tests for pipelined source `fstat` checks during SFTP downloads (no docker).
 
 use super::common;
+use super::support::*;
 use common::scripted_sftp::*;
 use nekoterm_core::ssh::sftp::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -12,12 +13,6 @@ fn dl_opts() -> TransferOptions {
         progress_interval: Duration::from_millis(10),
         ..TransferOptions::default()
     }
-}
-
-fn pattern(n: usize, seed: u8) -> Vec<u8> {
-    (0..n)
-        .map(|i| (i.wrapping_mul(31).wrapping_add(i >> 8) as u8).wrapping_add(seed))
-        .collect()
 }
 
 fn count_partials(dir: &std::path::Path) -> usize {
@@ -42,7 +37,7 @@ async fn wait_until(cond: impl Fn() -> bool, what: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn small_download_pipelines_open_fstat_with_first_read_and_avoids_duplicate_read() {
     let mem = Mem::new();
-    let payload = pattern(4096, 1);
+    let payload = pat(4096, 1);
     mem.file("/src/small", payload.clone(), 0o644, 1_000);
 
     let log: Arc<Mutex<Vec<(u8, u64)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -68,12 +63,10 @@ async fn small_download_pipelines_open_fstat_with_first_read_and_avoids_duplicat
     let dst = tmp.path().join("small");
     let dst2 = dst.clone();
     let task = tokio::spawn(async move {
-        run_transfer(
+        xfer(
             &Place::Remote(c, "/src/small".into()),
             &Place::Local(dst2),
             dl_opts(),
-            ControlToken::new(),
-            |_| {},
         )
         .await
     });
@@ -135,7 +128,7 @@ async fn small_download_pipelines_open_fstat_with_first_read_and_avoids_duplicat
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multi_chunk_download_pipelines_end_fstat_with_last_read() {
     let mem = Mem::new();
-    let payload = pattern(100_000, 7);
+    let payload = pat(100_000, 7);
     mem.file("/src/multi", payload.clone(), 0o644, 2_000);
 
     let log: Arc<Mutex<Vec<(u8, u64)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -165,12 +158,10 @@ async fn multi_chunk_download_pipelines_end_fstat_with_last_read() {
     let dst = tmp.path().join("multi");
     let dst2 = dst.clone();
     let task = tokio::spawn(async move {
-        run_transfer(
+        xfer(
             &Place::Remote(c, "/src/multi".into()),
             &Place::Local(dst2),
             dl_opts(),
-            ControlToken::new(),
-            |_| {},
         )
         .await
     });
@@ -256,12 +247,10 @@ async fn source_moved_at_open_replans_without_leaving_temp_file() {
 
         let tmp = tempfile::tempdir().unwrap();
         let dst = tmp.path().join("out");
-        let res = run_transfer(
+        let res = xfer(
             &Place::Remote(c, "/src/x".into()),
             &Place::Local(dst.clone()),
             dl_opts(),
-            ControlToken::new(),
-            |_| {},
         )
         .await
         .unwrap();
@@ -298,7 +287,7 @@ async fn source_moved_at_open_replans_without_leaving_temp_file() {
 
         let tmp = tempfile::tempdir().unwrap();
         let dst = tmp.path().join("out");
-        let err = run_transfer(
+        let err = xfer(
             &Place::Remote(c, "/src/y".into()),
             &Place::Local(dst.clone()),
             TransferOptions {
@@ -306,8 +295,6 @@ async fn source_moved_at_open_replans_without_leaving_temp_file() {
                 keep_partial_on_failure: true,
                 ..dl_opts()
             },
-            ControlToken::new(),
-            |_| {},
         )
         .await
         .unwrap_err();
@@ -357,12 +344,10 @@ async fn source_changed_caught_for_small_and_large_downloads() {
 
             let tmp = tempfile::tempdir().unwrap();
             let dst = tmp.path().join("out");
-            let res = run_transfer(
+            let res = xfer(
                 &Place::Remote(c, "/src/f".into()),
                 &Place::Local(dst.clone()),
                 dl_opts(),
-                ControlToken::new(),
-                |_| {},
             )
             .await;
 
@@ -421,12 +406,10 @@ async fn short_read_invalidates_speculative_end_fstat() {
 
     let tmp = tempfile::tempdir().unwrap();
     let dst = tmp.path().join("short");
-    let res = run_transfer(
+    let res = xfer(
         &Place::Remote(c, "/src/short".into()),
         &Place::Local(dst.clone()),
         dl_opts(),
-        ControlToken::new(),
-        |_| {},
     )
     .await
     .unwrap();
@@ -450,7 +433,7 @@ async fn short_read_invalidates_speculative_end_fstat() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resume_discards_offset_zero_prefetch_and_completes_accurately() {
     let mem = Mem::new();
-    let payload = pattern(512_000, 13);
+    let payload = pat(512_000, 13);
     mem.file("/src/big", payload.clone(), 0o644, 3_000);
 
     let on_resume_attempt = Arc::new(AtomicBool::new(false));
@@ -577,12 +560,10 @@ async fn size_mismatch_calls_end_fstat_only_once() {
         .await;
 
         let tmp = tempfile::tempdir().unwrap();
-        let err = run_transfer(
+        let err = xfer(
             &Place::Remote(c, "/src/lie0".into()),
             &Place::Local(tmp.path().join("out")),
             dl_opts(),
-            ControlToken::new(),
-            |_| {},
         )
         .await
         .unwrap_err();
@@ -607,12 +588,10 @@ async fn size_mismatch_calls_end_fstat_only_once() {
         .await;
 
         let tmp = tempfile::tempdir().unwrap();
-        let err = run_transfer(
+        let err = xfer(
             &Place::Remote(c, "/src/lie32k".into()),
             &Place::Local(tmp.path().join("out")),
             dl_opts(),
-            ControlToken::new(),
-            |_| {},
         )
         .await
         .unwrap_err();
@@ -647,12 +626,10 @@ async fn size_mismatch_calls_end_fstat_only_once() {
 
         let tmp = tempfile::tempdir().unwrap();
         let dst = tmp.path().join("out");
-        let res = run_transfer(
+        let res = xfer(
             &Place::Remote(c, "/src/shrink".into()),
             &Place::Local(dst.clone()),
             dl_opts(),
-            ControlToken::new(),
-            |_| {},
         )
         .await
         .unwrap();
@@ -696,12 +673,10 @@ async fn zero_byte_remote_download_succeeds_without_prefetch_read() {
     let dst = tmp.path().join("empty");
     let dst2 = dst.clone();
     let task = tokio::spawn(async move {
-        run_transfer(
+        xfer(
             &Place::Remote(c, "/src/empty".into()),
             &Place::Local(dst2),
             dl_opts(),
-            ControlToken::new(),
-            |_| {},
         )
         .await
     });
@@ -738,7 +713,7 @@ async fn zero_byte_remote_download_succeeds_without_prefetch_read() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn silenced_read_at_zero_trips_stuck_request_timeout() {
     let mem = Mem::new();
-    mem.file("/src/stuck", pattern(256_000, 3), 0o644, 1_000);
+    mem.file("/src/stuck", pat(256_000, 3), 0o644, 1_000);
 
     let (c, _srv) = serve_with(
         &mem,
@@ -763,12 +738,10 @@ async fn silenced_read_at_zero_trips_stuck_request_timeout() {
     let started = Instant::now();
     let res = tokio::time::timeout(
         Duration::from_secs(5),
-        run_transfer(
+        xfer(
             &Place::Remote(c, "/src/stuck".into()),
             &Place::Local(tmp.path().join("out")),
             dl_opts(),
-            ControlToken::new(),
-            |_| {},
         ),
     )
     .await
@@ -790,7 +763,7 @@ async fn silenced_read_at_zero_trips_stuck_request_timeout() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn parked_read_at_zero_allows_immediate_pause() {
     let mem = Mem::new();
-    mem.file("/src/pause0", pattern(65_536, 5), 0o644, 1_000);
+    mem.file("/src/pause0", pat(65_536, 5), 0o644, 1_000);
 
     let (c, srv) = serve(&mem, ServerCfg::default(), |r: &Req| {
         if r.ty == READ && r.path.as_deref() == Some("/src/pause0") && r.offset == 0 {
@@ -878,12 +851,10 @@ async fn parked_read_at_zero_does_not_block_source_moved_replan() {
     let dst = tmp.path().join("moved");
     let dst_task = dst.clone();
     let task = tokio::spawn(async move {
-        run_transfer(
+        xfer(
             &Place::Remote(c, "/src/moved".into()),
             &Place::Local(dst_task),
             dl_opts(),
-            ControlToken::new(),
-            |_| {},
         )
         .await
     });
@@ -951,12 +922,10 @@ async fn post_eof_short_read_slot_is_not_inserted_into_done() {
     let tmp = tempfile::tempdir().unwrap();
     let dst = tmp.path().join("race");
     let task = tokio::spawn(async move {
-        run_transfer(
+        xfer(
             &Place::Remote(c, "/src/race".into()),
             &Place::Local(dst),
             dl_opts(),
-            ControlToken::new(),
-            |_| {},
         )
         .await
     });
@@ -1000,7 +969,7 @@ async fn post_eof_short_read_slot_is_not_inserted_into_done() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn parked_stale_speculative_end_fstat_does_not_block_after_short_read() {
     let mem = Mem::new();
-    let payload = pattern(65_536, 9);
+    let payload = pat(65_536, 9);
     mem.file("/src/short_park", payload.clone(), 0o644, 1_000);
 
     let fstat_count = Arc::new(AtomicUsize::new(0));
@@ -1035,12 +1004,10 @@ async fn parked_stale_speculative_end_fstat_does_not_block_after_short_read() {
     let dst = tmp.path().join("short_park");
     let res = tokio::time::timeout(
         Duration::from_secs(5),
-        run_transfer(
+        xfer(
             &Place::Remote(c, "/src/short_park".into()),
             &Place::Local(dst.clone()),
             dl_opts(),
-            ControlToken::new(),
-            |_| {},
         ),
     )
     .await
@@ -1117,12 +1084,10 @@ async fn end_fstat_never_overtakes_final_read_under_contention_or_deep_pipeline(
 
         let tmp = tempfile::tempdir().unwrap();
         let dst = tmp.path().join("bar");
-        let res = run_transfer(
+        let res = xfer(
             &Place::Remote(c, "/src/bar".into()),
             &Place::Local(dst.clone()),
             dl_opts(),
-            ControlToken::new(),
-            |_| {},
         )
         .await
         .unwrap();
@@ -1191,16 +1156,13 @@ async fn max_inflight_one_remote_to_remote_and_download_do_not_deadlock() {
     // 1. Same-session Remote -> Remote with max_inflight = 1.
     {
         let mem = Mem::new();
-        let payload = pattern(80_000, 19);
+        let payload = pat(80_000, 19);
         mem.file("/src/r2r", payload.clone(), 0o644, 1_000);
         mem.dir("/dst");
 
         let (c, _srv) = serve_with(
             &mem,
-            ServerCfg {
-                posix_rename: true,
-                ..ServerCfg::default()
-            },
+            posix(),
             pass_all,
             SftpOptions {
                 max_inflight: 1,
@@ -1212,12 +1174,10 @@ async fn max_inflight_one_remote_to_remote_and_download_do_not_deadlock() {
 
         let res = tokio::time::timeout(
             Duration::from_secs(5),
-            run_transfer(
+            xfer(
                 &Place::Remote(c.clone(), "/src/r2r".into()),
                 &Place::Remote(c, "/dst/r2r".into()),
                 dl_opts(),
-                ControlToken::new(),
-                |_| {},
             ),
         )
         .await
@@ -1237,7 +1197,7 @@ async fn max_inflight_one_remote_to_remote_and_download_do_not_deadlock() {
     // 2. Remote -> Local download with max_inflight = 1 (byte-exact + strict wire order).
     {
         let mem = Mem::new();
-        let payload = pattern(80_000, 23);
+        let payload = pat(80_000, 23);
         mem.file("/src/dl1", payload.clone(), 0o644, 1_000);
 
         let log: Arc<Mutex<Vec<(u8, u64)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1264,12 +1224,10 @@ async fn max_inflight_one_remote_to_remote_and_download_do_not_deadlock() {
         let dst = tmp.path().join("dl1");
         let res = tokio::time::timeout(
             Duration::from_secs(5),
-            run_transfer(
+            xfer(
                 &Place::Remote(c, "/src/dl1".into()),
                 &Place::Local(dst.clone()),
                 dl_opts(),
-                ControlToken::new(),
-                |_| {},
             ),
         )
         .await

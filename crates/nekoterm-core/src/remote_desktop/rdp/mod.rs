@@ -3339,6 +3339,47 @@ mod tests {
         wrap_mcs_send_data_ind_on(1003, payload)
     }
 
+    type ServeResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+    /// Fake server, after the caller has read the Connect-Initial: sends the MCS connect response
+    /// (I/O channel 1003, the SC_NET ids `svc_ids`), reads Erect Domain + Attach User and confirms the
+    /// attach as user 1005, then confirms one Channel Join per id in `joins`.
+    async fn serve_mcs_setup<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+        r: &mut R,
+        w: &mut W,
+        svc_ids: &[u16],
+        joins: &[u16],
+    ) -> ServeResult {
+        w.write_all(&build_mcs_connect_response(1003, svc_ids))
+            .await?;
+        read_pdu(r).await?;
+        read_pdu(r).await?;
+        w.write_all(&wrap_x224_data(&[MCS_ATTACH_USER_CFM, 0x00, 0x00, 0x05])?)
+            .await?;
+        for &chan in joins {
+            read_pdu(r).await?;
+            let mut cfm = vec![MCS_CHANNEL_JOIN_CFM, 0x00, 0x00, 0x05];
+            cfm.extend_from_slice(&chan.to_be_bytes());
+            cfm.extend_from_slice(&chan.to_be_bytes());
+            w.write_all(&wrap_x224_data(&cfm)?).await?;
+        }
+        Ok(())
+    }
+
+    /// Fake server, after the Client Info PDU was read: sends the Demand Active `da` and reads the
+    /// client's five answering PDUs.
+    async fn serve_activation<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+        r: &mut R,
+        w: &mut W,
+        da: &[u8],
+    ) -> ServeResult {
+        w.write_all(&wrap_mcs_send_data_ind(da)).await?;
+        for _ in 0..5 {
+            read_pdu(r).await?;
+        }
+        Ok(())
+    }
+
     fn decode_client_mcs_send_data_req(tpkt: &[u8]) -> (u16, Vec<u8>) {
         let mcs = &tpkt[3..];
         assert_eq!(mcs[0], MCS_SEND_DATA_REQ);
@@ -3370,35 +3411,18 @@ mod tests {
         let srv = tokio::spawn(async move {
             let mut srv_r = BufReader::new(srv_r);
             let _ = read_pdu(&mut srv_r).await.unwrap();
-            srv_w
-                .write_all(&build_mcs_connect_response(1003, &[]))
+            serve_mcs_setup(&mut srv_r, &mut srv_w, &[], &[1006, 1003])
                 .await
                 .unwrap();
 
             let _ = read_pdu(&mut srv_r).await.unwrap();
-            let _ = read_pdu(&mut srv_r).await.unwrap();
-            srv_w
-                .write_all(&wrap_x224_data(&[MCS_ATTACH_USER_CFM, 0x00, 0x00, 0x05]).unwrap())
-                .await
-                .unwrap();
-
-            for chan in [1006u16, 1003u16] {
-                let _ = read_pdu(&mut srv_r).await.unwrap();
-                let mut cfm = vec![MCS_CHANNEL_JOIN_CFM, 0x00, 0x00, 0x05];
-                cfm.extend_from_slice(&chan.to_be_bytes());
-                cfm.extend_from_slice(&chan.to_be_bytes());
-                srv_w
-                    .write_all(&wrap_x224_data(&cfm).unwrap())
-                    .await
-                    .unwrap();
-            }
-
-            let _ = read_pdu(&mut srv_r).await.unwrap();
-            let da = build_demand_active_pdu(26, 0x0001_0001);
-            srv_w.write_all(&wrap_mcs_send_data_ind(&da)).await.unwrap();
-            for _ in 0..5 {
-                let _ = read_pdu(&mut srv_r).await.unwrap();
-            }
+            serve_activation(
+                &mut srv_r,
+                &mut srv_w,
+                &build_demand_active_pdu(26, 0x0001_0001),
+            )
+            .await
+            .unwrap();
 
             let mut bmp = Vec::new();
             bmp.extend_from_slice(&UPDATETYPE_BITMAP.to_le_bytes());
@@ -3713,27 +3737,9 @@ mod tests {
         let srv = tokio::spawn(async move {
             let mut srv_r = BufReader::new(srv_r);
             let _ = read_pdu(&mut srv_r).await.unwrap();
-            srv_w
-                .write_all(&build_mcs_connect_response(1003, &[]))
+            serve_mcs_setup(&mut srv_r, &mut srv_w, &[], &[1006, 1003])
                 .await
                 .unwrap();
-
-            let _ = read_pdu(&mut srv_r).await.unwrap();
-            let _ = read_pdu(&mut srv_r).await.unwrap();
-            srv_w
-                .write_all(&wrap_x224_data(&[MCS_ATTACH_USER_CFM, 0x00, 0x00, 0x05]).unwrap())
-                .await
-                .unwrap();
-            for chan in [1006u16, 1003u16] {
-                let _ = read_pdu(&mut srv_r).await.unwrap();
-                let mut cfm = vec![MCS_CHANNEL_JOIN_CFM, 0x00, 0x00, 0x05];
-                cfm.extend_from_slice(&chan.to_be_bytes());
-                cfm.extend_from_slice(&chan.to_be_bytes());
-                srv_w
-                    .write_all(&wrap_x224_data(&cfm).unwrap())
-                    .await
-                    .unwrap();
-            }
             let _ = read_pdu(&mut srv_r).await.unwrap();
 
             let lic = [0x80u8, 0x00, 0x00, 0x00];
@@ -3841,28 +3847,9 @@ mod tests {
                 let srv = tokio::spawn(async move {
                     let mut srv_r = BufReader::new(srv_r);
                     let _ = read_pdu(&mut srv_r).await.unwrap();
-                    srv_w
-                        .write_all(&build_mcs_connect_response(1003, &[]))
+                    serve_mcs_setup(&mut srv_r, &mut srv_w, &[], &[1006, 1003])
                         .await
                         .unwrap();
-                    let _ = read_pdu(&mut srv_r).await.unwrap();
-                    let _ = read_pdu(&mut srv_r).await.unwrap();
-                    srv_w
-                        .write_all(
-                            &wrap_x224_data(&[MCS_ATTACH_USER_CFM, 0x00, 0x00, 0x05]).unwrap(),
-                        )
-                        .await
-                        .unwrap();
-                    for chan in [1006u16, 1003u16] {
-                        let _ = read_pdu(&mut srv_r).await.unwrap();
-                        let mut cfm = vec![MCS_CHANNEL_JOIN_CFM, 0x00, 0x00, 0x05];
-                        cfm.extend_from_slice(&chan.to_be_bytes());
-                        cfm.extend_from_slice(&chan.to_be_bytes());
-                        srv_w
-                            .write_all(&wrap_x224_data(&cfm).unwrap())
-                            .await
-                            .unwrap();
-                    }
                     let _ = read_pdu(&mut srv_r).await.unwrap();
 
                     let lic = [0x80u8, 0x00, 0x00, 0x00, 0xFF, 0x03, 0x10, 0x00];
@@ -3928,32 +3915,17 @@ mod tests {
             let srv = tokio::spawn(async move {
                 let mut srv_r = BufReader::new(srv_r);
                 let _ = read_pdu(&mut srv_r).await.unwrap();
-                srv_w
-                    .write_all(&build_mcs_connect_response(1003, &[]))
+                serve_mcs_setup(&mut srv_r, &mut srv_w, &[], &[1006, 1003])
                     .await
                     .unwrap();
                 let _ = read_pdu(&mut srv_r).await.unwrap();
-                let _ = read_pdu(&mut srv_r).await.unwrap();
-                srv_w
-                    .write_all(&wrap_x224_data(&[MCS_ATTACH_USER_CFM, 0x00, 0x00, 0x05]).unwrap())
-                    .await
-                    .unwrap();
-                for chan in [1006u16, 1003u16] {
-                    let _ = read_pdu(&mut srv_r).await.unwrap();
-                    let mut cfm = vec![MCS_CHANNEL_JOIN_CFM, 0x00, 0x00, 0x05];
-                    cfm.extend_from_slice(&chan.to_be_bytes());
-                    cfm.extend_from_slice(&chan.to_be_bytes());
-                    srv_w
-                        .write_all(&wrap_x224_data(&cfm).unwrap())
-                        .await
-                        .unwrap();
-                }
-                let _ = read_pdu(&mut srv_r).await.unwrap();
-                let da = build_demand_active_pdu(26, 0x0001_0001);
-                srv_w.write_all(&wrap_mcs_send_data_ind(&da)).await.unwrap();
-                for _ in 0..5 {
-                    let _ = read_pdu(&mut srv_r).await.unwrap();
-                }
+                serve_activation(
+                    &mut srv_r,
+                    &mut srv_w,
+                    &build_demand_active_pdu(26, 0x0001_0001),
+                )
+                .await
+                .unwrap();
 
                 let mut pkts = Vec::new();
                 for _ in 0..3 {
@@ -4063,30 +4035,14 @@ mod tests {
                 assert!(ci.windows(8).any(|w| w == CLIPRDR_CHANNEL_NAME));
                 assert!(ci.windows(8).any(|w| w == DRDYNVC_CHANNEL_NAME));
 
-                srv_w
-                    .write_all(&build_mcs_connect_response(1003, &[CLIP_CHAN, DVC_CHAN]))
-                    .await
-                    .unwrap();
-
-                // Erect Domain + Attach User
-                let _ = read_pdu(&mut srv_r).await.unwrap();
-                let _ = read_pdu(&mut srv_r).await.unwrap();
-                srv_w
-                    .write_all(&wrap_x224_data(&[MCS_ATTACH_USER_CFM, 0x00, 0x00, 0x05]).unwrap())
-                    .await
-                    .unwrap();
-
-                // Join user(1006), io(1003), cliprdr(1004), drdynvc(1005)
-                for chan in [1006u16, 1003, CLIP_CHAN, DVC_CHAN] {
-                    let _ = read_pdu(&mut srv_r).await.unwrap();
-                    let mut cfm = vec![MCS_CHANNEL_JOIN_CFM, 0x00, 0x00, 0x05];
-                    cfm.extend_from_slice(&chan.to_be_bytes());
-                    cfm.extend_from_slice(&chan.to_be_bytes());
-                    srv_w
-                        .write_all(&wrap_x224_data(&cfm).unwrap())
-                        .await
-                        .unwrap();
-                }
+                serve_mcs_setup(
+                    &mut srv_r,
+                    &mut srv_w,
+                    &[CLIP_CHAN, DVC_CHAN],
+                    &[1006, 1003, CLIP_CHAN, DVC_CHAN], // user, io, cliprdr, drdynvc
+                )
+                .await
+                .unwrap();
 
                 // Client Info PDU: verify INFO_AUTOLOGON (0x0008) is NOT set under Hybrid NLA!
                 let IncomingPdu::Tpkt(info_tpkt) = read_pdu(&mut srv_r).await.unwrap() else {
@@ -4307,32 +4263,17 @@ mod tests {
         let srv = tokio::spawn(async move {
             let mut srv_r = BufReader::new(srv_r);
             let _ = read_pdu(&mut srv_r).await.unwrap();
-            srv_w
-                .write_all(&build_mcs_connect_response(1003, &[]))
+            serve_mcs_setup(&mut srv_r, &mut srv_w, &[], &[1006, 1003])
                 .await
                 .unwrap();
             let _ = read_pdu(&mut srv_r).await.unwrap();
-            let _ = read_pdu(&mut srv_r).await.unwrap();
-            srv_w
-                .write_all(&wrap_x224_data(&[MCS_ATTACH_USER_CFM, 0x00, 0x00, 0x05]).unwrap())
-                .await
-                .unwrap();
-            for chan in [1006u16, 1003u16] {
-                let _ = read_pdu(&mut srv_r).await.unwrap();
-                let mut cfm = vec![MCS_CHANNEL_JOIN_CFM, 0x00, 0x00, 0x05];
-                cfm.extend_from_slice(&chan.to_be_bytes());
-                cfm.extend_from_slice(&chan.to_be_bytes());
-                srv_w
-                    .write_all(&wrap_x224_data(&cfm).unwrap())
-                    .await
-                    .unwrap();
-            }
-            let _ = read_pdu(&mut srv_r).await.unwrap();
-            let da = build_demand_active_pdu(26, 0x0001_0001);
-            srv_w.write_all(&wrap_mcs_send_data_ind(&da)).await.unwrap();
-            for _ in 0..5 {
-                let _ = read_pdu(&mut srv_r).await.unwrap();
-            }
+            serve_activation(
+                &mut srv_r,
+                &mut srv_w,
+                &build_demand_active_pdu(26, 0x0001_0001),
+            )
+            .await
+            .unwrap();
             // Send Deactivate All then immediately drop socket (logoff)
             let mut deact = Vec::new();
             deact.extend_from_slice(&14u16.to_le_bytes());
@@ -4434,14 +4375,7 @@ mod tests {
             let _ = read_pdu(&mut srv_r).await.unwrap();
             // Assign cliprdr == the I/O channel 1003 (collision!). A bad drdynvc id alone is not
             // fatal (`an_unusable_drdynvc_channel_id_does_not_refuse_the_connection`).
-            srv_w
-                .write_all(&build_mcs_connect_response(1003, &[1003, 1004]))
-                .await
-                .unwrap();
-            let _ = read_pdu(&mut srv_r).await.unwrap();
-            let _ = read_pdu(&mut srv_r).await.unwrap();
-            srv_w
-                .write_all(&wrap_x224_data(&[MCS_ATTACH_USER_CFM, 0x00, 0x00, 0x05]).unwrap())
+            serve_mcs_setup(&mut srv_r, &mut srv_w, &[1003, 1004], &[])
                 .await
                 .unwrap();
         });
@@ -4485,35 +4419,23 @@ mod tests {
         let srv = tokio::spawn(async move {
             let mut srv_r = BufReader::new(srv_r);
             let _ = read_pdu(&mut srv_r).await.ok()?;
-            srv_w
-                .write_all(&build_mcs_connect_response(1003, svc_ids))
-                .await
-                .ok()?;
-            let _ = read_pdu(&mut srv_r).await.ok()?;
-            let _ = read_pdu(&mut srv_r).await.ok()?;
-            srv_w
-                .write_all(&wrap_x224_data(&[MCS_ATTACH_USER_CFM, 0x00, 0x00, 0x05]).unwrap())
-                .await
-                .ok()?;
             let mut joins = vec![1006u16, 1003u16];
             for &id in svc_ids {
                 if id != 0 && !joins.contains(&id) {
                     joins.push(id);
                 }
             }
-            for chan in joins {
-                let _ = read_pdu(&mut srv_r).await.ok()?;
-                let mut cfm = vec![MCS_CHANNEL_JOIN_CFM, 0x00, 0x00, 0x05];
-                cfm.extend_from_slice(&chan.to_be_bytes());
-                cfm.extend_from_slice(&chan.to_be_bytes());
-                srv_w.write_all(&wrap_x224_data(&cfm).unwrap()).await.ok()?;
-            }
+            serve_mcs_setup(&mut srv_r, &mut srv_w, svc_ids, &joins)
+                .await
+                .ok()?;
             let _ = read_pdu(&mut srv_r).await.ok()?;
-            let da = build_demand_active_pdu(26, 0x0001_0001);
-            srv_w.write_all(&wrap_mcs_send_data_ind(&da)).await.ok()?;
-            for _ in 0..5 {
-                let _ = read_pdu(&mut srv_r).await.ok()?;
-            }
+            serve_activation(
+                &mut srv_r,
+                &mut srv_w,
+                &build_demand_active_pdu(26, 0x0001_0001),
+            )
+            .await
+            .ok()?;
             let mut clip_answers = 0;
             if let Some(chan) = clip_chan {
                 // CB_MONITOR_READY: the client answers CB_CLIP_CAPS + CB_FORMAT_LIST on `chan`.
@@ -4641,26 +4563,9 @@ mod tests {
             let srv = tokio::spawn(async move {
                 let mut srv_r = BufReader::new(srv_r);
                 let _ = read_pdu(&mut srv_r).await.unwrap();
-                srv_w
-                    .write_all(&build_mcs_connect_response(1003, &[DVC_CHAN]))
+                serve_mcs_setup(&mut srv_r, &mut srv_w, &[DVC_CHAN], &[1006, 1003, DVC_CHAN])
                     .await
                     .unwrap();
-                let _ = read_pdu(&mut srv_r).await.unwrap();
-                let _ = read_pdu(&mut srv_r).await.unwrap();
-                srv_w
-                    .write_all(&wrap_x224_data(&[MCS_ATTACH_USER_CFM, 0x00, 0x00, 0x05]).unwrap())
-                    .await
-                    .unwrap();
-                for chan in [1006u16, 1003, DVC_CHAN] {
-                    let _ = read_pdu(&mut srv_r).await.unwrap();
-                    let mut cfm = vec![MCS_CHANNEL_JOIN_CFM, 0x00, 0x00, 0x05];
-                    cfm.extend_from_slice(&chan.to_be_bytes());
-                    cfm.extend_from_slice(&chan.to_be_bytes());
-                    srv_w
-                        .write_all(&wrap_x224_data(&cfm).unwrap())
-                        .await
-                        .unwrap();
-                }
                 let _ = read_pdu(&mut srv_r).await.unwrap(); // Client Info
                 let da1 = build_demand_active_with_bitmap_size(0x0001_0001, 800, 600);
                 srv_w
