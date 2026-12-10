@@ -13,7 +13,7 @@
 (* keys that grant forwarding (never pooled), `close_all` awaiting its     *)
 (* disconnects, the `leases_tx` watch, and the content of SshError.        *)
 (***************************************************************************)
-EXTENDS Naturals, FiniteSets
+EXTENDS Naturals, FiniteSets, TLC
 
 CONSTANTS Clients,     \* tasks that acquire, clone and drop leases
           MaxConns,    \* connections the leaders may open in one behaviour
@@ -305,6 +305,9 @@ Fairness ==
     /\ \A n \in Conns : WF_vars(Disconnect(n)) /\ WF_vars(LossWatch(n))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
+
+\* Clients are interchangeable: TLC may check one order of them (safety only).
+ClientSymmetry == Permutations(Clients)
 
 ---------------------------------------------------------------------------
 \* Safety (plain words in specs/README.md).
