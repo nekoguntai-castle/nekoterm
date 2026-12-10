@@ -2533,6 +2533,10 @@ type PublishHook = std::sync::Arc<dyn Fn(&std::ffi::OsStr) + Send + Sync>;
 #[cfg(test)]
 static AFTER_LOCAL_PUBLISH: std::sync::Mutex<Option<PublishHook>> = std::sync::Mutex::new(None);
 
+/// Test record: final names of local files whose data was fsynced before the publishing rename.
+#[cfg(test)]
+static FSYNCED_LOCAL: std::sync::Mutex<Vec<std::ffi::OsString>> = std::sync::Mutex::new(Vec::new());
+
 /// Test hook: runs on the blocking pool at two points of a local publish ("before_check": before the look at the
 /// temporary name, "after_check": between that look and the rename), with the final name.
 #[cfg(test)]
@@ -2587,7 +2591,9 @@ async fn finish(
             let std_file = file.into_std().await;
             let mode = local_file_mode(o, src.mode, run.umask);
             let mtime = if o.preserve_mtime { src.mtime } else { None };
-            let (fsync, lenient) = (o.fsync, o.lenient_attributes);
+            // A rename over an existing file is fsynced even by default: a crash right after "Completed"
+            // must not leave the old name pointing at an empty file. A new name needs none.
+            let (fsync, lenient) = (o.fsync || p.replace.is_some(), o.lenient_attributes);
             let (Dest::Local { dir, name: tname }, Dest::Local { name: fname, .. }) =
                 (target, final_dst)
             else {
@@ -2618,6 +2624,11 @@ async fn finish(
                 }
                 if fsync {
                     std_file.sync_all()?;
+                    #[cfg(test)]
+                    FSYNCED_LOCAL
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(fname.clone());
                 }
                 let seen = std_file.metadata().ok().map(|m| localfs::meta_from_std(&m));
                 drop(std_file);
@@ -2745,7 +2756,7 @@ async fn finish(
                 let _ = f.close().await;
                 return Err(e);
             }
-            if o.fsync {
+            if o.fsync || p.replace.is_some() {
                 match f.fsync().await {
                     Ok(()) | Err(SftpError::Unsupported { .. }) => {}
                     Err(e) => {
@@ -3995,5 +4006,53 @@ mod resume_head_tests {
         })
         .await
         .expect("pass_replan_does_not_double_count_into_max_total_bytes timed out");
+    }
+}
+
+#[cfg(test)]
+mod fsync_on_replace_tests {
+    use super::*;
+
+    /// A rename that replaces an existing file must be preceded by an fsync of the new data, also
+    /// with the default options (`fsync: false`): a crash right after "Completed" must not leave an
+    /// empty file where the old one was. A new file needs none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replacing_a_local_file_fsyncs_before_the_rename_but_a_new_file_does_not() {
+        use super::super::engine::{TransferHooks, run_transfer_with};
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("src");
+        std::fs::write(&src, vec![3u8; 4000]).unwrap();
+        let (replaced, fresh) = (
+            d.path().join("fsync-replaced"),
+            d.path().join("fsync-fresh"),
+        );
+        std::fs::write(&replaced, b"OLD").unwrap();
+        for dst in [&replaced, &fresh] {
+            let o = TransferOptions {
+                conflict: ConflictPolicy::Overwrite,
+                name_rules: LocalNameRules::native(),
+                ..TransferOptions::default()
+            };
+            let r = run_transfer_with(
+                &Place::Local(src.clone()),
+                &Place::Local(dst.clone()),
+                o,
+                ControlToken::new(),
+                TransferHooks::default(),
+            )
+            .await
+            .unwrap();
+            assert!(format!("{r:?}").contains("Completed"), "{r:?}");
+        }
+        assert_eq!(std::fs::read(&replaced).unwrap().len(), 4000);
+        let seen = FSYNCED_LOCAL.lock().unwrap().clone();
+        assert!(
+            seen.iter().any(|n| n == "fsync-replaced"),
+            "a replacing publish must fsync first, saw {seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|n| n == "fsync-fresh"),
+            "a new file needs no fsync, saw {seen:?}"
+        );
     }
 }
