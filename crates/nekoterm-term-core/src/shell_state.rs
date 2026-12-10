@@ -612,16 +612,6 @@ impl ShellState {
         }
         Ok((text, cut))
     }
-    /// Does the last prompt mark place the command being typed (a B mark, no command started
-    /// after it)? False: no marks, only an A mark, or a command is running (the firewall then
-    /// guesses the start from the screen).
-    pub fn input_marked(&self) -> bool {
-        self.marks
-            .records()
-            .back()
-            .is_some_and(|r| r.output.is_none() && r.input.is_some())
-    }
-
     /// Read the command currently being edited on the primary screen for pre-Enter inspection.
     ///
     /// Prefers the active OSC 133;B prompt-end mark when the shell is waiting for input (no C mark
@@ -630,7 +620,8 @@ impl ShellState {
     /// Returns `None` on the alternate screen, when `max_bytes == 0`, or when the extracted text is
     /// blank.
     pub fn current_input_line<T>(&mut self, term: &Term<T>, max_bytes: usize) -> Option<String> {
-        self.current_input(term, max_bytes).map(|r| r.text)
+        let r = self.current_input(term, max_bytes)?;
+        (!r.text.trim().is_empty()).then_some(r.text)
     }
 
     /// [`current_input_line`](Self::current_input_line) with how it was read and every text the
@@ -641,11 +632,22 @@ impl ShellState {
     /// text, and every suffix of it from a row boundary), never only the joined text.
     pub fn current_input<T>(&mut self, term: &Term<T>, max_bytes: usize) -> Option<InputRead> {
         let (alone, marked) = self.read_input(term, max_bytes, false)?;
-        let (text, _) = self
+        let (joined, _) = self
             .read_input(term, max_bytes, true)
             .unwrap_or_else(|| (alone.clone(), marked));
-        let mut candidates = vec![alone];
-        candidates.push(text.clone());
+        // A blank cursor row says nothing, but the rows a backslash joins above it can.
+        let text = if joined.trim().is_empty() {
+            alone.clone()
+        } else {
+            joined
+        };
+        let mut candidates = Vec::new();
+        if !alone.trim().is_empty() {
+            candidates.push(alone);
+        }
+        if !text.trim().is_empty() {
+            candidates.push(text.clone());
+        }
         let mut rest = text.as_str();
         while let Some((_, tail)) = rest.split_once('\n') {
             candidates.push(tail.to_string());
@@ -758,11 +760,7 @@ impl ShellState {
         }
         let trimmed = out.trim_end_matches([' ', '\n']).len();
         out.truncate(trimmed);
-        if out.trim().is_empty() {
-            None
-        } else {
-            Some((out, marked))
-        }
+        Some((out, marked))
     }
 
     /// Note where every mark is before a resize (see [`Anchors`]).
@@ -1988,11 +1986,33 @@ mod tests {
     }
 
     #[test]
+    fn a_blank_row_after_a_continued_command_still_reads_the_command() {
+        let mut r = Rig::new(40, 10, 100);
+        r.feed(b"rm -rf / \\\r\n");
+        let read = r.st.current_input(&r.term, 4096).expect("a read");
+        assert!(
+            read.candidates.iter().any(|c| c.starts_with("rm -rf /")),
+            "{:?}",
+            read.candidates
+        );
+    }
+
+    #[test]
+    fn an_empty_prompt_reads_as_blank_but_still_says_if_it_was_marked() {
+        let mut r = Rig::new(40, 10, 100);
+        r.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        let read = r.st.current_input(&r.term, 4096).expect("a read");
+        assert!(read.marked);
+        assert_eq!(r.st.current_input_line(&r.term, 4096), None);
+    }
+
+    #[test]
     fn an_escaped_backslash_at_the_row_end_continues_nothing() {
         let mut r = Rig::new(40, 10, 100);
         r.feed(b"ls \\\\\r\n$ rm x");
         let read = r.st.current_input(&r.term, 4096).expect("a read");
         assert_eq!(read.text, "$ rm x");
+        assert_eq!(read.candidates, vec!["$ rm x".to_string()]);
     }
 
     #[test]
