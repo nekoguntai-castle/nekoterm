@@ -1502,8 +1502,12 @@ impl Root {
             .ws
             .pane(gateway_id)
             .map(|ps| {
+                let endpoint = match &ps.view {
+                    Pane::Ssh(v) => Some(v.read(cx).endpoint()),
+                    _ => None,
+                };
                 tmux_rows::connection_identity(
-                    ps.live_bookmark_id(cx),
+                    endpoint.as_ref().map(|(h, p)| (h.as_str(), *p)),
                     ps.history_target
                         .as_ref()
                         .map(|(_, target, _)| target.as_str()),

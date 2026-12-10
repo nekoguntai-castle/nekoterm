@@ -1598,13 +1598,27 @@ fn observe_on_the_gateway_reaches_the_mirrored_panes_that_exist_already(cx: &mut
             r.ws.pane(p).expect("pane").view.is_observe(cx)
         }
         assert!(panes.iter().all(|&p| !observing(r, p, cx)));
+        assert!(new_panes.iter().all(|&p| !observing(r, p, cx)));
         r.toggle_observe_pane(g.id, window, cx);
         assert!(
             panes.iter().all(|&p| observing(r, p, cx)),
             "panes made before Observe was turned on follow the gateway"
         );
+        // A window made while Observe is on gets panes that observe from the start.
+        add_tmux_window(r, &g, 7, window, cx);
+        let newest = r
+            .tmux_sessions(&[])
+            .iter()
+            .find(|s| s.gateway_tab == g.tab_id)
+            .and_then(|s| s.windows.iter().map(|x| x.tab_id).find(|&t| t != w))
+            .expect("the new window");
+        let nidx = r.ws.tab_index_by_id(newest).expect("new window tab");
+        let new_panes = r.ws.tabs[nidx].all_panes();
+        assert!(!new_panes.is_empty());
+        assert!(new_panes.iter().all(|&p| observing(r, p, cx)));
         r.toggle_observe_pane(g.id, window, cx);
         assert!(panes.iter().all(|&p| !observing(r, p, cx)));
+        assert!(new_panes.iter().all(|&p| !observing(r, p, cx)));
     });
 }
 
