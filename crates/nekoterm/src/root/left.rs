@@ -4541,9 +4541,11 @@ impl Root {
         });
         if let Some(part) = part {
             let stacked = slots.len() > 1;
+            let save_refusal = self.active_tab_copy_refusal(super::tab_menu::TabCopy::SaveLayout);
             self.sidebar.update(cx, |s, _| {
                 s.set_part(part);
                 s.set_compact(stacked);
+                s.set_save_layout_refusal(save_refusal);
             });
         }
         if slots.contains(&Slot::Quick) {
@@ -5760,9 +5762,12 @@ impl Root {
         let body: gpui::AnyElement = match key {
             View::Bookmarks | View::Recent => {
                 // The one list, with its Recent section.
+                let save_refusal =
+                    self.active_tab_copy_refusal(super::tab_menu::TabCopy::SaveLayout);
                 self.sidebar.update(cx, |s, _| {
                     s.set_part(left_panel::SidebarPart::Full);
                     s.set_compact(false);
+                    s.set_save_layout_refusal(save_refusal);
                 });
                 fill(self.other_half(Slot::Sidebar(left_panel::SidebarPart::Full)))
                     .into_any_element()

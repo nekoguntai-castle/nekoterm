@@ -9,7 +9,6 @@ use crate::actions::Keymap;
 use crate::app::{
     self, KeymapGlobal, ProfilesGlobal, Services, SettingsGlobal, TemporaryProfile, ThemesGlobal,
 };
-use crate::files::board;
 use crate::main_bounds::{FittedRestore, MainBoundsState, MainWindowBounds};
 use crate::root::{Initial, OpenFailure, Opened, Root, open_temporary, take_prefetched_store};
 use crate::ui::broadcast::{self, Broadcast, Ended, Stopped};
@@ -2234,6 +2233,81 @@ fn on_update_event(ev: &crate::update::UpdateEvent, cx: &mut App) {
 
 // ---------------------------------------------------------------- app-wide quit
 
+/// The quit question: what it says, and whether unfinished transfers are in it (then Enter does
+/// not confirm).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct QuitQuestion {
+    pub(crate) message: String,
+    pub(crate) has_transfers: bool,
+}
+
+/// The one decision of whether quitting asks, from everything the windows add up to. Any
+/// unfinished transfer, of any kind, asks whatever "confirm on close" says. An attached tmux
+/// gateway counts as a session: quitting detaches it (its tmux session lives on).
+pub(crate) fn quit_question(
+    install: bool,
+    confirm_on_close: bool,
+    live: usize,
+    tmux: usize,
+    unfinished: &crate::root::UnfinishedTransfers,
+) -> Option<QuitQuestion> {
+    let transfers = unfinished.note();
+    let ask_for_sessions =
+        crate::update::state::ask_about_sessions(install, confirm_on_close, live + tmux);
+    if !ask_for_sessions && transfers.is_none() {
+        return None;
+    }
+    let mut message = crate::root::quit_message(live, tmux);
+    if let Some(note) = &transfers {
+        message = format!("{message} {note}").trim().to_string();
+    }
+    Some(QuitQuestion {
+        message,
+        has_transfers: transfers.is_some(),
+    })
+}
+
+#[cfg(test)]
+mod quit_question_tests {
+    use super::*;
+    use crate::root::UnfinishedTransfers;
+
+    fn unfinished(sftp_queued: usize, inband: usize) -> UnfinishedTransfers {
+        UnfinishedTransfers {
+            sftp: vec![crate::files::board::CloseDecision::Close.with_extra_queued(sftp_queued)],
+            inband,
+        }
+    }
+
+    /// Audit 3 N2: in-band only, "confirm on close" off: quit still asks and names it.
+    #[test]
+    fn inband_only_with_confirm_off_asks_and_mentions_it() {
+        let q = quit_question(false, false, 0, 0, &unfinished(0, 1)).expect("asks");
+        assert!(q.message.contains("in-band"), "{}", q.message);
+        assert!(q.has_transfers);
+    }
+
+    #[test]
+    fn nothing_with_confirm_off_does_not_ask() {
+        assert_eq!(quit_question(false, false, 0, 0, &unfinished(0, 0)), None);
+        assert_eq!(quit_question(false, false, 3, 0, &unfinished(0, 0)), None);
+    }
+
+    #[test]
+    fn sftp_and_inband_are_both_in_the_text() {
+        let q = quit_question(false, false, 0, 0, &unfinished(2, 1)).expect("asks");
+        assert!(q.message.contains("2 waiting"), "{}", q.message);
+        assert!(q.message.contains("in-band"), "{}", q.message);
+    }
+
+    #[test]
+    fn sessions_alone_ask_only_with_confirm_on() {
+        let q = quit_question(false, true, 1, 0, &unfinished(0, 0)).expect("asks");
+        assert!(!q.has_transfers);
+        assert!(q.message.contains("One session"), "{}", q.message);
+    }
+}
+
 pub fn request_app_quit(install: bool, anchor_window: WindowId, cx: &mut App) {
     if is_quitting(cx) {
         return;
@@ -2245,35 +2319,29 @@ pub fn request_app_quit(install: bool, anchor_window: WindowId, cx: &mut App) {
     }
     let mut live_count = 0usize;
     let mut tmux_count = 0usize;
-    let mut decisions = Vec::new();
+    let mut unfinished = crate::root::UnfinishedTransfers::default();
     for (_, handle, _) in &windows {
         let _ = handle.update(cx, |view, _, cx| {
             if let Ok(root) = view.downcast::<Root>() {
                 let r = root.read(cx);
                 live_count += r.live_session_count(cx);
                 tmux_count += r.tmux_detached_count();
-                decisions.extend(r.transfer_close_decisions(cx));
+                unfinished.add(r.unfinished_transfers(cx));
             }
         });
     }
-    let transfers = match board::CloseDecision::merge(decisions) {
-        board::CloseDecision::Close => None,
-        ask => Some(ask.describe(crate::files::SHUTDOWN_BOUND.as_secs())),
-    };
     let confirm_on_close = cx
         .try_global::<AppRuntime>()
         .is_none_or(|rt| rt.settings.confirm_on_close);
-    // An attached tmux gateway still asks: quitting detaches tmux (its session lives on).
-    let ask_for_sessions = crate::update::state::ask_about_sessions(
+    if let Some(question) = quit_question(
         install,
         confirm_on_close,
-        live_count + tmux_count,
-    );
-    if ask_for_sessions || transfers.is_some() {
-        let mut message = crate::root::quit_message(live_count, tmux_count);
-        if let Some(note) = &transfers {
-            message = format!("{message} {note}").trim().to_string();
-        }
+        live_count,
+        tmux_count,
+        &unfinished,
+    ) {
+        let message = question.message;
+        let transfers_unfinished = question.has_transfers;
         let (title, confirm_label) = if install {
             (
                 "Install the update and close NekoTerm?",
@@ -2296,7 +2364,7 @@ pub fn request_app_quit(install: bool, anchor_window: WindowId, cx: &mut App) {
                             confirm_label.into(),
                             install,
                             // The user asked to quit: Enter quits, unless transfers would be cut.
-                            transfers.is_none(),
+                            !transfers_unfinished,
                             window,
                             cx,
                         );
@@ -2415,6 +2483,9 @@ pub fn quit_now_all(install: bool, cx: &mut App) {
     });
     // Flush the session-restore snapshot (all windows) before SFTP shutdown waits while tabs are intact.
     write_session_snapshot_now(cx);
+    // The tabs for an update restart, read now: once a window shuts down its tmux gateways are
+    // gone from it, and its tmux panes would be written as plain shells.
+    let restart_tabs = install.then(|| collect_restart_records(cx));
     // Where the view windows are, saved now (a move less than the save delay ago is in no
     // write yet, and a background write could be cut off by the exit).
     crate::view_window::save_all_bounds_now(cx);
@@ -2437,7 +2508,7 @@ pub fn quit_now_all(install: bool, cx: &mut App) {
         });
     }
     if waits.is_empty() {
-        finish_app_quit(install, cx);
+        finish_app_quit(restart_tabs, cx);
         return;
     }
     let bound = crate::files::SHUTDOWN_BOUND + Duration::from_secs(1);
@@ -2445,14 +2516,15 @@ pub fn quit_now_all(install: bool, cx: &mut App) {
         let all = Box::pin(futures::future::join_all(waits));
         let timer = Box::pin(cx.background_executor().timer(bound));
         futures::future::select(all, timer).await;
-        let _ = cx.update(|cx| finish_app_quit(install, cx));
+        let _ = cx.update(|cx| finish_app_quit(restart_tabs, cx));
     })
     .detach();
 }
 
-fn finish_app_quit(install: bool, cx: &mut App) {
-    if install {
-        write_all_windows_restore_snapshot(cx);
+/// `restart_tabs` is `Some` for an update install: the tabs taken before any window shut down.
+fn finish_app_quit(restart_tabs: Option<Vec<crate::update::restore::TabRecord>>, cx: &mut App) {
+    if let Some(tabs) = restart_tabs {
+        write_all_windows_restore_snapshot(tabs, cx);
         if let Some(u) = cx
             .try_global::<AppRuntime>()
             .and_then(|rt| rt.update.clone())
@@ -2482,7 +2554,22 @@ fn finish_app_quit(install: bool, cx: &mut App) {
     cx.quit();
 }
 
-fn write_all_windows_restore_snapshot(cx: &App) {
+/// The tabs of every window, in window order, as the update restart file records them.
+fn collect_restart_records(cx: &App) -> Vec<crate::update::restore::TabRecord> {
+    let mut tabs = Vec::new();
+    if let Some(rt) = cx.try_global::<AppRuntime>() {
+        for id in rt.registry.ordered_ids() {
+            if let Some(w) = rt.windows.get(&id)
+                && let Some(root) = w.root.upgrade()
+            {
+                tabs.extend(root.read(cx).restore_records_public(cx));
+            }
+        }
+    }
+    tabs
+}
+
+fn write_all_windows_restore_snapshot(tabs: Vec<crate::update::restore::TabRecord>, cx: &App) {
     use crate::update::restore::{self, Snapshot};
     let Some(rt) = cx.try_global::<AppRuntime>() else {
         return;
@@ -2504,14 +2591,6 @@ fn write_all_windows_restore_snapshot(cx: &App) {
             return;
         }
     };
-    let mut tabs = Vec::new();
-    for id in rt.registry.ordered_ids() {
-        if let Some(w) = rt.windows.get(&id)
-            && let Some(root) = w.root.upgrade()
-        {
-            tabs.extend(root.read(cx).restore_records_public(cx));
-        }
-    }
     let install_version = rt
         .update
         .as_ref()
@@ -4991,6 +5070,41 @@ mod gpui_tests {
             init_for_test(store.clone(), app);
         });
         store
+    }
+
+    /// Audit 3 N2: `request_app_quit` opens the confirm for an unfinished transfer although
+    /// "confirm on close" is off, and quits at once when nothing is unfinished.
+    #[gpui::test]
+    fn quit_with_an_unfinished_transfer_opens_the_confirm_whatever_confirm_on_close_says(
+        cx: &mut TestAppContext,
+    ) {
+        let _store = setup_runtime(cx);
+        let h = open_win(cx);
+        cx.update(|app| {
+            app.update_global::<AppRuntime, _>(|rt, _| {
+                let mut s = (*rt.settings).clone();
+                s.confirm_on_close = false;
+                rt.settings = std::sync::Arc::new(s);
+            });
+        });
+        let wid = cx.update(|app| h.entity(app).expect("root").read(app).window_id_for_test());
+        cx.update(|app| {
+            h.entity(app)
+                .expect("root")
+                .update(app, |r, _| r.queue_drop_upload_for_test());
+            request_app_quit(false, wid, app);
+        });
+        cx.run_until_parked();
+        cx.update(|app| {
+            assert_eq!(
+                h.entity(app)
+                    .expect("root")
+                    .read(app)
+                    .modal_count_for_test(),
+                1,
+                "the quit confirm is open"
+            );
+        });
     }
 
     fn open_win(cx: &mut TestAppContext) -> WindowHandle<Root> {

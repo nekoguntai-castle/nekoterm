@@ -516,6 +516,7 @@ impl PaneState {
             edited: self.is_edited(cx),
             bookmark_id: self.live_bookmark_id(cx),
             quick_text: self.quick_text.as_deref(),
+            origin: self.origin.split_origin(),
         }
     }
 }
@@ -3686,6 +3687,12 @@ impl Root {
         let Some(notice) = notice else {
             return;
         };
+        // The label the placeholder shows is the tab's title; it goes into the reopened tab.
+        let label = notice
+            .read(cx)
+            .restored_target()
+            .map(|(_, l)| l.to_string())
+            .unwrap_or_default();
         if !notice.update(cx, |v, cx| v.begin_reconnect(cx)) {
             return;
         }
@@ -3726,12 +3733,12 @@ impl Root {
             );
             return;
         }
-        let result = if let Some(a) = target.attach_target() {
-            self.attach_container_at(&a, at, window, cx)
-        } else if let Some(c) = target.host_connect() {
-            self.open_discovered_local_at(String::new(), &c, at, window, cx)
-        } else {
-            Err("This target is not valid, so it cannot be opened.".to_string())
+        let result = match restored_open(&target, &label) {
+            Some(RestoredOpen::Container(a)) => self.attach_container_at(&a, at, window, cx),
+            Some(RestoredOpen::Discovered { title, connect }) => {
+                self.open_discovered_local_at(title, &connect, at, window, cx)
+            }
+            None => Err("This target is not valid, so it cannot be opened.".to_string()),
         };
         match result {
             Ok(Some(_)) => {}
@@ -7116,7 +7123,13 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         if self.tmux_gateways.contains_key(&id) {
-            self.detach_tmux_gateway(id, tmux::TmuxEnd::GatewayClosed, window, cx);
+            self.end_tmux_gateway(
+                id,
+                tmux::TmuxEnd::GatewayClosed,
+                tmux::AfterDetach::KeepView,
+                window,
+                cx,
+            );
         }
         if self.ws.pane(id).is_some()
             && let Some(t) = back_to
@@ -7265,9 +7278,7 @@ impl Root {
         }
         let live = self.live_session_count(cx);
         let tmux = self.tmux_detached_count();
-        let mut all: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
-        all.extend(self.docks.iter().map(|d| d.id));
-        let transfers = self.transfers_note(&all, cx);
+        let transfers = self.unfinished_transfers(cx).note();
         if (self.settings.confirm_on_close && live + tmux > 0) || transfers.is_some() {
             let this = cx.entity();
             let mut message = tab_menu::window_close_message(live, tmux);
@@ -7804,6 +7815,30 @@ impl Root {
     }
 
     #[cfg(all(test, not(windows)))]
+    pub(crate) fn window_id_for_test(&self) -> gpui::WindowId {
+        self.window_id
+    }
+
+    /// A drop upload waiting for a host's browser: an unfinished transfer of this window.
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn queue_drop_upload_for_test(&mut self) {
+        self.pending_drop_uploads
+            .entry(files_toggle::HostKey::Target {
+                user: "ops".into(),
+                host: "web.example".into(),
+                port: 22,
+                private: false,
+            })
+            .or_default()
+            .push(left::PendingDropUpload {
+                expected_dest: nekoterm_store::Destination::new("web.example", 22, "ops"),
+                target_dir: Some("/tmp".into()),
+                paths: vec![std::path::PathBuf::from("/local/file.txt")],
+                route: crate::transfer_strip::StripRoute::Server(None),
+            });
+    }
+
+    #[cfg(all(test, not(windows)))]
     pub(crate) fn modal_count_for_test(&self) -> usize {
         self.modals.len()
     }
@@ -7970,12 +8005,48 @@ impl Root {
         if orphaned_queued > 0 {
             all.push(board::CloseDecision::Close.with_extra_queued(orphaned_queued));
         }
-        let sftp_note = match board::CloseDecision::merge(all) {
+        UnfinishedTransfers {
+            sftp: all,
+            inband: count_active_inband_transfers(&self.ws, panes, cx),
+        }
+        .note()
+    }
+
+    /// Every unfinished transfer of this window, of all kinds: file browser transfers, queued
+    /// drop uploads and in-band sessions. The one source of the tab-less questions (close this
+    /// window, quit); a quit adds it up over all windows.
+    pub(crate) fn unfinished_transfers(&self, cx: &gpui::App) -> UnfinishedTransfers {
+        let ids: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
+        UnfinishedTransfers {
+            sftp: self.transfer_close_decisions(cx),
+            inband: count_active_inband_transfers(&self.ws, &ids, cx),
+        }
+    }
+}
+
+/// What closing a window, or quitting, would cut short, by kind. Any of it forces the question
+/// whatever "confirm on close" says.
+#[derive(Debug, Default)]
+pub(crate) struct UnfinishedTransfers {
+    /// File browser transfers and queued drop uploads.
+    pub(crate) sftp: Vec<board::CloseDecision>,
+    /// Terminals with an active in-band (escape-sequence) transfer.
+    pub(crate) inband: usize,
+}
+
+impl UnfinishedTransfers {
+    pub(crate) fn add(&mut self, other: UnfinishedTransfers) {
+        self.sftp.extend(other.sftp);
+        self.inband += other.inband;
+    }
+
+    /// The sentences for the confirmation, or None when nothing is unfinished.
+    pub(crate) fn note(&self) -> Option<String> {
+        let sftp_note = match board::CloseDecision::merge(self.sftp.iter().cloned()) {
             board::CloseDecision::Close => None,
             ask => Some(ask.describe(crate::files::SHUTDOWN_BOUND.as_secs())),
         };
-        let inband_count = count_active_inband_transfers(&self.ws, panes, cx);
-        let inband_note = crate::inband_ui::InbandPaneState::close_warning_for_count(inband_count);
+        let inband_note = crate::inband_ui::InbandPaneState::close_warning_for_count(self.inband);
         match (sftp_note, inband_note) {
             (Some(s), Some(i)) => Some(format!("{s} {i}")),
             (Some(s), None) => Some(s),
@@ -10486,8 +10557,11 @@ impl Root {
 
     /// Split the active pane. A plain split of an SSH, telnet or serial pane opens another session
     /// to the same host (its bookmark, or its quick-connect address, through the ordinary flow:
-    /// trust prompts, secrets, unlock); a Private pane, a local pane and a Files pane get a local
-    /// shell with the default profile. `Local` is always a local shell. Ends the tab's zoom.
+    /// trust prompts, secrets, unlock). A local pane opens the same target: its bookmark, or its
+    /// shell-list shell, container or discovered host (`split_to_origin`; one that cannot be
+    /// opened again opens nothing and says why). A Private pane, a default-shell pane and a Files
+    /// pane get a local shell with the default profile. `Local` is always a local shell. Ends the
+    /// tab's zoom.
     ///
     /// A Private pane saved nothing (no bookmark, no address), so there is nothing to connect to
     /// again, and a second private connection is the person's to ask for: the split is a local
@@ -10558,6 +10632,12 @@ impl Root {
                     self.toast(ToastLevel::Warning, r.message, cx);
                 }
             }
+            SplitTarget::Origin(_) => {
+                let origin = self.ws.pane(target).map(|p| p.origin.clone());
+                if let Some(origin) = origin {
+                    self.split_to_origin(target, origin, at, window, cx);
+                }
+            }
             SplitTarget::LocalShell
             | SplitTarget::PrivateLocalShell
             | SplitTarget::EditedLocalShell => {
@@ -10586,6 +10666,88 @@ impl Root {
                     cx,
                 );
             }
+        }
+    }
+
+    /// A plain split of a shell-list shell, container or discovered host: open the same target
+    /// next to it. The target is rebuilt from its structured record by the validators and builders
+    /// the live paths use (as Reconnect on a restored placeholder does). When it cannot be opened
+    /// the split opens nothing and the toast says why; it never falls back to a host shell.
+    fn split_to_origin(
+        &mut self,
+        pane: PaneId,
+        origin: LocalOrigin,
+        at: Placement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::pane_origin::RestoreTarget;
+        // What the pane was called when it was opened (a discovered host keeps its label).
+        let title = match &origin {
+            LocalOrigin::Discovered { title, .. } => title.clone(),
+            _ => String::new(),
+        };
+        let Some(target) = origin.split_restore_target() else {
+            return;
+        };
+        if let Err(why) = pane_origin::check_target(&target) {
+            self.toast(ToastLevel::Warning, why, cx);
+            return;
+        }
+        let result = match &target {
+            RestoreTarget::ShellProfile { id: profile_id } => {
+                let profile_id = profile_id.clone();
+                let start_dir = self.start_dir_for_new_shell(cx);
+                // The shell list is probed off the UI thread, as the new tab menu does.
+                app::bg_in(
+                    window,
+                    cx,
+                    nekoterm_core::shell::discover,
+                    move |this, profiles, window, cx| {
+                        if this.ws.pane(pane).is_none() {
+                            return;
+                        }
+                        let Some(profile) = profiles.into_iter().find(|p| p.id == profile_id)
+                        else {
+                            this.toast(
+                                ToastLevel::Warning,
+                                format!("The shell \"{profile_id}\" is not available any more."),
+                                cx,
+                            );
+                            return;
+                        };
+                        if this
+                            .open_profile_at(&profile, start_dir, at, window, cx)
+                            .is_none()
+                        {
+                            this.toast(
+                                ToastLevel::Warning,
+                                "The shell could not be opened here.".into(),
+                                cx,
+                            );
+                        }
+                    },
+                );
+                return;
+            }
+            t => {
+                if let Some(a) = t.attach_target() {
+                    self.attach_container_at(&a, at, window, cx)
+                } else if let Some(c) = t.host_connect() {
+                    self.open_discovered_local_at(title.clone(), &c, at, window, cx)
+                } else {
+                    Err("This target is not valid, so it cannot be opened.".to_string())
+                }
+            }
+        };
+        match result {
+            Ok(Some(_)) => {}
+            Ok(None) => self.toast(
+                ToastLevel::Warning,
+                "The split could not be opened here.".into(),
+                cx,
+            ),
+            Err(e) => self.toast(ToastLevel::Warning, e, cx),
         }
     }
 
@@ -18432,6 +18594,108 @@ fn paste_targets_for(src: PaneId, broadcast: bool, receivers: Vec<PaneId>) -> Ve
     go
 }
 
+/// What Reconnect of a restored container or discovered-host placeholder opens. One decision
+/// from the structured target and the placeholder's label, so the reopened tab keeps the title
+/// the placeholder showed (the label is sanitised where the tab is built).
+#[derive(Debug, PartialEq, Eq)]
+enum RestoredOpen {
+    Container(nekoterm_core::containers::AttachTarget),
+    Discovered {
+        title: String,
+        connect: nekoterm_core::host_discovery::HostConnect,
+    },
+}
+
+fn restored_open(target: &crate::pane_origin::RestoreTarget, label: &str) -> Option<RestoredOpen> {
+    if let Some(a) = target.attach_target() {
+        Some(RestoredOpen::Container(a))
+    } else {
+        target
+            .host_connect()
+            .map(|connect| RestoredOpen::Discovered {
+                title: label.to_string(),
+                connect,
+            })
+    }
+}
+
+#[cfg(test)]
+mod restored_open_tests {
+    use super::*;
+    use crate::pane_origin::RestoreTarget;
+
+    /// Audit 3 M-03: Reconnect of a restored discovered host opens the tab under the label the
+    /// placeholder showed, not under the validator's fallback title ("ssm: i-...").
+    #[test]
+    fn reconnecting_a_restored_discovered_host_keeps_its_label() {
+        let target = RestoreTarget::Ssm {
+            instance: "i-0abc12345".into(),
+            profile: None,
+            region: None,
+        };
+        match restored_open(&target, "bastion") {
+            Some(RestoredOpen::Discovered { title, connect }) => {
+                assert_eq!(title, "bastion");
+                assert_eq!(Some(connect), target.host_connect());
+            }
+            other => panic!("expected a discovered host, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_target_that_opens_nothing_stays_none() {
+        assert_eq!(restored_open(&RestoreTarget::Unknown, "x"), None);
+    }
+}
+
+#[cfg(test)]
+mod unfinished_transfers_tests {
+    use super::*;
+
+    fn asks(queued: usize) -> board::CloseDecision {
+        board::CloseDecision::Close.with_extra_queued(queued)
+    }
+
+    /// Audit 3 N2: in-band sessions are one more kind of unfinished transfer, so quitting (which
+    /// adds the windows up) names them and asks even when nothing else is unfinished.
+    #[test]
+    fn an_inband_transfer_alone_is_named_and_two_windows_add_up() {
+        assert_eq!(UnfinishedTransfers::default().note(), None);
+
+        let mut quit = UnfinishedTransfers::default();
+        quit.add(UnfinishedTransfers {
+            sftp: vec![board::CloseDecision::Close],
+            inband: 1,
+        });
+        quit.add(UnfinishedTransfers {
+            sftp: Vec::new(),
+            inband: 1,
+        });
+        let note = quit.note().expect("in-band transfers ask");
+        assert!(note.contains("2 in-band file transfers"), "{note}");
+    }
+
+    #[test]
+    fn sftp_and_inband_are_both_in_the_question() {
+        let both = UnfinishedTransfers {
+            sftp: vec![asks(2)],
+            inband: 1,
+        }
+        .note()
+        .expect("asks");
+        assert!(both.contains("2 waiting"), "{both}");
+        assert!(both.contains("An in-band file transfer"), "{both}");
+
+        let sftp_only = UnfinishedTransfers {
+            sftp: vec![asks(2)],
+            inband: 0,
+        }
+        .note()
+        .expect("asks");
+        assert!(!sftp_only.contains("in-band"), "{sftp_only}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// Audit 2 L6: the pane mark and the tab attention mark come from `pane_needs_you`; a pane
@@ -25753,6 +26017,68 @@ mod inband_root_tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+
+    /// Audit 3 N2: quitting names an in-band transfer and asks for it even with "confirm on close"
+    /// off. The quit question reads `Root::unfinished_transfers`, summed over the windows.
+    #[gpui::test]
+    fn an_active_inband_transfer_forces_the_quit_question_with_confirm_off(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, vcx) = super::gpui_tests::open_test_root(cx);
+        let pid = PaneId::alloc();
+        let (tv, _byte, _tx) = vcx.update(|_w, app| make_pane(app));
+        let sub = vcx.update(|_w, app| app.observe(&tv, |_, _| {}));
+        vcx.update(|_w, app| {
+            root.update(app, |r, cx| {
+                let mut s = (*r.settings).clone();
+                s.confirm_on_close = false;
+                r.settings = Arc::new(s);
+                r.ws.push_tab(
+                    1,
+                    "t".into(),
+                    pid,
+                    PaneState {
+                        view: Pane::Local(tv.clone()),
+                        title: "t".into(),
+                        osc: String::new(),
+                        opened_from: OpenedFrom::new(None),
+                        fingerprint: None,
+                        layers: Layers::default(),
+                        log: LogMeta::default(),
+                        private: false,
+                        quick_text: None,
+                        open_label: "t".into(),
+                        activity: Default::default(),
+                        history_target: None,
+                        broadcast_opt_out: false,
+                        origin: LocalOrigin::DefaultShell,
+                        _sub: Some(sub),
+                    },
+                );
+                assert!(r.unfinished_transfers(cx).note().is_none());
+            });
+            tv.update(app, |tv, cx| {
+                let ctl = tv.inband_control().expect("ctl");
+                let id = ctl
+                    .start(
+                        Protocol::Ymodem { g: false },
+                        Role::Receive(Box::new(nekoterm_core::inband::MemSink::new())),
+                    )
+                    .expect("start");
+                tv.inband.state.start_manual(
+                    id,
+                    Direction::Download,
+                    Protocol::Ymodem { g: false },
+                    None,
+                );
+                cx.notify();
+            });
+            let mut all = UnfinishedTransfers::default();
+            all.add(root.read(app).unfinished_transfers(app));
+            let note = all.note().expect("an in-band transfer forces the question");
+            assert!(note.contains("in-band"), "{note}");
+        });
     }
 
     #[test]
