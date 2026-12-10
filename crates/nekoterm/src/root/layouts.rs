@@ -76,7 +76,7 @@ impl Root {
         )
         .is_some()
         {
-            return CaptureSource::Notice;
+            return CaptureSource::Tmux;
         }
         let saved_label = self.saved_label(id, ps);
         match &ps.view {
@@ -89,7 +89,8 @@ impl Root {
                 },
                 Some(OriginRecord::Local { cwd }) => CaptureSource::Local { cwd },
                 // A container, discovered host or listed shell has no template to open it again.
-                Some(OriginRecord::Target { .. }) | None => CaptureSource::Notice,
+                Some(OriginRecord::Target { .. }) => CaptureSource::Target,
+                None => CaptureSource::NoAddress,
             },
             Pane::Ssh(_) | Pane::Stream(_) | Pane::RemoteDesktop(_) => {
                 if let Some(id) = ps.live_bookmark_id(cx) {
@@ -119,10 +120,10 @@ impl Root {
                             },
                         }
                     } else {
-                        CaptureSource::Notice
+                        CaptureSource::NoAddress
                     }
                 } else {
-                    CaptureSource::Notice
+                    CaptureSource::NoAddress
                 }
             }
         }

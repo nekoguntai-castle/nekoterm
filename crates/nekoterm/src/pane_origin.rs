@@ -57,8 +57,13 @@ pub enum RestoreTarget {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         windows: bool,
     },
-    /// A shell from the shell list, by its stable id (`pwsh`, `wsl:Ubuntu`, ...).
-    ShellProfile { id: String },
+    /// A shell from the shell list, by its stable id (`pwsh`, `wsl:Ubuntu`, ...), and the
+    /// directory it was in (checked when it is used, like a plain shell's).
+    ShellProfile {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+    },
     /// A kind this build does not know (a file from a newer build): kept as a placeholder that
     /// cannot be reconnected, instead of the whole file being refused.
     #[serde(other)]
@@ -135,7 +140,7 @@ impl RestoreTarget {
                 };
                 format!("AWS SSM instance {instance}{p}{r}")
             }
-            RestoreTarget::ShellProfile { id } => format!("shell {id}"),
+            RestoreTarget::ShellProfile { id, .. } => format!("shell {id}"),
             RestoreTarget::Unknown => "an unknown kind of target".to_string(),
         }
     }
@@ -373,7 +378,11 @@ pub fn origin_record(
     match origin {
         LocalOrigin::DefaultShell => OriginRecord::Local { cwd },
         LocalOrigin::ShellProfile { id, name } => OriginRecord::Target {
-            target: RestoreTarget::ShellProfile { id: id.clone() },
+            // The directory the shell is in now comes back with it, as a plain shell's does.
+            target: RestoreTarget::ShellProfile {
+                id: id.clone(),
+                cwd,
+            },
             label: name.clone(),
         },
         LocalOrigin::Container { target, title } | LocalOrigin::Discovered { target, title } => {
@@ -418,9 +427,10 @@ impl LocalOrigin {
     pub fn split_restore_target(&self) -> Option<RestoreTarget> {
         match self {
             LocalOrigin::DefaultShell => None,
-            LocalOrigin::ShellProfile { id, .. } => {
-                Some(RestoreTarget::ShellProfile { id: id.clone() })
-            }
+            LocalOrigin::ShellProfile { id, .. } => Some(RestoreTarget::ShellProfile {
+                id: id.clone(),
+                cwd: None,
+            }),
             LocalOrigin::Container { target, .. } | LocalOrigin::Discovered { target, .. } => {
                 Some(target.clone())
             }
@@ -441,7 +451,7 @@ pub fn check_target(t: &RestoreTarget) -> Result<(), String> {
                 format!("This container target is not valid, so it cannot be opened: {e}.")
             });
     }
-    if let RestoreTarget::ShellProfile { id } = t {
+    if let RestoreTarget::ShellProfile { id, .. } = t {
         // The id is only compared with the shell list (`unix:/bin/zsh`, `wsl:Ubuntu`); it is never
         // run, so only its size and control characters are checked.
         let ok = !id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control);
@@ -611,7 +621,10 @@ mod tests {
         assert_eq!(shell.split_origin(), SplitOrigin::Shell);
         assert_eq!(
             shell.split_restore_target(),
-            Some(RestoreTarget::ShellProfile { id: "pwsh".into() })
+            Some(RestoreTarget::ShellProfile {
+                id: "pwsh".into(),
+                cwd: None
+            })
         );
         assert_eq!(container().split_origin(), SplitOrigin::Container);
         assert_eq!(container().split_restore_target(), Some(docker()));
@@ -677,7 +690,11 @@ mod tests {
         assert_eq!(
             p,
             OriginRecord::Target {
-                target: RestoreTarget::ShellProfile { id: "pwsh".into() },
+                // The shell's directory is kept (audit 3 M-11).
+                target: RestoreTarget::ShellProfile {
+                    id: "pwsh".into(),
+                    cwd: Some("C:/x".into())
+                },
                 label: "PowerShell".into()
             }
         );
@@ -972,8 +989,14 @@ mod tests {
                 shell: "/bin/sh".into(),
             },
             RestoreTarget::Wsl { name: "-it".into() },
-            RestoreTarget::ShellProfile { id: "a\nb".into() },
-            RestoreTarget::ShellProfile { id: String::new() },
+            RestoreTarget::ShellProfile {
+                id: "a\nb".into(),
+                cwd: None,
+            },
+            RestoreTarget::ShellProfile {
+                id: String::new(),
+                cwd: None,
+            },
         ] {
             assert!(check_target(&t).is_err(), "{t:?}");
         }
@@ -982,9 +1005,11 @@ mod tests {
             ssm(),
             RestoreTarget::ShellProfile {
                 id: "wsl:Ubuntu".into(),
+                cwd: None,
             },
             RestoreTarget::ShellProfile {
                 id: "unix:/bin/zsh".into(),
+                cwd: None,
             },
         ] {
             assert!(check_target(&t).is_ok(), "{t:?}");
@@ -996,7 +1021,10 @@ mod tests {
         for t in [
             docker(),
             ssm(),
-            RestoreTarget::ShellProfile { id: "pwsh".into() },
+            RestoreTarget::ShellProfile {
+                id: "pwsh".into(),
+                cwd: Some("C:/work".into()),
+            },
             RestoreTarget::Kubernetes {
                 context: None,
                 namespace: "a".into(),
@@ -1015,5 +1043,15 @@ mod tests {
         assert!(check_target(&u).is_err());
         assert_eq!(u.attach_target(), None);
         assert_eq!(u.host_connect(), None);
+        // A file from before the directory was kept still reads.
+        let old = serde_json::from_str::<RestoreTarget>(r#"{"kind":"shell_profile","id":"pwsh"}"#)
+            .expect("parses");
+        assert_eq!(
+            old,
+            RestoreTarget::ShellProfile {
+                id: "pwsh".into(),
+                cwd: None
+            }
+        );
     }
 }
