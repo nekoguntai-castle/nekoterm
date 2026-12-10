@@ -790,6 +790,31 @@ mod tests {
     }
 
     #[test]
+    fn overwrite_refuses_a_directory_at_the_private_key_path_and_touches_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let priv_path = dir.path().join("id_dir");
+        std::fs::create_dir(&priv_path).unwrap();
+        std::fs::write(priv_path.join("inner"), b"x").unwrap();
+        let spec = KeygenSpec {
+            algorithm: KeyAlgorithm::Ed25519,
+            comment: "dir@test".into(),
+            passphrase: None,
+            private_path: priv_path.clone(),
+            overwrite: true,
+        };
+        let err = generate_and_write(&spec).expect_err("a directory is not a key");
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+        assert!(priv_path.is_dir(), "the directory was not moved aside");
+        assert!(priv_path.join("inner").is_file());
+        let left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n != "id_dir")
+            .collect();
+        assert!(left.is_empty(), "no temp, backup or .pub files: {left:?}");
+    }
+
+    #[test]
     fn copy_public_key_command_ensures_trailing_newline_before_append() {
         let cmd = copy_public_key_command();
         assert!(
