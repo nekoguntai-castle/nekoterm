@@ -1417,3 +1417,38 @@ fn closing_the_window_counts_an_attached_gateway_as_detached(cx: &mut TestAppCon
         );
     });
 }
+
+#[gpui::test]
+fn split_of_a_container_origin_pane_is_not_a_silent_local_shell(cx: &mut TestAppContext) {
+    use crate::pane_origin::{LocalOrigin, RestoreTarget};
+    let (root, cx) = test_root(cx);
+    root.update_in(cx, |r, window, cx| {
+        let (pane, _) = add_plain_tab(r, "c", window, cx);
+        // A container target whose name is an option: it fails the attach validators, so the
+        // split must open nothing and say why (not a default shell on this machine).
+        r.ws.pane_mut(pane).expect("pane").origin = LocalOrigin::Container {
+            target: RestoreTarget::Docker {
+                context: None,
+                name: "--privileged".into(),
+                shell: "/bin/sh".into(),
+            },
+            title: "docker: x".into(),
+        };
+        let idx = r.ws.tab_index_of(pane).expect("tab");
+        r.select(idx, window, cx);
+        let panes = |r: &Root| r.ws.tabs.iter().map(|t| t.pane_count()).sum::<usize>();
+        let before = panes(r);
+        let toasts_before = r.toasts.read(cx).items().len();
+        r.split_active(
+            crate::ui::tiles::SplitDirection::Auto,
+            SplitMode::Plain,
+            window,
+            cx,
+        );
+        assert_eq!(panes(r), before, "nothing opened");
+        assert!(
+            r.toasts.read(cx).items().len() > toasts_before,
+            "the reason is shown"
+        );
+    });
+}

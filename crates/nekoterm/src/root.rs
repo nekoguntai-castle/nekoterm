@@ -10567,6 +10567,11 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         use crate::pane_origin::RestoreTarget;
+        // What the pane was called when it was opened (a discovered host keeps its label).
+        let title = match &origin {
+            LocalOrigin::Discovered { title, .. } => title.clone(),
+            _ => String::new(),
+        };
         let Some(target) = origin.split_restore_target() else {
             return;
         };
@@ -10614,7 +10619,7 @@ impl Root {
                 if let Some(a) = t.attach_target() {
                     self.attach_container_at(&a, at, window, cx)
                 } else if let Some(c) = t.host_connect() {
-                    self.open_discovered_local_at(String::new(), &c, at, window, cx)
+                    self.open_discovered_local_at(title.clone(), &c, at, window, cx)
                 } else {
                     Err("This target is not valid, so it cannot be opened.".to_string())
                 }
