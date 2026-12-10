@@ -37,6 +37,7 @@
 //! interleaving with the engine is the scheduler's).
 
 use super::common;
+use super::support::*;
 use common::scripted_sftp::*;
 use nekoterm_core::ssh::sftp::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -59,17 +60,6 @@ impl Rng {
     fn chance(&mut self, percent: u64) -> bool {
         self.next(100) < percent
     }
-}
-
-fn pat(n: usize, seed: u8) -> Vec<u8> {
-    (0..n)
-        .map(|i| {
-            (i as u8)
-                .wrapping_mul(31)
-                .wrapping_add(seed)
-                .wrapping_add((i >> 8) as u8)
-        })
-        .collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1011,12 +1001,7 @@ async fn run_seed_inner(seed: u64, log_out: Arc<Mutex<Vec<String>>>) -> Result<(
         })
     };
 
-    let spec_of = |c: &Chain| TransferSpec {
-        source: c.src.clone(),
-        destination: c.dst.clone(),
-        options: c.opts.clone(),
-        priority: 0,
-    };
+    let spec_of = |c: &Chain| job(c.src.clone(), c.dst.clone(), c.opts.clone());
     for c in &mut chains {
         let id = q.enqueue(spec_of(c)).map_err(|e| format!("enqueue: {e}"))?;
         c.ids.push(id);
@@ -1318,12 +1303,11 @@ async fn run_seed_inner(seed: u64, log_out: Arc<Mutex<Vec<String>>>) -> Result<(
     let (p1, p2) = (tmp.path().join("probe_in"), tmp.path().join("probe_out"));
     std::fs::write(&p1, b"probe").unwrap();
     let probe = q
-        .enqueue(TransferSpec {
-            source: Location::Local(p1),
-            destination: Location::Local(p2.clone()),
-            options: TransferOptions::default(),
-            priority: 0,
-        })
+        .enqueue(job(
+            Location::Local(p1),
+            Location::Local(p2.clone()),
+            TransferOptions::default(),
+        ))
         .map_err(|e| e.to_string())?;
     let pst = tokio::time::timeout(Duration::from_secs(10), q.wait(probe))
         .await
