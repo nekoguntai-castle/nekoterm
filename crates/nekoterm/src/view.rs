@@ -2676,9 +2676,9 @@ impl TerminalView {
     }
 
     fn on_bell(&mut self, cx: &mut Context<Self>) {
-        match self.settings.bell {
-            BellMode::Off => {}
-            BellMode::Visual => {
+        match crate::bell::effect(self.settings.bell, crate::bell::HAS_SOUND) {
+            crate::bell::Effect::None => {}
+            crate::bell::Effect::Flash => {
                 self.bell_gen = self.bell_gen.wrapping_add(1);
                 let bell_gen = self.bell_gen;
                 self.bell_at = Some(Instant::now());
@@ -2693,7 +2693,7 @@ impl TerminalView {
                     });
                 }));
             }
-            BellMode::Audible => {
+            crate::bell::Effect::Sound => {
                 let now = Instant::now();
                 let due = self
                     .last_audible_bell

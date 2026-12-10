@@ -5570,7 +5570,13 @@ impl SettingsDialog {
                 "ui.bell",
                 form_row_stacked(
                     "Bell",
-                    Some("Visual flashes the pane; Audible plays the system alert sound where supported".into()),
+                    Some(
+                        crate::bell::audible_note(crate::bell::HAS_SOUND)
+                            .unwrap_or(
+                                "Visual flashes the pane; Audible plays the system alert sound",
+                            )
+                            .into(),
+                    ),
                     segmented("bell-mode", p, bell_segs),
                     p,
                 ),
