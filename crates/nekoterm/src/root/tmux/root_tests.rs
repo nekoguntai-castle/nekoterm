@@ -1417,3 +1417,48 @@ fn closing_the_window_counts_an_attached_gateway_as_detached(cx: &mut TestAppCon
         );
     });
 }
+
+#[gpui::test]
+fn a_shown_tmux_window_is_saved_as_its_gateway_tab_in_the_session_file(cx: &mut TestAppContext) {
+    let (root, cx) = test_root(cx);
+    root.update_in(cx, |r, window, cx| {
+        let (_, _) = add_plain_tab(r, "p", window, cx);
+        let g = add_gateway_tab(r, "g", window, cx);
+        attach(r, &g, window, cx);
+        add_tmux_window(r, &g, 2, window, cx);
+        let gw_idx = r.ws.tab_index_by_id(g.tab_id).expect("gateway tab");
+        r.select(gw_idx, window, cx);
+        let on_gateway = r.session_window(cx).expect("window").active;
+        let (win_tab, _, _) = r
+            .tmux_window_tabs()
+            .into_iter()
+            .find(|(_, gw, _)| *gw == g.id)
+            .expect("a tmux window tab");
+        let win_idx = r.ws.tab_index_by_id(win_tab).expect("window tab");
+        r.select(win_idx, window, cx);
+        assert_eq!(
+            r.session_window(cx).expect("window").active,
+            on_gateway,
+            "a shown tmux window is the gateway's entry, not tab 0"
+        );
+    });
+}
+
+#[gpui::test]
+fn the_restart_records_hold_a_session_once_whatever_its_tmux_windows(cx: &mut TestAppContext) {
+    // The update restart reads these records before any window shuts down (`window_hub`),
+    // because shutdown empties the gateway map the records are classified by.
+    let (root, cx) = test_root(cx);
+    root.update_in(cx, |r, window, cx| {
+        let g = add_gateway_tab(r, "g", window, cx);
+        let before = r.restore_records_public(cx);
+        attach(r, &g, window, cx);
+        add_tmux_window(r, &g, 2, window, cx);
+        assert!(r.tmux_tab_count() >= 2);
+        let attached = r.restore_records_public(cx);
+        assert_eq!(
+            attached, before,
+            "tmux panes add no record and the gateway keeps what it was opened as"
+        );
+    });
+}
