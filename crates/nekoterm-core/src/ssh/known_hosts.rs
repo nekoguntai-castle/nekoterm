@@ -1544,6 +1544,69 @@ mod tests {
         assert_eq!(after, expected);
     }
 
+    /// A Latin-1 comment (a Windows editor, an old tool) is not valid UTF-8.
+    fn latin1_file(k: &str) -> Vec<u8> {
+        let mut content = b"# caf\xe9 comment\n".to_vec();
+        content.extend_from_slice(format!("legacy.example {k}\n").as_bytes());
+        content.extend_from_slice(b"# trailing \xe9\n");
+        content
+    }
+
+    #[test]
+    fn a_non_utf8_byte_in_a_comment_does_not_break_the_host_check() {
+        let d = tempfile::tempdir().expect("tmp");
+        let p = d.path().join("kh");
+        std::fs::write(&p, latin1_file(K1)).expect("w");
+        let r = check_full(&p, "legacy.example", 22, &key(K1)).expect("check reads the file");
+        assert_eq!(r.status, HostKeyStatus::Known);
+        assert!(matches!(
+            check(&p, "legacy.example", 22, &key(K2)).expect("check"),
+            HostKeyStatus::Changed { .. }
+        ));
+        assert_eq!(
+            known_algorithms(&p, "legacy.example", 22),
+            vec![key(K1).algorithm()]
+        );
+    }
+
+    #[test]
+    fn append_and_replace_keep_non_utf8_bytes_of_other_lines() {
+        let d = tempfile::tempdir().expect("tmp");
+        let p = d.path().join("kh");
+        let original = latin1_file(K1);
+        std::fs::write(&p, &original).expect("w");
+        append(&p, "new.example", 22, &key(K2), false).expect("append");
+        let after = std::fs::read(&p).expect("r");
+        assert!(after.starts_with(&original), "existing bytes are untouched");
+        assert!(after.windows(1).any(|w| w == b"\xe9"));
+        assert!(!after.windows(3).any(|w| w == "\u{fffd}".as_bytes()));
+
+        // A replace rewrites the file: the other lines must keep their bytes.
+        replace(&p, "legacy.example", 22, &key(K2), false).expect("replace");
+        let after = std::fs::read(&p).expect("r");
+        assert!(after.starts_with(b"# caf\xe9 comment\n"));
+        assert!(after.windows(12).any(|w| w == b"# trailing \xe9"));
+        assert!(!after.windows(3).any(|w| w == "\u{fffd}".as_bytes()));
+        assert!(!String::from_utf8_lossy(&after).contains(&format!("legacy.example {K1}")));
+    }
+
+    #[test]
+    fn replace_keeps_the_non_utf8_comment_on_an_edited_line() {
+        let d = tempfile::tempdir().expect("tmp");
+        let p = d.path().join("kh");
+        let mut content = format!("a.example,b.example {K1} caf\u{0}\n").into_bytes();
+        let n = content.len();
+        content[n - 3] = 0xe9;
+        content.truncate(n - 2);
+        content.push(b'\n');
+        std::fs::write(&p, &content).expect("w");
+        replace(&p, "a.example", 22, &key(K2), false).expect("replace");
+        let after = std::fs::read(&p).expect("r");
+        assert!(after.windows(5).any(|w| w == b" caf\xe9"));
+        assert!(!after.windows(3).any(|w| w == "\u{fffd}".as_bytes()));
+        assert!(after.starts_with(format!("b.example {K1} caf").as_bytes()));
+    }
+
     #[test]
     fn list_entries_rejects_non_regular_files() {
         let d = tempfile::tempdir().expect("tmp");
