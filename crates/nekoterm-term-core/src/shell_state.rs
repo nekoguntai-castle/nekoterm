@@ -639,8 +639,14 @@ impl ShellState {
             Some(sc) => sc,
             None => {
                 let mut s = cursor_row;
-                while s > top && wrapped(term, s - 1) && (end_row - s + 1) < MAX_ROWS {
-                    s -= 1;
+                // Walk up: wrapped rows belong to the same logical line, and a line that ends
+                // with a backslash continues on the next one (a command typed over two lines).
+                while s > top && (end_row - s + 1) < MAX_ROWS {
+                    if wrapped(term, s - 1) || ends_with_backslash(term, s - 1) {
+                        s -= 1;
+                    } else {
+                        break;
+                    }
                 }
                 (s, 0)
             }
@@ -761,6 +767,20 @@ struct LogicalLines {
     starts: Vec<i64>,
     /// Last row of the cursor's logical line.
     cursor_end: i64,
+}
+
+/// Does the last non-blank cell of `row` hold a backslash (the shell continues the command on the
+/// next row)?
+fn ends_with_backslash<T>(term: &Term<T>, row: i64) -> bool {
+    let Ok(row) = i32::try_from(row) else {
+        return false;
+    };
+    let line = &term.grid()[Line(row)];
+    (0..term.columns())
+        .rev()
+        .map(|c| line[Column(c)].c)
+        .find(|c| *c != ' ' && *c != '\0')
+        == Some('\\')
 }
 
 fn wrapped<T>(term: &Term<T>, row: i64) -> bool {
@@ -1882,6 +1902,20 @@ mod tests {
 
         // Live queries with epoch 1 still see the live mark.
         assert_eq!(r.st.gutter_blocks_for(live_meta).len(), 1);
+    }
+
+    #[test]
+    fn a_backslash_continued_command_is_read_whole_without_marks() {
+        let mut r = Rig::new(40, 10, 100);
+        // No prompt marks: the reader falls back to the rows around the cursor.
+        r.feed(b"$ rm \\\r\n> -rf /tmp/x");
+        let line = r.st.current_input_line(&r.term, 4096).expect("a line");
+        assert_eq!(line, "$ rm \\\n> -rf /tmp/x");
+        // A line that does not end in a backslash is not joined to the one above it.
+        let mut r = Rig::new(40, 10, 100);
+        r.feed(b"$ ls\r\n$ rm -rf /tmp/x");
+        let line = r.st.current_input_line(&r.term, 4096).expect("a line");
+        assert_eq!(line, "$ rm -rf /tmp/x");
     }
 
     #[test]

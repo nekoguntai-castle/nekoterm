@@ -394,11 +394,19 @@ pub struct PromptSpec {
 /// Callback invoked when live forwards change so the owning pane can refresh its chip.
 pub type ForwardChangeCb = Rc<dyn Fn(&mut gpui::App)>;
 
+/// Writes one live forward into the bookmark the pane was opened from (`Err`: why it could not).
+pub type SaveForwardCb =
+    Rc<dyn Fn(&nekoterm_core::ssh::ForwardSpec, &mut gpui::App) -> Result<(), String>>;
+
 /// Live SSH port forwards dialog specification (`forwards_dialog`).
 #[derive(Clone)]
 pub struct PortForwardsSpec {
     pub backend: std::sync::Arc<dyn crate::forwards_ui::ForwardBackend>,
     pub on_change: Option<ForwardChangeCb>,
+    /// The forwards the pane's bookmark lists: a live forward not among them is "this session only".
+    pub saved: Vec<nekoterm_core::ssh::ForwardSpec>,
+    /// "Save to bookmark" for a pane opened from a bookmark; `None` for a quick connect.
+    pub save: Option<SaveForwardCb>,
 }
 
 #[derive(Clone)]

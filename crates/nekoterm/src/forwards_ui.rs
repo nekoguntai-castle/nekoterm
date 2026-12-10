@@ -426,6 +426,90 @@ pub fn summarize(info: &ForwardInfo) -> ForwardSummary {
     }
 }
 
+/// Where a live forward came from: the bookmark this tab was opened from lists it (it comes
+/// back on every reconnect and every new tab), or it was added in this dialog and ends with the
+/// connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForwardOrigin {
+    Bookmark,
+    SessionOnly,
+}
+
+impl ForwardOrigin {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bookmark => "from bookmark",
+            Self::SessionOnly => "this session only",
+        }
+    }
+}
+
+/// The origin of a live forward, given the forwards the bookmark lists (`saved`).
+pub fn origin_of(spec: &ForwardSpec, saved: &[ForwardSpec]) -> ForwardOrigin {
+    if saved.contains(spec) {
+        ForwardOrigin::Bookmark
+    } else {
+        ForwardOrigin::SessionOnly
+    }
+}
+
+/// The stored form of a live forward (no name: the dialog has none).
+pub fn stored_forward(spec: &ForwardSpec) -> nekoterm_store::model::PortForward {
+    use nekoterm_store::model::PortForward;
+    match spec.clone() {
+        ForwardSpec::Local {
+            bind_host,
+            bind_port,
+            dest_host,
+            dest_port,
+        } => PortForward::Local {
+            name: String::new(),
+            bind_host,
+            bind_port,
+            dest_host,
+            dest_port,
+        },
+        ForwardSpec::Remote {
+            bind_host,
+            bind_port,
+            dest_host,
+            dest_port,
+        } => PortForward::Remote {
+            name: String::new(),
+            bind_host,
+            bind_port,
+            dest_host,
+            dest_port,
+        },
+        ForwardSpec::Dynamic {
+            bind_host,
+            bind_port,
+        } => PortForward::Dynamic {
+            name: String::new(),
+            bind_host,
+            bind_port,
+        },
+    }
+}
+
+/// `b` with `spec` added to its SSH forwards (unchanged when it already lists it). `Err` when `b`
+/// is not an SSH bookmark.
+pub fn with_forward_saved(
+    b: &nekoterm_store::model::Bookmark,
+    spec: &ForwardSpec,
+) -> Result<nekoterm_store::model::Bookmark, String> {
+    use nekoterm_store::model::Session;
+    let mut out = b.clone();
+    let Session::Ssh(ssh) = &mut out.session else {
+        return Err("This bookmark is not an SSH bookmark.".into());
+    };
+    let new = stored_forward(spec);
+    if !ssh.forwards.contains(&new) {
+        ssh.forwards.push(new);
+    }
+    Ok(out)
+}
+
 /// Chip label and attention state (`true` when any forward failed) for a running SSH pane.
 pub fn chip_label(infos: &[ForwardInfo]) -> Option<(String, bool)> {
     if infos.is_empty() {
@@ -789,6 +873,52 @@ pub fn parse_forward_spec(input: &str) -> Result<ValidatedForward, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_live_forward_is_from_the_bookmark_only_when_the_bookmark_lists_it() {
+        let a = ForwardSpec::Local {
+            bind_host: None,
+            bind_port: 8080,
+            dest_host: "db".into(),
+            dest_port: 5432,
+        };
+        let b = ForwardSpec::Dynamic {
+            bind_host: None,
+            bind_port: 1080,
+        };
+        assert_eq!(
+            origin_of(&a, std::slice::from_ref(&a)),
+            ForwardOrigin::Bookmark
+        );
+        assert_eq!(
+            origin_of(&b, std::slice::from_ref(&a)),
+            ForwardOrigin::SessionOnly
+        );
+        assert_eq!(origin_of(&b, &[]), ForwardOrigin::SessionOnly);
+        assert_eq!(ForwardOrigin::Bookmark.label(), "from bookmark");
+        assert_eq!(ForwardOrigin::SessionOnly.label(), "this session only");
+    }
+
+    #[test]
+    fn saving_a_live_forward_adds_it_once_to_an_ssh_bookmark() {
+        use nekoterm_store::model::{Bookmark, LocalSession, Session, SshSession};
+        let spec = ForwardSpec::Remote {
+            bind_host: None,
+            bind_port: 9000,
+            dest_host: "127.0.0.1".into(),
+            dest_port: 22,
+        };
+        let b = Bookmark::new("s", Session::Ssh(SshSession::default()));
+        let once = with_forward_saved(&b, &spec).expect("ssh");
+        let twice = with_forward_saved(&once, &spec).expect("ssh");
+        let Session::Ssh(s) = &twice.session else {
+            panic!("ssh");
+        };
+        assert_eq!(s.forwards.len(), 1);
+        assert_eq!(s.forwards[0], stored_forward(&spec));
+        let local = Bookmark::new("l", Session::Local(LocalSession::default()));
+        assert!(with_forward_saved(&local, &spec).is_err());
+    }
 
     fn info(
         id: ForwardId,

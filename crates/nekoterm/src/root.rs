@@ -11698,11 +11698,36 @@ impl Root {
             return;
         };
         let weak = view.downgrade();
+        // The bookmark this pane was opened from, if any: what "from bookmark" and "Save to
+        // bookmark" are about. A quick connect has none, so every forward is this session's.
+        let bookmark_id = self
+            .ws
+            .panes()
+            .find(|(_, ps)| matches!(&ps.view, Pane::Ssh(v) if v == view))
+            .and_then(|(_, ps)| ps.live_bookmark_id(cx).map(str::to_string));
+        let store = cx.try_global::<Services>().map(|s| s.store().clone());
+        let save: Option<app::SaveForwardCb> = bookmark_id.map(|id| {
+            let store = store.clone();
+            let cb: app::SaveForwardCb = std::rc::Rc::new(move |spec, _cx| {
+                let store = store
+                    .as_ref()
+                    .ok_or_else(|| "The bookmark store is not available.".to_string())?;
+                store
+                    .update_bookmark_merged(&id, |old, _| {
+                        crate::forwards_ui::with_forward_saved(old, spec)
+                    })
+                    .map_err(|e| app::describe_store_error(&e))?
+                    .map(|_| ())
+            });
+            cb
+        });
         let spec = app::PortForwardsSpec {
             backend,
             on_change: Some(std::rc::Rc::new(move |cx| {
                 let _ = weak.update(cx, |_, cx| cx.notify());
             })),
+            saved: view.read(cx).configured_forwards(),
+            save,
         };
         self.open_dialog(DialogKind::PortForwards(spec), window, cx);
     }
@@ -15688,7 +15713,7 @@ impl Root {
         for (id, r) in panes {
             let Some(ps) = self.ws.pane(id) else { continue };
             let chip = if several {
-                crate::ui::mark_bar::chip(&self.pane_marking(id, cx).0, &p)
+                crate::ui::mark_bar::chip(&self.pane_marking_shown(id, cx).0, &p)
             } else {
                 None
             };
@@ -16250,7 +16275,7 @@ impl Root {
             let Some(ps) = self.ws.pane(id) else { continue };
             let r = fp.rect.to_pixels(boxed);
             let header = crate::ui::floating::FLOATING_HEADER_HEIGHT;
-            let chip = crate::ui::mark_bar::chip(&self.pane_marking(id, cx).0, &p);
+            let chip = crate::ui::mark_bar::chip(&self.pane_marking_shown(id, cx).0, &p);
             let needs_you = id != active && ps.view.needs_you(cx);
             let mark = match pane_mark(
                 several,
@@ -17330,7 +17355,7 @@ impl Root {
             .enumerate()
             // A prompt in a tab that is not shown cannot take the keyboard: the tab gets a marker.
             .map(|(i, t)| {
-                let marking = self.pane_marking(t.active, cx);
+                let marking = self.pane_marking_shown(t.active, cx);
                 TabSpec {
                     id: t.id,
                     title: t.title.clone(),
@@ -17346,12 +17371,17 @@ impl Root {
                             }
                             _ => None,
                         });
-                        match shared {
+                        let text = match shared {
                             Some(n) => format!(
                                 "{base}\n{}",
                                 crate::share_chip::tab_tooltip_line(n).unwrap_or_default()
                             ),
                             None => base,
+                        };
+                        if self.shield_limited(t.active, cx) {
+                            format!("{text}\n{}", crate::prod_shield::LIMITED_TIP)
+                        } else {
+                            text
                         }
                     },
                     // Only a tab that is a local shell (its origin pane is one): the program running in the
