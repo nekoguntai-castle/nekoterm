@@ -4941,9 +4941,16 @@ mod gpui_tests {
             cmds.push(c);
         }
         assert!(!cmds.contains(&RemoteDesktopCommand::CancelResize));
-        // The next tick (a render) sends it.
+        // The retry timer sends it once the channel has room (audit 3 P10: never from render).
         cx.update_window(win, |_, _window, cx| view.update(cx, |_, cx| cx.notify()))
             .unwrap();
+        cx.run_until_parked();
+        let mut cmds = Vec::new();
+        while let Ok(c) = rx.try_recv() {
+            cmds.push(c);
+        }
+        assert!(cmds.is_empty(), "a render sends nothing: {cmds:?}");
+        cx.executor().advance_clock(Duration::from_millis(150));
         cx.run_until_parked();
         let mut cmds = Vec::new();
         while let Ok(c) = rx.try_recv() {
