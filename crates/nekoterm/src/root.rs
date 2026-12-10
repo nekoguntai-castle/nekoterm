@@ -11722,19 +11722,24 @@ impl Root {
             cb
         });
         let connect_time = view.read(cx).configured_forwards();
-        let make = move |saved: Vec<nekoterm_core::ssh::ForwardSpec>| app::PortForwardsSpec {
-            backend,
-            on_change: Some(std::rc::Rc::new(move |cx| {
-                let _ = weak.update(cx, |_, cx| cx.notify());
-            })),
-            saved,
-            save,
-        };
+        let make =
+            move |backend, saved: Vec<nekoterm_core::ssh::ForwardSpec>| app::PortForwardsSpec {
+                backend,
+                on_change: Some(std::rc::Rc::new(move |cx| {
+                    let _ = weak.update(cx, |_, cx| cx.notify());
+                })),
+                saved,
+                save,
+            };
         // The bookmark's forwards are read when the dialog opens, off the UI thread: a forward
         // saved earlier (or removed in the editor) shows as it is now, not as it was at connect
         // time. The connect-time list stands in when the store cannot be read.
         let (Some(id), Some(store)) = (bookmark_id, store) else {
-            self.open_dialog(DialogKind::PortForwards(make(connect_time)), window, cx);
+            self.open_dialog(
+                DialogKind::PortForwards(make(backend, connect_time)),
+                window,
+                cx,
+            );
             return;
         };
         let read = cx.background_spawn(async move {
@@ -11743,13 +11748,32 @@ impl Root {
                 .ok()
                 .map(|b| crate::forwards_ui::saved_specs(&b))
         });
+        let view = view.clone();
         cx.spawn_in(window, async move |this, cx| {
             let saved = read.await.unwrap_or(connect_time);
             let _ = this.update_in(cx, |root, window, cx| {
-                if root.has_port_forwards_modal() || root.focus_state(window, cx).blocks_content() {
+                if root.has_port_forwards_modal() {
                     return;
                 }
-                root.open_dialog(DialogKind::PortForwards(make(saved)), window, cx);
+                // The session may have ended while the store was read: say so, do not drop it.
+                let Some(backend) = view.read(cx).forwards_backend() else {
+                    root.toast(
+                        ToastLevel::Info,
+                        "Port forwards could not open: the SSH session is no longer connected."
+                            .into(),
+                        cx,
+                    );
+                    return;
+                };
+                if root.focus_state(window, cx).blocks_content() {
+                    root.toast(
+                        ToastLevel::Info,
+                        "Port forwards could not open: close the dialog in the way first.".into(),
+                        cx,
+                    );
+                    return;
+                }
+                root.open_dialog(DialogKind::PortForwards(make(backend, saved)), window, cx);
             });
         })
         .detach();

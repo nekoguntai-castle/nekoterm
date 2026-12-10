@@ -1586,7 +1586,9 @@ impl TerminalView {
     /// Security invariant: NEVER reads the terminal grid when Observe mode is active, when
     /// `input_hidden()` is true (no-echo / password prompt), or when the alternate screen is active.
     pub fn current_input_line(&self) -> Option<String> {
-        self.current_input().map(|r| r.text)
+        self.current_input()
+            .map(|r| r.text)
+            .filter(|t| !t.trim().is_empty())
     }
 
     /// [`current_input_line`](Self::current_input_line) with how it was read and every text the
@@ -1614,21 +1616,17 @@ impl TerminalView {
         &self,
         custom_rules: &[String],
     ) -> Option<(String, crate::prod_shield::FirewallHit)> {
-        let read = self.current_input()?;
-        crate::prod_shield::inspect_candidates(&read.candidates, custom_rules)
+        crate::prod_shield::firewall_check(self.current_input().as_ref(), custom_rules)
     }
 
-    /// Is the command being typed placed by a prompt mark (true), or would the firewall have to
-    /// guess where it starts from the screen (false: no marks, a nested shell that sends none,
-    /// a command still running)? Drives the "limited" badge of a Production pane.
+    /// Did the last read of the command being typed place it by a prompt mark (true), or did the
+    /// firewall have to guess where it starts from the screen (false: no marks, a nested shell
+    /// that sends none, a command still running)? Says what THIS read did, not whether marks
+    /// were ever seen. Drives the "limited" badge of a Production pane. When nothing can be read
+    /// (alternate screen, hidden input) it falls back to whether marks were ever seen.
     pub fn input_marked(&self) -> bool {
-        self.lifecycle.terminal().is_some_and(|t| {
-            t.shared
-                .shell
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .input_marked()
-        })
+        self.current_input()
+            .map_or_else(|| self.shell_integration_seen(), |r| r.marked)
     }
 
     /// Send a submit keystroke that was held by Prod Shield and explicitly confirmed by the user.
