@@ -110,6 +110,9 @@ fn prune_orphaned_hosts<K: Eq + std::hash::Hash + Clone, V>(
     dropped
 }
 
+/// Said when a Server view is closed because it is for another place than the bookmark's now.
+const STALE_DOCK_WHY: &str = "This Server view is for another place than the bookmark now says: the bookmark was edited after it was opened.";
+
 const DRAG_LEFT: u64 = 7001;
 const DRAG_FILES: u64 = 7002;
 const DRAG_RIGHT: u64 = 7003;
@@ -135,6 +138,90 @@ impl Root {
 
     pub(super) fn dock_at(&self, host: &files_toggle::HostKey) -> Option<usize> {
         self.docks.iter().position(|d| &d.host == host)
+    }
+
+    /// What the docked browser at `i` is connected to (its own view's target).
+    pub(super) fn dock_destination(
+        &self,
+        i: usize,
+        cx: &gpui::App,
+    ) -> Option<nekoterm_store::Destination> {
+        match &self.docks.get(i)?.state.view {
+            Pane::Ssh(v) => Some(v.read(cx).current_destination()),
+            _ => None,
+        }
+    }
+
+    /// The saved bookmarks the docked browsers belong to were read again: a dock whose bookmark
+    /// now points to another host or port (`files_toggle::dock_outdated`) is closed, asking first
+    /// while transfers run. It served the old place; a tab opened from the bookmark goes to the
+    /// new one.
+    pub(super) fn retire_outdated_docks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let reads: Vec<(files_toggle::HostKey, String, nekoterm_store::Destination)> = self
+            .docks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, d)| match &d.host {
+                files_toggle::HostKey::Bookmark(b) => {
+                    Some((d.host.clone(), b.clone(), self.dock_destination(i, cx)?))
+                }
+                files_toggle::HostKey::Target { .. } => None,
+            })
+            .collect();
+        if reads.is_empty() {
+            return;
+        }
+        let svc = app::services(cx);
+        app::bg_in(
+            window,
+            cx,
+            move || {
+                let st = svc.as_ref()?.store().clone();
+                Some(
+                    reads
+                        .into_iter()
+                        .filter_map(|(host, id, dock)| {
+                            let b = st.get_bookmark(&id).ok()?;
+                            matches!(b.session, nekoterm_store::model::Session::Ssh(_)).then(|| {
+                                (
+                                    host,
+                                    dock,
+                                    nekoterm_store::Destination::of_session(&b.session),
+                                )
+                            })
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            },
+            move |root: &mut Root, r, window, cx| {
+                for (host, dock, stored) in r.unwrap_or_default() {
+                    // Still the dock that was read for (it may have been closed or replaced).
+                    let same = root
+                        .dock_at(&host)
+                        .and_then(|i| root.dock_destination(i, cx))
+                        .is_some_and(|now| now == dock);
+                    let outdated = same && files_toggle::dock_outdated(&dock, &stored);
+                    // At most one question per dock, however often the bookmarks are read.
+                    let asked = root.stale_dock_asked.contains(&host);
+                    match files_toggle::stale_dock_step(outdated, asked) {
+                        files_toggle::StaleDock::Ask => {
+                            root.stale_dock_asked.insert(host.clone());
+                            root.request_close_dock_for(
+                                host,
+                                Some(STALE_DOCK_WHY),
+                                None,
+                                window,
+                                cx,
+                            );
+                        }
+                        files_toggle::StaleDock::Wait => {}
+                        files_toggle::StaleDock::Forget => {
+                            root.stale_dock_asked.remove(&host);
+                        }
+                    }
+                }
+            },
+        );
     }
 
     pub(super) fn dock_by_id(&self, id: PaneId) -> Option<usize> {
@@ -466,9 +553,8 @@ impl Root {
         };
         let current = self.panel_loaded.then_some((self.panel, self.panel_saved));
         let (state, saved) = left_panel::mirror(current, stored);
-        self.quick_drawer_prev_mode = self
-            .quick_drawer_prev_mode
-            .after_load(self.panel_saved, saved);
+        // The way back is the app's (`PanelMemory::quick`), forgotten by the hub for another layout.
+        self.quick_drawer_prev_mode = v.memory.quick;
         self.widened = v.memory.widened;
         self.panel = state;
         self.panel_saved = saved;
@@ -493,6 +579,7 @@ impl Root {
                 |r| {
                     r.view_last = moved.last.record(r.panel.sides);
                     r.widened = moved.widened;
+                    r.quick_drawer_prev_mode = moved.quick;
                 },
                 window,
                 cx,
@@ -544,6 +631,7 @@ impl Root {
             left_panel::PanelMemory {
                 last: self.view_last,
                 widened: self.widened,
+                quick: self.quick_drawer_prev_mode,
             },
         )
     }
@@ -712,8 +800,12 @@ impl Root {
             self.apply_sidebar_shown(window, cx);
         }
         self.show_sides(next.sides, saved, true, window, cx);
-        // What `quick_toggle` decided the drawer replaces stands.
-        self.quick_drawer_prev_mode = prev;
+        // What `quick_toggle` decided the drawer replaces stands; saved again when `show_sides`
+        // had put another value in the app's memory.
+        let stored = std::mem::replace(&mut self.quick_drawer_prev_mode, prev);
+        if stored != prev {
+            self.send_panel([None, None], cx);
+        }
         self.intent = Some(Intent::Sidebar);
         self.sync_focus(window, cx);
         cx.notify();
@@ -763,12 +855,15 @@ impl Root {
     ) {
         let was_in_left = self.left_has_focus(window, cx);
         let changed = self.panel_saved != saved;
+        let quick_before = self.quick_drawer_prev_mode;
         // What the drawer's side goes back to when the drawer alone is toggled off
         // (`left_panel::quick_toggle`).
         let qc = View::QuickCommands;
         if !sides.shows(qc) {
+            // From the saved layout, never from the sides on screen: a view shown for now is not
+            // what the drawer replaced, and the value goes to the app's memory.
             self.quick_drawer_prev_mode =
-                left_panel::QuickBack::of(sides.get(self.view_last.get(qc)));
+                left_panel::QuickBack::hidden_from(saved, self.view_last.get(qc));
         } else if !self.panel_saved.shows(qc) {
             // The saved choice, not a transient reveal that happens to be showing; a saved layout
             // that already holds the drawer is not what it replaces, so the value stays. Collapsed
@@ -796,7 +891,11 @@ impl Root {
         let floats_before = self.panel.floats;
         self.panel.floats = floats_before.off(sides).off(saved);
         self.floats_changed(floats_before, window, cx);
-        if save && (changed || self.view_last != last_before) {
+        if save
+            && (changed
+                || self.view_last != last_before
+                || self.quick_drawer_prev_mode != quick_before)
+        {
             self.save_panel(cx);
         }
         if !sides.shows(qc) && self.quick_drawer_opened_sidebar {
@@ -933,14 +1032,27 @@ impl Root {
             });
             return;
         }
+        let (host, pane_dest) = match self.ws.pane(pane_id).map(|p| &p.view) {
+            Some(Pane::Ssh(v)) => (v.read(cx).host_key(), v.read(cx).current_destination()),
+            _ => return,
+        };
+        // A dock found by the bookmark's id that is connected somewhere else (the bookmark was
+        // edited after it opened) is not this tab's Server view: it is closed (asking first
+        // while transfers run), never shared.
+        if let Some(i) = self.dock_at(&host)
+            && let Some(dock_dest) = self.dock_destination(i, cx)
+            && !files_toggle::dock_serves(&dock_dest, &pane_dest)
+        {
+            self.request_close_dock_for(host, Some(STALE_DOCK_WHY), Some(pane_id), window, cx);
+            return;
+        }
+        let opening_for = self.dock_opening.get(&host).map(|t| t.elapsed());
         let Some(ps) = self.ws.pane(pane_id) else {
             return;
         };
         let Pane::Ssh(v) = &ps.view else {
             return;
         };
-        let host = v.read(cx).host_key();
-        let opening_for = self.dock_opening.get(&host).map(|t| t.elapsed());
         if !left_panel::may_open_dock(self.dock_at(&host).is_some(), opening_for) {
             return;
         }
@@ -1587,6 +1699,19 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.request_close_dock_for(host, None, None, window, cx);
+    }
+
+    /// [`Root::request_close_dock`] that says why when it asks (`why`), and opens the Server view
+    /// again for `reopen` once the old one is closed, so the press that found it stale is not lost.
+    fn request_close_dock_for(
+        &mut self,
+        host: files_toggle::HostKey,
+        why: Option<&'static str>,
+        reopen: Option<PaneId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(i) = self.dock_at(&host) else {
             return;
         };
@@ -1596,7 +1721,10 @@ impl Root {
                 let this = cx.entity();
                 let spec = app::ConfirmSpec {
                     title: "Close these files?".into(),
-                    message: format!("\"{title}\": {note}"),
+                    message: match why {
+                        Some(why) => format!("\"{title}\": {note}\n\n{why}"),
+                        None => format!("\"{title}\": {note}"),
+                    },
                     confirm_label: "Close files".into(),
                     danger: true,
                     starts_on_confirm: false,
@@ -1606,12 +1734,22 @@ impl Root {
                     details: Vec::new(),
                     require_phrase: None,
                     then: std::rc::Rc::new(move |window, cx| {
-                        this.update(cx, |r, cx| r.close_dock(host.clone(), window, cx))
+                        this.update(cx, |r, cx| {
+                            r.close_dock(host.clone(), window, cx);
+                            if let Some(p) = reopen {
+                                r.open_dock_for_pane(p, window, cx);
+                            }
+                        })
                     }),
                 };
                 self.open_dialog(DialogKind::Confirm(spec), window, cx);
             }
-            None => self.close_dock(host, window, cx),
+            None => {
+                self.close_dock(host, window, cx);
+                if let Some(p) = reopen {
+                    self.open_dock_for_pane(p, window, cx);
+                }
+            }
         }
     }
 
@@ -1621,6 +1759,7 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.stale_dock_asked.remove(&host);
         if let Some(i) = self.dock_at(&host) {
             let had_focus = Self::dock_entry_has_focus(&self.docks[i], window, cx);
             let d = self.docks.remove(i);

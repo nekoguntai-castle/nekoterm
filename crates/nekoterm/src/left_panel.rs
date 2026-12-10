@@ -3537,6 +3537,9 @@ impl Widened {
 pub struct PanelMemory {
     pub last: LastSides,
     pub widened: Widened,
+    /// Where the Quick commands drawer goes back to ([`QuickBack`]), remembered with the layout it
+    /// was remembered for, like the rest.
+    pub quick: QuickBack,
 }
 
 const MEMORY_VERSION: &str = "v1";
@@ -3595,14 +3598,19 @@ impl PanelMemory {
             .iter()
             .map(|w| w.map_or_else(|| "-".to_string(), |(a, b)| format!("{a}:{b}")))
             .collect();
-        format!(
+        let mut word = format!(
             "{MEMORY_VERSION};p={};s={sides};c={};h={};a={arrange};k={};w={}",
             sides_word(saved),
             self.last.closed,
             files.hidden,
             cells.join(","),
             widths.join(",")
-        )
+        );
+        if let Some(q) = self.quick.to_word() {
+            word.push_str(";q=");
+            word.push_str(&q);
+        }
+        word
     }
 
     /// The memory a stored word holds, for the layout `saved`; None for anything that is not
@@ -3625,9 +3633,20 @@ impl PanelMemory {
         let arrange = field("a")?;
         let cells = field("k")?;
         let widths = field("w")?;
-        if parts.next().is_some() {
-            return None;
-        }
+        let quick = match parts.next() {
+            None => QuickBack::Unknown,
+            Some(q) => {
+                // A value this version does not know is "unknown", not a damaged word.
+                let quick = q
+                    .strip_prefix("q=")
+                    .and_then(QuickBack::parse_word)
+                    .unwrap_or(QuickBack::Unknown);
+                if parts.next().is_some() {
+                    return None;
+                }
+                quick
+            }
+        };
         let mask = files_mask();
         if closed & !mask != 0 || hidden & !mask != 0 {
             return None;
@@ -3693,6 +3712,7 @@ impl PanelMemory {
             }
             out.widened.0[i] = Some((a, b));
         }
+        out.quick = quick;
         Some(out)
     }
 }
@@ -3755,6 +3775,10 @@ impl AppPanel {
                     .last
                     .after_load(self.layout.sides, layout.sides, None),
                 widened: self.memory.widened,
+                quick: self
+                    .memory
+                    .quick
+                    .after_load(self.layout.sides, layout.sides),
             },
         };
         AppPanel { layout, memory }
@@ -3817,7 +3841,11 @@ impl PanelMemory {
         for i in 0..2 {
             widened.0[i] = pick(widened.0[i], before.widened.0[i], after.widened.0[i]);
         }
-        PanelMemory { last, widened }
+        PanelMemory {
+            last,
+            widened,
+            quick: pick(self.quick, before.quick, after.quick),
+        }
     }
 }
 
@@ -4257,6 +4285,34 @@ impl QuickBack {
     /// of the settings file) is not the one it was remembered for.
     pub fn after_load(self, old: Sides, new: Sides) -> QuickBack {
         if old == new { self } else { QuickBack::Unknown }
+    }
+
+    /// What the side a hidden drawer was on showed in the saved layout `saved`, as a way back. It
+    /// is read from the saved choice, never from the sides on screen: a view shown for now (a
+    /// reveal for a drop) is not what the drawer replaced and must not reach the app's memory.
+    pub fn hidden_from(saved: Sides, side: Side) -> QuickBack {
+        QuickBack::of(saved.get(side))
+    }
+
+    /// The stored word (`PanelMemory`'s `q=` field): `e` for an empty side, the list of the
+    /// side's places otherwise; None for [`QuickBack::Unknown`], which is not written.
+    pub fn to_word(self) -> Option<String> {
+        match self {
+            QuickBack::Unknown => None,
+            QuickBack::Empty => Some("e".to_string()),
+            QuickBack::Was(p) => Some(p.to_list()),
+        }
+    }
+
+    /// The value a stored word holds (see [`QuickBack::to_word`]); None for one that is not.
+    pub fn parse_word(s: &str) -> Option<QuickBack> {
+        if s == "e" {
+            return Some(QuickBack::Empty);
+        }
+        // `parse_list` skips words it does not know: a word that changes when written again is
+        // not one this wrote.
+        let mode = PanelMode::parse_list(s)?;
+        (mode.to_list() == s).then_some(QuickBack::Was(mode))
     }
 
     /// The value less every view now in a window of its own: going back to it never docks a
@@ -9377,6 +9433,7 @@ mod tests {
         PanelMemory {
             last,
             widened: Widened::default(),
+            quick: QuickBack::default(),
         }
         .to_setting(saved)
     }
@@ -9413,6 +9470,7 @@ mod tests {
         let m = PanelMemory {
             last: LastSides::default(),
             widened: w,
+            quick: QuickBack::default(),
         };
         let saved = Sides::default();
         let got = PanelMemory::parse(&m.to_setting(saved), saved).expect("reads back");
@@ -9423,6 +9481,98 @@ mod tests {
             .widened
             .after(Sides::left_only(PanelMode::BOOKMARKS), [need, need]);
         assert_eq!(back, [Some(300.0), Some(260.0)]);
+    }
+
+    fn memory_with_quick(quick: QuickBack) -> PanelMemory {
+        PanelMemory {
+            quick,
+            ..PanelMemory::default()
+        }
+    }
+
+    #[test]
+    fn quick_back_survives_settings_round_trip() {
+        let saved = Sides::left_only(PanelMode::QUICK_COMMANDS);
+        for quick in [
+            QuickBack::Empty,
+            QuickBack::Was(PanelMode::RECENT),
+            QuickBack::Was(PanelMode::BOOKMARKS_FILES),
+        ] {
+            let m = memory_with_quick(quick);
+            let got = PanelMemory::parse(&m.to_setting(saved), saved).expect("reads back");
+            assert_eq!(got.quick, quick, "{}", m.to_setting(saved));
+        }
+        // Not known: nothing is written, and a word without it (written before) reads as unknown.
+        let word = memory_with_quick(QuickBack::Unknown).to_setting(saved);
+        assert!(!word.contains(";q="), "{word}");
+        let got = PanelMemory::parse(&word, saved).expect("reads");
+        assert_eq!(got.quick, QuickBack::Unknown);
+        // A value this version does not know reads as unknown; the rest of the word is kept.
+        let bad = format!("{word};q=zz!");
+        let got = PanelMemory::parse(&bad, saved).expect("the rest of the word reads");
+        assert_eq!(got.quick, QuickBack::Unknown);
+    }
+
+    #[test]
+    fn quick_back_is_app_wide_a_change_in_one_window_reaches_the_others() {
+        let base = AppPanel::default();
+        let mine = AppPanel {
+            memory: memory_with_quick(QuickBack::Was(PanelMode::RECENT)),
+            ..base
+        };
+        // Another window holds the value; this one changed only the way back.
+        let held = AppPanel::default().rebase(base, mine);
+        assert_eq!(held.memory.quick, QuickBack::Was(PanelMode::RECENT));
+        // A window that did not touch it never puts back an older one.
+        let other = AppPanel {
+            layout: Docking {
+                split: 0.4,
+                ..base.layout
+            },
+            ..base
+        };
+        let both = held.rebase(base, other);
+        assert_eq!(both.memory.quick, QuickBack::Was(PanelMode::RECENT));
+        assert_eq!(both.layout.split, 0.4);
+    }
+
+    #[test]
+    fn the_way_back_comes_from_the_saved_layout_not_a_view_shown_for_now() {
+        let saved = Sides::left_only(PanelMode::RECENT);
+        assert_eq!(
+            QuickBack::hidden_from(saved, Side::Left),
+            QuickBack::Was(PanelMode::RECENT)
+        );
+        assert_eq!(QuickBack::hidden_from(saved, Side::Right), QuickBack::Empty);
+    }
+
+    #[test]
+    fn quick_back_is_forgotten_for_another_layout_and_kept_for_the_same() {
+        let a = Sides::left_only(PanelMode::QUICK_COMMANDS);
+        let b = Sides::left_only(PanelMode::BOOKMARKS);
+        let held = AppPanel::new(
+            Docking {
+                sides: a,
+                ..Docking::default()
+            },
+            memory_with_quick(QuickBack::Was(PanelMode::RECENT)),
+        );
+        let kept = held.read(
+            Docking {
+                sides: a,
+                ..Docking::default()
+            },
+            None,
+        );
+        assert_eq!(kept.memory.quick, QuickBack::Was(PanelMode::RECENT));
+        let other = held.read(
+            Docking {
+                sides: b,
+                ..Docking::default()
+            },
+            None,
+        );
+        assert_eq!(other.memory.quick, QuickBack::Unknown);
     }
 
     #[test]
@@ -12696,6 +12846,7 @@ mod panel_hub_tests {
         let memory = PanelMemory {
             last: LastSides::default().record(sides).closed(View::Transfers),
             widened: Widened::default().widen(Side::Right, 200.0).0,
+            quick: QuickBack::default(),
         };
         (
             Docking {

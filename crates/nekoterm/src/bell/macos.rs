@@ -10,3 +10,6 @@ pub(super) fn ring() {
         unsafe { NSBeep() };
     }
 }
+
+/// This system plays a sound for the audible bell.
+pub(super) const HAS_SOUND: bool = true;
