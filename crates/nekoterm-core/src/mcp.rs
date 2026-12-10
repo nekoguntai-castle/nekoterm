@@ -748,29 +748,6 @@ where
     }
 }
 
-pub type BoxedLineReader<'a> =
-    Box<dyn FnMut(Duration) -> Result<Option<String>, McpClientError> + 'a>;
-pub type BoxedLineWriter<'a> = Box<dyn FnMut(&str) -> Result<(), McpClientError> + 'a>;
-
-/// Connect over buffered in-memory/stream `BufRead` + `Write` (for tests and custom pipes).
-pub fn transport_from_streams<'a, R: BufRead + 'a, W: Write + 'a>(
-    mut reader: R,
-    mut writer: W,
-) -> McpTransport<BoxedLineReader<'a>, BoxedLineWriter<'a>> {
-    McpTransport::new(
-        Box::new(move |_timeout| {
-            read_bounded_line(&mut reader, MAX_MCP_LINE_BYTES)
-                .map_err(|e| McpClientError::Io(e.to_string()))
-        }),
-        Box::new(move |line| {
-            writeln!(writer, "{line}").map_err(|e| McpClientError::Io(e.to_string()))?;
-            writer
-                .flush()
-                .map_err(|e| McpClientError::Io(e.to_string()))
-        }),
-    )
-}
-
 fn build_stdio_command(config: &McpServerConfig) -> Command {
     let mut cmd = crate::platform::child_command(config.command.trim());
     cmd.args(&config.args)

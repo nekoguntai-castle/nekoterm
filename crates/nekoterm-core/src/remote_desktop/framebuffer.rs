@@ -185,11 +185,6 @@ impl Framebuffer {
         self.height
     }
 
-    /// Raw BGRA pixel bytes (`width * height * 4`).
-    pub fn as_bgra(&self) -> &[u8] {
-        &self.data
-    }
-
     /// Clone of the BGRA buffer together with dimensions.
     pub fn snapshot_bgra(&self) -> (u16, u16, Vec<u8>) {
         (self.width, self.height, self.data.clone())

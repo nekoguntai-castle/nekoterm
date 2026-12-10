@@ -218,15 +218,6 @@ pub fn parse_competitor_bytes(format: CompetitorFormat, bytes: &[u8]) -> Result<
     Ok(parsed)
 }
 
-/// Load a competitor export file from disk (regular file, bounded at [`MAX_FILE_BYTES`]).
-pub fn load_competitor_file(path: &Path, format: CompetitorFormat) -> Result<ParsedImport> {
-    if format == CompetitorFormat::PuttyRegistry {
-        return load_live_putty_sessions();
-    }
-    let bytes = common::read_bounded_file(path, MAX_FILE_BYTES)?;
-    parse_competitor_bytes(format, &bytes)
-}
-
 /// Parse one or more themes from a competitor config or theme file
 /// (Windows Terminal `settings.json` / single scheme, Tabby `config.yaml` / scheme YAML,
 /// Electerm export / single theme JSON, or PuTTY `.reg` with custom colours).
