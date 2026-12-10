@@ -2,6 +2,8 @@
 
 Back to the [README](../README.md).
 
+For the rerunnable bug-scrub review pass (reviewer brief, severity scale, `cargo audit` step), see [bug-scrub.md](bug-scrub.md).
+
 ## Self-test and benchmarks
 
 `nekoterm --selftest <dir>` opens the window, runs a scripted shell session
