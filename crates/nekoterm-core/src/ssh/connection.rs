@@ -1061,10 +1061,6 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
         (conn, srv_task)
     }
 
-    async fn connect_to_silent_server() -> (SshConnection, tokio::task::JoinHandle<()>) {
-        connect_to(SilentSrv::default(), false).await
-    }
-
     /// Wait (bounded) until the server has seen `n` channel closes.
     async fn closes_seen(closed: &Arc<std::sync::atomic::AtomicUsize>, n: usize) -> bool {
         for _ in 0..100 {

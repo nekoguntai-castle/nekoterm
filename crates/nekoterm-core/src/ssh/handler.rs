@@ -727,7 +727,8 @@ mod tests {
             .expect("runtime");
         let recorded = russh::keys::ssh_key::PublicKey::from_openssh(AUTO_KEY).expect("key");
         let offered = other_type_key();
-        for policy in [StrictHostKeyChecking::AcceptNew] {
+        {
+            let policy = StrictHostKeyChecking::AcceptNew;
             let dir = tempfile::tempdir().expect("tmp");
             let path = dir.path().join("known_hosts");
             known_hosts::append(&path, "h.example", 22, &recorded, false).expect("append");
@@ -777,7 +778,10 @@ mod tests {
             Arc::new(AutoAddedKeys::default()),
         );
         h.prompter = asker.clone();
-        assert!(rt.block_on(h.verify(&offered)).expect("added without asking"));
+        assert!(
+            rt.block_on(h.verify(&offered))
+                .expect("added without asking")
+        );
         assert!(
             asker
                 .unknown_asked
@@ -786,7 +790,10 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(
-            std::fs::read_to_string(&path).expect("read").lines().count(),
+            std::fs::read_to_string(&path)
+                .expect("read")
+                .lines()
+                .count(),
             2
         );
     }
@@ -814,7 +821,10 @@ mod tests {
             Arc::new(AutoAddedKeys::default()),
         );
         h.prompter = asker.clone();
-        assert!(rt.block_on(h.verify(&offered)).expect("added without asking"));
+        assert!(
+            rt.block_on(h.verify(&offered))
+                .expect("added without asking")
+        );
         assert!(
             asker
                 .unknown_asked
