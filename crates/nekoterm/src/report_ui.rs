@@ -6,7 +6,7 @@
 use crate::app::{AppRequest, with_store};
 use crate::report::{self, Facts, Sections};
 use crate::ui::flex::LayoutExt;
-use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
+use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::widgets::{Btn, checkbox, message};
@@ -308,9 +308,7 @@ impl Render for ReportDialog {
             ))
             .into_any_element();
         let ready = self.model.ready();
-        let footer = div()
-            .flex()
-            .gap(px(8.0))
+        let footer = dialog_footer()
             .child(
                 Btn::secondary("report-close", "Close", &p)
                     .on(cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::CloseDialog))),

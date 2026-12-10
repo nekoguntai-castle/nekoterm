@@ -17,7 +17,7 @@ use crate::app::{AppRequest, DialogKind, Services, describe_store_error, service
 use crate::import_export::keybinding_notes;
 use crate::ui::display::{display_text, message_text};
 use crate::ui::flex::LayoutExt;
-use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
+use crate::ui::modal::{ModalKey, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
@@ -1839,14 +1839,10 @@ impl Render for SyncDialog {
                 .into_any_element(),
         };
 
-        div()
-            .id("sync-dialog-root")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::on_key))
-            .child(
-                modal_frame(&p, window, "Encrypted Sync", 680.0, body, Some(footer))
-                    .debug_selector(|| "sync-modal-frame".to_string()),
-            )
+        dialog_root("sync-dialog-root", &self.focus, cx.listener(Self::on_key)).child(
+            modal_frame(&p, window, "Encrypted Sync", 680.0, body, Some(footer))
+                .debug_selector(|| "sync-modal-frame".to_string()),
+        )
     }
 }
 

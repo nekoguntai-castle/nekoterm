@@ -23,7 +23,7 @@ use crate::binding_trust::DetailLine;
 use crate::settings_ui::split_shell_args;
 use crate::ui::display::display_text;
 use crate::ui::flex::LayoutExt;
-use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
+use crate::ui::modal::{ModalKey, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
@@ -731,21 +731,17 @@ impl Render for McpServersDialog {
             )
             .into_any_element();
 
-        div()
-            .id("mcp-servers-dialog")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::on_key))
-            .child(
-                modal_frame(
-                    &p,
-                    window,
-                    "MCP Servers",
-                    600.0,
-                    body.into_any_element(),
-                    Some(footer),
-                )
-                .debug_selector(|| "mcp-modal-frame".to_string()),
+        dialog_root("mcp-servers-dialog", &self.focus, cx.listener(Self::on_key)).child(
+            modal_frame(
+                &p,
+                window,
+                "MCP Servers",
+                600.0,
+                body.into_any_element(),
+                Some(footer),
             )
+            .debug_selector(|| "mcp-modal-frame".to_string()),
+        )
     }
 }
 

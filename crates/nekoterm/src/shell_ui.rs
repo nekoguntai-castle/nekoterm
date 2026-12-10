@@ -4,7 +4,7 @@
 
 use crate::app::AppRequest;
 use crate::ui::flex::LayoutExt;
-use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
+use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::widgets::{Btn, segment, segmented};
@@ -226,9 +226,7 @@ impl Render for ShellSetupDialog {
                  add it on the remote machine too.",
             ))
             .into_any_element();
-        let footer = div()
-            .flex()
-            .gap(px(8.0))
+        let footer = dialog_footer()
             .child(
                 Btn::secondary("shell-setup-close", "Close", &p)
                     .on(cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::CloseDialog))),

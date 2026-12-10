@@ -5,7 +5,7 @@
 
 use crate::app::{AppRequest, ConfirmSpec, PromptSpec};
 use crate::ui::flex::LayoutExt;
-use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
+use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
@@ -528,9 +528,7 @@ impl Render for ConfirmDialog {
                 }))
                 .track_focus(&self.alt_focus)
         });
-        let footer = div()
-            .flex()
-            .gap(px(8.0))
+        let footer = dialog_footer()
             .child(
                 Btn::secondary("cancel", "Cancel", &p)
                     .on(cx.listener(|this, e: &gpui::ClickEvent, _w, cx| {
@@ -672,9 +670,7 @@ impl Render for PromptDialog {
             self.error.as_ref().map(|e| (e.clone().into(), p.danger)),
             1,
         ));
-        let footer = div()
-            .flex()
-            .gap(px(8.0))
+        let footer = dialog_footer()
             .child(
                 Btn::secondary("cancel", "Cancel", &p)
                     .on(cx.listener(|_t, _e, _w, cx| cx.emit(AppRequest::CloseDialog))),

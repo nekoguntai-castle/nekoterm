@@ -10,7 +10,7 @@ use crate::app::{
 };
 use crate::ui::flex::LayoutExt;
 use crate::ui::list::virtual_list;
-use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
+use crate::ui::modal::{ModalKey, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toast::ToastLevel;
@@ -802,18 +802,14 @@ impl Render for UnlockDialog {
                     .on(cx.listener(|this, _e, window, cx| this.submit(window, cx))),
             );
         }
-        div()
-            .id("unlock-dialog")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::on_key))
-            .child(modal_frame(
-                &p,
-                window,
-                title,
-                460.0,
-                body.into_any_element(),
-                Some(footer.into_any_element()),
-            ))
+        dialog_root("unlock-dialog", &self.focus, cx.listener(Self::on_key)).child(modal_frame(
+            &p,
+            window,
+            title,
+            460.0,
+            body.into_any_element(),
+            Some(footer.into_any_element()),
+        ))
     }
 }
 
@@ -1854,18 +1850,14 @@ impl Render for SecretsManagerDialog {
         let footer = Btn::primary("close", "Close", &p)
             .on(cx.listener(|_t, _e, _w, cx| cx.emit(AppRequest::CloseDialog)))
             .into_any_element();
-        div()
-            .id("secrets-dialog")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::on_key))
-            .child(modal_frame(
-                &p,
-                window,
-                "Saved passwords",
-                780.0,
-                body.into_any_element(),
-                Some(footer),
-            ))
+        dialog_root("secrets-dialog", &self.focus, cx.listener(Self::on_key)).child(modal_frame(
+            &p,
+            window,
+            "Saved passwords",
+            780.0,
+            body.into_any_element(),
+            Some(footer),
+        ))
     }
 }
 

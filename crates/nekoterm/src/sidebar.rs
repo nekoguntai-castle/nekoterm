@@ -13,7 +13,7 @@ use crate::left_panel::SidebarPart;
 use crate::recent::{self, BookmarkUse};
 use crate::ui::list::{scroll_to, virtual_list};
 use crate::ui::menu::{ContextMenu, MenuEvent, MenuItem};
-use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
+use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, modal_frame};
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::select::{Select, SelectOption};
 use crate::ui::text_field::{FieldEvent, TextField};
@@ -3972,9 +3972,7 @@ impl Render for GroupDeleteDialog {
                     "Deleting everything also removes the saved passwords of those bookmarks.",
                 ))
                 .into_any_element();
-        let footer = div()
-            .flex()
-            .gap(px(8.0))
+        let footer = dialog_footer()
             .child(button(
                 "gd-cancel",
                 "Cancel",
@@ -4064,9 +4062,7 @@ impl Render for MoveDialog {
             .child(self.heading.clone())
             .child(self.select.clone())
             .into_any_element();
-        let footer = div()
-            .flex()
-            .gap(px(8.0))
+        let footer = dialog_footer()
             .child(button(
                 "mv-cancel",
                 "Cancel",

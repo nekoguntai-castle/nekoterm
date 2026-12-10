@@ -3,13 +3,13 @@
 
 use super::model::format_mode;
 use crate::ui::flex::LayoutExt;
-use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
+use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::{Btn, checkbox};
 use gpui::{
-    AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Render, Styled, Subscription, Window, div, px,
+    AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
+    KeyDownEvent, ParentElement, Render, Styled, Subscription, Window, div, px,
 };
 use nekoterm_core::ssh::sftp::{FileType, mask_permission_bits};
 
@@ -390,9 +390,7 @@ impl Render for ChmodDialog {
             );
         }
 
-        let footer = div()
-            .flex()
-            .gap(px(8.0))
+        let footer = dialog_footer()
             .child(
                 Btn::secondary("chmod-cancel", "Cancel", &p)
                     .on(cx.listener(|this, _e, _w, cx| this.cancel(cx))),
@@ -404,18 +402,14 @@ impl Render for ChmodDialog {
             )
             .into_any_element();
 
-        div()
-            .id("chmod-dialog")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::on_key))
-            .child(modal_frame(
-                &p,
-                window,
-                "Permissions".to_string(),
-                460.0,
-                body.into_any_element(),
-                Some(footer),
-            ))
+        dialog_root("chmod-dialog", &self.focus, cx.listener(Self::on_key)).child(modal_frame(
+            &p,
+            window,
+            "Permissions".to_string(),
+            460.0,
+            body.into_any_element(),
+            Some(footer),
+        ))
     }
 }
 

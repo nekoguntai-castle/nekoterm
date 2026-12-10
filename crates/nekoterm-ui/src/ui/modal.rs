@@ -4,8 +4,9 @@
 
 use crate::ui::palette::{Palette, hsla};
 use gpui::{
-    AnyElement, App, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, App, Div, ElementId, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
+    div, px,
 };
 use std::rc::Rc;
 
@@ -66,6 +67,20 @@ pub fn dialog_key(
 pub fn max_height_for(viewport_height: f32) -> f32 {
     let v = viewport_height * 0.92;
     if v >= 100.0 { v } else { 560.0 }
+}
+
+/// The root element of a dialog: `id`, keyboard focus on `focus`, and `on_key` for key presses.
+pub fn dialog_root(
+    id: impl Into<ElementId>,
+    focus: &FocusHandle,
+    on_key: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div().id(id).track_focus(focus).on_key_down(on_key)
+}
+
+/// A row of dialog buttons for [`modal_frame`]'s `footer`.
+pub fn dialog_footer() -> Div {
+    div().flex().gap(px(8.0))
 }
 
 /// The dialog box. `body` fills the middle; `footer` holds the buttons.

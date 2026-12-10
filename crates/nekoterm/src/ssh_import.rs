@@ -8,7 +8,7 @@
 
 use crate::app::{AppRequest, Services, describe_store_error, services};
 use crate::ui::display::{display_text, is_hidden_format_char, title_text};
-use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
+use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::select::{Select, SelectOption};
@@ -1069,9 +1069,7 @@ impl Render for SshConfigImportDialog {
         } else {
             format!("Import {selected_count} hosts")
         };
-        let footer = div()
-            .flex()
-            .gap(px(8.0))
+        let footer = dialog_footer()
             .child(
                 button(
                     "ssh-import-go",
@@ -1100,18 +1098,19 @@ impl Render for SshConfigImportDialog {
             )
             .into_any_element();
 
-        div()
-            .id("ssh-config-import-dialog")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::on_key))
-            .child(modal_frame(
-                &p,
-                window,
-                "Import from SSH config",
-                700.0,
-                col.into_any_element(),
-                Some(footer),
-            ))
+        dialog_root(
+            "ssh-config-import-dialog",
+            &self.focus,
+            cx.listener(Self::on_key),
+        )
+        .child(modal_frame(
+            &p,
+            window,
+            "Import from SSH config",
+            700.0,
+            col.into_any_element(),
+            Some(footer),
+        ))
     }
 }
 

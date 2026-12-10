@@ -8,15 +8,14 @@
 use crate::app::{AppRequest, DialogKind, KeymapGlobal, SettingsSection};
 use crate::discover::{self, AboutInfo};
 use crate::ui::flex::LayoutExt;
-use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
+use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::Btn;
 use gpui::{
-    AppContext, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, Styled,
-    Subscription, Window, div, px,
+    AppContext, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
+    KeyDownEvent, ParentElement, Render, ScrollHandle, Styled, Subscription, Window, div, px,
 };
 
 pub struct ShortcutsDialog {
@@ -133,9 +132,7 @@ impl Render for ShortcutsDialog {
                     .text_color(hsla(p.text_dim))
                     .child("This list only shows the keys. To change one, use Edit shortcuts."),
             );
-        let footer = div()
-            .flex()
-            .gap(px(8.0))
+        let footer = dialog_footer()
             .child(
                 Btn::secondary("shortcuts-edit", "Edit shortcuts", &p).on(cx.listener(
                     |_this, _e: &gpui::ClickEvent, _w, cx| {
@@ -149,18 +146,14 @@ impl Render for ShortcutsDialog {
             .child(Btn::primary("shortcuts-close", "Close", &p).on(cx.listener(
                 |_this, _e: &gpui::ClickEvent, _w, cx| cx.emit(AppRequest::CloseDialog),
             )));
-        div()
-            .id("shortcuts-dialog")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::on_key))
-            .child(modal_frame(
-                &p,
-                window,
-                "Keyboard shortcuts",
-                560.0,
-                body.into_any_element(),
-                Some(footer.into_any_element()),
-            ))
+        dialog_root("shortcuts-dialog", &self.focus, cx.listener(Self::on_key)).child(modal_frame(
+            &p,
+            window,
+            "Keyboard shortcuts",
+            560.0,
+            body.into_any_element(),
+            Some(footer.into_any_element()),
+        ))
     }
 }
 
@@ -212,9 +205,7 @@ impl Render for AboutDialog {
             );
         }
         let text = discover::about_text(&self.info);
-        let footer = div()
-            .flex()
-            .gap(px(8.0))
+        let footer = dialog_footer()
             .child(Btn::secondary("about-copy", "Copy", &p).on(cx.listener(
                 move |_this, _e: &gpui::ClickEvent, _w, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
@@ -235,17 +226,13 @@ impl Render for AboutDialog {
             .child(Btn::primary("about-close", "Close", &p).on(cx.listener(
                 |_this, _e: &gpui::ClickEvent, _w, cx| cx.emit(AppRequest::CloseDialog),
             )));
-        div()
-            .id("about-dialog")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::on_key))
-            .child(modal_frame(
-                &p,
-                window,
-                "About NekoTerm",
-                460.0,
-                body.into_any_element(),
-                Some(footer.into_any_element()),
-            ))
+        dialog_root("about-dialog", &self.focus, cx.listener(Self::on_key)).child(modal_frame(
+            &p,
+            window,
+            "About NekoTerm",
+            460.0,
+            body.into_any_element(),
+            Some(footer.into_any_element()),
+        ))
     }
 }

@@ -10,7 +10,7 @@ use crate::app::AppRequest;
 use crate::drop_escape::{DropDirSource, DropTargetDir, validate_upload_target_dir};
 use crate::ui::display::title_text;
 use crate::ui::flex::LayoutExt;
-use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
+use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::{Btn, message_slot};
@@ -271,9 +271,7 @@ impl Render for DropUploadDialog {
                 1,
             ));
 
-        let footer = div()
-            .flex()
-            .gap(px(8.0))
+        let footer = dialog_footer()
             .child(
                 Btn::secondary("drop-upload-cancel", "Cancel", &p)
                     .on(cx.listener(|_t, _e, _w, cx| cx.emit(AppRequest::CloseDialog)))

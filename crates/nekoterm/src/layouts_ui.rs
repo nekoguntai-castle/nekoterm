@@ -6,7 +6,7 @@ use crate::binding_trust::DetailLine;
 use crate::ui::display::display_text;
 use crate::ui::flex::LayoutExt;
 use crate::ui::in_flight::InFlight;
-use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
+use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::panes::{Axis, Layout, PaneId};
 use crate::ui::scroll::scroll_container;
@@ -677,9 +677,7 @@ impl Render for SaveLayoutDialog {
 
         let replace_mode = self.overwrite_target.is_some();
         let busy = self.saving.is_running() || self.submitted;
-        let footer = div()
-            .flex()
-            .gap(px(8.0))
+        let footer = dialog_footer()
             .child(
                 Btn::secondary("save-layout-cancel", "Cancel", &p)
                     .enabled(!busy)
@@ -944,9 +942,7 @@ impl Render for LayoutParamsDialog {
         ));
 
         let enabled = !self.submitted;
-        let footer = div()
-            .flex()
-            .gap(px(8.0))
+        let footer = dialog_footer()
             .child(
                 Btn::secondary("layout-params-cancel", "Cancel", &p)
                     .on(cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::CloseDialog)))

@@ -8,7 +8,7 @@ use crate::app::{AppRequest, ConfirmSpec, DialogKind, bg};
 use crate::ui::display::{display_text, message_text};
 use crate::ui::flex::LayoutExt;
 use crate::ui::list::virtual_list;
-use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
+use crate::ui::modal::{ModalKey, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toast::ToastLevel;
@@ -444,18 +444,16 @@ impl Render for KnownHostsDialog {
             .on(cx.listener(|_t, _e, _w, cx| cx.emit(AppRequest::CloseDialog)))
             .into_any_element();
 
-        div()
-            .id("known-hosts-dialog")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::on_key))
-            .child(modal_frame(
+        dialog_root("known-hosts-dialog", &self.focus, cx.listener(Self::on_key)).child(
+            modal_frame(
                 &p,
                 window,
                 "Known SSH hosts",
                 DIALOG_W,
                 body.into_any_element(),
                 Some(footer),
-            ))
+            ),
+        )
     }
 }
 

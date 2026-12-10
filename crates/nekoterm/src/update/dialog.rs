@@ -12,7 +12,7 @@ use super::UpdateController;
 use super::state::Phase;
 use crate::app::AppRequest;
 use crate::ui::flex::LayoutExt;
-use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
+use crate::ui::modal::{ModalKey, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::widgets::Btn;
@@ -282,17 +282,13 @@ impl Render for UpdateDialog {
                 f
             }
         };
-        div()
-            .id("update-dialog")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::on_key))
-            .child(modal_frame(
-                &p,
-                window,
-                heading,
-                560.0,
-                body.into_any_element(),
-                Some(footer.into_any_element()),
-            ))
+        dialog_root("update-dialog", &self.focus, cx.listener(Self::on_key)).child(modal_frame(
+            &p,
+            window,
+            heading,
+            560.0,
+            body.into_any_element(),
+            Some(footer.into_any_element()),
+        ))
     }
 }
