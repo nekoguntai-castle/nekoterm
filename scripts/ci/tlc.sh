@@ -31,7 +31,7 @@ else
     rm -rf "$tools/jre" && mkdir -p "$tools/jre"
     tar -xzf "$tools/jre.tar.gz" -C "$tools/jre" --strip-components=1
   fi
-  java="$tools/jre/bin/java"
+  java="$(cd "$tools" && pwd)/jre/bin/java"
 fi
 fetch "$tla_url" "$tla_sha" "$tools/tla2tools.jar"
 jar="$(cd "$tools" && pwd)/tla2tools.jar"
