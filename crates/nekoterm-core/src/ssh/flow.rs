@@ -76,6 +76,9 @@ struct State {
     /// without one was dropped with its transport.
     peer_closed: bool,
     eof: bool,
+    /// An exit status / exit signal was already queued (later repeats are dropped).
+    exit_status_seen: bool,
+    exit_signal_seen: bool,
     waker: Option<Waker>,
 }
 
@@ -174,14 +177,28 @@ impl Pipe {
         let credit_notify = Arc::new(Notify::new());
         let stopped = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(Notify::new());
-        let (sh, owed_task, credit_task, stopped_task, stop_task) = (
-            shared.clone(),
-            owed.clone(),
-            credit_notify.clone(),
-            stopped.clone(),
-            stop.clone(),
-        );
+        let (sh, stopped_task, stop_task) = (shared.clone(), stopped.clone(), stop.clone());
+        // Window credit goes out from its own task. Sending it awaits russh's connection command
+        // queue; doing that in the drain task would stop it reading while the connection task may
+        // itself be waiting for room in this channel's queue.
+        let (sh_credit, owed_credit, credit_wait) =
+            (shared.clone(), owed.clone(), credit_notify.clone());
+        let credit_write = write;
         tokio::spawn(async move {
+            loop {
+                credit_wait.notified().await;
+                if sh_credit.lock().ended {
+                    return;
+                }
+                let n = owed_credit.swap(0, Ordering::AcqRel);
+                if n > 0 {
+                    credit_write.window_consumed(n).await;
+                }
+            }
+        });
+        let credit_exit = credit_notify.clone();
+        tokio::spawn(async move {
+            async move {
             loop {
                 if stopped_task.load(Ordering::Acquire) {
                     let mut st = sh.lock();
@@ -201,22 +218,30 @@ impl Pipe {
                         sh.wake(&mut st);
                         return;
                     }
-                    () = credit_task.notified() => {
-                        let n = owed_task.swap(0, Ordering::AcqRel);
-                        if n > 0 {
-                            write.window_consumed(n).await;
-                        }
-                    }
                     m = read.wait_msg() => {
                         let mut st = sh.lock();
                         match m {
                             Some(ChannelMsg::Data { data }) => push(&mut st, data, false),
                             Some(ChannelMsg::ExtendedData { data, .. }) => push(&mut st, data, true),
-                            Some(ChannelMsg::ExitStatus { exit_status }) => st.queue.push_back(Queued::ExitStatus(exit_status)),
-                            Some(ChannelMsg::ExitSignal { signal_name, .. }) => st.queue.push_back(Queued::ExitSignal(sig_name(&signal_name))),
+                            // Each of these is queued once: repeats carry no information and
+                            // cost the peer no window.
+                            Some(ChannelMsg::ExitStatus { exit_status }) => {
+                                if !st.exit_status_seen {
+                                    st.exit_status_seen = true;
+                                    st.queue.push_back(Queued::ExitStatus(exit_status));
+                                }
+                            }
+                            Some(ChannelMsg::ExitSignal { signal_name, .. }) => {
+                                if !st.exit_signal_seen {
+                                    st.exit_signal_seen = true;
+                                    st.queue.push_back(Queued::ExitSignal(sig_name(&signal_name)));
+                                }
+                            }
                             Some(ChannelMsg::Eof) => {
-                                st.eof = true;
-                                st.queue.push_back(Queued::Eof);
+                                if !st.eof {
+                                    st.eof = true;
+                                    st.queue.push_back(Queued::Eof);
+                                }
                             }
                             Some(ChannelMsg::Close) => {
                                 st.peer_closed = true;
@@ -235,6 +260,10 @@ impl Pipe {
                     }
                 }
             }
+            }
+            .await;
+            // Let the credit task see `ended` and exit.
+            credit_exit.notify_one();
         });
         Pipe {
             shared,
@@ -333,8 +362,24 @@ fn sig_name(s: &russh::Sig) -> String {
 }
 
 fn push(st: &mut State, data: Bytes, ext: bool) {
+    // Empty items cost the peer no window, so a hostile server could queue them without limit.
+    if data.is_empty() {
+        return;
+    }
     st.queued_bytes += data.len();
     if ext {
+        // Merge small stderr chunks like data, otherwise one-byte messages are one item each.
+        if data.len() < MERGE_LIMIT / 4
+            && let Some(Queued::Ext(prev)) = st.queue.back_mut()
+            && prev.len() + data.len() <= MERGE_LIMIT
+        {
+            let mut acc =
+                BytesMut::with_capacity((prev.len() + data.len()).clamp(2048, MERGE_LIMIT));
+            acc.extend_from_slice(prev);
+            acc.extend_from_slice(&data);
+            *prev = acc.freeze();
+            return;
+        }
         st.queue.push_back(Queued::Ext(data));
         return;
     }
