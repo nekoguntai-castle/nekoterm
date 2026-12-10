@@ -516,6 +516,7 @@ impl PaneState {
             edited: self.is_edited(cx),
             bookmark_id: self.live_bookmark_id(cx),
             quick_text: self.quick_text.as_deref(),
+            origin: self.origin.split_origin(),
         }
     }
 }
@@ -10453,8 +10454,11 @@ impl Root {
 
     /// Split the active pane. A plain split of an SSH, telnet or serial pane opens another session
     /// to the same host (its bookmark, or its quick-connect address, through the ordinary flow:
-    /// trust prompts, secrets, unlock); a Private pane, a local pane and a Files pane get a local
-    /// shell with the default profile. `Local` is always a local shell. Ends the tab's zoom.
+    /// trust prompts, secrets, unlock). A local pane opens the same target: its bookmark, or its
+    /// shell-list shell, container or discovered host (`split_to_origin`; one that cannot be
+    /// opened again opens nothing and says why). A Private pane, a default-shell pane and a Files
+    /// pane get a local shell with the default profile. `Local` is always a local shell. Ends the
+    /// tab's zoom.
     ///
     /// A Private pane saved nothing (no bookmark, no address), so there is nothing to connect to
     /// again, and a second private connection is the person's to ask for: the split is a local
@@ -10525,6 +10529,12 @@ impl Root {
                     self.toast(ToastLevel::Warning, r.message, cx);
                 }
             }
+            SplitTarget::Origin(_) => {
+                let origin = self.ws.pane(target).map(|p| p.origin.clone());
+                if let Some(origin) = origin {
+                    self.split_to_origin(target, origin, at, window, cx);
+                }
+            }
             SplitTarget::LocalShell
             | SplitTarget::PrivateLocalShell
             | SplitTarget::EditedLocalShell => {
@@ -10553,6 +10563,88 @@ impl Root {
                     cx,
                 );
             }
+        }
+    }
+
+    /// A plain split of a shell-list shell, container or discovered host: open the same target
+    /// next to it. The target is rebuilt from its structured record by the validators and builders
+    /// the live paths use (as Reconnect on a restored placeholder does). When it cannot be opened
+    /// the split opens nothing and the toast says why; it never falls back to a host shell.
+    fn split_to_origin(
+        &mut self,
+        pane: PaneId,
+        origin: LocalOrigin,
+        at: Placement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::pane_origin::RestoreTarget;
+        // What the pane was called when it was opened (a discovered host keeps its label).
+        let title = match &origin {
+            LocalOrigin::Discovered { title, .. } => title.clone(),
+            _ => String::new(),
+        };
+        let Some(target) = origin.split_restore_target() else {
+            return;
+        };
+        if let Err(why) = pane_origin::check_target(&target) {
+            self.toast(ToastLevel::Warning, why, cx);
+            return;
+        }
+        let result = match &target {
+            RestoreTarget::ShellProfile { id: profile_id } => {
+                let profile_id = profile_id.clone();
+                let start_dir = self.start_dir_for_new_shell(cx);
+                // The shell list is probed off the UI thread, as the new tab menu does.
+                app::bg_in(
+                    window,
+                    cx,
+                    nekoterm_core::shell::discover,
+                    move |this, profiles, window, cx| {
+                        if this.ws.pane(pane).is_none() {
+                            return;
+                        }
+                        let Some(profile) = profiles.into_iter().find(|p| p.id == profile_id)
+                        else {
+                            this.toast(
+                                ToastLevel::Warning,
+                                format!("The shell \"{profile_id}\" is not available any more."),
+                                cx,
+                            );
+                            return;
+                        };
+                        if this
+                            .open_profile_at(&profile, start_dir, at, window, cx)
+                            .is_none()
+                        {
+                            this.toast(
+                                ToastLevel::Warning,
+                                "The shell could not be opened here.".into(),
+                                cx,
+                            );
+                        }
+                    },
+                );
+                return;
+            }
+            t => {
+                if let Some(a) = t.attach_target() {
+                    self.attach_container_at(&a, at, window, cx)
+                } else if let Some(c) = t.host_connect() {
+                    self.open_discovered_local_at(title.clone(), &c, at, window, cx)
+                } else {
+                    Err("This target is not valid, so it cannot be opened.".to_string())
+                }
+            }
+        };
+        match result {
+            Ok(Some(_)) => {}
+            Ok(None) => self.toast(
+                ToastLevel::Warning,
+                "The split could not be opened here.".into(),
+                cx,
+            ),
+            Err(e) => self.toast(ToastLevel::Warning, e, cx),
         }
     }
 

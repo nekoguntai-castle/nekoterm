@@ -128,12 +128,43 @@ pub enum SplitTarget {
     Bookmark(String),
     /// Another session of the quick-connect address the pane was opened from.
     Quick(String),
+    /// Another session of the shell-list shell, container or discovered host the local pane was
+    /// opened as (its origin). The app rebuilds it from the structured target and validates it;
+    /// when that fails the split opens nothing and says why.
+    Origin(SplitOrigin),
     /// A Private pane: nothing about it was saved, so there is nothing to open again. The split
     /// is a local shell, and the person is told why.
     PrivateLocalShell,
     /// A pane that was retargeted by "Edit and retry": its bookmark or address is no longer where it
     /// is connected, so the split is a local shell and the person is told why.
     EditedLocalShell,
+}
+
+/// What a local pane was opened as, when that is not the default shell. Decided from the pane's
+/// origin by the app (`pane_origin::split_origin`); the noun is what the menu says a split opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SplitOrigin {
+    /// The default shell (or a pane with no origin of its own): a split opens the default shell.
+    #[default]
+    DefaultShell,
+    /// A shell picked from the shell list.
+    Shell,
+    /// A container shell.
+    Container,
+    /// A discovered host (WSL, SSM, Multipass, Lima).
+    Host,
+}
+
+impl SplitOrigin {
+    /// "same shell", "same container", ...: the menu's words for what a split opens.
+    pub fn noun(self) -> Option<&'static str> {
+        match self {
+            SplitOrigin::DefaultShell => None,
+            SplitOrigin::Shell => Some("shell"),
+            SplitOrigin::Container => Some("container"),
+            SplitOrigin::Host => Some("host"),
+        }
+    }
 }
 
 /// What the pane being split is.
@@ -149,6 +180,8 @@ pub struct SplitSource<'a> {
     pub bookmark_id: Option<&'a str>,
     /// The address a (non-private) quick connect was opened from.
     pub quick_text: Option<&'a str>,
+    /// What a local pane was opened as (`DefaultShell` for every other pane).
+    pub origin: SplitOrigin,
 }
 
 /// The target of a plain "Split right / down" on `src`. A remote pane opens another session to
@@ -157,17 +190,25 @@ pub struct SplitSource<'a> {
 /// panes and Files panes keep opening a local shell. `local_only` is the explicit local-shell
 /// action: always a local shell.
 pub fn split_target(src: &SplitSource, local_only: bool) -> SplitTarget {
-    if local_only || src.kind != PaneKind::Remote || src.files {
+    if local_only || src.files || !matches!(src.kind, PaneKind::Remote | PaneKind::Local) {
         return SplitTarget::LocalShell;
     }
-    if src.private {
+    let local = src.kind == PaneKind::Local;
+    if src.private && !local {
         return SplitTarget::PrivateLocalShell;
     }
-    if src.edited {
+    if src.edited && !local {
         return SplitTarget::EditedLocalShell;
     }
+    // A bookmark outranks everything, as in `pane_origin::origin_record`.
     if let Some(b) = src.bookmark_id {
         return SplitTarget::Bookmark(b.to_string());
+    }
+    if local {
+        return match src.origin {
+            SplitOrigin::DefaultShell => SplitTarget::LocalShell,
+            o => SplitTarget::Origin(o),
+        };
     }
     match src.quick_text.map(str::trim).filter(|t| !t.is_empty()) {
         Some(t) => SplitTarget::Quick(t.to_string()),
@@ -182,6 +223,15 @@ pub fn splits_to_same_host(src: &SplitSource) -> bool {
         split_target(src, false),
         SplitTarget::Bookmark(_) | SplitTarget::Quick(_)
     )
+}
+
+/// The word the right-click menu puts in "Split right (same ...)" for a local pane that splits to
+/// its own shell-list shell, container or discovered host.
+pub fn splits_to_same_target(src: &SplitSource) -> Option<&'static str> {
+    match split_target(src, false) {
+        SplitTarget::Origin(o) => o.noun(),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -281,6 +331,7 @@ mod tests {
             edited: false,
             bookmark_id: None,
             quick_text: None,
+            origin: SplitOrigin::DefaultShell,
         }
     }
 
@@ -325,16 +376,11 @@ mod tests {
     }
 
     #[test]
-    fn local_and_files_panes_keep_opening_a_local_shell() {
+    fn files_and_other_panes_keep_opening_a_local_shell() {
         assert_eq!(
             split_target(&src(PaneKind::Local), false),
             SplitTarget::LocalShell
         );
-        let l = SplitSource {
-            bookmark_id: Some("local-profile"),
-            ..src(PaneKind::Local)
-        };
-        assert_eq!(split_target(&l, false), SplitTarget::LocalShell);
         let f = SplitSource {
             files: true,
             bookmark_id: Some("b1"),
@@ -345,7 +391,54 @@ mod tests {
             split_target(&src(PaneKind::Other), false),
             SplitTarget::LocalShell
         );
-        assert!(!splits_to_same_host(&l));
+        assert!(!splits_to_same_host(&src(PaneKind::Local)));
+        assert_eq!(splits_to_same_target(&src(PaneKind::Local)), None);
+    }
+
+    #[test]
+    fn a_split_of_a_local_bookmark_pane_opens_the_same_bookmark_like_an_ssh_one() {
+        let l = SplitSource {
+            bookmark_id: Some("local-profile"),
+            ..src(PaneKind::Local)
+        };
+        assert_eq!(
+            split_target(&l, false),
+            SplitTarget::Bookmark("local-profile".into())
+        );
+        assert!(splits_to_same_host(&l));
+        // The explicit local split is still a local shell.
+        assert_eq!(split_target(&l, true), SplitTarget::LocalShell);
+    }
+
+    #[test]
+    fn a_split_of_a_shell_list_container_or_host_pane_opens_the_same_target() {
+        for origin in [
+            SplitOrigin::Shell,
+            SplitOrigin::Container,
+            SplitOrigin::Host,
+        ] {
+            let s = SplitSource {
+                origin,
+                ..src(PaneKind::Local)
+            };
+            assert_eq!(split_target(&s, false), SplitTarget::Origin(origin));
+            assert_eq!(splits_to_same_target(&s), origin.noun());
+            assert!(!splits_to_same_host(&s));
+            assert_eq!(split_target(&s, true), SplitTarget::LocalShell);
+        }
+        // A bookmark id outranks the origin, as in `origin_record`.
+        let b = SplitSource {
+            origin: SplitOrigin::Shell,
+            bookmark_id: Some("b1"),
+            ..src(PaneKind::Local)
+        };
+        assert_eq!(split_target(&b, false), SplitTarget::Bookmark("b1".into()));
+        // The default shell keeps today's behaviour.
+        let d = SplitSource {
+            origin: SplitOrigin::DefaultShell,
+            ..src(PaneKind::Local)
+        };
+        assert_eq!(split_target(&d, false), SplitTarget::LocalShell);
     }
 
     #[test]

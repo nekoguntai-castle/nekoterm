@@ -345,6 +345,35 @@ impl LocalOrigin {
     }
 }
 
+impl LocalOrigin {
+    /// What a plain split of a pane with this origin opens (`tab_label::split_target`): the pane's
+    /// own target again, like an SSH split opens the same host. The default shell opens the
+    /// default shell.
+    pub fn split_origin(&self) -> crate::tab_label::SplitOrigin {
+        use crate::tab_label::SplitOrigin;
+        match self {
+            LocalOrigin::DefaultShell => SplitOrigin::DefaultShell,
+            LocalOrigin::ShellProfile { .. } => SplitOrigin::Shell,
+            LocalOrigin::Container { .. } => SplitOrigin::Container,
+            LocalOrigin::Discovered { .. } => SplitOrigin::Host,
+        }
+    }
+
+    /// The target a split reopens, `None` for the default shell. It still goes through
+    /// [`check_target`] and the live builders before anything starts.
+    pub fn split_restore_target(&self) -> Option<RestoreTarget> {
+        match self {
+            LocalOrigin::DefaultShell => None,
+            LocalOrigin::ShellProfile { id, .. } => {
+                Some(RestoreTarget::ShellProfile { id: id.clone() })
+            }
+            LocalOrigin::Container { target, .. } | LocalOrigin::Discovered { target, .. } => {
+                Some(target.clone())
+            }
+        }
+    }
+}
+
 /// Whether a restored target may be rebuilt: the same validators the live paths use. The
 /// `Err` text is what the placeholder says; a target that fails offers only Close.
 pub fn check_target(t: &RestoreTarget) -> Result<(), String> {
@@ -410,6 +439,29 @@ mod tests {
             target: ssm(),
             title: "ssm: i-0abc12345".into(),
         }
+    }
+
+    #[test]
+    fn a_split_reopens_the_panes_own_target_and_the_default_shell_stays_default() {
+        use crate::tab_label::SplitOrigin;
+        assert_eq!(
+            LocalOrigin::DefaultShell.split_origin(),
+            SplitOrigin::DefaultShell
+        );
+        assert_eq!(LocalOrigin::DefaultShell.split_restore_target(), None);
+        let shell = LocalOrigin::ShellProfile {
+            id: "pwsh".into(),
+            name: "PowerShell".into(),
+        };
+        assert_eq!(shell.split_origin(), SplitOrigin::Shell);
+        assert_eq!(
+            shell.split_restore_target(),
+            Some(RestoreTarget::ShellProfile { id: "pwsh".into() })
+        );
+        assert_eq!(container().split_origin(), SplitOrigin::Container);
+        assert_eq!(container().split_restore_target(), Some(docker()));
+        assert_eq!(discovered().split_origin(), SplitOrigin::Host);
+        assert_eq!(discovered().split_restore_target(), Some(ssm()));
     }
 
     #[test]
