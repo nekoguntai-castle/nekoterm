@@ -2591,7 +2591,9 @@ async fn finish(
             let std_file = file.into_std().await;
             let mode = local_file_mode(o, src.mode, run.umask);
             let mtime = if o.preserve_mtime { src.mtime } else { None };
-            let (fsync, lenient) = (o.fsync, o.lenient_attributes);
+            // A rename over an existing file is fsynced even by default: a crash right after "Completed"
+            // must not leave the old name pointing at an empty file. A new name needs none.
+            let (fsync, lenient) = (o.fsync || p.replace.is_some(), o.lenient_attributes);
             let (Dest::Local { dir, name: tname }, Dest::Local { name: fname, .. }) =
                 (target, final_dst)
             else {
@@ -2754,7 +2756,7 @@ async fn finish(
                 let _ = f.close().await;
                 return Err(e);
             }
-            if o.fsync {
+            if o.fsync || p.replace.is_some() {
                 match f.fsync().await {
                     Ok(()) | Err(SftpError::Unsupported { .. }) => {}
                     Err(e) => {
