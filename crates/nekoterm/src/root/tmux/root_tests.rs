@@ -1419,6 +1419,44 @@ fn closing_the_window_counts_an_attached_gateway_as_detached(cx: &mut TestAppCon
 }
 
 #[gpui::test]
+fn a_tmux_window_tab_is_never_duplicated_or_saved_as_a_layout(cx: &mut TestAppContext) {
+    let (root, cx) = test_root(cx);
+    root.update_in(cx, |r, window, cx| {
+        let g = add_gateway_tab(r, "g", window, cx);
+        attach(r, &g, window, cx);
+        let w =
+            r.ws.tabs
+                .iter()
+                .map(|t| t.id)
+                .find(|&t| r.is_tmux_tab(t))
+                .expect("a tmux window tab");
+        let idx = r.ws.tab_index_by_id(w).expect("tab index");
+        let tabs = r.ws.tabs.len();
+        // The menu says no, and the actions refuse with a toast when reached another way.
+        assert!(!r.tab_menu_caps(idx, cx).1, "not duplicable");
+        r.duplicate_tab(idx, window, cx);
+        assert_eq!(r.ws.tabs.len(), tabs, "nothing was opened");
+        r.save_tab_as_layout(Some(idx), window, cx);
+        let texts: Vec<String> = r
+            .toasts
+            .read(cx)
+            .items()
+            .iter()
+            .map(|t| t.text.to_string())
+            .collect();
+        assert!(texts.iter().any(|t| t.contains("duplicated")), "{texts:?}");
+        assert!(texts.iter().any(|t| t.contains("layout")), "{texts:?}");
+        // The capture of a tmux pane is a notice, never the gateway's bookmark or a shell.
+        let pane = r.ws.tabs[idx].active;
+        let ps = r.ws.pane(pane).expect("pane");
+        assert!(matches!(
+            r.pane_capture_source(pane, ps, cx),
+            crate::layouts_ui::CaptureSource::Notice
+        ));
+    });
+}
+
+#[gpui::test]
 fn split_of_a_container_origin_pane_is_not_a_silent_local_shell(cx: &mut TestAppContext) {
     use crate::pane_origin::{LocalOrigin, RestoreTarget};
     let (root, cx) = test_root(cx);

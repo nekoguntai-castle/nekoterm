@@ -1030,6 +1030,9 @@ pub struct Sidebar {
     ssh_config_open: bool,
     /// Shown above the Files view (Show = Both): the welcome is one line, not a page.
     compact: bool,
+    /// Why "+ Save" (save the current tab as a layout) is off: the active tab cannot be saved
+    /// (`root::tab_menu::tmux_window_copy_refusal`). Set by the window before each draw.
+    save_layout_refusal: Option<&'static str>,
     /// Which parts are drawn: all, the bookmark list without Recent, or Recent alone (the left
     /// panel's rail shows Bookmarks and Recent as views of their own).
     part: crate::left_panel::SidebarPart,
@@ -1113,6 +1116,7 @@ impl Sidebar {
             layouts_open: true,
             ssh_config_open: false,
             compact: false,
+            save_layout_refusal: None,
             part: crate::left_panel::SidebarPart::Full,
             label_cache: None,
         };
@@ -2792,6 +2796,12 @@ impl Sidebar {
         self.compact = on;
     }
 
+    /// Why saving the current tab as a layout is off, if it is (the window sets it before each
+    /// draw from the active tab).
+    pub fn set_save_layout_refusal(&mut self, why: Option<&'static str>) {
+        self.save_layout_refusal = why;
+    }
+
     /// Which parts to draw (the window sets it before each draw from what the panel shows).
     pub fn set_part(&mut self, part: crate::left_panel::SidebarPart) {
         self.part = part;
@@ -2941,8 +2951,18 @@ impl Sidebar {
                 "\u{25b8}"
             })
             .child(div().flex_1().child("Layouts"))
-            .child(
-                div()
+            .child(match self.save_layout_refusal {
+                // Off: the reason is the tooltip, and a click does nothing.
+                Some(why) => div()
+                    .id("sb-layouts-save")
+                    .px(px(5.0))
+                    .rounded(px(3.0))
+                    .opacity(0.45)
+                    .child("+ Save")
+                    .tooltip(crate::ui::tooltip::chrome_tooltip(why, p))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation()),
+                None => div()
                     .id("sb-layouts-save")
                     .px(px(5.0))
                     .rounded(px(3.0))
@@ -2957,7 +2977,7 @@ impl Sidebar {
                         cx.stop_propagation();
                         cx.emit(AppRequest::Run(crate::actions::Action::SaveLayout));
                     })),
-            );
+            });
         let mut col = div()
             .id("sb-layouts")
             .flex()
