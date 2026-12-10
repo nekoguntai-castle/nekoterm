@@ -126,6 +126,21 @@ mod tests {
     }
 
     #[test]
+    fn a_url_password_with_a_slash_or_an_at_sign_is_still_removed() {
+        for (input, want) in [
+            ("ssh://bob:pa/ss@host", "ssh://bob@host"),
+            ("ssh://bob:pa/ss@host:22", "ssh://bob@host:22"),
+            ("ssh://bob:p@ss@host:22", "ssh://bob@host:22"),
+            ("ssh://bob:p/a@s/s@host", "ssh://bob@host"),
+            ("ssh://bob@host:22", "ssh://bob@host:22"),
+            ("ssh://host:22", "ssh://host:22"),
+            ("ssh://host/path", "ssh://host/path"),
+        ] {
+            assert_eq!(strip_password_from_userinfo(input), want, "input {input}");
+        }
+    }
+
+    #[test]
     fn control_characters_are_found() {
         for bad in [
             "a\nb",
