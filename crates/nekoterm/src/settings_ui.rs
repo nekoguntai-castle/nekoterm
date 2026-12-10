@@ -2358,12 +2358,13 @@ impl SettingsDialog {
         key: &'static str,
         id: &'static str,
         label: impl Into<SharedString>,
-        on: bool,
+        read: fn(&AppSettings) -> bool,
         set: impl Fn(&mut AppSettings, bool) + Send + Sync + Copy + 'static,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> Div {
-        self.check_row(key, bool_box(key, id, label, on, set, p, cx), p, cx)
+        let b = bool_box(key, id, label, read, set, &self.s, p, cx);
+        self.check_row(key, b, p, cx)
     }
 
     /// A row that is one `extra` flag check box (see [`flag_box`]).
@@ -3550,11 +3551,6 @@ impl SettingsDialog {
         use crate::i18n::{Msg, from_settings, t};
         let locale = from_settings(&self.s);
         let s = &self.s;
-        let confirm = s.confirm_on_close;
-        let check_updates = s.check_updates;
-        let reopen_tabs = s.reopen_tabs_after_update;
-        let hist = s.history_enabled;
-        let ssh_sharing = s.ssh_connection_sharing;
         let uc_segs = choice_segs(
             "update_channel",
             self.s.update_channel,
@@ -3631,7 +3627,7 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
-            .child(self.bool_row("confirm_on_close", "confirm-close", t(locale, Msg::ConfirmOnClose), confirm, |s, v| s.confirm_on_close = v, p, cx))
+            .child(self.bool_row("confirm_on_close", "confirm-close", t(locale, Msg::ConfirmOnClose), |s| s.confirm_on_close, |s, v| s.confirm_on_close = v, p, cx))
             .child(self.flag_row(crate::ui::tab_number::KEY, "tab-numbers", t(locale, Msg::ShowTabNumbers), crate::ui::tab_number::enabled, true, p, cx))
             .child(self.flag_row(crate::tab_activity::KEY, "tab-activity", t(locale, Msg::ShowTabActivity), crate::tab_activity::enabled, true, p, cx))
             .child(self.setting_row(
@@ -3645,7 +3641,7 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
-            .child(self.bool_row(crate::status_bar::KEY, "status-bar", "Show bottom status bar", crate::status_bar::enabled(&self.s), crate::status_bar::set_enabled, p, cx))
+            .child(self.bool_row(crate::status_bar::KEY, "status-bar", "Show bottom status bar", crate::status_bar::enabled, crate::status_bar::set_enabled, p, cx))
             .child(self.flag_row(crate::rail_place::keys::LABELS, "rail-labels", "Show names on the view toolbar", crate::rail_window::labels_in, false, p, cx))
             .child(self.toolbar_row(p, cx))
             .child(section_title("Startup", p))
@@ -3664,7 +3660,7 @@ impl SettingsDialog {
             ,
             SettingsSection::Connections => page
             .child(section_title("Connections", p))
-            .child(self.bool_row(crate::reconnect::AUTO_RECONNECT_KEY, "auto-reconnect", "Automatically reconnect dropped SSH and telnet sessions", crate::reconnect::enabled(&self.s), crate::reconnect::set_enabled, p, cx))
+            .child(self.bool_row(crate::reconnect::AUTO_RECONNECT_KEY, "auto-reconnect", "Automatically reconnect dropped SSH and telnet sessions", crate::reconnect::enabled, crate::reconnect::set_enabled, p, cx))
             .child(self.setting_row(
                 crate::connect::mapping::SSH_CONNECT_TIMEOUT_KEY,
                 form_row(
@@ -3687,9 +3683,9 @@ impl SettingsDialog {
                 p,
                 cx,
             ))
-            .child(self.bool_row("ssh.connection_sharing", "ssh-connection-sharing", "Share SSH connections across panes and Files", ssh_sharing, |s, v| s.ssh_connection_sharing = v, p, cx))
+            .child(self.bool_row("ssh.connection_sharing", "ssh-connection-sharing", "Share SSH connections across panes and Files", |s| s.ssh_connection_sharing, |s, v| s.ssh_connection_sharing = v, p, cx))
             .child(section_title(t(locale, Msg::HistorySection), p))
-            .child(self.bool_row("history_enabled", "history-enabled", t(locale, Msg::HistoryEnabled), hist, |s, v| s.history_enabled = v, p, cx))
+            .child(self.bool_row("history_enabled", "history-enabled", t(locale, Msg::HistoryEnabled), |s| s.history_enabled, |s, v| s.history_enabled = v, p, cx))
             .child(self.setting_row(
                 "history_max_connections",
                 form_row(t(locale, Msg::ConnectionsKept), None, self.hist_conn.clone(), p),
@@ -3733,8 +3729,8 @@ impl SettingsDialog {
                 .child(self.render_env_labels(p, cx)),
             SettingsSection::Updates => page
             .child(section_title(t(locale, Msg::UpdatesSection), p))
-            .child(self.bool_row("check_updates", "check-updates", t(locale, Msg::CheckUpdates), check_updates, |s, v| s.check_updates = v, p, cx))
-            .child(self.bool_row("reopen_tabs_after_update", "reopen-tabs-after-update", t(locale, Msg::ReopenTabsAfterUpdate), reopen_tabs, |s, v| s.reopen_tabs_after_update = v, p, cx))
+            .child(self.bool_row("check_updates", "check-updates", t(locale, Msg::CheckUpdates), |s| s.check_updates, |s, v| s.check_updates = v, p, cx))
+            .child(self.bool_row("reopen_tabs_after_update", "reopen-tabs-after-update", t(locale, Msg::ReopenTabsAfterUpdate), |s| s.reopen_tabs_after_update, |s, v| s.reopen_tabs_after_update = v, p, cx))
             .child(self.setting_row_stacked(
                 "update_channel",
                 form_row_stacked(
@@ -4570,8 +4566,6 @@ impl SettingsDialog {
         cx: &mut Context<Self>,
     ) -> Div {
         let cs = self.s.cursor_style;
-        let blink = self.s.cursor_blink;
-        let cos = self.s.copy_on_select;
         let segs = choice_segs(
             "cursor_style",
             cs,
@@ -4768,7 +4762,7 @@ impl SettingsDialog {
                     crate::ligatures::KEY,
                     "font-ligatures",
                     "Font ligatures",
-                    crate::ligatures::enabled(&self.s),
+                    crate::ligatures::enabled,
                     crate::ligatures::set_enabled,
                     p,
                     cx,
@@ -4788,7 +4782,7 @@ impl SettingsDialog {
                     "cursor_blink",
                     "cursor-blink",
                     t(locale, Msg::CursorBlink),
-                    blink,
+                    |s| s.cursor_blink,
                     |s, v| s.cursor_blink = v,
                     p,
                     cx,
@@ -4942,9 +4936,9 @@ impl SettingsDialog {
                 mouse_preset_row,
                 p,
             ))
-            .child(self.bool_row("copy_on_select", "copy-on-select", t(locale, Msg::CopyOnSelect), cos, |s, v| s.copy_on_select = v, p, cx))
-            .child(self.bool_row(crate::paste_confirm::KEY, "paste-confirm", t(locale, Msg::PasteConfirm), crate::paste_confirm::enabled(&self.s), crate::paste_confirm::set_enabled, p, cx))
-            .child(self.bool_row(crate::inband_ui::SETTING_KEY, "inband-transfers", "In-band file transfers (ZMODEM, XMODEM, YMODEM, trzsz)", crate::inband_ui::enabled(&self.s), crate::inband_ui::set_enabled, p, cx))
+            .child(self.bool_row("copy_on_select", "copy-on-select", t(locale, Msg::CopyOnSelect), |s| s.copy_on_select, |s, v| s.copy_on_select = v, p, cx))
+            .child(self.bool_row(crate::paste_confirm::KEY, "paste-confirm", t(locale, Msg::PasteConfirm), crate::paste_confirm::enabled, crate::paste_confirm::set_enabled, p, cx))
+            .child(self.bool_row(crate::inband_ui::SETTING_KEY, "inband-transfers", "In-band file transfers (ZMODEM, XMODEM, YMODEM, trzsz)", crate::inband_ui::enabled, crate::inband_ui::set_enabled, p, cx))
             .child(self.setting_row_stacked(
                 "ui.right_click",
                 form_row_stacked(
@@ -6160,23 +6154,30 @@ fn section_msg(s: SettingsSection) -> crate::i18n::Msg {
     }
 }
 
-/// A check box that flips a setting: `set` writes the new value, queued under `key`.
+/// A check box that flips a setting: `read` gives the value and `set` writes the new one, queued
+/// under `key`. The box shows the value as of this render; a click flips the value as it is at
+/// the click, so a click before the next render never writes a stale value.
+#[allow(clippy::too_many_arguments)]
 fn bool_box(
     key: &'static str,
     id: &'static str,
     label: impl Into<SharedString>,
-    on: bool,
+    read: fn(&AppSettings) -> bool,
     set: impl Fn(&mut AppSettings, bool) + Send + Sync + Copy + 'static,
+    s: &AppSettings,
     p: &Palette,
     cx: &mut Context<SettingsDialog>,
 ) -> Stateful<Div> {
     checkbox(
         id,
         label,
-        on,
+        read(s),
         true,
         p,
-        cx.listener(move |this, _e, _w, cx| this.queue(key, move |s| set(s, !on), cx)),
+        cx.listener(move |this, _e, _w, cx| {
+            let v = !read(&this.s);
+            this.queue(key, move |s| set(s, v), cx)
+        }),
     )
 }
 

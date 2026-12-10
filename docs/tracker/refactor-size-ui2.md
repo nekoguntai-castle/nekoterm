@@ -6,6 +6,7 @@
 - Started: 2026-12-10
 - Replaces: new
 - Follows: none
+- PR: (added when opened)
 
 Identical rendering and behaviour, fewer lines. Net lines removed so far:
 
@@ -19,9 +20,10 @@ What this PR changes:
 
 - `settings_ui.rs`: `bool_row` / `flag_row` (check box rows), `choice_segs` / `extra_choice_segs`
   (segmented choices) replace the closures each row spelled out. The key queued and the value
-  written are the same as before. Flag check boxes read the current value when clicked, as the
-  Window and Shell rows did before; the host discovery rows used the value from the last render
-  and now read it at the click too.
+  written are the same as before. Every converted check box flips the value as it is at the
+  click (most rows already did); the host discovery rows and the plain field rows (confirm on
+  close, history, connection sharing, update checks, reopen tabs, cursor blink, copy on select)
+  used the value from the last render before.
 - `i18n.rs`: one `messages!` table generates `Msg`, `Msg::ALL`, `en()` and `ja()`.
 - `ui::modal`: `dialog_root` and `dialog_footer` next to `modal_frame`; used where the code was
   an exact match.
