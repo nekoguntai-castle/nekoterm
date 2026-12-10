@@ -4,6 +4,7 @@
 use crate::app::{AppRequest, describe_store_error};
 use crate::binding_trust::DetailLine;
 use crate::ui::display::display_text;
+use crate::ui::flex::LayoutExt;
 use crate::ui::in_flight::InFlight;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
@@ -11,7 +12,7 @@ use crate::ui::panes::{Axis, Layout, PaneId};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toast::ToastLevel;
-use crate::ui::widgets::{ButtonKind, button, message_slot};
+use crate::ui::widgets::{Btn, ButtonKind, button, message_slot};
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
     IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, Styled, Subscription, Window,
@@ -650,8 +651,7 @@ impl Render for SaveLayoutDialog {
         }
 
         let body = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(8.0))
             .child(div().text_color(hsla(p.text)).child("Layout name"))
             .child(self.field.clone())
@@ -681,15 +681,10 @@ impl Render for SaveLayoutDialog {
             .flex()
             .gap(px(8.0))
             .child(
-                button(
-                    "save-layout-cancel",
-                    "Cancel",
-                    ButtonKind::Secondary,
-                    !busy,
-                    &p,
-                    cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::CloseDialog)),
-                )
-                .track_focus(&self.cancel_focus),
+                Btn::secondary("save-layout-cancel", "Cancel", &p)
+                    .enabled(!busy)
+                    .on(cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::CloseDialog)))
+                    .track_focus(&self.cancel_focus),
             )
             .child(
                 button(
@@ -882,16 +877,14 @@ impl Render for LayoutParamsDialog {
             .flex_1()
             .min_h_0()
             .max_h(px(340.0))
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(8.0));
 
         for (i, (param, field)) in self.params.iter().zip(&self.fields).enumerate() {
             let mut row = div()
                 .relative()
                 .flex_none()
-                .flex()
-                .flex_col()
+                .vbox()
                 .gap(px(4.0))
                 .child(
                     div()
@@ -922,8 +915,7 @@ impl Render for LayoutParamsDialog {
         }
 
         let mut body = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .flex_1()
             .min_h_0()
             .gap(px(8.0))
@@ -956,26 +948,15 @@ impl Render for LayoutParamsDialog {
             .flex()
             .gap(px(8.0))
             .child(
-                button(
-                    "layout-params-cancel",
-                    "Cancel",
-                    ButtonKind::Secondary,
-                    true,
-                    &p,
-                    cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::CloseDialog)),
-                )
-                .track_focus(&self.cancel_focus),
+                Btn::secondary("layout-params-cancel", "Cancel", &p)
+                    .on(cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::CloseDialog)))
+                    .track_focus(&self.cancel_focus),
             )
             .child(
-                button(
-                    "layout-params-open",
-                    "Open layout",
-                    ButtonKind::Primary,
-                    enabled,
-                    &p,
-                    cx.listener(|this, _e, window, cx| this.submit(window, cx)),
-                )
-                .track_focus(&self.open_focus),
+                Btn::primary("layout-params-open", "Open layout", &p)
+                    .enabled(enabled)
+                    .on(cx.listener(|this, _e, window, cx| this.submit(window, cx)))
+                    .track_focus(&self.open_focus),
             )
             .into_any_element();
 

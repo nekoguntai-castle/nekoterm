@@ -5,12 +5,13 @@
 
 use crate::app::{AppRequest, with_store};
 use crate::ui::display::display_text;
+use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toast::ToastLevel;
-use crate::ui::widgets::{ButtonKind, button, checkbox, form_row, message, section_title};
+use crate::ui::widgets::{Btn, checkbox, form_row, message, section_title};
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
     IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, Styled, Subscription, Window,
@@ -316,8 +317,7 @@ impl Render for TriggersDialog {
         }
 
         let mut list = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(6.0))
             .pr(px(crate::ui::list::SCROLLBAR_GUTTER));
         if self.rules.is_empty() {
@@ -381,9 +381,7 @@ impl Render for TriggersDialog {
             list = list.child(
                 div()
                     .id(("trigger-row", i))
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .hbox_center()
                     .gap(px(8.0))
                     .px(px(8.0))
                     .py(px(6.0))
@@ -402,8 +400,7 @@ impl Render for TriggersDialog {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .flex()
-                            .flex_col()
+                            .vbox()
                             .child(div().truncate().child(display_text(&r.name, 48)))
                             .child(
                                 div()
@@ -415,37 +412,36 @@ impl Render for TriggersDialog {
                     )
                     .children(fg_swatch)
                     .children(bg_swatch)
-                    .child(button(
-                        gpui::ElementId::Name(format!("trigger-edit-{i}").into()),
-                        crate::i18n::t(locale, crate::i18n::Msg::BtnEdit),
-                        ButtonKind::Secondary,
-                        !self.saving,
-                        &p,
-                        cx.listener(move |this, _e, window, cx| {
+                    .child(
+                        Btn::secondary(
+                            gpui::ElementId::Name(format!("trigger-edit-{i}").into()),
+                            crate::i18n::t(locale, crate::i18n::Msg::BtnEdit),
+                            &p,
+                        )
+                        .enabled(!self.saving)
+                        .on(cx.listener(move |this, _e, window, cx| {
                             this.start_edit(&id_edit, window, cx)
-                        }),
-                    ))
-                    .child(button(
-                        gpui::ElementId::Name(format!("trigger-del-{i}").into()),
-                        crate::i18n::t(locale, crate::i18n::Msg::BtnDelete),
-                        ButtonKind::Danger,
-                        !self.saving,
-                        &p,
-                        cx.listener(move |this, _e, _w, cx| this.delete_rule(&id_del, cx)),
-                    )),
+                        })),
+                    )
+                    .child(
+                        Btn::danger(
+                            gpui::ElementId::Name(format!("trigger-del-{i}").into()),
+                            crate::i18n::t(locale, crate::i18n::Msg::BtnDelete),
+                            &p,
+                        )
+                        .enabled(!self.saving)
+                        .on(cx.listener(move |this, _e, _w, cx| this.delete_rule(&id_del, cx))),
+                    ),
             );
         }
 
         let mut content = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(10.0))
             .pr(px(crate::ui::list::SCROLLBAR_GUTTER))
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .hbox_center()
                     .justify_between()
                     .child(
                         div()
@@ -453,14 +449,11 @@ impl Render for TriggersDialog {
                             .text_color(hsla(p.text_dim))
                             .child(format!("{} / {MAX_RULES} rules", self.rules.len())),
                     )
-                    .child(button(
-                        "trigger-add",
-                        "Add rule",
-                        ButtonKind::Primary,
-                        !self.saving && self.rules.len() < MAX_RULES,
-                        &p,
-                        cx.listener(|this, _e, window, cx| this.start_add(window, cx)),
-                    )),
+                    .child(
+                        Btn::primary("trigger-add", "Add rule", &p)
+                            .enabled(!self.saving && self.rules.len() < MAX_RULES)
+                            .on(cx.listener(|this, _e, window, cx| this.start_add(window, cx))),
+                    ),
             )
             .child(list);
 
@@ -480,8 +473,7 @@ impl Render for TriggersDialog {
                 .and_then(triggers::parse_color);
 
             let mut form = div()
-                .flex()
-                .flex_col()
+                .vbox()
                 .gap(px(6.0))
                 .p(px(10.0))
                 .rounded(px(6.0))
@@ -506,8 +498,7 @@ impl Render for TriggersDialog {
             form = form
                 .child(
                     div()
-                        .flex()
-                        .flex_row()
+                        .hbox()
                         .flex_wrap()
                         .gap(px(12.0))
                         .child(checkbox(
@@ -580,8 +571,7 @@ impl Render for TriggersDialog {
                     "Highlight fg",
                     None,
                     div()
-                        .flex()
-                        .items_center()
+                        .flex_items_center()
                         .gap(px(6.0))
                         .child(div().flex_1().child(self.fg_field.clone()))
                         .children(fg_preview.map(|c| {
@@ -598,8 +588,7 @@ impl Render for TriggersDialog {
                     "Highlight bg",
                     None,
                     div()
-                        .flex()
-                        .items_center()
+                        .flex_items_center()
                         .gap(px(6.0))
                         .child(div().flex_1().child(self.bg_field.clone()))
                         .children(bg_preview.map(|c| {
@@ -620,22 +609,23 @@ impl Render for TriggersDialog {
                     .debug_selector(|| "trig-actions".to_string())
                     .flex()
                     .gap(px(8.0))
-                    .child(button(
-                        "trig-save",
-                        crate::i18n::t(locale, crate::i18n::Msg::BtnSave),
-                        ButtonKind::Primary,
-                        !self.saving,
-                        &p,
-                        cx.listener(|this, _e, _w, cx| this.save_editor(cx)),
-                    ))
-                    .child(button(
-                        "trig-cancel",
-                        crate::i18n::t(locale, crate::i18n::Msg::BtnCancel),
-                        ButtonKind::Secondary,
-                        true,
-                        &p,
-                        cx.listener(|this, _e, _w, cx| this.cancel_editor(cx)),
-                    )),
+                    .child(
+                        Btn::primary(
+                            "trig-save",
+                            crate::i18n::t(locale, crate::i18n::Msg::BtnSave),
+                            &p,
+                        )
+                        .enabled(!self.saving)
+                        .on(cx.listener(|this, _e, _w, cx| this.save_editor(cx))),
+                    )
+                    .child(
+                        Btn::secondary(
+                            "trig-cancel",
+                            crate::i18n::t(locale, crate::i18n::Msg::BtnCancel),
+                            &p,
+                        )
+                        .on(cx.listener(|this, _e, _w, cx| this.cancel_editor(cx))),
+                    ),
             );
             content = content.child(form);
         } else if let Some(err) = &self.form_error {
@@ -648,14 +638,14 @@ impl Render for TriggersDialog {
             .w_full()
             .child(content);
 
-        let footer = div().flex().gap(px(8.0)).child(button(
-            "triggers-close",
-            crate::i18n::t(locale, crate::i18n::Msg::BtnClose),
-            ButtonKind::Primary,
-            true,
-            &p,
-            cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::CloseDialog)),
-        ));
+        let footer = div().flex().gap(px(8.0)).child(
+            Btn::primary(
+                "triggers-close",
+                crate::i18n::t(locale, crate::i18n::Msg::BtnClose),
+                &p,
+            )
+            .on(cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::CloseDialog))),
+        );
 
         div()
             .id("triggers-dialog")

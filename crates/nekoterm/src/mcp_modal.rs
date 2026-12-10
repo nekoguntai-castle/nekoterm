@@ -22,11 +22,12 @@ use crate::app::{AppRequest, ConfirmSpec, DialogKind, bg, with_store};
 use crate::binding_trust::DetailLine;
 use crate::settings_ui::split_shell_args;
 use crate::ui::display::display_text;
+use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
-use crate::ui::widgets::{ButtonKind, button, message};
+use crate::ui::widgets::{Btn, ButtonKind, button, message};
 
 pub const MCP_SERVERS_KEY: &str = "ui.mcp_servers";
 
@@ -549,7 +550,7 @@ impl Render for McpServersDialog {
         self.command.update(cx, |f, _| f.set_palette(p));
         self.args.update(cx, |f, _| f.set_palette(p));
 
-        let mut list = div().flex().flex_col().gap(px(6.0));
+        let mut list = div().vbox().gap(px(6.0));
         if self.servers.is_empty() {
             list = list.child(message(
                 "No MCP servers configured. Added servers remain disabled until confirmed.",
@@ -571,8 +572,7 @@ impl Render for McpServersDialog {
                     (true, true) => "Enabled",
                 };
                 let mut card = div()
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .gap(px(4.0))
                     .p(px(8.0))
                     .rounded(px(4.0))
@@ -581,9 +581,7 @@ impl Render for McpServersDialog {
                     .bg(hsla(p.input_bg))
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
+                            .hbox_center()
                             .justify_between()
                             .gap(px(8.0))
                             .child(
@@ -615,8 +613,7 @@ impl Render for McpServersDialog {
                     )
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
+                            .hbox()
                             .gap(px(6.0))
                             .child(button(
                                 gpui::ElementId::Name(format!("mcp-toggle-{}", s.id).into()),
@@ -641,33 +638,35 @@ impl Render for McpServersDialog {
                             .child({
                                 let can_test =
                                     !self.saving && s.may_spawn() && !self.testing.contains(&s.id);
-                                button(
+                                Btn::secondary(
                                     gpui::ElementId::Name(format!("mcp-test-{}", s.id).into()),
                                     if self.testing.contains(&s.id) {
                                         "Testing..."
                                     } else {
                                         "Test tools"
                                     },
-                                    ButtonKind::Secondary,
-                                    can_test,
                                     &p,
-                                    cx.listener(move |this, _e, _w, cx| {
+                                )
+                                .enabled(can_test)
+                                .on(cx.listener(
+                                    move |this, _e, _w, cx| {
                                         if can_test {
                                             this.test_server(id_test.clone(), cx);
                                         }
-                                    }),
-                                )
+                                    },
+                                ))
                             })
-                            .child(button(
-                                gpui::ElementId::Name(format!("mcp-del-{}", s.id).into()),
-                                "Remove",
-                                ButtonKind::Danger,
-                                !self.saving,
-                                &p,
-                                cx.listener(move |this, _e, _w, cx| {
-                                    this.remove_server(&id_del, cx)
-                                }),
-                            )),
+                            .child(
+                                Btn::danger(
+                                    gpui::ElementId::Name(format!("mcp-del-{}", s.id).into()),
+                                    "Remove",
+                                    &p,
+                                )
+                                .enabled(!self.saving)
+                                .on(cx.listener(
+                                    move |this, _e, _w, cx| this.remove_server(&id_del, cx),
+                                )),
+                            ),
                     );
                 if let Some((ok, status)) = self.test_status.get(&s.id) {
                     card = card.child(
@@ -686,8 +685,7 @@ impl Render for McpServersDialog {
             .flex_1()
             .min_h_0()
             .w_full()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(8.0))
             .child(list)
             .child(
@@ -695,8 +693,7 @@ impl Render for McpServersDialog {
                     .pt(px(6.0))
                     .border_t_1()
                     .border_color(hsla(p.border))
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .gap(px(6.0))
                     .child(
                         div()
@@ -707,14 +704,13 @@ impl Render for McpServersDialog {
                     .child(self.name.clone())
                     .child(self.command.clone())
                     .child(self.args.clone())
-                    .child(div().flex().justify_end().child(button(
-                        "mcp-add",
-                        "Add server",
-                        ButtonKind::Secondary,
-                        !self.saving,
-                        &p,
-                        cx.listener(|this, _e, _w, cx| this.add_server(cx)),
-                    ))),
+                    .child(
+                        div().flex().justify_end().child(
+                            Btn::secondary("mcp-add", "Add server", &p)
+                                .enabled(!self.saving)
+                                .on(cx.listener(|this, _e, _w, cx| this.add_server(cx))),
+                        ),
+                    ),
             );
         if let Some(err) = &self.error {
             body = body.child(
@@ -729,14 +725,10 @@ impl Render for McpServersDialog {
             .debug_selector(|| "mcp-modal-footer".to_string())
             .flex()
             .gap(px(8.0))
-            .child(button(
-                "mcp-close",
-                "Close",
-                ButtonKind::Primary,
-                true,
-                &p,
-                cx.listener(|_t, _e, _w, cx| cx.emit(AppRequest::CloseDialog)),
-            ))
+            .child(
+                Btn::primary("mcp-close", "Close", &p)
+                    .on(cx.listener(|_t, _e, _w, cx| cx.emit(AppRequest::CloseDialog))),
+            )
             .into_any_element();
 
         div()

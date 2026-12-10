@@ -5,10 +5,11 @@
 
 use crate::app::{AppRequest, with_store};
 use crate::report::{self, Facts, Sections};
+use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
-use crate::ui::widgets::{ButtonKind, button, checkbox, message};
+use crate::ui::widgets::{Btn, checkbox, message};
 use gpui::{
     ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
     KeyDownEvent, ParentElement, Render, ScrollHandle, Styled, Window, div, px,
@@ -222,8 +223,7 @@ impl Render for ReportDialog {
         let mut text = scroll_container("report-text", &self.scroll, &p)
             .flex_1()
             .min_h_0()
-            .flex()
-            .flex_col()
+            .vbox()
             .text_size(px(12.0))
             .text_color(hsla(p.text));
         match self.model.shown() {
@@ -269,8 +269,7 @@ impl Render for ReportDialog {
                 cx.listener(|this, _e, _w, cx| this.toggle(|s| &mut s.log, cx)),
             ));
         let mut body = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .flex_1()
             .min_h_0()
             .gap(px(8.0))
@@ -292,8 +291,7 @@ impl Render for ReportDialog {
         let body = body
             .child(
                 div()
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .flex_1()
                     .min_h_0()
                     .max_h(px(340.0))
@@ -313,26 +311,23 @@ impl Render for ReportDialog {
         let footer = div()
             .flex()
             .gap(px(8.0))
-            .child(button(
-                "report-close",
-                "Close",
-                ButtonKind::Secondary,
-                true,
-                &p,
-                cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::CloseDialog)),
-            ))
-            .child(button(
-                "report-copy",
-                if self.copied {
-                    "Copied"
-                } else {
-                    "Copy to clipboard"
-                },
-                ButtonKind::Primary,
-                ready,
-                &p,
-                cx.listener(|this, _e, _w, cx| this.copy(cx)),
-            ))
+            .child(
+                Btn::secondary("report-close", "Close", &p)
+                    .on(cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::CloseDialog))),
+            )
+            .child(
+                Btn::primary(
+                    "report-copy",
+                    if self.copied {
+                        "Copied"
+                    } else {
+                        "Copy to clipboard"
+                    },
+                    &p,
+                )
+                .enabled(ready)
+                .on(cx.listener(|this, _e, _w, cx| this.copy(cx))),
+            )
             .into_any_element();
         div()
             .id("report-dialog")

@@ -3,10 +3,11 @@
 //! `shell_state.rs` and `nekoterm_core::shell_integration`; nothing here touches a shell.
 
 use crate::app::AppRequest;
+use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
-use crate::ui::widgets::{ButtonKind, button, segment, segmented};
+use crate::ui::widgets::{Btn, segment, segmented};
 use gpui::{
     ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
     KeyDownEvent, ParentElement, Render, ScrollHandle, Styled, Window, div, px,
@@ -183,8 +184,7 @@ impl Render for ShellSetupDialog {
             .flex_1()
             .min_h_0()
             .max_h(px(320.0))
-            .flex()
-            .flex_col()
+            .vbox()
             .p(px(8.0))
             .border_1()
             .border_color(hsla(p.border))
@@ -201,8 +201,7 @@ impl Render for ShellSetupDialog {
             );
         }
         let body = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .flex_1()
             .min_h_0()
             .gap(px(8.0))
@@ -230,22 +229,18 @@ impl Render for ShellSetupDialog {
         let footer = div()
             .flex()
             .gap(px(8.0))
-            .child(button(
-                "shell-setup-close",
-                "Close",
-                ButtonKind::Secondary,
-                true,
-                &p,
-                cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::CloseDialog)),
-            ))
-            .child(button(
-                "shell-setup-copy",
-                if self.copied { "Copied" } else { "Copy" },
-                ButtonKind::Primary,
-                true,
-                &p,
-                cx.listener(|this, _e, _w, cx| this.copy(cx)),
-            ))
+            .child(
+                Btn::secondary("shell-setup-close", "Close", &p)
+                    .on(cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::CloseDialog))),
+            )
+            .child(
+                Btn::primary(
+                    "shell-setup-copy",
+                    if self.copied { "Copied" } else { "Copy" },
+                    &p,
+                )
+                .on(cx.listener(|this, _e, _w, cx| this.copy(cx))),
+            )
             .into_any_element();
         div()
             .id("shell-setup-dialog")

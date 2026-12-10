@@ -7,11 +7,12 @@
 use crate::actions::Action;
 use crate::app::{AppRequest, KeymapGlobal, with_store};
 use crate::ui::display::display_text;
+use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::tooltip::with_tooltip;
-use crate::ui::widgets::{ButtonKind, button, focus_ring_edge};
+use crate::ui::widgets::{Btn, focus_ring_edge};
 use gpui::{
     AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
     IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, StatefulInteractiveElement,
@@ -492,9 +493,7 @@ impl Render for QuickDrawer {
         let query = self.search.read(cx).text().trim().to_string();
 
         let header = div()
-            .flex()
-            .flex_row()
-            .items_center()
+            .hbox_center()
             .justify_between()
             .gap(px(4.0))
             .px(px(8.0))
@@ -508,29 +507,22 @@ impl Render for QuickDrawer {
             )
             .child(
                 div()
-                    .flex()
-                    .flex_row()
+                    .hbox()
                     .gap(px(4.0))
-                    .child(button(
-                        "quick-drawer-new",
-                        "+ New",
-                        ButtonKind::Secondary,
-                        true,
-                        &p,
-                        cx.listener(|_this, _e, _w, cx| {
-                            cx.emit(AppRequest::OpenQuickCommands { create: true });
-                        }),
-                    ))
-                    .child(button(
-                        "quick-drawer-manage",
-                        "Manage...",
-                        ButtonKind::Ghost,
-                        true,
-                        &p,
-                        cx.listener(|_this, _e, _w, cx| {
-                            cx.emit(AppRequest::OpenQuickCommands { create: false });
-                        }),
-                    )),
+                    .child(
+                        Btn::secondary("quick-drawer-new", "+ New", &p).on(cx.listener(
+                            |_this, _e, _w, cx| {
+                                cx.emit(AppRequest::OpenQuickCommands { create: true });
+                            },
+                        )),
+                    )
+                    .child(
+                        Btn::ghost("quick-drawer-manage", "Manage...", &p).on(cx.listener(
+                            |_this, _e, _w, cx| {
+                                cx.emit(AppRequest::OpenQuickCommands { create: false });
+                            },
+                        )),
+                    ),
             );
 
         let search_box = div().px(px(8.0)).pb(px(6.0)).child(self.search.clone());
@@ -538,8 +530,7 @@ impl Render for QuickDrawer {
         let mut list = scroll_container("quick-drawer-list", &self.scroll, &p)
             .flex_1()
             .min_h(px(0.0))
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(2.0))
             .px(px(6.0))
             .pb(px(8.0));
@@ -577,9 +568,7 @@ impl Render for QuickDrawer {
                     list = list.child(
                         div()
                             .id(gpui::ElementId::Name(format!("qd-sec-{key}").into()))
-                            .flex()
-                            .flex_row()
-                            .items_center()
+                            .hbox_center()
                             .gap(px(5.0))
                             .px(px(6.0))
                             .py(px(4.0))
@@ -611,7 +600,7 @@ impl Render for QuickDrawer {
                     let tip = hover_preview(&cmd, shortcut.as_deref());
                     let hover = p.hover;
 
-                    let mut top = div().flex().flex_row().items_center().gap(px(4.0)).child(
+                    let mut top = div().hbox_center().gap(px(4.0)).child(
                         div()
                             .flex_1()
                             .min_w(px(0.0))
@@ -656,8 +645,7 @@ impl Render for QuickDrawer {
 
                     let row_el = div()
                         .id(gpui::ElementId::Name(format!("qd-item-{}", cmd.id).into()))
-                        .flex()
-                        .flex_col()
+                        .vbox()
                         .px(px(8.0))
                         .py(px(4.0))
                         .rounded(px(3.0))
@@ -699,8 +687,7 @@ impl Render for QuickDrawer {
             .id("quick-drawer")
             .track_focus(&self.focus)
             .size_full()
-            .flex()
-            .flex_col()
+            .vbox()
             .overflow_hidden()
             .on_key_down(cx.listener(Self::on_key_down))
             .child(header)

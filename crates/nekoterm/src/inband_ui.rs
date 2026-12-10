@@ -7,9 +7,10 @@
 use crate::session::InbandMsg;
 use crate::terminal::Shared;
 use crate::ui::display::display_text;
+use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{Palette, hsla};
 use crate::ui::text_field::{FieldEvent, TextField};
-use crate::ui::widgets::{ButtonKind, button};
+use crate::ui::widgets::Btn;
 use crate::view::TerminalView;
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, InteractiveElement, IntoElement, MouseButton,
@@ -2361,19 +2362,16 @@ impl TerminalView {
                 let headline = offer_headline(offer.direction, offer.protocol);
                 let is_recv = offer.direction == Direction::Download;
                 let proto_badge = badge_pill(offer.protocol.to_string(), p.accent, p.accent_text);
-                let mut col = div().flex().flex_col().gap(px(6.0)).child(
+                let mut col = div().vbox().gap(px(6.0)).child(
                     div()
-                        .flex()
-                        .flex_row()
+                        .hbox()
                         .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap(px(8.0))
                         .child(
                             div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
+                                .hbox_center()
                                 .gap(px(8.0))
                                 .min_w_0()
                                 .child(proto_badge)
@@ -2420,24 +2418,19 @@ impl TerminalView {
                         .unwrap_or_else(|| "No folder selected".to_string());
                     col = col.child(
                         div()
-                            .flex()
-                            .flex_row()
+                            .hbox()
                             .flex_wrap()
                             .items_center()
                             .gap(px(8.0))
                             .text_size(px(12.0))
                             .text_color(hsla(p.text_dim))
                             .child(format!("Save to: {folder}"))
-                            .child(button(
-                                "inband-choose-folder",
-                                "Choose folder\u{2026}",
-                                ButtonKind::Secondary,
-                                true,
-                                &p,
-                                cx.listener(|this, _e, window, cx| {
-                                    this.choose_inband_folder(window, cx)
-                                }),
-                            )),
+                            .child(
+                                Btn::secondary("inband-choose-folder", "Choose folder\u{2026}", &p)
+                                    .on(cx.listener(|this, _e, window, cx| {
+                                        this.choose_inband_folder(window, cx)
+                                    })),
+                            ),
                     );
                 }
                 if let Some(err) = &offer.error {
@@ -2465,12 +2458,7 @@ impl TerminalView {
                 } else {
                     MANUAL_SEND_PROTOCOLS
                 };
-                let mut proto_row = div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(4.0));
+                let mut proto_row = div().hbox().flex_wrap().items_center().gap(px(4.0));
                 for (i, &proto) in protos.iter().enumerate() {
                     let selected = proto == manual.protocol;
                     proto_row = proto_row.child(
@@ -2494,13 +2482,11 @@ impl TerminalView {
                     );
                 }
                 let mut col = div()
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .gap(px(6.0))
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
+                            .hbox()
                             .flex_wrap()
                             .items_center()
                             .justify_between()
@@ -2528,24 +2514,19 @@ impl TerminalView {
                         .unwrap_or_else(|| "No folder selected".to_string());
                     col = col.child(
                         div()
-                            .flex()
-                            .flex_row()
+                            .hbox()
                             .flex_wrap()
                             .items_center()
                             .gap(px(8.0))
                             .text_size(px(12.0))
                             .text_color(hsla(p.text_dim))
                             .child(format!("Save to: {folder}"))
-                            .child(button(
-                                "inband-choose-folder",
-                                "Choose folder\u{2026}",
-                                ButtonKind::Secondary,
-                                true,
-                                &p,
-                                cx.listener(|this, _e, window, cx| {
-                                    this.choose_inband_folder(window, cx)
-                                }),
-                            )),
+                            .child(
+                                Btn::secondary("inband-choose-folder", "Choose folder\u{2026}", &p)
+                                    .on(cx.listener(|this, _e, window, cx| {
+                                        this.choose_inband_folder(window, cx)
+                                    })),
+                            ),
                     );
                 }
                 if let Some(err) = &manual.error {
@@ -2589,9 +2570,7 @@ impl TerminalView {
                     DoneTone::Error => p.danger,
                 };
                 let row = div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .hbox_center()
                     .justify_between()
                     .gap(px(8.0))
                     .child(
@@ -2601,18 +2580,12 @@ impl TerminalView {
                             .child(done.message.clone()),
                     )
                     .child(
-                        button(
-                            "inband-done-close",
-                            "Dismiss",
-                            ButtonKind::Ghost,
-                            true,
-                            &p,
-                            cx.listener(|this, _e, window, cx| {
+                        Btn::ghost("inband-done-close", "Dismiss", &p)
+                            .on(cx.listener(|this, _e, window, cx| {
                                 this.dismiss_inband_done(cx);
                                 this.focus_terminal_pane(window, cx);
-                            }),
-                        )
-                        .debug_selector(|| "inband-done-close".to_string()),
+                            }))
+                            .debug_selector(|| "inband-done-close".to_string()),
                     );
                 banner_frame(border, &p, row)
             }
@@ -2654,22 +2627,18 @@ impl TerminalView {
         let (prog_text, pct) = format_progress(t.file_bytes, t.file_total, t.rate_bps);
         let fill_pct = pct.unwrap_or(0.35);
         let mut col = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(6.0))
             .child(
                 div()
-                    .flex()
-                    .flex_row()
+                    .hbox()
                     .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
+                            .hbox_center()
                             .gap(px(8.0))
                             .min_w_0()
                             .child(badge_pill(t.protocol.to_string(), p.accent, p.accent_text))
@@ -2681,21 +2650,20 @@ impl TerminalView {
                             ),
                     )
                     .child(
-                        button(
+                        Btn::danger(
                             "inband-cancel",
                             if t.cancelling {
                                 "Cancelling\u{2026}"
                             } else {
                                 "Cancel"
                             },
-                            ButtonKind::Danger,
-                            !t.cancelling,
                             p,
-                            cx.listener(|this, _e, window, cx| {
-                                this.cancel_inband(cx);
-                                this.focus_terminal_pane(window, cx);
-                            }),
                         )
+                        .enabled(!t.cancelling)
+                        .on(cx.listener(|this, _e, window, cx| {
+                            this.cancel_inband(cx);
+                            this.focus_terminal_pane(window, cx);
+                        }))
                         .debug_selector(|| "inband-cancel".to_string()),
                     ),
             )
@@ -2716,8 +2684,7 @@ impl TerminalView {
             )
             .child(
                 div()
-                    .flex()
-                    .flex_row()
+                    .hbox()
                     .flex_wrap()
                     .justify_between()
                     .gap(px(8.0))
@@ -2739,8 +2706,7 @@ impl TerminalView {
                     .border_1()
                     .border_color(hsla(p.warn))
                     .bg(hsla(p.input_bg))
-                    .flex()
-                    .flex_row()
+                    .hbox()
                     .flex_wrap()
                     .items_center()
                     .justify_between()
@@ -2756,50 +2722,31 @@ impl TerminalView {
                     )
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
+                            .hbox()
                             .gap(px(6.0))
                             .child(
-                                button(
-                                    "inband-ask-rename",
-                                    "Keep both",
-                                    ButtonKind::Primary,
-                                    true,
-                                    p,
-                                    cx.listener(|this, _e, window, cx| {
+                                Btn::primary("inband-ask-rename", "Keep both", p)
+                                    .on(cx.listener(|this, _e, window, cx| {
                                         this.answer_inband_ask(AskAnswer::Rename, cx);
                                         this.focus_terminal_pane(window, cx);
-                                    }),
-                                )
-                                .debug_selector(|| "inband-ask-rename".to_string()),
+                                    }))
+                                    .debug_selector(|| "inband-ask-rename".to_string()),
                             )
                             .child(
-                                button(
-                                    "inband-ask-overwrite",
-                                    "Overwrite",
-                                    ButtonKind::Danger,
-                                    true,
-                                    p,
-                                    cx.listener(|this, _e, window, cx| {
+                                Btn::danger("inband-ask-overwrite", "Overwrite", p)
+                                    .on(cx.listener(|this, _e, window, cx| {
                                         this.answer_inband_ask(AskAnswer::Overwrite, cx);
                                         this.focus_terminal_pane(window, cx);
-                                    }),
-                                )
-                                .debug_selector(|| "inband-ask-overwrite".to_string()),
+                                    }))
+                                    .debug_selector(|| "inband-ask-overwrite".to_string()),
                             )
                             .child(
-                                button(
-                                    "inband-ask-skip",
-                                    "Skip",
-                                    ButtonKind::Secondary,
-                                    true,
-                                    p,
-                                    cx.listener(|this, _e, window, cx| {
+                                Btn::secondary("inband-ask-skip", "Skip", p)
+                                    .on(cx.listener(|this, _e, window, cx| {
                                         this.answer_inband_ask(AskAnswer::Skip, cx);
                                         this.focus_terminal_pane(window, cx);
-                                    }),
-                                )
-                                .debug_selector(|| "inband-ask-skip".to_string()),
+                                    }))
+                                    .debug_selector(|| "inband-ask-skip".to_string()),
                             ),
                     ),
             );
@@ -2846,50 +2793,33 @@ fn offer_actions_row(
     pal: &Palette,
     cx: &mut Context<TerminalView>,
 ) -> gpui::Div {
-    let mut row = div().flex().flex_row().items_center().gap(px(6.0));
+    let mut row = div().hbox_center().gap(px(6.0));
     if is_recv {
         row = row.child(
-            button(
-                "inband-receive",
-                "Receive",
-                ButtonKind::Primary,
-                has_dir,
-                pal,
-                cx.listener(|this, _e, window, cx| {
+            Btn::primary("inband-receive", "Receive", pal)
+                .enabled(has_dir)
+                .on(cx.listener(|this, _e, window, cx| {
                     this.accept_inband_receive(cx);
                     this.focus_terminal_pane(window, cx);
-                }),
-            )
-            .debug_selector(|| "inband-receive".to_string()),
+                }))
+                .debug_selector(|| "inband-receive".to_string()),
         );
     } else {
         row = row.child(
-            button(
-                "inband-choose-files",
-                "Choose files\u{2026}",
-                ButtonKind::Primary,
-                true,
-                pal,
-                cx.listener(move |this, _e, window, cx| {
+            Btn::primary("inband-choose-files", "Choose files\u{2026}", pal)
+                .on(cx.listener(move |this, _e, window, cx| {
                     this.choose_inband_files(multiple, window, cx)
-                }),
-            )
-            .debug_selector(|| "inband-choose-files".to_string()),
+                }))
+                .debug_selector(|| "inband-choose-files".to_string()),
         );
     }
     row.child(
-        button(
-            "inband-decline",
-            "Decline",
-            ButtonKind::Secondary,
-            true,
-            pal,
-            cx.listener(|this, _e, window, cx| {
+        Btn::secondary("inband-decline", "Decline", pal)
+            .on(cx.listener(|this, _e, window, cx| {
                 this.decline_inband(cx);
                 this.focus_terminal_pane(window, cx);
-            }),
-        )
-        .debug_selector(|| "inband-decline".to_string()),
+            }))
+            .debug_selector(|| "inband-decline".to_string()),
     )
 }
 
@@ -2900,37 +2830,27 @@ fn manual_actions_row(
     pal: &Palette,
     cx: &mut Context<TerminalView>,
 ) -> gpui::Div {
-    let mut row = div().flex().flex_row().items_center().gap(px(6.0));
+    let mut row = div().hbox_center().gap(px(6.0));
     if is_recv {
-        row = row.child(button(
-            "inband-manual-receive",
-            "Start receive",
-            ButtonKind::Primary,
-            has_dir,
-            pal,
-            cx.listener(|this, _e, window, cx| {
-                this.start_manual_inband_receive(cx);
-                this.focus_terminal_pane(window, cx);
-            }),
-        ));
+        row = row.child(
+            Btn::primary("inband-manual-receive", "Start receive", pal)
+                .enabled(has_dir)
+                .on(cx.listener(|this, _e, window, cx| {
+                    this.start_manual_inband_receive(cx);
+                    this.focus_terminal_pane(window, cx);
+                })),
+        );
     } else {
-        row = row.child(button(
-            "inband-choose-files",
-            "Choose files\u{2026}",
-            ButtonKind::Primary,
-            true,
-            pal,
-            cx.listener(move |this, _e, window, cx| this.choose_inband_files(multiple, window, cx)),
-        ));
+        row = row.child(
+            Btn::primary("inband-choose-files", "Choose files\u{2026}", pal).on(cx.listener(
+                move |this, _e, window, cx| this.choose_inband_files(multiple, window, cx),
+            )),
+        );
     }
-    row.child(button(
-        "inband-manual-cancel",
-        "Cancel",
-        ButtonKind::Secondary,
-        true,
-        pal,
-        cx.listener(|this, _e, window, cx| this.close_inband_picker(window, cx)),
-    ))
+    row.child(
+        Btn::secondary("inband-manual-cancel", "Cancel", pal)
+            .on(cx.listener(|this, _e, window, cx| this.close_inband_picker(window, cx))),
+    )
 }
 
 fn render_path_entry_row(
@@ -2939,9 +2859,7 @@ fn render_path_entry_row(
     cx: &mut Context<TerminalView>,
 ) -> gpui::Div {
     div()
-        .flex()
-        .flex_row()
-        .items_center()
+        .hbox_center()
         .gap(px(6.0))
         .capture_key_down(|ev: &gpui::KeyDownEvent, _w, cx| {
             let m = &ev.keystroke.modifiers;
@@ -2950,27 +2868,20 @@ fn render_path_entry_row(
             }
         })
         .child(div().flex_1().min_w_0().child(entry.field.clone()))
-        .child(button(
-            "inband-path-ok",
-            "OK",
-            ButtonKind::Primary,
-            true,
-            pal,
-            cx.listener(|this, _e, window, cx| this.submit_inband_path_entry(window, cx)),
-        ))
-        .child(button(
-            "inband-path-cancel",
-            "Cancel",
-            ButtonKind::Secondary,
-            true,
-            pal,
-            cx.listener(|this, _e, window, cx| {
-                this.inband.path_entry = None;
-                let h = gpui::Focusable::focus_handle(this, cx);
-                window.focus(&h);
-                cx.notify();
-            }),
-        ))
+        .child(
+            Btn::primary("inband-path-ok", "OK", pal)
+                .on(cx.listener(|this, _e, window, cx| this.submit_inband_path_entry(window, cx))),
+        )
+        .child(
+            Btn::secondary("inband-path-cancel", "Cancel", pal).on(cx.listener(
+                |this, _e, window, cx| {
+                    this.inband.path_entry = None;
+                    let h = gpui::Focusable::focus_handle(this, cx);
+                    window.focus(&h);
+                    cx.notify();
+                },
+            )),
+        )
 }
 
 #[cfg(test)]

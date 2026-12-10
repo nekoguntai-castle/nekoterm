@@ -6,12 +6,13 @@ use crate::actions::{
     self, Action, FontChange, MAX_SEND_TEXT_BYTES, MAX_SEND_TEXT_LINES, TabDirection, TabMove,
 };
 use crate::ui::broadcast::Scope as BroadcastScope;
+use crate::ui::flex::LayoutExt;
 use crate::ui::icons;
 use crate::ui::palette::{Palette, hsla};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::tiles::{Dir, FocusTarget, SplitDirection};
 use crate::ui::toolbar::{ToolbarDrag, ToolbarDragSource, ToolbarEditHooks, item_display_label};
-use crate::ui::widgets::{self, ButtonKind, button, checkbox, section_title, segment, segmented};
+use crate::ui::widgets::{self, Btn, checkbox, section_title, segment, segmented};
 use gpui::{
     App, AppContext, Context, Div, DragMoveEvent, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
@@ -909,8 +910,7 @@ impl ToolbarEditor {
             .overflow_y_scroll()
             .track_scroll(&self.catalog_scroll)
             .pr_2()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap_1();
 
         for group in CatalogGroup::ORDER {
@@ -939,9 +939,7 @@ impl ToolbarEditor {
                     .border_1()
                     .border_color(hsla(p.border))
                     .bg(hsla(p.panel))
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .hbox_center()
                     .gap_2()
                     .hover(|s| s.bg(hsla(p.hover)))
                     .cursor_grab()
@@ -968,28 +966,29 @@ impl ToolbarEditor {
                 {
                     let m_id = menu_id;
                     let e_id = entry_id_menu;
-                    row = row.child(button(
-                        SharedString::from(format!("tb-cat-menu-{}", entry.id)),
-                        "+ Menu",
-                        ButtonKind::Secondary,
-                        true,
-                        &p,
-                        cx.listener(move |this, _, _, cx| {
+                    row = row.child(
+                        Btn::secondary(
+                            SharedString::from(format!("tb-cat-menu-{}", entry.id)),
+                            "+ Menu",
+                            &p,
+                        )
+                        .on(cx.listener(move |this, _, _, cx| {
                             this.add_from_catalog(&e_id, None, Some(&m_id), cx);
-                        }),
-                    ));
+                        })),
+                    );
                 }
 
-                row = row.child(button(
-                    SharedString::from(format!("tb-cat-add-{}", entry.id)),
-                    "Add",
-                    ButtonKind::Secondary,
-                    self.working.items.len() < nekoterm_store::toolbar::MAX_ITEMS,
-                    &p,
-                    cx.listener(move |this, _, _, cx| {
+                row = row.child(
+                    Btn::secondary(
+                        SharedString::from(format!("tb-cat-add-{}", entry.id)),
+                        "Add",
+                        &p,
+                    )
+                    .enabled(self.working.items.len() < nekoterm_store::toolbar::MAX_ITEMS)
+                    .on(cx.listener(move |this, _, _, cx| {
                         this.add_from_catalog(&entry_id, None, None, cx);
-                    }),
-                ));
+                    })),
+                );
 
                 list = list.child(row);
             }
@@ -1009,8 +1008,7 @@ impl ToolbarEditor {
             .flex_1()
             .min_w_0()
             .min_h(px(0.0))
-            .flex()
-            .flex_col()
+            .vbox()
             .gap_2()
             .child(section_title("Catalog (drag to bar or click Add)", &p))
             .child(self.search_field.clone())
@@ -1042,34 +1040,29 @@ impl ToolbarEditor {
         let id_rm = sel_id.clone();
 
         let reorder_row = div()
-            .flex()
-            .flex_row()
+            .hbox()
             .flex_wrap()
             .gap_1p5()
-            .child(button(
-                "tb-ed-prev",
-                if is_child { "Move up" } else { "Move left" },
-                ButtonKind::Secondary,
-                true,
-                &p,
-                cx.listener(|this, _, _, cx| this.step_selected(false, cx)),
-            ))
-            .child(button(
-                "tb-ed-next",
-                if is_child { "Move down" } else { "Move right" },
-                ButtonKind::Secondary,
-                true,
-                &p,
-                cx.listener(|this, _, _, cx| this.step_selected(true, cx)),
-            ))
-            .child(button(
-                "tb-ed-remove",
-                "Remove",
-                ButtonKind::Danger,
-                true,
-                &p,
-                cx.listener(move |this, _, _, cx| this.remove_item(&id_rm, cx)),
-            ));
+            .child(
+                Btn::secondary(
+                    "tb-ed-prev",
+                    if is_child { "Move up" } else { "Move left" },
+                    &p,
+                )
+                .on(cx.listener(|this, _, _, cx| this.step_selected(false, cx))),
+            )
+            .child(
+                Btn::secondary(
+                    "tb-ed-next",
+                    if is_child { "Move down" } else { "Move right" },
+                    &p,
+                )
+                .on(cx.listener(|this, _, _, cx| this.step_selected(true, cx))),
+            )
+            .child(
+                Btn::danger("tb-ed-remove", "Remove", &p)
+                    .on(cx.listener(move |this, _, _, cx| this.remove_item(&id_rm, cx))),
+            );
 
         let mut body = div()
             .id("tb-ed-inspector-scroll")
@@ -1077,8 +1070,7 @@ impl ToolbarEditor {
             .min_h(px(0.0))
             .overflow_y_scroll()
             .track_scroll(&self.inspector_scroll)
-            .flex()
-            .flex_col()
+            .vbox()
             .gap_3();
 
         match &item.kind {
@@ -1162,13 +1154,11 @@ impl ToolbarEditor {
             .border_1()
             .border_color(hsla(p.border))
             .rounded_sm()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap_3()
             .child(
                 div()
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .gap_2()
                     .child(section_title(format!("Item: {title}"), &p))
                     .child(reorder_row),
@@ -1179,8 +1169,7 @@ impl ToolbarEditor {
     fn field_block(&self, label: &'static str, field: Entity<TextField>) -> Div {
         let p = self.palette;
         div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap_1()
             .child(
                 div()
@@ -1193,7 +1182,7 @@ impl ToolbarEditor {
 
     fn render_icon_picker(&self, current: Option<&str>, cx: &Context<Self>) -> Div {
         let p = self.palette;
-        let mut grid = div().flex().flex_row().flex_wrap().gap_1();
+        let mut grid = div().hbox().flex_wrap().gap_1();
         let auto_selected = current.is_none();
         grid = grid.child(
             div()
@@ -1208,8 +1197,7 @@ impl ToolbarEditor {
                 } else {
                     p.input_bg
                 }))
-                .flex()
-                .items_center()
+                .flex_items_center()
                 .text_size(px(11.0))
                 .text_color(hsla(p.text))
                 .cursor_pointer()
@@ -1227,9 +1215,7 @@ impl ToolbarEditor {
                 .border_1()
                 .border_color(hsla(if selected { p.accent } else { p.border }))
                 .bg(hsla(if selected { p.selected } else { p.input_bg }))
-                .flex()
-                .items_center()
-                .justify_center()
+                .flex_center()
                 .cursor_pointer()
                 .tooltip(crate::ui::tooltip::tooltip(*label, p))
                 .child(icons::icon(segs, hsla(p.text)))
@@ -1239,8 +1225,7 @@ impl ToolbarEditor {
             grid = grid.child(btn);
         }
         div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap_1()
             .child(
                 div()
@@ -1269,8 +1254,7 @@ impl ToolbarEditor {
             Action::SendText { enter, .. } => {
                 let enter_val = *enter;
                 div()
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .gap_2()
                     .child(self.field_block("Text to send", self.send_text_field.clone()))
                     .child(checkbox(
@@ -1287,8 +1271,7 @@ impl ToolbarEditor {
             Action::OpenBookmark { id } => {
                 let mut list = div()
                     .id("tb-bm-picker")
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .gap_1()
                     .max_h(px(140.0))
                     .overflow_y_scroll();
@@ -1329,8 +1312,7 @@ impl ToolbarEditor {
                     }
                 }
                 div()
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .gap_1()
                     .child(
                         div()
@@ -1343,8 +1325,7 @@ impl ToolbarEditor {
             Action::RunQuickCommand { id } => {
                 let mut list = div()
                     .id("tb-qc-picker")
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .gap_1()
                     .max_h(px(140.0))
                     .overflow_y_scroll();
@@ -1385,8 +1366,7 @@ impl ToolbarEditor {
                     }
                 }
                 div()
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .gap_1()
                     .child(
                         div()
@@ -1478,8 +1458,7 @@ impl ToolbarEditor {
                 let dir_cur = *direction;
                 let step_cur = *step;
                 div()
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .gap_2()
                     .child(self.choice_row(
                         "Resize edge",
@@ -1499,9 +1478,7 @@ impl ToolbarEditor {
                     ))
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
+                            .hbox_center()
                             .gap_2()
                             .child(
                                 div()
@@ -1509,44 +1486,38 @@ impl ToolbarEditor {
                                     .text_color(hsla(p.text_dim))
                                     .child("Step:"),
                             )
-                            .child(button(
-                                "tb-arg-step-dn",
-                                "-",
-                                ButtonKind::Secondary,
-                                step_cur > 1,
-                                &p,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.apply_selected_action(
-                                        Action::ResizePane {
-                                            direction: dir_cur,
-                                            step: step_cur.saturating_sub(1).max(1),
-                                        },
-                                        cx,
-                                    );
-                                }),
-                            ))
+                            .child(
+                                Btn::secondary("tb-arg-step-dn", "-", &p)
+                                    .enabled(step_cur > 1)
+                                    .on(cx.listener(move |this, _, _, cx| {
+                                        this.apply_selected_action(
+                                            Action::ResizePane {
+                                                direction: dir_cur,
+                                                step: step_cur.saturating_sub(1).max(1),
+                                            },
+                                            cx,
+                                        );
+                                    })),
+                            )
                             .child(
                                 div()
                                     .text_size(px(12.0))
                                     .text_color(hsla(p.text))
                                     .child(format!("{step_cur}%")),
                             )
-                            .child(button(
-                                "tb-arg-step-up",
-                                "+",
-                                ButtonKind::Secondary,
-                                step_cur < 50,
-                                &p,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.apply_selected_action(
-                                        Action::ResizePane {
-                                            direction: dir_cur,
-                                            step: (step_cur + 1).min(50),
-                                        },
-                                        cx,
-                                    );
-                                }),
-                            )),
+                            .child(
+                                Btn::secondary("tb-arg-step-up", "+", &p)
+                                    .enabled(step_cur < 50)
+                                    .on(cx.listener(move |this, _, _, cx| {
+                                        this.apply_selected_action(
+                                            Action::ResizePane {
+                                                direction: dir_cur,
+                                                step: (step_cur + 1).min(50),
+                                            },
+                                            cx,
+                                        );
+                                    })),
+                            ),
                     )
             }
             Action::SwitchToTab { index } => self.choice_row(
@@ -1599,8 +1570,7 @@ impl ToolbarEditor {
             })
             .collect();
         div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap_1()
             .child(
                 div()
@@ -1619,12 +1589,10 @@ impl ToolbarEditor {
     ) -> Div {
         let p = self.palette;
         let m_id = menu_id.to_string();
-        let mut col = div().flex().flex_col().gap_1p5();
+        let mut col = div().vbox().gap_1p5();
         col = col.child(
             div()
-                .flex()
-                .flex_row()
-                .items_center()
+                .hbox_center()
                 .justify_between()
                 .child(
                     div()
@@ -1632,16 +1600,13 @@ impl ToolbarEditor {
                         .text_color(hsla(p.text_dim))
                         .child(format!("Menu items ({})", items.len())),
                 )
-                .child(button(
-                    "tb-menu-add-sep",
-                    "+ Separator",
-                    ButtonKind::Secondary,
-                    items.len() < nekoterm_store::toolbar::MAX_MENU_ITEMS,
-                    &p,
-                    cx.listener(move |this, _, _, cx| {
-                        this.add_from_catalog("layout-separator", None, Some(&m_id), cx);
-                    }),
-                )),
+                .child(
+                    Btn::secondary("tb-menu-add-sep", "+ Separator", &p)
+                        .enabled(items.len() < nekoterm_store::toolbar::MAX_MENU_ITEMS)
+                        .on(cx.listener(move |this, _, _, cx| {
+                            this.add_from_catalog("layout-separator", None, Some(&m_id), cx);
+                        })),
+                ),
         );
 
         if items.is_empty() {
@@ -1668,9 +1633,7 @@ impl ToolbarEditor {
                     .border_1()
                     .border_color(hsla(p.border))
                     .bg(hsla(p.input_bg))
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .hbox_center()
                     .gap_1()
                     .child(
                         div()
@@ -1681,48 +1644,30 @@ impl ToolbarEditor {
                             .text_color(hsla(p.text))
                             .child(item_display_label(child)),
                     )
-                    .child(button(
-                        ("tb-mc-up", ix),
-                        "\u{2191}",
-                        ButtonKind::Ghost,
-                        true,
-                        &p,
-                        cx.listener(move |this, _, _, cx| {
+                    .child(Btn::ghost(("tb-mc-up", ix), "\u{2191}", &p).on(cx.listener(
+                        move |this, _, _, cx| {
                             this.working.step_item(&cid_up, false);
                             cx.notify();
-                        }),
-                    ))
-                    .child(button(
-                        ("tb-mc-dn", ix),
-                        "\u{2193}",
-                        ButtonKind::Ghost,
-                        true,
-                        &p,
-                        cx.listener(move |this, _, _, cx| {
+                        },
+                    )))
+                    .child(Btn::ghost(("tb-mc-dn", ix), "\u{2193}", &p).on(cx.listener(
+                        move |this, _, _, cx| {
                             this.working.step_item(&cid_dn, true);
                             cx.notify();
-                        }),
-                    ))
-                    .child(button(
-                        ("tb-mc-edit", ix),
-                        "Edit",
-                        ButtonKind::Secondary,
-                        true,
-                        &p,
-                        cx.listener(move |this, _, _, cx| {
-                            this.select_item(Some(cid_edit.clone()), cx);
-                        }),
-                    ))
-                    .child(button(
-                        ("tb-mc-rm", ix),
-                        "\u{00d7}",
-                        ButtonKind::Ghost,
-                        true,
-                        &p,
-                        cx.listener(move |this, _, _, cx| {
+                        },
+                    )))
+                    .child(
+                        Btn::secondary(("tb-mc-edit", ix), "Edit", &p).on(cx.listener(
+                            move |this, _, _, cx| {
+                                this.select_item(Some(cid_edit.clone()), cx);
+                            },
+                        )),
+                    )
+                    .child(Btn::ghost(("tb-mc-rm", ix), "\u{00d7}", &p).on(cx.listener(
+                        move |this, _, _, cx| {
                             this.remove_item(&cid_rm, cx);
-                        }),
-                    )),
+                        },
+                    ))),
             );
         }
         col
@@ -1798,52 +1743,36 @@ impl ToolbarEditor {
             .pt_2()
             .border_t_1()
             .border_color(hsla(p.border))
-            .flex()
-            .flex_row()
+            .hbox()
             .flex_wrap()
             .items_center()
             .justify_between()
             .gap_2()
             .child(
                 div()
-                    .flex()
-                    .flex_row()
+                    .hbox()
                     .flex_wrap()
                     .items_center()
                     .gap_2()
                     .child(label_seg)
                     .child(pos_seg)
-                    .child(button(
-                        "tb-ed-reset",
-                        "Reset to default",
-                        ButtonKind::Secondary,
-                        true,
-                        &p,
-                        cx.listener(|this, _, _, cx| this.reset_to_default(cx)),
-                    )),
+                    .child(
+                        Btn::secondary("tb-ed-reset", "Reset to default", &p)
+                            .on(cx.listener(|this, _, _, cx| this.reset_to_default(cx))),
+                    ),
             )
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .hbox_center()
                     .gap_2()
-                    .child(button(
-                        "tb-ed-cancel",
-                        "Cancel",
-                        ButtonKind::Secondary,
-                        true,
-                        &p,
-                        cx.listener(|this, _, _, cx| this.emit_cancel(cx)),
-                    ))
-                    .child(button(
-                        "tb-ed-done",
-                        "Done",
-                        ButtonKind::Primary,
-                        true,
-                        &p,
-                        cx.listener(|this, _, _, cx| this.emit_done(cx)),
-                    )),
+                    .child(
+                        Btn::secondary("tb-ed-cancel", "Cancel", &p)
+                            .on(cx.listener(|this, _, _, cx| this.emit_cancel(cx))),
+                    )
+                    .child(
+                        Btn::primary("tb-ed-done", "Done", &p)
+                            .on(cx.listener(|this, _, _, cx| this.emit_done(cx))),
+                    ),
             )
     }
 }
@@ -1859,14 +1788,10 @@ impl Render for ToolbarEditor {
             && self.selected_id.as_deref() != Some(mid.as_str())
         {
             let m = mid.clone();
-            Some(button(
-                "tb-ed-back-menu",
-                "Back to menu",
-                ButtonKind::Secondary,
-                true,
-                &p,
-                cx.listener(move |this, _, _, cx| this.select_item(Some(m.clone()), cx)),
-            ))
+            Some(
+                Btn::secondary("tb-ed-back-menu", "Back to menu", &p)
+                    .on(cx.listener(move |this, _, _, cx| this.select_item(Some(m.clone()), cx))),
+            )
         } else {
             None
         };
@@ -1916,20 +1841,16 @@ impl Render for ToolbarEditor {
                     .rounded_sm()
                     .shadow_lg()
                     .p_3()
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .gap_3()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
+                            .hbox_center()
                             .justify_between()
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_col()
+                                    .vbox()
                                     .gap_0p5()
                                     .child(
                                         div()
@@ -1950,8 +1871,7 @@ impl Render for ToolbarEditor {
                         div()
                             .flex_1()
                             .min_h(px(0.0))
-                            .flex()
-                            .flex_row()
+                            .hbox()
                             .gap_3()
                             .child(self.render_catalog(cx))
                             .child(self.render_inspector(cx)),

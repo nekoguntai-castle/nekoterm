@@ -9,8 +9,9 @@ use crate::tmux_ui::{
     TmuxTeardownWindow, TmuxUiAction,
 };
 use crate::ui::display::tab_title_text;
+use crate::ui::flex::LayoutExt;
 use crate::ui::tmux_rows;
-use crate::ui::widgets::{ButtonKind, button};
+use crate::ui::widgets::Btn;
 use futures::StreamExt as _;
 use nekoterm_core::tmux_cc::{TmuxPaneId, TmuxSessionId, TmuxSplitAxis, TmuxWindowId};
 use nekoterm_store::Color;
@@ -1767,9 +1768,7 @@ impl Root {
                         .bg(hsla(p.panel))
                         .border_b_1()
                         .border_color(hsla(p.accent))
-                        .flex()
-                        .flex_row()
-                        .items_center()
+                        .hbox_center()
                         .justify_between()
                         .gap(px(10.0))
                         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
@@ -1779,8 +1778,7 @@ impl Root {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .flex()
-                                .flex_col()
+                                .vbox()
                                 .gap(px(2.0))
                                 .child(
                                     div()
@@ -1799,34 +1797,18 @@ impl Root {
                         .child(
                             div()
                                 .flex_none()
-                                .flex()
-                                .flex_row()
-                                .items_center()
+                                .hbox_center()
                                 .gap(px(6.0))
-                                .child(button(
-                                    ("tmux-ask-attach", pane_id.raw()),
-                                    "Attach native tabs",
-                                    ButtonKind::Primary,
-                                    true,
-                                    p,
-                                    move |_e, window, cx| {
+                                .child(Btn::primary(("tmux-ask-attach", pane_id.raw()), "Attach native tabs", p).on(move |_e, window, cx| {
                                         t_attach.update(cx, |r, cx| {
                                             r.attach_tmux_gateway(pane_id, window, cx);
                                         });
-                                    },
-                                ))
-                                .child(button(
-                                    ("tmux-ask-decline", pane_id.raw()),
-                                    "Detach / Keep raw",
-                                    ButtonKind::Secondary,
-                                    true,
-                                    p,
-                                    move |_e, window, cx| {
+                                    }))
+                                .child(Btn::secondary(("tmux-ask-decline", pane_id.raw()), "Detach / Keep raw", p).on(move |_e, window, cx| {
                                         t_decline.update(cx, |r, cx| {
                                             r.decline_tmux_gateway(pane_id, window, cx);
                                         });
-                                    },
-                                )),
+                                    })),
                         )
                         .into_any_element(),
                 )
@@ -1845,7 +1827,7 @@ impl Root {
                     health.push_str(&format!(" \u{00b7} {} paused", summary.paused_panes));
                 }
                 let (t_new, t_detach) = (this.clone(), this.clone());
-                let mut win_list = div().flex().flex_col().gap(px(4.0)).w_full();
+                let mut win_list = div().vbox().gap(px(4.0)).w_full();
                 if summary.windows.is_empty() {
                     win_list = win_list.child(
                         div()
@@ -1879,16 +1861,12 @@ impl Root {
                                         r.select_tmux_tab(tab_id, window, cx);
                                     });
                                 })
-                                .flex()
-                                .flex_row()
-                                .items_center()
+                                .hbox_center()
                                 .justify_between()
                                 .gap(px(8.0))
                                 .child(
                                     div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
+                                        .hbox_center()
                                         .gap(px(6.0))
                                         .child(crate::ui::widgets::badge(
                                             w.window.to_string(),
@@ -1920,14 +1898,11 @@ impl Root {
                     .bg(hsla(p.raised))
                     .border_1()
                     .border_color(hsla(p.border))
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .gap(px(12.0))
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
+                            .hbox_center()
                             .justify_between()
                             .gap(px(8.0))
                             .child(
@@ -1950,38 +1925,32 @@ impl Root {
                     .child(win_list)
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
+                            .hbox_center()
                             .justify_end()
                             .gap(px(8.0))
-                            .child(button(
-                                ("tmux-gw-new-win", pane_id.raw()),
-                                "New tmux window",
-                                ButtonKind::Secondary,
-                                true,
-                                p,
-                                move |_e, _window, cx| {
+                            .child(
+                                Btn::secondary(
+                                    ("tmux-gw-new-win", pane_id.raw()),
+                                    "New tmux window",
+                                    p,
+                                )
+                                .on(move |_e, _window, cx| {
                                     t_new.update(cx, |r, cx| r.tmux_new_window(pane_id, cx));
-                                },
-                            ))
-                            .child(button(
-                                ("tmux-gw-detach", pane_id.raw()),
-                                "Detach tmux",
-                                ButtonKind::Danger,
-                                true,
-                                p,
-                                move |_e, window, cx| {
-                                    t_detach.update(cx, |r, cx| {
-                                        r.detach_tmux_gateway(
-                                            pane_id,
-                                            TmuxEnd::Detached,
-                                            window,
-                                            cx,
-                                        );
-                                    });
-                                },
-                            )),
+                                }),
+                            )
+                            .child(
+                                Btn::danger(("tmux-gw-detach", pane_id.raw()), "Detach tmux", p)
+                                    .on(move |_e, window, cx| {
+                                        t_detach.update(cx, |r, cx| {
+                                            r.detach_tmux_gateway(
+                                                pane_id,
+                                                TmuxEnd::Detached,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            ),
                     );
 
                 card = card.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
@@ -2000,15 +1969,7 @@ impl Root {
                         .bottom_0()
                         .bg(hsla(p.bg))
                         .overflow_y_scroll()
-                        .child(
-                            div()
-                                .min_h_full()
-                                .p(px(24.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(card),
-                        )
+                        .child(div().min_h_full().p(px(24.0)).flex_center().child(card))
                         .into_any_element(),
                 )
             }

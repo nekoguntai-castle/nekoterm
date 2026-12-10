@@ -13,11 +13,12 @@ use gpui::{
 
 use crate::clock;
 use crate::stats;
+use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toast::ToastLevel;
-use crate::ui::widgets::{ButtonKind, button};
+use crate::ui::widgets::Btn;
 
 pub const MAX_SCRATCHPAD_BYTES: usize = 8 * 1024;
 
@@ -185,9 +186,7 @@ impl WidgetsPanel {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         div()
-            .flex()
-            .flex_row()
-            .items_center()
+            .hbox_center()
             .justify_between()
             .child(
                 div()
@@ -195,14 +194,7 @@ impl WidgetsPanel {
                     .text_color(hsla(p.text))
                     .child(title),
             )
-            .child(button(
-                id,
-                if open { "Hide" } else { "Show" },
-                ButtonKind::Ghost,
-                true,
-                p,
-                cx.listener(on_toggle),
-            ))
+            .child(Btn::ghost(id, if open { "Hide" } else { "Show" }, p).on(cx.listener(on_toggle)))
     }
 }
 
@@ -220,9 +212,7 @@ impl Render for WidgetsPanel {
             format_clock_lines(epoch_secs, local_hm, uptime_secs);
 
         let header = div()
-            .flex()
-            .flex_row()
-            .items_center()
+            .hbox_center()
             .justify_between()
             .px(px(10.0))
             .py(px(8.0))
@@ -234,18 +224,13 @@ impl Render for WidgetsPanel {
                     .text_color(hsla(p.text))
                     .child("Widgets"),
             )
-            .child(button(
-                "widgets-close",
-                "×",
-                ButtonKind::Ghost,
-                true,
-                &p,
-                cx.listener(|_t, _e, _w, cx| cx.emit(WidgetsPanelEvent::Close)),
-            ));
+            .child(
+                Btn::ghost("widgets-close", "×", &p)
+                    .on(cx.listener(|_t, _e, _w, cx| cx.emit(WidgetsPanelEvent::Close))),
+            );
 
         let mut fleet_card = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(6.0))
             .p(px(8.0))
             .rounded(px(4.0))
@@ -267,8 +252,7 @@ impl Render for WidgetsPanel {
             let f = &self.fleet;
             let row = |label: &str, val: String| {
                 div()
-                    .flex()
-                    .flex_row()
+                    .hbox()
                     .justify_between()
                     .text_size(px(11.0))
                     .child(div().text_color(hsla(p.text_dim)).child(label.to_string()))
@@ -297,8 +281,7 @@ impl Render for WidgetsPanel {
         }
 
         let mut notes_card = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(6.0))
             .p(px(8.0))
             .rounded(px(4.0))
@@ -324,9 +307,7 @@ impl Render for WidgetsPanel {
             let bytes = cur.len();
             notes_card = notes_card.child(self.notes.clone()).child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .hbox_center()
                     .justify_between()
                     .child(
                         div()
@@ -336,44 +317,36 @@ impl Render for WidgetsPanel {
                     )
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
+                            .hbox()
                             .gap(px(4.0))
-                            .child(button(
-                                "w-notes-copy",
-                                "Copy",
-                                ButtonKind::Secondary,
-                                !cur.is_empty(),
-                                &p,
-                                cx.listener(move |this, _e, _w, cx| {
-                                    let text = sanitize_notes(this.notes.read(cx).text());
-                                    if !text.is_empty() {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(text));
-                                        cx.emit(WidgetsPanelEvent::Toast(
-                                            ToastLevel::Info,
-                                            "Copied scratchpad notes.".into(),
-                                        ));
-                                    }
-                                }),
-                            ))
-                            .child(button(
-                                "w-notes-clear",
-                                "Clear",
-                                ButtonKind::Ghost,
-                                !cur.is_empty(),
-                                &p,
-                                cx.listener(|this, _e, _w, cx| {
-                                    this.notes.update(cx, |f, cx| f.clear(cx));
-                                    cx.notify();
-                                }),
-                            )),
+                            .child(
+                                Btn::secondary("w-notes-copy", "Copy", &p)
+                                    .enabled(!cur.is_empty())
+                                    .on(cx.listener(move |this, _e, _w, cx| {
+                                        let text = sanitize_notes(this.notes.read(cx).text());
+                                        if !text.is_empty() {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                            cx.emit(WidgetsPanelEvent::Toast(
+                                                ToastLevel::Info,
+                                                "Copied scratchpad notes.".into(),
+                                            ));
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Btn::ghost("w-notes-clear", "Clear", &p)
+                                    .enabled(!cur.is_empty())
+                                    .on(cx.listener(|this, _e, _w, cx| {
+                                        this.notes.update(cx, |f, cx| f.clear(cx));
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             );
         }
 
         let mut clock_card = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(6.0))
             .p(px(8.0))
             .rounded(px(4.0))
@@ -395,8 +368,7 @@ impl Render for WidgetsPanel {
             clock_card = clock_card
                 .child(
                     div()
-                        .flex()
-                        .flex_row()
+                        .hbox()
                         .justify_between()
                         .text_size(px(11.0))
                         .child(div().text_color(hsla(p.text_dim)).child("UTC"))
@@ -404,8 +376,7 @@ impl Render for WidgetsPanel {
                 )
                 .child(
                     div()
-                        .flex()
-                        .flex_row()
+                        .hbox()
                         .justify_between()
                         .text_size(px(11.0))
                         .child(div().text_color(hsla(p.text_dim)).child("Local"))
@@ -413,8 +384,7 @@ impl Render for WidgetsPanel {
                 )
                 .child(
                     div()
-                        .flex()
-                        .flex_row()
+                        .hbox()
                         .justify_between()
                         .text_size(px(11.0))
                         .child(div().text_color(hsla(p.text_dim)).child("Uptime"))
@@ -425,8 +395,7 @@ impl Render for WidgetsPanel {
         let body = scroll_container("widgets-scroll", &self.scroll, &p)
             .flex_1()
             .min_h_0()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(8.0))
             .p(px(10.0))
             .child(fleet_card)
@@ -438,8 +407,7 @@ impl Render for WidgetsPanel {
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::on_capture_key))
             .on_key_down(cx.listener(Self::on_key))
-            .flex()
-            .flex_col()
+            .vbox()
             .size_full()
             .bg(hsla(p.panel))
             .border_l_1()

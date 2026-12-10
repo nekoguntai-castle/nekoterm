@@ -12,6 +12,7 @@
 use super::SettingsDialog;
 use crate::bg_effect::{self, Effect, Look, Preset};
 use crate::bg_image::{self, Fit, Position};
+use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{Palette, hsla};
 use crate::ui::slider::slider;
 use crate::ui::text_field::{FieldEvent, TextField};
@@ -20,7 +21,7 @@ use crate::ui::tooltip::{with_tooltip, with_tooltip_max};
 /// The preset tiles sit side by side: a tooltip this wide stays over its own tile and the next.
 const PRESET_TIP_WIDTH: f32 = 200.0;
 use crate::ui::widgets::{
-    ButtonKind, button, focus_ring, form_row, form_row_stacked, message, section_title, segmented,
+    Btn, focus_ring, form_row, form_row_stacked, message, section_title, segmented,
 };
 use gpui::{
     AnyElement, App, AppContext, ClickEvent, Context, Div, ElementId, Entity, InteractiveElement,
@@ -93,7 +94,7 @@ pub(super) const STRIPES: [u32; 4] = [0x2563eb, 0x16a34a, 0xea580c, 0xa855f7];
 
 /// Desktop-stripes backdrop layer reused by the Look swatches and the live preview terminal.
 pub(super) fn desktop_stripes() -> Div {
-    let mut desktop = div().absolute().inset_0().flex().flex_row();
+    let mut desktop = div().absolute().inset_0().hbox();
     for c in STRIPES {
         desktop = desktop.child(div().flex_1().h_full().bg(gpui::rgb(c)));
     }
@@ -400,7 +401,7 @@ impl SettingsDialog {
         let current = bg_effect::preset_of(&look);
         let theme_bg = p.bg;
         // One row, the five tiles sharing the width evenly (none left alone on a second line).
-        let mut row = div().flex().flex_row().gap(px(8.0));
+        let mut row = div().hbox().gap(px(8.0));
         for preset in Preset::PICKABLE {
             let on = preset == current;
             let tile = div()
@@ -436,8 +437,7 @@ impl SettingsDialog {
         if current == Preset::Custom {
             row = row.child(
                 div()
-                    .flex()
-                    .items_center()
+                    .flex_items_center()
                     .px(px(8.0))
                     .text_size(px(12.0))
                     .text_color(hsla(p.text_dim))
@@ -462,9 +462,7 @@ impl SettingsDialog {
             div()
                 .id(ids.1)
                 .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
+                .flex_center()
                 .size(px(16.0))
                 .rounded(px(8.0))
                 .border_1()
@@ -477,8 +475,7 @@ impl SettingsDialog {
             *p,
         );
         div()
-            .flex()
-            .flex_row()
+            .hbox()
             // Slider, value and info icon are 296 wide: in a narrower column they wrap instead
             // of running under the row's "Reset to default".
             .flex_wrap()
@@ -541,8 +538,7 @@ impl SettingsDialog {
             ));
         }
         let mut col = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(2.0))
             .child(segmented("bg-effect", p, segs));
         if solid {
@@ -578,36 +574,24 @@ impl SettingsDialog {
 
     fn bg_image_row(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let has = bg_image::spec_of(&self.s).is_some();
-        let mut col = div().flex().flex_col().gap(px(4.0)).child(
+        let mut col = div().vbox().gap(px(4.0)).child(
             div()
-                .flex()
-                .flex_row()
+                .hbox()
                 .gap(px(6.0))
                 .child(div().flex_1().child(self.bg.path.clone()))
-                .child(button(
-                    "bg-image-browse",
-                    "Browse...",
-                    ButtonKind::Secondary,
-                    true,
-                    p,
-                    cx.listener(|this, _e, _w, cx| this.bg_browse(None, cx)),
-                ))
-                .child(button(
-                    "bg-image-use",
-                    "Use",
-                    ButtonKind::Secondary,
-                    true,
-                    p,
-                    cx.listener(|this, _e, _w, cx| this.bg_use_typed_path(cx)),
-                ))
-                .child(button(
-                    "bg-image-remove",
-                    "Remove",
-                    ButtonKind::Secondary,
-                    has,
-                    p,
-                    cx.listener(|this, _e, _w, cx| this.bg_remove_image(cx)),
-                )),
+                .child(
+                    Btn::secondary("bg-image-browse", "Browse...", p)
+                        .on(cx.listener(|this, _e, _w, cx| this.bg_browse(None, cx))),
+                )
+                .child(
+                    Btn::secondary("bg-image-use", "Use", p)
+                        .on(cx.listener(|this, _e, _w, cx| this.bg_use_typed_path(cx))),
+                )
+                .child(
+                    Btn::secondary("bg-image-remove", "Remove", p)
+                        .enabled(has)
+                        .on(cx.listener(|this, _e, _w, cx| this.bg_remove_image(cx))),
+                ),
         );
         if let Some((ok, m)) = &self.bg.msg {
             col = col.child(message(m.clone(), if *ok { p.ok } else { p.danger }));
@@ -670,9 +654,7 @@ impl SettingsDialog {
         let dim = spec.as_ref().map_or(bg_image::DEFAULT_DIM, |s| s.dim);
         let me = cx.entity();
         div()
-            .flex()
-            .flex_row()
-            .items_center()
+            .hbox_center()
             .gap(px(10.0))
             .child(slider(
                 "bg-dim",
@@ -758,8 +740,7 @@ impl SettingsDialog {
         let show = bg_effect::controls_for(bg_effect::preset_of(&look), self.bg.wanted);
         let presets = self.bg_presets(p, cx);
         let mut col = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .child(section_title("Look", p))
             .child(form_row_stacked(
                 "Style",
@@ -883,9 +864,9 @@ pub fn position_grid(
     p: &Palette,
     on_pick: impl Fn(Position, &mut Window, &mut App) + Clone + 'static,
 ) -> Div {
-    let mut grid = div().flex().flex_col().gap(px(3.0));
+    let mut grid = div().vbox().gap(px(3.0));
     for r in 0..3 {
-        let mut line = div().flex().flex_row().gap(px(3.0));
+        let mut line = div().hbox().gap(px(3.0));
         for c in 0..3 {
             let pos = Position::ALL[r * 3 + c];
             let on = pos == cur;
@@ -952,9 +933,7 @@ fn pf_percent_slider(
     on_change: impl Fn(f32, &mut Window, &mut App) + Clone + 'static,
 ) -> AnyElement {
     div()
-        .flex()
-        .flex_row()
-        .items_center()
+        .hbox_center()
         .gap(px(10.0))
         .child(slider(id, n, min, max, 1.0, true, p, on_change))
         .child(
@@ -1102,29 +1081,20 @@ impl SettingsDialog {
                         .map_or(path.clone(), |n| n.to_string_lossy().to_string())
                 };
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .hbox_center()
                     .gap(px(8.0))
-                    .child(button(
-                        "pf-bg-image-choose",
-                        "Choose...",
-                        ButtonKind::Secondary,
-                        true,
-                        p,
-                        cx.listener(|this, _e, _w, cx| this.pf_pick_image(cx)),
-                    ))
-                    .child(button(
-                        "pf-bg-image-none",
-                        "No picture",
-                        ButtonKind::Secondary,
-                        true,
-                        p,
-                        cx.listener(|this, _e, _w, cx| {
-                            this.pf.image_checks.next();
-                            this.pf_set_value(bg_image::KEY, Some(json!("")), cx);
-                        }),
-                    ))
+                    .child(
+                        Btn::secondary("pf-bg-image-choose", "Choose...", p)
+                            .on(cx.listener(|this, _e, _w, cx| this.pf_pick_image(cx))),
+                    )
+                    .child(
+                        Btn::secondary("pf-bg-image-none", "No picture", p).on(cx.listener(
+                            |this, _e, _w, cx| {
+                                this.pf.image_checks.next();
+                                this.pf_set_value(bg_image::KEY, Some(json!("")), cx);
+                            },
+                        )),
+                    )
                     .child(
                         div()
                             .text_size(px(12.0))
@@ -1138,12 +1108,7 @@ impl SettingsDialog {
                 let all = nekoterm_store::env_label::labels(
                     self.s.extra.get(nekoterm_store::env_label::SETTING_KEY),
                 );
-                let mut row = div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(6.0));
+                let mut row = div().hbox().flex_wrap().items_center().gap(px(6.0));
                 let mut options: Vec<(String, String)> = vec![(String::new(), "None".into())];
                 options.extend(all.iter().map(|l| (l.id.clone(), l.name.clone())));
                 for (id, name) in options {
@@ -1176,7 +1141,7 @@ impl SettingsDialog {
             }
             crate::tab_tint::KEY => {
                 let cur = crate::tab_tint::parse(v.as_str().unwrap_or_default());
-                let mut row = div().flex().flex_row().items_center().gap(px(6.0));
+                let mut row = div().hbox_center().gap(px(6.0));
                 row = row.child(focus_ring(
                     with_tooltip(
                         div()

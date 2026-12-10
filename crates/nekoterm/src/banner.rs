@@ -4,6 +4,7 @@
 
 use crate::disconnect::{Action, FormError, FormKind, Shown, Tone};
 use crate::theme::{Theme, hsla};
+use crate::ui::flex::LayoutExt;
 use crate::ui::text_buffer::Charset;
 use crate::ui::text_field::{FieldEvent, MIN_FIELD_WIDTH, TextField};
 use alacritty_terminal::vte::ansi::Rgb;
@@ -31,8 +32,7 @@ pub fn banner_words(text: &str) -> Vec<&str> {
 /// so a narrow pane showed a lone ")" on the last line of a headline (rc.4 on-screen follow-up).
 fn word_wrapped(text: &str, font_size: f32) -> gpui::Div {
     div()
-        .flex()
-        .flex_row()
+        .hbox()
         .flex_wrap()
         .gap_x(px(font_size * 0.3))
         .children(
@@ -328,8 +328,7 @@ pub fn down_banner_body<V: 'static>(
             .child(text)
     };
     let mut col = div()
-        .flex()
-        .flex_col()
+        .vbox()
         .gap(px(3.0))
         .font_family(font_family)
         .text_size(px(font_size))
@@ -347,8 +346,7 @@ pub fn down_banner_body<V: 'static>(
         // A label and its field stay together at their size and a group never touches the next:
         // when the row is too narrow it wraps instead of squeezing the groups into each other.
         let mut row = div()
-            .flex()
-            .flex_row()
+            .hbox()
             .flex_wrap()
             .items_center()
             .gap_x(px(16.0))
@@ -357,8 +355,7 @@ pub fn down_banner_body<V: 'static>(
             let w = field_width(form.kind(), i);
             row = row.child(
                 div()
-                    .flex()
-                    .flex_row()
+                    .hbox()
                     .flex_none()
                     .items_center()
                     .gap(px(6.0))
@@ -373,8 +370,7 @@ pub fn down_banner_body<V: 'static>(
         col = col.child(m.hint);
         col = col.child(
             div()
-                .flex()
-                .flex_row()
+                .hbox()
                 .flex_wrap()
                 .gap_x(px(8.0))
                 .gap_y(px(6.0))
@@ -419,8 +415,7 @@ pub fn down_banner_body<V: 'static>(
             };
             col = col.child(
                 div()
-                    .flex()
-                    .flex_row()
+                    .hbox()
                     .flex_wrap()
                     .items_center()
                     .gap_x(px(8.0))
@@ -431,12 +426,7 @@ pub fn down_banner_body<V: 'static>(
             );
         }
         // Whole buttons wrap onto a second line in a narrow pane instead of running off its edge.
-        let mut row = div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .gap_x(px(8.0))
-            .gap_y(px(6.0));
+        let mut row = div().hbox().flex_wrap().gap_x(px(8.0)).gap_y(px(6.0));
         for a in Action::ALL {
             let id = match a {
                 Action::Reconnect => "disconnect-r",

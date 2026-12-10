@@ -9,10 +9,11 @@
 use crate::app::AppRequest;
 use crate::drop_escape::{DropDirSource, DropTargetDir, validate_upload_target_dir};
 use crate::ui::display::title_text;
+use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::text_field::{FieldEvent, TextField};
-use crate::ui::widgets::{ButtonKind, button, message_slot};
+use crate::ui::widgets::{Btn, message_slot};
 use gpui::{
     AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
     IntoElement, KeyDownEvent, ParentElement, Render, Styled, Subscription, Window, div, px,
@@ -233,13 +234,11 @@ impl Render for DropUploadDialog {
         let summary_line = files_summary_line(&self.spec.summary, self.spec.folder_count);
 
         let body = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(8.0))
             .child(
                 div()
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .gap(px(2.0))
                     .child(
                         div()
@@ -251,8 +250,7 @@ impl Render for DropUploadDialog {
             )
             .child(
                 div()
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .gap(px(4.0))
                     .child(
                         div()
@@ -277,37 +275,19 @@ impl Render for DropUploadDialog {
             .flex()
             .gap(px(8.0))
             .child(
-                button(
-                    "drop-upload-cancel",
-                    "Cancel",
-                    ButtonKind::Secondary,
-                    true,
-                    &p,
-                    cx.listener(|_t, _e, _w, cx| cx.emit(AppRequest::CloseDialog)),
-                )
-                .track_focus(&self.cancel_focus),
+                Btn::secondary("drop-upload-cancel", "Cancel", &p)
+                    .on(cx.listener(|_t, _e, _w, cx| cx.emit(AppRequest::CloseDialog)))
+                    .track_focus(&self.cancel_focus),
             )
             .child(
-                button(
-                    "drop-upload-paste",
-                    "Paste path(s)",
-                    ButtonKind::Secondary,
-                    true,
-                    &p,
-                    cx.listener(|this, _e, window, cx| this.submit_paste(window, cx)),
-                )
-                .track_focus(&self.paste_focus),
+                Btn::secondary("drop-upload-paste", "Paste path(s)", &p)
+                    .on(cx.listener(|this, _e, window, cx| this.submit_paste(window, cx)))
+                    .track_focus(&self.paste_focus),
             )
             .child(
-                button(
-                    "drop-upload-confirm",
-                    "Upload",
-                    ButtonKind::Primary,
-                    true,
-                    &p,
-                    cx.listener(|this, _e, window, cx| this.submit_upload(window, cx)),
-                )
-                .track_focus(&self.upload_focus),
+                Btn::primary("drop-upload-confirm", "Upload", &p)
+                    .on(cx.listener(|this, _e, window, cx| this.submit_upload(window, cx)))
+                    .track_focus(&self.upload_focus),
             )
             .into_any_element();
 

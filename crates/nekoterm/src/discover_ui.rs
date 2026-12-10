@@ -7,11 +7,12 @@
 
 use crate::app::{AppRequest, DialogKind, KeymapGlobal, SettingsSection};
 use crate::discover::{self, AboutInfo};
+use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
-use crate::ui::widgets::{ButtonKind, button};
+use crate::ui::widgets::Btn;
 use gpui::{
     AppContext, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, Styled,
@@ -76,8 +77,7 @@ impl Render for ShortcutsDialog {
         let sections = discover::sections(&keymap, &query);
         // Room on the right for the scrollbar thumb, which is drawn over the list.
         let mut list = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(10.0))
             .pr(px(crate::ui::list::SCROLLBAR_GUTTER));
         if sections.is_empty() {
@@ -88,7 +88,7 @@ impl Render for ShortcutsDialog {
             );
         }
         for s in sections {
-            let mut block = div().flex().flex_col().child(
+            let mut block = div().vbox().child(
                 div()
                     .py(px(3.0))
                     .text_size(px(12.0))
@@ -98,8 +98,7 @@ impl Render for ShortcutsDialog {
             for r in s.rows {
                 block = block.child(
                     div()
-                        .flex()
-                        .flex_row()
+                        .hbox()
                         .justify_between()
                         .gap(px(12.0))
                         .py(px(3.0))
@@ -119,8 +118,7 @@ impl Render for ShortcutsDialog {
             list = list.child(block);
         }
         let body = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(8.0))
             .min_h_0()
             .child(self.field.clone())
@@ -138,29 +136,19 @@ impl Render for ShortcutsDialog {
         let footer = div()
             .flex()
             .gap(px(8.0))
-            .child(button(
-                "shortcuts-edit",
-                "Edit shortcuts",
-                ButtonKind::Secondary,
-                true,
-                &p,
-                cx.listener(|_this, _e: &gpui::ClickEvent, _w, cx| {
-                    cx.emit(AppRequest::CloseDialog);
-                    cx.emit(AppRequest::Open(DialogKind::Settings(
-                        SettingsSection::Keybindings,
-                    )));
-                }),
-            ))
-            .child(button(
-                "shortcuts-close",
-                "Close",
-                ButtonKind::Primary,
-                true,
-                &p,
-                cx.listener(|_this, _e: &gpui::ClickEvent, _w, cx| {
-                    cx.emit(AppRequest::CloseDialog)
-                }),
-            ));
+            .child(
+                Btn::secondary("shortcuts-edit", "Edit shortcuts", &p).on(cx.listener(
+                    |_this, _e: &gpui::ClickEvent, _w, cx| {
+                        cx.emit(AppRequest::CloseDialog);
+                        cx.emit(AppRequest::Open(DialogKind::Settings(
+                            SettingsSection::Keybindings,
+                        )));
+                    },
+                )),
+            )
+            .child(Btn::primary("shortcuts-close", "Close", &p).on(cx.listener(
+                |_this, _e: &gpui::ClickEvent, _w, cx| cx.emit(AppRequest::CloseDialog),
+            )));
         div()
             .id("shortcuts-dialog")
             .track_focus(&self.focus)
@@ -207,12 +195,11 @@ impl AboutDialog {
 impl Render for AboutDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
-        let mut body = div().flex().flex_col().gap(px(6.0));
+        let mut body = div().vbox().gap(px(6.0));
         for (label, value) in discover::about_rows(&self.info) {
             body = body.child(
                 div()
-                    .flex()
-                    .flex_row()
+                    .hbox()
                     .gap(px(12.0))
                     .child(
                         div()
@@ -228,41 +215,26 @@ impl Render for AboutDialog {
         let footer = div()
             .flex()
             .gap(px(8.0))
-            .child(button(
-                "about-copy",
-                "Copy",
-                ButtonKind::Secondary,
-                true,
-                &p,
-                cx.listener(move |_this, _e: &gpui::ClickEvent, _w, cx| {
+            .child(Btn::secondary("about-copy", "Copy", &p).on(cx.listener(
+                move |_this, _e: &gpui::ClickEvent, _w, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                     cx.emit(AppRequest::Toast(
                         crate::ui::toast::ToastLevel::Success,
                         "Copied to clipboard".into(),
                     ));
-                }),
-            ))
-            .child(button(
-                "about-check",
-                "Check for updates",
-                ButtonKind::Secondary,
-                true,
-                &p,
-                cx.listener(|_this, _e: &gpui::ClickEvent, _w, cx| {
-                    cx.emit(AppRequest::CloseDialog);
-                    cx.emit(AppRequest::Run(crate::actions::Action::CheckForUpdates));
-                }),
-            ))
-            .child(button(
-                "about-close",
-                "Close",
-                ButtonKind::Primary,
-                true,
-                &p,
-                cx.listener(|_this, _e: &gpui::ClickEvent, _w, cx| {
-                    cx.emit(AppRequest::CloseDialog)
-                }),
-            ));
+                },
+            )))
+            .child(
+                Btn::secondary("about-check", "Check for updates", &p).on(cx.listener(
+                    |_this, _e: &gpui::ClickEvent, _w, cx| {
+                        cx.emit(AppRequest::CloseDialog);
+                        cx.emit(AppRequest::Run(crate::actions::Action::CheckForUpdates));
+                    },
+                )),
+            )
+            .child(Btn::primary("about-close", "Close", &p).on(cx.listener(
+                |_this, _e: &gpui::ClickEvent, _w, cx| cx.emit(AppRequest::CloseDialog),
+            )));
         div()
             .id("about-dialog")
             .track_focus(&self.focus)
