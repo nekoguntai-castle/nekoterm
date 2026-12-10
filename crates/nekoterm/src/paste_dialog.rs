@@ -16,7 +16,7 @@ use crate::ui::flex::LayoutExt;
 use crate::ui::list::virtual_list;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, Palette, hsla};
-use crate::ui::widgets::{ButtonKind, button, checkbox};
+use crate::ui::widgets::{Btn, checkbox};
 use gpui::{
     AnyElement, Context, EventEmitter, FocusHandle, Focusable, HighlightStyle, InteractiveElement,
     IntoElement, KeyDownEvent, KeyUpEvent, ParentElement, Render, Styled, StyledText,
@@ -339,37 +339,25 @@ impl Render for PasteDialog {
             .flex()
             .gap(px(8.0))
             .child(
-                button(
-                    "paste-cancel",
-                    "Cancel",
-                    ButtonKind::Secondary,
-                    true,
-                    &p,
-                    cx.listener(|this, e: &gpui::ClickEvent, _w, cx| {
+                Btn::secondary("paste-cancel", "Cancel", &p)
+                    .on(cx.listener(|this, e: &gpui::ClickEvent, _w, cx| {
                         if !this.keyboard_click_too_early(e) {
                             cx.emit(AppRequest::CloseDialog)
                         }
-                    }),
-                )
-                .track_focus(&self.cancel_focus),
+                    }))
+                    .track_focus(&self.cancel_focus),
             )
             .child(
-                button(
-                    "paste-confirm",
-                    "Paste",
-                    ButtonKind::Danger,
-                    true,
-                    &p,
-                    cx.listener(|this, e: &gpui::ClickEvent, window, cx| {
+                Btn::danger("paste-confirm", "Paste", &p)
+                    .on(cx.listener(|this, e: &gpui::ClickEvent, window, cx| {
                         // A pointer click counts too: the dialog can appear under a click.
                         if !confirm_click_in_grace(true, this.opened, std::time::Instant::now())
                             && !this.keyboard_click_too_early(e)
                         {
                             this.confirm(window, cx)
                         }
-                    }),
-                )
-                .track_focus(&self.confirm_focus),
+                    }))
+                    .track_focus(&self.confirm_focus),
             )
             .into_any_element();
         div()

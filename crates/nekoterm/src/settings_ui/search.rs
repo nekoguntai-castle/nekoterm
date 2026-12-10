@@ -23,7 +23,7 @@ use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{Palette, hsla};
 use crate::ui::scroll::ensure_visible;
 use crate::ui::toast::ToastLevel;
-use crate::ui::widgets::{ButtonKind, button, focus_ring, message};
+use crate::ui::widgets::{Btn, focus_ring, message};
 use gpui::{
     AnyElement, App, Context, Div, ElementId, Focusable, InteractiveElement, IntoElement,
     MouseButton, ParentElement, PathBuilder, StatefulInteractiveElement, Styled, Window, canvas,
@@ -816,14 +816,16 @@ impl SettingsDialog {
         if self.changed_since_opened().is_empty() {
             return None;
         }
-        Some(div().child(button(
-            "settings-revert",
-            "Revert changes made since Settings opened",
-            ButtonKind::Secondary,
-            true,
-            p,
-            cx.listener(|this, _e, _w, cx| this.revert_since_opened(cx)),
-        )))
+        Some(
+            div().child(
+                Btn::secondary(
+                    "settings-revert",
+                    "Revert changes made since Settings opened",
+                    p,
+                )
+                .on(cx.listener(|this, _e, _w, cx| this.revert_since_opened(cx))),
+            ),
+        )
     }
 
     /// The result rows (direct children of the scroll area, so the selection can be scrolled to).

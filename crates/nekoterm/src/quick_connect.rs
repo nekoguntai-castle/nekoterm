@@ -13,7 +13,7 @@ use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{self, hsla};
 use crate::ui::text_buffer::Charset;
 use crate::ui::text_field::{FieldEvent, TextField};
-use crate::ui::widgets::{ButtonKind, button, checkbox, segment, segmented_fit};
+use crate::ui::widgets::{Btn, checkbox, segment, segmented_fit};
 use gpui::{
     AppContext, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
@@ -505,14 +505,10 @@ impl Render for QuickConnect {
                     cx.notify();
                 }),
             ))
-            .child(button(
-                "qc-connect",
-                "Connect",
-                ButtonKind::Primary,
-                true,
-                &p,
-                cx.listener(|this, _e, _w, cx| this.submit(cx)),
-            ));
+            .child(
+                Btn::primary("qc-connect", "Connect", &p)
+                    .on(cx.listener(|this, _e, _w, cx| this.submit(cx))),
+            );
         let mut col = div()
             .id("quick-connect")
             .track_focus(&self.focus)
@@ -540,13 +536,8 @@ impl Render for QuickConnect {
                     )
                     .child(div().flex_1().child(self.host.clone()))
                     .child(
-                        button(
-                            "qc-save",
-                            "Save as bookmark",
-                            ButtonKind::Secondary,
-                            true,
-                            &p,
-                            cx.listener(|this, _e, _w, cx| {
+                        Btn::secondary("qc-save", "Save as bookmark", &p)
+                            .on(cx.listener(|this, _e, _w, cx| {
                                 let f = this.fields(cx);
                                 if f.host.trim().is_empty() {
                                     return;
@@ -555,9 +546,8 @@ impl Render for QuickConnect {
                                     Ok(t) => cx.emit(AppRequest::SaveQuickAsBookmark(t)),
                                     Err(e) => this.compose_failed(e, cx),
                                 }
-                            }),
-                        )
-                        .debug_selector(|| "qc-save".to_string()),
+                            }))
+                            .debug_selector(|| "qc-save".to_string()),
                     )
                     .child(
                         div()

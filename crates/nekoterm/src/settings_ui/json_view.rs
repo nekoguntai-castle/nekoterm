@@ -19,7 +19,7 @@
 use super::{SettingsDialog, Write};
 use crate::app::{AppRequest, with_store};
 use crate::ui::toast::ToastLevel;
-use crate::ui::widgets::{ButtonKind, button};
+use crate::ui::widgets::Btn;
 use gpui::{Context, Div, ParentElement, Styled, Task};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -278,14 +278,10 @@ impl SettingsDialog {
         p: &crate::ui::palette::Palette,
         cx: &mut Context<Self>,
     ) -> Div {
-        gpui::div().flex_none().child(button(
-            "settings-open-json",
-            "Open settings as JSON",
-            ButtonKind::Secondary,
-            true,
-            p,
-            cx.listener(|this, _e, _w, cx| this.open_json(cx)),
-        ))
+        gpui::div().flex_none().child(
+            Btn::secondary("settings-open-json", "Open settings as JSON", p)
+                .on(cx.listener(|this, _e, _w, cx| this.open_json(cx))),
+        )
     }
 
     fn open_json(&mut self, cx: &mut Context<Self>) {

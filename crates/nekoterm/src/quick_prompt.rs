@@ -13,7 +13,7 @@ use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
-use crate::ui::widgets::{ButtonKind, button, message};
+use crate::ui::widgets::{Btn, ButtonKind, button, message};
 use gpui::{
     AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
     IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, Styled, Subscription, Window,
@@ -408,15 +408,9 @@ impl Render for QuickCommandPromptDialog {
             .flex()
             .gap(px(8.0))
             .child(
-                button(
-                    "quick-prompt-cancel",
-                    "Cancel",
-                    ButtonKind::Secondary,
-                    true,
-                    &p,
-                    cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::CloseDialog)),
-                )
-                .track_focus(&self.cancel_focus),
+                Btn::secondary("quick-prompt-cancel", "Cancel", &p)
+                    .on(cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::CloseDialog)))
+                    .track_focus(&self.cancel_focus),
             )
             .child(
                 button(

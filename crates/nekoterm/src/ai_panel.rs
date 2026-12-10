@@ -38,7 +38,7 @@ use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toast::ToastLevel;
-use crate::ui::widgets::{ButtonKind, button, checkbox, message};
+use crate::ui::widgets::{Btn, checkbox, message};
 
 pub const AI_PROVIDER_KEY: &str = "ui.ai_provider";
 pub const AI_ENDPOINT_KEY: &str = "ui.ai_endpoint";
@@ -1028,24 +1028,19 @@ impl Render for AiPanel {
                 div()
                     .hbox()
                     .gap(px(4.0))
-                    .child(button(
-                        "ai-clear",
-                        "Clear",
-                        ButtonKind::Ghost,
-                        !self.messages.is_empty()
-                            || self.pending_user.is_some()
-                            || self.mcp_output.is_some(),
-                        &p,
-                        cx.listener(|this, _e, _w, cx| this.clear_history(cx)),
-                    ))
-                    .child(button(
-                        "ai-close",
-                        "×",
-                        ButtonKind::Ghost,
-                        true,
-                        &p,
-                        cx.listener(|_this, _e, _w, cx| cx.emit(AiPanelEvent::Close)),
-                    )),
+                    .child(
+                        Btn::ghost("ai-clear", "Clear", &p)
+                            .enabled(
+                                !self.messages.is_empty()
+                                    || self.pending_user.is_some()
+                                    || self.mcp_output.is_some(),
+                            )
+                            .on(cx.listener(|this, _e, _w, cx| this.clear_history(cx))),
+                    )
+                    .child(
+                        Btn::ghost("ai-close", "×", &p)
+                            .on(cx.listener(|_this, _e, _w, cx| cx.emit(AiPanelEvent::Close))),
+                    ),
             );
 
         let mut history = scroll_container("ai-history", &self.scroll, &p)
@@ -1069,16 +1064,9 @@ impl Render for AiPanel {
                         "AI Assistant is disabled by default. Configure a local or HTTPS provider in Settings.",
                         p.text_dim,
                     ))
-                    .child(button(
-                        "ai-open-settings",
-                        "Configure in Settings...",
-                        ButtonKind::Secondary,
-                        true,
-                        &p,
-                        cx.listener(|_t, _e, _w, cx| {
+                    .child(Btn::secondary("ai-open-settings", "Configure in Settings...", &p).on(cx.listener(|_t, _e, _w, cx| {
                             cx.emit(AiPanelEvent::OpenSettings(SettingsSection::Ai))
-                        }),
-                    )),
+                        }))),
             );
         }
 
@@ -1161,26 +1149,30 @@ impl Render for AiPanel {
                             div()
                                 .hbox()
                                 .gap(px(6.0))
-                                .child(button(
-                                    gpui::ElementId::Name(format!("ai-ins-{mi}-{ci}").into()),
-                                    "Insert (no Enter)",
-                                    ButtonKind::Secondary,
-                                    true,
-                                    &p,
-                                    cx.listener(move |_t, _e, _w, cx| {
-                                        cx.emit(AiPanelEvent::InsertCommand(cmd_insert.clone()))
-                                    }),
-                                ))
-                                .child(button(
-                                    gpui::ElementId::Name(format!("ai-run-{mi}-{ci}").into()),
-                                    "Run in terminal...",
-                                    ButtonKind::Danger,
-                                    true,
-                                    &p,
-                                    cx.listener(move |_t, _e, _w, cx| {
-                                        cx.emit(AiPanelEvent::RunCommand(cmd_run.clone()))
-                                    }),
-                                )),
+                                .child(
+                                    Btn::secondary(
+                                        gpui::ElementId::Name(format!("ai-ins-{mi}-{ci}").into()),
+                                        "Insert (no Enter)",
+                                        &p,
+                                    )
+                                    .on(cx.listener(
+                                        move |_t, _e, _w, cx| {
+                                            cx.emit(AiPanelEvent::InsertCommand(cmd_insert.clone()))
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    Btn::danger(
+                                        gpui::ElementId::Name(format!("ai-run-{mi}-{ci}").into()),
+                                        "Run in terminal...",
+                                        &p,
+                                    )
+                                    .on(cx.listener(
+                                        move |_t, _e, _w, cx| {
+                                            cx.emit(AiPanelEvent::RunCommand(cmd_run.clone()))
+                                        },
+                                    )),
+                                ),
                         ),
                 );
             }
@@ -1213,14 +1205,10 @@ impl Render for AiPanel {
                             .text_color(hsla(p.text_dim))
                             .child("MCP Tools (explicit confirmation required)"),
                     )
-                    .child(button(
-                        "ai-mcp-manage",
-                        "Manage...",
-                        ButtonKind::Ghost,
-                        true,
-                        &p,
-                        cx.listener(|_t, _e, _w, cx| cx.emit(AiPanelEvent::ManageMcp)),
-                    )),
+                    .child(
+                        Btn::ghost("ai-mcp-manage", "Manage...", &p)
+                            .on(cx.listener(|_t, _e, _w, cx| cx.emit(AiPanelEvent::ManageMcp))),
+                    ),
             );
 
         if enabled_servers.is_empty() {
@@ -1246,38 +1234,42 @@ impl Render for AiPanel {
                             .truncate()
                             .child(display_text(&srv.name, 40)),
                     )
-                    .child(button(
-                        gpui::ElementId::Name(format!("ai-mcp-load-{si}").into()),
-                        if loading { "Loading..." } else { "Load tools" },
-                        ButtonKind::Secondary,
-                        !loading,
-                        &p,
-                        cx.listener(move |this, _e, _w, cx| {
+                    .child(
+                        Btn::secondary(
+                            gpui::ElementId::Name(format!("ai-mcp-load-{si}").into()),
+                            if loading { "Loading..." } else { "Load tools" },
+                            &p,
+                        )
+                        .enabled(!loading)
+                        .on(cx.listener(move |this, _e, _w, cx| {
                             this.load_mcp_tools(srv_load.clone(), cx);
-                        }),
-                    ));
+                        })),
+                    );
                 mcp_strip = mcp_strip.child(srv_row);
                 if let Some(tools) = self.mcp_tools.get(&srv.id) {
                     let mut tools_wrap = div().hbox().flex_wrap().gap(px(4.0));
                     for (ti, tool) in tools.iter().enumerate() {
                         let srv_call = srv.clone();
                         let tool_call = tool.clone();
-                        tools_wrap = tools_wrap.child(button(
-                            gpui::ElementId::Name(format!("ai-mcp-tool-{si}-{ti}").into()),
-                            display_text(&tool.name, 32),
-                            ButtonKind::Secondary,
-                            !loading,
-                            &p,
-                            cx.listener(move |this, _e, _w, cx| {
-                                if !loading {
-                                    this.confirm_mcp_tool_call(
-                                        srv_call.clone(),
-                                        tool_call.clone(),
-                                        cx,
-                                    );
-                                }
-                            }),
-                        ));
+                        tools_wrap = tools_wrap.child(
+                            Btn::secondary(
+                                gpui::ElementId::Name(format!("ai-mcp-tool-{si}-{ti}").into()),
+                                display_text(&tool.name, 32),
+                                &p,
+                            )
+                            .enabled(!loading)
+                            .on(cx.listener(
+                                move |this, _e, _w, cx| {
+                                    if !loading {
+                                        this.confirm_mcp_tool_call(
+                                            srv_call.clone(),
+                                            tool_call.clone(),
+                                            cx,
+                                        );
+                                    }
+                                },
+                            )),
+                        );
                     }
                     mcp_strip = mcp_strip.child(tools_wrap);
                 }
@@ -1310,13 +1302,8 @@ impl Render for AiPanel {
                                         "MCP output"
                                     }),
                             )
-                            .child(button(
-                                "ai-mcp-copy",
-                                "Copy",
-                                ButtonKind::Ghost,
-                                true,
-                                &p,
-                                cx.listener(move |_t, _e, _w, cx| {
+                            .child(Btn::ghost("ai-mcp-copy", "Copy", &p).on(cx.listener(
+                                move |_t, _e, _w, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
                                         copy_text.clone(),
                                     ));
@@ -1324,8 +1311,8 @@ impl Render for AiPanel {
                                         ToastLevel::Info,
                                         "Copied MCP tool output.".into(),
                                     ));
-                                }),
-                            )),
+                                },
+                            ))),
                     )
                     .child(
                         div()
@@ -1378,23 +1365,16 @@ impl Render for AiPanel {
         let sending = self.in_flight.is_some();
         let mut actions_row = div().hbox().justify_end().gap(px(6.0));
         if sending {
-            actions_row = actions_row.child(button(
-                "ai-cancel",
-                "Cancel",
-                ButtonKind::Secondary,
-                true,
-                &p,
-                cx.listener(|this, _e, _w, cx| this.cancel_in_flight(cx)),
-            ));
+            actions_row = actions_row.child(
+                Btn::secondary("ai-cancel", "Cancel", &p)
+                    .on(cx.listener(|this, _e, _w, cx| this.cancel_in_flight(cx))),
+            );
         }
-        actions_row = actions_row.child(button(
-            "ai-send",
-            if sending { "Sending..." } else { "Send" },
-            ButtonKind::Primary,
-            !sending,
-            &p,
-            cx.listener(|this, _e, _w, cx| this.request_send(cx)),
-        ));
+        actions_row = actions_row.child(
+            Btn::primary("ai-send", if sending { "Sending..." } else { "Send" }, &p)
+                .enabled(!sending)
+                .on(cx.listener(|this, _e, _w, cx| this.request_send(cx))),
+        );
         composer = composer.child(actions_row);
 
         div()

@@ -7,9 +7,7 @@ use crate::app::bg_in;
 use crate::streams::form::{StreamForm, Tri};
 use crate::ui::flex::LayoutExt;
 use crate::ui::select::{Select, SelectEvent, SelectOption};
-use crate::ui::widgets::{
-    ButtonKind, button, checkbox, form_row, message, section_title, segment, segmented,
-};
+use crate::ui::widgets::{Btn, checkbox, form_row, message, section_title, segment, segmented};
 use gpui::{
     AppContext, ClickEvent, Context, Entity, IntoElement, ParentElement, Styled, Subscription,
     Window, div, px,
@@ -310,14 +308,10 @@ impl BookmarkEditor {
                     .gap(px(8.0))
                     .child(message(pr.clone(), p.warn));
                 if self.status.unlock {
-                    warn = warn.child(button(
-                        "unlock",
-                        "Unlock...",
-                        ButtonKind::Secondary,
-                        true,
-                        &p,
-                        cx.listener(|this, _e, _w, cx| this.unlock(cx)),
-                    ));
+                    warn = warn.child(
+                        Btn::secondary("unlock", "Unlock...", &p)
+                            .on(cx.listener(|this, _e, _w, cx| this.unlock(cx))),
+                    );
                 }
                 c = c.child(warn);
             }
@@ -363,14 +357,15 @@ impl BookmarkEditor {
                     .gap(px(6.0))
                     .items_start()
                     .child(self.st_ui.port_select.clone())
-                    .child(button(
-                        "ports-refresh",
-                        if loading { "Searching..." } else { "Refresh" },
-                        ButtonKind::Secondary,
-                        !loading,
-                        &p,
-                        cx.listener(|this, _e, w, cx| this.refresh_ports(w, cx)),
-                    )),
+                    .child(
+                        Btn::secondary(
+                            "ports-refresh",
+                            if loading { "Searching..." } else { "Refresh" },
+                            &p,
+                        )
+                        .enabled(!loading)
+                        .on(cx.listener(|this, _e, w, cx| this.refresh_ports(w, cx))),
+                    ),
             )
             .child(self.field("s_port"));
         c = c.child(form_row(

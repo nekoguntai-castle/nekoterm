@@ -12,7 +12,7 @@ use crate::ui::palette::{Palette, hsla};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::tiles::{Dir, FocusTarget, SplitDirection};
 use crate::ui::toolbar::{ToolbarDrag, ToolbarDragSource, ToolbarEditHooks, item_display_label};
-use crate::ui::widgets::{self, ButtonKind, button, checkbox, section_title, segment, segmented};
+use crate::ui::widgets::{self, Btn, checkbox, section_title, segment, segmented};
 use gpui::{
     App, AppContext, Context, Div, DragMoveEvent, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
@@ -966,28 +966,29 @@ impl ToolbarEditor {
                 {
                     let m_id = menu_id;
                     let e_id = entry_id_menu;
-                    row = row.child(button(
-                        SharedString::from(format!("tb-cat-menu-{}", entry.id)),
-                        "+ Menu",
-                        ButtonKind::Secondary,
-                        true,
-                        &p,
-                        cx.listener(move |this, _, _, cx| {
+                    row = row.child(
+                        Btn::secondary(
+                            SharedString::from(format!("tb-cat-menu-{}", entry.id)),
+                            "+ Menu",
+                            &p,
+                        )
+                        .on(cx.listener(move |this, _, _, cx| {
                             this.add_from_catalog(&e_id, None, Some(&m_id), cx);
-                        }),
-                    ));
+                        })),
+                    );
                 }
 
-                row = row.child(button(
-                    SharedString::from(format!("tb-cat-add-{}", entry.id)),
-                    "Add",
-                    ButtonKind::Secondary,
-                    self.working.items.len() < nekoterm_store::toolbar::MAX_ITEMS,
-                    &p,
-                    cx.listener(move |this, _, _, cx| {
+                row = row.child(
+                    Btn::secondary(
+                        SharedString::from(format!("tb-cat-add-{}", entry.id)),
+                        "Add",
+                        &p,
+                    )
+                    .enabled(self.working.items.len() < nekoterm_store::toolbar::MAX_ITEMS)
+                    .on(cx.listener(move |this, _, _, cx| {
                         this.add_from_catalog(&entry_id, None, None, cx);
-                    }),
-                ));
+                    })),
+                );
 
                 list = list.child(row);
             }
@@ -1042,30 +1043,26 @@ impl ToolbarEditor {
             .hbox()
             .flex_wrap()
             .gap_1p5()
-            .child(button(
-                "tb-ed-prev",
-                if is_child { "Move up" } else { "Move left" },
-                ButtonKind::Secondary,
-                true,
-                &p,
-                cx.listener(|this, _, _, cx| this.step_selected(false, cx)),
-            ))
-            .child(button(
-                "tb-ed-next",
-                if is_child { "Move down" } else { "Move right" },
-                ButtonKind::Secondary,
-                true,
-                &p,
-                cx.listener(|this, _, _, cx| this.step_selected(true, cx)),
-            ))
-            .child(button(
-                "tb-ed-remove",
-                "Remove",
-                ButtonKind::Danger,
-                true,
-                &p,
-                cx.listener(move |this, _, _, cx| this.remove_item(&id_rm, cx)),
-            ));
+            .child(
+                Btn::secondary(
+                    "tb-ed-prev",
+                    if is_child { "Move up" } else { "Move left" },
+                    &p,
+                )
+                .on(cx.listener(|this, _, _, cx| this.step_selected(false, cx))),
+            )
+            .child(
+                Btn::secondary(
+                    "tb-ed-next",
+                    if is_child { "Move down" } else { "Move right" },
+                    &p,
+                )
+                .on(cx.listener(|this, _, _, cx| this.step_selected(true, cx))),
+            )
+            .child(
+                Btn::danger("tb-ed-remove", "Remove", &p)
+                    .on(cx.listener(move |this, _, _, cx| this.remove_item(&id_rm, cx))),
+            );
 
         let mut body = div()
             .id("tb-ed-inspector-scroll")
@@ -1489,44 +1486,38 @@ impl ToolbarEditor {
                                     .text_color(hsla(p.text_dim))
                                     .child("Step:"),
                             )
-                            .child(button(
-                                "tb-arg-step-dn",
-                                "-",
-                                ButtonKind::Secondary,
-                                step_cur > 1,
-                                &p,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.apply_selected_action(
-                                        Action::ResizePane {
-                                            direction: dir_cur,
-                                            step: step_cur.saturating_sub(1).max(1),
-                                        },
-                                        cx,
-                                    );
-                                }),
-                            ))
+                            .child(
+                                Btn::secondary("tb-arg-step-dn", "-", &p)
+                                    .enabled(step_cur > 1)
+                                    .on(cx.listener(move |this, _, _, cx| {
+                                        this.apply_selected_action(
+                                            Action::ResizePane {
+                                                direction: dir_cur,
+                                                step: step_cur.saturating_sub(1).max(1),
+                                            },
+                                            cx,
+                                        );
+                                    })),
+                            )
                             .child(
                                 div()
                                     .text_size(px(12.0))
                                     .text_color(hsla(p.text))
                                     .child(format!("{step_cur}%")),
                             )
-                            .child(button(
-                                "tb-arg-step-up",
-                                "+",
-                                ButtonKind::Secondary,
-                                step_cur < 50,
-                                &p,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.apply_selected_action(
-                                        Action::ResizePane {
-                                            direction: dir_cur,
-                                            step: (step_cur + 1).min(50),
-                                        },
-                                        cx,
-                                    );
-                                }),
-                            )),
+                            .child(
+                                Btn::secondary("tb-arg-step-up", "+", &p)
+                                    .enabled(step_cur < 50)
+                                    .on(cx.listener(move |this, _, _, cx| {
+                                        this.apply_selected_action(
+                                            Action::ResizePane {
+                                                direction: dir_cur,
+                                                step: (step_cur + 1).min(50),
+                                            },
+                                            cx,
+                                        );
+                                    })),
+                            ),
                     )
             }
             Action::SwitchToTab { index } => self.choice_row(
@@ -1609,16 +1600,13 @@ impl ToolbarEditor {
                         .text_color(hsla(p.text_dim))
                         .child(format!("Menu items ({})", items.len())),
                 )
-                .child(button(
-                    "tb-menu-add-sep",
-                    "+ Separator",
-                    ButtonKind::Secondary,
-                    items.len() < nekoterm_store::toolbar::MAX_MENU_ITEMS,
-                    &p,
-                    cx.listener(move |this, _, _, cx| {
-                        this.add_from_catalog("layout-separator", None, Some(&m_id), cx);
-                    }),
-                )),
+                .child(
+                    Btn::secondary("tb-menu-add-sep", "+ Separator", &p)
+                        .enabled(items.len() < nekoterm_store::toolbar::MAX_MENU_ITEMS)
+                        .on(cx.listener(move |this, _, _, cx| {
+                            this.add_from_catalog("layout-separator", None, Some(&m_id), cx);
+                        })),
+                ),
         );
 
         if items.is_empty() {
@@ -1656,48 +1644,30 @@ impl ToolbarEditor {
                             .text_color(hsla(p.text))
                             .child(item_display_label(child)),
                     )
-                    .child(button(
-                        ("tb-mc-up", ix),
-                        "\u{2191}",
-                        ButtonKind::Ghost,
-                        true,
-                        &p,
-                        cx.listener(move |this, _, _, cx| {
+                    .child(Btn::ghost(("tb-mc-up", ix), "\u{2191}", &p).on(cx.listener(
+                        move |this, _, _, cx| {
                             this.working.step_item(&cid_up, false);
                             cx.notify();
-                        }),
-                    ))
-                    .child(button(
-                        ("tb-mc-dn", ix),
-                        "\u{2193}",
-                        ButtonKind::Ghost,
-                        true,
-                        &p,
-                        cx.listener(move |this, _, _, cx| {
+                        },
+                    )))
+                    .child(Btn::ghost(("tb-mc-dn", ix), "\u{2193}", &p).on(cx.listener(
+                        move |this, _, _, cx| {
                             this.working.step_item(&cid_dn, true);
                             cx.notify();
-                        }),
-                    ))
-                    .child(button(
-                        ("tb-mc-edit", ix),
-                        "Edit",
-                        ButtonKind::Secondary,
-                        true,
-                        &p,
-                        cx.listener(move |this, _, _, cx| {
-                            this.select_item(Some(cid_edit.clone()), cx);
-                        }),
-                    ))
-                    .child(button(
-                        ("tb-mc-rm", ix),
-                        "\u{00d7}",
-                        ButtonKind::Ghost,
-                        true,
-                        &p,
-                        cx.listener(move |this, _, _, cx| {
+                        },
+                    )))
+                    .child(
+                        Btn::secondary(("tb-mc-edit", ix), "Edit", &p).on(cx.listener(
+                            move |this, _, _, cx| {
+                                this.select_item(Some(cid_edit.clone()), cx);
+                            },
+                        )),
+                    )
+                    .child(Btn::ghost(("tb-mc-rm", ix), "\u{00d7}", &p).on(cx.listener(
+                        move |this, _, _, cx| {
                             this.remove_item(&cid_rm, cx);
-                        }),
-                    )),
+                        },
+                    ))),
             );
         }
         col
@@ -1786,35 +1756,23 @@ impl ToolbarEditor {
                     .gap_2()
                     .child(label_seg)
                     .child(pos_seg)
-                    .child(button(
-                        "tb-ed-reset",
-                        "Reset to default",
-                        ButtonKind::Secondary,
-                        true,
-                        &p,
-                        cx.listener(|this, _, _, cx| this.reset_to_default(cx)),
-                    )),
+                    .child(
+                        Btn::secondary("tb-ed-reset", "Reset to default", &p)
+                            .on(cx.listener(|this, _, _, cx| this.reset_to_default(cx))),
+                    ),
             )
             .child(
                 div()
                     .hbox_center()
                     .gap_2()
-                    .child(button(
-                        "tb-ed-cancel",
-                        "Cancel",
-                        ButtonKind::Secondary,
-                        true,
-                        &p,
-                        cx.listener(|this, _, _, cx| this.emit_cancel(cx)),
-                    ))
-                    .child(button(
-                        "tb-ed-done",
-                        "Done",
-                        ButtonKind::Primary,
-                        true,
-                        &p,
-                        cx.listener(|this, _, _, cx| this.emit_done(cx)),
-                    )),
+                    .child(
+                        Btn::secondary("tb-ed-cancel", "Cancel", &p)
+                            .on(cx.listener(|this, _, _, cx| this.emit_cancel(cx))),
+                    )
+                    .child(
+                        Btn::primary("tb-ed-done", "Done", &p)
+                            .on(cx.listener(|this, _, _, cx| this.emit_done(cx))),
+                    ),
             )
     }
 }
@@ -1830,14 +1788,10 @@ impl Render for ToolbarEditor {
             && self.selected_id.as_deref() != Some(mid.as_str())
         {
             let m = mid.clone();
-            Some(button(
-                "tb-ed-back-menu",
-                "Back to menu",
-                ButtonKind::Secondary,
-                true,
-                &p,
-                cx.listener(move |this, _, _, cx| this.select_item(Some(m.clone()), cx)),
-            ))
+            Some(
+                Btn::secondary("tb-ed-back-menu", "Back to menu", &p)
+                    .on(cx.listener(move |this, _, _, cx| this.select_item(Some(m.clone()), cx))),
+            )
         } else {
             None
         };

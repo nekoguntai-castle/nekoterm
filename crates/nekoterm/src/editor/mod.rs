@@ -23,8 +23,8 @@ use crate::ui::text_buffer::Charset;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toast::ToastLevel;
 use crate::ui::widgets::{
-    ButtonKind, RowFocusPool, badge, button, checkbox, collapsible_header, form_row, message,
-    scroll_on_focus, section_title, segment, segmented, segmented_fit,
+    Btn, RowFocusPool, badge, checkbox, collapsible_header, form_row, message, scroll_on_focus,
+    section_title, segment, segmented, segmented_fit,
 };
 use form::{
     AuthEntry, FieldError, Fold, FormModel, FwdForm, FwdKind, HopForm, Kind, ProxyChoice, Severity,
@@ -2221,14 +2221,10 @@ impl BookmarkEditor {
             .gap(px(6.0))
             .items_start()
             .child(div().flex_1().child(self.field(id)))
-            .child(button(
-                eid(format!("browse-{id}")),
-                "Browse...",
-                ButtonKind::Secondary,
-                true,
-                &self.palette,
-                cx.listener(move |this, _e, w, cx| this.browse(idc.clone(), w, cx)),
-            ));
+            .child(
+                Btn::secondary(eid(format!("browse-{id}")), "Browse...", &self.palette)
+                    .on(cx.listener(move |this, _e, w, cx| this.browse(idc.clone(), w, cx))),
+            );
         form_row(label.to_string(), None, ctl, &self.palette)
     }
 
@@ -2246,34 +2242,24 @@ impl BookmarkEditor {
             let es = entries.to_vec();
             let (s1, s2, s3) = (set.clone(), set.clone(), set.clone());
             let (es1, es2) = (entries.to_vec(), entries.to_vec());
-            let up = button(
-                eid(format!("{id_prefix}-up-{i}")),
-                "\u{25b2}",
-                ButtonKind::Ghost,
-                i > 0,
-                p,
-                cx.listener(move |this, _e, _w, cx| {
+            let up = Btn::ghost(eid(format!("{id_prefix}-up-{i}")), "\u{25b2}", p)
+                .enabled(i > 0)
+                .on(cx.listener(move |this, _e, _w, cx| {
                     this.sync(cx);
                     let mut v = es1.clone();
                     v.swap(i, i - 1);
                     s1(&mut this.m, v);
                     this.on_changed(cx);
-                }),
-            );
-            let down = button(
-                eid(format!("{id_prefix}-down-{i}")),
-                "\u{25bc}",
-                ButtonKind::Ghost,
-                i + 1 < entries.len(),
-                p,
-                cx.listener(move |this, _e, _w, cx| {
+                }));
+            let down = Btn::ghost(eid(format!("{id_prefix}-down-{i}")), "\u{25bc}", p)
+                .enabled(i + 1 < entries.len())
+                .on(cx.listener(move |this, _e, _w, cx| {
                     this.sync(cx);
                     let mut v = es2.clone();
                     v.swap(i, i + 1);
                     s2(&mut this.m, v);
                     this.on_changed(cx);
-                }),
-            );
+                }));
             let cb = checkbox(
                 eid(format!("{id_prefix}-on-{i}")),
                 auth_label(a),
@@ -2697,14 +2683,10 @@ impl BookmarkEditor {
                 .gap(px(8.0))
                 .child(message(pr.clone(), p.warn));
             if self.status.unlock {
-                warn = warn.child(button(
-                    "unlock",
-                    "Unlock...",
-                    ButtonKind::Secondary,
-                    true,
-                    &p,
-                    cx.listener(|this, _e, _w, cx| this.unlock(cx)),
-                ));
+                warn = warn.child(
+                    Btn::secondary("unlock", "Unlock...", &p)
+                        .on(cx.listener(|this, _e, _w, cx| this.unlock(cx))),
+                );
             }
             c = c.child(warn);
         }
@@ -2950,59 +2932,49 @@ impl BookmarkEditor {
                 .rounded(px(6.0))
                 .border_1()
                 .border_color(hsla(p.border));
-            let head = div()
-                .flex_items_center()
-                .gap(px(6.0))
-                .child(badge(format!("Hop {}", i + 1), p.accent, p.accent_text))
-                .child(
-                    div()
-                        .flex_1()
-                        .text_color(hsla(p.text_dim))
-                        .child(if h.is_ref {
-                            "saved bookmark"
-                        } else {
-                            "inline host"
+            let head =
+                div()
+                    .flex_items_center()
+                    .gap(px(6.0))
+                    .child(badge(format!("Hop {}", i + 1), p.accent, p.accent_text))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_color(hsla(p.text_dim))
+                            .child(if h.is_ref {
+                                "saved bookmark"
+                            } else {
+                                "inline host"
+                            }),
+                    )
+                    .child(
+                        Btn::ghost(eid(format!("hop-up-{i}")), "\u{25b2}", &p)
+                            .enabled(i > 0)
+                            .on(cx.listener(move |this, _e, w, cx| {
+                                this.mutate(w, cx, |m, t| {
+                                    m.jumps.swap(i, i - 1);
+                                    t.swap_jumps(i, i - 1);
+                                })
+                            })),
+                    )
+                    .child(
+                        Btn::ghost(eid(format!("hop-down-{i}")), "\u{25bc}", &p)
+                            .enabled(i + 1 < n)
+                            .on(cx.listener(move |this, _e, w, cx| {
+                                this.mutate(w, cx, |m, t| {
+                                    m.jumps.swap(i, i + 1);
+                                    t.swap_jumps(i, i + 1);
+                                })
+                            })),
+                    )
+                    .child(Btn::secondary(eid(format!("hop-rm-{i}")), "Remove", &p).on(
+                        cx.listener(move |this, _e, w, cx| {
+                            this.mutate(w, cx, |m, t| {
+                                m.jumps.remove(i);
+                                t.remove_jump(i);
+                            })
                         }),
-                )
-                .child(button(
-                    eid(format!("hop-up-{i}")),
-                    "\u{25b2}",
-                    ButtonKind::Ghost,
-                    i > 0,
-                    &p,
-                    cx.listener(move |this, _e, w, cx| {
-                        this.mutate(w, cx, |m, t| {
-                            m.jumps.swap(i, i - 1);
-                            t.swap_jumps(i, i - 1);
-                        })
-                    }),
-                ))
-                .child(button(
-                    eid(format!("hop-down-{i}")),
-                    "\u{25bc}",
-                    ButtonKind::Ghost,
-                    i + 1 < n,
-                    &p,
-                    cx.listener(move |this, _e, w, cx| {
-                        this.mutate(w, cx, |m, t| {
-                            m.jumps.swap(i, i + 1);
-                            t.swap_jumps(i, i + 1);
-                        })
-                    }),
-                ))
-                .child(button(
-                    eid(format!("hop-rm-{i}")),
-                    "Remove",
-                    ButtonKind::Secondary,
-                    true,
-                    &p,
-                    cx.listener(move |this, _e, w, cx| {
-                        this.mutate(w, cx, |m, t| {
-                            m.jumps.remove(i);
-                            t.remove_jump(i);
-                        })
-                    }),
-                ));
+                    ));
             card = card.child(head);
             if h.is_ref {
                 if let Some(Some(s)) = self.hop_selects.get(i) {
@@ -3061,37 +3033,30 @@ impl BookmarkEditor {
             }
             col = col.child(card);
         }
-        col = col.child(
-            div()
-                .flex()
-                .gap(px(8.0))
-                .child(button(
-                    "add-hop-ref",
-                    "Add saved bookmark",
-                    ButtonKind::Secondary,
-                    !self.ssh_choices.is_empty(),
-                    &p,
-                    cx.listener(|this, _e, w, cx| {
-                        this.mutate(w, cx, |m, t| {
-                            m.jumps.push(HopForm::new_ref());
-                            t.push_jump();
-                        })
-                    }),
-                ))
-                .child(button(
-                    "add-hop-inline",
-                    "Add inline host",
-                    ButtonKind::Secondary,
-                    true,
-                    &p,
-                    cx.listener(|this, _e, w, cx| {
-                        this.mutate(w, cx, |m, t| {
-                            m.jumps.push(HopForm::new_inline());
-                            t.push_jump();
-                        })
-                    }),
-                )),
-        );
+        col =
+            col.child(
+                div()
+                    .flex()
+                    .gap(px(8.0))
+                    .child(
+                        Btn::secondary("add-hop-ref", "Add saved bookmark", &p)
+                            .enabled(!self.ssh_choices.is_empty())
+                            .on(cx.listener(|this, _e, w, cx| {
+                                this.mutate(w, cx, |m, t| {
+                                    m.jumps.push(HopForm::new_ref());
+                                    t.push_jump();
+                                })
+                            })),
+                    )
+                    .child(Btn::secondary("add-hop-inline", "Add inline host", &p).on(
+                        cx.listener(|this, _e, w, cx| {
+                            this.mutate(w, cx, |m, t| {
+                                m.jumps.push(HopForm::new_inline());
+                                t.push_jump();
+                            })
+                        }),
+                    )),
+            );
         col.into_any_element()
     }
 
@@ -3106,12 +3071,7 @@ impl BookmarkEditor {
                     .items_start()
                     .child(div().w(px(180.0)).child(self.field(&format!("env.{i}.k"))))
                     .child(div().flex_1().child(self.field(&format!("env.{i}.v"))))
-                    .child(button(
-                        eid(format!("env-rm-{i}")),
-                        "Remove",
-                        ButtonKind::Secondary,
-                        true,
-                        &p,
+                    .child(Btn::secondary(eid(format!("env-rm-{i}")), "Remove", &p).on(
                         cx.listener(move |this, _e, w, cx| {
                             this.mutate(w, cx, |m, t| {
                                 m.env.remove(i);
@@ -3121,19 +3081,15 @@ impl BookmarkEditor {
                     )),
             );
         }
-        col = col.child(div().child(button(
-            "env-add",
-            "Add variable",
-            ButtonKind::Secondary,
-            true,
-            &p,
-            cx.listener(|this, _e, w, cx| {
-                this.mutate(w, cx, |m, t| {
-                    m.env.push((String::new(), String::new()));
-                    t.push_env();
-                })
-            }),
-        )));
+        col =
+            col.child(div().child(
+                Btn::secondary("env-add", "Add variable", &p).on(cx.listener(|this, _e, w, cx| {
+                    this.mutate(w, cx, |m, t| {
+                        m.env.push((String::new(), String::new()));
+                        t.push_env();
+                    })
+                })),
+            ));
         form_row(
             "Environment",
             Some("Sent to the server; many servers accept only a few.".into()),
@@ -3184,12 +3140,7 @@ impl BookmarkEditor {
                         ],
                     ))
                     .child(div().flex_1())
-                    .child(button(
-                        eid(format!("fwd-rm-{i}")),
-                        "Remove",
-                        ButtonKind::Secondary,
-                        true,
-                        &p,
+                    .child(Btn::secondary(eid(format!("fwd-rm-{i}")), "Remove", &p).on(
                         cx.listener(move |this, _e, w, cx| {
                             this.mutate(w, cx, |m, t| {
                                 m.forwards.remove(i);
@@ -3227,19 +3178,16 @@ impl BookmarkEditor {
             }
             col = col.child(card);
         }
-        col = col.child(div().child(button(
-            "fwd-add",
-            "Add forward",
-            ButtonKind::Secondary,
-            true,
-            &p,
-            cx.listener(|this, _e, w, cx| {
-                this.mutate(w, cx, |m, t| {
-                    m.forwards.push(FwdForm::new());
-                    t.push_fwd();
-                })
-            }),
-        )));
+        col = col.child(
+            div().child(Btn::secondary("fwd-add", "Add forward", &p).on(cx.listener(
+                |this, _e, w, cx| {
+                    this.mutate(w, cx, |m, t| {
+                        m.forwards.push(FwdForm::new());
+                        t.push_fwd();
+                    })
+                },
+            ))),
+        );
         col.into_any_element()
     }
 
@@ -3272,14 +3220,10 @@ impl BookmarkEditor {
                 .gap(px(8.0))
                 .child(message(pr.clone(), p.warn));
             if self.status.unlock {
-                warn = warn.child(button(
-                    "unlock-rd",
-                    "Unlock...",
-                    ButtonKind::Secondary,
-                    true,
-                    &p,
-                    cx.listener(|this, _e, _w, cx| this.unlock(cx)),
-                ));
+                warn = warn.child(
+                    Btn::secondary("unlock-rd", "Unlock...", &p)
+                        .on(cx.listener(|this, _e, _w, cx| this.unlock(cx))),
+                );
             }
             c = c.child(warn);
         }
@@ -3609,14 +3553,12 @@ impl BookmarkEditor {
                     col = col.child(message(w.clone(), p.warn));
                 }
                 if self.test_needs_unlock {
-                    col = col.child(div().flex().child(button(
-                        "unlock-test",
-                        "Unlock the vault...",
-                        ButtonKind::Secondary,
-                        true,
-                        &p,
-                        cx.listener(|this, _e, _w, cx| this.unlock(cx)),
-                    )));
+                    col = col.child(
+                        div().flex().child(
+                            Btn::secondary("unlock-test", "Unlock the vault...", &p)
+                                .on(cx.listener(|this, _e, _w, cx| this.unlock(cx))),
+                        ),
+                    );
                 }
                 for s in &r.steps {
                     col = col.child(
@@ -3705,14 +3647,10 @@ impl Render for BookmarkEditor {
                 .gap(px(8.0))
                 .child(message(e.clone(), p.danger).flex_shrink().min_w(px(0.0)));
             if matches!(self.save_retry, SaveRetry::AfterUnlock { .. }) {
-                r = r.child(button(
-                    "unlock-save",
-                    "Unlock...",
-                    ButtonKind::Secondary,
-                    true,
-                    &p,
-                    cx.listener(|this, _e, _w, cx| this.unlock(cx)),
-                ));
+                r = r.child(
+                    Btn::secondary("unlock-save", "Unlock...", &p)
+                        .on(cx.listener(|this, _e, _w, cx| this.unlock(cx))),
+                );
             }
             status = status.child(r);
         } else if blocking
@@ -3745,44 +3683,39 @@ impl Render for BookmarkEditor {
             .flex()
             .gap(px(8.0))
             .when_ssh(!other && self.m.kind == Kind::Ssh, |d| {
-                d.child(button(
-                    "test-conn",
-                    if matches!(self.test, TestState::Running) {
-                        "Testing..."
-                    } else {
-                        "Test connection"
-                    },
-                    ButtonKind::Secondary,
-                    !matches!(self.test, TestState::Running) && ready,
-                    &p,
-                    cx.listener(|this, _e, w, cx| this.run_test(w, cx)),
-                ))
+                d.child(
+                    Btn::secondary(
+                        "test-conn",
+                        if matches!(self.test, TestState::Running) {
+                            "Testing..."
+                        } else {
+                            "Test connection"
+                        },
+                        &p,
+                    )
+                    .enabled(!matches!(self.test, TestState::Running) && ready)
+                    .on(cx.listener(|this, _e, w, cx| this.run_test(w, cx))),
+                )
             })
-            .child(button(
-                "editor-cancel",
-                if other { "Close" } else { "Cancel" },
-                ButtonKind::Secondary,
-                true,
-                &p,
-                cx.listener(|this, _e, w, cx| this.request_close(w, cx)),
-            ))
+            .child(
+                Btn::secondary("editor-cancel", if other { "Close" } else { "Cancel" }, &p)
+                    .on(cx.listener(|this, _e, w, cx| this.request_close(w, cx))),
+            )
             .when_ssh(!other, |d| {
-                d.child(button(
-                    "editor-save",
-                    if self.saving { "Saving..." } else { "Save" },
-                    ButtonKind::Primary,
-                    !self.saving && ready,
-                    &p,
-                    cx.listener(|this, _e, w, cx| this.try_save(w, cx)),
-                ))
-                .child(button(
-                    "editor-save-connect",
-                    "Save & Connect",
-                    ButtonKind::Secondary,
-                    !self.saving && ready,
-                    &p,
-                    cx.listener(|this, _e, w, cx| this.try_save_with(w, cx, true)),
-                ))
+                d.child(
+                    Btn::primary(
+                        "editor-save",
+                        if self.saving { "Saving..." } else { "Save" },
+                        &p,
+                    )
+                    .enabled(!self.saving && ready)
+                    .on(cx.listener(|this, _e, w, cx| this.try_save(w, cx))),
+                )
+                .child(
+                    Btn::secondary("editor-save-connect", "Save & Connect", &p)
+                        .enabled(!self.saving && ready)
+                        .on(cx.listener(|this, _e, w, cx| this.try_save_with(w, cx, true))),
+                )
             })
             .into_any_element();
         div()

@@ -11,7 +11,7 @@ use crate::confirm::{DANGER_GRACE, key_in_grace};
 use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
-use crate::ui::widgets::{ButtonKind, button};
+use crate::ui::widgets::Btn;
 use gpui::{
     Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
     ParentElement, Render, Styled, Window, div, px,
@@ -197,64 +197,40 @@ impl Render for AgentFwdTrustDialog {
             .flex_wrap()
             .gap(px(8.0))
             .child(
-                button(
-                    "agent-fwd-cancel",
-                    "Cancel",
-                    ButtonKind::Secondary,
-                    true,
-                    &p,
-                    cx.listener(|this, e: &gpui::ClickEvent, window, cx| {
+                Btn::secondary("agent-fwd-cancel", "Cancel", &p)
+                    .on(cx.listener(|this, e: &gpui::ClickEvent, window, cx| {
                         if !this.too_early_keyboard(e) {
                             this.answer(Answer::Cancel, window, cx)
                         }
-                    }),
-                )
-                .track_focus(&self.cancel_focus),
+                    }))
+                    .track_focus(&self.cancel_focus),
             )
             .child(
-                button(
-                    "agent-fwd-skip",
-                    "Skip forwarding",
-                    ButtonKind::Secondary,
-                    true,
-                    &p,
-                    cx.listener(|this, e: &gpui::ClickEvent, window, cx| {
+                Btn::secondary("agent-fwd-skip", "Skip forwarding", &p)
+                    .on(cx.listener(|this, e: &gpui::ClickEvent, window, cx| {
                         if !this.too_early_keyboard(e) {
                             this.answer(Answer::SkipForwarding, window, cx)
                         }
-                    }),
-                )
-                .track_focus(&self.skip_focus),
+                    }))
+                    .track_focus(&self.skip_focus),
             )
             .child(
-                button(
-                    "agent-fwd-allow-once",
-                    "Allow once",
-                    ButtonKind::Danger,
-                    true,
-                    &p,
-                    cx.listener(|this, _e: &gpui::ClickEvent, window, cx| {
+                Btn::danger("agent-fwd-allow-once", "Allow once", &p)
+                    .on(cx.listener(|this, _e: &gpui::ClickEvent, window, cx| {
                         if !this.danger_blocked() {
                             this.answer(Answer::AllowOnce, window, cx)
                         }
-                    }),
-                )
-                .track_focus(&self.allow_once_focus),
+                    }))
+                    .track_focus(&self.allow_once_focus),
             )
             .child(
-                button(
-                    "agent-fwd-remember",
-                    "Remember for this host",
-                    ButtonKind::Danger,
-                    true,
-                    &p,
-                    cx.listener(|this, _e: &gpui::ClickEvent, window, cx| {
+                Btn::danger("agent-fwd-remember", "Remember for this host", &p)
+                    .on(cx.listener(|this, _e: &gpui::ClickEvent, window, cx| {
                         if !this.danger_blocked() {
                             this.answer(Answer::RememberForHost, window, cx)
                         }
-                    }),
-                )
-                .track_focus(&self.remember_focus),
+                    }))
+                    .track_focus(&self.remember_focus),
             )
             .into_any_element();
         div()

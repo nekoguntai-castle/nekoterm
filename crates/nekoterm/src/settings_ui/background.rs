@@ -21,7 +21,7 @@ use crate::ui::tooltip::{with_tooltip, with_tooltip_max};
 /// The preset tiles sit side by side: a tooltip this wide stays over its own tile and the next.
 const PRESET_TIP_WIDTH: f32 = 200.0;
 use crate::ui::widgets::{
-    ButtonKind, button, focus_ring, form_row, form_row_stacked, message, section_title, segmented,
+    Btn, focus_ring, form_row, form_row_stacked, message, section_title, segmented,
 };
 use gpui::{
     AnyElement, App, AppContext, ClickEvent, Context, Div, ElementId, Entity, InteractiveElement,
@@ -579,30 +579,19 @@ impl SettingsDialog {
                 .hbox()
                 .gap(px(6.0))
                 .child(div().flex_1().child(self.bg.path.clone()))
-                .child(button(
-                    "bg-image-browse",
-                    "Browse...",
-                    ButtonKind::Secondary,
-                    true,
-                    p,
-                    cx.listener(|this, _e, _w, cx| this.bg_browse(None, cx)),
-                ))
-                .child(button(
-                    "bg-image-use",
-                    "Use",
-                    ButtonKind::Secondary,
-                    true,
-                    p,
-                    cx.listener(|this, _e, _w, cx| this.bg_use_typed_path(cx)),
-                ))
-                .child(button(
-                    "bg-image-remove",
-                    "Remove",
-                    ButtonKind::Secondary,
-                    has,
-                    p,
-                    cx.listener(|this, _e, _w, cx| this.bg_remove_image(cx)),
-                )),
+                .child(
+                    Btn::secondary("bg-image-browse", "Browse...", p)
+                        .on(cx.listener(|this, _e, _w, cx| this.bg_browse(None, cx))),
+                )
+                .child(
+                    Btn::secondary("bg-image-use", "Use", p)
+                        .on(cx.listener(|this, _e, _w, cx| this.bg_use_typed_path(cx))),
+                )
+                .child(
+                    Btn::secondary("bg-image-remove", "Remove", p)
+                        .enabled(has)
+                        .on(cx.listener(|this, _e, _w, cx| this.bg_remove_image(cx))),
+                ),
         );
         if let Some((ok, m)) = &self.bg.msg {
             col = col.child(message(m.clone(), if *ok { p.ok } else { p.danger }));
@@ -1094,25 +1083,18 @@ impl SettingsDialog {
                 div()
                     .hbox_center()
                     .gap(px(8.0))
-                    .child(button(
-                        "pf-bg-image-choose",
-                        "Choose...",
-                        ButtonKind::Secondary,
-                        true,
-                        p,
-                        cx.listener(|this, _e, _w, cx| this.pf_pick_image(cx)),
-                    ))
-                    .child(button(
-                        "pf-bg-image-none",
-                        "No picture",
-                        ButtonKind::Secondary,
-                        true,
-                        p,
-                        cx.listener(|this, _e, _w, cx| {
-                            this.pf.image_checks.next();
-                            this.pf_set_value(bg_image::KEY, Some(json!("")), cx);
-                        }),
-                    ))
+                    .child(
+                        Btn::secondary("pf-bg-image-choose", "Choose...", p)
+                            .on(cx.listener(|this, _e, _w, cx| this.pf_pick_image(cx))),
+                    )
+                    .child(
+                        Btn::secondary("pf-bg-image-none", "No picture", p).on(cx.listener(
+                            |this, _e, _w, cx| {
+                                this.pf.image_checks.next();
+                                this.pf_set_value(bg_image::KEY, Some(json!("")), cx);
+                            },
+                        )),
+                    )
                     .child(
                         div()
                             .text_size(px(12.0))

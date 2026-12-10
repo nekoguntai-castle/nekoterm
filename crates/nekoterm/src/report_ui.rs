@@ -9,7 +9,7 @@ use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
-use crate::ui::widgets::{ButtonKind, button, checkbox, message};
+use crate::ui::widgets::{Btn, checkbox, message};
 use gpui::{
     ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
     KeyDownEvent, ParentElement, Render, ScrollHandle, Styled, Window, div, px,
@@ -311,26 +311,23 @@ impl Render for ReportDialog {
         let footer = div()
             .flex()
             .gap(px(8.0))
-            .child(button(
-                "report-close",
-                "Close",
-                ButtonKind::Secondary,
-                true,
-                &p,
-                cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::CloseDialog)),
-            ))
-            .child(button(
-                "report-copy",
-                if self.copied {
-                    "Copied"
-                } else {
-                    "Copy to clipboard"
-                },
-                ButtonKind::Primary,
-                ready,
-                &p,
-                cx.listener(|this, _e, _w, cx| this.copy(cx)),
-            ))
+            .child(
+                Btn::secondary("report-close", "Close", &p)
+                    .on(cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::CloseDialog))),
+            )
+            .child(
+                Btn::primary(
+                    "report-copy",
+                    if self.copied {
+                        "Copied"
+                    } else {
+                        "Copy to clipboard"
+                    },
+                    &p,
+                )
+                .enabled(ready)
+                .on(cx.listener(|this, _e, _w, cx| this.copy(cx))),
+            )
             .into_any_element();
         div()
             .id("report-dialog")

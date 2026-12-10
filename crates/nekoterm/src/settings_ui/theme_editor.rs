@@ -9,7 +9,7 @@ use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{Palette, hsla};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toast::ToastLevel;
-use crate::ui::widgets::{ButtonKind, button, message, section_title};
+use crate::ui::widgets::{Btn, message, section_title};
 use gpui::{AppContext, Context, Div, Entity, ParentElement, Styled, Subscription, div, px};
 use nekoterm_store::Theme;
 
@@ -278,22 +278,8 @@ impl SettingsDialog {
                 div()
                     .flex()
                     .gap(px(8.0))
-                    .child(button(
-                        "theme-colors-save",
-                        "Save colours",
-                        ButtonKind::Primary,
-                        dirty && !self.te.saving.is_running(),
-                        p,
-                        cx.listener(|this, _e, _w, cx| this.te_save(cx)),
-                    ))
-                    .child(button(
-                        "theme-colors-revert",
-                        "Revert",
-                        ButtonKind::Secondary,
-                        dirty,
-                        p,
-                        cx.listener(|this, _e, _w, cx| this.te_revert(cx)),
-                    )),
+                    .child(Btn::primary("theme-colors-save", "Save colours", p).enabled(dirty && !self.te.saving.is_running()).on(cx.listener(|this, _e, _w, cx| this.te_save(cx))))
+                    .child(Btn::secondary("theme-colors-revert", "Revert", p).enabled(dirty).on(cx.listener(|this, _e, _w, cx| this.te_revert(cx)))),
             );
         if let Some((ok, m)) = &self.te.msg {
             col = col.child(message(m.clone(), if *ok { p.ok } else { p.danger }));
