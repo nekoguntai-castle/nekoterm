@@ -7089,7 +7089,13 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         if self.tmux_gateways.contains_key(&id) {
-            self.detach_tmux_gateway(id, tmux::TmuxEnd::GatewayClosed, window, cx);
+            self.end_tmux_gateway(
+                id,
+                tmux::TmuxEnd::GatewayClosed,
+                tmux::AfterDetach::KeepView,
+                window,
+                cx,
+            );
         }
         if self.ws.pane(id).is_some()
             && let Some(t) = back_to
