@@ -1477,6 +1477,8 @@ pub struct Root {
     tab_tear_off_hint: Rc<Cell<bool>>,
     quick: Option<(Entity<QuickConnect>, Vec<Subscription>)>,
     toasts: Entity<ToastHost>,
+    /// Toasts that carry an "Open folder" action, by toast id (newest last, a few kept).
+    folder_toasts: Vec<(u64, std::path::PathBuf)>,
     /// Tests: every toast this root pushed, in order (the toast queue merges identical texts, so
     /// its length does not count pushes).
     #[cfg(all(test, not(windows)))]
@@ -2065,6 +2067,7 @@ impl Root {
             toasts,
             #[cfg(all(test, not(windows)))]
             toast_log: Vec::new(),
+            folder_toasts: Vec::new(),
             pending: PendingQueue::default(),
             temporary: false,
             profile_existed: false,
@@ -2140,6 +2143,14 @@ impl Root {
                     if label == crate::shell_hint::ACTION =>
                 {
                     this.open_dialog(DialogKind::ShellSetup, window, cx);
+                }
+                crate::ui::toast::ToastEvent::Action { id, .. }
+                    if this.folder_toasts.iter().any(|(i, _)| i == id) =>
+                {
+                    if let Some(pos) = this.folder_toasts.iter().position(|(i, _)| i == id) {
+                        let (_, dir) = this.folder_toasts.remove(pos);
+                        this.open_folder_in_manager(dir, cx);
+                    }
                 }
                 _ => {}
             },
@@ -5721,6 +5732,28 @@ impl Root {
         .detach();
     }
 
+    /// Show a folder in the system file manager (off the UI thread), reporting a failure.
+    fn open_folder_in_manager(&mut self, dir: std::path::PathBuf, cx: &mut Context<Self>) {
+        let done = crate::streams::logging::open_folder(dir.clone());
+        cx.spawn(async move |this, cx| {
+            let r = done.await;
+            let _ = this.update(cx, |this, cx| match r {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => this.toast(
+                    ToastLevel::Error,
+                    format!("Could not open {}: {e}", dir.display()),
+                    cx,
+                ),
+                Err(_) => this.toast(
+                    ToastLevel::Error,
+                    format!("Could not open {}", dir.display()),
+                    cx,
+                ),
+            });
+        })
+        .detach();
+    }
+
     fn open_log_folder(&mut self, cx: &mut Context<Self>) {
         let dir = self
             .ws
@@ -9094,6 +9127,18 @@ impl Root {
                 self.connect_bookmark(bookmark_id, Dest::NewTabFresh, window, cx);
             }
             AppRequest::Toast(l, t) => self.toast(l, t, cx),
+            AppRequest::ToastOpenFolder(l, t, dir) => {
+                let text = crate::ui::display::message_text(&t);
+                #[cfg(all(test, not(windows)))]
+                self.toast_log.push(text.clone());
+                let id = self.toasts.update(cx, |h, cx| {
+                    h.push_with_action(l, text, "Open folder".into(), cx)
+                });
+                self.folder_toasts.push((id, dir));
+                if self.folder_toasts.len() > 8 {
+                    self.folder_toasts.remove(0);
+                }
+            }
             AppRequest::RevokeX11Host(fp) => self.revoke_x11_host(fp, cx),
             AppRequest::RevokeAgentFwdHost(fp) => self.revoke_agent_fwd_host(fp, cx),
             AppRequest::BookmarksChanged => {
@@ -22475,6 +22520,7 @@ mod gpui_tests {
                         waiting: 0,
                         failed: 0,
                         edits: 0,
+                        unsent: Vec::new(),
                         places: Vec::new(),
                     }
                 );
@@ -22531,6 +22577,7 @@ mod gpui_tests {
                         waiting: 0,
                         failed: 0,
                         edits: 0,
+                        unsent: Vec::new(),
                         places: Vec::new(),
                     }
                 );

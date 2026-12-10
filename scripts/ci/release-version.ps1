@@ -18,16 +18,8 @@ Set-StrictMode -Version 2.0
 if (-not $RepoRoot) { $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path }
 $root = $RepoRoot
 . (Join-Path $PSScriptRoot 'release-assets.ps1')
+. (Join-Path $PSScriptRoot '..\windows\lib.ps1')
 
-function Get-TomlTableValue([string]$File, [string]$Table, [string]$Key) {
-    $in = $false
-    foreach ($line in (Get-Content -LiteralPath $File)) {
-        $t = $line.Trim()
-        if ($t -match '^\[\[?\s*([^\]]+?)\s*\]\]?\s*(#.*)?$') { $in = ($Matches[1] -eq $Table); continue }
-        if ($in -and $t -match ('^' + [regex]::Escape($Key) + '\s*=\s*(.+?)\s*(#.*)?$')) { return $Matches[1] }
-    }
-    return $null
-}
 function Unquote([string]$v) { if ($v -and $v -match '^"([^"]+)"$') { $Matches[1] } else { $null } }
 
 $crateToml = Join-Path $root 'crates\nekoterm\Cargo.toml'

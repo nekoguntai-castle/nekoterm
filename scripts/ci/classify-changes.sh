@@ -89,6 +89,7 @@ while IFS= read -r f || [ -n "$f" ]; do
     | scripts/windows/* \
     | scripts/macos/* \
     | scripts/linux/* \
+    | scripts/gen-third-party.py \
     | scripts/ci/conpty-nupkg.sha256 | scripts/ci/minisign.sha256 \
     | packaging/macos/* \
     | packaging/linux/* \
