@@ -1306,3 +1306,94 @@ fn two_sessions_of_one_host_show_their_session_names(cx: &mut TestAppContext) {
         );
     });
 }
+
+#[gpui::test]
+fn a_new_window_shown_now_is_sized_for_the_view_without_switching_to_it(cx: &mut TestAppContext) {
+    // On-screen run: a window made with "+" stayed 80x24 on the host while the view was wider,
+    // until the view was switched away and back. The resize asked for while its sync applied was
+    // held back (inbound layout), and nothing asked again.
+    let (root, cx) = test_root(cx);
+    let (g, grid) = root.update_in(cx, |r, window, cx| {
+        let g = add_gateway_tab(r, "g", window, cx);
+        attach(r, &g, window, cx);
+        r.apply_sizes_public(window, cx);
+        // Let the attach-time resize go out, so only the new window's is left to look at.
+        std::thread::sleep(crate::tmux_ui::RESIZE_DEBOUNCE * 2);
+        let _ = r
+            .tmux_gateways
+            .get_mut(&g.id)
+            .map(|gw| gw.controller.flush_due_resizes(std::time::Instant::now()));
+        add_tmux_window_listed(r, &g, 2, true, window, cx);
+        let shown = active_id(r);
+        assert_eq!(shown, tab_of(r, 2), "the new window is shown");
+        let idx = r.ws.tab_index_by_id(shown).expect("tab");
+        let grid =
+            r.ws.pane(r.ws.tabs[idx].active)
+                .and_then(|p| p.view.terminal(cx))
+                .and_then(|t| t.read(cx).grid_size())
+                .expect("grid");
+        assert_ne!(grid, (80, 24), "the test window is not tmux's default size");
+        (g, grid)
+    });
+    std::thread::sleep(crate::tmux_ui::RESIZE_DEBOUNCE * 2);
+    let out = root.update_in(cx, |r, _, _| {
+        r.tmux_gateways
+            .get_mut(&g.id)
+            .map(|gw| gw.controller.flush_due_resizes(std::time::Instant::now()))
+            .unwrap_or_default()
+    });
+    let out = String::from_utf8_lossy(&out).into_owned();
+    let line = out
+        .lines()
+        .find_map(|l| l.strip_prefix("refresh-client -C @2:"))
+        .unwrap_or_else(|| panic!("a resize for the new window is due: {out:?}"));
+    assert_eq!(line, format!("{}x{}", grid.0, grid.1));
+}
+
+#[gpui::test]
+fn the_session_card_stays_inside_a_short_gateway_pane(cx: &mut TestAppContext) {
+    // On-screen run: the session tab dropped on another tab's terminal made a split whose
+    // gateway pane was shorter than the card; the card, centred, drew over the pane header and
+    // the pane above it.
+    let (root, cx) = test_root(cx);
+    root.update_in(cx, |r, window, cx| {
+        let g = add_gateway_tab(r, "g", window, cx);
+        attach(r, &g, window, cx);
+        add_tmux_window(r, &g, 2, window, cx);
+        add_tmux_window(r, &g, 3, window, cx);
+        let (plain, _) = add_plain_tab(r, "plain", window, cx);
+        assert!(r.dock_tab_onto(g.tab_id, plain, crate::ui::tiles::Dir::Down, window, cx));
+    });
+    cx.simulate_resize(size(px(1200.0), px(420.0)));
+    cx.run_until_parked();
+    cx.update(|w, _| w.refresh());
+    cx.run_until_parked();
+    let view = cx
+        .debug_bounds("tmux-gateway-view")
+        .expect("the session card's view is drawn");
+    let card = cx
+        .debug_bounds("tmux-gateway-card")
+        .expect("the session card is drawn");
+    assert!(
+        card.origin.y >= view.origin.y,
+        "the card starts inside its pane: card {card:?}, pane view {view:?}"
+    );
+}
+
+#[gpui::test]
+fn an_attached_gateway_is_counted_as_detached_by_a_close(cx: &mut TestAppContext) {
+    // On-screen run: the close question counted the gateway among the sessions closing ends;
+    // the wording itself is tested in `tab_menu::tests`.
+    let (root, cx) = test_root(cx);
+    root.update_in(cx, |r, window, cx| {
+        let (plain, _) = add_plain_tab(r, "p", window, cx);
+        let g = add_gateway_tab(r, "g", window, cx);
+        assert!(
+            !r.tmux_detaches_on_close(g.id),
+            "a gateway not attached yet"
+        );
+        attach(r, &g, window, cx);
+        assert!(r.tmux_detaches_on_close(g.id));
+        assert!(!r.tmux_detaches_on_close(plain));
+    });
+}
