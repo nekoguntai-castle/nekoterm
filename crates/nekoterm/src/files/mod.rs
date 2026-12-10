@@ -897,6 +897,7 @@ impl FilesView {
         self.home_task = None;
         self.preview.close();
         self.slot.set(Some(client.clone()));
+        self.edits_link_up(self.link == Link::Up);
         self.link = Link::Up;
         self.status = None;
         if self.cwd.is_empty() {
@@ -919,6 +920,14 @@ impl FilesView {
         }
         self.flush_pending_uploads(cx);
         cx.notify();
+    }
+
+    /// The connection is up again (`attach` and `set_link` both come here): files with changes
+    /// the server does not have are uploaded again.
+    fn edits_link_up(&mut self, was_up: bool) {
+        if !was_up {
+            self.edits.rearm_unsent();
+        }
     }
 
     pub fn set_link(&mut self, link: Link, cx: &mut Context<Self>) {
@@ -959,7 +968,7 @@ impl FilesView {
             }
         }
         if step == edit::LinkStep::Resume {
-            self.edits.rearm_unsent();
+            self.edits_link_up(false);
         }
         self.link = link;
         self.sync_transfers_event(cx);
@@ -1711,7 +1720,13 @@ impl FilesView {
             .filter(|s| s.in_flight)
             .map(|s| s.remote_path.clone())
             .collect();
-        combine_close_decision(base, active_edits, in_flight, sync_ops_running)
+        let unsent: Vec<String> = self
+            .edits
+            .unsent_files()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        combine_close_decision(base, active_edits, unsent, in_flight, sync_ops_running)
             .with_extra_queued(pending_uploads)
     }
 
@@ -1741,6 +1756,48 @@ impl FilesView {
         self.preview.take_retired_images()
     }
 
+    /// Stop every edit for good (pane or window closing): a file the server does not have is
+    /// moved to the kept folder first, never removed. No toast: the close question named it.
+    fn stop_edits_keeping_quietly(&mut self) -> edit::StopOutcome {
+        let (stop, report) = self.edits.stop_all_keeping(std::time::SystemTime::now());
+        if !report.kept.is_empty() || !report.failed.is_empty() {
+            eprintln!(
+                "remote edit: kept {} unsent file(s) in the edit-kept folder on close, {} could not be moved",
+                report.kept.len(),
+                report.failed.len()
+            );
+        }
+        stop
+    }
+
+    /// For a browser about to be dropped without a question (the connection target changed):
+    /// keep what the server does not have and say where, in a sentence for a notice.
+    pub fn keep_unsent_before_drop(&mut self, lead: &str) -> Option<String> {
+        if self.edits.is_empty() {
+            return None;
+        }
+        self.edit_watch = None;
+        self.edit_poll_busy = false;
+        self.edit_poll_epoch = self.edit_poll_epoch.wrapping_add(1);
+        let (stop, report) = self.edits.stop_all_keeping(std::time::SystemTime::now());
+        if let Some(dir) = stop.old_session_dir.clone() {
+            let root = stop.edit_tmp_root.clone();
+            let handles = stop.upload_handles;
+            let work = async move {
+                if !handles.is_empty() {
+                    let _ =
+                        tokio::time::timeout(SHUTDOWN_BOUND, futures::future::join_all(handles))
+                            .await;
+                }
+                let _ = tokio::task::spawn_blocking(move || edit::cleanup_session_dir(&dir, &root))
+                    .await;
+            };
+            let _ = runtime::spawn(work);
+        }
+        (!report.kept.is_empty() || !report.failed.is_empty())
+            .then(|| edit::stopped_text(lead, &report))
+    }
+
     /// Cancel every transfer, sync-ops task, and edit session and wait (at most `bound`) for
     /// cancelled work and the engine to remove partial/temporary files before closing `self.slot`.
     pub fn shutdown(&mut self, bound: Duration) -> oneshot::Receiver<bool> {
@@ -1755,7 +1812,7 @@ impl FilesView {
             s.cancel.cancel();
             s.handle.take()
         });
-        let stop = self.edits.stop_all();
+        let stop = self.stop_edits_keeping_quietly();
         // Collect failed transfers to sweep AFTER `q.shutdown` finishes cancelling and cleaning
         // active transfers, then clean them sequentially so overlapping destinations never conflict.
         let failed_to_sweep = self.board.to_sweep();
@@ -2242,7 +2299,14 @@ impl FilesView {
                         }
                         // Mark this stamp handled so a failed upload does not auto-retry every
                         // 2 seconds in an infinite toast loop; saving again in the editor retries.
-                        session.local_handled = Some(stamp);
+                        // An upload that began on a connection since replaced failed with it:
+                        // leave the file unhandled so the new connection uploads it.
+                        session.local_handled = if session.retry_when_idle {
+                            session.uploaded
+                        } else {
+                            Some(stamp)
+                        };
+                        session.retry_when_idle = false;
                         session.local_seen = None;
                         session.local_now = Some(stamp);
                         session.unsent_reason = Some(edit::UnsentReason::Failed);
@@ -4395,6 +4459,7 @@ impl FilesView {
             self.edit_watch = None;
             return false;
         }
+        self.edits.heartbeat();
         if self.edit_poll_busy {
             return true;
         }
@@ -4451,6 +4516,10 @@ impl FilesView {
                 cx.notify();
             }
             if s.epoch != epoch || s.in_flight || s.conflict.is_some() || dialog_open {
+                continue;
+            }
+            // Nothing is read or hashed while there is no connection to upload on.
+            if self.link != Link::Up {
                 continue;
             }
             let (step, seen) = edit::poll_step(s.local_handled, s.local_seen, now);
@@ -4867,6 +4936,7 @@ impl FilesView {
         let this_keep = cx.weak_entity();
         let this_drop = cx.weak_entity();
         let discard_names = names.join(", ");
+        let asked_names = names.clone();
         let spec = ConfirmSpec {
             title: "Stop editing with changes not uploaded?".into(),
             message: format!(
@@ -4887,7 +4957,15 @@ impl FilesView {
                 label: "Discard changes".into(),
                 then: Rc::new(move |_w, cx| {
                     let names = discard_names.clone();
+                    let asked: Vec<String> = asked_names.clone();
                     let _ = this_drop.update(cx, |v, cx| {
+                        // More was saved since the question: ask again about what is there now.
+                        let now: Vec<String> =
+                            v.edits.unsent_files().into_iter().map(|(n, _)| n).collect();
+                        if now != asked {
+                            v.stop_editing_clicked(cx);
+                            return;
+                        }
                         v.stop_all_edits(cx);
                         v.toast(
                             ToastLevel::Warning,
@@ -7475,6 +7553,7 @@ impl Render for FilesView {
 fn combine_close_decision(
     base: CloseDecision,
     active_edits: usize,
+    unsent: Vec<String>,
     in_flight: Vec<RemotePath>,
     sync_ops_running: usize,
 ) -> CloseDecision {
@@ -7509,6 +7588,7 @@ fn combine_close_decision(
         waiting,
         failed,
         edits: active_edits,
+        unsent,
         places,
     }
 }
@@ -7529,7 +7609,7 @@ impl Drop for FilesView {
             self.take_cancelled_ledger_entries()
         };
         let ledger_store = self.ledger_store.clone();
-        let stop = self.edits.stop_all();
+        let stop = self.stop_edits_keeping_quietly();
         // The pane is gone. Transfers and edit uploads that are still running are cancelled and
         // cleaned up with a bound; nothing blocks the UI thread here.
         let failed_to_sweep = self.board.to_sweep();
@@ -7827,11 +7907,11 @@ mod tests {
     #[test]
     fn close_decision_asks_while_sync_ops_are_active() {
         assert_eq!(
-            combine_close_decision(CloseDecision::Close, 0, Vec::new(), 0),
+            combine_close_decision(CloseDecision::Close, 0, Vec::new(), Vec::new(), 0),
             CloseDecision::Close
         );
         assert_eq!(
-            combine_close_decision(CloseDecision::Close, 0, Vec::new(), 1),
+            combine_close_decision(CloseDecision::Close, 0, Vec::new(), Vec::new(), 1),
             CloseDecision::Ask {
                 running: 1,
                 queued: 0,
@@ -7839,6 +7919,7 @@ mod tests {
                 waiting: 0,
                 failed: 0,
                 edits: 0,
+                unsent: Vec::new(),
                 places: Vec::new(),
             }
         );
@@ -8201,6 +8282,62 @@ mod focus_tests {
             b"hello, edited"
         );
         assert!(!local_path.exists());
+    }
+
+    #[gpui::test]
+    fn link_back_after_connecting_retries_unsent_edits(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.link = Link::Up;
+                v.edits = edit::EditManager::new(dir.path());
+                let remote = RemotePath::from("/srv/notes.txt");
+                let (id, epoch, lp, _cancel) =
+                    v.edits.begin_download(&remote, b"notes.txt").unwrap();
+                edit::write_owner_only_atomic(&lp, b"hello").unwrap();
+                assert!(v.edits.activate(
+                    id,
+                    epoch,
+                    remote,
+                    "notes.txt".into(),
+                    lp.clone(),
+                    edit::RemoteBaseline {
+                        size: Some(5),
+                        mtime: Some(100),
+                        mode: Some(0o644),
+                        remote_hash: edit::sha256_bytes(b"hello"),
+                        observed_at: std::time::SystemTime::now(),
+                    },
+                    edit::stamp_of(&lp),
+                    edit::sha256_bytes(b"hello"),
+                ));
+                std::fs::write(&lp, b"hello, edited").unwrap();
+                let f = std::fs::OpenOptions::new().write(true).open(&lp).unwrap();
+                f.set_modified(std::time::SystemTime::now() + Duration::from_secs(30))
+                    .unwrap();
+                drop(f);
+                // A failed upload marked the stamp handled.
+                let stamp = edit::stamp_of(&lp);
+                v.edits.find_by_id_mut(id).unwrap().local_handled = stamp;
+                v.set_link(Link::Connecting, cx);
+                assert_eq!(v.edits.sessions()[0].local_handled, stamp);
+                // `attach` and `set_link(Up)` both go through `edits_link_up`.
+                v.edits_link_up(false);
+                let s = &v.edits.sessions()[0];
+                assert_eq!(
+                    s.local_handled, s.uploaded,
+                    "the poll picks the file up again"
+                );
+                // The close question names the unsent file.
+                let CloseDecision::Ask { unsent, .. } = v.close_decision() else {
+                    panic!("an unsent edit must make close ask");
+                };
+                assert_eq!(unsent, vec!["notes.txt".to_string()]);
+            })
+        });
     }
 
     #[gpui::test]
@@ -8676,6 +8813,7 @@ mod focus_tests {
                         waiting: 0,
                         failed: 0,
                         edits: 0,
+                        unsent: Vec::new(),
                         places: Vec::new(),
                     }
                 );
