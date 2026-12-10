@@ -45,12 +45,14 @@ fn map_userinfo(text: &str, f: impl Fn(&str) -> Option<String>) -> String {
                 return token.to_string();
             };
             let (left, right) = token.split_at(at);
-            let (prefix, userinfo) = match left.find("://") {
-                Some(i) => (&left[..i + 3], &left[i + 3..]),
-                None => ("", left),
+            let (prefix, userinfo, in_url) = match left.find("://") {
+                Some(i) => (&left[..i + 3], &left[i + 3..], true),
+                None => ("", left, false),
             };
-            // `host:22/path@x` is not userinfo.
-            if userinfo.contains('/') {
+            // In a URL everything between `://` and the last `@` is userinfo, whatever it holds:
+            // the quick-connect parser also takes everything before the last `@` as the user part,
+            // and a password may hold an unencoded `/`. A bare `host:22/path@x` is not userinfo.
+            if !in_url && userinfo.contains('/') {
                 return token.to_string();
             }
             match f(userinfo) {
