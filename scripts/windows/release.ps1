@@ -74,6 +74,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
+. (Join-Path $PSScriptRoot 'lib.ps1')
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $resolve = { param($p) [System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($p)) }
@@ -247,21 +248,6 @@ if ($missing.Count -gt 0) {
 }
 
 # ---------------------------------------------------------------- build, package, smoke
-function Enter-VsEnvironment([string]$VsRoot, [string]$VcArg) {
-    $bat = Join-Path $VsRoot 'VC\Auxiliary\Build\vcvarsall.bat'
-    # A temporary .cmd file avoids cmd.exe quoting rules for install paths with spaces and parentheses
-    # (an inline `cmd /c "<quoted path>" ...` also worked on the test machine, with such a path).
-    $cmdFile = Join-Path ([IO.Path]::GetTempPath()) ('nekoterm-vcvars-' + [guid]::NewGuid().ToString('N') + '.cmd')
-    try {
-        [IO.File]::WriteAllText($cmdFile, "@echo off`r`ncall `"$bat`" $VcArg >nul`r`nif errorlevel 1 exit /b 1`r`nset`r`n")
-        $lines = & cmd.exe /d /c $cmdFile 2>&1
-        $code = $LASTEXITCODE
-    } finally { Remove-Item -LiteralPath $cmdFile -Force -ErrorAction SilentlyContinue }
-    if ($code -ne 0) { throw "vcvarsall.bat $VcArg failed (exit $code)" }
-    foreach ($l in $lines) {
-        if ($l -match '^([^=]+)=(.*)$') { Set-Item -LiteralPath "Env:$($Matches[1])" -Value $Matches[2] }
-    }
-}
 function Get-Sha256([string]$p) { (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant() }
 
 $pwshExe = (Get-Process -Id $PID).Path
