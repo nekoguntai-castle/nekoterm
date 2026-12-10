@@ -30,7 +30,7 @@ pub struct FleetSummary {
     pub serial_panes: usize,
     pub files_panes: usize,
     pub remote_desktop_panes: usize,
-    pub active_transfers: usize,
+    pub transfers: crate::transfers_view::TransferCounts,
     pub broadcast_label: String,
 }
 
@@ -292,7 +292,12 @@ impl Render for WidgetsPanel {
                     fleet_card.child(row("Remote desktop", f.remote_desktop_panes.to_string()));
             }
             fleet_card = fleet_card
-                .child(row("Active transfers", f.active_transfers.to_string()))
+                .child(row(
+                    "Transfers",
+                    f.transfers
+                        .in_all_windows()
+                        .unwrap_or_else(|| "none".to_string()),
+                ))
                 .child(row("Broadcast", f.broadcast_label.clone()));
         }
 

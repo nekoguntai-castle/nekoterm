@@ -4613,7 +4613,7 @@ impl Root {
                 logging_stopped,
                 casting,
                 broadcast: self.effective_broadcast(cx).scope(),
-                active_transfers,
+                transfers: active_transfers,
                 sync_indicator,
             },
         ))
@@ -10777,15 +10777,12 @@ impl Root {
             return;
         };
         let (text, level) = match v.update(cx, |v, cx| v.copy_last_output(cx)) {
-            Some(false) => ("Copied the output of the last command.", ToastLevel::Info),
-            Some(true) => (
+            Ok(false) => ("Copied the output of the last command.", ToastLevel::Info),
+            Ok(true) => (
                 "Copied the output of the last command, cut at 1 MiB.",
                 ToastLevel::Info,
             ),
-            None => (
-                "No finished command output to copy. It needs shell integration (palette: Show shell integration setup).",
-                ToastLevel::Info,
-            ),
+            Err(miss) => (miss.message(), ToastLevel::Info),
         };
         self.toast(level, text.into(), cx);
     }
@@ -11205,7 +11202,7 @@ impl Root {
                 Pane::Notice(_) => {}
             }
         }
-        out.active_transfers = crate::window_hub::active_transfers_across_windows_with_local(
+        out.transfers = crate::window_hub::active_transfers_across_windows_with_local(
             Some((self.window_id, self.unified_active_transfers(cx))),
             cx,
         );
@@ -11240,28 +11237,37 @@ impl Root {
         });
     }
 
-    pub(crate) fn unified_active_transfers_public(&self, cx: &gpui::App) -> usize {
+    pub(crate) fn unified_active_transfers_public(
+        &self,
+        cx: &gpui::App,
+    ) -> crate::transfers_view::TransferCounts {
         self.unified_active_transfers(cx)
     }
 
-    fn unified_active_transfers(&self, cx: &gpui::App) -> usize {
-        let mut active = 0usize;
+    fn unified_active_transfers(&self, cx: &gpui::App) -> crate::transfers_view::TransferCounts {
+        let mut counts = crate::transfers_view::TransferCounts::default();
+        let add_files = |counts: &mut crate::transfers_view::TransferCounts,
+                         f: &gpui::Entity<crate::files::FilesView>| {
+            let f = f.read(cx);
+            counts.unfinished += f.unfinished_transfers();
+            counts.paused += f.paused_transfers();
+        };
         for (id, ps) in self.ws.panes() {
             if let Some(f) = self.files_of_id(id, cx) {
-                active += f.read(cx).unfinished_transfers();
+                add_files(&mut counts, &f);
             }
             if let Some(tv) = ps.view.terminal(cx)
                 && tv.read(cx).has_active_inband_transfer()
             {
-                active += 1;
+                counts.unfinished += 1;
             }
         }
         for d in &self.docks {
             if let Some(f) = self.files_of_id(d.id, cx) {
-                active += f.read(cx).unfinished_transfers();
+                add_files(&mut counts, &f);
             }
         }
-        active
+        counts
     }
 
     pub(crate) fn collect_live_transfers(
@@ -16900,16 +16906,15 @@ impl Root {
 }
 
 impl Root {
-    /// The strip that says typing goes to several panes, with the way to stop it. None when
-    /// broadcast is off or when this window has no participating panes in an `All` broadcast.
-    fn broadcast_bar(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    /// What the broadcast bar and the toolbar chip both say: the scope and the one summary of who
+    /// receives typing. None when broadcast is off or this window has no participating panes.
+    fn broadcast_summary(&self, cx: &gpui::App) -> Option<(broadcast::Scope, broadcast::Summary)> {
         let bc_state = self.effective_broadcast(cx);
         let scope = bc_state.scope()?;
         let local_all = self.all_panes();
         if !bc_state.participates(&local_all) {
             return None;
         }
-        let p = self.palette;
         let (_, shown) = self.shown_tab_panes();
         let zoomed = self.ws.tabs.get(self.ws.active).and_then(|t| t.zoomed);
         let local_eligible = self.eligible_panes(cx);
@@ -16929,6 +16934,15 @@ impl Root {
             &eligible,
             self.ws.active_pane_id(),
         );
+        Some((scope, sum))
+    }
+
+    /// The strip that says typing goes to several panes, with the way to stop it. None when
+    /// broadcast is off or when this window has no participating panes in an `All` broadcast.
+    fn broadcast_bar(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let (scope, sum) = self.broadcast_summary(cx)?;
+        let bc_state = self.effective_broadcast(cx);
+        let p = self.palette;
         let bc = nekoterm_store::Color::new(
             broadcast::COLOUR.0,
             broadcast::COLOUR.1,

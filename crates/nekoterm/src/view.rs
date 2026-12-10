@@ -957,10 +957,23 @@ const MAX_TRIGGER_ALERTS_PER_WINDOW: usize = 4;
 struct TriggerRateLimiter {
     last_by_rule: std::collections::HashMap<String, Instant>,
     burst: std::collections::VecDeque<Instant>,
+    /// Alerts refused since the last one let through: that one says "+N more".
+    suppressed: usize,
 }
 
 impl TriggerRateLimiter {
-    fn allow(&mut self, rule_id: &str, now: Instant) -> bool {
+    /// `Some(n)` when the alert may show, `n` being the alerts refused since the last one that
+    /// did (shown as "+n more"); `None` when it is refused (and counted).
+    fn allow(&mut self, rule_id: &str, now: Instant) -> Option<usize> {
+        if self.permits(rule_id, now) {
+            Some(std::mem::take(&mut self.suppressed))
+        } else {
+            self.suppressed += 1;
+            None
+        }
+    }
+
+    fn permits(&mut self, rule_id: &str, now: Instant) -> bool {
         while let Some(&front) = self.burst.front() {
             if now.saturating_duration_since(front) >= TRIGGER_ALERT_COOLDOWN {
                 self.burst.pop_front();
@@ -1679,27 +1692,40 @@ impl TerminalView {
         }
     }
 
-    /// The output of the last command that ended, to the clipboard. `Some(truncated)` when
-    /// something was copied; `None` when there is no such output.
-    pub fn copy_last_output(&mut self, cx: &mut Context<Self>) -> Option<bool> {
-        let (text, cut) = self.last_command_output()?;
+    /// The output of the last command that ended, to the clipboard. `Ok(truncated)` when
+    /// something was copied; `Err` says why there was nothing.
+    pub fn copy_last_output(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, crate::shell_state::LastOutputMiss> {
+        let (text, cut) = self.last_command_output_checked()?;
         cx.write_to_clipboard(ClipboardItem::new_string(text));
-        Some(cut)
+        Ok(cut)
     }
 
-    /// Read the last finished command's output (if shell integration captured it) without touching
-    /// the clipboard.
-    pub fn last_command_output(&self) -> Option<(String, bool)> {
-        let t = self.lifecycle.terminal()?;
+    /// [`last_command_output`](Self::last_command_output) with the reason when there is none.
+    pub fn last_command_output_checked(
+        &self,
+    ) -> Result<(String, bool), crate::shell_state::LastOutputMiss> {
+        let t = self
+            .lifecycle
+            .terminal()
+            .ok_or(crate::shell_state::LastOutputMiss::NoTerminal)?;
         let term = t.term.lock();
         let found = t
             .shared
             .shell
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .last_output(&term);
+            .last_output_checked(&term);
         drop(term);
-        found.filter(|(s, _)| !s.is_empty())
+        found
+    }
+
+    /// Read the last finished command's output (if shell integration captured it) without touching
+    /// the clipboard.
+    pub fn last_command_output(&self) -> Option<(String, bool)> {
+        self.last_command_output_checked().ok()
     }
 
     /// Read the visible screen rows (bounded to `max_bytes`) for opt-in AI context sharing.
@@ -2537,8 +2563,11 @@ impl TerminalView {
         if !fresh_alerts.is_empty() {
             let now = Instant::now();
             for alert in fresh_alerts {
-                if self.trigger_alerts.allow(&alert.rule_id, now) {
-                    cx.emit(ViewEvent::TriggerAlert(alert.rule_name));
+                if let Some(more) = self.trigger_alerts.allow(&alert.rule_id, now) {
+                    cx.emit(ViewEvent::TriggerAlert(crate::notifications::with_more(
+                        alert.rule_name,
+                        more,
+                    )));
                 }
             }
         }
@@ -5836,19 +5865,64 @@ mod tests {
         let mut limiter = TriggerRateLimiter::default();
         let t0 = Instant::now();
         // Distinct rule_ids are allowed up to 4 per 2s window, even if they share a display name.
-        assert!(limiter.allow("id-1", t0));
-        assert!(!limiter.allow("id-1", t0 + std::time::Duration::from_millis(500)));
-        assert!(limiter.allow("id-2", t0 + std::time::Duration::from_millis(10)));
-        assert!(limiter.allow("id-3", t0 + std::time::Duration::from_millis(20)));
-        assert!(limiter.allow("id-4", t0 + std::time::Duration::from_millis(30)));
+        assert!(limiter.allow("id-1", t0).is_some());
+        assert!(
+            limiter
+                .allow("id-1", t0 + std::time::Duration::from_millis(500))
+                .is_none()
+        );
+        assert!(
+            limiter
+                .allow("id-2", t0 + std::time::Duration::from_millis(10))
+                .is_some()
+        );
+        assert!(
+            limiter
+                .allow("id-3", t0 + std::time::Duration::from_millis(20))
+                .is_some()
+        );
+        assert!(
+            limiter
+                .allow("id-4", t0 + std::time::Duration::from_millis(30))
+                .is_some()
+        );
         // 5th distinct rule within 2s is capped by the cross-rule burst limit.
-        assert!(!limiter.allow("id-5", t0 + std::time::Duration::from_millis(40)));
+        assert!(
+            limiter
+                .allow("id-5", t0 + std::time::Duration::from_millis(40))
+                .is_none()
+        );
         // After the 2s window passes, alerts are allowed again as older entries expire.
-        assert!(limiter.allow("id-5", t0 + TRIGGER_ALERT_COOLDOWN));
-        assert!(limiter.allow(
-            "id-1",
-            t0 + TRIGGER_ALERT_COOLDOWN + std::time::Duration::from_millis(10)
-        ));
+        assert!(limiter.allow("id-5", t0 + TRIGGER_ALERT_COOLDOWN).is_some());
+        assert!(
+            limiter
+                .allow(
+                    "id-1",
+                    t0 + TRIGGER_ALERT_COOLDOWN + std::time::Duration::from_millis(10)
+                )
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn trigger_rate_limiter_counts_what_it_refused_for_the_next_alert() {
+        let mut limiter = TriggerRateLimiter::default();
+        let t0 = Instant::now();
+        assert_eq!(limiter.allow("a", t0), Some(0));
+        assert_eq!(
+            limiter.allow("a", t0 + std::time::Duration::from_millis(10)),
+            None
+        );
+        assert_eq!(
+            limiter.allow("a", t0 + std::time::Duration::from_millis(20)),
+            None
+        );
+        assert_eq!(limiter.allow("a", t0 + TRIGGER_ALERT_COOLDOWN), Some(2));
+        assert_eq!(
+            limiter.allow("a", t0 + TRIGGER_ALERT_COOLDOWN * 2),
+            Some(0),
+            "the count starts again after it was shown"
+        );
     }
 
     #[test]

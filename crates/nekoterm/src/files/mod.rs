@@ -1478,6 +1478,10 @@ impl FilesView {
         );
     }
 
+    pub fn paused_transfers(&self) -> usize {
+        self.board.paused()
+    }
+
     pub fn unfinished_transfers(&self) -> usize {
         self.board.unfinished()
     }
