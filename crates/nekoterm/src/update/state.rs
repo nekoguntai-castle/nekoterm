@@ -883,12 +883,15 @@ fn keep_row_beside(other: &serde_json::Value, exe: Option<&str>, windows: bool, 
     }
 }
 
-/// Remove the rows the executable `this_exe` acted on at its start: its own, anyone's (unknown
-/// executable or a bare version), and the stale or malformed ones. Rows of other executables
-/// stay; the key goes when none is left. True when the stored value changed.
+/// Remove the rows the executable `this_exe` acted on at its start. `read` is the value this
+/// start read: of its rows, those this executable acts on (its own, anyone's, the stale or
+/// malformed ones) are removed from what is stored now, and only if they are still there as they
+/// were read. A row written since (another executable's, or this one's newer) stays (audit 2
+/// L11 (e)). The key goes when none is left. True when the stored value changed.
 pub fn clear_pending_rows(
     extra: &mut serde_json::Map<String, serde_json::Value>,
     key: &str,
+    read: &serde_json::Value,
     this_exe: Option<&str>,
     windows: bool,
     now: u64,
@@ -896,13 +899,17 @@ pub fn clear_pending_rows(
     let Some(value) = extra.get(key) else {
         return false;
     };
+    let acted: Vec<&serde_json::Value> = pending_rows(read)
+        .into_iter()
+        .filter(|r| row_outcome(r, None, this_exe, windows, now) != Pending::NotMine)
+        .collect();
     let all = pending_rows(value);
     let kept: Vec<serde_json::Value> = all
         .iter()
-        .filter(|r| row_outcome(r, None, this_exe, windows, now) == Pending::NotMine)
+        .filter(|r| !acted.contains(r))
         .map(|r| (*r).clone())
         .collect();
-    if kept.len() == all.len() && value.is_array() {
+    if kept.len() == all.len() {
         return false;
     }
     if kept.is_empty() {
@@ -1756,9 +1763,11 @@ mod tests {
             Pending::NotMine
         );
         // The installed exe was acted on: only its row goes.
+        let read = stored.clone().expect("stored");
         assert!(clear_pending_rows(
             &mut extra,
             "k",
+            &read,
             Some(installed),
             false,
             NOW + 2
@@ -1781,9 +1790,11 @@ mod tests {
             NOW + 9,
         );
         assert_eq!(extra["k"].as_array().map(|a| a.len()), Some(1));
+        let read = extra["k"].clone();
         assert!(clear_pending_rows(
             &mut extra,
             "k",
+            &read,
             Some(portable),
             false,
             NOW + 10
@@ -1791,6 +1802,42 @@ mod tests {
         assert!(
             !extra.contains_key("k"),
             "the last row takes the key with it"
+        );
+    }
+
+    #[test]
+    fn only_the_rows_that_were_read_are_removed() {
+        // Audit 2 L11 (e), kept: a row written between this start's read and its clear stays,
+        // also one of this executable's own.
+        let me = "/a/nekoterm";
+        let read = row(Some(me), NOW);
+        let mut extra = serde_json::Map::new();
+        extra.insert("k".into(), row(Some(me), NOW + 5));
+        assert!(!clear_pending_rows(
+            &mut extra,
+            "k",
+            &read,
+            Some(me),
+            false,
+            NOW + 6
+        ));
+        assert_eq!(extra["k"], row(Some(me), NOW + 5));
+        // Another exe's row written since is kept beside the one that was read.
+        extra.insert(
+            "k".into(),
+            serde_json::Value::Array(vec![read.clone(), row(Some("/b/nekoterm"), NOW + 5)]),
+        );
+        assert!(clear_pending_rows(
+            &mut extra,
+            "k",
+            &read,
+            Some(me),
+            false,
+            NOW + 6
+        ));
+        assert_eq!(
+            extra["k"],
+            serde_json::Value::Array(vec![row(Some("/b/nekoterm"), NOW + 5)])
         );
     }
 

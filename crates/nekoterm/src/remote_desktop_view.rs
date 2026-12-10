@@ -1205,7 +1205,7 @@ impl RemoteDesktopView {
             cx.background_executor()
                 .timer(Duration::from_millis(250))
                 .await;
-            let _ = this.update(cx, |view, _cx| {
+            let _ = this.update(cx, |view, cx| {
                 // A cancel still owed goes before any new request.
                 view.deliver_owed_cancel();
                 // (Still owed means the channel is full: the request below fails too and ends.)
@@ -1229,6 +1229,11 @@ impl RemoteDesktopView {
                         asked: (w, h),
                         result: ResizeResult::Cancelled,
                     });
+                    // Nothing else would ask again (a frame used to): ask once more after the
+                    // debounce, so a full channel cannot leave the desktop at the wrong size.
+                    if let Some((vw, vh)) = view.viewport_pixels() {
+                        view.schedule_dynamic_resize(vw, vh, cx);
+                    }
                 }
             });
         }));
@@ -1953,7 +1958,8 @@ impl RemoteDesktopView {
         {
             notes.push("Reconnecting sends the password you typed in this tab.".into());
         }
-        if self.plan.bookmark_id.is_some() {
+        // An edited tab is no longer the bookmark's: there is nothing to compare with.
+        if self.bookmark_id().is_some() {
             let mut start = self.plan.start_toggles;
             if self.plan.protocol != RemoteDesktopProtocol::Rdp {
                 // Auto-resize is RDP-only; a VNC tab never shows it.
@@ -3315,6 +3321,24 @@ mod tests {
         );
     }
 
+    /// Review: a `RequestResize` the full command channel refused ends `Cancelled` and nothing
+    /// else would ask again (render used to): the refusal re-schedules the wish.
+    #[test]
+    fn a_refused_resize_request_asks_again() {
+        let mut r = supported();
+        let a = ask(&mut r, (1600, 1000), (800, 600));
+        r.outcome(out(a, (1600, 1000), ResizeResult::Cancelled));
+        assert_eq!(
+            r.want(Some((1600, 1000)), (800, 600), true),
+            Some((1600, 1000)),
+            "the state allows a new request"
+        );
+        let src = include_str!("remote_desktop_view.rs");
+        let at = src.find("if !given {").expect("the refused branch");
+        let body = &src[at..src.len().min(at + 700)];
+        assert!(body.contains("schedule_dynamic_resize"), "{body}");
+    }
+
     #[test]
     fn resize_state_ids_are_new_for_every_request() {
         let mut r = supported();
@@ -3641,13 +3665,14 @@ mod tests {
         };
         let notes = toggle_difference_notes(tab, bm);
         assert_eq!(notes.len(), 2, "{notes:?}");
-        assert!(
-            notes[0].contains("Auto-resize") && notes[0].contains("off"),
-            "{notes:?}"
-        );
-        assert!(
-            notes[1].contains("View only") && notes[1].contains("on"),
-            "{notes:?}"
+        assert_eq!(
+            notes,
+            vec![
+                "Reconnecting keeps Auto-resize off in this tab (the bookmark has it on)."
+                    .to_string(),
+                "Reconnecting keeps View only on in this tab (the bookmark has it off)."
+                    .to_string(),
+            ]
         );
     }
 
@@ -3659,8 +3684,14 @@ mod tests {
         let at = src
             .find("impl Render for RemoteDesktopView")
             .expect("render impl");
-        let body = &src[at..src.len().min(at + 1200)];
-        assert!(!body.contains("schedule_dynamic_resize"), "{body}");
+        // The whole impl: it holds `render` and nothing else, up to its closing brace.
+        let end = src[at..].find("\n}\n").map_or(src.len(), |e| at + e);
+        let body = &src[at..end];
+        assert!(body.len() > 1500, "the scan covers the whole render fn");
+        // The one use is the canvas prepaint, which defers it out of the frame on a size change.
+        assert_eq!(body.matches("schedule_dynamic_resize").count(), 1);
+        let use_at = body.find("schedule_dynamic_resize").unwrap_or(0);
+        assert!(body[use_at.saturating_sub(300)..use_at].contains("cx.defer("));
         assert!(!body.contains("deliver_owed_cancel"), "{body}");
     }
 

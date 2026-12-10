@@ -348,6 +348,7 @@ impl UpdateController {
                 state::clear_pending_rows(
                     &mut s.extra,
                     KEY_PENDING,
+                    &read,
                     this.as_deref(),
                     cfg!(windows),
                     now_secs(),
@@ -799,14 +800,14 @@ impl UpdateController {
         };
         // Written before the installer starts, on this thread: the app quits right after.
         let services = app::services(cx);
+        // The row names this executable too: only it reports on the update (audit 2 L11).
+        let row = state::PendingRow {
+            version: version.clone(),
+            exe: this_exe(),
+            written: now_secs(),
+        };
         if let Some(svc) = &services
             && let Err(e) = svc.store().update_settings(|s| {
-                // The row names this executable too: only it reports on the update (audit 2 L11).
-                let row = state::PendingRow {
-                    version: version.clone(),
-                    exe: this_exe(),
-                    written: now_secs(),
-                };
                 // One row per executable: another exe's row stays beside this one.
                 state::upsert_pending(&mut s.extra, KEY_PENDING, &row, cfg!(windows), now_secs());
             })
@@ -836,6 +837,7 @@ impl UpdateController {
                         state::clear_pending_rows(
                             &mut s.extra,
                             KEY_PENDING,
+                            &row.to_value(),
                             this_exe().as_deref(),
                             cfg!(windows),
                             now_secs(),

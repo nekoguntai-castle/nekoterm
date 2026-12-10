@@ -393,7 +393,8 @@ impl Store {
     /// Copy the pins of `from` that `to` does not have yet onto `to` (same path = `to`'s own pin
     /// wins), keeping their order and labels. `from` stays as it is: other tabs may still use it.
     /// Used when a quick-connect tab becomes a saved bookmark, so its pinned folders go with it.
-    /// Returns how many were copied; one that does not fit under the limits is left out.
+    /// Returns how many were copied; pins that do not fit under the limits are left out, any other
+    /// error is returned.
     pub fn copy_pinned_paths(&self, from: &str, to: &str) -> Result<usize> {
         validate_host_key(from)?;
         validate_host_key(to)?;
@@ -413,8 +414,13 @@ impl Store {
                     created_at: now_ms(),
                     ..pin
                 };
-                if insert_raw(tx, &copy).is_err() {
-                    break;
+                match insert_raw(tx, &copy) {
+                    Ok(()) => {}
+                    // The limits end the copy quietly: what fits is copied.
+                    Err(Error::PinnedPath(
+                        PinnedPathError::TooManyForHost | PinnedPathError::TooManyTotal,
+                    )) => break,
+                    Err(e) => return Err(e),
                 }
                 n += 1;
             }
@@ -494,6 +500,20 @@ mod tests {
         );
         b.id = id.into();
         b
+    }
+
+    #[test]
+    fn a_copy_stops_quietly_at_the_per_host_limit() {
+        let s = Store::open_in_memory().unwrap();
+        let from = host_key_for_target("alice", "h.example", 22);
+        let to = host_key_for_bookmark("bm-1");
+        for i in 0..MAX_PINS_PER_HOST - 1 {
+            s.add_pinned_path(&to, &format!("/p{i}"), "").unwrap();
+        }
+        s.add_pinned_path(&from, "/x1", "").unwrap();
+        s.add_pinned_path(&from, "/x2", "").unwrap();
+        assert_eq!(s.copy_pinned_paths(&from, &to).unwrap(), 1);
+        assert_eq!(s.list_pinned_paths(&to).unwrap().len(), MAX_PINS_PER_HOST);
     }
 
     #[test]
