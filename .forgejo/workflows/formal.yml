@@ -37,6 +37,8 @@ jobs:
           key: tlc-tools-${{ hashFiles('scripts/ci/tlc.sh') }}
 
       - name: Model-check the specs
+        env:
+          TLC_TIER: ${{ github.event_name == 'schedule' && 'nightly' || 'pr' }}
         run: bash scripts/ci/tlc.sh
 
       - name: Save TLC tools
