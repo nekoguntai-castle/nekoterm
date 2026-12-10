@@ -17,9 +17,9 @@ set -u
 [ "${NEKOTERM_E2E_REAL_BUS:-0}" = 1 ] || export DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${1:-$ROOT/target/e2e-ssh}
-BIN=${NEKOTERM_BIN:-$ROOT/target/release/nekoterm}
-. "$ROOT/scripts/lib-test-hooks.sh"
 mkdir -p "$OUT"; rm -f "$OUT"/*.png "$OUT"/*.xwd "$OUT/known_hosts"
+E2E_KEEP_SHELL=1
+. "$ROOT/scripts/lib-e2e.sh"
 # e2e-ssh.sh also tests keyboard-interactive (PORT_KBD) and multi-prompt (PORT_KBD_MULTI / MP_CONTAINER),
 # so it needs the full SSH fixture even when CI sets NEKOTERM_FIXTURE_MODERN_ONLY=1.
 eval "$(NEKOTERM_FIXTURE_MODERN_ONLY=0 bash "$ROOT/crates/nekoterm-core/tests/fixture/fixture.sh" start)" || { echo "fixture failed"; exit 1; }
@@ -45,37 +45,14 @@ Host *
   ServerAliveInterval 5
 CFG
 export NEKOTERM_SSH_CONFIG="$OUT/ssh_config" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts"
-export NEKOTERM_NO_SHELL_HINT=1   # the one-time shell integration toast would cover the top of screenshots
 unset SSH_AUTH_SOCK
-export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}
 # A throwaway data directory: the app opens its store at startup and must never touch the real user data.
 rm -rf "$OUT/data"; export NEKOTERM_DATA_DIR=${NEKOTERM_DATA_DIR_OVERRIDE:-$OUT/data}
-N=$((90 + RANDOM % 500)); while [ -e "/tmp/.X11-unix/X$N" ]; do N=$((N + 1)); done
-export DISPLAY=:$N
-Xvfb "$DISPLAY" -screen 0 1280x800x24 -noreset >"$OUT/xvfb.log" 2>&1 & XVFB=$!
-trap 'kill ${POKER:-0} $XVFB 2>/dev/null' EXIT
-for _ in $(seq 50); do [ -e "/tmp/.X11-unix/X$N" ] && break; sleep 0.1; done
-# The socket file can exist before Xvfb accepts connections; the app panics ("Failed to initialize X11
-# client") if it starts too early. Wait until the server answers (scripts/lib-xvfb.sh).
-. "$ROOT/scripts/lib-xvfb.sh"; ensure_xvfb || exit 1
-XI="python3 $ROOT/scripts/xinput.py"
 "$BIN" ssh fixture >"$OUT/app.log" 2>&1 & APP=$!
 W=""; for _ in $(seq 200); do W=$(xwininfo -root -tree | grep -E '1000x640' | grep -oE '0x[0-9a-f]+' | head -1); [ -n "$W" ] && break; sleep 0.05; done
 [ -z "$W" ] && { echo "no window"; cat "$OUT/app.log"; exit 1; }
 ( while kill -0 $APP 2>/dev/null; do xprop -id "$W" -set WM_NAME poke 2>/dev/null; sleep 0.1; done ) & POKER=$!
-. "$ROOT/scripts/lib-shot.sh"
 WX=$(xwininfo -id "$W" | awk '/Absolute upper-left X/{print $4}'); WY=$(xwininfo -id "$W" | awk '/Absolute upper-left Y/{print $4}')
-FAIL=0
-check() { if eval "$2"; then echo "ok:   $1"; else echo "FAIL: $1"; FAIL=1; fi; }
-log_count() { local n; n=$(grep -acF -- "$1" "$OUT/app.log" 2>/dev/null); echo "${n:-0}"; }
-wait_log_gt() {
-  local pat=$1 prev=${2:-0} secs=${3:-20}
-  for _ in $(seq $(( secs * 20 ))); do
-    [ "$(log_count "$pat")" -gt "$prev" ] && return 0
-    sleep 0.05
-  done
-  return 1
-}
 wait_log_gt "E2E_EVENT ssh_prompt kind=host_key" 0 15; sleep 0.25
 $XI move $((WX+500)) $((WY+300))
 shot 1-unknown-host-key

@@ -3,12 +3,23 @@
 # start_app / stop_app / shot / key / check / pick (open a bookmark from the sidebar by name).
 #
 # The window must be looked at by eye: every script saves numbered screenshots in $OUT.
+#
+# Knobs (set before sourcing, or before a start_app call; the defaults suit the first scripts that used it):
+#   APP_ARGS            arguments of the app, before the arguments given to start_app
+#   E2E_WIN_RE          egrep for the window size in xwininfo (default 1000x640|1100x700)
+#   E2E_WIN_TRIES/_SLEEP  how often and how long between looks for the window (300 x 0.05 s)
+#   E2E_SETTLE          fixed pause after the window shows, instead of waiting for E2E_READY in app.log
+#   E2E_READY_SECS      how long to wait for E2E_READY (5); E2E_READY_SLEEP the pause after it (0.2)
+#   E2E_READY_SIDEBAR   also wait for "E2E_READY sidebar"
+#   E2E_NO_ENSURE       ensure_xvfb once here, not in every start_app
+#   E2E_KEEP_SHELL      leave SHELL as it is (default /bin/bash)
 . "$ROOT/scripts/lib-xvfb.sh"
 BIN=${NEKOTERM_BIN:-$ROOT/target/release/nekoterm}
 . "$ROOT/scripts/lib-test-hooks.sh"
 DATA="$OUT/data"
 # NEKOTERM_NO_SHELL_HINT: the one-time shell integration toast would cover the top of screenshots.
-export NEKOTERM_DATA_DIR="$DATA" SHELL=/bin/bash NEKOTERM_NO_SHELL_HINT=1
+export NEKOTERM_DATA_DIR="$DATA" NEKOTERM_NO_SHELL_HINT=1
+[ -n "${E2E_KEEP_SHELL:-}" ] || export SHELL=/bin/bash
 export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}
 N=$((90 + RANDOM % 500)); while [ -e "/tmp/.X11-unix/X$N" ]; do N=$((N + 1)); done
 export DISPLAY=:$N
@@ -21,6 +32,7 @@ cleanup_lib() {
 trap cleanup_lib EXIT
 for _ in $(seq 50); do [ -e "/tmp/.X11-unix/X$N" ] && break; sleep 0.1; done
 XI="python3 $ROOT/scripts/xinput.py"
+[ -z "${E2E_NO_ENSURE:-}" ] || ensure_xvfb || exit 1
 MASTER="correct horse battery staple"
 FAIL=0
 check() { if eval "$2"; then echo "ok:   $1"; else echo "FAIL: $1"; FAIL=1; fi; }
@@ -31,14 +43,15 @@ seed() { # seed [VAR=value ...]: write the stream bookmarks into the throwaway d
   ( cd "$ROOT" && env "$@" NEKOTERM_DATA_DIR="$DATA" cargo test -q --release -p nekoterm-seed seed_stream_bookmarks -- --ignored >"$OUT/seed.log" 2>&1 ) || { cat "$OUT/seed.log"; exit 1; }
 }
 start_app() {
-  ensure_xvfb || exit 1
-  local r0; r0=$(log_count "E2E_READY window")
-  "$BIN" ${APP_ARGS:-} >>"$OUT/app.log" 2>&1 & APP=$!
-  W=""; for _ in $(seq 300); do W=$(xwininfo -root -tree | grep -E '1000x640|1100x700' | grep -oE '0x[0-9a-f]+' | head -1); [ -n "$W" ] && break; sleep 0.05; done
+  [ -n "${E2E_NO_ENSURE:-}" ] || ensure_xvfb || exit 1
+  local r0 s0 secs=${E2E_READY_SECS:-5}; r0=$(log_count "E2E_READY window"); s0=$(log_count "E2E_READY sidebar")
+  "$BIN" ${APP_ARGS:-} "$@" >>"$OUT/app.log" 2>&1 & APP=$!
+  W=""; for _ in $(seq "${E2E_WIN_TRIES:-300}"); do W=$(xwininfo -root -tree | grep -E "${E2E_WIN_RE:-1000x640|1100x700}" | grep -oE '0x[0-9a-f]+' | head -1); [ -n "$W" ] && break; sleep "${E2E_WIN_SLEEP:-0.05}"; done
   [ -z "$W" ] && { echo "no window"; cat "$OUT/app.log"; exit 1; }
   ( while kill -0 $APP 2>/dev/null; do xprop -id "$W" -set WM_NAME poke 2>/dev/null; sleep 0.1; done ) & POKER=$!
   WX=$(xwininfo -id "$W" | awk '/Absolute upper-left X/{print $4}'); WY=$(xwininfo -id "$W" | awk '/Absolute upper-left Y/{print $4}')
-  if wait_log_gt "E2E_READY window" "$r0" 5; then sleep 0.2; else sleep 1.0; fi
+  if [ -n "${E2E_SETTLE:-}" ]; then sleep "$E2E_SETTLE"
+  elif wait_log_gt "E2E_READY window" "$r0" "$secs" && { [ -z "${E2E_READY_SIDEBAR:-}" ] || wait_log_gt "E2E_READY sidebar" "$s0" "$secs"; }; then sleep "${E2E_READY_SLEEP:-0.2}"; else sleep 1.0; fi
   $XI move $((WX+600)) $((WY+300))
 }
 stop_app() {
