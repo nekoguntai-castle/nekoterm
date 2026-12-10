@@ -24,6 +24,14 @@ fn tab_capture_layout(tab: &crate::ui::panes::Tab) -> Option<crate::ui::panes::L
     crate::ui::dock::effective_source_layout(tab)
 }
 
+/// The workspace tab a saved session marks as active. A shown tmux window has no tab of its own
+/// in the file (its panes are the gateway's mirror), so it is saved as the tab hosting its
+/// gateway, which is what comes back as the session's tab. `gateway_tab_of(i)` is that tab's
+/// index when tab `i` is a tmux window tab.
+fn saved_active_tab(active: usize, gateway_tab_of: impl Fn(usize) -> Option<usize>) -> usize {
+    gateway_tab_of(active).unwrap_or(active)
+}
+
 impl Root {
     /// Reload the cached list of saved layouts off the UI thread (for the `+` menu).
     pub(super) fn reload_layouts(&self, cx: &mut Context<Self>) {
@@ -863,6 +871,11 @@ impl Root {
         }
         let mut tabs = Vec::new();
         let mut active_out = 0usize;
+        let shown = saved_active_tab(self.ws.active, |i| {
+            let tab_id = self.ws.tabs.get(i)?.id;
+            let (gateway, _) = self.tmux_virtual_tab(tab_id)?;
+            self.ws.tab_index_of(gateway)
+        });
         for (i, tab) in self.ws.tabs.iter().enumerate() {
             if tabs.len() >= session_restore::MAX_TABS {
                 break;
@@ -883,7 +896,7 @@ impl Root {
             else {
                 continue;
             };
-            if i == self.ws.active {
+            if i == shown {
                 active_out = tabs.len();
             }
             tabs.push(restored);
@@ -1282,6 +1295,16 @@ mod tests {
             verify_layout_unchanged(&store, &orig.id, &fp),
             Err(LayoutVerifyError::Missing)
         ));
+    }
+
+    #[test]
+    fn saved_active_tab_maps_a_shown_tmux_window_to_its_gateway_tab() {
+        // Tabs: 0 plain, 1 gateway, 2 tmux window of that gateway, 3 plain.
+        let gw = |i: usize| (i == 2).then_some(1);
+        assert_eq!(saved_active_tab(0, gw), 0);
+        assert_eq!(saved_active_tab(1, gw), 1);
+        assert_eq!(saved_active_tab(2, gw), 1);
+        assert_eq!(saved_active_tab(3, gw), 3);
     }
 
     #[test]
