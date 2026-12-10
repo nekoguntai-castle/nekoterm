@@ -41,6 +41,11 @@ pub fn load_servers(s: &nekoterm_store::AppSettings) -> Vec<McpServerConfig> {
     parse_mcp_servers_json(raw).unwrap_or_default()
 }
 
+/// Why entries of the stored list cannot be used (one line each); empty when all are fine.
+pub fn mcp_problems(_s: &nekoterm_store::AppSettings) -> Vec<String> {
+    Vec::new()
+}
+
 /// One change the dialog makes to the stored server list. A server is named by its id, never by
 /// its place in a list, and the change is applied to the list as stored when it is written.
 #[derive(Clone, Debug, PartialEq)]
@@ -824,6 +829,59 @@ mod tests {
         );
         assert_eq!(dup, Err(MCP_DUPLICATE_ID.to_string()));
         assert_ne!(MCP_DUPLICATE_ID, MCP_GONE);
+    }
+
+    fn put_raw(store: &nekoterm_store::Store, raw: &str) {
+        store
+            .update_settings(|s| {
+                s.extra.insert(MCP_SERVERS_KEY.into(), raw.into());
+            })
+            .unwrap();
+    }
+
+    fn raw_list() -> String {
+        let good = serde_json::to_value(srv("s1", true, true)).unwrap();
+        let mut bad = serde_json::to_value(srv("s2", true, true)).unwrap();
+        bad["command"] = "".into();
+        serde_json::Value::Array(vec![good, bad]).to_string()
+    }
+
+    #[test]
+    fn one_invalid_entry_does_not_hide_the_valid_ones() {
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        put_raw(&store, &raw_list());
+        let s = store.settings().unwrap();
+        assert_eq!(load_servers(&s), vec![srv("s1", true, true)]);
+        let problems = mcp_problems(&s);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("s2"), "{problems:?}");
+    }
+
+    #[test]
+    fn a_save_keeps_the_invalid_entry_and_a_failed_parse_is_never_overwritten() {
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        put_raw(&store, &raw_list());
+        store_edit(&store, &McpEdit::Add(srv("s3", false, false))).unwrap();
+        let raw = store.settings().unwrap().extra[MCP_SERVERS_KEY]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let ids: Vec<&str> = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].as_str().unwrap())
+            .collect();
+        assert!(ids.contains(&"s1") && ids.contains(&"s2") && ids.contains(&"s3"), "{ids:?}");
+
+        // A stored value that is not a list at all: refuse the edit, leave the text as it is.
+        put_raw(&store, "{not json");
+        assert!(store_edit(&store, &McpEdit::Add(srv("s4", false, false))).is_err());
+        assert_eq!(
+            store.settings().unwrap().extra[MCP_SERVERS_KEY].as_str(),
+            Some("{not json")
+        );
     }
 
     #[test]
