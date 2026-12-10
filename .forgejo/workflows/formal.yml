@@ -10,6 +10,10 @@ on:
       - '.forgejo/workflows/formal.yml'
       - 'crates/nekoterm-core/src/ssh/pool.rs'
       - 'crates/nekoterm-core/src/log/mod.rs'
+      - 'crates/nekoterm-store/src/lease.rs'
+      - 'crates/nekoterm-store/src/lease_model_tests.rs'
+      - 'crates/nekoterm-store/src/store.rs'
+      - 'crates/nekoterm-store/src/vault.rs'
   schedule:
     # Next to ci.yml's nightly run (10:00 UTC).
     - cron: '30 10 * * *'

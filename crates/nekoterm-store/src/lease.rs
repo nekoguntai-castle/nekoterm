@@ -524,4 +524,7 @@ mod tests {
         );
         assert_eq!(lease.with(|v| *v), None);
     }
+
+    #[path = "../../lease_model_tests.rs"]
+    mod model;
 }
