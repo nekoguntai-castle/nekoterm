@@ -47,9 +47,16 @@ if (Test-Path -LiteralPath $kits) {
 }
 if ($fxc) { Write-Host "ok  fxc.exe $fxc" } else { $missing.Add('fxc.exe from the Windows SDK (Windows Kits\10\bin\<version>\<arch>\fxc.exe)') }
 
-foreach ($tool in 'rustup', 'cargo', 'git') {
-    if (Get-Command "$tool.exe" -ErrorAction SilentlyContinue) { Write-Host ("ok  " + (& "$tool.exe" --version | Select-Object -First 1)) } else { $missing.Add("$tool.exe on PATH") }
+# rustup 1.28+ installs the toolchain of rust-toolchain.toml the first time `rustup --version` or a proxy (rustc,
+# cargo) runs, and two such installs at once break each other (the v0.2.0-rc.5 run: a failed rustfmt download on arm64,
+# a cargo.exe conflict and a rustup panic on x64). This step only looks; the next step installs the toolchain itself.
+$env:RUSTUP_AUTO_INSTALL = '0'
+foreach ($tool in 'rustup', 'git') {
+    if (Get-Command "$tool.exe" -ErrorAction SilentlyContinue) { Write-Host ("ok  " + (& "$tool.exe" --version 2>$null | Select-Object -First 1)) } else { $missing.Add("$tool.exe on PATH") }
 }
+# cargo is a rustup proxy that needs the toolchain to run, so only its presence is checked here.
+$cargo = Get-Command cargo.exe -ErrorAction SilentlyContinue
+if ($cargo) { Write-Host "ok  cargo $($cargo.Source)" } else { $missing.Add('cargo.exe on PATH') }
 
 if ($missing.Count) {
     Write-Host '::error::The runner image is missing build prerequisites. See the list above and the job log.'
@@ -57,3 +64,4 @@ if ($missing.Count) {
     exit 2
 }
 Write-Host 'Build tools present.'
+exit 0
