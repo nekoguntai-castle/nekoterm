@@ -131,6 +131,12 @@ fn valid_distro_name(n: &str) -> bool {
         && !n.chars().any(|c| c.is_control() || c == '"')
 }
 
+/// The one argument list that opens WSL distribution `name`, for the shell list and for
+/// discovery alike: the distribution starts in its home directory.
+pub fn wsl_args(name: &str) -> Vec<String> {
+    vec!["-d".into(), name.to_string(), "--cd".into(), "~".into()]
+}
+
 /// Distribution names from the text of `wsl.exe -l -q`: one per line, blank lines and
 /// a stray BOM / carriage returns removed, names that are not safe to pass on dropped.
 /// Docker's helper distributions are left out (they are not interactive shells).
@@ -308,7 +314,7 @@ pub fn discover_windows_with(
                 &format!("wsl:{d}"),
                 &format!("{d} (WSL)"),
                 wsl_exe.clone(),
-                vec!["-d".into(), d.clone(), "--cd".into(), "~".into()],
+                wsl_args(&d),
                 ShellKind::Wsl,
             );
         }
@@ -438,6 +444,31 @@ mod tests {
                 .find(|(k, _)| k.eq_ignore_ascii_case(n))
                 .map(|(_, v)| v.clone())
         }
+    }
+
+    #[cfg(feature = "discovery")]
+    #[test]
+    fn wsl_profile_and_discovered_wsl_host_build_the_same_argv() {
+        use crate::host_discovery::{HostConnect, local_spawn_spec, local_vm};
+        let env = env_of(&[("SystemRoot", r"C:\Windows")]);
+        let wsl = utf16le("Ubuntu\r\n", true);
+        let profile = discover_windows_with(&env, &|_| false, Some(&wsl))
+            .into_iter()
+            .find(|p| p.id == "wsl:Ubuntu")
+            .unwrap();
+        let verbose = utf16le(
+            "  NAME      STATE           VERSION\r\n* Ubuntu    Running         2\r\n",
+            true,
+        );
+        let hosts = local_vm::parse_wsl_verbose(&verbose);
+        let HostConnect::LocalPty { program, args } = &hosts[0].connect else {
+            panic!("a WSL host is a local pty connect");
+        };
+        assert_eq!(program, "wsl.exe");
+        assert_eq!(&profile.args, args);
+        // What discovery builds is what the spawn allow-list accepts.
+        assert!(local_spawn_spec(&hosts[0].connect, 80, 24).is_ok());
+        assert_eq!(args, &wsl_args("Ubuntu"));
     }
 
     #[test]
