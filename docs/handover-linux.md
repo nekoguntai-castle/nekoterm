@@ -27,7 +27,7 @@ Things that went wrong and are worth knowing:
 - Two jobs in one worktree corrupt each other's build. One worktree per job.
 - A test or script that passes once under no load proves little for timing. Run the feature script several times with other work running.
 - When a merge with `main` conflicts in `actions.rs`, it is usually two features taking the same action number (`VARIANTS` and the index match). Renumber the later one.
-- `docs/TRACKER.md` conflicted on every merge. Since 2026-12-10 a feature PR writes its own item file in `docs/tracker/` instead (see `docs/tracker/README.md`).
+- `docs/TRACKER.md` conflicted on every merge. Since 2026-12-09 a feature PR writes its own item file in `docs/tracker/` instead (see `docs/tracker/README.md`).
 - Forgejo CI logs can be read through the API: `GET /api/v1/repos/{owner}/{repo}/actions/runs?limit=N` gives the real run ids (the number in the web address is not the id), `/actions/runs/{id}/jobs` lists the jobs, `/actions/jobs/{job_id}/logs` returns the text.
 
 ## End-to-end scripts in CI
