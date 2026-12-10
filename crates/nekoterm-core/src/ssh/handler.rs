@@ -294,14 +294,23 @@ impl ClientHandler {
                 if self.trusted_for_session(&fingerprint, &SessionBasis::Unknown) {
                     return Ok(true);
                 }
-                let auto = matches!(
-                    self.policy,
-                    StrictHostKeyChecking::AcceptNew | StrictHostKeyChecking::No
-                );
+                // accept-new and no add a host's first key without asking. A host that already
+                // has a key of another type recorded is not new: a different type may be a
+                // downgrade or a different server, so the user is asked, with the recorded
+                // types shown, exactly as under `ask`. (Where nobody can be asked, the
+                // prompter refuses and the connection fails, which is the strict choice.)
+                let ask = self.policy == StrictHostKeyChecking::Ask || !other_types.is_empty();
+                let auto = !ask
+                    && matches!(
+                        self.policy,
+                        StrictHostKeyChecking::AcceptNew | StrictHostKeyChecking::No
+                    );
                 let accept = match self.policy {
                     StrictHostKeyChecking::Yes => return Err(rejected()),
-                    StrictHostKeyChecking::AcceptNew | StrictHostKeyChecking::No => true,
-                    StrictHostKeyChecking::Ask => {
+                    StrictHostKeyChecking::AcceptNew | StrictHostKeyChecking::No if !ask => true,
+                    StrictHostKeyChecking::Ask
+                    | StrictHostKeyChecking::AcceptNew
+                    | StrictHostKeyChecking::No => {
                         let info = UnknownHost {
                             hop: self.hop.clone(),
                             key_type,

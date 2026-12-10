@@ -311,6 +311,45 @@ fn install_temp_file(tmp: &Path, dst: &Path, overwrite: bool) -> Result<(), Keyg
     })
 }
 
+/// Move an existing private key out of the way. `None`: there was nothing there.
+fn backup_private(private_path: &Path) -> Result<Option<PathBuf>, KeygenError> {
+    if private_path.symlink_metadata().is_err() {
+        return Ok(None);
+    }
+    let backup = temp_sibling(private_path, "old")?;
+    std::fs::rename(private_path, &backup)?;
+    Ok(Some(backup))
+}
+
+/// Put the moved-aside private key back. `Ok(true)`: restored; `Ok(false)`: there was none.
+fn restore_private(backup: Option<&Path>, private_path: &Path) -> Result<bool, std::io::Error> {
+    match backup {
+        Some(b) => std::fs::rename(b, private_path).map(|()| true),
+        None => Ok(false),
+    }
+}
+
+/// The error of a failed install, saying what became of the previous key pair.
+fn with_restore_note(
+    e: KeygenError,
+    what: &str,
+    backup: Option<&Path>,
+    restored: Result<bool, std::io::Error>,
+) -> KeygenError {
+    let note = match (restored, backup) {
+        (Ok(true), _) => "the previous key pair was restored and is unchanged".to_string(),
+        (Err(r), Some(b)) => format!(
+            "the previous private key could not be put back ({r}); it is still at {}",
+            b.display()
+        ),
+        // Nothing was moved aside: this is the plain failure, as before.
+        _ => return e,
+    };
+    KeygenError::Io(std::io::Error::other(format!(
+        "could not install the new {what}: {e}; {note}"
+    )))
+}
+
 /// Generate an SSH keypair and write the private key (`0600` / restricted DACL) and `.pub` file
 /// (`0644`) atomically to disk.
 pub fn generate_and_write(spec: &KeygenSpec) -> Result<GeneratedKey, KeygenError> {
@@ -372,15 +411,32 @@ pub fn generate_and_write(spec: &KeygenSpec) -> Result<GeneratedKey, KeygenError
         return Err(e);
     }
 
+    // Overwriting: the old private key is moved aside (not deleted) until both new files are
+    // in place. The old .pub needs no copy: a failed rename leaves it where it was.
+    let backup = if spec.overwrite {
+        match backup_private(&private_path) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_priv);
+                let _ = std::fs::remove_file(&tmp_pub);
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
     if let Err(e) = install_temp_file(&tmp_priv, &private_path, spec.overwrite) {
         let _ = std::fs::remove_file(&tmp_pub);
-        return Err(e);
+        let restored = restore_private(backup.as_deref(), &private_path);
+        return Err(with_restore_note(e, "private key", backup.as_deref(), restored));
     }
     if let Err(e) = install_temp_file(&tmp_pub, &public_path, spec.overwrite) {
-        if !spec.overwrite {
-            let _ = std::fs::remove_file(&private_path);
-        }
-        return Err(e);
+        let _ = std::fs::remove_file(&private_path);
+        let restored = restore_private(backup.as_deref(), &private_path);
+        return Err(with_restore_note(e, "public key", backup.as_deref(), restored));
+    }
+    if let Some(b) = &backup {
+        let _ = std::fs::remove_file(b);
     }
 
     Ok(GeneratedKey {
