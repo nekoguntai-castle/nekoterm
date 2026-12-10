@@ -1489,6 +1489,21 @@ pub(crate) fn timestamp(t: SystemTime) -> String {
 mod tests {
     use super::*;
 
+    /// Windows has no mode bits: a new log file gets the protected owner/SYSTEM/Administrators DACL.
+    #[cfg(windows)]
+    #[test]
+    fn a_new_log_file_carries_the_protected_owner_only_dacl() {
+        use crate::platform::test_support::{dacl_of, expected_sids, sorted_sids};
+        let t = tempfile::tempdir().unwrap();
+        for (name, exclusive) in [("excl.log", true), ("append.log", false)] {
+            let path = t.path().join(name);
+            let _f = open_private(&path, exclusive).unwrap();
+            let d = dacl_of(&path);
+            assert!(d.protected, "{name}: {d:?}");
+            assert_eq!(sorted_sids(&d), expected_sids(), "{name}");
+        }
+    }
+
     /// One folder spelled two ways is one lock: a bare name and `./name` are both in the current
     /// folder, a relative and an absolute path to one folder agree, and on Windows case does not
     /// matter. Otherwise a rotation and a claim of the same name would not exclude each other.
