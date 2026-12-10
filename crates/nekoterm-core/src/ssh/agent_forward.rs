@@ -1343,7 +1343,10 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
         // 1. Server refuses `auth-agent-req@openssh.com` (Ok(false)): armed returns to 0 and
         // subsequent incoming channel opens are refused.
         let mut ch1 = cli.channel_open_session().await.expect("session 1");
-        let g1 = fwd.begin_session(&mut ch1, &mut LateReplies::default()).await.expect("begin_session ok");
+        let g1 = fwd
+            .begin_session(&mut ch1, &mut LateReplies::default())
+            .await
+            .expect("begin_session ok");
         assert!(g1.is_none());
         assert_eq!(fwd.status().state, AgentForwardState::RefusedByServer);
         assert_eq!(lock(&fwd.inner.core).armed, 0);

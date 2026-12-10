@@ -1297,7 +1297,9 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
         )
         .await
         .expect("the shell opens or fails by itself");
-        let err = r.err().expect("a refused shell must fail, not look accepted");
+        let err = r
+            .err()
+            .expect("a refused shell must fail, not look accepted");
         assert!(err.to_string().contains("refused"), "{err}");
         srv_task.abort();
     }
