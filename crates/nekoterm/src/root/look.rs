@@ -428,7 +428,7 @@ impl Root {
         crate::prod_shield::firewall_limited(
             self.pane_env_label(pane, cx).is_production,
             crate::prod_shield::firewall_enabled(&self.settings),
-            tv.read(cx).shell_integration_seen(),
+            tv.read(cx).input_marked(),
         )
     }
 

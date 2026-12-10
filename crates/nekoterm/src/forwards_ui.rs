@@ -492,6 +492,53 @@ pub fn stored_forward(spec: &ForwardSpec) -> nekoterm_store::model::PortForward 
     }
 }
 
+/// The live-forward form of a stored forward (the name is dropped: the dialog has none).
+pub fn spec_of_stored(f: &nekoterm_store::model::PortForward) -> ForwardSpec {
+    use nekoterm_store::model::PortForward;
+    match f.clone() {
+        PortForward::Local {
+            bind_host,
+            bind_port,
+            dest_host,
+            dest_port,
+            ..
+        } => ForwardSpec::Local {
+            bind_host,
+            bind_port,
+            dest_host,
+            dest_port,
+        },
+        PortForward::Remote {
+            bind_host,
+            bind_port,
+            dest_host,
+            dest_port,
+            ..
+        } => ForwardSpec::Remote {
+            bind_host,
+            bind_port,
+            dest_host,
+            dest_port,
+        },
+        PortForward::Dynamic {
+            bind_host,
+            bind_port,
+            ..
+        } => ForwardSpec::Dynamic {
+            bind_host,
+            bind_port,
+        },
+    }
+}
+
+/// The forwards a bookmark lists, as live specs. Empty for a bookmark that is not SSH.
+pub fn saved_specs(b: &nekoterm_store::model::Bookmark) -> Vec<ForwardSpec> {
+    match &b.session {
+        nekoterm_store::model::Session::Ssh(s) => s.forwards.iter().map(spec_of_stored).collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// `b` with `spec` added to its SSH forwards (unchanged when it already lists it). `Err` when `b`
 /// is not an SSH bookmark.
 pub fn with_forward_saved(
@@ -503,9 +550,10 @@ pub fn with_forward_saved(
     let Session::Ssh(ssh) = &mut out.session else {
         return Err("This bookmark is not an SSH bookmark.".into());
     };
-    let new = stored_forward(spec);
-    if !ssh.forwards.contains(&new) {
-        ssh.forwards.push(new);
+    // Compared without the name: a forward the editor named is still the same forward.
+    let listed = ssh.forwards.iter().any(|f| spec_of_stored(f) == *spec);
+    if !listed {
+        ssh.forwards.push(stored_forward(spec));
     }
     Ok(out)
 }
@@ -897,6 +945,28 @@ mod tests {
         assert_eq!(origin_of(&b, &[]), ForwardOrigin::SessionOnly);
         assert_eq!(ForwardOrigin::Bookmark.label(), "from bookmark");
         assert_eq!(ForwardOrigin::SessionOnly.label(), "this session only");
+    }
+
+    #[test]
+    fn a_named_stored_forward_counts_as_already_saved() {
+        use nekoterm_store::model::{Bookmark, PortForward, Session, SshSession};
+        let spec = ForwardSpec::Dynamic {
+            bind_host: None,
+            bind_port: 1080,
+        };
+        let mut ssh = SshSession::default();
+        ssh.forwards.push(PortForward::Dynamic {
+            name: "proxy".into(),
+            bind_host: None,
+            bind_port: 1080,
+        });
+        let b = Bookmark::new("s", Session::Ssh(ssh));
+        let out = with_forward_saved(&b, &spec).expect("ssh");
+        let Session::Ssh(s) = &out.session else {
+            panic!("ssh");
+        };
+        assert_eq!(s.forwards.len(), 1);
+        assert_eq!(saved_specs(&out), vec![spec]);
     }
 
     #[test]
