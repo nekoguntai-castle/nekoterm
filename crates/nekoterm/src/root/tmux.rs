@@ -723,7 +723,9 @@ impl Root {
                                 r.write_tmux_gateway(gateway, &out, cx);
                                 r.show_tmux_notices(gateway, cx);
                                 // The name the person gave the entry follows the new one: it
-                                // is not erased, and it is not left saying the old name.
+                                // is not erased, and it is not left saying the old name. It is
+                                // the person's own label and shows either way: a refusal by tmux
+                                // arrives later as its own notice ("rename session failed").
                                 if let Some(tab) = entry_tab {
                                     r.set_tab_name(tab, &name, window, cx);
                                 }
@@ -1170,8 +1172,6 @@ impl Root {
         })
     }
 
-    /// The gateway pane that virtual pane `pane_id` belongs to (also while its tmux pane is moving
-    /// to another window).
     /// Where the tmux pane `pane_id` (state `ps`) runs: its gateway's protocol, and the label
     /// `tmux@<host> <window>` (`tmux_pane_status`). None for a pane that is not a tmux pane.
     pub(super) fn tmux_pane_origin(
@@ -1190,6 +1190,8 @@ impl Root {
         Some(tmux_pane_status(&protocol, host_label, &ps.title))
     }
 
+    /// The gateway pane that virtual pane `pane_id` belongs to (also while its tmux pane is moving
+    /// to another window).
     pub(super) fn tmux_gateway_of_pane(&self, pane_id: PaneId) -> Option<PaneId> {
         self.tmux_gateways
             .iter()

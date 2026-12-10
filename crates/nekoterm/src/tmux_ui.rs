@@ -690,7 +690,8 @@ pub fn parse_list_windows_line(line: &str) -> Option<ListedWindow> {
     let window = TmuxWindowId::parse(win_tok)?;
     let active = active_tok == "1";
     let layout = parse_layout(layout_tok).ok()?;
-    let name = tab_title_text(raw_name, &window.to_string());
+    // Kept whole, like the name of `%window-renamed`: the tab's cut is `shown_window_name`.
+    let name = prompt_text(raw_name);
     Some(ListedWindow {
         window,
         active,
@@ -748,10 +749,12 @@ fn push_chunked(ch: &PaneChannel, bytes: &[u8]) {
     }
 }
 
-/// A tmux name as a rename prompt starts with it: whole (never cut to the tab title's length),
-/// minus control characters.
+/// A tmux name as the controller keeps it and a rename prompt starts with it: whole (never cut to
+/// the tab title's length), minus control and bidi/invisible format characters.
 fn prompt_text(raw: &str) -> String {
-    raw.chars().filter(|c| !c.is_control()).collect()
+    raw.chars()
+        .filter(|c| !c.is_control() && !crate::ui::display::is_hidden_format_char(*c))
+        .collect()
 }
 
 /// A tmux window's name as a tab shows it. The controller keeps the name tmux gave (the one
@@ -760,19 +763,23 @@ fn shown_window_name(window: TmuxWindowId, raw: &str) -> String {
     tab_title_text(raw, &window.to_string())
 }
 
-fn push_bounded_tail(buf: &mut VecDeque<u8>, data: &[u8], cap: usize) {
+/// Keep the last `cap` bytes; true when bytes were dropped to do so.
+fn push_bounded_tail(buf: &mut VecDeque<u8>, data: &[u8], cap: usize) -> bool {
     if data.is_empty() || cap == 0 {
-        return;
+        return !data.is_empty();
     }
     if data.len() >= cap {
+        let dropped = !buf.is_empty() || data.len() > cap;
         buf.clear();
         buf.extend(&data[data.len() - cap..]);
+        dropped
     } else {
         let overflow = buf.len().saturating_add(data.len()).saturating_sub(cap);
         if overflow > 0 {
             buf.drain(..overflow);
         }
         buf.extend(data);
+        overflow > 0
     }
 }
 
@@ -1060,6 +1067,13 @@ pub struct TmuxController {
     listing: Listing,
     /// `list-windows` replies that were `%error` since the last good one; bounded retries.
     listing_errors: u8,
+    /// The failed listings of the current run were reported (cleared by a good listing).
+    listing_failure_reported: bool,
+    /// Panes whose lost output was reported and that no redraw has completed cleanly for since:
+    /// they are not reported again meanwhile.
+    overflow_reported: HashSet<TmuxPaneId>,
+    /// Panes whose held output (while a capture was out) passed the hold limit.
+    tail_dropped: HashSet<TmuxPaneId>,
     /// The last layout applied for each window, from a `%layout-change` or a listing, and whether
     /// it was tmux's active window then. Used to show a window again after a refused kill (the
     /// core client keeps layouts only from `%layout-change`).
@@ -1126,6 +1140,9 @@ impl TmuxController {
             rehydrate: HashSet::new(),
             listing: Listing::Idle,
             listing_errors: 0,
+            listing_failure_reported: false,
+            overflow_reported: HashSet::new(),
+            tail_dropped: HashSet::new(),
             window_layouts: HashMap::new(),
             relisted_unplaced: HashSet::new(),
             channels: HashMap::new(),
@@ -1278,6 +1295,8 @@ impl TmuxController {
         }
         self.hydrated_panes.remove(&tp);
         self.hydrating_tails.remove(&tp);
+        self.tail_dropped.remove(&tp);
+        self.overflow_reported.remove(&tp);
         self.hydrating_pre_fallback.remove(&tp);
         let _ = self.pre_layout.take(tp);
         self.drop_pane_input(tp);
@@ -1558,7 +1577,9 @@ impl TmuxController {
                     if self.user_killed.contains_key(&pane) || self.rehydrate.contains(&pane) {
                         // Closed here, or coming back from `capture-pane`: nothing to keep.
                     } else if let Some(tail) = self.hydrating_tails.get_mut(&pane) {
-                        push_bounded_tail(tail, &data, MAX_PRE_LAYOUT_BYTES_PER_PANE);
+                        if push_bounded_tail(tail, &data, MAX_PRE_LAYOUT_BYTES_PER_PANE) {
+                            self.tail_dropped.insert(pane);
+                        }
                     } else if let Some(ch) = self.channels.get(&pane) {
                         if ch.try_push_output(Bytes::from(data)) == PushOutcome::FullDropped {
                             self.repair_overflowed_pane(pane);
@@ -1581,6 +1602,7 @@ impl TmuxController {
                     self.request_listing();
                 }
                 TmuxEvent::WindowRenamed { window, name } => {
+                    let name = prompt_text(&name);
                     let clean = shown_window_name(window, &name);
                     self.window_names.insert(window, name);
                     if let Some(&tab_id) = self.window_to_tab.get(&window) {
@@ -1722,13 +1744,16 @@ impl TmuxController {
                                 self.listing = Listing::Idle;
                                 if ok {
                                     self.listing_errors = 0;
+                                    self.listing_failure_reported = false;
                                 } else if self.listing_errors < MAX_LISTING_RETRIES {
                                     // Retried when a slot frees (at the end of this reply).
                                     self.listing_errors += 1;
                                     self.listing = Listing::Owed;
-                                } else {
+                                } else if !self.listing_failure_reported {
                                     // The last retry failed too: no more are made, so the windows
-                                    // may be out of date until tmux next reports a change.
+                                    // may be out of date until tmux next reports a change. Said
+                                    // once per run of failures (a good listing ends the run).
+                                    self.listing_failure_reported = true;
                                     actions.push(TmuxUiAction::CommandFailed {
                                         what: "list windows",
                                         message: error_reply_text(&lines),
@@ -1812,7 +1837,6 @@ impl TmuxController {
                                             .collect();
                                         gone.sort();
                                         for window in gone {
-                                            self.closed_windows.insert(window);
                                             if let Some(closed) = self
                                                 .close_window_mapping(window, SessionEnd::Exited(0))
                                             {
@@ -1877,6 +1901,12 @@ impl TmuxController {
                                     if !tail_bytes.is_empty() {
                                         push_chunked(ch, &tail_bytes);
                                     }
+                                }
+                                // Output lost while the copy was out (or a redraw that failed)
+                                // is said once; a clean redraw ends the pane's run of notices.
+                                let cut = self.tail_dropped.remove(&pane);
+                                if repair || cut {
+                                    self.report_overflow(pane, ok && !cut);
                                 }
                             }
                         }
@@ -2113,8 +2143,8 @@ impl TmuxController {
         let window = self.window_for_tab(tab_id)?;
         self.window_names
             .get(&window)
-            .filter(|n| **n != window.to_string())
-            .map(|n| prompt_text(n))
+            .filter(|n| !n.is_empty() && **n != window.to_string())
+            .cloned()
     }
 
     /// Detach cleanly from tmux (`detach-client`) without killing the remote tmux session, and
@@ -2334,6 +2364,9 @@ impl TmuxController {
             rehydrate,
             listing,
             listing_errors,
+            listing_failure_reported,
+            overflow_reported,
+            tail_dropped,
             window_layouts,
             relisted_unplaced,
             channels,
@@ -2391,6 +2424,9 @@ impl TmuxController {
         // Old in-flight commands are forgotten below; the caller asks for a fresh listing.
         *listing = Listing::Idle;
         *listing_errors = 0;
+        *listing_failure_reported = false;
+        overflow_reported.clear();
+        tail_dropped.clear();
         window_layouts.clear();
         relisted_unplaced.clear();
         channels.clear();
@@ -2471,12 +2507,30 @@ impl TmuxController {
         if self.hydrating_tails.contains_key(&tp) {
             return;
         }
-        let redrawn = self.client.is_active() && self.start_capture(tp, true);
-        if redrawn {
+        if self.client.is_active() && self.start_capture(tp, true) {
+            // Said when the capture's answer is known (`report_overflow`).
             self.hydrating_tails.insert(tp, VecDeque::new());
+        } else {
+            self.report_overflow(tp, false);
         }
-        self.notices
-            .push(TmuxUiAction::OutputOverflow { pane: tp, redrawn });
+    }
+
+    /// Say that output of `pane` was lost, or drawn again (`clean`): once per pane until a redraw
+    /// completes cleanly, which clears it.
+    fn report_overflow(&mut self, pane: TmuxPaneId, clean: bool) {
+        let latched = self.overflow_reported.contains(&pane);
+        if clean {
+            self.overflow_reported.remove(&pane);
+        } else {
+            self.overflow_reported.insert(pane);
+        }
+        if latched {
+            return;
+        }
+        self.notices.push(TmuxUiAction::OutputOverflow {
+            pane,
+            redrawn: clean,
+        });
     }
 
     fn apply_window_layout(
@@ -3209,8 +3263,22 @@ mod tests {
         assert!(!ctl.window_to_tab.contains_key(&w2));
         assert!(ctl.window_to_tab.contains_key(&w1));
         assert!(ctl.window_to_tab.contains_key(&TmuxWindowId(3)));
-        // It does not come back from a later listing that still names it (an older reply).
-        assert!(ctl.closed_windows.contains(&w2));
+        // Replies come in order: a window that left and is added again gets its tab again.
+        let lay2 = with_checksum("80x24,0,0,2");
+        let _ = ctl.feed_wire_bytes(b"%window-add @2\n");
+        // The commands asked before the listing (the new window's capture) are answered first.
+        while ctl.client.pending_command_count() > 1 {
+            let _ = answer_one(&mut ctl);
+        }
+        let reply = format!(
+            "%begin 5 5 1\n@1 0 2 {lay1} w0\n@2 1 1 {lay2} w1\n@3 2 0 {lay3} c\n%end 5 5 1\n"
+        );
+        let actions = ctl.feed_wire_bytes(reply.as_bytes());
+        assert!(ctl.window_to_tab.contains_key(&w2));
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            TmuxUiAction::WindowSynced { window, .. } if *window == w2
+        )));
     }
 
     /// T4: a listing that failed, or has a line that does not parse, or names nothing, says
@@ -5297,14 +5365,19 @@ mod tests {
         };
         let actions = ctl.feed_wire_bytes(flood.as_bytes());
         assert_eq!(wire_of(&actions).matches("capture-pane").count(), 1);
-        assert_eq!(overflows(&actions), 1);
+        assert_eq!(overflows(&actions), 0, "said when the redraw is known");
         // More while the capture is out: no second capture, no second notice.
         let actions = ctl.feed_wire_bytes(flood.as_bytes());
         assert!(!wire_of(&actions).contains("capture-pane"));
         assert_eq!(overflows(&actions), 0);
         // tmux answers the cursor query, then the capture.
         let _ = ctl.feed_wire_bytes(b"%begin 1 1 1\n0 0 24\n%end 1 1 1\n");
-        let _ = ctl.feed_wire_bytes(b"%begin 2 2 1\nrepaired text\n%end 2 2 1\n");
+        let done = ctl.feed_wire_bytes(b"%begin 2 2 1\nrepaired text\n%end 2 2 1\n");
+        assert_eq!(overflows(&done), 1);
+        assert!(
+            done.iter()
+                .any(|a| matches!(a, TmuxUiAction::OutputOverflow { redrawn: true, .. }))
+        );
         let mut seen = Vec::new();
         while let Some(ev) = pane.connected.events.try_recv() {
             if let SessionEvent::Output(b) = ev {
@@ -5315,9 +5388,137 @@ mod tests {
         let reset = text.find("\x1bc").expect("the screen is reset");
         assert!(text[reset..].contains("repaired text"), "{text:?}");
         assert!(!text.contains("xxxx"), "stale output is gone: {text:?}");
-        // A later overflow repairs again.
+        // A later overflow repairs again, and says so again (the first redraw was clean).
         let actions = ctl.feed_wire_bytes(flood.as_bytes());
-        assert_eq!(overflows(&actions), 1);
+        assert_eq!(wire_of(&actions).matches("capture-pane").count(), 1);
+        let _ = ctl.feed_wire_bytes(b"%begin 3 3 1\n0 0 24\n%end 3 3 1\n");
+        let done = ctl.feed_wire_bytes(b"%begin 4 4 1\nagain\n%end 4 4 1\n");
+        assert_eq!(overflows(&done), 1);
+    }
+
+    /// A redraw that fails says output is missing, once; later redraws say nothing more until one
+    /// completes cleanly. Tail output past the hold limit is missing too.
+    #[test]
+    fn a_failed_or_cut_short_redraw_says_output_is_missing_once() {
+        let mut ctl = TmuxController::new(None);
+        ctl.set_channel_limits_for_test(2, 1024, 0);
+        let lay1 = with_checksum("80x24,0,0,1");
+        let init = format!("\x1bP1000p%layout-change @1 {lay1} {lay1} *\n");
+        let _ = ctl.feed_wire_bytes(init.as_bytes());
+        let mut replies = String::new();
+        for n in 0..ctl.client.pending_command_count() {
+            replies.push_str(&format!("%begin {n} {n} 1\n%end {n} {n} 1\n"));
+        }
+        let _ = ctl.feed_wire_bytes(replies.as_bytes());
+        let chunk = "x".repeat(600);
+        let flood = format!("%output %1 {chunk}\n%output %1 {chunk}\n%output %1 {chunk}\n");
+        let missing = |a: &[TmuxUiAction]| {
+            a.iter()
+                .filter(|a| matches!(a, TmuxUiAction::OutputOverflow { redrawn: false, .. }))
+                .count()
+        };
+        let any = |a: &[TmuxUiAction]| {
+            a.iter()
+                .filter(|a| matches!(a, TmuxUiAction::OutputOverflow { .. }))
+                .count()
+        };
+        // The capture is refused.
+        let _ = ctl.feed_wire_bytes(flood.as_bytes());
+        let _ = ctl.feed_wire_bytes(b"%begin 1 1 1\n0 0 24\n%end 1 1 1\n");
+        let done = ctl.feed_wire_bytes(b"%begin 2 2 1\nno\n%error 2 2 1\n");
+        assert_eq!(missing(&done), 1);
+        // Again: no second notice while the pane has not been drawn cleanly.
+        let _ = ctl.feed_wire_bytes(flood.as_bytes());
+        let _ = ctl.feed_wire_bytes(b"%begin 3 3 1\n0 0 24\n%end 3 3 1\n");
+        let done = ctl.feed_wire_bytes(b"%begin 4 4 1\nno\n%error 4 4 1\n");
+        assert_eq!(any(&done), 0);
+        // A clean one says nothing and clears the latch.
+        let _ = ctl.feed_wire_bytes(flood.as_bytes());
+        let _ = ctl.feed_wire_bytes(b"%begin 5 5 1\n0 0 24\n%end 5 5 1\n");
+        let done = ctl.feed_wire_bytes(b"%begin 6 6 1\nok\n%end 6 6 1\n");
+        assert_eq!(any(&done), 0);
+        // Output held while a capture is out is bounded: what passes the bound is missing.
+        let _ = ctl.feed_wire_bytes(flood.as_bytes());
+        let big = "y".repeat(4000);
+        let mut many = String::new();
+        for _ in 0..24 {
+            many.push_str(&format!("%output %1 {big}\n"));
+        }
+        let _ = ctl.feed_wire_bytes(many.as_bytes());
+        let _ = ctl.feed_wire_bytes(b"%begin 7 7 1\n0 0 24\n%end 7 7 1\n");
+        let done = ctl.feed_wire_bytes(b"%begin 8 8 1\nok\n%end 8 8 1\n");
+        assert_eq!(missing(&done), 1);
+    }
+
+    /// A listed long name is kept whole for the rename prompt (T7), whatever the tab shows, and a
+    /// listing that repeats a name the tab already has renames nothing.
+    #[test]
+    fn a_listed_long_name_is_kept_whole_and_does_not_rename_on_every_listing() {
+        let mut ctl = attached_with_one_window();
+        let tab = ctl.all_virtual_tab_ids()[0];
+        let lay1 = with_checksum("80x24,0,0,5");
+        let long = format!("MINGW64:/c/{}", "n".repeat(200));
+        let list = |ctl: &mut TmuxController, id: u32| {
+            let _ = ctl.feed_wire_bytes(b"%window-add @2\n");
+            let lay2 = with_checksum("80x24,0,0,6");
+            let reply = format!(
+                "%begin {id} {id} 1\n@1 0 0 {lay1} {long}\n@2 1 1 {lay2} b\n%end {id} {id} 1\n"
+            );
+            ctl.feed_wire_bytes(reply.as_bytes())
+        };
+        let first = list(&mut ctl, 4);
+        assert_eq!(renamed_tabs(&first).len(), 1);
+        assert_eq!(ctl.window_name_for_tab(tab).as_deref(), Some(long.as_str()));
+        let again = list(&mut ctl, 5);
+        assert!(
+            renamed_tabs(&again).is_empty(),
+            "same name: nothing to rename"
+        );
+        // The same name from `%window-renamed`, then a listing: still nothing.
+        let _ = ctl.feed_wire_bytes(format!("%window-renamed @1 {long}\n").as_bytes());
+        let again = list(&mut ctl, 6);
+        assert!(renamed_tabs(&again).is_empty());
+    }
+
+    /// A tmux name with bidi controls reaches a prompt without them.
+    #[test]
+    fn a_prompt_name_has_no_control_or_bidi_characters() {
+        assert_eq!(prompt_text("a\u{202e}b\u{2066}c\u{200f}d\u{7}e"), "abcde");
+    }
+
+    /// A run of failed listings is reported once; a good listing starts a new run.
+    #[test]
+    fn failed_listings_are_reported_once_per_run_of_failures() {
+        let (mut ctl, _) = attach_one_pane();
+        let fail_run = |ctl: &mut TmuxController| {
+            let _ = ctl.feed_wire_bytes(b"%window-add @2\n");
+            let mut reports = 0;
+            for _ in 0..10 {
+                let mut actions = ctl.feed_wire_bytes(b"%begin 1 1 1\nbusy\n%error 1 1 1\n");
+                actions.extend(ctl.take_notices());
+                reports += actions
+                    .iter()
+                    .filter(|a| {
+                        matches!(
+                            a,
+                            TmuxUiAction::CommandFailed {
+                                what: "list windows",
+                                ..
+                            }
+                        )
+                    })
+                    .count();
+                if ctl.listing == Listing::Idle {
+                    break;
+                }
+            }
+            reports
+        };
+        assert_eq!(fail_run(&mut ctl), 1);
+        assert_eq!(fail_run(&mut ctl), 0, "same run of failures");
+        let _ = ctl.feed_wire_bytes(b"%window-add @3\n");
+        let _ = answer_one(&mut ctl);
+        assert_eq!(fail_run(&mut ctl), 1, "a good listing ended the run");
     }
 
     /// T10: the setting says a change applies to new sessions (an attached one keeps running).
@@ -5365,6 +5566,9 @@ mod tests {
             rehydrate,
             listing,
             listing_errors,
+            listing_failure_reported,
+            overflow_reported,
+            tail_dropped,
             window_layouts,
             relisted_unplaced,
             channels,
@@ -5405,6 +5609,12 @@ mod tests {
             ("rehydrate", rehydrate.len().to_string()),
             ("listing", format!("{listing:?}")),
             ("listing_errors", listing_errors.to_string()),
+            (
+                "listing_failure_reported",
+                listing_failure_reported.to_string(),
+            ),
+            ("overflow_reported", overflow_reported.len().to_string()),
+            ("tail_dropped", tail_dropped.len().to_string()),
             ("window_layouts", window_layouts.len().to_string()),
             ("relisted_unplaced", relisted_unplaced.len().to_string()),
             ("channels", channels.len().to_string()),
@@ -5461,6 +5671,9 @@ mod tests {
             rehydrate,
             listing,
             listing_errors,
+            listing_failure_reported: _,
+            overflow_reported: _,
+            tail_dropped: _,
             window_layouts,
             relisted_unplaced,
             channels,
