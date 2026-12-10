@@ -191,7 +191,7 @@ Insert(c) ==
                              IF m = n THEN [leases |-> 1, phase |-> "Active", watcher |-> TRUE]
                              ELSE r2[m]]
                /\ pooled' = [pooled EXCEPT ![n] = TRUE]
-               /\ insEpoch' = [insEpoch EXCEPT ![n] = epoch]
+               /\ insEpoch' = [insEpoch EXCEPT ![n] = start[c]]  \* the epoch the task read before connecting
                /\ holds' = [holds EXCEPT ![c][n] = 1]
                /\ out' = SetOut(fl[c], Ready(n))
                /\ IF dropOld /\ recs[old].phase # "Disconnected" /\ open[old]
