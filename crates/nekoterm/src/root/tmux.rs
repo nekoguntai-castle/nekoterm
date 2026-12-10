@@ -29,7 +29,10 @@ pub(super) const START_WINDOW: std::time::Duration = std::time::Duration::from_s
 #[derive(Default)]
 pub(super) struct TmuxEntryTracker {
     starting: HashMap<PaneId, std::time::Instant>,
-    declined: std::collections::HashSet<PaneId>,
+    /// Panes where the person kept the raw view, with the pane's command counter then (None
+    /// when it has none, no shell integration): a command that starts after it means tmux
+    /// was left.
+    declined: HashMap<PaneId, Option<u64>>,
 }
 
 impl TmuxEntryTracker {
@@ -58,13 +61,19 @@ impl TmuxEntryTracker {
     }
 
     /// The user chose "Detach / Keep raw": tmux keeps running raw in the pane.
-    pub(super) fn on_declined(&mut self, pane: PaneId) {
+    pub(super) fn on_declined(&mut self, pane: PaneId, command_seq: Option<u64>) {
         self.starting.remove(&pane);
-        self.declined.insert(pane);
+        self.declined.insert(pane, command_seq);
     }
 
-    pub(super) fn is_declined(&self, pane: PaneId) -> bool {
-        self.declined.contains(&pane)
+    /// Is tmux still running raw in `pane`? `command_seq` is the pane's command counter now.
+    pub(super) fn is_declined(&self, pane: PaneId, command_seq: Option<u64>) -> bool {
+        match self.declined.get(&pane) {
+            None => false,
+            // Marks were seen when it was kept: a command since then means tmux was left.
+            Some(Some(at)) => command_seq.is_none_or(|now| now == *at),
+            Some(None) => true,
+        }
     }
 
     /// Control mode ended or an offer was dismissed without an answer.
@@ -284,7 +293,23 @@ pub(super) fn wire_reaches_gateway(has_gateway: bool, bytes: &[u8]) -> bool {
 pub(super) fn tmux_end_toast(
     phase: TmuxGatewayPhase,
     end: &TmuxEnd,
+    lost_input: usize,
 ) -> Option<(ToastLevel, String)> {
+    let (level, mut text) = tmux_end_words(phase, end)?;
+    if lost_input == 0 {
+        return Some((level, text));
+    }
+    // Typed bytes still queued when tmux ended are part of what ended: said here, not in a
+    // toast of their own.
+    text.push_str(&format!(
+        " {lost_input} byte{} of typed input never reached tmux.",
+        if lost_input == 1 { "" } else { "s" }
+    ));
+    Some((ToastLevel::Warning, text))
+}
+
+/// The words of [`tmux_end_toast`] before anything is added to them.
+fn tmux_end_words(phase: TmuxGatewayPhase, end: &TmuxEnd) -> Option<(ToastLevel, String)> {
     let info = |t: &str| Some((ToastLevel::Info, t.to_string()));
     if *end == TmuxEnd::WindowClosing {
         return None;
@@ -348,6 +373,39 @@ pub(super) fn tmux_end_toast(
         ),
         TmuxEnd::WindowClosing => return None,
     })
+}
+
+/// The notice for output of tmux pane `pane` that came faster than it could be shown: `redrawn`
+/// when the pane was drawn again from tmux (so nothing is missing), else some output is lost.
+pub(super) fn output_overflow_text(pane: TmuxPaneId, redrawn: bool) -> String {
+    if redrawn {
+        format!(
+            "tmux pane {pane} printed faster than it could be shown: it was drawn again from tmux"
+        )
+    } else {
+        format!(
+            "tmux pane {pane} printed faster than it could be shown: some of its output is missing"
+        )
+    }
+}
+
+/// The notice for tmux windows the user closed here whose close never reached tmux: `switched`
+/// when the session was switched (tmux itself kept running), else tmux or its connection ended.
+pub(super) fn unsent_closes_text(windows: usize, switched: bool) -> String {
+    let (s, were, shows) = if windows == 1 {
+        ("", "was", "It shows")
+    } else {
+        ("s", "were", "They show")
+    };
+    let why = if switched {
+        "the tab switched to another tmux session before tmux could be asked"
+    } else {
+        "tmux ended before it could be asked"
+    };
+    format!(
+        "{windows} tmux window{s} closed here {were} not closed on the server: {why}. {shows} \
+         again when you attach that session."
+    )
 }
 
 /// Whether selecting a tab that is the tmux window `target` must send `select-window`: only when
@@ -420,7 +478,12 @@ impl Root {
                 .as_ref()
                 .map_or(crate::tmux_ui::mode(&self.settings), |c| c.mode()),
             starting: self.tmux_entry.is_starting(pane, std::time::Instant::now()),
-            declined: self.tmux_entry.is_declined(pane),
+            declined: self.tmux_entry.is_declined(
+                pane,
+                terminal
+                    .as_ref()
+                    .and_then(|t| t.read(cx).command_started_seq()),
+            ),
             busy: terminal.is_some_and(|t| t.read(cx).command_is_running()),
             gate: self.quick_gate(pane, cx),
         })
@@ -1182,7 +1245,7 @@ impl Root {
             let Some(mut gw) = self.tmux_gateways.remove(&gw_id) else {
                 continue;
             };
-            self.toast_tmux_end(gw.phase, &TmuxEnd::WindowClosing, cx);
+            self.toast_tmux_end(gw.phase, &TmuxEnd::WindowClosing, 0, cx);
             let outbound = if gw.controller.is_active() {
                 gw.controller.detach().0
             } else {
@@ -1229,19 +1292,14 @@ impl Root {
                 format!("tmux {what} failed: {message}"),
                 cx,
             ),
-            TmuxUiAction::UnsentCloses { windows } => self.toast(
+            TmuxUiAction::UnsentCloses { windows, switched } => self.toast(
                 ToastLevel::Warning,
-                format!(
-                    "{windows} tmux window{} closed here {} not closed on the server: tmux ended \
-                     before it could be asked. {} again when you next attach.",
-                    if *windows == 1 { "" } else { "s" },
-                    if *windows == 1 { "was" } else { "were" },
-                    if *windows == 1 {
-                        "It shows"
-                    } else {
-                        "They show"
-                    },
-                ),
+                unsent_closes_text(*windows, *switched),
+                cx,
+            ),
+            TmuxUiAction::OutputOverflow { pane, redrawn } => self.toast(
+                ToastLevel::Warning,
+                output_overflow_text(*pane, *redrawn),
                 cx,
             ),
             _ => {}
@@ -1394,7 +1452,7 @@ impl Root {
                 if can_dismiss {
                     if let Some(gw) = self.tmux_gateways.remove(&gateway_id) {
                         // Ended before any tmux tab showed: said only if Attach was chosen.
-                        self.toast_tmux_end(gw.phase, &TmuxEnd::ControlEnded, cx);
+                        self.toast_tmux_end(gw.phase, &TmuxEnd::ControlEnded, 0, cx);
                     }
                     self.broadcast_reconcile(true, cx);
                     cx.notify();
@@ -1427,11 +1485,12 @@ impl Root {
                     let notices = gw.controller.take_notices();
                     let orig_label = gw.host_label.clone();
                     let phase = gw.phase;
+                    let lost = gw.controller.take_lost_input();
                     self.tmux_gateways.remove(&gateway_id);
                     self.teardown_tmux_virtual_tabs(gateway_id, &torn, window, cx);
                     self.restore_gateway_label(gateway_id, &orig_label, window, cx);
                     self.broadcast_reconcile(true, cx);
-                    self.toast_tmux_end(phase, &TmuxEnd::ControlEnded, cx);
+                    self.toast_tmux_end(phase, &TmuxEnd::ControlEnded, lost, cx);
                     self.show_end_notices(&notices, &TmuxEnd::ControlEnded, cx);
                 }
             }
@@ -1465,9 +1524,14 @@ impl Root {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.tmux_entry.on_declined(gateway_id);
+        let seq = self
+            .ws
+            .pane(gateway_id)
+            .and_then(|ps| ps.view.terminal(cx))
+            .and_then(|t| t.read(cx).command_started_seq());
+        self.tmux_entry.on_declined(gateway_id, seq);
         if let Some(gw) = self.tmux_gateways.remove(&gateway_id) {
-            self.toast_tmux_end(gw.phase, &TmuxEnd::Detached, cx);
+            self.toast_tmux_end(gw.phase, &TmuxEnd::Detached, 0, cx);
         }
         if let Some(ps) = self.ws.pane(gateway_id)
             && let Some(tv) = ps.view.terminal(cx)
@@ -1506,8 +1570,8 @@ impl Root {
         let Some(mut gw) = self.tmux_gateways.remove(&gateway_id) else {
             return;
         };
-        self.toast_tmux_end(gw.phase, &why, cx);
         if gw.phase == TmuxGatewayPhase::Asking {
+            self.toast_tmux_end(gw.phase, &why, 0, cx);
             if let Some(ps) = self.ws.pane(gateway_id)
                 && let Some(tv) = ps.view.terminal(cx)
                 && let Some(ctl) = tv.read(cx).tmux_control()
@@ -1519,6 +1583,8 @@ impl Root {
             return;
         }
         let (outbound, torn) = gw.controller.detach();
+        let lost = gw.controller.take_lost_input();
+        self.toast_tmux_end(gw.phase, &why, lost, cx);
         // The gateway is already out of `tmux_gateways`: show the notices of its own controller.
         self.show_end_notices(&gw.controller.take_notices(), &why, cx);
         if !outbound.is_empty() {
@@ -1554,9 +1620,10 @@ impl Root {
         };
         let torn = gw.controller.on_gateway_disconnected(end);
         let notices = gw.controller.take_notices();
+        let lost = gw.controller.take_lost_input();
         self.teardown_tmux_virtual_tabs(gateway_id, &torn, window, cx);
         self.restore_gateway_label(gateway_id, &gw.host_label, window, cx);
-        self.toast_tmux_end(gw.phase, &TmuxEnd::GatewayLost, cx);
+        self.toast_tmux_end(gw.phase, &TmuxEnd::GatewayLost, lost, cx);
         self.show_end_notices(&notices, &TmuxEnd::GatewayLost, cx);
     }
 
@@ -1582,8 +1649,14 @@ impl Root {
 
     /// Say that a gateway's tmux state ended, once (`tmux_end_toast`; nothing for an offer nobody
     /// answered).
-    fn toast_tmux_end(&mut self, phase: TmuxGatewayPhase, end: &TmuxEnd, cx: &mut Context<Self>) {
-        if let Some((level, text)) = tmux_end_toast(phase, end) {
+    fn toast_tmux_end(
+        &mut self,
+        phase: TmuxGatewayPhase,
+        end: &TmuxEnd,
+        lost_input: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((level, text)) = tmux_end_toast(phase, end, lost_input) {
             self.toast(level, text, cx);
         }
     }
@@ -2119,27 +2192,39 @@ impl Root {
                     need_title_refresh = true;
                 }
                 TmuxUiAction::Exited { reason, torn_down } => {
-                    let (orig_label, phase) = self
+                    let (orig_label, phase, lost) = self
                         .tmux_gateways
                         .remove(&gateway_id)
-                        .map(|g| (g.host_label, g.phase))
-                        .unwrap_or_else(|| ("local".into(), TmuxGatewayPhase::Attached));
+                        .map(|mut g| {
+                            (
+                                g.host_label.clone(),
+                                g.phase,
+                                g.controller.take_lost_input(),
+                            )
+                        })
+                        .unwrap_or_else(|| ("local".into(), TmuxGatewayPhase::Attached, 0));
                     self.teardown_tmux_virtual_tabs(gateway_id, &torn_down, window, cx);
                     self.restore_gateway_label(gateway_id, &orig_label, window, cx);
                     self.broadcast_reconcile(true, cx);
-                    self.toast_tmux_end(phase, &TmuxEnd::Exited { reason }, cx);
+                    self.toast_tmux_end(phase, &TmuxEnd::Exited { reason }, lost, cx);
                     need_title_refresh = true;
                 }
                 TmuxUiAction::Aborted { error, torn_down } => {
-                    let (orig_label, phase) = self
+                    let (orig_label, phase, lost) = self
                         .tmux_gateways
                         .remove(&gateway_id)
-                        .map(|g| (g.host_label, g.phase))
-                        .unwrap_or_else(|| ("local".into(), TmuxGatewayPhase::Attached));
+                        .map(|mut g| {
+                            (
+                                g.host_label.clone(),
+                                g.phase,
+                                g.controller.take_lost_input(),
+                            )
+                        })
+                        .unwrap_or_else(|| ("local".into(), TmuxGatewayPhase::Attached, 0));
                     self.teardown_tmux_virtual_tabs(gateway_id, &torn_down, window, cx);
                     self.restore_gateway_label(gateway_id, &orig_label, window, cx);
                     self.broadcast_reconcile(true, cx);
-                    self.toast_tmux_end(phase, &TmuxEnd::Aborted { error }, cx);
+                    self.toast_tmux_end(phase, &TmuxEnd::Aborted { error }, lost, cx);
                     need_title_refresh = true;
                 }
                 TmuxUiAction::Outbound(bytes) => {
@@ -2147,7 +2232,8 @@ impl Root {
                 }
                 notice @ (TmuxUiAction::InputDropped { .. }
                 | TmuxUiAction::CommandFailed { .. }
-                | TmuxUiAction::UnsentCloses { .. }) => {
+                | TmuxUiAction::UnsentCloses { .. }
+                | TmuxUiAction::OutputOverflow { .. }) => {
                     self.show_tmux_notice(&notice, cx);
                 }
             }
@@ -2593,21 +2679,65 @@ mod tests {
         let t0 = Instant::now();
         let mut t = TmuxEntryTracker::default();
         t.start(pane, t0);
-        t.on_declined(pane);
-        assert!(t.is_declined(pane));
+        t.on_declined(pane, None);
+        assert!(t.is_declined(pane, None));
         assert!(!t.is_starting(pane, t0), "a decline ends the wait");
-        assert!(!t.is_declined(other), "per pane");
+        assert!(!t.is_declined(other, None), "per pane");
         // Time alone does not clear it: tmux keeps running raw in the pane.
-        assert!(t.is_declined(pane));
+        assert!(t.is_declined(pane, None));
         t.on_ended(pane);
-        assert!(!t.is_declined(pane));
-        t.on_declined(pane);
+        assert!(!t.is_declined(pane, None));
+        t.on_declined(pane, None);
         t.forget(pane);
-        assert!(!t.is_declined(pane));
+        assert!(!t.is_declined(pane, None));
         // A fresh offer means tmux was started again: the old decline is stale.
-        t.on_declined(pane);
+        t.on_declined(pane, None);
         t.on_offer(pane);
-        assert!(!t.is_declined(pane));
+        assert!(!t.is_declined(pane, None));
+    }
+
+    /// U5: "Keep raw" is remembered only until the pane runs another command (tmux was left).
+    #[test]
+    fn a_kept_raw_view_is_forgotten_when_the_next_command_starts() {
+        let pane = PaneId::alloc();
+        let mut t = TmuxEntryTracker::default();
+        t.on_declined(pane, Some(4));
+        assert!(t.is_declined(pane, Some(4)));
+        assert!(
+            !t.is_declined(pane, Some(5)),
+            "a command ran: tmux is not running raw"
+        );
+        // Without prompt marks nothing says so: it stays until the control mode ends.
+        t.on_declined(pane, None);
+        assert!(t.is_declined(pane, None));
+    }
+
+    /// T9: typed input lost at an end is part of the end toast; T12 and the session switch have
+    /// their own words.
+    #[test]
+    fn the_end_toast_and_the_unsent_closes_notice_say_what_was_lost_and_why() {
+        let end = TmuxEnd::Exited { reason: None };
+        let (_, base) = tmux_end_toast(TmuxGatewayPhase::Attached, &end, 0).expect("said");
+        let (_, lost) = tmux_end_toast(TmuxGatewayPhase::Attached, &end, 17).expect("said");
+        assert!(lost.starts_with(&base), "{lost}");
+        assert!(
+            lost.contains("17 bytes of typed input never reached tmux"),
+            "{lost}"
+        );
+        let (_, one) = tmux_end_toast(TmuxGatewayPhase::Attached, &end, 1).expect("said");
+        assert!(
+            one.contains("1 byte of typed input never reached tmux"),
+            "{one}"
+        );
+        let ended = unsent_closes_text(1, false);
+        assert!(
+            ended.contains("tmux ended before it could be asked"),
+            "{ended}"
+        );
+        let switched = unsent_closes_text(2, true);
+        assert!(!switched.contains("tmux ended"), "{switched}");
+        assert!(switched.contains("switched"), "{switched}");
+        assert!(switched.contains("2 tmux windows"), "{switched}");
     }
 
     #[test]
@@ -2679,31 +2809,33 @@ mod tests {
             TmuxGatewayPhase::Attaching,
             TmuxGatewayPhase::Attached,
         ] {
-            assert_eq!(tmux_end_toast(phase, &TmuxEnd::WindowClosing), None);
+            assert_eq!(tmux_end_toast(phase, &TmuxEnd::WindowClosing, 0), None);
         }
         for end in &ends {
-            let (_, text) = tmux_end_toast(TmuxGatewayPhase::Attached, end).expect("said");
+            let (_, text) = tmux_end_toast(TmuxGatewayPhase::Attached, end, 0).expect("said");
             assert!(text.starts_with("tmux "), "{end:?} -> {text:?}");
-            let (_, text) = tmux_end_toast(TmuxGatewayPhase::Attaching, end).expect("said");
+            let (_, text) = tmux_end_toast(TmuxGatewayPhase::Attaching, end, 0).expect("said");
             assert!(
                 text.contains("did not attach") || text.contains("attach cancelled"),
                 "{end:?} -> {text:?}"
             );
             // An unanswered question had nothing attached: nothing ended that the user saw.
-            assert_eq!(tmux_end_toast(TmuxGatewayPhase::Asking, end), None);
+            assert_eq!(tmux_end_toast(TmuxGatewayPhase::Asking, end, 0), None);
         }
         let (_, t) = tmux_end_toast(
             TmuxGatewayPhase::Attached,
             &TmuxEnd::Exited {
                 reason: Some("server\x1b]0;x\x07 exited\n".into()),
             },
+            0,
         )
         .expect("said");
         assert!(!t.contains('\x1b') && !t.contains('\n'), "{t:?}");
         assert!(matches!(
             tmux_end_toast(
                 TmuxGatewayPhase::Attached,
-                &TmuxEnd::Aborted { error: "e".into() }
+                &TmuxEnd::Aborted { error: "e".into() },
+                0
             ),
             Some((ToastLevel::Warning, _))
         ));

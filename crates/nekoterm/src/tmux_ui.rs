@@ -25,6 +25,9 @@ use std::time::{Duration, Instant};
 /// Generic `ui.*` settings key for `tmux -CC` handling (`off` | `ask` | `auto`; absent = `ask`).
 pub const SETTING_KEY: &str = "ui.tmux_cc_mode";
 
+/// The help line under the "tmux control mode" setting.
+pub const MODE_HELP: &str = "How to handle tmux -CC control mode sequences. Ask confirms before opening native tabs; Off passes bytes straight through; Auto attaches immediately. A change applies to new sessions: one already attached keeps running until you detach it";
+
 /// Bounded per-pane output chunk queue capacity (chunks) so one noisy pane cannot starve siblings.
 pub const PANE_CHANNEL_CAP: usize = 64;
 
@@ -372,6 +375,14 @@ impl PaneChannel {
             return PushOutcome::Queued;
         }
         PushOutcome::FullDropped
+    }
+
+    /// Drop the output still queued (not the end of the session): a copy of the screen follows
+    /// that makes it stale.
+    fn discard_output(&self) {
+        let mut g = lock(&self.inner);
+        g.events.retain(|e| !matches!(e, SessionEvent::Output(_)));
+        g.queued_bytes = 0;
     }
 
     /// Mark that tmux sent `%pause %id`. Returns `true` if the channel is already drained enough
@@ -878,7 +889,10 @@ pub enum TmuxUiAction {
     CommandFailed { what: &'static str, message: String },
     /// The session ended before tmux was asked to close panes the user closed here: `windows`
     /// tmux windows were not closed on the server (they show again on the next attach).
-    UnsentCloses { windows: usize },
+    UnsentCloses { windows: usize, switched: bool },
+    /// Output for tmux pane `pane` did not fit its channel and was dropped: the pane is being
+    /// drawn again from `capture-pane`.
+    OutputOverflow { pane: TmuxPaneId, redrawn: bool },
 }
 
 /// What the controller knows about a local pane of its gateway (it is the only owner of this).
@@ -976,6 +990,9 @@ enum InflightKind {
     CapturePane {
         pane: TmuxPaneId,
         cursor: Option<PaneCursor>,
+        /// Redraws a pane that already shows output (its output overflowed the channel): the
+        /// screen is reset before the copy is written.
+        repair: bool,
     },
     /// The cursor query sent ahead of the `capture-pane` with id `capture`.
     PaneCursor {
@@ -1069,6 +1086,9 @@ pub struct TmuxController {
     input_queue: VecDeque<(TmuxPaneId, Vec<u8>)>,
     /// Sum of the byte lengths in `input_queue`; bounded by [`MAX_PENDING_INPUT_BYTES`].
     input_queued_bytes: usize,
+    /// Typed bytes that were still queued when the session ended (said by the end toast, taken
+    /// by [`Self::take_lost_input`]).
+    lost_input: usize,
     /// Notices (dropped input, user commands that could not be queued) for `Root` to show; taken
     /// by `feed_wire_bytes` (as actions) or [`Self::take_notices`].
     notices: Vec<TmuxUiAction>,
@@ -1119,6 +1139,7 @@ impl TmuxController {
             retry_continue: BTreeSet::new(),
             input_queue: VecDeque::new(),
             input_queued_bytes: 0,
+            lost_input: 0,
             notices: Vec::new(),
             resize_failure_reported: false,
             applying_inbound_layout: false,
@@ -1539,7 +1560,9 @@ impl TmuxController {
                     } else if let Some(tail) = self.hydrating_tails.get_mut(&pane) {
                         push_bounded_tail(tail, &data, MAX_PRE_LAYOUT_BYTES_PER_PANE);
                     } else if let Some(ch) = self.channels.get(&pane) {
-                        let _ = ch.try_push_output(Bytes::from(data));
+                        if ch.try_push_output(Bytes::from(data)) == PushOutcome::FullDropped {
+                            self.repair_overflowed_pane(pane);
+                        }
                     } else {
                         self.pre_layout.push(pane, &data);
                     }
@@ -1703,6 +1726,13 @@ impl TmuxController {
                                     // Retried when a slot frees (at the end of this reply).
                                     self.listing_errors += 1;
                                     self.listing = Listing::Owed;
+                                } else {
+                                    // The last retry failed too: no more are made, so the windows
+                                    // may be out of date until tmux next reports a change.
+                                    actions.push(TmuxUiAction::CommandFailed {
+                                        what: "list windows",
+                                        message: error_reply_text(&lines),
+                                    });
                                 }
                                 if again {
                                     self.request_listing();
@@ -1806,12 +1836,22 @@ impl TmuxController {
                                     *cursor = found;
                                 }
                             }
-                            InflightKind::CapturePane { pane, cursor } => {
+                            InflightKind::CapturePane {
+                                pane,
+                                cursor,
+                                repair,
+                            } => {
                                 let tail = self.hydrating_tails.remove(&pane);
                                 let pre_fallback = self.hydrating_pre_fallback.remove(&pane);
                                 if let Some(ch) = self.channels.get(&pane) {
                                     let tail_bytes = tail.map(deque_to_vec).unwrap_or_default();
                                     if ok {
+                                        if repair {
+                                            // What is on screen is stale and may end inside an
+                                            // escape sequence: reset it, and drop what queued.
+                                            ch.discard_output();
+                                            push_chunked(ch, b"\x1bc");
+                                        }
                                         let fix = cursor
                                             .map(|c| capture_cursor_fix(&lines, c))
                                             .unwrap_or_default();
@@ -1894,6 +1934,11 @@ impl TmuxController {
             actions.push(TmuxUiAction::Outbound(self.client.take_outbound()));
         }
         actions
+    }
+
+    /// The bytes of typed input that were still queued when the session ended, once.
+    pub fn take_lost_input(&mut self) -> usize {
+        std::mem::take(&mut self.lost_input)
     }
 
     /// Take notices (dropped input, failed user commands) raised outside `feed_wire_bytes`.
@@ -2251,6 +2296,8 @@ impl TmuxController {
             for (pane, buf) in std::mem::take(&mut self.input_queue) {
                 self.note_input_dropped(pane, buf.len());
             }
+        } else if why == SessionReset::Teardown {
+            self.lost_input += self.input_queued_bytes;
         }
         // Kills the user asked for that never reached tmux: those windows were not closed there.
         let mut unsent: Vec<TmuxWindowId> = self
@@ -2264,6 +2311,7 @@ impl TmuxController {
         if !unsent.is_empty() {
             self.notices.push(TmuxUiAction::UnsentCloses {
                 windows: unsent.len(),
+                switched: why == SessionReset::SessionSwitch,
             });
         }
         let Self {
@@ -2299,6 +2347,7 @@ impl TmuxController {
             retry_continue,
             input_queue,
             input_queued_bytes,
+            lost_input: _,
             notices: _,
             resize_failure_reported,
             applying_inbound_layout,
@@ -2374,6 +2423,60 @@ impl TmuxController {
     /// [`TmuxUiAction::UnsentCloses`] notice (take it with [`Self::take_notices`]).
     pub fn teardown(&mut self, end: SessionEnd) -> Vec<TmuxTeardownWindow> {
         self.reset_session(SessionReset::Teardown, end)
+    }
+
+    /// Ask tmux for the screen and history of pane `tp` (`capture-pane`), after a cursor query.
+    /// The pane's live output is held (`hydrating_tails`) from the caller's side until the
+    /// reply comes. False when the capture could not be queued.
+    fn start_capture(&mut self, tp: TmuxPaneId, repair: bool) -> bool {
+        // The cursor query goes first, so its answer is in when the capture's comes.
+        // Without it (no slot) the copy is shown with the cursor where its text ends.
+        // It never takes the last free slot: the capture matters more.
+        let room = MAX_INFLIGHT_COMMANDS.saturating_sub(self.client.pending_command_count()) >= 2;
+        let cursor_id = if room {
+            self.client.pane_cursor(tp).ok()
+        } else {
+            None
+        };
+        match self.client.capture_pane(tp, CAPTURE_HISTORY_LINES) {
+            Ok(cmd_id) => {
+                self.inflight.insert(
+                    cmd_id,
+                    InflightKind::CapturePane {
+                        pane: tp,
+                        cursor: None,
+                        repair,
+                    },
+                );
+                if let Some(id) = cursor_id {
+                    self.inflight
+                        .insert(id, InflightKind::PaneCursor { capture: cmd_id });
+                }
+                true
+            }
+            Err(_) => {
+                if let Some(id) = cursor_id {
+                    self.inflight.insert(id, InflightKind::Unused);
+                }
+                false
+            }
+        }
+    }
+
+    /// Output of pane `tp` did not fit its channel and was dropped: what is on screen no longer
+    /// matches tmux (and may end inside an escape sequence). Draw the pane again from
+    /// `capture-pane` and say so, once per redraw. Output arriving meanwhile is held like a
+    /// new pane's, so another overflow while the capture is out asks for nothing more.
+    fn repair_overflowed_pane(&mut self, tp: TmuxPaneId) {
+        if self.hydrating_tails.contains_key(&tp) {
+            return;
+        }
+        let redrawn = self.client.is_active() && self.start_capture(tp, true);
+        if redrawn {
+            self.hydrating_tails.insert(tp, VecDeque::new());
+        }
+        self.notices
+            .push(TmuxUiAction::OutputOverflow { pane: tp, redrawn });
     }
 
     fn apply_window_layout(
@@ -2493,38 +2596,7 @@ impl TmuxController {
                 if (hydrate_new_panes || moved_from_other_window || rehydrate)
                     && self.hydrated_panes.insert(tp)
                 {
-                    // The cursor query goes first, so its answer is in when the capture's comes.
-                    // Without it (no slot) the copy is shown with the cursor where its text ends.
-                    // It never takes the last free slot: the capture matters more.
-                    let room = MAX_INFLIGHT_COMMANDS
-                        .saturating_sub(self.client.pending_command_count())
-                        >= 2;
-                    let cursor_id = if room {
-                        self.client.pane_cursor(tp).ok()
-                    } else {
-                        None
-                    };
-                    match self.client.capture_pane(tp, CAPTURE_HISTORY_LINES) {
-                        Ok(cmd_id) => {
-                            self.inflight.insert(
-                                cmd_id,
-                                InflightKind::CapturePane {
-                                    pane: tp,
-                                    cursor: None,
-                                },
-                            );
-                            if let Some(id) = cursor_id {
-                                self.inflight
-                                    .insert(id, InflightKind::PaneCursor { capture: cmd_id });
-                            }
-                            started_capture = true;
-                        }
-                        Err(_) => {
-                            if let Some(id) = cursor_id {
-                                self.inflight.insert(id, InflightKind::Unused);
-                            }
-                        }
-                    }
+                    started_capture = self.start_capture(tp, false);
                 }
                 if started_capture {
                     self.hydrating_tails.insert(tp, VecDeque::new());
@@ -5035,7 +5107,10 @@ mod tests {
             notices.retain(|a| matches!(a, TmuxUiAction::UnsentCloses { .. }));
             assert_eq!(notices.len(), 1, "{path}");
             assert!(
-                matches!(notices[0], TmuxUiAction::UnsentCloses { windows: 1 }),
+                matches!(
+                    notices[0],
+                    TmuxUiAction::UnsentCloses { windows: 1, switched } if switched == (path == "switch")
+                ),
                 "{path}"
             );
         }
@@ -5136,6 +5211,122 @@ mod tests {
         assert_eq!(ctl.listing_errors, 0);
     }
 
+    /// T13: after the last retry of a failed `list-windows` the controller stops asking, and says
+    /// so, once.
+    #[test]
+    fn listing_retries_that_run_out_say_so_once() {
+        let (mut ctl, _) = attach_one_pane();
+        let _ = ctl.feed_wire_bytes(b"%window-add @2\n");
+        let mut reports = 0;
+        for _ in 0..10 {
+            let mut actions = ctl.feed_wire_bytes(b"%begin 1 1 1\nbusy\n%error 1 1 1\n");
+            actions.extend(ctl.take_notices());
+            reports += actions
+                .iter()
+                .filter(|a| {
+                    matches!(
+                        a,
+                        TmuxUiAction::CommandFailed {
+                            what: "list windows",
+                            ..
+                        }
+                    )
+                })
+                .count();
+            if ctl.listing == Listing::Idle {
+                break;
+            }
+        }
+        assert_eq!(ctl.listing, Listing::Idle);
+        assert_eq!(reports, 1, "the retries ran out: said once");
+    }
+
+    /// T9: typed input still queued when the session ends is counted for the end toast.
+    #[test]
+    fn input_still_queued_at_an_end_is_counted_once() {
+        for path in ["teardown", "disconnect"] {
+            let (mut ctl, pane) = attach_one_pane();
+            pane.connected.session.write(&vec![b'p'; 80 * 1024]);
+            let _ = ctl.drain_pane_cmds();
+            let queued = ctl.input_queued_bytes;
+            assert!(queued > 0, "a remainder must be queued");
+            if path == "teardown" {
+                let _ = ctl.teardown(SessionEnd::Exited(0));
+            } else {
+                let _ = ctl.on_gateway_disconnected(&SessionEnd::Lost("gone".into()));
+            }
+            assert_eq!(ctl.take_lost_input(), queued, "{path}");
+            assert_eq!(ctl.take_lost_input(), 0, "{path}: said once");
+        }
+        // Nothing queued: nothing lost.
+        let (mut ctl, _) = attach_one_pane();
+        let _ = ctl.teardown(SessionEnd::Exited(0));
+        assert_eq!(ctl.take_lost_input(), 0);
+    }
+
+    /// T6: output that does not fit a pane's channel is not just dropped: the pane is drawn again
+    /// from `capture-pane` (screen reset first), with one notice however much more arrives.
+    #[test]
+    fn output_that_does_not_fit_a_pane_channel_is_drawn_again_from_capture_pane() {
+        let mut ctl = TmuxController::new(None);
+        ctl.set_channel_limits_for_test(2, 1024, 0);
+        let lay1 = with_checksum("80x24,0,0,1");
+        let init = format!("\x1bP1000p%layout-change @1 {lay1} {lay1} *\n");
+        let actions = ctl.feed_wire_bytes(init.as_bytes());
+        let mut pane = actions
+            .into_iter()
+            .find_map(|a| match a {
+                TmuxUiAction::WindowSynced { added_panes, .. } => Some(added_panes),
+                _ => None,
+            })
+            .expect("synced")
+            .pop()
+            .expect("pane %1");
+        let mut replies = String::new();
+        for n in 0..ctl.client.pending_command_count() {
+            replies.push_str(&format!("%begin {n} {n} 1\n%end {n} {n} 1\n"));
+        }
+        let _ = ctl.feed_wire_bytes(replies.as_bytes());
+        while pane.connected.events.try_recv().is_some() {}
+        let chunk = "x".repeat(600);
+        let flood = format!("%output %1 {chunk}\n%output %1 {chunk}\n%output %1 {chunk}\n");
+        let overflows = |a: &[TmuxUiAction]| {
+            a.iter()
+                .filter(|a| matches!(a, TmuxUiAction::OutputOverflow { pane, .. } if *pane == TmuxPaneId(1)))
+                .count()
+        };
+        let actions = ctl.feed_wire_bytes(flood.as_bytes());
+        assert_eq!(wire_of(&actions).matches("capture-pane").count(), 1);
+        assert_eq!(overflows(&actions), 1);
+        // More while the capture is out: no second capture, no second notice.
+        let actions = ctl.feed_wire_bytes(flood.as_bytes());
+        assert!(!wire_of(&actions).contains("capture-pane"));
+        assert_eq!(overflows(&actions), 0);
+        // tmux answers the cursor query, then the capture.
+        let _ = ctl.feed_wire_bytes(b"%begin 1 1 1\n0 0 24\n%end 1 1 1\n");
+        let _ = ctl.feed_wire_bytes(b"%begin 2 2 1\nrepaired text\n%end 2 2 1\n");
+        let mut seen = Vec::new();
+        while let Some(ev) = pane.connected.events.try_recv() {
+            if let SessionEvent::Output(b) = ev {
+                seen.extend_from_slice(&b);
+            }
+        }
+        let text = String::from_utf8_lossy(&seen).into_owned();
+        let reset = text.find("\x1bc").expect("the screen is reset");
+        assert!(text[reset..].contains("repaired text"), "{text:?}");
+        assert!(!text.contains("xxxx"), "stale output is gone: {text:?}");
+        // A later overflow repairs again.
+        let actions = ctl.feed_wire_bytes(flood.as_bytes());
+        assert_eq!(overflows(&actions), 1);
+    }
+
+    /// T10: the setting says a change applies to new sessions (an attached one keeps running).
+    #[test]
+    fn the_mode_setting_says_it_applies_to_new_sessions() {
+        assert!(MODE_HELP.contains("new sessions"), "{MODE_HELP}");
+        assert!(MODE_HELP.contains("Off"), "{MODE_HELP}");
+    }
+
     /// Finding 8: an unplaced pane that dies leaves no `rehydrate` entry behind.
     #[test]
     fn unplaced_pane_that_dies_leaves_no_rehydrate_entry() {
@@ -5187,6 +5378,7 @@ mod tests {
             retry_continue,
             input_queue,
             input_queued_bytes,
+            lost_input: _,
             notices: _,
             resize_failure_reported,
             applying_inbound_layout,
@@ -5282,6 +5474,7 @@ mod tests {
             retry_continue,
             input_queue,
             input_queued_bytes,
+            lost_input: _,
             notices: _,
             resize_failure_reported,
             applying_inbound_layout,

@@ -6307,6 +6307,17 @@ impl Root {
             return;
         }
         self.broadcast_reconcile(true, cx);
+        // A pane that is a tmux gateway ends tmux first (the question said so): its windows go
+        // and the session keeps running, instead of the connection dropping under live tabs.
+        if self.tmux_gateways.contains_key(&pane) {
+            self.end_tmux_gateway(
+                pane,
+                tmux::TmuxEnd::Detached,
+                tmux::AfterDetach::KeepView,
+                window,
+                cx,
+            );
+        }
         let Some(ps) = self.ws.pane(pane) else {
             return;
         };
