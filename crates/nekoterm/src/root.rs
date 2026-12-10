@@ -25984,7 +25984,9 @@ mod inband_root_tests {
         let sub = vcx.update(|_w, app| app.observe(&tv, |_, _| {}));
         vcx.update(|_w, app| {
             root.update(app, |r, cx| {
-                r.settings.confirm_on_close = false;
+                let mut s = (*r.settings).clone();
+                s.confirm_on_close = false;
+                r.settings = Arc::new(s);
                 r.ws.push_tab(
                     1,
                     "t".into(),
