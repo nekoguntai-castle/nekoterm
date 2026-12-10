@@ -1615,6 +1615,67 @@ mod tests {
         assert!(after.starts_with(format!("b.example {K1} caf").as_bytes()));
     }
 
+    /// What Windows PowerShell 5.1 `>` writes: UTF-16LE with a BOM.
+    fn utf16le_file(text: &str) -> Vec<u8> {
+        let mut out = vec![0xff, 0xfe];
+        for u in text.encode_utf16() {
+            out.extend_from_slice(&u.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn a_utf16_known_hosts_is_refused_with_a_clear_error_and_never_appended_to() {
+        let d = tempfile::tempdir().expect("tmp");
+        let p = d.path().join("kh");
+        let original = utf16le_file(&format!("@revoked legacy.example {K1}\r\n"));
+        std::fs::write(&p, &original).expect("w");
+        let want = |e: &std::io::Error| e.to_string().contains("UTF-16") && e.to_string().contains("UTF-8");
+        let e = check(&p, "legacy.example", 22, &key(K1)).expect_err("a UTF-16 file is not read as empty");
+        assert!(want(&e), "{e}");
+        let e = append(&p, "new.example", 22, &key(K2), false).expect_err("never appended to");
+        assert!(want(&e), "{e}");
+        let e = replace(&p, "legacy.example", 22, &key(K2), false).expect_err("never rewritten");
+        assert!(want(&e), "{e}");
+        assert!(list_entries(&p).is_err());
+        assert_eq!(std::fs::read(&p).expect("r"), original, "the file is untouched");
+        // A file with a NUL byte anywhere is not text either.
+        std::fs::write(&p, b"# a\0b\n").expect("w");
+        assert!(check(&p, "legacy.example", 22, &key(K1)).is_err());
+    }
+
+    #[test]
+    fn remove_entry_removes_a_line_that_is_not_valid_utf8_and_keeps_the_rest_byte_for_byte() {
+        let d = tempfile::tempdir().expect("tmp");
+        let p = d.path().join("kh");
+        let fp1 = key(K1).fingerprint(HashAlg::Sha256).to_string();
+        let mut content = format!("first.example {K1} caf").into_bytes();
+        content.extend_from_slice(b"\xe9\n# keep \xff\n");
+        content.extend_from_slice(format!("second.example {K2}\n").as_bytes());
+        std::fs::write(&p, &content).expect("w");
+        let entries = list_entries(&p).expect("list");
+        assert_eq!(entries[0].line_number, 1, "the UI shows the entry");
+        assert!(remove_entry(&p, 1, &fp1).expect("the entry can be removed"));
+        let mut expected = b"# keep \xff\n".to_vec();
+        expected.extend_from_slice(format!("second.example {K2}\n").as_bytes());
+        assert_eq!(std::fs::read(&p).expect("r"), expected);
+    }
+
+    #[test]
+    fn replace_splits_the_host_field_where_the_parser_does() {
+        // U+00A0 separates fields for the parser (Unicode white space), not only ASCII blanks.
+        let d = tempfile::tempdir().expect("tmp");
+        let p = d.path().join("kh");
+        std::fs::write(&p, format!("a.example,b.example\u{a0}{K1}\n")).expect("w");
+        replace(&p, "a.example", 22, &key(K2), false).expect("replace");
+        assert_eq!(
+            check(&p, "b.example", 22, &key(K1)).expect("check"),
+            HostKeyStatus::Known,
+            "the other name keeps its key: {:?}",
+            std::fs::read_to_string(&p)
+        );
+    }
+
     #[test]
     fn list_entries_rejects_non_regular_files() {
         let d = tempfile::tempdir().expect("tmp");
