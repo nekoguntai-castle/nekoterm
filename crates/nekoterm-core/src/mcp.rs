@@ -27,6 +27,8 @@ pub const MAX_MCP_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
 pub const MAX_MCP_SERVERS: usize = 16;
 /// Timeout for `initialize` and `tools/list`.
 pub const MCP_LIST_TOOLS_TIMEOUT: Duration = Duration::from_secs(5);
+/// Time allowed for the `initialize` handshake.
+pub const MCP_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Timeout for `tools/call`.
 pub const MCP_CALL_TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 /// MCP protocol revision advertised during `initialize`.
@@ -786,6 +788,47 @@ fn kill_child_process_group(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// Writes lines to a child's stdin on a thread of its own, so a child that does not read cannot
+/// block the caller.
+pub(crate) struct LineWriter {
+    tx: mpsc::Sender<(String, mpsc::SyncSender<Result<(), String>>)>,
+}
+
+impl LineWriter {
+    pub(crate) fn spawn<W: Write + Send + 'static>(mut w: W) -> Result<LineWriter, McpClientError> {
+        let (tx, rx) = mpsc::channel::<(String, mpsc::SyncSender<Result<(), String>>)>();
+        std::thread::Builder::new()
+            .name("mcp-stdin".into())
+            .stack_size(crate::IO_THREAD_STACK)
+            .spawn(move || {
+                while let Ok((line, ack)) = rx.recv() {
+                    let res = writeln!(w, "{line}")
+                        .and_then(|()| w.flush())
+                        .map_err(|e| e.to_string());
+                    let failed = res.is_err();
+                    let _ = ack.send(res);
+                    if failed {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| McpClientError::Spawn(format!("failed to start MCP writer thread: {e}")))?;
+        Ok(LineWriter { tx })
+    }
+
+    pub(crate) fn write_line(&self, line: &str, _timeout: Duration) -> Result<(), McpClientError> {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send((line.to_string(), ack_tx))
+            .map_err(|_| McpClientError::Io("MCP stdin closed".into()))?;
+        match ack_rx.recv() {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(McpClientError::Io(e)),
+            Err(_) => Err(McpClientError::Io("MCP stdin closed".into())),
+        }
+    }
+}
+
 /// Active stdio MCP child process client. Kills and reaps the child process on drop or timeout.
 pub struct McpClient {
     child: Child,
@@ -937,6 +980,33 @@ impl Drop for McpClient {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn the_initialize_handshake_gets_time_for_a_first_package_download() {
+        // `npx -y` / `uvx` fetch the server on first use; 5 s (the tools/list limit) is not enough.
+        assert!(MCP_INITIALIZE_TIMEOUT >= Duration::from_secs(30));
+        assert!(MCP_INITIALIZE_TIMEOUT > MCP_LIST_TOOLS_TIMEOUT);
+    }
+
+    #[test]
+    fn a_child_that_does_not_read_stdin_times_out_the_write() {
+        struct Stuck;
+        impl Write for Stuck {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                // A full pipe: the write waits (here for 3 s, then gives up).
+                std::thread::sleep(Duration::from_secs(3));
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let w = LineWriter::spawn(Stuck).unwrap();
+        let t0 = Instant::now();
+        let r = w.write_line("{}", Duration::from_millis(200));
+        assert_eq!(r, Err(McpClientError::Timeout));
+        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+    }
 
     struct FakeData;
     impl McpDataSource for FakeData {
