@@ -122,7 +122,11 @@ impl StreamScanner {
                 }
                 State::SkipOsc => {
                     let window = (data.len() - i).min(self.skip_budget);
-                    match memchr::memchr2(0x07, 0x1b, &data[i..i + window]) {
+                    // The emulator's parser ends an OSC at BEL, ESC, CAN and SUB.
+                    match data[i..i + window]
+                        .iter()
+                        .position(|&b| matches!(b, 0x07 | 0x1b | 0x18 | 0x1a))
+                    {
                         None => {
                             i += window;
                             self.skip_budget -= window;
@@ -138,7 +142,7 @@ impl StreamScanner {
                             let b = data[i + off];
                             i += off + 1;
                             self.skip_budget = self.skip_budget.saturating_sub(off + 1);
-                            self.state = if b == 0x07 {
+                            self.state = if b != 0x1b {
                                 State::Ground
                             } else {
                                 State::SkipOscEsc
