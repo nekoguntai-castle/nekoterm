@@ -804,16 +804,18 @@ mod tests {
     }
 
     #[test]
-    fn failed_password_change_leaves_everything_untouched() {
+    fn an_undecryptable_row_does_not_block_a_password_change() {
         let (s, v) = vault();
         v.init("old").unwrap();
         v.set(&SecretKey::password("a"), &"A".into()).unwrap();
         v.set(&SecretKey::password("b"), &"B".into()).unwrap();
         corrupt_vault_ct(&s, "vault_secrets", "WHERE owner = 'b'");
-        assert!(v.change_master_password("old", "new").is_err());
+        // The one bad row used to make the change impossible (the only way out was to reset the
+        // vault). It must go through, and the readable secret must follow the new password.
+        v.change_master_password("old", "new").unwrap();
         v.lock();
-        assert!(matches!(v.unlock("new"), Err(Error::WrongPassword)));
-        v.unlock("old").unwrap();
+        assert!(matches!(v.unlock("old"), Err(Error::WrongPassword)));
+        v.unlock("new").unwrap();
         assert_eq!(
             v.get(&SecretKey::password("a")).unwrap().unwrap().expose(),
             "A"
