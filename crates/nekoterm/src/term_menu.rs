@@ -95,6 +95,10 @@ pub struct MenuState {
     /// A plain split of this pane opens another session to the same host (`tab_label::split_target`):
     /// the entries say so.
     pub same_host: bool,
+    /// A plain split of this local pane opens its own shell-list shell, container or discovered
+    /// host again (`tab_label::splits_to_same_target`): the word the entries say ("shell",
+    /// "container", "host").
+    pub same_target: Option<&'static str>,
     /// How many panes the tab has.
     pub panes: usize,
     /// The tab shows one pane zoomed.
@@ -268,10 +272,17 @@ pub fn items(st: &MenuState) -> Vec<MenuItem> {
         item.separator_before = st.url.is_none();
         v.push(item);
     } else {
-        let (right, down) = if st.same_host {
-            ("Split right (same host)", "Split down (same host)")
+        let same = if st.same_host {
+            Some("host")
         } else {
-            ("Split right", "Split down")
+            st.same_target
+        };
+        let (right, down) = match same {
+            Some(what) => (
+                format!("Split right (same {what})"),
+                format!("Split down (same {what})"),
+            ),
+            None => ("Split right".to_string(), "Split down".to_string()),
         };
         v.push(MenuItem::new("split_right", right).separator());
         v.push(MenuItem::new("split_down", down));
@@ -790,6 +801,7 @@ mod tests {
             ssh,
             tmux_entry: false,
             same_host: false,
+            same_target: None,
             panes: 1,
             zoomed: false,
             floating: false,
@@ -847,6 +859,20 @@ mod tests {
         assert_eq!(
             entry(&s, "split_down").map(|i| i.label),
             Some("Split down (same host)".into())
+        );
+    }
+
+    #[test]
+    fn a_local_pane_that_splits_to_its_own_target_says_what_it_opens() {
+        let mut s = st(None, None, false);
+        s.same_target = Some("container");
+        assert_eq!(
+            entry(&s, "split_right").map(|i| i.label),
+            Some("Split right (same container)".into())
+        );
+        assert_eq!(
+            entry(&s, "split_down").map(|i| i.label),
+            Some("Split down (same container)".into())
         );
     }
 

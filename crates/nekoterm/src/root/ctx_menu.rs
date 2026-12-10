@@ -41,7 +41,9 @@ impl Root {
         // The same predicate as the Files button (a running shell, in a pane that has one).
         let ssh = matches!(&ps.view, Pane::Ssh(v) if v.read(cx).files_available());
         let tmux_entry = self.pane_offers_tmux_entry(pane, cx);
-        let same_host = crate::tab_label::splits_to_same_host(&ps.split_source(cx));
+        let split_source = ps.split_source(cx);
+        let same_host = crate::tab_label::splits_to_same_host(&split_source);
+        let same_target = crate::tab_label::splits_to_same_target(&split_source);
         let tab = self.ws.tabs.get(self.ws.active);
         let recording = ps
             .view
@@ -55,6 +57,7 @@ impl Root {
             ssh,
             tmux_entry,
             same_host,
+            same_target,
             panes: tab.map_or(1, |t| t.pane_count()),
             zoomed: tab.is_some_and(|t| t.zoomed.is_some()),
             floating: tab.is_some_and(|t| t.is_floating(pane)),

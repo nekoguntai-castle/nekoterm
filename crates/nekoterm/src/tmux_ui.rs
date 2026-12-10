@@ -1450,12 +1450,32 @@ impl TmuxController {
         }
     }
 
+    /// Whether `window` is one of this session's windows as far as this controller knows: it has
+    /// a tab, a name or an index from a listing, panes, or a tab the user closed.
+    fn knows_window(&self, window: TmuxWindowId) -> bool {
+        self.window_to_tab.contains_key(&window)
+            || self.window_names.contains_key(&window)
+            || self.window_indexes.contains_key(&window)
+            || self.window_panes.contains_key(&window)
+            || self.user_closed_windows.contains(&window)
+    }
+
     /// Feed raw wire bytes from the gateway stream into `TmuxClient` and produce workspace actions.
     pub fn feed_wire_bytes(&mut self, data: &[u8]) -> Vec<TmuxUiAction> {
         let mut actions = Vec::new();
         let out = self.client.feed(data);
 
         for ev in out.events {
+            // The protocol client turns `%unlinked-window-close` into a close only for windows it
+            // has a layout for; a background window known only from a `list-windows` reply has a
+            // tab here but no entry there. tmux reports closing such a window (`kill-window`, its
+            // shell exiting) as unlinked too, so a window this controller knows is closed.
+            let ev = match ev {
+                TmuxEvent::UnlinkedWindowClose(window) if self.knows_window(window) => {
+                    TmuxEvent::WindowClose(window)
+                }
+                other => other,
+            };
             match ev {
                 TmuxEvent::Entered => {
                     // Normally empty here (an exit tore everything down); if not, `Root` closes
@@ -4453,6 +4473,57 @@ mod tests {
                 assert_eq!(ctl.listing, Listing::Idle);
             }
         }
+    }
+
+    #[test]
+    fn a_window_tmux_reports_as_unlinked_on_close_loses_its_tab() {
+        // tmux (3.5a, seen on the test host) reports `kill-window` on the attached session, or a
+        // background window's shell exiting, as `%unlinked-window-close`: by the time the
+        // notification is written the window is no longer linked to the session. The tab must
+        // still go.
+        let (mut ctl, _pane) = attach_one_pane();
+        // A window known only from a `list-windows` reply (as every background window is right
+        // after an attach: tmux sends a layout only for the active one) has a tab but no entry in
+        // the protocol client's state.
+        let wire = wire_of(&ctl.feed_wire_bytes(b"%session-window-changed $0 @3\n"));
+        assert!(wire.contains("list-windows -F"));
+        let (lay1, lay3) = (lay("80x24,0,0,1"), lay("80x24,0,0,3"));
+        let reply =
+            format!("%begin 60 60 1\n@1 0 0 {lay1} one\n@3 1 1 {lay3} three\n%end 60 60 1\n");
+        let _ = ctl.feed_wire_bytes(reply.as_bytes());
+        assert!(ctl.window_to_tab.contains_key(&TmuxWindowId(3)));
+        assert!(!ctl.client.state().windows.contains_key(&TmuxWindowId(3)));
+        for window in [3, 1] {
+            let line = format!("%unlinked-window-close @{window}\n");
+            let closed = ctl.feed_wire_bytes(line.as_bytes());
+            assert!(
+                closed
+                    .iter()
+                    .any(|a| matches!(a, TmuxUiAction::WindowClosed { .. })),
+                "@{window}"
+            );
+            assert!(!ctl.window_to_tab.contains_key(&TmuxWindowId(window)));
+            assert!(
+                !ctl.client
+                    .state()
+                    .windows
+                    .contains_key(&TmuxWindowId(window))
+            );
+        }
+        // A window whose tab the user closed, with no name or index yet and no layout in the
+        // protocol client, still has its pane bookkeeping: an unlinked close clears it.
+        ctl.window_panes.insert(TmuxWindowId(7), Vec::new());
+        ctl.user_closed_windows.insert(TmuxWindowId(7));
+        let _ = ctl.feed_wire_bytes(b"%unlinked-window-close @7\n");
+        assert!(!ctl.window_panes.contains_key(&TmuxWindowId(7)));
+        assert!(!ctl.user_closed_windows.contains(&TmuxWindowId(7)));
+        // A window this client never knew (another session's) is still ignored.
+        let other = ctl.feed_wire_bytes(b"%unlinked-window-close @9\n");
+        assert!(
+            !other
+                .iter()
+                .any(|a| matches!(a, TmuxUiAction::WindowClosed { .. }))
+        );
     }
 
     #[test]
