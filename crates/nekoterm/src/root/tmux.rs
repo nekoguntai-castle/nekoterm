@@ -251,6 +251,16 @@ pub(super) enum TmuxEnd {
     WindowClosing,
 }
 
+/// What a gateway's detach shows once its tmux windows are gone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AfterDetach {
+    /// The user's Detach: the gateway's own tab, where its status is.
+    ShowGateway,
+    /// The gateway's pane or tab is being closed: the tab that was shown stays (the teardown of
+    /// the closing windows lands on its own when one of them was shown).
+    KeepView,
+}
+
 /// How tmux control mode starts on the wire (`\x1bP1000p`): the adapter's first chunk of a new
 /// control-mode session begins with it (Auto mode, or the held bytes released by an Attach).
 const CONTROL_MODE_START: &[u8] = b"\x1bP1000p";
@@ -1034,7 +1044,7 @@ impl Root {
 
     /// The gateway pane and tmux window behind virtual tab `tab_id`. The tmux mirror has one
     /// owner, each gateway's [`TmuxController`]; `Root` keeps no copy and reads it through here.
-    fn tmux_virtual_tab(&self, tab_id: u64) -> Option<(PaneId, TmuxWindowId)> {
+    pub(super) fn tmux_virtual_tab(&self, tab_id: u64) -> Option<(PaneId, TmuxWindowId)> {
         self.tmux_gateways
             .iter()
             .find_map(|(&gw, st)| st.controller.window_for_tab(tab_id).map(|w| (gw, w)))
@@ -1134,7 +1144,13 @@ impl Root {
             })
             .unwrap_or_default();
         for gw_id in gateway_panes {
-            self.detach_tmux_gateway(gw_id, TmuxEnd::GatewayClosed, window, cx);
+            self.end_tmux_gateway(
+                gw_id,
+                TmuxEnd::GatewayClosed,
+                AfterDetach::KeepView,
+                window,
+                cx,
+            );
         }
     }
 
@@ -1455,6 +1471,20 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.end_tmux_gateway(gateway_id, why, AfterDetach::ShowGateway, window, cx);
+    }
+
+    /// [`Self::detach_tmux_gateway`] with the choice of what is shown afterwards: only the user's
+    /// Detach takes the view to the gateway's tab; closing the gateway's pane or tab keeps the
+    /// tab that was shown ([`AfterDetach::KeepView`]).
+    pub(super) fn end_tmux_gateway(
+        &mut self,
+        gateway_id: PaneId,
+        why: TmuxEnd,
+        after: AfterDetach,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(mut gw) = self.tmux_gateways.remove(&gateway_id) else {
             return;
         };
@@ -1485,7 +1515,9 @@ impl Root {
         self.teardown_tmux_virtual_tabs(gateway_id, &torn, window, cx);
         self.restore_gateway_label(gateway_id, &gw.host_label, window, cx);
         self.broadcast_reconcile(true, cx);
-        if let Some(tab_idx) = self.ws.tab_index_of(gateway_id) {
+        if after == AfterDetach::ShowGateway
+            && let Some(tab_idx) = self.ws.tab_index_of(gateway_id)
+        {
             self.select(tab_idx, window, cx);
         }
     }
