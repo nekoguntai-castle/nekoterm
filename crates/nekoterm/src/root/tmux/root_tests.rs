@@ -820,7 +820,9 @@ fn the_colour_follows_the_session_when_the_gateway_switches_session(cx: &mut Tes
         let g = add_gateway_tab(r, "g", window, cx);
         attach(r, &g, window, cx);
         let host = r.tmux_gateways[&g.id].host_label.clone();
-        let own = |name: &str| tmux_rows::settle_color(&host, Some(name), g.tab_id, None).0;
+        let connection = r.tmux_gateways[&g.id].connection.clone();
+        let own =
+            |name: &str| tmux_rows::settle_color(&host, &connection, Some(name), g.tab_id, None).0;
         assert_eq!(color_of(r, g.tab_id), own("work"));
         // A second name that hashes to another colour (some pairs collide in a small palette).
         let build = ["build", "ops", "dev", "logs", "db", "web", "ci", "mail"]
@@ -1578,6 +1580,50 @@ fn the_restart_records_hold_a_session_once_whatever_its_tmux_windows(cx: &mut Te
         assert_ne!(
             after_shutdown, attached,
             "records read after shutdown would include the tmux panes"
+        );
+    });
+}
+
+#[gpui::test]
+fn observe_on_the_gateway_reaches_the_mirrored_panes_that_exist_already(cx: &mut TestAppContext) {
+    let (root, cx) = test_root(cx);
+    root.update_in(cx, |r, window, cx| {
+        let g = add_gateway_tab(r, "g", window, cx);
+        attach(r, &g, window, cx);
+        let w = first_window_of(r, g.tab_id);
+        let idx = r.ws.tab_index_by_id(w).expect("window tab");
+        let panes = r.ws.tabs[idx].all_panes();
+        assert!(!panes.is_empty());
+        fn observing(r: &Root, p: PaneId, cx: &gpui::App) -> bool {
+            r.ws.pane(p).expect("pane").view.is_observe(cx)
+        }
+        assert!(panes.iter().all(|&p| !observing(r, p, cx)));
+        r.toggle_observe_pane(g.id, window, cx);
+        assert!(
+            panes.iter().all(|&p| observing(r, p, cx)),
+            "panes made before Observe was turned on follow the gateway"
+        );
+        r.toggle_observe_pane(g.id, window, cx);
+        assert!(panes.iter().all(|&p| !observing(r, p, cx)));
+    });
+}
+
+#[gpui::test]
+fn the_second_row_height_is_noted_by_one_writer(cx: &mut TestAppContext) {
+    let (root, cx) = test_root(cx);
+    root.update_in(cx, |r, window, cx| {
+        let g = add_gateway_tab(r, "g", window, cx);
+        attach(r, &g, window, cx);
+        let full = crate::ui::tabs::TMUX_ROW_HEIGHT;
+        assert_eq!(r.tmux_row_height(), full);
+        let _ = r.note_tmux_row_height(0.0);
+        assert_eq!(r.note_tmux_row_height(full), Some(0.0), "the row came");
+        assert_eq!(r.note_tmux_row_height(full), None, "unchanged");
+        r.follow_tmux_row_height();
+        assert_eq!(
+            r.note_tmux_row_height(full),
+            None,
+            "follow noted nothing new"
         );
     });
 }

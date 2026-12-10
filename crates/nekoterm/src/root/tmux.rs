@@ -179,6 +179,10 @@ pub(super) struct TmuxGatewayState {
     pub phase: TmuxGatewayPhase,
     /// Original sanitized label of the gateway pane before renaming to `"tmux@<host>"`.
     pub host_label: String,
+    /// What the connection under this gateway is told apart by (`tmux_rows::connection_identity`):
+    /// part of the session's colour, so two connections with one label do not share it. Fixed
+    /// when the gateway is made.
+    pub connection: String,
     pub controller: TmuxController,
     /// The session's palette entry (`ui::tmux_rows`). A fallback until the session's name is
     /// known; then derived from host and name and fixed for that session. It is settled again
@@ -436,6 +440,29 @@ pub(super) fn unsent_closes_text(windows: usize, switched: bool) -> String {
 /// tmux's current window is known and another. Unknown (not yet listed) sends nothing.
 pub(super) fn select_window_needed(active: Option<TmuxWindowId>, target: TmuxWindowId) -> bool {
     active.is_some_and(|a| a != target)
+}
+
+/// The mirrored panes (`(pane, observing now)`) whose Observe is not the gateway's.
+pub(super) fn observe_to_change(gateway_observe: bool, mirrored: &[(PaneId, bool)]) -> Vec<PaneId> {
+    mirrored
+        .iter()
+        .filter(|(_, now)| *now != gateway_observe)
+        .map(|(id, _)| *id)
+        .collect()
+}
+
+/// Why a broadcast of one tab ended by itself, worded for the tab it was started in: a tmux
+/// window is a tab of the session's second row, and switching to another window is not
+/// "switching tabs".
+pub(super) fn broadcast_end_text(
+    ended: crate::ui::broadcast::Ended,
+    tmux_window: bool,
+) -> &'static str {
+    use crate::ui::broadcast::Ended;
+    match ended {
+        Ended::SwitchedTab if tmux_window => "Broadcast stopped: you left this tmux window.",
+        other => other.message(),
+    }
 }
 
 /// Format the gateway tab title (`"tmux@<host>"`, as `tmux_rows::session_title`) from an untrusted
@@ -756,6 +783,27 @@ impl Root {
         self.show_tmux_notices(gateway_id, cx);
     }
 
+    /// Make every pane mirrored from `gateway_id` observe like the gateway pane (Observe is the
+    /// gateway's policy, copied to a mirrored pane when it is made, `apply_tmux_window_sync`).
+    /// Run whenever the gateway's Observe changes, so panes that already exist follow it too.
+    pub(super) fn reapply_tmux_observe(&mut self, gateway_id: PaneId, cx: &mut Context<Self>) {
+        let Some(gateway_observe) = self.ws.pane(gateway_id).map(|ps| ps.view.is_observe(cx))
+        else {
+            return;
+        };
+        let mirrored: Vec<(PaneId, bool)> = self
+            .ws
+            .panes()
+            .filter(|(id, _)| self.tmux_gateway_of_pane(*id) == Some(gateway_id))
+            .map(|(id, ps)| (id, ps.view.is_observe(cx)))
+            .collect();
+        for id in observe_to_change(gateway_observe, &mirrored) {
+            if let Some(ps) = self.ws.pane(id) {
+                ps.view.set_observe(gateway_observe, cx);
+            }
+        }
+    }
+
     /// The attached tmux sessions as the tab rows see them (`ui::tmux_rows`): each gateway tab with
     /// the windows that are tabs of this window, in tmux order (the windows' own index). `specs` are
     /// the tabs' specs (marks come from them; pass none where only the shape matters). A gateway
@@ -894,11 +942,20 @@ impl Root {
     /// else nothing. The same for every tab of a session, so its panes keep their size while the
     /// windows are switched.
     pub(super) fn tmux_row_height(&self) -> f32 {
-        if self.tmux_gateways.is_empty() || self.tmux_rows().second.is_none() {
+        if self.tmux_gateways.is_empty() {
             0.0
         } else {
-            crate::ui::tabs::TMUX_ROW_HEIGHT
+            tmux_rows::row_height(&self.tmux_rows())
         }
+    }
+
+    /// The one writer of `tmux_row_seen`: record the second row's height as of this frame or
+    /// sizing, and give back the height it was seen with when that differs (`None` when it did
+    /// not change). The render and `follow_tmux_row_height` both go through here.
+    pub(super) fn note_tmux_row_height(&mut self, now: f32) -> Option<f32> {
+        let seen = tmux_rows::row_height_change(self.tmux_row_seen, now)?;
+        self.tmux_row_seen = now;
+        Some(seen)
     }
 
     /// Make the last painted tiled area fit the second row's height as it is now. The area was
@@ -907,11 +964,9 @@ impl Root {
     /// one row too tall or too short until the next paint measures again.
     pub(super) fn follow_tmux_row_height(&mut self) {
         let now = self.tmux_row_height();
-        let seen = self.tmux_row_seen;
-        if (seen - now).abs() <= 0.01 {
+        let Some(seen) = self.note_tmux_row_height(now) else {
             return;
-        }
-        self.tmux_row_seen = now;
+        };
         if let Some(m) = self.measured.get() {
             self.measured.set(Some(Rect::new(
                 m.x,
@@ -1363,8 +1418,13 @@ impl Root {
             let switched =
                 session.is_some() && gw.color_session.is_some() && gw.color_session != session;
             let current = (!switched).then_some((gw.color_index, gw.color_fixed));
-            (gw.color_index, gw.color_fixed) =
-                tmux_rows::settle_color(&gw.host_label, name.as_deref(), gateway_tab, current);
+            (gw.color_index, gw.color_fixed) = tmux_rows::settle_color(
+                &gw.host_label,
+                &gw.connection,
+                name.as_deref(),
+                gateway_tab,
+                current,
+            );
             if session.is_some() {
                 gw.color_session = session;
             }
@@ -1438,12 +1498,24 @@ impl Root {
                 }
             }
         });
+        let connection = self
+            .ws
+            .pane(gateway_id)
+            .map(|ps| {
+                tmux_rows::connection_identity(
+                    ps.live_bookmark_id(cx),
+                    ps.history_target
+                        .as_ref()
+                        .map(|(_, target, _)| target.as_str()),
+                )
+            })
+            .unwrap_or_default();
         let gateway_tab = self
             .ws
             .tab_index_of(gateway_id)
             .map_or(0, |i| self.ws.tabs[i].id);
         let (color_index, color_fixed) =
-            tmux_rows::settle_color(&host_label, None, gateway_tab, None);
+            tmux_rows::settle_color(&host_label, &connection, None, gateway_tab, None);
         let attach_seq = if phase == TmuxGatewayPhase::Attached {
             self.tmux_attach_counter += 1;
             self.tmux_attach_counter
@@ -1455,6 +1527,7 @@ impl Root {
             TmuxGatewayState {
                 phase,
                 host_label,
+                connection,
                 controller,
                 color_index,
                 color_fixed,
@@ -1967,85 +2040,18 @@ impl Root {
                 )
             }
             TmuxGatewayPhase::Attaching | TmuxGatewayPhase::Attached => {
+                // The card is the connection's state, nothing else: the title comes from the
+                // session list (what the main-row entry says), and the windows, with their
+                // counts and the current one, are the second row's.
                 let summary = gw.controller.gateway_summary();
-                let header = gateway_tab_title(&gw.host_label);
-                let mut health = format!(
-                    "Connected \u{00b7} {} window{}, {} pane{}",
-                    summary.windows.len(),
-                    if summary.windows.len() == 1 { "" } else { "s" },
-                    summary.total_panes,
-                    if summary.total_panes == 1 { "" } else { "s" },
+                let sessions = self.tmux_sessions(&[]);
+                let header =
+                    tmux_rows::card_title(&sessions, pane_id, &gateway_tab_title(&gw.host_label));
+                let health = tmux_rows::card_health(
+                    gw.phase == TmuxGatewayPhase::Attaching || summary.windows.is_empty(),
+                    summary.paused_panes,
                 );
-                if summary.paused_panes > 0 {
-                    health.push_str(&format!(" \u{00b7} {} paused", summary.paused_panes));
-                }
                 let (t_new, t_detach) = (this.clone(), this.clone());
-                let mut win_list = div().flex().flex_col().gap(px(4.0)).w_full();
-                if summary.windows.is_empty() {
-                    win_list = win_list.child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(hsla(p.text_dim))
-                            .child("Synchronizing tmux windows\u{2026}"),
-                    );
-                } else {
-                    for w in &summary.windows {
-                        let tab_id = w.tab_id;
-                        let t_pick = this.clone();
-                        let pane_word = if w.pane_count == 1 { "pane" } else { "panes" };
-                        let hover_bg = p.hover;
-                        win_list = win_list.child(
-                            div()
-                                .id(("tmux-gw-win", tab_id))
-                                .w_full()
-                                .px(px(10.0))
-                                .py(px(6.0))
-                                .rounded(px(5.0))
-                                .bg(hsla(p.panel))
-                                .border_1()
-                                .border_color(hsla(if w.active { p.accent } else { p.border }))
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(hsla(hover_bg)))
-                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .on_click(move |_e, window, cx| {
-                                    t_pick.update(cx, |r, cx| {
-                                        r.select_tmux_tab(tab_id, window, cx);
-                                    });
-                                })
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(crate::ui::widgets::badge(
-                                            w.window.to_string(),
-                                            p.accent,
-                                            p.accent_fg,
-                                        ))
-                                        .child(
-                                            div()
-                                                .text_size(px(12.5))
-                                                .text_color(hsla(p.text))
-                                                .child(w.name.clone()),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(hsla(p.text_dim))
-                                        .child(format!("{} {pane_word}", w.pane_count)),
-                                ),
-                        );
-                    }
-                }
 
                 let mut card = div()
                     .w(px(520.0))
@@ -2071,10 +2077,7 @@ impl Root {
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(hsla(p.text))
                                     .child(header),
-                            )
-                            .when_some(summary.session_name, |d, name| {
-                                d.child(crate::ui::widgets::badge(name, p.accent, p.accent_fg))
-                            }),
+                            ),
                     )
                     .child(
                         div()
@@ -2082,7 +2085,6 @@ impl Root {
                             .text_color(hsla(p.text_dim))
                             .child(health),
                     )
-                    .child(win_list)
                     .child(
                         div()
                             .flex()
@@ -2821,6 +2823,33 @@ mod tests {
         assert_eq!(open_label, "tmux@prod-web");
         assert_eq!(saved_pane_label(&open_label, Some("prod-web")), "prod-web");
         assert_eq!(saved_pane_label("prod-web", None), "prod-web");
+    }
+
+    #[test]
+    fn a_gateways_observe_reaches_the_mirrored_panes_that_exist_already() {
+        let (a, b, c) = (PaneId::alloc(), PaneId::alloc(), PaneId::alloc());
+        let mirrored = [(a, false), (b, true), (c, false)];
+        assert_eq!(observe_to_change(true, &mirrored), vec![a, c]);
+        assert_eq!(observe_to_change(false, &mirrored), vec![b]);
+        assert!(observe_to_change(true, &[(a, true)]).is_empty());
+        assert!(observe_to_change(true, &[]).is_empty());
+    }
+
+    #[test]
+    fn leaving_a_tmux_window_does_not_say_tabs() {
+        use crate::ui::broadcast::Ended;
+        assert_eq!(
+            broadcast_end_text(Ended::SwitchedTab, true),
+            "Broadcast stopped: you left this tmux window."
+        );
+        assert_eq!(
+            broadcast_end_text(Ended::SwitchedTab, false),
+            Ended::SwitchedTab.message()
+        );
+        assert_eq!(
+            broadcast_end_text(Ended::TooFew, true),
+            Ended::TooFew.message()
+        );
     }
 
     #[test]
