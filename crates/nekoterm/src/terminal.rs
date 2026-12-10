@@ -3131,6 +3131,26 @@ mod tests {
     }
 
     #[test]
+    fn an_unterminated_osc_from_the_peer_is_cancelled_and_text_after_it_prints() {
+        let mut r = rig();
+        let mut payload = String::from("\x1b]0;");
+        payload.push_str(&"A".repeat(64 * 1024 * 1024));
+        payload.push_str("\x07tail-ok");
+        r.send(&payload);
+        settle(&mut r);
+        assert_eq!(
+            lock(&r.term.shared.title).as_ref().map(String::len),
+            None,
+            "the 64 MiB title must never reach the emulator as one OSC"
+        );
+        assert!(
+            grid_lines(&r.term).iter().any(|l| l.contains("tail-ok")),
+            "text after the terminator must print: {:?}",
+            grid_lines(&r.term)
+        );
+    }
+
+    #[test]
     fn kitty_keyboard_mode_sequences_update_term_mode() {
         let mut r = rig();
         assert!(

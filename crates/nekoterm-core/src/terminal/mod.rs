@@ -571,6 +571,42 @@ mod tests {
         );
     }
 
+    /// What the emulator is fed for `frames`, the way the app feeds it: every scanned segment.
+    fn emulator_input(frames: &[&[u8]]) -> Vec<u8> {
+        let mut s = StreamScanner::new("box");
+        let mut fed = Vec::new();
+        for frame in frames {
+            let mut rest = *frame;
+            while !rest.is_empty() {
+                let (n, _ev) = s.scan(rest);
+                assert!(n > 0 && n <= rest.len());
+                fed.extend_from_slice(&rest[..n]);
+                rest = &rest[n..];
+            }
+        }
+        fed
+    }
+
+    #[test]
+    fn an_unterminated_osc_reaches_the_emulator_bounded_and_text_after_it_prints() {
+        const LIMIT: usize = 2 * 1024 * 1024;
+        let mut data = b"before\x1b]0;".to_vec();
+        data.extend(std::iter::repeat_n(b'A', 64 * 1024 * 1024));
+        data.extend_from_slice(b"\x07after");
+        let frames: Vec<&[u8]> = data.chunks(64 * 1024).collect();
+        let fed = emulator_input(&frames);
+        assert!(
+            fed.len() <= LIMIT + 64,
+            "the emulator was handed {} bytes of one OSC",
+            fed.len()
+        );
+        assert!(fed.starts_with(b"before\x1b]0;"));
+        assert!(
+            fed.ends_with(b"\x18after"),
+            "CAN must cancel the OSC and the text after the terminator must follow"
+        );
+    }
+
     #[test]
     fn sub_inside_osc_returns_to_ground_immediately() {
         let stream =
