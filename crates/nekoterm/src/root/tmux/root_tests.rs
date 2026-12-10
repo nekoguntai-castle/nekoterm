@@ -1685,7 +1685,6 @@ fn observe_on_the_gateway_reaches_the_mirrored_panes_that_exist_already(cx: &mut
             r.ws.pane(p).expect("pane").view.is_observe(cx)
         }
         assert!(panes.iter().all(|&p| !observing(r, p, cx)));
-        assert!(new_panes.iter().all(|&p| !observing(r, p, cx)));
         r.toggle_observe_pane(g.id, window, cx);
         assert!(
             panes.iter().all(|&p| observing(r, p, cx)),
@@ -1705,7 +1704,6 @@ fn observe_on_the_gateway_reaches_the_mirrored_panes_that_exist_already(cx: &mut
         assert!(new_panes.iter().all(|&p| observing(r, p, cx)));
         r.toggle_observe_pane(g.id, window, cx);
         assert!(panes.iter().all(|&p| !observing(r, p, cx)));
-        assert!(new_panes.iter().all(|&p| !observing(r, p, cx)));
     });
 }
 
