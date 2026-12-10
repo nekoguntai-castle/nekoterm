@@ -14,11 +14,11 @@ set -u
 [ "${NEKOTERM_E2E_REAL_BUS:-0}" = 1 ] || export DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${1:-$ROOT/target/e2e-autolock}
-BIN=${NEKOTERM_BIN:-$ROOT/target/release/nekoterm}
-. "$ROOT/scripts/lib-test-hooks.sh"
 rm -rf "$OUT"; mkdir -p "$OUT"
 export PATH="$HOME/.cargo/bin:$PATH"
-DATA="$OUT/data"
+E2E_WIN_RE=1000x640 E2E_WIN_TRIES=150 E2E_WIN_SLEEP=0.1 E2E_SETTLE=1.2
+. "$ROOT/scripts/lib-e2e.sh"
+cleanup_extra() { kill ${PROBE:-} 2>/dev/null; }
 python3 - "$OUT/probe.port" "$OUT/probe.count" <<'PY' &
 import os, socket, sys
 port_file, count_file = sys.argv[1], sys.argv[2]
@@ -40,7 +40,6 @@ while True:
     os.replace(tmp_c, count_file)
 PY
 PROBE=$!
-trap 'kill ${POKER:-} ${APP:-} ${XVFB:-} ${PROBE:-} 2>/dev/null' EXIT
 for _ in $(seq 50); do [ -s "$OUT/probe.port" ] && break; sleep 0.1; done
 PROBE_PORT=$(cat "$OUT/probe.port" 2>/dev/null)
 [ -n "$PROBE_PORT" ] || { echo "probe failed to bind"; exit 1; }
@@ -54,36 +53,9 @@ Host *
   IdentityAgent none
   IdentitiesOnly yes
 CFG
-export NEKOTERM_SSH_CONFIG="$OUT/ssh_config" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts" NEKOTERM_DATA_DIR="$DATA" SHELL=/bin/bash
-export NEKOTERM_NO_SHELL_HINT=1   # the one-time shell integration toast would cover the top of screenshots
+export NEKOTERM_SSH_CONFIG="$OUT/ssh_config" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts"
 export NEKOTERM_AUTOLOCK_SECONDS=5 # shorten the 1-minute idle duration (test-hooks builds only)
 unset SSH_AUTH_SOCK
-MASTER="correct horse battery staple"
-export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}
-N=$((90 + RANDOM % 500)); while [ -e "/tmp/.X11-unix/X$N" ]; do N=$((N + 1)); done
-export DISPLAY=:$N
-Xvfb "$DISPLAY" -screen 0 1280x800x24 -noreset >"$OUT/xvfb.log" 2>&1 & XVFB=$!
-for _ in $(seq 50); do [ -e "/tmp/.X11-unix/X$N" ] && break; sleep 0.1; done
-# The socket file can exist before Xvfb accepts connections; the app panics ("Failed to initialize X11
-# client") if it starts too early. Wait until the server answers (scripts/lib-xvfb.sh).
-. "$ROOT/scripts/lib-xvfb.sh"; ensure_xvfb || exit 1
-XI="python3 $ROOT/scripts/xinput.py"
-FAIL=0
-check() { if eval "$2"; then echo "ok:   $1"; else echo "FAIL: $1"; FAIL=1; fi; }
-. "$ROOT/scripts/lib-shot.sh"
-key() { $XI key "$1"; sleep "${2:-0.25}"; }
-alive() { kill -0 "$APP" 2>/dev/null; }
-start_app() {
-  ensure_xvfb || exit 1   # the server can die between two launches (the app then panics at start)
-  "$BIN" >>"$OUT/app.log" 2>&1 & APP=$!
-  W=""; for _ in $(seq 150); do W=$(xwininfo -root -tree | grep -E '1000x640' | grep -oE '0x[0-9a-f]+' | head -1); [ -n "$W" ] && break; sleep 0.1; done
-  [ -z "$W" ] && { echo "no window"; cat "$OUT/app.log"; exit 1; }
-  ( while kill -0 $APP 2>/dev/null; do xprop -id "$W" -set WM_NAME poke 2>/dev/null; sleep 0.1; done ) & POKER=$!
-  WX=$(xwininfo -id "$W" | awk '/Absolute upper-left X/{print $4}'); WY=$(xwininfo -id "$W" | awk '/Absolute upper-left Y/{print $4}')
-  sleep 1.2
-  $XI move $((WX+600)) $((WY+300))
-}
-stop_app() { kill $APP 2>/dev/null; wait $APP 2>/dev/null; kill $POKER 2>/dev/null; sleep 0.15; }
 
 # --- auto-lock: activity keeps it unlocked; once idle, one lock after 5 s, one toast, no repeat
 start_app

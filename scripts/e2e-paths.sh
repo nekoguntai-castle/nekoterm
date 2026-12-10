@@ -24,12 +24,12 @@ set -u
 [ "${NEKOTERM_E2E_REAL_BUS:-0}" = 1 ] || export DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${1:-$ROOT/target/e2e-paths}
-BIN=${NEKOTERM_BIN:-$ROOT/target/release/nekoterm}
-. "$ROOT/scripts/lib-test-hooks.sh"
 rm -rf "$OUT"; mkdir -p "$OUT"
 export PATH="$HOME/.cargo/bin:$PATH"
+E2E_WIN_RE=1000x640 E2E_WIN_TRIES=150 E2E_WIN_SLEEP=0.1 E2E_SETTLE=1.2
+. "$ROOT/scripts/lib-e2e.sh"
+cleanup_extra() { kill ${BUSY:-} ${HOLD:-} 2>/dev/null; }
 eval "$(bash "$ROOT/crates/nekoterm-core/tests/fixture/fixture.sh" start)" || { echo "fixture failed"; exit 1; }
-DATA="$OUT/data"
 # A port the forward bookmark cannot bind: this script keeps it busy.
 FWD_PORT=$((20000 + RANDOM % 20000))
 python3 -c "
@@ -44,40 +44,12 @@ Host *
   IdentityAgent none
   IdentitiesOnly yes
 CFG
-export NEKOTERM_SSH_CONFIG="$OUT/ssh_config" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts" NEKOTERM_DATA_DIR="$DATA" SHELL=/bin/bash
-export NEKOTERM_NO_SHELL_HINT=1   # the one-time shell integration toast would cover the top of screenshots
+export NEKOTERM_SSH_CONFIG="$OUT/ssh_config" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts"
 unset SSH_AUTH_SOCK
-MASTER="correct horse battery staple"
 NEWMASTER="another long passphrase 42"
-export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}
-N=$((90 + RANDOM % 500)); while [ -e "/tmp/.X11-unix/X$N" ]; do N=$((N + 1)); done
-export DISPLAY=:$N
-Xvfb "$DISPLAY" -screen 0 1280x800x24 -noreset >"$OUT/xvfb.log" 2>&1 & XVFB=$!
-trap 'kill ${POKER:-} ${APP:-} ${XVFB:-} ${BUSY:-} ${HOLD:-} 2>/dev/null' EXIT
-for _ in $(seq 50); do [ -e "/tmp/.X11-unix/X$N" ] && break; sleep 0.1; done
-# The socket file can exist before Xvfb accepts connections; the app panics ("Failed to initialize X11
-# client") if it starts too early. Wait until the server answers (scripts/lib-xvfb.sh).
-. "$ROOT/scripts/lib-xvfb.sh"; ensure_xvfb || exit 1
-XI="python3 $ROOT/scripts/xinput.py"
-FAIL=0
-check() { if eval "$2"; then echo "ok:   $1"; else echo "FAIL: $1"; FAIL=1; fi; }
-. "$ROOT/scripts/lib-shot.sh"
-key() { $XI key "$1"; sleep "${2:-0.25}"; }
 click() { $XI click $((WX+$1)) $((WY+$2)); sleep "${3:-0.6}"; }
-alive() { kill -0 "$APP" 2>/dev/null; }
 until_ok() { for _ in $(seq $(( ${2:-15} * 5 ))); do eval "$1" >/dev/null 2>&1 && return 0; sleep 0.2; done; return 1; }
 connections() { ss -Htnp state established "( dport = :$PORT_MODERN )" 2>/dev/null | grep -c "pid=$APP,"; }
-start_app() {
-  ensure_xvfb || exit 1   # the server can die between two launches (the app then panics at start)
-  "$BIN" >>"$OUT/app.log" 2>&1 & APP=$!
-  W=""; for _ in $(seq 150); do W=$(xwininfo -root -tree | grep -E '1000x640' | grep -oE '0x[0-9a-f]+' | head -1); [ -n "$W" ] && break; sleep 0.1; done
-  [ -z "$W" ] && { echo "no window"; cat "$OUT/app.log"; exit 1; }
-  ( while kill -0 $APP 2>/dev/null; do xprop -id "$W" -set WM_NAME poke 2>/dev/null; sleep 0.1; done ) & POKER=$!
-  WX=$(xwininfo -id "$W" | awk '/Absolute upper-left X/{print $4}'); WY=$(xwininfo -id "$W" | awk '/Absolute upper-left Y/{print $4}')
-  sleep 1.2
-  $XI move $((WX+600)) $((WY+300))
-}
-stop_app() { kill $APP 2>/dev/null; wait $APP 2>/dev/null; kill $POKER 2>/dev/null; sleep 0.15; }
 
 # --- 1. every Settings section (the search field and its row add 40 px above the section list and pane, so every click position inside Settings is 40 px lower than before)
 start_app

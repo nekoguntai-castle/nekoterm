@@ -36,12 +36,12 @@ set -u
 [ "${NEKOTERM_E2E_REAL_BUS:-0}" = 1 ] || export DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${1:-$ROOT/target/e2e-batch}
-BIN=${NEKOTERM_BIN:-$ROOT/target/release/nekoterm}
-. "$ROOT/scripts/lib-test-hooks.sh"
 rm -rf "$OUT"; mkdir -p "$OUT"
 export PATH="$HOME/.cargo/bin:$PATH"
+E2E_WIN_RE=1000x640 E2E_WIN_TRIES=150 E2E_WIN_SLEEP=0.1 E2E_SETTLE=1.2 E2E_NO_ENSURE=1
+. "$ROOT/scripts/lib-e2e.sh"
+cleanup_extra() { kill ${CLIP:-} 2>/dev/null; rm -f "/tmp/batch-$$-"*; }
 eval "$(bash "$ROOT/crates/nekoterm-core/tests/fixture/fixture.sh" start)" || { echo "fixture failed"; exit 1; }
-DATA="$OUT/data"
 NEKOTERM_DATA_DIR="$DATA" NEKOTERM_SEED_PORT="$PORT_MODERN" NEKOTERM_SEED_PASSWORD="$PASSWORD" \
   timeout 600 cargo test -q --release -p nekoterm-seed seed_vault_bookmarks -- --ignored >"$OUT/seed.log" 2>&1 || { cat "$OUT/seed.log"; exit 1; }
 cat > "$OUT/ssh_config" <<CFG
@@ -50,25 +50,8 @@ Host *
   IdentityAgent none
   IdentitiesOnly yes
 CFG
-export NEKOTERM_SSH_CONFIG="$OUT/ssh_config" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts" NEKOTERM_DATA_DIR="$DATA" SHELL=/bin/bash O="$OUT"
-export NEKOTERM_NO_SHELL_HINT=1   # the one-time shell integration toast would cover the top of screenshots
+export NEKOTERM_SSH_CONFIG="$OUT/ssh_config" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts" O="$OUT"
 unset SSH_AUTH_SOCK
-MASTER="correct horse battery staple"
-export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}
-N=$((90 + RANDOM % 500)); while [ -e "/tmp/.X11-unix/X$N" ]; do N=$((N + 1)); done
-export DISPLAY=:$N
-Xvfb "$DISPLAY" -screen 0 1280x800x24 -noreset >"$OUT/xvfb.log" 2>&1 & XVFB=$!
-trap 'kill ${POKER:-0} ${APP:-0} ${CLIP:-0} $XVFB 2>/dev/null; rm -f "/tmp/batch-$$-"*' EXIT
-for _ in $(seq 50); do [ -e "/tmp/.X11-unix/X$N" ] && break; sleep 0.1; done
-# The socket file can exist before Xvfb accepts connections; the app panics ("Failed to initialize X11
-# client") if it starts too early. Wait until the server answers (scripts/lib-xvfb.sh).
-. "$ROOT/scripts/lib-xvfb.sh"; ensure_xvfb || exit 1
-XI="python3 $ROOT/scripts/xinput.py"
-FAIL=0
-check() { if eval "$2"; then echo "ok:   $1"; else echo "FAIL: $1"; FAIL=1; fi; }
-. "$ROOT/scripts/lib-shot.sh"
-key() { $XI key "$1"; sleep "${2:-0.25}"; }
-alive() { kill -0 "$APP" 2>/dev/null; }
 until_ok() { for _ in $(seq $(( ${2:-15} * 5 ))); do eval "$1" >/dev/null 2>&1 && return 0; sleep 0.2; done; return 1; }
 wait_for() { for _ in $(seq $(( ${3:-15} * 5 ))); do grep -aqF -- "$2" "$1" 2>/dev/null && return 0; sleep 0.2; done; return 1; }
 run() { $XI seq type "$1" key Return sleep "${2:-0.3}"; }
@@ -90,15 +73,6 @@ print(sum(1 for p in im.getdata() if p == (0xd9, 0x46, 0xef)))" "$OUT/$1.png"; }
 palette() { $XI seq key ctrl+shift+p sleep 0.5 type "$1" sleep 0.4 key Return sleep "${2:-0.6}"; }
 failed() { docker exec "$BASTION_CONTAINER" sh -c "grep -c 'Failed password' /tmp/sshd_2201.conf.log 2>/dev/null || true" | tr -d '\r\n'; }
 accepted() { docker exec "$BASTION_CONTAINER" sh -c "grep -c 'Accepted password' /tmp/sshd_2201.conf.log 2>/dev/null || true" | tr -d '\r\n'; }
-start_app() {
-  "$BIN" >>"$OUT/app.log" 2>&1 & APP=$!
-  W=""; for _ in $(seq 150); do W=$(xwininfo -root -tree | grep -E '1000x640' | grep -oE '0x[0-9a-f]+' | head -1); [ -n "$W" ] && break; sleep 0.1; done
-  [ -z "$W" ] && { echo "no window"; cat "$OUT/app.log"; exit 1; }
-  ( while kill -0 $APP 2>/dev/null; do xprop -id "$W" -set WM_NAME poke 2>/dev/null; sleep 0.1; done ) & POKER=$!
-  WX=$(xwininfo -id "$W" | awk '/Absolute upper-left X/{print $4}'); WY=$(xwininfo -id "$W" | awk '/Absolute upper-left Y/{print $4}')
-  sleep 1.2
-  $XI move $((WX+600)) $((WY+300))
-}
 
 start_app
 shot b00-one-pane
