@@ -1792,6 +1792,18 @@ pub fn zooming_would_hide_prompt(active: PaneId, prompts: &[PaneId]) -> bool {
     zoom_hides_prompt(Some(active), prompts)
 }
 
+/// The toast for a zoom that ended because it hid a prompt (`zoom_hides_prompt`): the user pressed
+/// nothing, so the view changing says why. `None` when the zoom hides nothing.
+pub fn zoom_end_notice(zoomed: Option<PaneId>, prompts: &[PaneId]) -> Option<String> {
+    let z = zoomed?;
+    let hidden = prompts.iter().filter(|p| **p != z).count();
+    match hidden {
+        0 => None,
+        1 => Some("Zoom ended: another pane is waiting for you.".to_string()),
+        n => Some(format!("Zoom ended: {n} panes are waiting for you.")),
+    }
+}
+
 /// Does a tab want the user's attention because of a prompt? In a tab that is not shown, any pane
 /// with a prompt. The shown tab gets no mark: its waiting panes are on screen with their own
 /// "Needs you" mark (rc.5 on-screen check: the dot on the tab in front of the user said nothing
@@ -2695,6 +2707,18 @@ mod tests {
                 check_geometry(&ws, &what);
             }
         }
+    }
+
+    #[test]
+    fn a_zoom_ended_for_a_hidden_prompt_says_why() {
+        let p = ids(3);
+        assert_eq!(zoom_end_notice(Some(p[0]), &[]), None);
+        assert_eq!(zoom_end_notice(None, &[p[1]]), None);
+        assert_eq!(zoom_end_notice(Some(p[0]), &[p[0]]), None);
+        let one = zoom_end_notice(Some(p[0]), &[p[0], p[1]]).expect("a notice");
+        assert!(one.contains("another pane"), "{one}");
+        let two = zoom_end_notice(Some(p[0]), &[p[1], p[2]]).expect("a notice");
+        assert!(two.contains("2 panes"), "{two}");
     }
 
     #[test]

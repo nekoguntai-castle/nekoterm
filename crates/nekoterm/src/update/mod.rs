@@ -342,10 +342,16 @@ impl UpdateController {
                 cx.emit(UpdateEvent::Toast(ToastLevel::Warning, text));
             }
         }
-        // Only the row acted on: one another executable wrote since stays.
+        // Only the rows this executable acts on go; another executable's row stays.
         self.store_write(
             move |s| {
-                state::remove_pending_if_same(&mut s.extra, KEY_PENDING, &read);
+                state::clear_pending_rows(
+                    &mut s.extra,
+                    KEY_PENDING,
+                    this.as_deref(),
+                    cfg!(windows),
+                    now_secs(),
+                );
             },
             cx,
         );
@@ -801,7 +807,8 @@ impl UpdateController {
                     exe: this_exe(),
                     written: now_secs(),
                 };
-                s.extra.insert(KEY_PENDING.into(), row.to_value());
+                // One row per executable: another exe's row stays beside this one.
+                state::upsert_pending(&mut s.extra, KEY_PENDING, &row, cfg!(windows), now_secs());
             })
         {
             eprintln!("nekoterm: could not store the pending update: {e}");
@@ -825,7 +832,14 @@ impl UpdateController {
             Err(e) => {
                 if let Some(svc) = &services
                     && let Err(e2) = svc.store().update_settings(|s| {
-                        s.extra.remove(KEY_PENDING);
+                        // The row just written, not another executable's.
+                        state::clear_pending_rows(
+                            &mut s.extra,
+                            KEY_PENDING,
+                            this_exe().as_deref(),
+                            cfg!(windows),
+                            now_secs(),
+                        );
                     })
                 {
                     eprintln!("nekoterm: could not clear the pending update: {e2}");
