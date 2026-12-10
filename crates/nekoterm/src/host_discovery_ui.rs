@@ -19,8 +19,9 @@ use gpui::{
     Subscription, Window, div, px,
 };
 use nekoterm_core::host_discovery::{
-    self, DiscoveredHost, DiscoveryConfig, DiscoverySnapshot, HostConnect, HostSource,
-    SourceStatus, local_spawn_spec, validate_aws_name, validate_host_or_ip, validate_username,
+    self, DiscoveredHost, DiscoveryConfig, DiscoverySnapshot, HostConnect, HostPlatform,
+    HostSource, SourceStatus, local_spawn_spec, validate_aws_name, validate_host_or_ip,
+    validate_username,
 };
 use nekoterm_store::model::{Bookmark, LocalSession, Session, SshSession};
 use nekoterm_store::settings::AppSettings;
@@ -233,7 +234,7 @@ pub fn bookmark_for_host(host: &DiscoveredHost) -> Option<Bookmark> {
     };
 
     let mut bm = Bookmark::new(title, session);
-    bm.description = host_discovery::sanitize_text(&host.detail, 256);
+    bm.description = host_discovery::sanitize_text(&description_for(host), 256);
     let mut tags: Vec<String> = Vec::new();
     let src_tag = match host.source {
         HostSource::Tailscale => "tailscale",
@@ -242,14 +243,76 @@ pub fn bookmark_for_host(host: &DiscoveredHost) -> Option<Bookmark> {
         HostSource::LocalVm => "local-vm",
     };
     tags.push(src_tag.to_string());
+    // The instance is what the bookmark is *of*; its address changes when it is stopped and started.
+    if let Some(instance) = ec2_instance(host) {
+        tags.push(format!("{EC2_TAG_PREFIX}{instance}"));
+    }
+    if host.platform == HostPlatform::Windows && matches!(bm.session, Session::Local(_)) {
+        tags.push(WINDOWS_TAG.to_string());
+    }
     for t in &host.tags {
         let clean = host_discovery::sanitize_text(t, 48);
+        // Markers the bookmark writes itself are never copied from what a server supplied.
+        if is_reserved_tag(&clean) {
+            continue;
+        }
         if !clean.is_empty() && !tags.iter().any(|x| x == &clean) && tags.len() < 8 {
             tags.push(clean);
         }
     }
     bm.tags = tags;
     Some(bm)
+}
+
+/// Tags this module writes to say what a bookmark is of; a copied host tag never gets one.
+fn is_reserved_tag(t: &str) -> bool {
+    t.to_ascii_lowercase().starts_with(EC2_TAG_PREFIX) || t.eq_ignore_ascii_case(WINDOWS_TAG)
+}
+
+/// Tag on a bookmark made from an EC2 row: `ec2:<instance id>`, the row's own id.
+const EC2_TAG_PREFIX: &str = "ec2:";
+
+/// The instance id of an EC2 row.
+fn ec2_instance(host: &DiscoveredHost) -> Option<&str> {
+    if host.source != HostSource::AwsEc2 {
+        return None;
+    }
+    host.id.strip_prefix(EC2_TAG_PREFIX)
+}
+
+/// The description a bookmark made from `host` gets. An EC2 listing's state word ("running")
+/// is a fact about the moment of listing, so it is left out of what is saved.
+fn description_for(host: &DiscoveredHost) -> String {
+    if host.source != HostSource::AwsEc2 {
+        return host.detail.clone();
+    }
+    const STATES: [&str; 6] = [
+        "pending",
+        "running",
+        "shutting-down",
+        "terminated",
+        "stopping",
+        "stopped",
+    ];
+    host.detail
+        .split(" \u{b7} ")
+        .filter(|p| !STATES.iter().any(|s| p.eq_ignore_ascii_case(s)))
+        .collect::<Vec<_>>()
+        .join(" \u{b7} ")
+}
+
+/// The arguments of a saved local command in the form discovery builds today (a WSL bookmark
+/// saved with the old two-argument command is the same distro).
+fn canonical_local(program: &str, args: &[String]) -> (String, Vec<String>) {
+    let file = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    if file.eq_ignore_ascii_case("wsl.exe") {
+        let args = match args {
+            [d, name] if d == "-d" => nekoterm_core::shell::wsl_args(name),
+            _ => args.to_vec(),
+        };
+        return ("wsl.exe".to_string(), args);
+    }
+    (program.to_string(), args.to_vec())
 }
 
 /// What a saved bookmark connects to, in the terms a discovered host is matched by.
@@ -272,6 +335,8 @@ enum SavedTarget {
 pub struct SavedBookmark {
     pub id: String,
     pub title: String,
+    /// The EC2 instance the bookmark was made from (its `ec2:` tag), when it has one.
+    instance: Option<String>,
     target: SavedTarget,
 }
 
@@ -286,15 +351,20 @@ pub fn saved_bookmarks(bookmarks: &[Bookmark]) -> Vec<SavedBookmark> {
                     port: s.port,
                     username: s.username.trim().to_string(),
                 },
-                Session::Local(l) => SavedTarget::Local {
-                    program: l.shell.clone()?,
-                    args: l.args.clone(),
-                },
+                Session::Local(l) => {
+                    let (program, args) = canonical_local(l.shell.as_deref()?, &l.args);
+                    SavedTarget::Local { program, args }
+                }
                 _ => return None,
             };
             Some(SavedBookmark {
                 id: b.id.clone(),
                 title: b.title.clone(),
+                instance: b
+                    .tags
+                    .iter()
+                    .find(|t| t.starts_with("ec2:i-"))
+                    .map(|t| t[EC2_TAG_PREFIX.len()..].to_string()),
                 target,
             })
         })
@@ -308,6 +378,14 @@ pub fn saved_match<'a>(
     host: &DiscoveredHost,
     saved: &'a [SavedBookmark],
 ) -> Option<&'a SavedBookmark> {
+    // An EC2 row is matched by its instance first: the address is only where it is today.
+    if let Some(instance) = ec2_instance(host)
+        && let Some(s) = saved
+            .iter()
+            .find(|s| s.instance.as_deref() == Some(instance))
+    {
+        return Some(s);
+    }
     saved.iter().find(|s| match (&host.connect, &s.target) {
         (
             HostConnect::Ssh {
@@ -320,7 +398,8 @@ pub fn saved_match<'a>(
                 port: sp,
                 username,
             },
-        ) => {
+            // A bookmark of another instance is not this row's, whatever address it was given.
+        ) if !(ec2_instance(host).is_some() && s.instance.is_some()) => {
             h.trim().eq_ignore_ascii_case(sh)
                 && port == sp
                 && user
@@ -338,6 +417,88 @@ pub fn saved_match<'a>(
     })
 }
 
+/// An EC2 row whose instance is saved under another address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AddressUpdate {
+    /// The bookmark to change.
+    pub id: String,
+    /// The instance the row is.
+    pub instance: String,
+    /// The host the bookmark had when the row was read: the write refuses if it changed since.
+    pub was: String,
+    /// The address the instance has now.
+    pub host: String,
+}
+
+/// The address change to offer for an EC2 row: its bookmark was found by instance id and
+/// points at another host than the row's connect host. Never applied without the user asking.
+pub fn address_update(host: &DiscoveredHost, saved: &[SavedBookmark]) -> Option<AddressUpdate> {
+    let instance = ec2_instance(host)?;
+    let s = saved
+        .iter()
+        .find(|s| s.instance.as_deref() == Some(instance))?;
+    let (HostConnect::Ssh { host: now, .. }, SavedTarget::Ssh { host: was, .. }) =
+        (&host.connect, &s.target)
+    else {
+        return None;
+    };
+    (!now.trim().eq_ignore_ascii_case(was)).then(|| AddressUpdate {
+        id: s.id.clone(),
+        instance: instance.to_string(),
+        was: was.clone(),
+        host: now.trim().to_string(),
+    })
+}
+
+/// Tag on a bookmark made from a Windows SSM row: its shell is PowerShell.
+pub const WINDOWS_TAG: &str = "platform:windows";
+
+/// The shell kind a local bookmark made from a discovery row needs, when the program alone does
+/// not say (an SSM session to a Windows instance).
+pub fn bookmark_shell_kind(bm: &Bookmark) -> Option<nekoterm_core::shell::ShellKind> {
+    let Session::Local(l) = &bm.session else {
+        return None;
+    };
+    let (program, _) = canonical_local(l.shell.as_deref()?, &l.args);
+    (program == "aws" && bm.tags.iter().any(|t| t == WINDOWS_TAG))
+        .then_some(nekoterm_core::shell::ShellKind::PowerShell)
+}
+
+/// The write of "Update address", decided on the bookmark as stored: it must still be the
+/// instance's bookmark and still point where the row saw it.
+pub fn check_address_update(
+    stored: &Bookmark,
+    up: &AddressUpdate,
+) -> Result<Bookmark, &'static str> {
+    let tag = format!("{EC2_TAG_PREFIX}{}", up.instance);
+    if !stored.tags.contains(&tag) {
+        return Err("the bookmark is no longer this instance's");
+    }
+    match &stored.session {
+        Session::Ssh(s) if s.host.trim().eq_ignore_ascii_case(&up.was) => {}
+        Session::Ssh(_) => return Err("the bookmark's host was changed meanwhile"),
+        _ => return Err("not an SSH bookmark"),
+    }
+    with_address(stored, &up.host).ok_or("not a valid address")
+}
+
+/// `bm` with its SSH host replaced (everything else kept). None: not an SSH bookmark, or `host`
+/// is not a valid address.
+pub fn with_address(bm: &Bookmark, host: &str) -> Option<Bookmark> {
+    if !validate_host_or_ip(host) {
+        return None;
+    }
+    let Session::Ssh(s) = &bm.session else {
+        return None;
+    };
+    let mut out = bm.clone();
+    out.session = Session::Ssh(SshSession {
+        host: host.to_string(),
+        ..s.clone()
+    });
+    Some(out)
+}
+
 /// What Connect does for one row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConnectIntent {
@@ -347,7 +508,11 @@ pub enum ConnectIntent {
     /// An unsaved SSH row: quick connect.
     Quick(String),
     /// An unsaved local-command row (SSM, WSL, Multipass, Lima).
-    Local { title: String, connect: HostConnect },
+    Local {
+        title: String,
+        connect: HostConnect,
+        platform: HostPlatform,
+    },
 }
 
 /// The one decision from a row and the current bookmarks to what Connect opens. `Err` is the
@@ -377,6 +542,7 @@ pub fn connect_intent(
             Ok(ConnectIntent::Local {
                 title,
                 connect: host.connect.clone(),
+                platform: host.platform,
             })
         }
     }
@@ -560,9 +726,15 @@ impl HostDiscoveryDialog {
                 cx.emit(AppRequest::Run(crate::actions::Action::OpenBookmark { id }))
             }
             ConnectIntent::Quick(target) => cx.emit(AppRequest::ConnectQuick(target)),
-            ConnectIntent::Local { title, connect } => {
-                cx.emit(AppRequest::OpenDiscoveredLocal { title, connect })
-            }
+            ConnectIntent::Local {
+                title,
+                connect,
+                platform,
+            } => cx.emit(AppRequest::OpenDiscoveredLocal {
+                title,
+                connect,
+                platform,
+            }),
         }
         cx.emit(AppRequest::CloseDialog);
     }
@@ -585,6 +757,47 @@ impl HostDiscoveryDialog {
             prefill: Some(Box::new(bm)),
         })));
         cx.emit(AppRequest::CloseDialog);
+    }
+
+    /// Point an EC2 row's bookmark at the instance's current address (asked for by the user; the
+    /// stored bookmark is re-read inside the write, so nothing else about it is overwritten).
+    fn update_address(&mut self, up: AddressUpdate, cx: &mut Context<Self>) {
+        if !self.in_flight.begin() {
+            return;
+        }
+        crate::app::with_store(
+            cx,
+            move |svc| {
+                // Decided on the bookmark as stored, inside the write.
+                match svc
+                    .store()
+                    .update_bookmark_merged(&up.id, |stored, _| check_address_update(stored, &up))
+                {
+                    Ok(Ok(_)) => Ok(()),
+                    Ok(Err(why)) => Err(why.to_string()),
+                    Err(_) => Err("the bookmark could not be written".to_string()),
+                }
+            },
+            move |this, done, cx| {
+                this.in_flight.finish();
+                let (level, message) = match done {
+                    Some(Ok(())) => (
+                        crate::ui::toast::ToastLevel::Success,
+                        "Bookmark address updated.".to_string(),
+                    ),
+                    Some(Err(why)) => (
+                        crate::ui::toast::ToastLevel::Error,
+                        format!("Address not updated: {why}."),
+                    ),
+                    None => (
+                        crate::ui::toast::ToastLevel::Error,
+                        "Could not update the bookmark's address.".to_string(),
+                    ),
+                };
+                cx.emit(AppRequest::Toast(level, message));
+                this.reload_saved(cx);
+            },
+        );
     }
 
     fn open_discovery_settings(&mut self, cx: &mut Context<Self>) {
@@ -871,6 +1084,19 @@ impl Render for HostDiscoveryDialog {
                             )),
                         );
                     }
+                    if services_ready && let Some(up) = address_update(host, &self.saved) {
+                        actions = actions.child(
+                            Btn::secondary(
+                                ElementId::Name(format!("hd-update-address-{i}").into()),
+                                "Update address",
+                                &p,
+                            )
+                            .enabled(!self.in_flight.is_running())
+                            .on(cx.listener(move |this, _e, _w, cx| {
+                                this.update_address(up.clone(), cx)
+                            })),
+                        );
+                    }
                     actions = actions.child(
                         Btn::primary(
                             ElementId::Name(format!("hd-connect-{i}").into()),
@@ -975,6 +1201,7 @@ mod tests {
                 detail: "linux".into(),
                 tags: vec!["tag:prod".into()],
                 online: true,
+                platform: HostPlatform::Unix,
                 connect: HostConnect::Ssh {
                     host: "web-01.tailnet.ts.net".into(),
                     port: 22,
@@ -989,6 +1216,7 @@ mod tests {
                 detail: "Linux/UNIX".into(),
                 tags: vec!["env=staging".into()],
                 online: true,
+                platform: HostPlatform::Unix,
                 connect: HostConnect::Ssh {
                     host: "203.0.113.5".into(),
                     port: 22,
@@ -1003,6 +1231,7 @@ mod tests {
                 detail: "Ubuntu · SSM Online".into(),
                 tags: vec!["ssm".into()],
                 online: true,
+                platform: HostPlatform::Unix,
                 connect: HostConnect::LocalPty {
                     program: "aws".into(),
                     args: vec![
@@ -1021,9 +1250,10 @@ mod tests {
                 detail: "WSL 2 · Stopped".into(),
                 tags: vec!["wsl".into()],
                 online: false,
+                platform: HostPlatform::Unix,
                 connect: HostConnect::LocalPty {
                     program: "wsl.exe".into(),
-                    args: vec!["-d".into(), "Debian".into()],
+                    args: nekoterm_core::shell::wsl_args("Debian"),
                 },
             },
         ]
@@ -1104,6 +1334,7 @@ mod tests {
             detail: String::new(),
             tags: vec![],
             online: true,
+            platform: HostPlatform::Unix,
             connect: HostConnect::LocalPty {
                 program: "sh".into(),
                 args: vec!["-c".into(), "id".into()],
@@ -1194,6 +1425,214 @@ mod tests {
             connect_intent(ssm, &saved),
             Ok(ConnectIntent::Bookmark(ssm_bm.id.clone()))
         );
+    }
+
+    fn ec2_row(instance: &str, ip: &str) -> DiscoveredHost {
+        DiscoveredHost {
+            source: HostSource::AwsEc2,
+            id: format!("ec2:{instance}"),
+            name: "api".into(),
+            address: ip.into(),
+            detail: "Linux/UNIX \u{b7} t3.micro \u{b7} running".into(),
+            tags: vec!["Env=prod".into()],
+            online: true,
+            platform: HostPlatform::Unix,
+            connect: HostConnect::Ssh {
+                host: ip.into(),
+                port: 22,
+                user: None,
+            },
+        }
+    }
+
+    /// Audit 3 M-06: the bookmark records which instance it is, and no state word that goes stale.
+    #[test]
+    fn an_ec2_bookmark_pins_the_instance_and_leaves_the_state_out() {
+        let bm = bookmark_for_host(&ec2_row("i-0abc1234567890def", "203.0.113.5")).expect("bm");
+        assert!(bm.tags.contains(&"ec2:i-0abc1234567890def".to_string()));
+        assert_eq!(bm.description, "Linux/UNIX \u{b7} t3.micro");
+        // Other sources keep their description as listed.
+        let ts = bookmark_for_host(&sample_hosts()[0]).expect("bm");
+        assert!(!ts.tags.iter().any(|t| t.starts_with("ec2:")));
+    }
+
+    /// Audit 3 M-06: a stopped and started instance has a new public address; its row still finds
+    /// the bookmark, Connect still opens it, and the new address is offered (never applied silently).
+    #[test]
+    fn an_ec2_row_finds_its_bookmark_by_instance_and_offers_the_new_address() {
+        let old = ec2_row("i-0abc1234567890def", "203.0.113.5");
+        let bm = bookmark_for_host(&old).expect("bm");
+        let saved = saved_bookmarks(std::slice::from_ref(&bm));
+        let now = ec2_row("i-0abc1234567890def", "198.51.100.9");
+        assert_eq!(
+            saved_match(&now, &saved).map(|s| s.id.as_str()),
+            Some(bm.id.as_str())
+        );
+        assert_eq!(
+            connect_intent(&now, &saved),
+            Ok(ConnectIntent::Bookmark(bm.id.clone()))
+        );
+        let up = address_update(&now, &saved).expect("update offered");
+        assert_eq!(up.id, bm.id);
+        assert_eq!(up.host, "198.51.100.9");
+        let moved = with_address(&bm, &up.host).expect("ssh bookmark");
+        assert!(matches!(moved.session, Session::Ssh(ref s) if s.host == "198.51.100.9"));
+        assert_eq!(moved.id, bm.id);
+        // Same address: nothing to offer.
+        assert_eq!(address_update(&old, &saved), None);
+    }
+
+    /// Audit 3 M-06: an address reused by another instance is not the bookmarked instance.
+    #[test]
+    fn a_reused_ec2_address_does_not_match_another_instances_bookmark() {
+        let bm = bookmark_for_host(&ec2_row("i-0abc1234567890def", "203.0.113.5")).expect("bm");
+        let saved = saved_bookmarks(&[bm]);
+        let other = ec2_row("i-0fff1234567890def", "203.0.113.5");
+        assert!(saved_match(&other, &saved).is_none());
+        assert_eq!(address_update(&other, &saved), None);
+    }
+
+    /// A bookmark saved before instance ids were recorded still matches by address.
+    #[test]
+    fn an_ec2_bookmark_without_an_instance_id_still_matches_by_address() {
+        let row = ec2_row("i-0abc1234567890def", "203.0.113.5");
+        let mut bm = bookmark_for_host(&row).expect("bm");
+        bm.tags.retain(|t| !t.starts_with("ec2:"));
+        let saved = saved_bookmarks(&[bm]);
+        assert!(saved_match(&row, &saved).is_some());
+        assert_eq!(address_update(&row, &saved), None);
+    }
+
+    /// Audit 3 M-05: a WSL bookmark saved with the old two-argument command is still "Saved as".
+    #[test]
+    fn a_wsl_bookmark_saved_with_the_old_arguments_still_matches() {
+        let row = DiscoveredHost {
+            source: HostSource::LocalVm,
+            id: "wsl:Ubuntu".into(),
+            name: "Ubuntu".into(),
+            address: "wsl".into(),
+            detail: String::new(),
+            tags: vec![],
+            online: true,
+            platform: HostPlatform::Unix,
+            connect: HostConnect::LocalPty {
+                program: "wsl.exe".into(),
+                args: nekoterm_core::shell::wsl_args("Ubuntu"),
+            },
+        };
+        let old = Bookmark::new(
+            "Ubuntu",
+            Session::Local(LocalSession {
+                shell: Some("wsl.exe".into()),
+                args: vec!["-d".into(), "Ubuntu".into()],
+                ..Default::default()
+            }),
+        );
+        assert!(saved_match(&row, &saved_bookmarks(&[old])).is_some());
+    }
+
+    /// Review fix 1: a tag a server put on an instance never becomes the bookmark's own marker.
+    #[test]
+    fn a_hostile_ec2_tag_cannot_name_another_instance() {
+        let mut row = ec2_row("i-0abc1234567890def", "203.0.113.5");
+        row.tags = vec![
+            "ec2:i-0fff1234567890def".into(),
+            "EC2:i-0eee1234567890def".into(),
+            "platform:windows".into(),
+            "Env=prod".into(),
+        ];
+        let bm = bookmark_for_host(&row).expect("bm");
+        let ec2: Vec<&String> = bm
+            .tags
+            .iter()
+            .filter(|t| t.to_ascii_lowercase().starts_with("ec2:"))
+            .collect();
+        assert_eq!(ec2, ["ec2:i-0abc1234567890def"]);
+        assert!(!bm.tags.iter().any(|t| t == WINDOWS_TAG));
+        assert!(bm.tags.contains(&"Env=prod".to_string()));
+        let other = ec2_row("i-0fff1234567890def", "198.51.100.1");
+        assert!(saved_match(&other, &saved_bookmarks(&[bm])).is_none());
+    }
+
+    /// Review fix 2: Update address refuses when the bookmark changed after the row was read.
+    #[test]
+    fn update_address_refuses_a_bookmark_edited_since_the_row_was_read() {
+        let bm = bookmark_for_host(&ec2_row("i-0abc1234567890def", "203.0.113.5")).expect("bm");
+        let now = ec2_row("i-0abc1234567890def", "198.51.100.9");
+        let up = address_update(&now, &saved_bookmarks(std::slice::from_ref(&bm))).expect("offer");
+        assert_eq!(up.was, "203.0.113.5");
+        let ok = check_address_update(&bm, &up).expect("unchanged");
+        assert!(matches!(ok.session, Session::Ssh(ref s) if s.host == "198.51.100.9"));
+        // The user pointed it somewhere else meanwhile.
+        let mut edited = bm.clone();
+        if let Session::Ssh(s) = &mut edited.session {
+            s.host = "bastion.example".into();
+        }
+        assert!(check_address_update(&edited, &up).is_err());
+        // The instance tag was removed.
+        let mut untagged = bm.clone();
+        untagged.tags.retain(|t| !t.starts_with("ec2:"));
+        assert!(check_address_update(&untagged, &up).is_err());
+        // The tag now names another instance.
+        let mut swapped = bm.clone();
+        swapped.tags = vec!["ec2:i-0fff1234567890def".into()];
+        assert!(check_address_update(&swapped, &up).is_err());
+    }
+
+    /// Review fix 3: a bookmark saved from a Windows SSM row opens as PowerShell.
+    #[test]
+    fn a_bookmark_from_a_windows_ssm_row_opens_as_powershell() {
+        let mut row = sample_hosts()[2].clone();
+        row.platform = HostPlatform::Windows;
+        row.tags = vec!["platform:windows".into(), "ssm".into()];
+        let bm = bookmark_for_host(&row).expect("bm");
+        assert_eq!(bm.tags.iter().filter(|t| *t == WINDOWS_TAG).count(), 1);
+        assert_eq!(
+            bookmark_shell_kind(&bm),
+            Some(nekoterm_core::shell::ShellKind::PowerShell)
+        );
+        let unix = bookmark_for_host(&sample_hosts()[2]).expect("bm");
+        assert_eq!(bookmark_shell_kind(&unix), None);
+        // The tag alone changes nothing for a bookmark that is not an SSM command.
+        let mut other = bm.clone();
+        other.session = Session::Local(LocalSession {
+            shell: Some("bash".into()),
+            ..Default::default()
+        });
+        assert_eq!(bookmark_shell_kind(&other), None);
+    }
+
+    /// Review fix 6: the WSL program is recognised by file name, in any case and path.
+    #[test]
+    fn a_wsl_bookmark_with_a_full_path_or_other_case_still_matches() {
+        let row = DiscoveredHost {
+            source: HostSource::LocalVm,
+            id: "wsl:Ubuntu".into(),
+            name: "Ubuntu".into(),
+            address: "wsl".into(),
+            detail: String::new(),
+            tags: vec![],
+            online: true,
+            platform: HostPlatform::Unix,
+            connect: HostConnect::LocalPty {
+                program: "wsl.exe".into(),
+                args: nekoterm_core::shell::wsl_args("Ubuntu"),
+            },
+        };
+        for program in [r"C:\Windows\System32\WSL.EXE", "WSL.exe"] {
+            let bm = Bookmark::new(
+                "Ubuntu",
+                Session::Local(LocalSession {
+                    shell: Some(program.into()),
+                    args: vec!["-d".into(), "Ubuntu".into()],
+                    ..Default::default()
+                }),
+            );
+            assert!(
+                saved_match(&row, &saved_bookmarks(&[bm])).is_some(),
+                "{program}"
+            );
+        }
     }
 
     #[test]
@@ -1329,6 +1768,7 @@ mod ui_tests {
             detail: "linux".into(),
             tags: vec![],
             online: true,
+            platform: HostPlatform::Unix,
             connect: HostConnect::Ssh {
                 host: "100.64.0.5".into(),
                 port: 22,
@@ -1398,6 +1838,7 @@ mod ui_tests {
             detail: "linux".into(),
             tags: vec![],
             online: true,
+            platform: HostPlatform::Unix,
             connect: HostConnect::Ssh {
                 host: "100.64.0.5".into(),
                 port: 22,
@@ -1489,6 +1930,7 @@ mod ui_tests {
             detail: String::new(),
             tags: vec![],
             online: true,
+            platform: HostPlatform::Unix,
             connect: HostConnect::LocalPty {
                 program: "sh".into(),
                 args: vec!["-c".into(), "id".into()],
@@ -1502,9 +1944,10 @@ mod ui_tests {
             detail: "WSL 2".into(),
             tags: vec![],
             online: true,
+            platform: HostPlatform::Unix,
             connect: HostConnect::LocalPty {
                 program: "wsl.exe".into(),
-                args: vec!["-d".into(), "Ubuntu".into()],
+                args: nekoterm_core::shell::wsl_args("Ubuntu"),
             },
         };
         dialog.update(cx, |d, cx| {
@@ -1546,6 +1989,7 @@ mod ui_tests {
                             detail: "linux".into(),
                             tags: vec!["tag:dev".into()],
                             online: i % 2 == 0,
+                            platform: HostPlatform::Unix,
                             connect: HostConnect::Ssh {
                                 host: format!("100.64.0.{i}"),
                                 port: 22,
