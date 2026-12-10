@@ -32,3 +32,9 @@ past the nesting limit: text nested deeper than `MAX_SUBSHELL_DEPTH` is refused 
 names a guarded command (rule `nested_too_deep`). The splitters, the `$( )` scanner and the
 tokenizer each have their own small quote state machine; they handle the same quote forms but
 are not one shared scanner.
+
+Round 3: `\c` in `$'..'` no longer swallows the closing quote; `$(` scanning inside double quotes
+is capped at 32 levels (unterminated past that, so the rest is inspected as the payload); named
+descriptor redirections (`{fd}>f`) are skipped as leading redirections; wrapper options that take a
+separate value (short and long) are skipped per wrapper by `skip_options`. Still not changed:
+quoted text in SQL scans, e.g. `git commit -m "drop table x"` hits `sql_drop`.
