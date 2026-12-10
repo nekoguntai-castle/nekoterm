@@ -18,7 +18,7 @@ set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${1:-$ROOT/target/e2e-ssh}
 mkdir -p "$OUT"; rm -f "$OUT"/*.png "$OUT"/*.xwd "$OUT/known_hosts"
-E2E_KEEP_SHELL=1
+E2E_KEEP_SHELL=1 E2E_ENSURE_ONCE=1
 . "$ROOT/scripts/lib-e2e.sh"
 # e2e-ssh.sh also tests keyboard-interactive (PORT_KBD) and multi-prompt (PORT_KBD_MULTI / MP_CONTAINER),
 # so it needs the full SSH fixture even when CI sets NEKOTERM_FIXTURE_MODERN_ONLY=1.

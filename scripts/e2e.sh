@@ -13,7 +13,7 @@ set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${1:-$ROOT/target/e2e}
 mkdir -p "$OUT"; rm -f "$OUT"/*.png "$OUT"/*.xwd
-E2E_KEEP_SHELL=1
+E2E_KEEP_SHELL=1 E2E_ENSURE_ONCE=1
 . "$ROOT/scripts/lib-e2e.sh"
 # A throwaway data directory: the app opens its store at startup and must never touch the real user data.
 rm -rf "$OUT/data"; export NEKOTERM_DATA_DIR=${NEKOTERM_DATA_DIR_OVERRIDE:-$OUT/data}
