@@ -74,14 +74,17 @@ dbq() { python3 -c 'import sqlite3,sys; r=sqlite3.connect(sys.argv[1]).execute(s
 # sleep after the chord counts from the key press, not from the dialog (a busy app opens it late), so the
 # script waits for the app's own "modals" line and sleeps the grace from there.
 modal_lines() { local n; n=$(grep -acF "E2E_EVENT modals" "$OUT/app.log" 2>/dev/null); echo "${n:-0}"; }
-wait_question() { # wait_question PREV: a dialog opened or closed since PREV lines, then past the Tab grace
-  for _ in $(seq 300); do [ "$(modal_lines)" -gt "$1" ] && break; sleep 0.05; done
+# The number of open dialogs in the app's last "modals" line (0 when there is none yet). The waits below
+# check this state, not just "a line came", so a late line from an earlier step cannot end them early.
+modal_open() { local n; n=$(grep -aF "E2E_EVENT modals n=" "$OUT/app.log" 2>/dev/null | tail -1 | sed -n 's/.*modals n=\([0-9]*\).*/\1/p'); echo "${n:-0}"; }
+wait_question() { # wait_question PREV: a dialog opened since PREV lines and is still open, then past the Tab grace
+  for _ in $(seq 300); do [ "$(modal_lines)" -gt "$1" ] && [ "$(modal_open)" -ge 1 ] && break; sleep 0.05; done
   sleep 1.7
 }
 wait_marker() { for _ in $(seq 300); do [ -e "$1" ] && return 0; sleep 0.05; done; return 1; }
 answer_question() { # Tab to the confirm button, Enter, then wait for the dialog to go
   local m; m=$(modal_lines); key Tab 0.4; key Return 0.2
-  for _ in $(seq 200); do [ "$(modal_lines)" -gt "$m" ] && break; sleep 0.05; done
+  for _ in $(seq 200); do [ "$(modal_lines)" -gt "$m" ] && [ "$(modal_open)" = 0 ] && break; sleep 0.05; done
   sleep 0.5
 }
 
@@ -253,7 +256,7 @@ d["session"]["startup_input"] = "echo changed-behind-the-tab"
 c.execute("UPDATE bookmarks SET data = ? WHERE id = 'bm-jt'", (json.dumps(d),))
 c.commit()
 PY
-key Return 1.5
+M=$(modal_lines); key Return 0.1; wait_question "$M"
 shot 17-reconnect-asks-bookmark-changed
 check "the changed bookmark was not started before the question was answered" '[ ! -e "$HMARK" ]'
 key Escape 1.0
