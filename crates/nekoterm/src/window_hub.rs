@@ -9,7 +9,6 @@ use crate::actions::Keymap;
 use crate::app::{
     self, KeymapGlobal, ProfilesGlobal, Services, SettingsGlobal, TemporaryProfile, ThemesGlobal,
 };
-use crate::files::board;
 use crate::main_bounds::{FittedRestore, MainBoundsState, MainWindowBounds};
 use crate::root::{Initial, OpenFailure, Opened, Root, open_temporary, take_prefetched_store};
 use crate::ui::broadcast::{self, Broadcast, Ended, Stopped};
@@ -2245,21 +2244,18 @@ pub fn request_app_quit(install: bool, anchor_window: WindowId, cx: &mut App) {
     }
     let mut live_count = 0usize;
     let mut tmux_count = 0usize;
-    let mut decisions = Vec::new();
+    let mut unfinished = crate::root::UnfinishedTransfers::default();
     for (_, handle, _) in &windows {
         let _ = handle.update(cx, |view, _, cx| {
             if let Ok(root) = view.downcast::<Root>() {
                 let r = root.read(cx);
                 live_count += r.live_session_count(cx);
                 tmux_count += r.tmux_detached_count();
-                decisions.extend(r.transfer_close_decisions(cx));
+                unfinished.add(r.unfinished_transfers(cx));
             }
         });
     }
-    let transfers = match board::CloseDecision::merge(decisions) {
-        board::CloseDecision::Close => None,
-        ask => Some(ask.describe(crate::files::SHUTDOWN_BOUND.as_secs())),
-    };
+    let transfers = unfinished.note();
     let confirm_on_close = cx
         .try_global::<AppRuntime>()
         .is_none_or(|rt| rt.settings.confirm_on_close);

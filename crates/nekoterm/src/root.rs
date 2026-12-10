@@ -7232,9 +7232,7 @@ impl Root {
         }
         let live = self.live_session_count(cx);
         let tmux = self.tmux_detached_count();
-        let mut all: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
-        all.extend(self.docks.iter().map(|d| d.id));
-        let transfers = self.transfers_note(&all, cx);
+        let transfers = self.unfinished_transfers(cx).note();
         if (self.settings.confirm_on_close && live + tmux > 0) || transfers.is_some() {
             let this = cx.entity();
             let mut message = tab_menu::window_close_message(live, tmux);
@@ -7937,12 +7935,48 @@ impl Root {
         if orphaned_queued > 0 {
             all.push(board::CloseDecision::Close.with_extra_queued(orphaned_queued));
         }
-        let sftp_note = match board::CloseDecision::merge(all) {
+        UnfinishedTransfers {
+            sftp: all,
+            inband: count_active_inband_transfers(&self.ws, panes, cx),
+        }
+        .note()
+    }
+
+    /// Every unfinished transfer of this window, of all kinds: file browser transfers, queued
+    /// drop uploads and in-band sessions. The one source of the tab-less questions (close this
+    /// window, quit); a quit adds it up over all windows.
+    pub(crate) fn unfinished_transfers(&self, cx: &gpui::App) -> UnfinishedTransfers {
+        let ids: Vec<PaneId> = self.ws.panes().map(|(id, _)| id).collect();
+        UnfinishedTransfers {
+            sftp: self.transfer_close_decisions(cx),
+            inband: count_active_inband_transfers(&self.ws, &ids, cx),
+        }
+    }
+}
+
+/// What closing a window, or quitting, would cut short, by kind. Any of it forces the question
+/// whatever "confirm on close" says.
+#[derive(Debug, Default)]
+pub(crate) struct UnfinishedTransfers {
+    /// File browser transfers and queued drop uploads.
+    pub(crate) sftp: Vec<board::CloseDecision>,
+    /// Terminals with an active in-band (escape-sequence) transfer.
+    pub(crate) inband: usize,
+}
+
+impl UnfinishedTransfers {
+    pub(crate) fn add(&mut self, other: UnfinishedTransfers) {
+        self.sftp.extend(other.sftp);
+        self.inband += other.inband;
+    }
+
+    /// The sentences for the confirmation, or None when nothing is unfinished.
+    pub(crate) fn note(&self) -> Option<String> {
+        let sftp_note = match board::CloseDecision::merge(self.sftp.iter().cloned()) {
             board::CloseDecision::Close => None,
             ask => Some(ask.describe(crate::files::SHUTDOWN_BOUND.as_secs())),
         };
-        let inband_count = count_active_inband_transfers(&self.ws, panes, cx);
-        let inband_note = crate::inband_ui::InbandPaneState::close_warning_for_count(inband_count);
+        let inband_note = crate::inband_ui::InbandPaneState::close_warning_for_count(self.inband);
         match (sftp_note, inband_note) {
             (Some(s), Some(i)) => Some(format!("{s} {i}")),
             (Some(s), None) => Some(s),
@@ -18388,6 +18422,54 @@ fn paste_targets_for(src: PaneId, broadcast: bool, receivers: Vec<PaneId>) -> Ve
 }
 
 #[cfg(test)]
+mod unfinished_transfers_tests {
+    use super::*;
+
+    fn asks(queued: usize) -> board::CloseDecision {
+        board::CloseDecision::Close.with_extra_queued(queued)
+    }
+
+    /// Audit 3 N2: in-band sessions are one more kind of unfinished transfer, so quitting (which
+    /// adds the windows up) names them and asks even when nothing else is unfinished.
+    #[test]
+    fn an_inband_transfer_alone_is_named_and_two_windows_add_up() {
+        assert_eq!(UnfinishedTransfers::default().note(), None);
+
+        let mut quit = UnfinishedTransfers::default();
+        quit.add(UnfinishedTransfers {
+            sftp: vec![board::CloseDecision::Close],
+            inband: 1,
+        });
+        quit.add(UnfinishedTransfers {
+            sftp: Vec::new(),
+            inband: 1,
+        });
+        let note = quit.note().expect("in-band transfers ask");
+        assert!(note.contains("2 in-band file transfers"), "{note}");
+    }
+
+    #[test]
+    fn sftp_and_inband_are_both_in_the_question() {
+        let both = UnfinishedTransfers {
+            sftp: vec![asks(2)],
+            inband: 1,
+        }
+        .note()
+        .expect("asks");
+        assert!(both.contains("2 waiting"), "{both}");
+        assert!(both.contains("An in-band file transfer"), "{both}");
+
+        let sftp_only = UnfinishedTransfers {
+            sftp: vec![asks(2)],
+            inband: 0,
+        }
+        .note()
+        .expect("asks");
+        assert!(!sftp_only.contains("in-band"), "{sftp_only}");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     /// Audit 2 L6: the pane mark and the tab attention mark come from `pane_needs_you`; a pane
     /// waiting for a security-key touch is marked even when the touch fits inside it (a rule of
@@ -25706,6 +25788,66 @@ mod inband_root_tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+
+    /// Audit 3 N2: quitting names an in-band transfer and asks for it even with "confirm on close"
+    /// off. The quit question reads `Root::unfinished_transfers`, summed over the windows.
+    #[gpui::test]
+    fn an_active_inband_transfer_forces_the_quit_question_with_confirm_off(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, vcx) = super::gpui_tests::open_test_root(cx);
+        let pid = PaneId::alloc();
+        let (tv, _byte, _tx) = vcx.update(|_w, app| make_pane(app));
+        let sub = vcx.update(|_w, app| app.observe(&tv, |_, _| {}));
+        vcx.update(|_w, app| {
+            root.update(app, |r, cx| {
+                r.settings.confirm_on_close = false;
+                r.ws.push_tab(
+                    1,
+                    "t".into(),
+                    pid,
+                    PaneState {
+                        view: Pane::Local(tv.clone()),
+                        title: "t".into(),
+                        osc: String::new(),
+                        opened_from: OpenedFrom::new(None),
+                        fingerprint: None,
+                        layers: Layers::default(),
+                        log: LogMeta::default(),
+                        private: false,
+                        quick_text: None,
+                        open_label: "t".into(),
+                        activity: Default::default(),
+                        history_target: None,
+                        broadcast_opt_out: false,
+                        origin: LocalOrigin::DefaultShell,
+                        _sub: Some(sub),
+                    },
+                );
+                assert!(r.unfinished_transfers(cx).note().is_none());
+            });
+            tv.update(app, |tv, cx| {
+                let ctl = tv.inband_control().expect("ctl");
+                let id = ctl
+                    .start(
+                        Protocol::Ymodem { g: false },
+                        Role::Receive(Box::new(nekoterm_core::inband::MemSink::new())),
+                    )
+                    .expect("start");
+                tv.inband.state.start_manual(
+                    id,
+                    Direction::Download,
+                    Protocol::Ymodem { g: false },
+                    None,
+                );
+                cx.notify();
+            });
+            let mut all = UnfinishedTransfers::default();
+            all.add(root.read(app).unfinished_transfers(app));
+            let note = all.note().expect("an in-band transfer forces the question");
+            assert!(note.contains("in-band"), "{note}");
+        });
     }
 
     #[test]
