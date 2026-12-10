@@ -796,8 +796,9 @@ pub fn remove_gen(dir: &Path, save_gen: u64) {
     if guard.get(dir).is_some_and(|&last| save_gen <= last) {
         return;
     }
-    guard.insert(dir.to_path_buf(), save_gen);
-    let _ = remove_locked(dir);
+    if remove_locked(dir).is_ok() {
+        guard.insert(dir.to_path_buf(), save_gen);
+    }
 }
 
 pub fn sync_file_gen(
@@ -809,11 +810,15 @@ pub fn sync_file_gen(
     if guard.get(dir).is_some_and(|&last| save_gen <= last) {
         return Ok(());
     }
-    guard.insert(dir.to_path_buf(), save_gen);
-    match snap {
+    let res = match snap {
         Some(s) if !s.tabs.is_empty() => write_locked(dir, s),
         _ => remove_locked(dir),
+    };
+    // Only a snapshot that reached the disk counts as written, so the same number can be tried again.
+    if res.is_ok() {
+        guard.insert(dir.to_path_buf(), save_gen);
     }
+    res
 }
 
 #[cfg(test)]
