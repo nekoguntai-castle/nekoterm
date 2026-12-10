@@ -516,13 +516,17 @@ pub enum ViewEvent {
     Activity {
         bell: bool,
     },
-    /// An alert trigger rule with `notify = true` matched newly arriving output (rate-limited).
-    TriggerAlert(String),
+    /// An alert trigger rule with `notify = true` matched newly arriving output (rate-limited):
+    /// the rule's name and how many alerts were held back since the last one shown.
+    TriggerAlert(String, usize),
     /// A sanitized terminal notification (`OSC 9`, `OSC 777`, `OSC 99`) allowed by `ui.notifications`.
     Notification {
         title: String,
         body: String,
     },
+    /// A program set the clipboard (`OSC 52`, `ui.osc52` = write). The text is not written yet: the
+    /// host does it only when the pane is the focused one (`osc52::write_allowed`) and says so.
+    ClipboardWrite(String),
     /// Scrollback offset (`scrollback_offset()`) changed since the previous check.
     ScrollChanged,
     /// An in-band transfer (ZMODEM/XMODEM/YMODEM/trzsz) started, progressed, or finished.
@@ -957,10 +961,23 @@ const MAX_TRIGGER_ALERTS_PER_WINDOW: usize = 4;
 struct TriggerRateLimiter {
     last_by_rule: std::collections::HashMap<String, Instant>,
     burst: std::collections::VecDeque<Instant>,
+    /// Alerts refused since the last one let through: that one says "+N more".
+    suppressed: usize,
 }
 
 impl TriggerRateLimiter {
-    fn allow(&mut self, rule_id: &str, now: Instant) -> bool {
+    /// `Some(n)` when the alert may show, `n` being the alerts refused since the last one that
+    /// did (shown as "+n more"); `None` when it is refused (and counted).
+    fn allow(&mut self, rule_id: &str, now: Instant) -> Option<usize> {
+        if self.permits(rule_id, now) {
+            Some(std::mem::take(&mut self.suppressed))
+        } else {
+            self.suppressed += 1;
+            None
+        }
+    }
+
+    fn permits(&mut self, rule_id: &str, now: Instant) -> bool {
         while let Some(&front) = self.burst.front() {
             if now.saturating_duration_since(front) >= TRIGGER_ALERT_COOLDOWN {
                 self.burst.pop_front();
@@ -1580,19 +1597,47 @@ impl TerminalView {
     /// Security invariant: NEVER reads the terminal grid when Observe mode is active, when
     /// `input_hidden()` is true (no-echo / password prompt), or when the alternate screen is active.
     pub fn current_input_line(&self) -> Option<String> {
+        self.current_input()
+            .map(|r| r.text)
+            .filter(|t| !t.trim().is_empty())
+    }
+
+    /// [`current_input_line`](Self::current_input_line) with how it was read and every text the
+    /// firewall must check (`crate::shell_state::InputRead`). Same security invariant.
+    pub fn current_input(&self) -> Option<crate::shell_state::InputRead> {
         if self.observe || self.input_hidden() || self.mode().contains(TermMode::ALT_SCREEN) {
             return None;
         }
         let t = self.lifecycle.terminal()?;
         let term = t.term.lock();
-        let line = t
+        let read = t
             .shared
             .shell
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .current_input_line(&term, 4096);
+            .current_input(&term, 4096);
         drop(term);
-        line
+        read
+    }
+
+    /// The firewall's verdict on the command being typed: the text that hit and the hit. Checks
+    /// every text of the read, so the join of continued rows never makes it look at less than the
+    /// cursor's own line.
+    pub fn firewall_hit(
+        &self,
+        custom_rules: &[String],
+    ) -> Option<(String, crate::prod_shield::FirewallHit)> {
+        crate::prod_shield::firewall_check(self.current_input().as_ref(), custom_rules)
+    }
+
+    /// Did the last read of the command being typed place it by a prompt mark (true), or did the
+    /// firewall have to guess where it starts from the screen (false: no marks, a nested shell
+    /// that sends none, a command still running)? Says what THIS read did, not whether marks
+    /// were ever seen. Drives the "limited" badge of a Production pane. When nothing can be read
+    /// (alternate screen, hidden input) it falls back to whether marks were ever seen.
+    pub fn input_marked(&self) -> bool {
+        self.current_input()
+            .map_or_else(|| self.shell_integration_seen(), |r| r.marked)
     }
 
     /// Send a submit keystroke that was held by Prod Shield and explicitly confirmed by the user.
@@ -1686,27 +1731,40 @@ impl TerminalView {
         }
     }
 
-    /// The output of the last command that ended, to the clipboard. `Some(truncated)` when
-    /// something was copied; `None` when there is no such output.
-    pub fn copy_last_output(&mut self, cx: &mut Context<Self>) -> Option<bool> {
-        let (text, cut) = self.last_command_output()?;
+    /// The output of the last command that ended, to the clipboard. `Ok(truncated)` when
+    /// something was copied; `Err` says why there was nothing.
+    pub fn copy_last_output(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, crate::shell_state::LastOutputMiss> {
+        let (text, cut) = self.last_command_output_checked()?;
         cx.write_to_clipboard(ClipboardItem::new_string(text));
-        Some(cut)
+        Ok(cut)
     }
 
-    /// Read the last finished command's output (if shell integration captured it) without touching
-    /// the clipboard.
-    pub fn last_command_output(&self) -> Option<(String, bool)> {
-        let t = self.lifecycle.terminal()?;
+    /// [`last_command_output`](Self::last_command_output) with the reason when there is none.
+    pub fn last_command_output_checked(
+        &self,
+    ) -> Result<(String, bool), crate::shell_state::LastOutputMiss> {
+        let t = self
+            .lifecycle
+            .terminal()
+            .ok_or(crate::shell_state::LastOutputMiss::NoTerminal)?;
         let term = t.term.lock();
         let found = t
             .shared
             .shell
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .last_output(&term);
+            .last_output_checked(&term);
         drop(term);
-        found.filter(|(s, _)| !s.is_empty())
+        found
+    }
+
+    /// Read the last finished command's output (if shell integration captured it) without touching
+    /// the clipboard.
+    pub fn last_command_output(&self) -> Option<(String, bool)> {
+        self.last_command_output_checked().ok()
     }
 
     /// Read the visible screen rows (bounded to `max_bytes`) for opt-in AI context sharing.
@@ -2544,8 +2602,8 @@ impl TerminalView {
         if !fresh_alerts.is_empty() {
             let now = Instant::now();
             for alert in fresh_alerts {
-                if self.trigger_alerts.allow(&alert.rule_id, now) {
-                    cx.emit(ViewEvent::TriggerAlert(alert.rule_name));
+                if let Some(more) = self.trigger_alerts.allow(&alert.rule_id, now) {
+                    cx.emit(ViewEvent::TriggerAlert(alert.rule_name, more));
                 }
             }
         }
@@ -2600,7 +2658,7 @@ impl TerminalView {
         if let Some(text) = fresh_clipboard
             && self.settings.osc52 == crate::osc52::Osc52Mode::Write
         {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            cx.emit(ViewEvent::ClipboardWrite(text));
         }
         // Drain pending rate-limited terminal notifications and emit when enabled.
         if self.settings.notifications != crate::notifications::NotifyMode::Off {
@@ -3083,9 +3141,7 @@ impl TerminalView {
         {
             if !self.input_hidden()
                 && !self.mode().contains(TermMode::ALT_SCREEN)
-                && let Some(line) = self.current_input_line()
-                && let Some(hit) =
-                    crate::prod_shield::inspect_command(&line, &self.prod_custom_rules)
+                && let Some((line, hit)) = self.firewall_hit(&self.prod_custom_rules)
             {
                 cx.stop_propagation();
                 cx.emit(ViewEvent::FirewallBlocked {
@@ -5843,19 +5899,64 @@ mod tests {
         let mut limiter = TriggerRateLimiter::default();
         let t0 = Instant::now();
         // Distinct rule_ids are allowed up to 4 per 2s window, even if they share a display name.
-        assert!(limiter.allow("id-1", t0));
-        assert!(!limiter.allow("id-1", t0 + std::time::Duration::from_millis(500)));
-        assert!(limiter.allow("id-2", t0 + std::time::Duration::from_millis(10)));
-        assert!(limiter.allow("id-3", t0 + std::time::Duration::from_millis(20)));
-        assert!(limiter.allow("id-4", t0 + std::time::Duration::from_millis(30)));
+        assert!(limiter.allow("id-1", t0).is_some());
+        assert!(
+            limiter
+                .allow("id-1", t0 + std::time::Duration::from_millis(500))
+                .is_none()
+        );
+        assert!(
+            limiter
+                .allow("id-2", t0 + std::time::Duration::from_millis(10))
+                .is_some()
+        );
+        assert!(
+            limiter
+                .allow("id-3", t0 + std::time::Duration::from_millis(20))
+                .is_some()
+        );
+        assert!(
+            limiter
+                .allow("id-4", t0 + std::time::Duration::from_millis(30))
+                .is_some()
+        );
         // 5th distinct rule within 2s is capped by the cross-rule burst limit.
-        assert!(!limiter.allow("id-5", t0 + std::time::Duration::from_millis(40)));
+        assert!(
+            limiter
+                .allow("id-5", t0 + std::time::Duration::from_millis(40))
+                .is_none()
+        );
         // After the 2s window passes, alerts are allowed again as older entries expire.
-        assert!(limiter.allow("id-5", t0 + TRIGGER_ALERT_COOLDOWN));
-        assert!(limiter.allow(
-            "id-1",
-            t0 + TRIGGER_ALERT_COOLDOWN + std::time::Duration::from_millis(10)
-        ));
+        assert!(limiter.allow("id-5", t0 + TRIGGER_ALERT_COOLDOWN).is_some());
+        assert!(
+            limiter
+                .allow(
+                    "id-1",
+                    t0 + TRIGGER_ALERT_COOLDOWN + std::time::Duration::from_millis(10)
+                )
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn trigger_rate_limiter_counts_what_it_refused_for_the_next_alert() {
+        let mut limiter = TriggerRateLimiter::default();
+        let t0 = Instant::now();
+        assert_eq!(limiter.allow("a", t0), Some(0));
+        assert_eq!(
+            limiter.allow("a", t0 + std::time::Duration::from_millis(10)),
+            None
+        );
+        assert_eq!(
+            limiter.allow("a", t0 + std::time::Duration::from_millis(20)),
+            None
+        );
+        assert_eq!(limiter.allow("a", t0 + TRIGGER_ALERT_COOLDOWN), Some(2));
+        assert_eq!(
+            limiter.allow("a", t0 + TRIGGER_ALERT_COOLDOWN * 2),
+            Some(0),
+            "the count starts again after it was shown"
+        );
     }
 
     #[test]

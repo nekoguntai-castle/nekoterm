@@ -174,7 +174,8 @@ entry). Lines with an unknown `@marker` are skipped with a warning. Writes hold 
 through an exclusive 0600 temporary file in the same directory (fsync + rename) and appends are serialised the same way. Each
 jump host can have its own known_hosts file, policy and `HostKeyAlias` (`Endpoint` fields, filled from its own ssh_config
 block for `ProxyJump` aliases); every hop is verified *before* any credential is offered to it. `StrictHostKeyChecking` policies `yes`, `ask`, `accept-new`, `no` behave as in OpenSSH, except that a changed
-key is never accepted silently. Key types already known for the host are offered first, so a server cannot silently switch type.
+key is never accepted silently, and that `accept-new` asks (showing the recorded key types) when the host already has a key of another
+type recorded under its own name: OpenSSH adds that key without a question. A wildcard line does not count. `no` adds it silently, as OpenSSH does. Key types already known for the host are offered first, so a server cannot silently switch type.
 
 **Session-only trust (private connections).** `ConnectOptions::session_trust` (`Some(Arc<SessionHostKeys>)`, not serialised) keeps the
 checks and the questions exactly as above but changes what an accepted key does: a new or changed key that the prompter accepts is

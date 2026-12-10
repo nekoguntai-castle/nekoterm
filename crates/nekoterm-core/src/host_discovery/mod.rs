@@ -29,7 +29,8 @@ pub const MAX_STDOUT_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum stderr bytes retained in memory for diagnostics (4 KiB).
 pub const MAX_STDERR_BYTES: usize = 4 * 1024;
 /// Maximum discovered hosts kept per source to bound UI and memory usage.
-pub const MAX_ITEMS: usize = 512;
+pub const MAX_ITEMS: usize = crate::containers::MAX_ITEMS;
+pub use crate::containers::{PROBE_ITEMS, cap_list, cut_notice};
 /// Maximum tags kept per discovered host.
 pub const MAX_TAGS_PER_HOST: usize = 16;
 
@@ -66,6 +67,9 @@ impl HostSource {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceStatus {
     Ok,
+    /// Some providers of the source answered and at least one failed: the listing is what the
+    /// others returned, and the text names the failures.
+    Partial(String),
     Disabled,
     Unavailable(String),
     Error(String),
@@ -141,6 +145,8 @@ impl Default for DiscoveryConfig {
 pub struct DiscoverySnapshot {
     pub statuses: Vec<(HostSource, SourceStatus)>,
     pub hosts: Vec<DiscoveredHost>,
+    /// Sources whose listing was cut at [`MAX_ITEMS`] (more exist than `hosts` holds).
+    pub cut: Vec<HostSource>,
     /// The AWS context this snapshot's EC2 / SSM listings ran in (`None` when neither AWS
     /// source was enabled or the context could not be resolved). SSM hosts carry it in their
     /// `start-session` arguments.
@@ -636,6 +642,7 @@ pub fn discover_all(config: &DiscoveryConfig) -> DiscoverySnapshot {
 
         let mut statuses = Vec::with_capacity(4);
         let mut hosts = Vec::new();
+        let mut cut = Vec::new();
 
         let mut collect = |source: HostSource,
                            job: Option<
@@ -645,7 +652,9 @@ pub fn discover_all(config: &DiscoveryConfig) -> DiscoverySnapshot {
                 None => statuses.push((source, SourceStatus::Disabled)),
                 Some(handle) => match handle.join() {
                     Ok((st, mut list)) => {
-                        list.truncate(MAX_ITEMS);
+                        if cap_list(&mut list) {
+                            cut.push(source);
+                        }
                         statuses.push((source, st));
                         hosts.extend(list);
                     }
@@ -665,6 +674,7 @@ pub fn discover_all(config: &DiscoveryConfig) -> DiscoverySnapshot {
         DiscoverySnapshot {
             statuses,
             hosts,
+            cut,
             aws: aws_ctx.clone().and_then(Result::ok),
         }
     })
@@ -673,6 +683,22 @@ pub fn discover_all(config: &DiscoveryConfig) -> DiscoverySnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cut_list_is_reported_and_an_exact_fit_is_not() {
+        let mut fits: Vec<usize> = (0..MAX_ITEMS).collect();
+        assert!(!cap_list(&mut fits));
+        assert_eq!(fits.len(), MAX_ITEMS);
+        assert_eq!(cut_notice(false), None);
+        let mut over: Vec<usize> = (0..PROBE_ITEMS + 40).collect();
+        assert!(cap_list(&mut over));
+        assert_eq!(over.len(), MAX_ITEMS);
+        assert!(
+            cut_notice(true)
+                .expect("a notice")
+                .contains("First 512 shown")
+        );
+    }
 
     #[test]
     fn discovery_probes_do_not_inherit_the_ai_api_key() {

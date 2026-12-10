@@ -76,7 +76,7 @@ impl Root {
         )
         .is_some()
         {
-            return CaptureSource::Notice;
+            return CaptureSource::Tmux;
         }
         let saved_label = self.saved_label(id, ps);
         match &ps.view {
@@ -89,7 +89,8 @@ impl Root {
                 },
                 Some(OriginRecord::Local { cwd }) => CaptureSource::Local { cwd },
                 // A container, discovered host or listed shell has no template to open it again.
-                Some(OriginRecord::Target { .. }) | None => CaptureSource::Notice,
+                Some(OriginRecord::Target { .. }) => CaptureSource::Target,
+                None => CaptureSource::NoAddress,
             },
             Pane::Ssh(_) | Pane::Stream(_) | Pane::RemoteDesktop(_) => {
                 if let Some(id) = ps.live_bookmark_id(cx) {
@@ -119,10 +120,10 @@ impl Root {
                             },
                         }
                     } else {
-                        CaptureSource::Notice
+                        CaptureSource::NoAddress
                     }
                 } else {
-                    CaptureSource::Notice
+                    CaptureSource::NoAddress
                 }
             }
         }
@@ -771,13 +772,18 @@ impl Root {
         if mode == StartupRestoreMode::Off {
             return;
         }
-        let snap = if mode == StartupRestoreMode::LastSession {
+        let (snap, left_out) = if mode == StartupRestoreMode::LastSession {
             nekoterm_store::default_data_dir()
                 .ok()
-                .and_then(|dir| session_restore::read(&dir))
+                .map(|dir| session_restore::read_counted(&dir))
+                .unwrap_or_default()
         } else {
-            None
+            Default::default()
         };
+        // Said even when nothing could be restored (every tab unreadable).
+        if let Some(msg) = left_out.message() {
+            self.toast(ToastLevel::Info, msg, cx);
+        }
         let layout_id = startup_layout_id(&self.settings);
         let chosen_layout = layout_id
             .as_deref()
@@ -957,8 +963,10 @@ impl Root {
                 return;
             };
             cx.background_spawn(async move {
-                if let Ok(dir) = nekoterm_store::default_data_dir() {
-                    let _ = session_restore::sync_file_gen(&dir, Some(&snap), snap_gen);
+                if let Ok(dir) = nekoterm_store::default_data_dir()
+                    && let Err(e) = session_restore::sync_file_gen(&dir, Some(&snap), snap_gen)
+                {
+                    eprintln!("nekoterm: could not save session-restore snapshot: {e}");
                 }
             })
             .await;

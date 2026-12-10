@@ -133,6 +133,16 @@ pub(crate) fn read_regular_bounded(
 
 #[cfg(unix)]
 fn create_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    create_private_with(path, bytes, |f| f.sync_all())
+}
+
+/// `create_private` with the last step (the flush to disk) given, so a test can make it fail.
+#[cfg(unix)]
+fn create_private_with(
+    path: &Path,
+    bytes: &[u8],
+    finish: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let mut f = OpenOptions::new()
@@ -140,8 +150,12 @@ fn create_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .create_new(true)
         .mode(0o600)
         .open(path)?;
-    f.write_all(bytes)?;
-    f.sync_all()
+    let res = f.write_all(bytes).and_then(|()| finish(&f));
+    drop(f);
+    if res.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    res
 }
 
 #[cfg(not(unix))]
@@ -250,4 +264,33 @@ pub(crate) fn path_matches_for_os(a: &Path, b: &Path, case_insensitive: bool) ->
 
 pub(crate) fn path_matches(a: &Path, b: &Path) -> bool {
     path_matches_for_os(a, b, cfg!(windows))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_private_removes_its_file_when_the_flush_fails() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("part.tmp");
+        let r = create_private_with(&p, b"data", |_| {
+            Err(std::io::Error::other("injected fsync failure"))
+        });
+        assert!(r.is_err());
+        assert!(!p.exists(), "a partial temporary file was left behind");
+    }
+
+    #[test]
+    fn create_private_keeps_the_file_and_mode_on_success() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("ok.tmp");
+        create_private(&p, b"data").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"data");
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
 }

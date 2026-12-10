@@ -1334,3 +1334,37 @@ fn a_batch_of_small_files_does_not_wait_for_a_retry_between_files() {
         "the batch waited {waited:?} on timers"
     );
 }
+
+#[test]
+fn a_file_that_ends_before_its_announced_size_is_not_reported_done() {
+    let t0 = Instant::now();
+    let sink = MemSink::new();
+    let mut r = Receiver::new(
+        PipeProps::CLEAN,
+        Limits::default(),
+        Box::new(sink.clone()),
+        t0,
+    );
+    let _ = feed_receiver(&mut r, &zfile(b"short.bin", 100), t0);
+    let tab = esc_table(Esc::default());
+    let mut stream = Vec::new();
+    write_bin_header(&mut stream, ZDATA, [0; 4], true, &tab);
+    write_subpacket(&mut stream, &[7u8; 10], ZCRCE, true, &tab);
+    write_hex_header(&mut stream, ZEOF, 10u32.to_le_bytes());
+    let (_, ev) = feed_receiver(&mut r, &stream, t0);
+    let results: Vec<&FileResult> = ev
+        .iter()
+        .filter_map(|e| match e {
+            TransferEvent::FileDone { result, .. } => Some(result),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 1, "{ev:?}");
+    match results[0] {
+        FileResult::Failed(FailReason::Protocol(m)) => {
+            assert!(m.contains("10") && m.contains("100"), "{m}");
+        }
+        other => panic!("a 10 byte file announced as 100 bytes must fail, got {other:?}"),
+    }
+    assert!(sink.taken().iter().all(|f| !f.complete));
+}

@@ -1205,7 +1205,7 @@ impl SettingsDialog {
         });
         let aws_profile_val = crate::host_discovery_ui::aws_profile(&s);
         let discovery_aws_profile_err =
-            crate::host_discovery_ui::aws_option_problem(&aws_profile_val, "AWS profile");
+            crate::host_discovery_ui::aws_stored_problem(&aws_profile_val, "AWS profile");
         let discovery_aws_profile = cx.new(|cx| {
             TextField::new("settings-discovery-aws-profile", cx)
                 .placeholder("default")
@@ -1213,7 +1213,7 @@ impl SettingsDialog {
         });
         let aws_region_val = crate::host_discovery_ui::aws_region(&s);
         let discovery_aws_region_err =
-            crate::host_discovery_ui::aws_option_problem(&aws_region_val, "AWS region");
+            crate::host_discovery_ui::aws_stored_problem(&aws_region_val, "AWS region");
         let discovery_aws_region = cx.new(|cx| {
             TextField::new("settings-discovery-aws-region", cx)
                 .placeholder("e.g. us-west-2")
@@ -1462,8 +1462,11 @@ impl SettingsDialog {
             |this, f, ev: &FieldEvent, cx| match ev {
                 FieldEvent::Changed => {
                     let t = f.read(cx).text().trim().to_string();
-                    this.discovery_aws_profile_err =
-                        crate::host_discovery_ui::aws_option_problem(&t, "AWS profile");
+                    this.discovery_aws_profile_err = crate::host_discovery_ui::aws_option_problem(
+                        &t,
+                        "AWS profile",
+                        Some(&crate::host_discovery_ui::aws_profile(&this.s)),
+                    );
                     if this.discovery_aws_profile_err.is_none() {
                         this.queue(
                             crate::host_discovery_ui::KEY_AWS_PROFILE,
@@ -1488,8 +1491,11 @@ impl SettingsDialog {
             |this, f, ev: &FieldEvent, cx| match ev {
                 FieldEvent::Changed => {
                     let t = f.read(cx).text().trim().to_string();
-                    this.discovery_aws_region_err =
-                        crate::host_discovery_ui::aws_option_problem(&t, "AWS region");
+                    this.discovery_aws_region_err = crate::host_discovery_ui::aws_option_problem(
+                        &t,
+                        "AWS region",
+                        Some(&crate::host_discovery_ui::aws_region(&this.s)),
+                    );
                     if this.discovery_aws_region_err.is_none() {
                         this.queue(
                             crate::host_discovery_ui::KEY_AWS_REGION,

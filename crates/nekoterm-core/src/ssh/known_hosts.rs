@@ -193,12 +193,29 @@ fn detect_eol(text: &str) -> &'static str {
     }
 }
 
-fn read_or_empty(path: &Path) -> std::io::Result<String> {
-    match std::fs::read_to_string(path) {
-        Ok(t) => Ok(t),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+/// The file's raw bytes (empty when missing). A comment in another encoding (a Latin-1 byte
+/// from a Windows editor) must not make the file unreadable, so callers decode with
+/// [`String::from_utf8_lossy`] for matching and write back the original bytes of lines they keep.
+fn read_or_empty(path: &Path) -> std::io::Result<Vec<u8>> {
+    match std::fs::read(path) {
+        Ok(t) => ensure_text(&t).map(|()| t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e),
     }
+}
+
+/// Refuse a file that is not 8-bit text. Windows PowerShell 5.1 writes UTF-16 (`>`,
+/// `Out-File`): read as UTF-8 it would look empty, every host would be new, `@revoked` lines
+/// would not count and an appended UTF-8 line would corrupt the file. Say what to do instead.
+fn ensure_text(bytes: &[u8]) -> std::io::Result<()> {
+    if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) || bytes.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "known_hosts is UTF-16 or not a text file (it has a byte order mark or NUL bytes); \
+             convert it to UTF-8",
+        ));
+    }
+    Ok(())
 }
 
 /// Look `key` up for `host:port`. A missing file means unknown.
@@ -218,7 +235,8 @@ pub fn check_full(
     port: u16,
     key: &PublicKey,
 ) -> std::io::Result<CheckResult> {
-    let text = read_or_empty(path)?;
+    let bytes = read_or_empty(path)?;
+    let text = String::from_utf8_lossy(&bytes);
     let names = lookup_names(host, port);
     let mut warnings = Vec::new();
     let lines = parse_lines(&text, &mut warnings);
@@ -261,9 +279,13 @@ pub fn check_full(
 
 /// Host key algorithms recorded for this host (used to prefer them in kex).
 pub fn known_algorithms(path: &Path, host: &str, port: u16) -> Vec<russh::keys::Algorithm> {
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(bytes) = std::fs::read(path) else {
         return Vec::new();
     };
+    if ensure_text(&bytes).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&bytes);
     let names = lookup_names(host, port);
     parse_lines(&text, &mut Vec::new())
         .iter()
@@ -410,10 +432,6 @@ fn rename_retrying(from: &Path, to: &Path) -> std::io::Result<()> {
 /// directory, fsync, rename. An existing file keeps its permission bits on Unix. On Windows the
 /// temp file gets the protected DACL (see `platform`) before any content is written, so a
 /// rewrite replaces an existing file with one carrying that DACL (`copy_permissions` is a no-op there).
-fn write_atomic(target: &Path, content: &str) -> std::io::Result<()> {
-    write_atomic_bytes(target, content.as_bytes())
-}
-
 fn write_atomic_bytes(target: &Path, content: &[u8]) -> std::io::Result<()> {
     let dir = target
         .parent()
@@ -524,12 +542,12 @@ fn append_locked(
     hashed: bool,
 ) -> std::io::Result<()> {
     let existing = read_or_empty(target)?;
+    let eol = detect_eol(&String::from_utf8_lossy(&existing));
     let openssh = key
         .to_openssh()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
     let mut line = String::new();
-    let eol = detect_eol(&existing);
-    if !existing.is_empty() && !existing.ends_with('\n') {
+    if !existing.is_empty() && !existing.ends_with(b"\n") {
         line.push_str(eol);
     }
     line.push_str(&format!(
@@ -583,7 +601,8 @@ pub fn replace(
     let target = resolve_symlinks(path);
     ensure_dir(&target)?;
     let _lock = FileLock::acquire(&target)?;
-    let text = read_or_empty(&target)?;
+    let bytes = read_or_empty(&target)?;
+    let text = String::from_utf8_lossy(&bytes);
     let names = lookup_names(host, port);
     let mut done = Replaced::default();
     // line number -> None (drop) or the new host field
@@ -622,36 +641,50 @@ pub fn replace(
     }
     if !edits.is_empty() {
         // Every kept line keeps its own ending; only an unterminated last line gets the file's style.
-        let eol = detect_eol(&text);
-        let mut kept = String::new();
-        for (i, chunk) in text.split_inclusive('\n').enumerate() {
-            let (body, ending) = if let Some(b) = chunk.strip_suffix("\r\n") {
-                (b, "\r\n")
-            } else if let Some(b) = chunk.strip_suffix('\n') {
-                (b, "\n")
+        // Work on the original bytes so a line that is not valid UTF-8 keeps every byte.
+        let eol = detect_eol(&text).as_bytes();
+        let mut kept: Vec<u8> = Vec::with_capacity(bytes.len());
+        for (i, chunk) in bytes.split_inclusive(|&b| b == b'\n').enumerate() {
+            let (body, ending): (&[u8], &[u8]) = if let Some(b) = chunk.strip_suffix(b"\r\n") {
+                (b, b"\r\n")
+            } else if let Some(b) = chunk.strip_suffix(b"\n") {
+                (b, b"\n")
             } else {
                 (chunk, eol)
             };
             match edits.get(&(i + 1)) {
-                None => kept.push_str(body),
+                None => kept.extend_from_slice(body),
                 Some(None) => continue,
-                Some(Some(field)) => kept.push_str(&swap_first_field(body, field)),
+                Some(Some(field)) => kept.extend_from_slice(&swap_first_field(body, field)),
             }
-            kept.push_str(ending);
+            kept.extend_from_slice(ending);
         }
-        write_atomic(&target, &kept)?;
+        write_atomic_bytes(&target, &kept)?;
     }
     append_locked(&target, host, port, key, hashed)?;
     Ok(done)
 }
 
-/// `raw` with its first whitespace-separated field replaced.
-fn swap_first_field(raw: &str, field: &str) -> String {
-    let start = raw.len() - raw.trim_start().len();
-    let end = raw[start..]
+/// `raw` with its first whitespace-separated field replaced. The field is split off with the
+/// same definition of white space the parser uses (`str::trim` / `split_whitespace`, Unicode):
+/// the valid UTF-8 prefix of the line is split as text, and whatever follows it (bytes that are
+/// not UTF-8, only ever in a comment, since a line that matched has a valid host field) is
+/// copied as it is.
+fn swap_first_field(raw: &[u8], field: &str) -> Vec<u8> {
+    let (text, rest) = match std::str::from_utf8(raw) {
+        Ok(t) => (t, &raw[raw.len()..]),
+        Err(e) => {
+            let (ok, rest) = raw.split_at(e.valid_up_to());
+            (std::str::from_utf8(ok).unwrap_or(""), rest)
+        }
+    };
+    let start = text.len() - text.trim_start().len();
+    let end = text[start..]
         .find(char::is_whitespace)
-        .map_or(raw.len(), |i| start + i);
-    format!("{}{field}{}", &raw[..start], &raw[end..])
+        .map_or(text.len(), |i| start + i);
+    let mut out = format!("{}{field}{}", &text[..start], &text[end..]).into_bytes();
+    out.extend_from_slice(rest);
+    out
 }
 
 /// Hard cap on known_hosts file size read by [`list_entries`] and [`remove_entry`].
@@ -746,6 +779,7 @@ fn read_bounded(path: &Path) -> Result<Option<Vec<u8>>, KnownHostsError> {
             max_bytes: MAX_KNOWN_HOSTS_BYTES,
         });
     }
+    ensure_text(&buf)?;
     Ok(Some(buf))
 }
 
@@ -821,10 +855,9 @@ pub fn remove_entry(
                 .strip_suffix(b"\r\n")
                 .or_else(|| chunk.strip_suffix(b"\n"))
                 .unwrap_or(chunk);
-            let body_str = std::str::from_utf8(body).map_err(|e| {
-                KnownHostsError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-            })?;
-            if let Some(entry) = parse_entry_line(i, body_str)
+            // The same lossy reading list_entries shows; the bytes that are kept are the original.
+            let body_str = String::from_utf8_lossy(body);
+            if let Some(entry) = parse_entry_line(i, &body_str)
                 && entry.fingerprint == expected_fingerprint
             {
                 matched = true;
@@ -1542,6 +1575,134 @@ mod tests {
         expected.extend_from_slice(b"# second \x80\x81 comment\r\n");
         expected.extend_from_slice(format!("second.example {K2}\n").as_bytes());
         assert_eq!(after, expected);
+    }
+
+    /// A Latin-1 comment (a Windows editor, an old tool) is not valid UTF-8.
+    fn latin1_file(k: &str) -> Vec<u8> {
+        let mut content = b"# caf\xe9 comment\n".to_vec();
+        content.extend_from_slice(format!("legacy.example {k}\n").as_bytes());
+        content.extend_from_slice(b"# trailing \xe9\n");
+        content
+    }
+
+    #[test]
+    fn a_non_utf8_byte_in_a_comment_does_not_break_the_host_check() {
+        let d = tempfile::tempdir().expect("tmp");
+        let p = d.path().join("kh");
+        std::fs::write(&p, latin1_file(K1)).expect("w");
+        let r = check_full(&p, "legacy.example", 22, &key(K1)).expect("check reads the file");
+        assert_eq!(r.status, HostKeyStatus::Known);
+        assert!(matches!(
+            check(&p, "legacy.example", 22, &key(K2)).expect("check"),
+            HostKeyStatus::Changed { .. }
+        ));
+        assert_eq!(
+            known_algorithms(&p, "legacy.example", 22),
+            vec![key(K1).algorithm()]
+        );
+    }
+
+    #[test]
+    fn append_and_replace_keep_non_utf8_bytes_of_other_lines() {
+        let d = tempfile::tempdir().expect("tmp");
+        let p = d.path().join("kh");
+        let original = latin1_file(K1);
+        std::fs::write(&p, &original).expect("w");
+        append(&p, "new.example", 22, &key(K2), false).expect("append");
+        let after = std::fs::read(&p).expect("r");
+        assert!(after.starts_with(&original), "existing bytes are untouched");
+        assert!(after.windows(1).any(|w| w == b"\xe9"));
+        assert!(!after.windows(3).any(|w| w == "\u{fffd}".as_bytes()));
+
+        // A replace rewrites the file: the other lines must keep their bytes.
+        replace(&p, "legacy.example", 22, &key(K2), false).expect("replace");
+        let after = std::fs::read(&p).expect("r");
+        assert!(after.starts_with(b"# caf\xe9 comment\n"));
+        assert!(after.windows(12).any(|w| w == b"# trailing \xe9"));
+        assert!(!after.windows(3).any(|w| w == "\u{fffd}".as_bytes()));
+        assert!(!String::from_utf8_lossy(&after).contains(&format!("legacy.example {K1}")));
+    }
+
+    #[test]
+    fn replace_keeps_the_non_utf8_comment_on_an_edited_line() {
+        let d = tempfile::tempdir().expect("tmp");
+        let p = d.path().join("kh");
+        let mut content = format!("a.example,b.example {K1} caf").into_bytes();
+        content.extend_from_slice(b"\xe9\n");
+        std::fs::write(&p, &content).expect("w");
+        replace(&p, "a.example", 22, &key(K2), false).expect("replace");
+        let after = std::fs::read(&p).expect("r");
+        assert!(after.windows(5).any(|w| w == b" caf\xe9"));
+        assert!(!after.windows(3).any(|w| w == "\u{fffd}".as_bytes()));
+        assert!(after.starts_with(format!("b.example {K1} caf").as_bytes()));
+    }
+
+    /// What Windows PowerShell 5.1 `>` writes: UTF-16LE with a BOM.
+    fn utf16le_file(text: &str) -> Vec<u8> {
+        let mut out = vec![0xff, 0xfe];
+        for u in text.encode_utf16() {
+            out.extend_from_slice(&u.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn a_utf16_known_hosts_is_refused_with_a_clear_error_and_never_appended_to() {
+        let d = tempfile::tempdir().expect("tmp");
+        let p = d.path().join("kh");
+        let original = utf16le_file(&format!("@revoked legacy.example {K1}\r\n"));
+        std::fs::write(&p, &original).expect("w");
+        let want = |e: &std::io::Error| {
+            e.to_string().contains("UTF-16") && e.to_string().contains("UTF-8")
+        };
+        let e = check(&p, "legacy.example", 22, &key(K1))
+            .expect_err("a UTF-16 file is not read as empty");
+        assert!(want(&e), "{e}");
+        let e = append(&p, "new.example", 22, &key(K2), false).expect_err("never appended to");
+        assert!(want(&e), "{e}");
+        let e = replace(&p, "legacy.example", 22, &key(K2), false).expect_err("never rewritten");
+        assert!(want(&e), "{e}");
+        assert!(list_entries(&p).is_err());
+        assert_eq!(
+            std::fs::read(&p).expect("r"),
+            original,
+            "the file is untouched"
+        );
+        // A file with a NUL byte anywhere is not text either.
+        std::fs::write(&p, b"# a\0b\n").expect("w");
+        assert!(check(&p, "legacy.example", 22, &key(K1)).is_err());
+    }
+
+    #[test]
+    fn remove_entry_removes_a_line_that_is_not_valid_utf8_and_keeps_the_rest_byte_for_byte() {
+        let d = tempfile::tempdir().expect("tmp");
+        let p = d.path().join("kh");
+        let fp1 = key(K1).fingerprint(HashAlg::Sha256).to_string();
+        let mut content = format!("first.example {K1} caf").into_bytes();
+        content.extend_from_slice(b"\xe9\n# keep \xff\n");
+        content.extend_from_slice(format!("second.example {K2}\n").as_bytes());
+        std::fs::write(&p, &content).expect("w");
+        let entries = list_entries(&p).expect("list");
+        assert_eq!(entries[0].line_number, 1, "the UI shows the entry");
+        assert!(remove_entry(&p, 1, &fp1).expect("the entry can be removed"));
+        let mut expected = b"# keep \xff\n".to_vec();
+        expected.extend_from_slice(format!("second.example {K2}\n").as_bytes());
+        assert_eq!(std::fs::read(&p).expect("r"), expected);
+    }
+
+    #[test]
+    fn replace_splits_the_host_field_where_the_parser_does() {
+        // U+00A0 separates fields for the parser (Unicode white space), not only ASCII blanks.
+        let d = tempfile::tempdir().expect("tmp");
+        let p = d.path().join("kh");
+        std::fs::write(&p, format!("a.example,b.example\u{a0}{K1}\n")).expect("w");
+        replace(&p, "a.example", 22, &key(K2), false).expect("replace");
+        assert_eq!(
+            check(&p, "b.example", 22, &key(K1)).expect("check"),
+            HostKeyStatus::Known,
+            "the other name keeps its key: {:?}",
+            std::fs::read_to_string(&p)
+        );
     }
 
     #[test]

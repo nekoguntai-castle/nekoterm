@@ -232,6 +232,12 @@ impl ToolbarWrites {
         self.awaiting.as_ref().map(|a| &a.stored.config)
     }
 
+    /// A change was asked and is not stored yet (running or waiting its turn). The bar shows a
+    /// mark meanwhile; once stored, the stored toolbar is shown (`shown`) and the mark goes.
+    fn pending(&self) -> bool {
+        self.running.is_some() || self.queue.waiting().next().is_some()
+    }
+
     /// The trust records stored with `shown` (by the same transaction).
     fn trust_records(&self) -> Option<&[String]> {
         self.awaiting
@@ -355,11 +361,10 @@ impl Root {
 
     pub(super) fn toolbar_live_state(&self, cx: &gpui::App) -> ToolbarLiveState {
         let broadcast_scope = self.effective_broadcast(cx).scope();
-        let broadcast_panes = if self.effective_broadcast(cx).is_on() {
-            self.broadcast_targets(cx).len()
-        } else {
-            0
-        };
+        // The same count the broadcast bar shows (`broadcast_summary`), not a second one.
+        let broadcast_panes = self
+            .broadcast_summary(cx)
+            .map_or(0, |(_, summary)| summary.receiving);
         let (session_label, session_connected) = match self.ws.active_pane() {
             Some((_, p)) => match &p.view {
                 Pane::Local(_) => (Some("Local".into()), p.view.is_live(cx)),
@@ -495,7 +500,24 @@ impl Root {
             edit: None,
         };
         let bar = render_toolbar(&cfg, &live, &self.keymap, p, &hooks);
-        Some(self.attach_toolbar_height_measure(bar, cx))
+        let mut out = self.attach_toolbar_height_measure(bar, cx);
+        if self.toolbar_writes.pending() {
+            // The change was asked for and is not stored yet: the bar still shows the old one.
+            out = out.child(
+                div()
+                    .id("toolbar-pending")
+                    .absolute()
+                    .top_0()
+                    .right(px(8.0))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .text_size(px(11.0))
+                    .text_color(hsla(p.text_dim))
+                    .child("Saving..."),
+            );
+        }
+        Some(out)
     }
 
     /// A one-step change to the toolbar (a menu choice, the toggle). It is queued as the step
@@ -548,6 +570,8 @@ impl Root {
         if let Some(run) = self.toolbar_writes.ask(job, &current) {
             self.run_toolbar_commit(run, window, cx);
         }
+        // The pending mark shows from now until the change is stored.
+        cx.notify();
     }
 
     fn is_toolbar_editor(&self, id: gpui::EntityId) -> bool {
@@ -2610,6 +2634,28 @@ mod writes_tests {
     const TOP: ToolbarPosition = ToolbarPosition::Top;
     const BOTH: ToolbarLabelMode = ToolbarLabelMode::IconsAndLabels;
     const ICONS: ToolbarLabelMode = ToolbarLabelMode::Icons;
+
+    /// Audit 3 P12: a toolbar change is "pending" from the moment it is asked until it is
+    /// stored; the bar shows a mark for that, and drops it once the stored toolbar is shown.
+    #[test]
+    fn a_toolbar_change_is_pending_until_it_is_stored() {
+        let hidden = cfg(HIDDEN, BOTH);
+        let top = cfg(TOP, BOTH);
+        let mut w = ToolbarWrites::default();
+        assert!(!w.pending());
+        w.ask(step(ToolbarStep::Toggle), &hidden);
+        assert!(w.pending(), "running");
+        w.ask(step(ToolbarStep::Toggle), &hidden);
+        assert!(w.finish(Some((stored(&top), 5)), &hidden).is_some());
+        assert!(w.pending(), "the second one still runs");
+        assert!(w.finish(Some((stored(&hidden), 6)), &hidden).is_none());
+        assert!(!w.pending(), "stored: the bar shows it, no mark");
+        // A write that failed ends the wait too.
+        let mut w = ToolbarWrites::default();
+        w.ask(step(ToolbarStep::Toggle), &hidden);
+        assert!(w.finish(None, &hidden).is_none());
+        assert!(!w.pending());
+    }
 
     #[test]
     fn a_second_toggle_builds_on_the_first_one() {
