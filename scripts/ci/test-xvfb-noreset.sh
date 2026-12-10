@@ -30,7 +30,7 @@ while IFS= read -r hit; do
     *) echo "FAIL Xvfb without -noreset: $hit"; fail=1 ;;
   esac
 done <<<"$starts"
-# The scripts start Xvfb in 18 places today; fewer found means the patterns stopped matching.
-if [ "$n" -lt 18 ]; then echo "FAIL only $n Xvfb starts found (expected at least 18): the patterns no longer match the scripts"; fail=1; fi
+# The scripts start Xvfb in 5 places today (scripts/lib-e2e.sh and lib-xvfb.sh among them); fewer found means the patterns stopped matching.
+if [ "$n" -lt 5 ]; then echo "FAIL only $n Xvfb starts found (expected at least 5): the patterns no longer match the scripts"; fail=1; fi
 [ "$fail" -eq 0 ] && echo "ok   all $n Xvfb starts in scripts/ use -noreset"
 exit "$fail"
