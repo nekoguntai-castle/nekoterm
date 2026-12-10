@@ -340,8 +340,12 @@ key alt+shift+Up 0.4                       # back to the SSH pane
 docker exec "$BASTION_CONTAINER" sh -c "pkill -9 -f 'sshd-session.*tester'" >/dev/null 2>&1
 until_ok '[ "$(connections)" = 0 ]' 10; sleep 1.5
 shot p24-ssh-pane-dropped
+PW0=$(grep -acF "E2E_EVENT ssh_prompt kind=password" "$OUT/app.log" 2>/dev/null); PW0=${PW0:-0}
 NEKOTERM_XINPUT_KEY_DELAY=0 $XI seq key Return key alt+shift+Down key ctrl+shift+z
-sleep 2.5
+# The reconnect asks for the password when the handshake ends (slow on a loaded runner). Wait for the
+# question itself, then for the frame that shows it, before looking at the zoom.
+until_ok '[ "$(grep -acF "E2E_EVENT ssh_prompt kind=password" "$OUT/app.log")" -gt "$PW0" ]' 30
+sleep 1.5
 shot p25-prompt-not-hidden
 size_cmd h_after
 check "the zoom ended or was refused: the local pane is not full height ($(rows "$OUT/h_before") -> $(rows "$OUT/h_after") rows)" '[ -n "$(rows "$OUT/h_after")" ] && [ "$(rows "$OUT/h_after")" = "$(rows "$OUT/h_before")" ]'
