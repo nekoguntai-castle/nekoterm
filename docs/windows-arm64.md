@@ -205,7 +205,7 @@ What to expect, and check, on the real machine:
   (once per `interval`) while the device is away.
 * **Log files.** The text/raw session log is created with the protected owner-only DACL (current user, SYSTEM,
   Administrators; `platform::restrict_file`, the Windows counterpart of 0600), also for an existing log that is
-  opened for append. There is still no `O_NOFOLLOW` and no hard-link count check (only "is a regular file" is
+  opened for append (if the ACL of an existing log cannot be changed, for example in a shared folder, that is a warning on stderr and logging goes on; for a log made now it is an error). There is still no `O_NOFOLLOW` and no hard-link count check (only "is a regular file" is
   checked), and the folder a log is written into keeps its own ACL: a user who can write to that folder can still
   delete or replace the file. Rotation renames `name.log` to
   `name.log.1`. While another process holds a log file open without delete sharing (an editor, a viewer, an indexer),

@@ -747,13 +747,25 @@ fn rotated_siblings_exist(path: &Path) -> bool {
     })
 }
 
-/// Protect a log file for its owner only (see `open_private`).
+/// Protect a log file for its owner only (the per-OS seam `platform::restrict_file`; a no-op on
+/// Unix, where the mode does the job). A file made just now must be protected, or opening fails.
+/// A file that was already there may belong to a shared folder where we can append but not change
+/// the ACL: that is a warning (no path in it) and logging goes on.
 fn restrict_log_file(
     path: &Path,
-    _existed: bool,
+    existed: bool,
     restrict: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    restrict(path)
+    match restrict(path) {
+        Err(e) if existed => {
+            eprintln!(
+                "nekoterm: could not restrict access to an existing session log ({:?}); logging continues",
+                e.kind()
+            );
+            Ok(())
+        }
+        r => r,
+    }
 }
 
 /// Open for append, creating with mode 0600. `exclusive`: the file must not exist yet.
@@ -763,6 +775,7 @@ fn restrict_log_file(
 /// 0600. Windows: the protected owner-only DACL (`platform::restrict_file`) and the regular-file
 /// check. Other systems: only the regular-file check.
 fn open_private(path: &Path, exclusive: bool) -> io::Result<File> {
+    let existed = !exclusive && path.exists();
     let mut o = OpenOptions::new();
     o.append(true);
     if exclusive {
@@ -788,7 +801,7 @@ fn open_private(path: &Path, exclusive: bool) -> io::Result<File> {
     }
     // Windows: the protected owner/SYSTEM/Administrators DACL (the per-OS seam; a no-op on Unix,
     // where the mode above does the job). A volume without ACL support is accepted as is.
-    crate::platform::restrict_file(path)?;
+    restrict_log_file(path, existed, crate::platform::restrict_file)?;
     Ok(f)
 }
 
