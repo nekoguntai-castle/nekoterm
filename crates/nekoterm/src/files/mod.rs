@@ -8347,6 +8347,8 @@ mod focus_tests {
         let entity = cx.new(|cx| FilesView::new("host".into(), queue, false, None, cx));
         let lp = entity.update(cx, |v, _| add_unsent_edit(v, dir.path()));
         drop(entity);
+        // A dropped handle is released when effects are flushed, at the end of an update.
+        cx.update(|_| {});
         cx.run_until_parked();
         let kept = kept_notes(dir.path()).expect("the unsent file is kept");
         assert_eq!(std::fs::read(kept).unwrap(), b"hello, edited");
@@ -9458,7 +9460,9 @@ mod focus_tests {
                 assert!(!v.edit_conflict_dialogs.contains_key(&edit_id));
                 let epoch = s.epoch;
 
-                // Subsequent save must be observed by on_edit_polled (not skipped due to stuck conflict).
+                // Subsequent save must be observed by on_edit_polled (not skipped due to stuck
+                // conflict) once the connection is back: nothing is read while it is down.
+                v.link = Link::Up;
                 let pe = v.edit_poll_epoch;
                 let stamp4 = (std::time::UNIX_EPOCH + Duration::from_secs(400), 4u64);
                 v.on_edit_polled(pe, vec![(edit_id, epoch, Some(stamp4))], cx);
