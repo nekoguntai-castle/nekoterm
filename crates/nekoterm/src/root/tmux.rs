@@ -823,6 +823,15 @@ impl Root {
                 .is_some_and(|(g, _)| g == gateway_id)
     }
 
+    /// True if closing pane `pane_id` detaches tmux (an attaching or attached gateway) rather
+    /// than ending a session: the tmux session keeps running on the server, so a close question
+    /// must not say closing ends it.
+    pub(super) fn tmux_detaches_on_close(&self, pane_id: PaneId) -> bool {
+        self.tmux_gateways
+            .get(&pane_id)
+            .is_some_and(|g| g.phase != TmuxGatewayPhase::Asking)
+    }
+
     /// True if `pane_id` is a virtual pane mirrored from a `tmux -CC` gateway.
     pub(super) fn is_tmux_pane(&self, pane_id: PaneId) -> bool {
         self.tmux_gateway_of_pane(pane_id).is_some()
@@ -1521,10 +1530,13 @@ impl Root {
         }));
     }
 
-    /// Render the inline `Ask` confirmation banner or `Attached` gateway status view for `pane_id`.
+    /// Render the inline `Ask` confirmation banner or `Attached` gateway status view for `pane_id`,
+    /// under the pane's header strip (`header_h` px; a pane in a split has one) and inside the pane:
+    /// a card taller than the pane scrolls rather than drawing over the header and its neighbour.
     pub(super) fn render_tmux_gateway_overlay(
         &self,
         pane_id: PaneId,
+        header_h: f32,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
@@ -1537,7 +1549,7 @@ impl Root {
                     div()
                         .id(("tmux-ask-banner", pane_id.raw()))
                         .absolute()
-                        .top_0()
+                        .top(px(header_h))
                         .left_0()
                         .right_0()
                         .px(px(12.0))
@@ -1766,17 +1778,27 @@ impl Root {
                     cx.stop_propagation();
                 });
 
+                let card = card.debug_selector(|| "tmux-gateway-card".into());
                 Some(
                     div()
                         .id(("tmux-gateway-view", pane_id.raw()))
+                        .debug_selector(|| "tmux-gateway-view".into())
                         .absolute()
-                        .inset_0()
+                        .top(px(header_h))
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
                         .bg(hsla(p.bg))
-                        .p(px(24.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(card)
+                        .overflow_y_scroll()
+                        .child(
+                            div()
+                                .min_h_full()
+                                .p(px(24.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(card),
+                        )
                         .into_any_element(),
                 )
             }
@@ -2075,6 +2097,18 @@ impl Root {
 
         if let Some(gw) = self.tmux_gateways.get_mut(&gateway_id) {
             gw.controller.set_applying_inbound_layout(false);
+        }
+        // A new window shown now has tmux's size for it (80x24 for a `new-window`), not the
+        // view's: the size asked for above was held back while the sync applied, and nothing
+        // else asks again until the view changes. Ask now, once, for the size it is shown at.
+        if was_new_tab
+            && self
+                .ws
+                .tabs
+                .get(self.ws.active)
+                .is_some_and(|t| t.id == tab_id)
+        {
+            self.tmux_size_shown_tab(window, cx);
         }
     }
 

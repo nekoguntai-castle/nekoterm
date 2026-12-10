@@ -6506,22 +6506,28 @@ impl Root {
                 Pane::Local(_) | Pane::Notice(_) => {}
             }
         }
-        // Notify tmux of the active virtual tab's overall viewport grid size (debounced & guarded
-        // against inbound layout apply oscillation inside `TmuxController`).
-        if let Some(tab) = self.ws.tabs.get(self.ws.active)
-            && self.is_tmux_tab(tab.id)
-        {
-            let tab_id = tab.id;
-            let active_layers = self.active_layers();
-            let ts = self.term_settings(&active_layers, cx);
-            let (cols, rows) = estimate_grid_for(
-                window,
-                &ts.font,
-                ts.font_size,
-                gpui::size(px(area.w), px(area.h)),
-            );
-            self.tmux_on_tab_resized(tab_id, cols, rows, cx);
+        self.tmux_size_shown_tab(window, cx);
+    }
+
+    /// Notify tmux of the shown virtual tab's overall viewport grid size (debounced and guarded
+    /// against inbound layout apply oscillation inside `TmuxController`).
+    pub(super) fn tmux_size_shown_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab_id) = self.ws.tabs.get(self.ws.active).map(|t| t.id) else {
+            return;
+        };
+        if !self.is_tmux_tab(tab_id) {
+            return;
         }
+        let area = self.tile_box(window);
+        let active_layers = self.active_layers();
+        let ts = self.term_settings(&active_layers, cx);
+        let (cols, rows) = estimate_grid_for(
+            window,
+            &ts.font,
+            ts.font_size,
+            gpui::size(px(area.w), px(area.h)),
+        );
+        self.tmux_on_tab_resized(tab_id, cols, rows, cx);
     }
 
     /// Every pane's label is derived afresh (a program's own title is untrusted text: sanitised and
@@ -6873,11 +6879,17 @@ impl Root {
         };
         let (title, panes, tab_id) = (t.title.clone(), t.all_panes(), t.id);
         // Titles of the panes whose session is still running (already sanitised at the boundary).
+        // An attached tmux gateway is not one of them: closing it detaches tmux, whose session
+        // keeps running on the server.
+        let tmux = panes
+            .iter()
+            .filter(|&&p| self.tmux_detaches_on_close(p))
+            .count();
         let live: Vec<String> = self
             .ws
             .panes_of(idx)
             .iter()
-            .filter(|(_, p)| p.view.needs_close_question(cx))
+            .filter(|(id, p)| !self.tmux_detaches_on_close(*id) && p.view.needs_close_question(cx))
             .map(|(_, p)| p.title.clone())
             .collect();
         let mut panes_for_transfers = panes.clone();
@@ -6885,10 +6897,18 @@ impl Root {
             panes_for_transfers.extend(self.docks.iter().map(|d| d.id));
         }
         let transfers = self.transfers_note(&panes_for_transfers, cx);
-        if (self.settings.confirm_on_close && !live.is_empty()) || transfers.is_some() {
+        if (self.settings.confirm_on_close && (!live.is_empty() || tmux > 0)) || transfers.is_some()
+        {
             let this = cx.entity();
             let n = panes.len();
-            let (mut message, details) = if n == 1 {
+            let (mut message, details) = if live.is_empty() && tmux > 0 {
+                (
+                    format!(
+                        "Closing \"{title}\" detaches tmux; its session keeps running on the server."
+                    ),
+                    Vec::new(),
+                )
+            } else if n == 1 {
                 (
                     format!("\"{title}\" still has a running session. Closing the tab ends it."),
                     Vec::new(),
@@ -6909,6 +6929,11 @@ impl Root {
                     live.clone(),
                 )
             };
+            if !live.is_empty()
+                && let Some(s) = tab_menu::tmux_close_sentence(tmux)
+            {
+                message = format!("{message} {s}");
+            }
             if let Some(note) = &transfers {
                 message = format!("{message} {note}");
             }
@@ -6980,6 +7005,9 @@ impl Root {
                 title: "Close this pane?".into(),
                 message: match &transfers {
                     Some(note) => format!("\"{title}\": {note}"),
+                    None if self.tmux_detaches_on_close(id) => format!(
+                        "Closing \"{title}\" detaches tmux; its session keeps running on the server."
+                    ),
                     None => format!(
                         "\"{title}\" still has a running session. Closing the pane ends it."
                     ),
@@ -15472,7 +15500,7 @@ impl Root {
                     )
                 })
                 .child(body);
-            if let Some(overlay) = self.render_tmux_gateway_overlay(id, &p, cx) {
+            if let Some(overlay) = self.render_tmux_gateway_overlay(id, header, &p, cx) {
                 cell = cell.child(overlay);
             }
             // Subtle dim overlay on unfocused panes when enabled (no `.occlude()` so clicks pass through).
