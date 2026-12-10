@@ -71,6 +71,8 @@ enum Step {
 }
 
 impl State {
+    /// Record why the remaining keys were not offered once the cap is reached.
+    fn note_key_cap(&mut self) {}
     fn offers(&self, m: MethodKind) -> bool {
         self.remaining.contains(&m)
     }
@@ -1140,6 +1142,24 @@ mod tests {
         );
         // Legacy mode may fall back to SHA-1 last.
         assert_eq!(rsa_hash_candidates(None, true).last(), Some(&None));
+    }
+
+    #[test]
+    fn reaching_the_key_cap_is_named_in_the_tried_list() {
+        let mut st = State {
+            remaining: Vec::new(),
+            tried: Vec::new(),
+            key_attempts: MAX_KEY_ATTEMPTS,
+        };
+        st.note_key_cap();
+        st.note_key_cap();
+        assert_eq!(st.tried.len(), 1, "{:?}", st.tried);
+        assert!(st.tried[0].contains("key limit"), "{:?}", st.tried);
+        assert!(
+            st.tried[0].contains(&MAX_KEY_ATTEMPTS.to_string()),
+            "{:?}",
+            st.tried
+        );
     }
 
     #[tokio::test]
