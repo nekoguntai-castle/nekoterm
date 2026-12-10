@@ -18052,6 +18052,7 @@ impl Render for Root {
         // The second row of a tmux session, right under the main row.
         if let Some((row, strip)) = &tmux_second {
             let (r_sel, r_close, r_new) = (this.clone(), this.clone(), this.clone());
+            let (r_rename, r_menu) = (this.clone(), this.clone());
             let gateway_pane = row.gateway_pane;
             root = root.child(crate::ui::tmux_rows::second_row_view(
                 row,
@@ -18069,6 +18070,16 @@ impl Render for Root {
                             r.request_close_tab(i, window, cx);
                         }
                     })
+                },
+                move |id, window, cx| {
+                    r_rename.update(cx, |r, cx| {
+                        if let Some(i) = r.ws.tab_index_by_id(id) {
+                            r.rename_tab_prompt(i, window, cx);
+                        }
+                    })
+                },
+                move |id, at, window, cx| {
+                    r_menu.update(cx, |r, cx| r.open_tab_menu(id, at, window, cx))
                 },
                 &self.tmux_row_scroll,
                 move |_window, cx| {

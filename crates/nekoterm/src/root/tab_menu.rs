@@ -1,6 +1,7 @@
 //! The tab strip's window side: the right-click menu of a tab (Move left, Move right, Close
 //! tab), the hooks the strip uses for dragging a tab (`ui/tab_drag.rs`), and the move itself.
 
+use super::tmux::TmuxRename;
 use super::*;
 use crate::ui::arrange::ArrangeMode;
 use crate::ui::dock::{Docked, PaneDropZone};
@@ -769,6 +770,11 @@ impl Root {
         let Some(tab) = self.ws.tabs.get(idx) else {
             return;
         };
+        // A tmux window's tab and a session's entry are renamed on the tmux server.
+        if let Some(target) = self.tmux_rename_target(tab.id) {
+            self.tmux_rename_prompt(target, window, cx);
+            return;
+        }
         // Only a name the person gave is put in the field: the automatic label is not a name.
         let (tab_id, initial) = (tab.id, tab.name.clone().unwrap_or_default());
         let this = cx.entity();
@@ -910,7 +916,7 @@ impl Root {
         cx.notify();
     }
 
-    fn open_tab_menu(
+    pub(super) fn open_tab_menu(
         &mut self,
         tab_id: u64,
         at: Point<gpui::Pixels>,
@@ -923,6 +929,16 @@ impl Root {
         let Some(idx) = self.ws.tab_index_by_id(tab_id) else {
             return;
         };
+        let rename = self.tmux_rename_target(tab_id);
+        // A tmux window (its item in the session's second row): what makes sense for the window.
+        if let Some(TmuxRename::Window { .. }) = rename {
+            let items = vec![
+                MenuItem::new("rename", "Rename tmux window\u{2026}"),
+                MenuItem::new("close", "Close tmux window").separator(),
+            ];
+            self.show_tab_popup(TabMenuKind::Tab(tab_id), items, at, window, cx);
+            return;
+        }
         let other_windows =
             crate::window_hub::other_windows(window.window_handle().window_id(), cx).len();
         let (can_reconnect, can_duplicate) = self.tab_menu_caps(idx, cx);
@@ -942,6 +958,11 @@ impl Root {
                 at,
                 MenuItem::new("open_tmux_session", "Open tmux session as tabs"),
             );
+        }
+        if let Some(TmuxRename::Session { .. }) = rename
+            && let Some(item) = items.iter_mut().find(|i| i.id == "rename")
+        {
+            item.label = "Rename tmux session\u{2026}".into();
         }
         self.show_tab_popup(TabMenuKind::Tab(tab_id), items, at, window, cx);
     }

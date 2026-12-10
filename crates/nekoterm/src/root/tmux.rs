@@ -168,7 +168,7 @@ pub(super) enum TmuxGatewayPhase {
 /// Per-gateway-pane state owned by `Root`.
 pub(super) struct TmuxGatewayState {
     pub phase: TmuxGatewayPhase,
-    /// Original sanitized label of the gateway pane before renaming to `"tmux gateway · <host>"`.
+    /// Original sanitized label of the gateway pane before renaming to `"tmux@<host>"`.
     pub host_label: String,
     pub controller: TmuxController,
     /// The session's palette entry (`ui::tmux_rows`). A fallback until the session's name is
@@ -192,6 +192,20 @@ pub(super) struct TmuxVirtualPane {
     pub gateway: PaneId,
     pub window: TmuxWindowId,
     pub pane: TmuxPaneId,
+}
+
+/// What renaming a tab renames on the tmux server (`Root::tmux_rename_target`), with the name it
+/// has now (what the prompt starts with).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum TmuxRename {
+    /// The tmux window shown by `tab_id` (`rename-window`).
+    Window {
+        gateway: PaneId,
+        tab_id: u64,
+        current: String,
+    },
+    /// The session whose main-row entry the tab is (`rename-session`).
+    Session { gateway: PaneId, current: String },
 }
 
 /// What a split of a pane means for tmux (decided from the controller's answer for that pane).
@@ -321,10 +335,10 @@ pub(super) fn select_window_needed(active: Option<TmuxWindowId>, target: TmuxWin
     active.is_some_and(|a| a != target)
 }
 
-/// Format the gateway tab title (`"tmux gateway · <host>"`) from an untrusted or local host label.
+/// Format the gateway tab title (`"tmux@<host>"`, as `tmux_rows::session_title`) from an untrusted
+/// or local host label.
 pub(super) fn gateway_tab_title(host_label: &str) -> String {
-    let clean = tab_title_text(host_label, "local");
-    format!("tmux gateway \u{00b7} {clean}")
+    tmux_rows::session_title(&tab_title_text(host_label, "local"), None, false)
 }
 
 /// The label a pane is written down with (session restore, the update restart, saved layouts):
@@ -474,6 +488,100 @@ impl Root {
 
     /// Ask tmux for a new window in the session of the gateway `gateway_id` (the gateway view's
     /// "New tmux window" button and the second row's "+").
+    /// What renaming the tab `tab_id` renames on the tmux server, if anything: the tmux window
+    /// the tab shows, or the session whose main-row entry it is. None for any other tab (it gets a
+    /// tab name of its own) and for a session whose name tmux has not said yet.
+    pub(super) fn tmux_rename_target(&self, tab_id: u64) -> Option<TmuxRename> {
+        if let Some((gateway, _)) = self.tmux_virtual_tab(tab_id) {
+            let current = self
+                .tmux_gateways
+                .get(&gateway)
+                .and_then(|g| g.controller.window_name_for_tab(tab_id))
+                .unwrap_or_default();
+            return Some(TmuxRename::Window {
+                gateway,
+                tab_id,
+                current,
+            });
+        }
+        let gateway = self
+            .tmux_sessions(&[])
+            .into_iter()
+            .find(|s| s.gateway_tab == tab_id)?
+            .gateway_pane;
+        let current = self
+            .tmux_gateways
+            .get(&gateway)?
+            .controller
+            .session_name()?;
+        Some(TmuxRename::Session { gateway, current })
+    }
+
+    /// Ask for a new tmux name (a window's or the session's) and send it to tmux. The tab shows
+    /// the new name when tmux reports it (`%window-renamed` / `%session-renamed`), the same way a
+    /// rename typed on the tmux command line shows.
+    pub(super) fn tmux_rename_prompt(
+        &mut self,
+        target: TmuxRename,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let this = cx.entity();
+        let spec = match target {
+            TmuxRename::Window {
+                gateway,
+                tab_id,
+                current,
+            } => app::PromptSpec {
+                title: "Rename tmux window".into(),
+                label:
+                    "Window name in tmux (leave empty to name it after the program running in it)"
+                        .into(),
+                initial: current,
+                allow_empty: true,
+                confirm_label: "Rename".into(),
+                then: Rc::new(move |name, _window, cx| {
+                    this.update(cx, |r, cx| {
+                        let out = r
+                            .tmux_gateways
+                            .get_mut(&gateway)
+                            .map(|g| g.controller.rename_window(tab_id, &name))
+                            .unwrap_or_default();
+                        r.write_tmux_gateway(gateway, &out, cx);
+                        r.show_tmux_notices(gateway, cx);
+                    })
+                }),
+            },
+            TmuxRename::Session { gateway, current } => app::PromptSpec {
+                title: "Rename tmux session".into(),
+                label: "Session name in tmux".into(),
+                initial: current,
+                allow_empty: false,
+                confirm_label: "Rename".into(),
+                then: Rc::new(move |name, window, cx| {
+                    this.update(cx, |r, cx| {
+                        let out = r
+                            .tmux_gateways
+                            .get_mut(&gateway)
+                            .map(|g| g.controller.rename_session(&name))
+                            .unwrap_or_default();
+                        r.write_tmux_gateway(gateway, &out, cx);
+                        r.show_tmux_notices(gateway, cx);
+                        // A tab name given before (to the tab, before tmux started in it) would
+                        // hide the session's title; the name now lives in tmux.
+                        if !out.is_empty()
+                            && let Some(i) = r.ws.tab_index_of(gateway)
+                        {
+                            let tab_id = r.ws.tabs[i].id;
+                            r.set_tab_name(tab_id, "", window, cx);
+                        }
+                    })
+                }),
+            },
+        };
+        self.open_dialog(DialogKind::Prompt(spec), window, cx);
+    }
+
     pub(super) fn tmux_new_window(&mut self, gateway_id: PaneId, cx: &mut Context<Self>) {
         let out = self
             .tmux_gateways
@@ -511,6 +619,15 @@ impl Root {
                 })
         };
         let mut candidates = Vec::new();
+        // Sessions whose titles would be the same (`tmux@<host>`) also show their names.
+        let mut hosts: HashMap<&str, usize> = HashMap::new();
+        for gw in self.tmux_gateways.values() {
+            if gw.phase == TmuxGatewayPhase::Attached {
+                *hosts
+                    .entry(tmux_rows::host_of_label(&gw.host_label))
+                    .or_default() += 1;
+            }
+        }
         for (&gateway_id, gw) in &self.tmux_gateways {
             if gw.phase != TmuxGatewayPhase::Attached {
                 continue;
@@ -562,7 +679,13 @@ impl Root {
                 tmux_rows::Session {
                     gateway_tab: gateway.id,
                     gateway_pane: gateway_id,
-                    title: tmux_rows::session_title(&gw.host_label, name, &gateway.title),
+                    title: tmux_rows::session_title(
+                        &gw.host_label,
+                        name,
+                        hosts
+                            .get(tmux_rows::host_of_label(&gw.host_label))
+                            .is_some_and(|&n| n > 1),
+                    ),
                     color_index: gw.color_index,
                     windows,
                 },
@@ -2361,20 +2484,17 @@ mod tests {
         // Attached: the pane open_label is the gateway title (the tab shows it, and
         // `refresh_titles` derives the title from it); what is written down is the host label.
         let open_label = gateway_tab_title("prod-web");
-        assert_eq!(open_label, "tmux gateway \u{00b7} prod-web");
+        assert_eq!(open_label, "tmux@prod-web");
         assert_eq!(saved_pane_label(&open_label, Some("prod-web")), "prod-web");
         assert_eq!(saved_pane_label("prod-web", None), "prod-web");
     }
 
     #[test]
     fn gateway_tab_title_sanitizes_untrusted_host_text() {
-        assert_eq!(
-            gateway_tab_title("prod-web-01"),
-            "tmux gateway · prod-web-01"
-        );
-        assert_eq!(gateway_tab_title(""), "tmux gateway · local");
+        assert_eq!(gateway_tab_title("prod-web-01"), "tmux@prod-web-01");
+        assert_eq!(gateway_tab_title(""), "tmux@local");
         let hostile = gateway_tab_title("web\x1b]0;evil\x07\n\u{202e}host");
-        assert!(hostile.starts_with("tmux gateway · "));
+        assert!(hostile.starts_with("tmux@"));
         assert!(!hostile.contains('\x1b'));
         assert!(!hostile.contains('\n'));
         assert!(!hostile.contains('\u{202e}'));
