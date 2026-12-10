@@ -897,7 +897,7 @@ impl FilesView {
         self.home_task = None;
         self.preview.close();
         self.slot.set(Some(client.clone()));
-        self.edits_link_up(self.link == Link::Up);
+        self.edits_link_up();
         self.link = Link::Up;
         self.status = None;
         if self.cwd.is_empty() {
@@ -924,10 +924,8 @@ impl FilesView {
 
     /// The connection is up again (`attach` and `set_link` both come here): files with changes
     /// the server does not have are uploaded again.
-    fn edits_link_up(&mut self, was_up: bool) {
-        if !was_up {
-            self.edits.rearm_unsent();
-        }
+    fn edits_link_up(&mut self) {
+        self.edits.rearm_unsent();
     }
 
     pub fn set_link(&mut self, link: Link, cx: &mut Context<Self>) {
@@ -968,7 +966,7 @@ impl FilesView {
             }
         }
         if step == edit::LinkStep::Resume {
-            self.edits_link_up(false);
+            self.edits_link_up();
         }
         self.link = link;
         self.sync_transfers_event(cx);
@@ -2203,7 +2201,7 @@ impl FilesView {
                     let _ = std::fs::remove_file(&snapshot_path);
                     return;
                 }
-                session.in_flight = false;
+                let replaced_while_running = session.end_upload();
                 let display_name = session.display_name.clone();
                 let remote_path = session.remote_path.clone();
                 let local_path = session.local_path.clone();
@@ -2301,12 +2299,11 @@ impl FilesView {
                         // 2 seconds in an infinite toast loop; saving again in the editor retries.
                         // An upload that began on a connection since replaced failed with it:
                         // leave the file unhandled so the new connection uploads it.
-                        session.local_handled = if session.retry_when_idle {
+                        session.local_handled = if replaced_while_running {
                             session.uploaded
                         } else {
                             Some(stamp)
                         };
-                        session.retry_when_idle = false;
                         session.local_seen = None;
                         session.local_now = Some(stamp);
                         session.unsent_reason = Some(edit::UnsentReason::Failed);
@@ -8284,6 +8281,96 @@ mod focus_tests {
         assert!(!local_path.exists());
     }
 
+    /// An edit session for `/srv/notes.txt` whose saved change was never uploaded.
+    fn add_unsent_edit(v: &mut FilesView, data: &std::path::Path) -> PathBuf {
+        v.link = Link::Up;
+        v.edits = edit::EditManager::new(data);
+        let remote = RemotePath::from("/srv/notes.txt");
+        let (id, epoch, lp, _cancel) = v.edits.begin_download(&remote, b"notes.txt").unwrap();
+        edit::write_owner_only_atomic(&lp, b"hello").unwrap();
+        assert!(v.edits.activate(
+            id,
+            epoch,
+            remote,
+            "notes.txt".into(),
+            lp.clone(),
+            edit::RemoteBaseline {
+                size: Some(5),
+                mtime: Some(100),
+                mode: Some(0o644),
+                remote_hash: edit::sha256_bytes(b"hello"),
+                observed_at: std::time::SystemTime::now(),
+            },
+            edit::stamp_of(&lp),
+            edit::sha256_bytes(b"hello"),
+        ));
+        std::fs::write(&lp, b"hello, edited").unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(&lp).unwrap();
+        f.set_modified(std::time::SystemTime::now() + Duration::from_secs(30))
+            .unwrap();
+        drop(f);
+        lp
+    }
+
+    /// The kept copy of `notes.txt` under `<data>/edit-kept/*/`, if there is one.
+    fn kept_notes(data: &std::path::Path) -> Option<PathBuf> {
+        std::fs::read_dir(data.join("edit-kept"))
+            .ok()?
+            .flatten()
+            .map(|d| d.path().join("notes.txt"))
+            .find(|p| p.exists())
+    }
+
+    #[gpui::test]
+    fn shutdown_keeps_the_unsent_edit(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
+        let lp = cx.update(|_, cx| {
+            view.update(cx, |v, _| {
+                let lp = add_unsent_edit(v, dir.path());
+                let _rx = v.shutdown(Duration::from_secs(1));
+                assert!(v.edits.is_empty());
+                lp
+            })
+        });
+        let kept = kept_notes(dir.path()).expect("the unsent file is kept");
+        assert_eq!(std::fs::read(kept).unwrap(), b"hello, edited");
+        assert!(!lp.exists(), "the file left edit-tmp/<session>");
+    }
+
+    #[gpui::test]
+    fn dropping_the_view_keeps_the_unsent_edit(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let entity = cx.new(|cx| FilesView::new("host".into(), queue, false, None, cx));
+        let lp = entity.update(cx, |v, _| add_unsent_edit(v, dir.path()));
+        drop(entity);
+        cx.run_until_parked();
+        let kept = kept_notes(dir.path()).expect("the unsent file is kept");
+        assert_eq!(std::fs::read(kept).unwrap(), b"hello, edited");
+        assert!(!lp.exists(), "the file left edit-tmp/<session>");
+    }
+
+    #[gpui::test]
+    fn keep_unsent_before_drop_keeps_the_unsent_edit(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
+        let (lp, text) = cx.update(|_, cx| {
+            view.update(cx, |v, _| {
+                let lp = add_unsent_edit(v, dir.path());
+                (lp, v.keep_unsent_before_drop("Target changed."))
+            })
+        });
+        assert!(text.is_some_and(|t| t.contains("notes.txt")));
+        let kept = kept_notes(dir.path()).expect("the unsent file is kept");
+        assert_eq!(std::fs::read(kept).unwrap(), b"hello, edited");
+        assert!(!lp.exists(), "the file left edit-tmp/<session>");
+    }
+
     #[gpui::test]
     fn link_back_after_connecting_retries_unsent_edits(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -8324,8 +8411,8 @@ mod focus_tests {
                 v.edits.find_by_id_mut(id).unwrap().local_handled = stamp;
                 v.set_link(Link::Connecting, cx);
                 assert_eq!(v.edits.sessions()[0].local_handled, stamp);
-                // `attach` and `set_link(Up)` both go through `edits_link_up`.
-                v.edits_link_up(false);
+                // The connection comes back.
+                v.set_link(Link::Up, cx);
                 let s = &v.edits.sessions()[0];
                 assert_eq!(
                     s.local_handled, s.uploaded,

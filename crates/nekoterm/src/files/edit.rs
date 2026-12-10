@@ -469,6 +469,13 @@ pub fn derive_edit_state(
 }
 
 impl EditSession {
+    /// An upload ended, however it ended. Returns whether the connection was replaced while it
+    /// ran (so a failure should leave the file for the new connection); the mark is spent here.
+    pub fn end_upload(&mut self) -> bool {
+        self.in_flight = false;
+        std::mem::take(&mut self.retry_when_idle)
+    }
+
     /// The state against a stamp read now.
     pub fn state_at(&self, current: Option<LocalStamp>) -> EditState {
         derive_edit_state(
@@ -2559,7 +2566,6 @@ mod tests {
             .unwrap();
         f.set_modified(later - Duration::from_secs(5)).unwrap();
         drop(f);
-        let _ = std::fs::File::open(&alive);
         let r = sweep_stale_sessions(&root, &kept, later);
         assert!(
             alive.exists(),
@@ -2592,6 +2598,23 @@ mod tests {
         assert!(s.in_flight);
         mgr.mark_uploaded(id, stamp);
         assert!(!mgr.sessions()[0].retry_when_idle);
+    }
+
+    #[test]
+    fn retry_mark_is_spent_when_the_upload_ends_any_way() {
+        let data = tempfile::tempdir().unwrap();
+        let (mut mgr, id, local, _s) = manager_with_file(data.path(), b"a.txt");
+        user_saves(&local, b"new");
+        mgr.find_by_id_mut(id).unwrap().in_flight = true;
+        mgr.rearm_unsent();
+        assert!(mgr.sessions()[0].retry_when_idle);
+        // The upload ends in a conflict (no mark_uploaded, no failure arm).
+        let s = mgr.find_by_id_mut(id).unwrap();
+        assert!(s.end_upload(), "the first end sees the mark");
+        // A later upload on the same connection fails: it must not count as retryable.
+        s.in_flight = true;
+        assert!(!s.end_upload(), "the mark was spent by the first end");
+        assert!(!s.retry_when_idle);
     }
 
     #[test]
