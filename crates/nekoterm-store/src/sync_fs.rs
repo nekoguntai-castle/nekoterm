@@ -150,8 +150,12 @@ fn create_private_with(
         .create_new(true)
         .mode(0o600)
         .open(path)?;
-    f.write_all(bytes)?;
-    finish(&f)
+    let res = f.write_all(bytes).and_then(|()| finish(&f));
+    drop(f);
+    if res.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    res
 }
 
 #[cfg(not(unix))]
