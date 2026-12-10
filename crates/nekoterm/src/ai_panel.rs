@@ -1464,6 +1464,21 @@ impl Render for AiPanel {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_context_limit_keeps_the_end_of_the_output() {
+        let mut text = "start-of-output\n".to_string();
+        text.push_str(&"x".repeat(3 * MAX_CONTEXT_BYTES));
+        text.push_str("\nerror: the failure is here\n");
+        let cut = truncate_utf8(&text, MAX_CONTEXT_BYTES);
+        assert!(cut.len() <= MAX_CONTEXT_BYTES, "{}", cut.len());
+        assert!(cut.contains("the failure is here"), "the end is kept");
+        assert!(!cut.contains("start-of-output"), "the start is dropped");
+        assert!(cut.contains("omitted"), "the cut is marked");
+        // A multi-byte character at the cut is not split.
+        let wide = "\u{3042}".repeat(MAX_CONTEXT_BYTES);
+        assert!(truncate_utf8(&wide, MAX_CONTEXT_BYTES).len() <= MAX_CONTEXT_BYTES);
+    }
+
     use super::*;
 
     pub(super) fn test_msg(role: &'static str, text: impl Into<String>) -> UiChatMessage {
