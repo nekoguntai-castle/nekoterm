@@ -57,7 +57,7 @@ pub fn chosen(s: &AppSettings) -> Osc52Mode {
 /// The toast shown when a program set the clipboard (never the text itself).
 pub const TOAST: &str = "Clipboard set by the remote";
 
-/// Shown (at most once per pane per [`SET_TOAST_GAP`]) when a write from a pane without focus was
+/// Shown (at most once per pane per [`BLOCKED_TOAST_GAP`]) when a write from a pane without focus was
 /// refused. Never the text.
 pub const BLOCKED_TOAST: &str = "Clipboard write from a background tab was blocked";
 
@@ -86,7 +86,13 @@ impl<K: Hash + Eq + Copy> PaneGate<K> {
 
     /// May `key` have one now? Counts as taken when it says yes.
     pub fn allow(&mut self, key: K, now: Instant) -> bool {
-        let _ = (key, now, &self.gap, &mut self.last);
+        let gap = self.gap;
+        self.last
+            .retain(|_, at| now.saturating_duration_since(*at) < gap);
+        if self.last.contains_key(&key) {
+            return false;
+        }
+        self.last.insert(key, now);
         true
     }
 }
@@ -238,8 +244,14 @@ mod tests {
         let mut g = PaneGate::new(gap);
         let t0 = Instant::now();
         assert!(g.allow(1u32, t0));
-        assert!(!g.allow(1, t0 + Duration::from_secs(1)), "a burst is one toast");
-        assert!(g.allow(2, t0 + Duration::from_secs(1)), "another pane has its own");
+        assert!(
+            !g.allow(1, t0 + Duration::from_secs(1)),
+            "a burst is one toast"
+        );
+        assert!(
+            g.allow(2, t0 + Duration::from_secs(1)),
+            "another pane has its own"
+        );
         assert!(!g.allow(1, t0 + Duration::from_secs(4)));
         assert!(g.allow(1, t0 + gap), "after the gap it may again");
         assert!(!g.allow(1, t0 + gap + Duration::from_secs(1)));
