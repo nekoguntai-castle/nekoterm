@@ -69,7 +69,7 @@ check() { if eval "$2"; then echo "ok:   $1"; else echo "FAIL: $1"; FAIL=1; fi; 
 . "$ROOT/scripts/lib-shot.sh"
 key() { $XI key "$1"; sleep "${2:-0.25}"; }
 alive() { kill -0 "$APP" 2>/dev/null; }
-until_ok() { for _ in $(seq $(( ${2:-15} * 5 ))); do eval "$1" >/dev/null 2>&1 && return 0; sleep 0.2; done; return 1; }
+until_ok() { local end=$((SECONDS + ${2:-15})); while :; do eval "$1" >/dev/null 2>&1 && return 0; [ "$SECONDS" -ge "$end" ] && return 1; sleep 0.2; done; }  # a deadline, not a count: a slow check (a screenshot) cannot stretch it
 wait_for() { for _ in $(seq $(( ${3:-15} * 5 ))); do grep -aqF -- "$2" "$1" 2>/dev/null && return 0; sleep 0.2; done; return 1; }
 run() { $XI seq type "$1" key Return sleep "${2:-0.3}"; }
 pid_alive() { [ -s "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null; }
