@@ -134,6 +134,41 @@ pub fn shown_dir(
     }
 }
 
+/// Why there is no output of the last command to copy (`ShellState::last_output_checked`). One
+/// sentence for each: only "no integration" is about the shell setup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LastOutputMiss {
+    /// This pane has no terminal (a notice, a files pane).
+    NoTerminal,
+    /// A full-screen program is showing: the marks are not read there.
+    FullScreen,
+    /// No prompt mark ever arrived in this session.
+    NoIntegration,
+    /// Marks arrive, but no command has finished yet.
+    NoFinishedCommand,
+    /// The output scrolled out of the history.
+    ScrolledOut,
+    /// The last command printed nothing.
+    Empty,
+}
+
+impl LastOutputMiss {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::NoTerminal => "This pane has no terminal output to copy.",
+            Self::FullScreen => "A full-screen program is showing: nothing to copy until it ends.",
+            Self::NoIntegration => {
+                "No output to copy: this shell does not send prompt marks (palette: Show shell integration setup)."
+            }
+            Self::NoFinishedCommand => {
+                "No command has finished yet, so there is no output to copy."
+            }
+            Self::ScrolledOut => "The last command's output has scrolled out of the history.",
+            Self::Empty => "The last command printed nothing.",
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct ShellState {
     /// The last directory the program reported. `None` until one arrives.
@@ -533,13 +568,31 @@ impl ShellState {
     }
 
     /// The text of the last command's output that ended, and whether it was cut at
-    /// [`MAX_COPY_BYTES`]. `None` when there is none (or it scrolled out of the history).
+    /// [`MAX_COPY_BYTES`]. `None` when there is none; [`last_output_checked`] says why.
     pub fn last_output<T>(&mut self, term: &Term<T>) -> Option<(String, bool)> {
+        self.last_output_checked(term).ok()
+    }
+
+    /// [`last_output`](Self::last_output) with the reason when there is nothing to copy.
+    pub fn last_output_checked<T>(
+        &mut self,
+        term: &Term<T>,
+    ) -> Result<(String, bool), LastOutputMiss> {
         if !self.sync(term) {
-            return None;
+            return Err(LastOutputMiss::FullScreen);
         }
-        let (start, end) = self.marks.last_output()?;
-        output_text(term, start, end)
+        if !self.mark_seen {
+            return Err(LastOutputMiss::NoIntegration);
+        }
+        let (start, end) = self
+            .marks
+            .last_output()
+            .ok_or(LastOutputMiss::NoFinishedCommand)?;
+        let (text, cut) = output_text(term, start, end).ok_or(LastOutputMiss::ScrolledOut)?;
+        if text.is_empty() {
+            return Err(LastOutputMiss::Empty);
+        }
+        Ok((text, cut))
     }
 
     /// Read the command currently being edited on the primary screen for pre-Enter inspection.
@@ -1829,6 +1882,43 @@ mod tests {
 
         // Live queries with epoch 1 still see the live mark.
         assert_eq!(r.st.gutter_blocks_for(live_meta).len(), 1);
+    }
+
+    #[test]
+    fn last_output_says_why_there_is_nothing_to_copy() {
+        let mut r = Rig::new(40, 20, 100);
+        // No mark ever arrived: the shell has no integration.
+        assert_eq!(
+            r.st.last_output_checked(&r.term),
+            Err(LastOutputMiss::NoIntegration)
+        );
+        // A prompt, no command ended yet.
+        r.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        assert_eq!(
+            r.st.last_output_checked(&r.term),
+            Err(LastOutputMiss::NoFinishedCommand)
+        );
+        // A command that printed nothing.
+        r.command("quiet", 0, 0);
+        assert_eq!(
+            r.st.last_output_checked(&r.term),
+            Err(LastOutputMiss::Empty)
+        );
+        // A command with output copies.
+        r.command("loud", 2, 0);
+        let (text, cut) = r.st.last_output_checked(&r.term).expect("copies");
+        assert!(!cut && text.starts_with("loud-out-0"), "{text}");
+        // Every reason has its own sentence.
+        let all = [
+            LastOutputMiss::NoTerminal,
+            LastOutputMiss::FullScreen,
+            LastOutputMiss::NoIntegration,
+            LastOutputMiss::NoFinishedCommand,
+            LastOutputMiss::ScrolledOut,
+            LastOutputMiss::Empty,
+        ];
+        let texts: std::collections::HashSet<_> = all.iter().map(|m| m.message()).collect();
+        assert_eq!(texts.len(), all.len());
     }
 
     #[test]

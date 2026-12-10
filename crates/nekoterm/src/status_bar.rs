@@ -45,7 +45,7 @@ pub struct StatusBarInput {
     /// The pane records an asciicast: that beats a "log off" mark, as on the tab.
     pub casting: bool,
     pub broadcast: Option<broadcast::Scope>,
-    pub active_transfers: usize,
+    pub transfers: crate::transfers_view::TransferCounts,
     pub sync_indicator: Option<SyncStatusBadge>,
 }
 
@@ -79,8 +79,10 @@ impl StatusBarModel {
             broadcast::Scope::Tab => "BROADCAST TAB",
             broadcast::Scope::All => "BROADCAST ALL",
         });
-        let transfers = (input.active_transfers > 0)
-            .then(|| format!("Transfers: {} active", input.active_transfers));
+        let transfers = input
+            .transfers
+            .in_all_windows()
+            .map(|t| format!("Transfers: {t}"));
         let sync_indicator = input.sync_indicator.map(|mut badge| {
             badge.label = display_text(badge.label.trim(), 48);
             badge.tooltip = display_text(badge.tooltip.trim(), 160);
@@ -308,7 +310,10 @@ mod tests {
             logging_stopped: true,
             casting: false,
             broadcast: Some(broadcast::Scope::Tab),
-            active_transfers: 2,
+            transfers: crate::transfers_view::TransferCounts {
+                unfinished: 2,
+                paused: 1,
+            },
             sync_indicator: Some(SyncStatusBadge {
                 kind: SyncBadgeKind::Conflict,
                 label: "Sync conflict (1)\x1b\u{202e}".into(),
@@ -325,7 +330,10 @@ mod tests {
             "recording wins over a stopped mark"
         );
         assert_eq!(m.broadcast, Some("BROADCAST TAB"));
-        assert_eq!(m.transfers.as_deref(), Some("Transfers: 2 active"));
+        assert_eq!(
+            m.transfers.as_deref(),
+            Some("Transfers: 2 in all windows (1 paused)")
+        );
         assert_eq!(
             m.sync_indicator.as_ref().map(|b| b.label.as_str()),
             Some("Sync conflict (1)")
@@ -343,7 +351,7 @@ mod tests {
             logging_stopped: false,
             casting: false,
             broadcast: Some(broadcast::Scope::All),
-            active_transfers: 0,
+            transfers: Default::default(),
             sync_indicator: None,
         });
         assert_eq!(m.dimensions, None);

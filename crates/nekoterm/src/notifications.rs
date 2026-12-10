@@ -69,11 +69,24 @@ pub fn format_toast(tab_label: &str, title: &str, body: &str) -> String {
     crate::ui::display::message_text(&raw)
 }
 
+/// `text` with "(+N more)" when `more` notices were held back by a rate limit since the last
+/// one shown (nothing added for 0).
+pub fn with_more(text: String, more: usize) -> String {
+    match (more, text.is_empty()) {
+        (0, _) => text,
+        (n, true) => format!("+{n} more"),
+        (n, false) => format!("{text} (+{n} more)"),
+    }
+}
+
 /// Per-pane bounded, rate-limited notification queue.
 #[derive(Default)]
 pub struct NotificationQueue {
     items: VecDeque<TermNotification>,
     last_accepted: Option<Instant>,
+    /// Notifications refused by the rate limit since the last accepted one: the next accepted one
+    /// says so ("+N more"), so a flood leaves a trace.
+    suppressed: usize,
 }
 
 impl std::fmt::Debug for NotificationQueue {
@@ -94,12 +107,14 @@ impl NotificationQueue {
         if let Some(prev) = self.last_accepted
             && now.saturating_duration_since(prev) < RATE_LIMIT
         {
+            self.suppressed += 1;
             return false;
         }
         self.last_accepted = Some(now);
         if self.items.len() >= MAX_QUEUED {
             self.items.pop_front();
         }
+        let body = with_more(body, std::mem::take(&mut self.suppressed));
         self.items.push_back(TermNotification { title, body });
         true
     }
@@ -162,8 +177,18 @@ mod tests {
         let drained = q.take_all();
         assert_eq!(drained.len(), 2);
         assert_eq!(drained[0].body, "First");
-        assert_eq!(drained[1].body, "Second");
+        assert_eq!(
+            drained[1].body, "Second (+2 more)",
+            "the two refused ones leave a trace on the next one"
+        );
         assert!(q.take_all().is_empty());
+    }
+
+    #[test]
+    fn with_more_names_what_the_rate_limit_held_back() {
+        assert_eq!(with_more("Done".into(), 0), "Done");
+        assert_eq!(with_more("Done".into(), 3), "Done (+3 more)");
+        assert_eq!(with_more(String::new(), 1), "+1 more");
     }
 
     #[test]

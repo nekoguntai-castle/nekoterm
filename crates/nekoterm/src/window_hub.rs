@@ -3647,23 +3647,23 @@ pub fn focus_pane_across_windows(local_window: WindowId, pane_id: PaneId, cx: &m
 /// Total unfinished SFTP + in-band transfers across all open windows.
 /// When `local` is `Some((win, count))`, uses `count` directly for `win` without re-reading its `Root`.
 pub fn active_transfers_across_windows_with_local(
-    local: Option<(WindowId, usize)>,
+    local: Option<(WindowId, crate::transfers_view::TransferCounts)>,
     cx: &App,
-) -> usize {
-    let mut total = 0usize;
+) -> crate::transfers_view::TransferCounts {
+    let mut total = crate::transfers_view::TransferCounts::default();
     let mut saw_local = false;
     for (id, _, root) in live_windows(cx) {
         if let Some((local_id, local_count)) = local
             && id == local_id
         {
-            total += local_count;
+            total = total.plus(local_count);
             saw_local = true;
         } else if let Some(r) = root.upgrade() {
-            total += r.read(cx).unified_active_transfers_public(cx);
+            total = total.plus(r.read(cx).unified_active_transfers_public(cx));
         }
     }
     if !saw_local && let Some((_, local_count)) = local {
-        total += local_count;
+        total = total.plus(local_count);
     }
     total
 }

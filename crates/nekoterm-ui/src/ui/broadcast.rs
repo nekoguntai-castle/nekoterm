@@ -720,7 +720,7 @@ pub fn bar_text(scope: Scope, s: &Summary) -> String {
         notes.push(format!("{} hidden by zoom", s.hidden_by_zoom));
     }
     if s.left > 0 {
-        notes.push(format!("{} left", s.left));
+        notes.push(format!("{} left the broadcast", s.left));
     }
     if !notes.is_empty() {
         t.push_str(" (");
@@ -967,7 +967,10 @@ mod tests {
             t.contains("1 hidden by zoom") && t.contains("2 in other tabs"),
             "{t}"
         );
-        assert!(t.contains("1 left") && t.contains("all tabs"), "{t}");
+        assert!(
+            t.contains("1 left the broadcast") && t.contains("all tabs"),
+            "{t}"
+        );
     }
 
     #[test]
@@ -977,7 +980,10 @@ mod tests {
             left: 1,
             ..Summary::default()
         };
-        assert_eq!(bar_text(Scope::Tab, &s), "Typing goes to 1 pane (1 left)");
+        assert_eq!(
+            bar_text(Scope::Tab, &s),
+            "Typing goes to 1 pane (1 left the broadcast)"
+        );
     }
 
     #[test]
