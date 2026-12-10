@@ -37,6 +37,16 @@ pub(super) enum TabCopy {
     SaveLayout,
 }
 
+impl TabCopy {
+    /// The short note a disabled menu entry carries after its name.
+    pub(super) fn menu_hint(self) -> &'static str {
+        match self {
+            TabCopy::Duplicate => "use New tmux window",
+            TabCopy::SaveLayout => "not for tmux windows",
+        }
+    }
+}
+
 /// The one rule for copying a tab: a tmux window is never duplicated or captured. Its panes are
 /// virtual (a local pane opened from the gateway's bookmark), so a copy would open the gateway's
 /// plain SSH login or a new local shell, not the window. `Some(reason)` is the refusal, shown in
@@ -49,7 +59,7 @@ pub(super) fn tmux_window_copy_refusal(
         return None;
     }
     Some(match copy {
-        TabCopy::Duplicate => "A tmux window can't be duplicated; use New window",
+        TabCopy::Duplicate => "A tmux window can't be duplicated; use New tmux window",
         TabCopy::SaveLayout => "A tmux window can't be saved to a layout",
     })
 }
@@ -59,7 +69,7 @@ pub(super) fn tmux_window_copy_refusal(
 fn tmux_window_menu_items() -> Vec<MenuItem> {
     let disabled = |id: &str, name: &str, copy: TabCopy| {
         let label = match tmux_window_copy_refusal(true, copy) {
-            Some(reason) => format!("{name}: {reason}"),
+            Some(_) => format!("{name} ({})", copy.menu_hint()),
             None => name.to_string(),
         };
         MenuItem::new(id, label).enabled(false)
@@ -323,6 +333,7 @@ fn menu_items(
 fn append_layout_items(
     items: &mut Vec<MenuItem>,
     layouts: &[nekoterm_store::layouts::SavedLayout],
+    save_refused: bool,
 ) {
     let mut first = true;
     for l in layouts {
@@ -336,7 +347,18 @@ fn append_layout_items(
         first = false;
         items.push(item);
     }
-    let mut save = MenuItem::new("save_current", "Save current tab as layout...");
+    let mut save = MenuItem::new(
+        "save_current",
+        if save_refused {
+            format!(
+                "Save current tab as layout... ({})",
+                TabCopy::SaveLayout.menu_hint()
+            )
+        } else {
+            "Save current tab as layout...".to_string()
+        },
+    )
+    .enabled(!save_refused);
     if !items.is_empty() {
         save = save.separator();
     }
@@ -950,6 +972,12 @@ impl Root {
 
     /// Why tab `tab_id` cannot be copied (duplicated or saved as a layout), if it cannot: the one
     /// rule ([`tmux_window_copy_refusal`]) the menu, the actions and the capture all ask.
+    /// [`Self::tab_copy_refusal`] for the active tab: what the "+" menu and the sidebar ask.
+    pub(super) fn active_tab_copy_refusal(&self, copy: TabCopy) -> Option<&'static str> {
+        let id = self.ws.tabs.get(self.ws.active)?.id;
+        self.tab_copy_refusal(id, copy)
+    }
+
     pub(super) fn tab_copy_refusal(&self, tab_id: u64, copy: TabCopy) -> Option<&'static str> {
         tmux_window_copy_refusal(self.is_tmux_tab(tab_id), copy)
     }
@@ -1284,12 +1312,13 @@ impl Root {
             p.update(cx, |p, cx| p.set_shells(profiles.clone(), cx));
         }
         let layouts = self.layouts.clone();
+        let save_refused = self.active_tab_copy_refusal(TabCopy::SaveLayout).is_some();
         if let Some(ActiveMenu::Shell(sm)) = &mut self.active_menu {
             let keys = crate::shell_picker::MenuKeys::from_labels(|a| self.keymap.label(a));
             let new_plan = crate::shell_picker::build_menu(&profiles, &keys);
             if sm.plan != new_plan {
                 let mut items = new_plan.items.clone();
-                append_layout_items(&mut items, &layouts);
+                append_layout_items(&mut items, &layouts, save_refused);
                 sm.plan = new_plan;
                 sm.menu.update(cx, |m, cx| m.set_items(items, cx));
             }
@@ -1336,7 +1365,8 @@ impl Root {
         let keys = crate::shell_picker::MenuKeys::from_labels(|a| self.keymap.label(a));
         let plan = crate::shell_picker::build_menu(profiles, &keys);
         let mut items = plan.items.clone();
-        append_layout_items(&mut items, &self.layouts);
+        let save_refused = self.active_tab_copy_refusal(TabCopy::SaveLayout).is_some();
+        append_layout_items(&mut items, &self.layouts, save_refused);
         let menu = cx.new(|cx| ContextMenu::new(items, at, self.palette, cx));
         let sub = cx.subscribe_in(&menu, window, move |this, m, ev: &MenuEvent, window, cx| {
             let open = match this.active_menu.take() {
@@ -1812,7 +1842,25 @@ mod tests {
         assert!(
             tmux_window_copy_refusal(true, TabCopy::Duplicate)
                 .expect("refused")
-                .contains("New window")
+                .contains("New tmux window")
+        );
+    }
+
+    #[test]
+    fn the_plus_menus_save_entry_is_off_on_a_tmux_window_with_the_reason() {
+        let mut on = Vec::new();
+        append_layout_items(&mut on, &[], false);
+        let save = on.iter().find(|i| i.id == "save_current").expect("save");
+        assert!(save.enabled);
+        assert_eq!(save.label, "Save current tab as layout...");
+        let mut off = Vec::new();
+        append_layout_items(&mut off, &[], true);
+        let save = off.iter().find(|i| i.id == "save_current").expect("save");
+        assert!(!save.enabled);
+        assert!(
+            save.label.contains(TabCopy::SaveLayout.menu_hint()),
+            "{}",
+            save.label
         );
     }
 
@@ -1827,7 +1875,8 @@ mod tests {
             let item = by_id(id);
             assert!(!item.enabled, "{id}");
             let reason = tmux_window_copy_refusal(true, copy).expect("refused");
-            assert!(item.label.contains(reason), "{}", item.label);
+            assert!(item.label.contains(copy.menu_hint()), "{}", item.label);
+            assert!(reason.contains("tmux window"));
         }
         assert!(by_id("rename").enabled && by_id("close").enabled);
     }
