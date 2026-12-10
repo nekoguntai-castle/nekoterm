@@ -24,6 +24,10 @@ const MAX_KEY_ATTEMPTS: usize = 5;
 const MAX_PASSWORD_ATTEMPTS: u32 = 3;
 const MAX_KBD_ROUNDS: usize = 8;
 const MAX_PASSPHRASE_ATTEMPTS: u32 = 3;
+/// How many times a server may answer "partial success" before the login is given up. A server
+/// that always does (two methods that each only move to the other) would otherwise ask for the
+/// same password again and again.
+const MAX_PARTIAL_ROUNDS: usize = 8;
 
 pub(crate) struct AuthCtx<'a> {
     pub ep: &'a Endpoint,
@@ -125,6 +129,7 @@ pub(crate) async fn authenticate(
         }
     }
     let mut attempted: HashSet<AuthMethod> = HashSet::new();
+    let mut partial_rounds = 0usize;
     loop {
         let mut progressed = false;
         for &m in &ctx.ep.auth {
@@ -157,6 +162,14 @@ pub(crate) async fn authenticate(
                 Outcome::Failed { partial } => {
                     st.tried.push(method_name(m).to_string());
                     if partial {
+                        partial_rounds += 1;
+                        if partial_rounds >= MAX_PARTIAL_ROUNDS {
+                            st.tried.dedup();
+                            st.tried.push(format!(
+                                "gave up: the server answered partial success {MAX_PARTIAL_ROUNDS} times without accepting the login"
+                            ));
+                            return Err(SshError::AuthFailed { tried: st.tried });
+                        }
                         // The server moved to the next stage: earlier methods may be needed again.
                         attempted.clear();
                         attempted.insert(m);
@@ -760,18 +773,31 @@ async fn load_key(ctx: &AuthCtx<'_>, path: &Path) -> Result<Loaded, SshError> {
             info.algorithm
         )));
     }
+    // The file is read once (bounded); every attempt decodes this text.
     let p = path.to_path_buf();
-    let first = tokio::task::spawn_blocking(move || russh::keys::load_secret_key(&p, None))
+    let text = match tokio::task::spawn_blocking(move || read_key_text(&p))
+        .await
+        .map_err(|e| SshError::Io(e.to_string()))?
+    {
+        Ok(t) => Arc::new(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Loaded::Skip("not found".into()));
+        }
+        Err(e) => return Ok(Loaded::Skip(e.to_string())),
+    };
+    let t = text.clone();
+    let first = tokio::task::spawn_blocking(move || russh::keys::decode_secret_key(&t, None))
         .await
         .map_err(|e| SshError::Io(e.to_string()))?;
     match first {
         Ok(k) => return Ok(Loaded::Key(Box::new(k))),
         Err(russh::keys::Error::KeyIsEncrypted) => {}
-        Err(russh::keys::Error::IO(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Loaded::Skip("not found".into()));
-        }
         Err(e) => return Ok(Loaded::Skip(e.to_string())),
     }
+    // A legacy PEM (Proc-Type: 4,ENCRYPTED) has no check value: a wrong passphrase mostly fails
+    // on padding but, 1 time in about 256, leaves valid padding and fails later, in the key
+    // parser. For such a file every decode error after a passphrase was supplied means "wrong".
+    let legacy_pem = is_legacy_encrypted_pem(text.as_bytes());
     for attempt in 1..=MAX_PASSPHRASE_ATTEMPTS {
         let Some(pass) = ctx
             .prompter
@@ -784,17 +810,77 @@ async fn load_key(ctx: &AuthCtx<'_>, path: &Path) -> Result<Loaded, SshError> {
         else {
             return Err(SshError::Cancelled);
         };
-        let p = path.to_path_buf();
+        let t = text.clone();
         let r = tokio::task::spawn_blocking(move || {
-            russh::keys::load_secret_key(&p, Some(pass.expose()))
+            russh::keys::decode_secret_key(&t, Some(pass.expose()))
         })
         .await
         .map_err(|e| SshError::Io(e.to_string()))?;
-        if let Ok(k) = r {
-            return Ok(Loaded::Key(Box::new(k)));
+        match r {
+            Ok(k) => return Ok(Loaded::Key(Box::new(k))),
+            Err(e) if is_wrong_passphrase(&e, legacy_pem) => {}
+            // Another reason (unsupported cipher, corrupt or mismatched key): asking again
+            // cannot help, and "wrong passphrase" would send the user the wrong way.
+            Err(e) => return Ok(Loaded::Skip(e.to_string())),
         }
     }
     Ok(Loaded::Skip("wrong passphrase".into()))
+}
+
+/// The decrypt errors a wrong passphrase causes: the OpenSSH format's check value does not
+/// match, the padding of a PKCS#5/PKCS#8 body is wrong, or PKCS#8 reports a failed decryption.
+/// Anything else (unsupported cipher or KDF, truncated or inconsistent key) is not the
+/// passphrase's fault.
+fn is_wrong_passphrase(e: &russh::keys::Error, legacy_pem: bool) -> bool {
+    use russh::keys::Error as E;
+    match e {
+        E::SshKey(russh::keys::ssh_key::Error::Crypto) | E::Unpad(_) => true,
+        E::Pkcs8(p) => p.to_string().contains("decryption failed"),
+        // A legacy PEM has no check value: after valid padding the garbage fails in the parser.
+        // An unsupported key type or cipher (and an I/O error) is not that.
+        E::Der(_) | E::Pkcs1(_) | E::Rsa(_) | E::KeyIsCorrupt => legacy_pem,
+        _ => false,
+    }
+}
+
+/// Largest key file read (private keys are a few KiB; RSA 16384 about 13 KiB).
+const MAX_KEY_FILE_BYTES: u64 = 256 * 1024;
+
+fn read_key_text(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_KEY_FILE_BYTES + 1)
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_KEY_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "key file is larger than 256 KiB",
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// Whether this is a legacy encrypted PEM: `Proc-Type: 4,ENCRYPTED` in the header block, that
+/// is between the BEGIN line and the first blank line (the same text in a comment before the
+/// key or in the body does not count).
+fn is_legacy_encrypted_pem(bytes: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    let mut in_header = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if !in_header {
+            in_header = line.starts_with("-----BEGIN ");
+            continue;
+        }
+        if line.is_empty() || !line.contains(':') {
+            return false;
+        }
+        if line == "Proc-Type: 4,ENCRYPTED" {
+            return true;
+        }
+    }
+    false
 }
 
 async fn try_keys(
@@ -1950,5 +2036,342 @@ mod tests {
             0,
             "encrypted security key must not prompt for passphrase"
         );
+    }
+
+    // ------------------------------------------------- A-2 / A-3
+
+    /// Answers every passphrase / password question with a fixed text and counts the questions.
+    struct AnsweringPrompter {
+        text: &'static str,
+        passphrases: std::sync::atomic::AtomicUsize,
+        passwords: std::sync::atomic::AtomicUsize,
+        /// Stop answering after this many password questions (a loop guard for the test).
+        password_limit: usize,
+    }
+
+    impl AnsweringPrompter {
+        fn new(text: &'static str, password_limit: usize) -> Self {
+            Self {
+                text,
+                passphrases: std::sync::atomic::AtomicUsize::new(0),
+                passwords: std::sync::atomic::AtomicUsize::new(0),
+                password_limit,
+            }
+        }
+    }
+
+    impl Prompter for AnsweringPrompter {
+        fn password(
+            &self,
+            _: PasswordRequest,
+        ) -> futures_util::future::BoxFuture<'_, Option<Secret>> {
+            let n = self
+                .passwords
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            let answer = (n <= self.password_limit).then(|| Secret::new(self.text));
+            Box::pin(async move { answer })
+        }
+        fn key_passphrase(
+            &self,
+            _: PassphraseRequest,
+        ) -> futures_util::future::BoxFuture<'_, Option<Secret>> {
+            self.passphrases
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let s = Secret::new(self.text);
+            Box::pin(async move { Some(s) })
+        }
+        fn keyboard_interactive(
+            &self,
+            _: KbdIntRequest,
+        ) -> futures_util::future::BoxFuture<'_, Option<Vec<Secret>>> {
+            Box::pin(async { None })
+        }
+        fn confirm_unknown_host(
+            &self,
+            _: super::super::prompter::UnknownHost,
+        ) -> futures_util::future::BoxFuture<'_, bool> {
+            Box::pin(async { false })
+        }
+        fn confirm_changed_host_key(
+            &self,
+            _: super::super::prompter::ChangedHostKey,
+        ) -> futures_util::future::BoxFuture<'_, bool> {
+            Box::pin(async { false })
+        }
+    }
+
+    /// A server that wants a password or keyboard-interactive and answers every attempt with
+    /// "partial success" (each method alone never completes the login).
+    #[derive(Clone)]
+    struct AlwaysPartial;
+
+    impl russh::server::Server for AlwaysPartial {
+        type Handler = AlwaysPartial;
+        fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self {
+            self.clone()
+        }
+    }
+
+    impl russh::server::Handler for AlwaysPartial {
+        type Error = russh::Error;
+
+        async fn auth_none(&mut self, _user: &str) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Reject {
+                proceed_with_methods: Some(russh::MethodSet::from(
+                    &[MethodKind::Password, MethodKind::KeyboardInteractive][..],
+                )),
+                partial_success: false,
+            })
+        }
+
+        async fn auth_password(
+            &mut self,
+            _user: &str,
+            _password: &str,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Reject {
+                proceed_with_methods: Some(russh::MethodSet::from(
+                    &[MethodKind::Password, MethodKind::KeyboardInteractive][..],
+                )),
+                partial_success: true,
+            })
+        }
+
+        async fn auth_keyboard_interactive<'a>(
+            &'a mut self,
+            _user: &str,
+            _submethods: &str,
+            _response: Option<russh::server::Response<'a>>,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Reject {
+                proceed_with_methods: Some(russh::MethodSet::from(
+                    &[MethodKind::Password, MethodKind::KeyboardInteractive][..],
+                )),
+                partial_success: true,
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_that_always_answers_partial_success_does_not_prompt_forever() {
+        use super::super::{ConnectOptions, SshConnection, StrictHostKeyChecking};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("key");
+        let cfg = Arc::new(russh::server::Config {
+            keys: vec![host_key],
+            auth_rejection_time: Duration::from_millis(1),
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            ..Default::default()
+        });
+        let srv = tokio::spawn(async move {
+            use russh::server::Server as _;
+            let mut s = AlwaysPartial;
+            if let Ok((stream, addr)) = listener.accept().await {
+                let handler = s.new_client(Some(addr));
+                let _ = russh::server::run_stream(cfg, stream, handler).await;
+            }
+        });
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut opts = ConnectOptions::new("127.0.0.1", port, "tester");
+        opts.target.auth = vec![AuthMethod::Password, AuthMethod::KeyboardInteractive];
+        opts.target.identities_only = true;
+        opts.target.agent_socket = Some("/nonexistent/agent.sock".into());
+        opts.known_hosts = Some(tmp.path().join("known_hosts"));
+        opts.strict_host_key_checking = StrictHostKeyChecking::No;
+        opts.connect_timeout_secs = 10;
+        // The guard stops a loop that never ends: after 60 questions the prompter says "cancel".
+        let prompter = Arc::new(AnsweringPrompter::new("pw", 60));
+        let r = SshConnection::connect(&opts, prompter.clone()).await;
+        let asked = prompter.passwords.load(std::sync::atomic::Ordering::SeqCst);
+        match r {
+            Err(SshError::AuthFailed { tried }) => {
+                assert!(
+                    tried.iter().any(|t| t.contains("partial")),
+                    "the error says why: {tried:?}"
+                );
+            }
+            Err(e) => panic!("expected AuthFailed, got {e} after {asked} password questions"),
+            Ok(_) => panic!("a server that never accepts must not let the login succeed"),
+        }
+        assert!(asked <= 10, "{asked} password questions");
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn a_key_that_fails_for_another_reason_than_the_passphrase_is_skipped_with_that_reason() {
+        use russh::keys::ssh_key::LineEnding;
+        let mut rng = rand::rng();
+        let a = PrivateKey::random(&mut rng, Algorithm::Ed25519).expect("a");
+        let b = PrivateKey::random(&mut rng, Algorithm::Ed25519).expect("b");
+        let enc = a.encrypt(&mut rng, "right").expect("encrypt");
+        // Put another key's public half into the (unencrypted) header: the passphrase
+        // is right, the decrypted pair does not match the header.
+        let mut bytes = enc.to_bytes().expect("bytes").to_vec();
+        // (The binary form is edited, then written out again as PEM text.)
+        let pa = a.public_key().key_data().ed25519().expect("ed").0;
+        let pb = b.public_key().key_data().ed25519().expect("ed").0;
+        let at = bytes
+            .windows(32)
+            .position(|w| w == pa)
+            .expect("header holds the public key");
+        bytes[at..at + 32].copy_from_slice(&pb);
+        let odd = PrivateKey::from_bytes(&bytes).expect("still parses");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("id_odd");
+        std::fs::write(
+            &path,
+            odd.to_openssh(LineEnding::LF).expect("pem").as_bytes(),
+        )
+        .expect("write");
+
+        let ep = Endpoint::new("host.example", 22, "alice");
+        let prompter = AnsweringPrompter::new("right", 0);
+        let ctx = AuthCtx {
+            ep: &ep,
+            prompter: &prompter,
+            net_timeout: Duration::from_secs(5),
+            hop: test_hop(),
+            legacy: false,
+            loss: no_loss(),
+        };
+        match load_key(&ctx, &path).await.expect("load_key") {
+            Loaded::Skip(msg) => assert!(
+                !msg.contains("wrong passphrase"),
+                "the real reason is shown: {msg}"
+            ),
+            Loaded::Key(_) => panic!("a mismatched key must not load"),
+        }
+        assert_eq!(
+            prompter
+                .passphrases
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a right passphrase is not asked for again"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wrong_passphrase_is_asked_again_and_then_reported_as_wrong() {
+        let mut rng = rand::rng();
+        let a = PrivateKey::random(&mut rng, Algorithm::Ed25519).expect("a");
+        let enc = a.encrypt(&mut rng, "right").expect("encrypt");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("id_enc");
+        std::fs::write(
+            &path,
+            enc.to_openssh(russh::keys::ssh_key::LineEnding::LF)
+                .expect("pem")
+                .as_bytes(),
+        )
+        .expect("write");
+        let ep = Endpoint::new("host.example", 22, "alice");
+        let prompter = AnsweringPrompter::new("wrong", 0);
+        let ctx = AuthCtx {
+            ep: &ep,
+            prompter: &prompter,
+            net_timeout: Duration::from_secs(5),
+            hop: test_hop(),
+            legacy: false,
+            loss: no_loss(),
+        };
+        match load_key(&ctx, &path).await.expect("load_key") {
+            Loaded::Skip(msg) => assert!(msg.contains("wrong passphrase"), "{msg}"),
+            Loaded::Key(_) => panic!("wrong passphrase must not load"),
+        }
+        assert_eq!(
+            prompter
+                .passphrases
+                .load(std::sync::atomic::Ordering::SeqCst),
+            MAX_PASSPHRASE_ATTEMPTS as usize
+        );
+    }
+
+    /// A legacy encrypted PEM (AES-128-CBC) with a wrong passphrase decrypts to garbage whose
+    /// padding is, by chance (about 1 in 256), valid: then the failure is a DER error, not a
+    /// padding error. That is still "wrong passphrase".
+    #[tokio::test]
+    async fn a_legacy_pem_whose_wrong_passphrase_gives_valid_padding_is_asked_again() {
+        use base64::Engine as _;
+        let pem_for = |n: u32| {
+            let mut body = [0u8; 48]; // a multiple of 3: no base64 padding
+            // The last blocks decide the padding, so the counter goes there.
+            body[40..44].copy_from_slice(&n.to_be_bytes());
+            body[16..20].copy_from_slice(&n.to_be_bytes());
+            format!(
+                "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,000102030405060708090a0b0c0d0e0f\n\n{}\n-----END RSA PRIVATE KEY-----\n",
+                base64::engine::general_purpose::STANDARD.encode(body)
+            )
+        };
+        // Deterministic search for a body that the wrong passphrase decrypts with valid padding.
+        let n = (0u32..100_000)
+            .find(|&n| {
+                matches!(
+                    russh::keys::decode_secret_key(&pem_for(n), Some("wrong")),
+                    Err(e) if !matches!(e, russh::keys::Error::Unpad(_))
+                )
+            })
+            .expect("some body gives valid padding");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("id_legacy");
+        std::fs::write(&path, pem_for(n)).expect("write");
+        let ep = Endpoint::new("host.example", 22, "alice");
+        let prompter = AnsweringPrompter::new("wrong", 0);
+        let ctx = AuthCtx {
+            ep: &ep,
+            prompter: &prompter,
+            net_timeout: Duration::from_secs(5),
+            hop: test_hop(),
+            legacy: false,
+            loss: no_loss(),
+        };
+        match load_key(&ctx, &path).await.expect("load_key") {
+            Loaded::Skip(msg) => assert!(msg.contains("wrong passphrase"), "{msg}"),
+            Loaded::Key(_) => panic!("must not load"),
+        }
+        assert_eq!(
+            prompter
+                .passphrases
+                .load(std::sync::atomic::Ordering::SeqCst),
+            MAX_PASSPHRASE_ATTEMPTS as usize,
+            "asked again, like for any wrong passphrase"
+        );
+    }
+
+    #[test]
+    fn only_decode_errors_of_a_legacy_pem_count_as_a_wrong_passphrase() {
+        use russh::keys::Error as E;
+        let unsupported = E::UnsupportedKeyType {
+            key_type_string: "DSA".into(),
+            key_type_raw: Vec::new(),
+        };
+        assert!(
+            !is_wrong_passphrase(&unsupported, true),
+            "an unsupported key type is not the passphrase's fault"
+        );
+        assert!(!is_wrong_passphrase(&E::CouldNotReadKey, false));
+        assert!(!is_wrong_passphrase(
+            &E::IO(std::io::Error::other("x")),
+            true
+        ));
+        assert!(is_wrong_passphrase(&E::KeyIsCorrupt, true));
+        assert!(!is_wrong_passphrase(&E::KeyIsCorrupt, false));
+    }
+
+    #[test]
+    fn the_legacy_marker_counts_only_in_the_header_block() {
+        let header = b"-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00\n\nAAAA\n-----END RSA PRIVATE KEY-----\n";
+        assert!(is_legacy_encrypted_pem(header));
+        let crlf = b"-----BEGIN RSA PRIVATE KEY-----\r\nProc-Type: 4,ENCRYPTED\r\nDEK-Info: AES-128-CBC,00\r\n\r\nAAAA\r\n-----END RSA PRIVATE KEY-----\r\n";
+        assert!(is_legacy_encrypted_pem(crlf));
+        // The same text elsewhere (a comment line before the key, the body) is not the header.
+        let elsewhere = b"# Proc-Type: 4,ENCRYPTED\n-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n";
+        assert!(!is_legacy_encrypted_pem(elsewhere));
+        let in_body = b"-----BEGIN RSA PRIVATE KEY-----\n\nProc-Type: 4,ENCRYPTED\n-----END RSA PRIVATE KEY-----\n";
+        assert!(!is_legacy_encrypted_pem(in_body));
     }
 }
