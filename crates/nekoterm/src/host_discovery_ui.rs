@@ -339,6 +339,50 @@ pub fn saved_match<'a>(
     })
 }
 
+/// What Connect does for one row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConnectIntent {
+    /// The row is saved: open that bookmark, so its user, key, jump host, forwards, profile and
+    /// start directory apply (the normal bookmark connect path).
+    Bookmark(String),
+    /// An unsaved SSH row: quick connect.
+    Quick(String),
+    /// An unsaved local-command row (SSM, WSL, Multipass, Lima).
+    Local { title: String, connect: HostConnect },
+}
+
+/// The one decision from a row and the current bookmarks to what Connect opens. `Err` is the
+/// message to show when the row cannot be connected at all.
+pub fn connect_intent(
+    host: &DiscoveredHost,
+    saved: &[SavedBookmark],
+) -> Result<ConnectIntent, String> {
+    if let Some(bm) = saved_match(host, saved) {
+        return Ok(ConnectIntent::Bookmark(bm.id.clone()));
+    }
+    match &host.connect {
+        HostConnect::Ssh {
+            host: ssh_host,
+            port,
+            user,
+        } => quick_connect_target(ssh_host, *port, user.as_deref())
+            .map(ConnectIntent::Quick)
+            .ok_or_else(|| "Host address is not valid for SSH.".to_string()),
+        HostConnect::LocalPty { .. } => {
+            local_spawn_spec(&host.connect, 80, 24).map_err(|e| e.to_string())?;
+            let title = if host.name.is_empty() {
+                host.address.clone()
+            } else {
+                host.name.clone()
+            };
+            Ok(ConnectIntent::Local {
+                title,
+                connect: host.connect.clone(),
+            })
+        }
+    }
+}
+
 /// The text of one source's line in the Sources list for an `Ok` or `Error` status (a `Disabled`
 /// line is built in `render`). An AWS line names the context the listing ran in, when known.
 pub fn source_line(
@@ -499,48 +543,29 @@ impl HostDiscoveryDialog {
     }
 
     fn connect_host(&mut self, host: &DiscoveredHost, cx: &mut Context<Self>) {
-        match &host.connect {
-            HostConnect::Ssh {
-                host: ssh_host,
-                port,
-                user,
-            } => {
-                let Some(target) = quick_connect_target(ssh_host, *port, user.as_deref()) else {
-                    cx.emit(AppRequest::Toast(
-                        crate::ui::toast::ToastLevel::Error,
-                        "Host address is not valid for SSH.".into(),
-                    ));
-                    return;
-                };
-                if !self.in_flight.begin() {
-                    return;
-                }
-                cx.emit(AppRequest::ConnectQuick(target));
-                cx.emit(AppRequest::CloseDialog);
+        let intent = match connect_intent(host, &self.saved) {
+            Ok(intent) => intent,
+            Err(message) => {
+                cx.emit(AppRequest::Toast(
+                    crate::ui::toast::ToastLevel::Error,
+                    message,
+                ));
+                return;
             }
-            HostConnect::LocalPty { .. } => {
-                if let Err(e) = local_spawn_spec(&host.connect, 80, 24) {
-                    cx.emit(AppRequest::Toast(
-                        crate::ui::toast::ToastLevel::Error,
-                        e.to_string(),
-                    ));
-                    return;
-                }
-                if !self.in_flight.begin() {
-                    return;
-                }
-                let title = if host.name.is_empty() {
-                    host.address.clone()
-                } else {
-                    host.name.clone()
-                };
-                cx.emit(AppRequest::OpenDiscoveredLocal {
-                    title,
-                    connect: host.connect.clone(),
-                });
-                cx.emit(AppRequest::CloseDialog);
+        };
+        if !self.in_flight.begin() {
+            return;
+        }
+        match intent {
+            ConnectIntent::Bookmark(id) => {
+                cx.emit(AppRequest::Run(crate::actions::Action::OpenBookmark { id }))
+            }
+            ConnectIntent::Quick(target) => cx.emit(AppRequest::ConnectQuick(target)),
+            ConnectIntent::Local { title, connect } => {
+                cx.emit(AppRequest::OpenDiscoveredLocal { title, connect })
             }
         }
+        cx.emit(AppRequest::CloseDialog);
     }
 
     fn save_as_bookmark(&mut self, host: &DiscoveredHost, cx: &mut Context<Self>) {
@@ -1143,6 +1168,42 @@ mod tests {
         assert!(saved_match(ssm, &saved_bookmarks(&[other_account])).is_none());
         // An SSH bookmark never matches a local command and the other way round.
         assert!(saved_match(web, &saved_bookmarks(&[ssm_bm])).is_none());
+    }
+
+    #[test]
+    fn connect_on_a_saved_row_opens_the_bookmark_id() {
+        let hosts = sample_hosts();
+        let (web, ssm) = (&hosts[0], &hosts[2]);
+
+        // Unsaved rows keep their own paths.
+        assert!(matches!(
+            connect_intent(web, &[]),
+            Ok(ConnectIntent::Quick(_))
+        ));
+        assert!(matches!(
+            connect_intent(ssm, &[]),
+            Ok(ConnectIntent::Local { .. })
+        ));
+
+        // Saved rows open the bookmark by id, whatever the row's own command is.
+        let web_bm = Bookmark::new(
+            "My web",
+            Session::Ssh(SshSession {
+                host: "web-01.tailnet.ts.net".into(),
+                port: 22,
+                ..Default::default()
+            }),
+        );
+        let ssm_bm = bookmark_for_host(ssm).expect("ssm bookmark");
+        let saved = saved_bookmarks(&[web_bm.clone(), ssm_bm.clone()]);
+        assert_eq!(
+            connect_intent(web, &saved),
+            Ok(ConnectIntent::Bookmark(web_bm.id.clone()))
+        );
+        assert_eq!(
+            connect_intent(ssm, &saved),
+            Ok(ConnectIntent::Bookmark(ssm_bm.id.clone()))
+        );
     }
 
     #[test]
