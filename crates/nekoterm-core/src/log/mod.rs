@@ -747,6 +747,15 @@ fn rotated_siblings_exist(path: &Path) -> bool {
     })
 }
 
+/// Protect a log file for its owner only (see `open_private`).
+fn restrict_log_file(
+    path: &Path,
+    _existed: bool,
+    restrict: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    restrict(path)
+}
+
 /// Open for append, creating with mode 0600. `exclusive`: the file must not exist yet.
 ///
 /// Unix: never through a symbolic link (`O_NOFOLLOW`), never blocking on a FIFO (`O_NONBLOCK`),
@@ -1492,6 +1501,20 @@ pub(crate) fn timestamp(t: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A log that already exists and can be appended to but whose ACL cannot be changed (a shared
+    /// folder) keeps logging; a log made now whose protection fails is an error.
+    #[test]
+    fn a_failed_restrict_stops_a_new_log_but_not_an_existing_one() {
+        let denied = |_: &Path| -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
+        };
+        let p = Path::new("any.log");
+        assert!(restrict_log_file(p, true, denied).is_ok());
+        let e = restrict_log_file(p, false, denied).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        assert!(restrict_log_file(p, false, |_| Ok(())).is_ok());
+    }
 
     /// Windows has no mode bits: a new log file gets the protected owner/SYSTEM/Administrators DACL.
     #[cfg(windows)]
