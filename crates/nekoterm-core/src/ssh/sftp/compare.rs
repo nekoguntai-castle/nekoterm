@@ -578,7 +578,11 @@ pub fn plan_sync(
             is_dir,
             bytes,
             status: entry.status,
-            scanned: None,
+            scanned: match op {
+                SyncOp::DeleteLocal => entry.local,
+                SyncOp::DeleteRemote => entry.remote,
+                _ => None,
+            },
         };
 
         match op {
@@ -809,6 +813,14 @@ pub fn local_mkdir_rel(root: &Path, rel_path: &str) -> io::Result<()> {
 ///
 /// Returns `Ok(true)` if an item was removed, `Ok(false)` if it was already absent.
 pub fn local_remove_rel(root: &Path, rel_path: &str) -> io::Result<bool> {
+    Ok(remove_rel_inner(root, rel_path, None)? == RemoveOutcome::Removed)
+}
+
+fn remove_rel_inner(
+    root: &Path,
+    rel_path: &str,
+    scanned: Option<&EntryMeta>,
+) -> io::Result<RemoveOutcome> {
     if !is_safe_local_rel_path(rel_path, LocalNameRules::native()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -824,33 +836,39 @@ pub fn local_remove_rel(root: &Path, rel_path: &str) -> io::Result<bool> {
     };
     let mut cur = match localfs::Dir::open_root(root) {
         Ok(d) => d,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(RemoveOutcome::Gone),
         Err(e) => return Err(e),
     };
     for &seg in parents {
         match cur.open_child(OsStr::new(seg)) {
             Ok(next) => cur = next,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(RemoveOutcome::Gone),
             Err(e) => return Err(e),
         }
     }
     let leaf_os = OsStr::new(leaf);
     let Some(meta) = cur.lstat(leaf_os)? else {
-        return Ok(false);
+        return Ok(RemoveOutcome::Gone);
     };
+    if let Some(scanned) = scanned
+        && meta.kind == localfs::Kind::File
+        && changed_since_scan(scanned, Some(meta.size), meta.mtime.map(i64::from))
+    {
+        return Ok(RemoveOutcome::SkippedChanged);
+    }
     match meta.kind {
         localfs::Kind::Symlink => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "refused to delete symbolic link",
         )),
         localfs::Kind::Dir => match cur.remove_dir(leaf_os) {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Ok(()) => Ok(RemoveOutcome::Removed),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(RemoveOutcome::Gone),
             Err(e) => Err(e),
         },
         _ => match cur.remove_file(leaf_os) {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Ok(()) => Ok(RemoveOutcome::Removed),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(RemoveOutcome::Gone),
             Err(e) => Err(e),
         },
     }
@@ -860,8 +878,26 @@ pub fn local_remove_rel(root: &Path, rel_path: &str) -> io::Result<bool> {
 /// from the scan must not run. Directories are never "changed" (a delete of one is non-recursive
 /// and fails by itself when it still has content).
 pub fn changed_since_scan(scanned: &EntryMeta, size: Option<u64>, mtime_secs: Option<i64>) -> bool {
-    let _ = (scanned, size, mtime_secs);
-    false
+    if scanned.is_dir {
+        return false;
+    }
+    size != Some(scanned.size) || mtime_secs != scanned.mtime_secs
+}
+
+/// What the scan saw at each remote path the actions delete, for [`changed_since_scan`] right
+/// before the delete runs. Paths that fail validation are left out (they are never deleted).
+pub fn remote_delete_scans(
+    actions: &[PlannedAction],
+    remote_root: &RemotePath,
+) -> std::collections::HashMap<RemotePath, EntryMeta> {
+    actions
+        .iter()
+        .filter(|a| a.op == SyncOp::DeleteRemote)
+        .filter_map(|a| {
+            let meta = a.scanned?;
+            Some((join_remote_rel(remote_root, &a.rel_path).ok()?, meta))
+        })
+        .collect()
 }
 
 /// What [`local_remove_rel_checked`] did.
@@ -880,12 +916,7 @@ pub fn local_remove_rel_checked(
     rel_path: &str,
     scanned: Option<&EntryMeta>,
 ) -> io::Result<RemoveOutcome> {
-    let _ = scanned;
-    Ok(if local_remove_rel(root, rel_path)? {
-        RemoveOutcome::Removed
-    } else {
-        RemoveOutcome::Gone
-    })
+    remove_rel_inner(root, rel_path, scanned)
 }
 
 /// Compare a local directory against a remote SFTP directory asynchronously.
