@@ -12262,9 +12262,7 @@ impl Root {
             return;
         }
         // Worded for the tab the broadcast was started in: a tmux window is not "a tab".
-        let tmux_window = crate::window_hub::global_broadcast(cx)
-            .active_scope_tab()
-            .is_some_and(|t| self.tmux_virtual_tab(t).is_some());
+        let tmux_window = self.broadcast_in_tmux_window(cx);
         let local_all = self.all_panes();
         let local_eligible = self.eligible_panes(cx);
         let shown = if check_tab {
@@ -12280,11 +12278,20 @@ impl Root {
         self.broadcast_ended(ended, tmux_window, cx);
     }
 
+    /// Whether the running broadcast is of one tab that is a tmux window (read before the hub ends
+    /// it, which forgets its tab): the wording of why it ended depends on it.
+    fn broadcast_in_tmux_window(&self, cx: &gpui::App) -> bool {
+        crate::window_hub::global_broadcast(cx)
+            .active_scope_tab()
+            .is_some_and(|t| self.tmux_virtual_tab(t).is_some())
+    }
+
     fn broadcast_active_closed(&mut self, id: PaneId, cx: &mut Context<Self>) {
         if crate::window_hub::global_broadcast(cx).is_on() {
             self.publish_local_prod_panes(cx);
+            let tmux_window = self.broadcast_in_tmux_window(cx);
             let ended = crate::window_hub::broadcast_active_closed(Some(self.window_id), id, cx);
-            self.broadcast_ended(ended, false, cx);
+            self.broadcast_ended(ended, tmux_window, cx);
         }
     }
 
@@ -12352,6 +12359,7 @@ impl Root {
         let plan = broadcast::plan_delivery(source_hidden, &receivers);
         if !plan.leave.is_empty() {
             self.publish_local_prod_panes(cx);
+            let tmux_window = self.broadcast_in_tmux_window(cx);
             let ended = crate::window_hub::broadcast_leave(Some(self.window_id), &plan.leave, cx);
             self.toast(
                 ToastLevel::Info,
@@ -12359,7 +12367,7 @@ impl Root {
                     .into(),
                 cx,
             );
-            self.broadcast_ended(ended, false, cx);
+            self.broadcast_ended(ended, tmux_window, cx);
         }
         let bc = self.effective_broadcast(cx);
         plan.deliver

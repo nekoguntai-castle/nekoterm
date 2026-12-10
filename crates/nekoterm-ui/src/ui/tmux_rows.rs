@@ -46,13 +46,15 @@ pub fn session_color(index: usize, dark_theme: bool) -> Color {
     hsl(hue, sat, if dark_theme { 0.60 } else { 0.40 })
 }
 
-/// What the connection a gateway runs over is told apart by, besides its label: the bookmark it
-/// was opened from, else the address it was opened with (`PaneState::history_target`), else
-/// nothing (a local shell). Two bookmarks with one title, or two quick connects to different
-/// addresses that end up with one label, are two connections.
-pub fn connection_identity(bookmark_id: Option<&str>, target: Option<&str>) -> String {
-    match (bookmark_id, target) {
-        (Some(id), _) => format!("bookmark:{id}"),
+/// What the connection a gateway runs over is told apart by, besides its label: the host and port
+/// it is connected to (`SshView::endpoint`, which "Edit and retry" moves), else the address the
+/// pane was opened with (`PaneState::history_target`, for the other protocols), else nothing (a
+/// local shell). Not the bookmark: saving a quick connect as a bookmark, or retrying an edited
+/// bookmark against the same host, does not make another connection. Two bookmarks to different
+/// hosts with one title are two.
+pub fn connection_identity(endpoint: Option<(&str, u16)>, target: Option<&str>) -> String {
+    match (endpoint, target) {
+        (Some((host, port)), _) => format!("ssh:{}:{port}", host.to_ascii_lowercase()),
         (None, Some(t)) => format!("target:{t}"),
         (None, None) => String::new(),
     }
@@ -970,8 +972,8 @@ mod tests {
     #[test]
     fn one_label_and_session_name_on_two_connections_are_two_sessions_of_their_own_colour() {
         // Two bookmarks both titled "web", both running a session called "main".
-        let a = connection_identity(Some("bm-1"), None);
-        let b = connection_identity(Some("bm-2"), None);
+        let a = connection_identity(Some(("web-a", 22)), None);
+        let b = connection_identity(Some(("web-b", 22)), None);
         assert_ne!(a, b);
         assert_ne!(
             session_identity("web", &a, Some("main"), 2),
@@ -979,7 +981,7 @@ mod tests {
         );
         // Across many connections the colours are not all one: the connection is hashed in.
         let colours: std::collections::HashSet<usize> = (0..40)
-            .map(|i| settle_color("web", &format!("bookmark:{i}"), Some("main"), 2, None).0)
+            .map(|i| settle_color("web", &format!("ssh:web-{i}:22"), Some("main"), 2, None).0)
             .collect();
         assert!(colours.len() > 1, "{colours:?}");
         // The same connection attached from another tab still gets the same colour.
@@ -990,10 +992,30 @@ mod tests {
     }
 
     #[test]
-    fn a_connection_is_its_bookmark_else_its_address_else_nothing() {
-        assert_eq!(connection_identity(Some("b"), Some("t")), "bookmark:b");
-        assert_eq!(connection_identity(None, Some("host:22")), "target:host:22");
+    fn a_connection_is_its_endpoint_else_its_address_else_nothing() {
+        assert_eq!(
+            connection_identity(Some(("Web-01", 22)), Some("t")),
+            "ssh:web-01:22"
+        );
+        assert_eq!(connection_identity(None, Some("host:23")), "target:host:23");
         assert_eq!(connection_identity(None, None), "");
+        assert_ne!(
+            connection_identity(Some(("web", 22)), None),
+            connection_identity(Some(("web", 2222)), None)
+        );
+    }
+
+    #[test]
+    fn edit_and_retry_to_the_same_host_or_saving_as_a_bookmark_keeps_the_colour() {
+        // The key is the endpoint alone: the bookmark id (cleared by Edit and retry, set by Save
+        // as bookmark) and the old open address are not inputs, so nothing can flip it.
+        let before = connection_identity(Some(("web-01", 22)), Some("old@web-01"));
+        let after_retry = connection_identity(Some(("web-01", 22)), Some("old@other"));
+        assert_eq!(before, after_retry);
+        let c = |k: &str| settle_color("web", k, Some("main"), 2, None);
+        assert_eq!(c(&before), c(&after_retry));
+        // Retried against another host it is another connection.
+        assert_ne!(before, connection_identity(Some(("web-02", 22)), None));
     }
 
     #[test]
