@@ -888,4 +888,143 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
         drop(kept);
         srv_task.abort();
     }
+
+    /// A server that accepts the login and session channels but never answers a pty request or
+    /// a direct-tcpip open (it keeps the open handles, so the opens stay pending).
+    #[derive(Clone, Default)]
+    struct SilentSrv {
+        held: Arc<Mutex<Vec<server::ChannelOpenHandle>>>,
+    }
+
+    impl server::Server for SilentSrv {
+        type Handler = SilentSrv;
+        fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self {
+            self.clone()
+        }
+    }
+
+    impl server::Handler for SilentSrv {
+        type Error = russh::Error;
+
+        async fn auth_none(&mut self, _user: &str) -> Result<Auth, Self::Error> {
+            Ok(Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _channel: russh::Channel<server::Msg>,
+            reply: server::ChannelOpenHandle,
+            _session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+
+        async fn channel_open_direct_tcpip(
+            &mut self,
+            _channel: russh::Channel<server::Msg>,
+            _host: &str,
+            _port: u32,
+            _orig: &str,
+            _orig_port: u32,
+            reply: server::ChannelOpenHandle,
+            _session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.held
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(reply);
+            Ok(())
+        }
+    }
+
+    async fn connect_to_silent_server() -> (SshConnection, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let key = PrivateKey::from_openssh(TEST_HOST_KEY).expect("key");
+        let cfg = Arc::new(server::Config {
+            keys: vec![key],
+            auth_rejection_time: Duration::from_millis(10),
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            ..Default::default()
+        });
+        let srv_task = tokio::spawn(async move {
+            let mut srv = SilentSrv::default();
+            if let Ok((stream, addr)) = listener.accept().await {
+                let handler = server::Server::new_client(&mut srv, Some(addr));
+                let _ = server::run_stream(cfg, stream, handler).await;
+            }
+        });
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut opts = ConnectOptions::new("127.0.0.1", port, "tester");
+        opts.target.auth = vec![super::super::AuthMethod::Password];
+        opts.target.identities_only = true;
+        opts.target.agent_socket = Some("/nonexistent/agent.sock".into());
+        opts.known_hosts = Some(tmp.path().join("known_hosts"));
+        opts.strict_host_key_checking = StrictHostKeyChecking::No;
+        opts.connect_timeout_secs = 5;
+        let conn = SshConnection::connect(&opts, Arc::new(DenyPrompter))
+            .await
+            .expect("connect");
+        (conn, srv_task)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pty_request_the_server_never_answers_times_out() {
+        let (conn, srv) = connect_to_silent_server().await;
+        let r = tokio::time::timeout(
+            Duration::from_secs(20),
+            conn.open_shell(&ShellOptions::default()),
+        )
+        .await
+        .expect("the pty request must give up by itself");
+        let err = r.err().expect("no shell without an answer");
+        assert!(
+            err.to_string().contains("pty"),
+            "the error names the request: {err}"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_forwarded_connection_whose_channel_open_is_never_answered_is_closed() {
+        use tokio::io::AsyncReadExt;
+        let (conn, srv) = connect_to_silent_server().await;
+        let id = conn
+            .add_forward(ForwardSpec::Local {
+                bind_host: None,
+                bind_port: 0,
+                dest_host: "127.0.0.1".into(),
+                dest_port: 1,
+            })
+            .await
+            .expect("add local");
+        let port = conn
+            .forwards()
+            .into_iter()
+            .find(|f| f.id == id)
+            .expect("forward")
+            .bound_port;
+        let mut c = TcpStream::connect(("127.0.0.1", port)).await.expect("connect");
+        let mut buf = [0u8; 8];
+        // The client sees the connection closed once the open gave up.
+        let n = tokio::time::timeout(Duration::from_secs(20), c.read(&mut buf))
+            .await
+            .expect("the channel open must give up by itself")
+            .unwrap_or(0);
+        assert_eq!(n, 0);
+        let info = conn
+            .forwards()
+            .into_iter()
+            .find(|f| f.id == id)
+            .expect("forward");
+        assert_eq!(info.active_connections, 0, "the slot is free again");
+        assert!(
+            info.last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("no answer")),
+            "{info:?}"
+        );
+        srv.abort();
+    }
 }
