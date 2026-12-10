@@ -634,6 +634,16 @@ mod tests {
         (UNIX_EPOCH + Duration::from_secs(secs), len)
     }
 
+    /// E-4: "Edit as JSON" opens the file in a text editor; the file manager would hand it to
+    /// whatever the system has registered for .json.
+    #[test]
+    fn edit_as_json_opens_an_editor_not_the_file_manager() {
+        let src = include_str!("json_view.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(prod.contains("platform::open_in_editor("));
+        assert!(!prod.contains("open_in_file_manager"));
+    }
+
     #[test]
     fn our_own_write_is_never_read() {
         let ours = Some(st(10, 500));
