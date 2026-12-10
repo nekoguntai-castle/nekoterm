@@ -4108,6 +4108,31 @@ mod tests {
         v
     }
 
+    /// `prepare_sync` without secrets (the common case); panics on error.
+    fn prep(store: &Store, file: &Path, dir: &Path, pass: &str) -> SyncPlan {
+        prep_with(store, file, dir, pass, false, None)
+    }
+
+    /// `prepare_sync` with explicit `include_secrets` and secret store; panics on error.
+    fn prep_with(
+        store: &Store,
+        file: &Path,
+        dir: &Path,
+        pass: &str,
+        include_secrets: bool,
+        secret_store: Option<&dyn SecretStore>,
+    ) -> SyncPlan {
+        let opts = SyncOptions {
+            sync_path: file,
+            state_dir: dir,
+            passphrase: pass,
+            include_secrets,
+            secret_store,
+            kdf: WEAK,
+        };
+        prepare_sync(store, &opts).unwrap()
+    }
+
     #[test]
     fn encrypt_decrypt_round_trip_wrong_passphrase_and_tampered_aad_rejected() {
         let doc = ExportDoc::empty();
@@ -4179,18 +4204,7 @@ mod tests {
             })
             .unwrap();
 
-        let plan_a1 = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "sync-passphrase-1",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let plan_a1 = prep(&store_a, &sync_file, &dir_a, "sync-passphrase-1");
         assert_eq!(plan_a1.push_count(), 5); // g1, b1, b2, font_size, cursor_style
         assert_eq!(plan_a1.conflict_count(), 0);
         let res_a1 = apply_sync(&store_a, &plan_a1, "sync-passphrase-1", None, None).unwrap();
@@ -4199,18 +4213,7 @@ mod tests {
 
         // Machine B (fresh) pulls everything cleanly with 0 conflicts.
         let store_b = open_test_store();
-        let plan_b1 = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "sync-passphrase-1",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let plan_b1 = prep(&store_b, &sync_file, &dir_b, "sync-passphrase-1");
         assert_eq!(plan_b1.pull_count(), 5);
         assert_eq!(plan_b1.conflict_count(), 0);
         let res_b1 = apply_sync(&store_b, &plan_b1, "sync-passphrase-1", None, None).unwrap();
@@ -4233,18 +4236,7 @@ mod tests {
 
         // Touching bookmark on Machine B (usage stats) does NOT create a diff!
         store_b.touch_bookmark(&b1.id).unwrap();
-        let noop_plan = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "sync-passphrase-1",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let noop_plan = prep(&store_b, &sync_file, &dir_b, "sync-passphrase-1");
         assert!(!noop_plan.has_changes());
 
         // Now diverge:
@@ -4258,18 +4250,7 @@ mod tests {
             .create_bookmark(Bookmark::ssh("Cache", "cache.example.com", "ops"))
             .unwrap();
 
-        let plan_a2 = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "sync-passphrase-1",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let plan_a2 = prep(&store_a, &sync_file, &dir_a, "sync-passphrase-1");
         assert_eq!(plan_a2.push_count(), 2); // b1_a, b3
         assert_eq!(plan_a2.delete_remote_count(), 1); // b2
         apply_sync(&store_a, &plan_a2, "sync-passphrase-1", None, None).unwrap();
@@ -4279,18 +4260,7 @@ mod tests {
         store_b.update_bookmark(&b1_b).unwrap();
         store_b.update_settings(|st| st.font_size = 18.0).unwrap();
 
-        let mut plan_b2 = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "sync-passphrase-1",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let mut plan_b2 = prep(&store_b, &sync_file, &dir_b, "sync-passphrase-1");
         assert_eq!(plan_b2.pull_count(), 1); // b3
         assert_eq!(plan_b2.delete_local_count(), 1); // b2
         assert_eq!(plan_b2.push_count(), 1); // font_size 18.0
@@ -4321,18 +4291,7 @@ mod tests {
         store_a
             .create_bookmark(Bookmark::ssh("One", "one.example", "u"))
             .unwrap();
-        let p_a = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "pw-1",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let p_a = prep(&store_a, &sync_file, &dir_a, "pw-1");
         apply_sync(&store_a, &p_a, "pw-1", None, None).unwrap();
 
         // Machine B prepares a plan while remote is at rev 1.
@@ -4340,35 +4299,13 @@ mod tests {
         store_b
             .create_bookmark(Bookmark::ssh("Two", "two.example", "u"))
             .unwrap();
-        let plan_b = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "pw-1",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let plan_b = prep(&store_b, &sync_file, &dir_b, "pw-1");
 
         // Meanwhile Machine A pushes rev 2!
         store_a
             .create_bookmark(Bookmark::ssh("Three", "three.example", "u"))
             .unwrap();
-        let p_a2 = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "pw-1",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let p_a2 = prep(&store_a, &sync_file, &dir_a, "pw-1");
         apply_sync(&store_a, &p_a2, "pw-1", None, None).unwrap();
 
         // Machine B attempts to apply its stale plan -> MUST fail with RemoteChangedDuringReview!
@@ -4454,36 +4391,21 @@ mod tests {
         let prof = store_a.create_profile("Work", pvals).unwrap();
 
         // Sync without secrets first: verify secrets are NOT in the envelope payload.
-        let p_nosec = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "sync-pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let p_nosec = prep(&store_a, &sync_file, &dir_a, "sync-pw");
         apply_sync(&store_a, &p_nosec, "sync-pw", None, None).unwrap();
         let raw_text = std::fs::read_to_string(&sync_file).unwrap();
         assert!(!raw_text.contains("s3cr3t!"));
         assert!(!raw_text.contains("sudo systemctl"));
 
         // Now sync WITH secrets.
-        let p_sec = prepare_sync(
+        let p_sec = prep_with(
             &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "sync-pw",
-                include_secrets: true,
-                secret_store: Some(&vault_a),
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+            &sync_file,
+            &dir_a,
+            "sync-pw",
+            true,
+            Some(&vault_a),
+        );
         let out_sec = apply_sync(
             &store_a,
             &p_sec,
@@ -4497,18 +4419,14 @@ mod tests {
         // Machine B pulls with secrets enabled.
         let store_b = open_test_store();
         let vault_b = init_vault(&store_b);
-        let p_b = prepare_sync(
+        let p_b = prep_with(
             &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "sync-pw",
-                include_secrets: true,
-                secret_store: Some(&vault_b),
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+            &sync_file,
+            &dir_b,
+            "sync-pw",
+            true,
+            Some(&vault_b),
+        );
         let out_b = apply_sync(
             &store_b,
             &p_b,
@@ -4554,18 +4472,7 @@ mod tests {
 
         let store_a = open_test_store();
         store_a.update_settings(|s| s.font_size = 15.0).unwrap();
-        let p_a = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let p_a = prep(&store_a, &sync_file, &dir_a, "pw");
         apply_sync(&store_a, &p_a, "pw", None, None).unwrap();
 
         // Machine B has never synced: check_remote_update sees rev 1 > 0!
@@ -4576,18 +4483,7 @@ mod tests {
         // Machine B set a different font_size -> conflict does not support KeepBoth.
         let store_b = open_test_store();
         store_b.update_settings(|s| s.font_size = 19.0).unwrap();
-        let mut p_b = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let mut p_b = prep(&store_b, &sync_file, &dir_b, "pw");
         assert_eq!(p_b.conflicts.len(), 1);
         assert_eq!(p_b.conflicts[0].kind, SyncEntityKind::Setting);
         assert!(!p_b.conflicts[0].supports_keep_both());
@@ -4652,18 +4548,14 @@ mod tests {
             )
             .unwrap();
 
-        let pa = prepare_sync(
+        let pa = prep_with(
             &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "sync-pw",
-                include_secrets: true,
-                secret_store: Some(&vault_a),
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+            &sync_file,
+            &dir_a,
+            "sync-pw",
+            true,
+            Some(&vault_a),
+        );
         apply_sync(
             &store_a,
             &pa,
@@ -4675,32 +4567,10 @@ mod tests {
 
         // Device B syncs with include_secrets = false: no-op must NOT claim changes or rewrite remote.
         let store_b = open_test_store();
-        let pb1 = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "sync-pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pb1 = prep(&store_b, &sync_file, &dir_b, "sync-pw");
         apply_sync(&store_b, &pb1, "sync-pw", None, None).unwrap();
 
-        let pb_noop = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "sync-pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pb_noop = prep(&store_b, &sync_file, &dir_b, "sync-pw");
         assert!(!pb_noop.has_changes());
         let out_noop = apply_sync(&store_b, &pb_noop, "sync-pw", None, None).unwrap();
         assert!(!out_noop.remote_written);
@@ -4709,18 +4579,7 @@ mod tests {
         store_b
             .create_bookmark(Bookmark::ssh("Host2", "h2.example", "bob"))
             .unwrap();
-        let pb2 = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "sync-pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pb2 = prep(&store_b, &sync_file, &dir_b, "sync-pw");
         assert!(pb2.has_changes());
         let out_b2 = apply_sync(&store_b, &pb2, "sync-pw", None, None).unwrap();
         assert!(out_b2.remote_written);
@@ -4729,18 +4588,14 @@ mod tests {
         let store_c = open_test_store();
         let vault_c = init_vault(&store_c);
         let dir_c = tmp.path().join("state-c");
-        let pc = prepare_sync(
+        let pc = prep_with(
             &store_c,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_c,
-                passphrase: "sync-pw",
-                include_secrets: true,
-                secret_store: Some(&vault_c),
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+            &sync_file,
+            &dir_c,
+            "sync-pw",
+            true,
+            Some(&vault_c),
+        );
         let out_c = apply_sync(
             &store_c,
             &pc,
@@ -4790,18 +4645,7 @@ mod tests {
         t_a.name = "Custom".into();
         let t_a = store_a.create_theme(t_a).unwrap();
 
-        let pa1 = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pa1 = prep(&store_a, &sync_file, &dir_a, "pw");
         apply_sync(&store_a, &pa1, "pw", None, None).unwrap();
 
         // Machine B already has a local QuickCommand (so sort_order differs!) before pulling q_a.
@@ -4814,34 +4658,12 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        let pb1 = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pb1 = prep(&store_b, &sync_file, &dir_b, "pw");
         apply_sync(&store_b, &pb1, "pw", None, None).unwrap();
 
         // Immediate second prepare_sync on B after pulling QuickCommand & Profile with different
         // local sort_order must see ZERO phantom diffs!
-        let pb_after_pull = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pb_after_pull = prep(&store_b, &sync_file, &dir_b, "pw");
         assert!(
             !pb_after_pull.has_changes(),
             "actions={:?}, conflicts={:?}",
@@ -4874,18 +4696,7 @@ mod tests {
         t_a2.cursor = crate::theme::Color::hex(0x112233);
         store_a.update_theme(&t_a2).unwrap();
 
-        let pa2 = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pa2 = prep(&store_a, &sync_file, &dir_a, "pw");
         apply_sync(&store_a, &pa2, "pw", None, None).unwrap();
 
         let mut b_b2 = store_b.get_bookmark(&b_a.id).unwrap();
@@ -4912,36 +4723,14 @@ mod tests {
         t_b2.cursor = crate::theme::Color::hex(0x445566);
         store_b.update_theme(&t_b2).unwrap();
 
-        let mut pb2 = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let mut pb2 = prep(&store_b, &sync_file, &dir_b, "pw");
         assert_eq!(pb2.conflicts.len(), 4);
         pb2.set_all_conflicts(ConflictChoice::KeepBoth);
         let out_kb = apply_sync(&store_b, &pb2, "pw", None, None).unwrap();
         assert_eq!(out_kb.duplicated, 4);
 
         // Immediate second prepare_sync on B must see ZERO phantom diffs (0 actions, 0 conflicts)!
-        let pb3 = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pb3 = prep(&store_b, &sync_file, &dir_b, "pw");
         assert!(
             !pb3.has_changes(),
             "actions={:?} conflicts={:?}",
@@ -4968,18 +4757,7 @@ mod tests {
             .save_secret(&ext_a, &SecretKey::password(&bm.id), &"old-pw".into(), None)
             .unwrap();
 
-        let pa1 = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "pw",
-                include_secrets: true,
-                secret_store: Some(&ext_a),
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pa1 = prep_with(&store_a, &sync_file, &dir_a, "pw", true, Some(&ext_a));
         apply_sync(
             &store_a,
             &pa1,
@@ -4992,18 +4770,7 @@ mod tests {
         // Device B pulls bm + old-pw into its external keychain.
         let store_b = Store::open_in_memory().unwrap();
         let ext_b = MockExtStore::default();
-        let pb1 = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "pw",
-                include_secrets: true,
-                secret_store: Some(&ext_b),
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pb1 = prep_with(&store_b, &sync_file, &dir_b, "pw", true, Some(&ext_b));
         apply_sync(
             &store_b,
             &pb1,
@@ -5023,18 +4790,7 @@ mod tests {
             .save_secret(&ext_a, &SecretKey::password(&bm.id), &"new-pw".into(), None)
             .unwrap();
 
-        let pa2 = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "pw",
-                include_secrets: true,
-                secret_store: Some(&ext_a),
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pa2 = prep_with(&store_a, &sync_file, &dir_a, "pw", true, Some(&ext_a));
         apply_sync(
             &store_a,
             &pa2,
@@ -5045,18 +4801,7 @@ mod tests {
         .unwrap();
 
         // Device B pulls the host change + replacement password -> replacement password MUST NOT be purged!
-        let pb2 = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "pw",
-                include_secrets: true,
-                secret_store: Some(&ext_b),
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pb2 = prep_with(&store_b, &sync_file, &dir_b, "pw", true, Some(&ext_b));
         assert!(!pb2.risk_warnings.is_empty());
         apply_sync(
             &store_b,
@@ -5156,18 +4901,7 @@ mod tests {
             )
             .unwrap();
 
-        let pa1 = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "pw",
-                include_secrets: true,
-                secret_store: Some(&vault_a),
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pa1 = prep_with(&store_a, &sync_file, &dir_a, "pw", true, Some(&vault_a));
         apply_sync(
             &store_a,
             &pa1,
@@ -5180,36 +4914,14 @@ mod tests {
         // Device B pulls WITHOUT secrets first (late opt-in setup).
         let store_b = open_test_store();
         let vault_b = init_vault(&store_b);
-        let pb1 = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pb1 = prep(&store_b, &sync_file, &dir_b, "pw");
         apply_sync(&store_b, &pb1, "pw", None, None).unwrap();
 
         // Device B opts in to include_secrets = true later (plus adds b2) -> must import bm's secret without dropping it!
         store_b
             .create_bookmark(Bookmark::ssh("Extra", "extra.example", "u"))
             .unwrap();
-        let pb2 = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "pw",
-                include_secrets: true,
-                secret_store: Some(&vault_b),
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pb2 = prep_with(&store_b, &sync_file, &dir_b, "pw", true, Some(&vault_b));
         assert!(pb2.has_changes());
         let out_b2 = apply_sync(
             &store_b,
@@ -5229,18 +4941,7 @@ mod tests {
         }
 
         // Device A syncs to pick up Extra, then rotates bm's password ONLY -> must detect and push!
-        let pa2 = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "pw",
-                include_secrets: true,
-                secret_store: Some(&vault_a),
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pa2 = prep_with(&store_a, &sync_file, &dir_a, "pw", true, Some(&vault_a));
         apply_sync(
             &store_a,
             &pa2,
@@ -5258,18 +4959,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        let pa3 = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "pw",
-                include_secrets: true,
-                secret_store: Some(&vault_a),
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pa3 = prep_with(&store_a, &sync_file, &dir_a, "pw", true, Some(&vault_a));
         assert!(pa3.has_changes());
         assert_eq!(pa3.secrets_push_count(), 1);
         let out_a3 = apply_sync(
@@ -5284,18 +4974,7 @@ mod tests {
 
         // Device B syncs: because remote_rev > baseline_revision, password mismatch escalates to
         // an explicit SyncConflict rather than silently overwriting any local rotation.
-        let mut pb3 = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "pw",
-                include_secrets: true,
-                secret_store: Some(&vault_b),
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let mut pb3 = prep_with(&store_b, &sync_file, &dir_b, "pw", true, Some(&vault_b));
         assert!(pb3.has_changes());
         assert_eq!(pb3.secrets_pull_count(), 0);
         assert_eq!(pb3.conflicts.len(), 1);
@@ -5354,18 +5033,7 @@ mod tests {
             .save_secret(&vault_a, &SecretKey::password(&bm.id), &"sec".into(), None)
             .unwrap();
 
-        let plan = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "pw",
-                include_secrets: true,
-                secret_store: Some(&vault_a),
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let plan = prep_with(&store_a, &sync_file, &dir_a, "pw", true, Some(&vault_a));
 
         let stale_tok = store_a.lock_token();
         vault_a.lock();
@@ -5395,33 +5063,11 @@ mod tests {
         }
         store_a.create_bookmark(bm).unwrap();
 
-        let pa = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pa = prep(&store_a, &sync_file, &dir_a, "pw");
         apply_sync(&store_a, &pa, "pw", None, None).unwrap();
 
         let store_b = open_test_store();
-        let pb = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pb = prep(&store_b, &sync_file, &dir_b, "pw");
         assert!(!pb.risk_warnings.is_empty());
         assert!(pb.is_dangerous());
     }
@@ -5439,18 +5085,7 @@ mod tests {
         bm.group_id = Some(g.id.clone());
         let bm = store_a.create_bookmark(bm).unwrap();
 
-        let pa1 = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pa1 = prep(&store_a, &sync_file, &dir_a, "pw");
         // Mutate local DB between prepare_sync and apply_sync -> MUST fail with LocalChangedDuringReview!
         store_a
             .create_bookmark(Bookmark::ssh("Other", "other.example", "u"))
@@ -5463,65 +5098,21 @@ mod tests {
         assert!(!sync_file.exists());
 
         // Fresh prepare_sync succeeds.
-        let pa2 = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pa2 = prep(&store_a, &sync_file, &dir_a, "pw");
         apply_sync(&store_a, &pa2, "pw", None, None).unwrap();
 
         let store_b = open_test_store();
-        let pb1 = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pb1 = prep(&store_b, &sync_file, &dir_b, "pw");
         apply_sync(&store_b, &pb1, "pw", None, None).unwrap();
 
         // Machine A reparents bm out of group g and deletes group g -> Machine B's bookmarks.data JSON must clear group_id!
         store_a
             .delete_group(&g.id, crate::model::DeleteMode::Reparent)
             .unwrap();
-        let pa3 = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pa3 = prep(&store_a, &sync_file, &dir_a, "pw");
         apply_sync(&store_a, &pa3, "pw", None, None).unwrap();
 
-        let pb2 = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pb2 = prep(&store_b, &sync_file, &dir_b, "pw");
         apply_sync(&store_b, &pb2, "pw", None, None).unwrap();
         assert_eq!(store_b.get_bookmark(&bm.id).unwrap().group_id, None);
     }
@@ -5591,18 +5182,7 @@ mod tests {
         assert_eq!(h1, hash_layout(&lay));
 
         // 1. Push from A.
-        let pa1 = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pa1 = prep(&store_a, &sync_file, &dir_a, "pw");
         assert!(pa1.actions.iter().any(|it| matches!(
             it,
             SyncAction::PushToRemote {
@@ -5615,18 +5195,7 @@ mod tests {
         assert_eq!(oa1.pushed, 1);
 
         // 2. Pull onto B.
-        let pb1 = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pb1 = prep(&store_b, &sync_file, &dir_b, "pw");
         assert!(pb1.actions.iter().any(|it| matches!(
             it,
             SyncAction::PullToLocal {
@@ -5645,47 +5214,14 @@ mod tests {
         assert!(!b_lays[0].reviewed);
 
         // 3. No phantom diff right after sync on either machine.
-        let pa_idle = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pa_idle = prep(&store_a, &sync_file, &dir_a, "pw");
         assert!(!pa_idle.has_changes());
-        let pb_idle = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pb_idle = prep(&store_b, &sync_file, &dir_b, "pw");
         assert!(!pb_idle.has_changes());
 
         // 4. Delete on A -> push -> pull deletes on B.
         assert!(store_a.delete_layout(&lay.id).unwrap());
-        let pa2 = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pa2 = prep(&store_a, &sync_file, &dir_a, "pw");
         assert!(pa2.actions.iter().any(|it| matches!(
             it,
             SyncAction::DeleteRemote {
@@ -5695,18 +5231,7 @@ mod tests {
         )));
         apply_sync(&store_a, &pa2, "pw", None, None).unwrap();
 
-        let pb2 = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pb2 = prep(&store_b, &sync_file, &dir_b, "pw");
         assert!(pb2.actions.iter().any(|it| matches!(
             it,
             SyncAction::DeleteLocal {
@@ -5729,18 +5254,7 @@ mod tests {
         let store_c = open_test_store();
         let dir_c = tmp.path().join("c");
         std::fs::create_dir_all(&dir_c).unwrap();
-        let pc = prepare_sync(
-            &store_c,
-            &SyncOptions {
-                sync_path: &legacy_file,
-                state_dir: &dir_c,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pc = prep(&store_c, &legacy_file, &dir_c, "pw");
         assert!(!pc.has_changes());
     }
 
@@ -5764,31 +5278,9 @@ mod tests {
             )
             .unwrap();
 
-        let p = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let p = prep(&store_a, &sync_file, &dir_a, "pw");
         apply_sync(&store_a, &p, "pw", None, None).unwrap();
-        let p = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let p = prep(&store_b, &sync_file, &dir_b, "pw");
         apply_sync(&store_b, &p, "pw", None, None).unwrap();
 
         // Both modify same layout differently -> conflict -> KeepLocal.
@@ -5800,18 +5292,7 @@ mod tests {
                 true,
             )
             .unwrap();
-        let p = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let p = prep(&store_a, &sync_file, &dir_a, "pw");
         apply_sync(&store_a, &p, "pw", None, None).unwrap();
 
         store_b
@@ -5822,18 +5303,7 @@ mod tests {
                 true,
             )
             .unwrap();
-        let mut pb = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let mut pb = prep(&store_b, &sync_file, &dir_b, "pw");
         assert_eq!(pb.conflicts.len(), 1);
         assert_eq!(pb.conflicts[0].kind, SyncEntityKind::Layout);
         assert!(pb.conflicts[0].supports_keep_both());
@@ -5842,18 +5312,7 @@ mod tests {
         assert_eq!(store_b.get_layout(&lay.id).unwrap().name, "Workspace B");
 
         // Next conflict -> KeepRemote on A.
-        let pa = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pa = prep(&store_a, &sync_file, &dir_a, "pw");
         apply_sync(&store_a, &pa, "pw", None, None).unwrap();
         assert_eq!(store_a.get_layout(&lay.id).unwrap().name, "Workspace B");
 
@@ -5866,18 +5325,7 @@ mod tests {
                 true,
             )
             .unwrap();
-        let pa = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pa = prep(&store_a, &sync_file, &dir_a, "pw");
         apply_sync(&store_a, &pa, "pw", None, None).unwrap();
 
         store_b
@@ -5888,18 +5336,7 @@ mod tests {
                 true,
             )
             .unwrap();
-        let mut pb = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let mut pb = prep(&store_b, &sync_file, &dir_b, "pw");
         assert_eq!(pb.conflicts.len(), 1);
         pb.conflicts[0].resolution = ConflictChoice::KeepBoth;
         let ob = apply_sync(&store_b, &pb, "pw", None, None).unwrap();
@@ -5912,49 +5349,16 @@ mod tests {
             .any(|l| l.name.starts_with("Workspace Shared (copy")));
 
         // No phantom diffs right after KeepBoth, and A pulls the duplicated layout cleanly!
-        let pb_idle = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pb_idle = prep(&store_b, &sync_file, &dir_b, "pw");
         assert!(!pb_idle.has_changes());
-        let pa2 = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pa2 = prep(&store_a, &sync_file, &dir_a, "pw");
         assert!(pa2.conflicts.is_empty());
         apply_sync(&store_a, &pa2, "pw", None, None).unwrap();
         assert_eq!(store_a.list_layouts().unwrap().len(), 2);
 
         // Delete vs edit conflict -> KeepRemote restores local layout.
         store_a.delete_layout(&lay.id).unwrap();
-        let pa3 = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pa3 = prep(&store_a, &sync_file, &dir_a, "pw");
         apply_sync(&store_a, &pa3, "pw", None, None).unwrap();
 
         store_b
@@ -5965,18 +5369,7 @@ mod tests {
                 true,
             )
             .unwrap();
-        let mut pb3 = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let mut pb3 = prep(&store_b, &sync_file, &dir_b, "pw");
         assert_eq!(pb3.conflicts.len(), 1);
         assert!(!pb3.conflicts[0].supports_keep_both());
         pb3.conflicts[0].resolution = ConflictChoice::KeepRemote;
@@ -6009,18 +5402,7 @@ mod tests {
         let env = seal_envelope(&doc, 1, 1_700_000_000_000, "dev-r", "pw", WEAK).unwrap();
         std::fs::write(&risky_file, serde_json::to_vec(&env).unwrap()).unwrap();
 
-        let pb = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &risky_file,
-                state_dir: &dir_b,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pb = prep(&store_b, &risky_file, &dir_b, "pw");
         assert!(pb
             .risk_warnings
             .iter()
@@ -6051,18 +5433,7 @@ mod tests {
         let dir_c = tmp.path().join("c");
         std::fs::create_dir_all(&dir_c).unwrap();
         let store_c = open_test_store();
-        let pc = prepare_sync(
-            &store_c,
-            &SyncOptions {
-                sync_path: &bad_file,
-                state_dir: &dir_c,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pc = prep(&store_c, &bad_file, &dir_c, "pw");
         let ob_bad = apply_sync(&store_c, &pc, "pw", None, None).unwrap();
         assert!(ob_bad
             .warnings
@@ -6091,18 +5462,7 @@ mod tests {
                 LayoutNode::Leaf(PaneTemplate::local(Some("/work-a".into()), None)),
             )
             .unwrap();
-        let pa1 = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pa1 = prep(&store_a, &sync_file, &dir_a, "pw");
         apply_sync(&store_a, &pa1, "pw", None, None).unwrap();
 
         // Store B independently creates a distinct-ID layout also named "Work", then pulls A's
@@ -6116,36 +5476,14 @@ mod tests {
             .unwrap();
         assert_ne!(lay_a.id, lay_b.id);
 
-        let pb1 = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pb1 = prep(&store_b, &sync_file, &dir_b, "pw");
         let ob1 = apply_sync(&store_b, &pb1, "pw", None, None).unwrap();
         assert!(ob1.remote_written);
         assert_eq!(store_b.get_layout(&lay_b.id).unwrap().name, "Work");
         assert_eq!(store_b.get_layout(&lay_a.id).unwrap().name, "Work (copy)");
 
         // Immediate re-prepare on B must report zero changes and stay "Work (copy)".
-        let pb_idle = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pb_idle = prep(&store_b, &sync_file, &dir_b, "pw");
         assert!(!pb_idle.has_changes());
         assert_eq!(store_b.get_layout(&lay_a.id).unwrap().name, "Work (copy)");
 
@@ -6162,18 +5500,7 @@ mod tests {
                 LayoutNode::Leaf(PaneTemplate::local(Some("/work-c".into()), None)),
             )
             .unwrap();
-        let pc1 = prepare_sync(
-            &store_c,
-            &SyncOptions {
-                sync_path: &sync_pure,
-                state_dir: &dir_c,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pc1 = prep(&store_c, &sync_pure, &dir_c, "pw");
         apply_sync(&store_c, &pc1, "pw", None, None).unwrap();
 
         let (hdr, _st) = inspect_sync_header(&sync_pure).unwrap();
@@ -6193,18 +5520,7 @@ mod tests {
         .unwrap();
         std::fs::write(&sync_pure, serde_json::to_vec(&next_env).unwrap()).unwrap();
 
-        let pc2 = prepare_sync(
-            &store_c,
-            &SyncOptions {
-                sync_path: &sync_pure,
-                state_dir: &dir_c,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pc2 = prep(&store_c, &sync_pure, &dir_c, "pw");
         assert_eq!(pc2.push_count(), 0);
         assert_eq!(pc2.pull_count(), 1);
         let oc2 = apply_sync(&store_c, &pc2, "pw", None, None).unwrap();
@@ -6212,18 +5528,7 @@ mod tests {
         assert_eq!(store_c.get_layout(&lay_c.id).unwrap().name, "Work");
         assert_eq!(store_c.get_layout(&lay_a.id).unwrap().name, "Work (copy)");
 
-        let pc3 = prepare_sync(
-            &store_c,
-            &SyncOptions {
-                sync_path: &sync_pure,
-                state_dir: &dir_c,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pc3 = prep(&store_c, &sync_pure, &dir_c, "pw");
         assert!(!pc3.has_changes());
         assert_eq!(store_c.get_layout(&lay_a.id).unwrap().name, "Work (copy)");
 
@@ -6249,32 +5554,10 @@ mod tests {
         .unwrap();
         std::fs::write(&sync_pure, serde_json::to_vec(&next_env2).unwrap()).unwrap();
 
-        let pc4 = prepare_sync(
-            &store_c,
-            &SyncOptions {
-                sync_path: &sync_pure,
-                state_dir: &dir_c,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pc4 = prep(&store_c, &sync_pure, &dir_c, "pw");
         apply_sync(&store_c, &pc4, "pw", None, None).unwrap();
         assert_eq!(store_c.get_layout(&lay_a.id).unwrap().name, "Work (copy)");
-        let pc5 = prepare_sync(
-            &store_c,
-            &SyncOptions {
-                sync_path: &sync_pure,
-                state_dir: &dir_c,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pc5 = prep(&store_c, &sync_pure, &dir_c, "pw");
         assert!(!pc5.has_changes());
     }
 
@@ -6764,18 +6047,7 @@ mod tests {
             )
             .unwrap();
 
-        let pa1 = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "pw",
-                include_secrets: true,
-                secret_store: Some(&vault_a),
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pa1 = prep_with(&store_a, &sync_file, &dir_a, "pw", true, Some(&vault_a));
         apply_sync(
             &store_a,
             &pa1,
@@ -6788,18 +6060,7 @@ mod tests {
         // Device B pulls rev 1 with secrets.
         let store_b = open_test_store();
         let vault_b = init_vault(&store_b);
-        let pb1 = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "pw",
-                include_secrets: true,
-                secret_store: Some(&vault_b),
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pb1 = prep_with(&store_b, &sync_file, &dir_b, "pw", true, Some(&vault_b));
         apply_sync(
             &store_b,
             &pb1,
@@ -6823,18 +6084,7 @@ mod tests {
         store_a
             .create_bookmark(Bookmark::ssh("Unrelated", "unrelated.example", "ops"))
             .unwrap();
-        let pa2 = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "pw",
-                include_secrets: true,
-                secret_store: Some(&vault_a),
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pa2 = prep_with(&store_a, &sync_file, &dir_a, "pw", true, Some(&vault_a));
         apply_sync(
             &store_a,
             &pa2,
@@ -6845,18 +6095,7 @@ mod tests {
         .unwrap();
 
         // Device B syncs: MUST NOT silently queue bm1's secret in secrets_to_pull!
-        let pb2 = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "pw",
-                include_secrets: true,
-                secret_store: Some(&vault_b),
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pb2 = prep_with(&store_b, &sync_file, &dir_b, "pw", true, Some(&vault_b));
         assert_eq!(pb2.secrets_pull_count(), 0);
         assert_eq!(pb2.conflicts.len(), 1);
         assert_eq!(pb2.conflicts[0].kind, SyncEntityKind::Bookmark);
@@ -6895,34 +6134,12 @@ mod tests {
         bm.profile_id = Some(p1.id.clone());
         let bm = store_a.create_bookmark(bm).unwrap();
 
-        let pa1 = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pa1 = prep(&store_a, &sync_file, &dir_a, "pw");
         apply_sync(&store_a, &pa1, "pw", None, None).unwrap();
 
         // Device B pulls rev 1, sets p1 as default_profile_id, and adds a second local bookmark using p1.
         let store_b = open_test_store();
-        let pb1 = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pb1 = prep(&store_b, &sync_file, &dir_b, "pw");
         apply_sync(&store_b, &pb1, "pw", None, None).unwrap();
         store_b.set_default_profile(Some(&p1.id)).unwrap();
         let mut bm_local = Bookmark::ssh("LocalApp", "local.example", "u");
@@ -6934,18 +6151,7 @@ mod tests {
         let p2 = store_a
             .create_profile("Staging", serde_json::Map::new())
             .unwrap();
-        let pa2 = prepare_sync(
-            &store_a,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_a,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pa2 = prep(&store_a, &sync_file, &dir_a, "pw");
         apply_sync(&store_a, &pa2, "pw", None, None).unwrap();
 
         // Subscribe to both settings and profiles on Device B and verify order & metadata.
@@ -6963,18 +6169,7 @@ mod tests {
             ));
         });
 
-        let pb2 = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pb2 = prep(&store_b, &sync_file, &dir_b, "pw");
         apply_sync(&store_b, &pb2, "pw", None, None).unwrap();
 
         let log = events.lock().unwrap().clone();
@@ -7063,18 +6258,7 @@ mod tests {
             .unwrap();
 
         let store_b = open_test_store();
-        let pb1 = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pb1 = prep(&store_b, &sync_file, &dir_b, "pw");
         assert_eq!(pb1.pull_count(), 7);
         let out1 = apply_sync(&store_b, &pb1, "pw", None, None).unwrap();
         assert!(
@@ -7095,18 +6279,7 @@ mod tests {
             .unwrap());
 
         // Second sync MUST be a clean no-op and preserve reviewed = true.
-        let pb2 = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pb2 = prep(&store_b, &sync_file, &dir_b, "pw");
         assert!(
             !pb2.has_changes(),
             "second sync after pure-pull transform must be a clean no-op, got actions={:?} conflicts={:?}",
@@ -7153,18 +6326,7 @@ mod tests {
             .unwrap();
 
         let store_b = open_test_store();
-        let pb1 = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pb1 = prep(&store_b, &sync_file, &dir_b, "pw");
         let out1 = apply_sync(&store_b, &pb1, "pw", None, None).unwrap();
         assert!(
             out1.remote_written,
@@ -7185,18 +6347,7 @@ mod tests {
             out1.warnings
         );
 
-        let pb2 = prepare_sync(
-            &store_b,
-            &SyncOptions {
-                sync_path: &sync_file,
-                state_dir: &dir_b,
-                passphrase: "pw",
-                include_secrets: false,
-                secret_store: None,
-                kdf: WEAK,
-            },
-        )
-        .unwrap();
+        let pb2 = prep(&store_b, &sync_file, &dir_b, "pw");
         assert!(
             !pb2.has_changes(),
             "second sync after limit skips must be a clean no-op, got actions={:?} conflicts={:?}",

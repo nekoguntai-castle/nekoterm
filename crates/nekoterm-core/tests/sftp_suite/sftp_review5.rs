@@ -1,18 +1,10 @@
 //! Review 5 reproductions (scripted in-memory server, no docker).
 
 use super::common;
+use super::support::*;
 use common::scripted_sftp::*;
 use nekoterm_core::ssh::sftp::*;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
-
-fn opts() -> TransferOptions {
-    TransferOptions {
-        name_rules: LocalNameRules::UNIX,
-        progress_interval: Duration::from_millis(10),
-        ..TransferOptions::default()
-    }
-}
 
 /// R5-1. Another account on the server replaces our (visible, predictable) remote temporary name
 /// with a symlink to a file of the uploading user. The fresh open is CREATE|TRUNCATE without EXCL,
@@ -25,50 +17,39 @@ async fn r5_1_symlink_at_remote_temp_name_is_written_through() {
     mem.file("/home/u/precious", b"USER PRECIOUS DATA".to_vec(), 0o600, 7);
     let seen: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let s2 = seen.clone();
-    let (c, _h) = serve(
-        &mem,
-        ServerCfg {
-            posix_rename: true,
-            ..ServerCfg::default()
-        },
-        move |r: &Req| {
-            if r.ty == OPEN
-                && let Some(p) = r.path.as_deref()
-                && p.ends_with(".nekopart")
-                && !p.contains("/.probe.")
-            {
-                let mut g = s2.lock().unwrap();
-                if g.is_none() {
-                    *g = Some(p.to_string());
-                    // First attempt refused, so the name is learnt (anyone listing the directory sees it too).
-                    return Hook::Reply(vec![status(r.id, FX_PERMISSION_DENIED)]);
-                }
+    let (c, _h) = serve(&mem, posix(), move |r: &Req| {
+        if r.ty == OPEN
+            && let Some(p) = r.path.as_deref()
+            && p.ends_with(".nekopart")
+            && !p.contains("/.probe.")
+        {
+            let mut g = s2.lock().unwrap();
+            if g.is_none() {
+                *g = Some(p.to_string());
+                // First attempt refused, so the name is learnt (anyone listing the directory sees it too).
+                return Hook::Reply(vec![status(r.id, FX_PERMISSION_DENIED)]);
             }
-            Hook::Pass
-        },
-    )
+        }
+        Hook::Pass
+    })
     .await;
     let d = tempfile::tempdir().unwrap();
     let src = d.path().join("x");
     std::fs::write(&src, vec![b'N'; 100_000]).unwrap();
-    let r1 = run_transfer(
+    let r1 = xfer(
         &Place::Local(src.clone()),
         &Place::Remote(c.clone(), "/up/x".into()),
         opts(),
-        ControlToken::new(),
-        |_| {},
     )
     .await;
     assert!(r1.is_err(), "{r1:?}");
     let tmp = seen.lock().unwrap().clone().expect("temp name");
     // The other party plants a link at the predictable name.
     mem.symlink(&tmp, "/home/u/precious");
-    let r2 = run_transfer(
+    let r2 = xfer(
         &Place::Local(src),
         &Place::Remote(c, "/up/x".into()),
         opts(),
-        ControlToken::new(),
-        |_| {},
     )
     .await;
     eprintln!("second run: {r2:?}; temp {tmp}");
@@ -91,33 +72,24 @@ async fn r5_1_symlink_at_remote_temp_name_is_written_through() {
 async fn r5_2_copy_link_removes_the_users_file_before_the_link_exists() {
     let mem = Mem::new();
     mem.file("/up/tree/f", b"USER FILE".to_vec(), 0o644, 5);
-    let (c, _h) = serve(
-        &mem,
-        ServerCfg {
-            posix_rename: true,
-            ..ServerCfg::default()
-        },
-        |r: &Req| {
-            if r.ty == SYMLINK {
-                return Hook::Reply(vec![status(r.id, FX_PERMISSION_DENIED)]);
-            }
-            Hook::Pass
-        },
-    )
+    let (c, _h) = serve(&mem, posix(), |r: &Req| {
+        if r.ty == SYMLINK {
+            return Hook::Reply(vec![status(r.id, FX_PERMISSION_DENIED)]);
+        }
+        Hook::Pass
+    })
     .await;
     let d = tempfile::tempdir().unwrap();
     let root = d.path().join("tree");
     std::fs::create_dir(&root).unwrap();
     std::os::unix::fs::symlink("elsewhere", root.join("f")).unwrap();
-    let r = run_transfer(
+    let r = xfer(
         &Place::Local(root),
         &Place::Remote(c, "/up/tree".into()),
         TransferOptions {
             symlinks: SymlinkPolicy::CopyLink,
             ..opts()
         },
-        ControlToken::new(),
-        |_| {},
     )
     .await;
     eprintln!("result: {r:?}; remote: {:?}", mem.all());
@@ -155,31 +127,22 @@ async fn r5_3_a_source_changed_during_the_read_is_published_as_completed() {
     let m2 = mem.clone();
     let flipped = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let f2 = flipped.clone();
-    let (c, _h) = serve(
-        &mem,
-        ServerCfg {
-            posix_rename: true,
-            ..ServerCfg::default()
-        },
-        move |r: &Req| {
-            if r.ty == READ
-                && r.offset >= 1_000_000
-                && !f2.swap(true, std::sync::atomic::Ordering::SeqCst)
-            {
-                m2.file("/src/x", vec![b'B'; N], 0o644, 1001);
-            }
-            Hook::Pass
-        },
-    )
+    let (c, _h) = serve(&mem, posix(), move |r: &Req| {
+        if r.ty == READ
+            && r.offset >= 1_000_000
+            && !f2.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            m2.file("/src/x", vec![b'B'; N], 0o644, 1001);
+        }
+        Hook::Pass
+    })
     .await;
     let d = tempfile::tempdir().unwrap();
     let dst = d.path().join("x");
-    let r = run_transfer(
+    let r = xfer(
         &Place::Remote(c, "/src/x".into()),
         &Place::Local(dst.clone()),
         opts(),
-        ControlToken::new(),
-        |_| {},
     )
     .await;
     let got = std::fs::read(&dst).unwrap_or_default();
