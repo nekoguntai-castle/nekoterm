@@ -23,7 +23,10 @@ CONSTANTS Clients,     \* tasks that acquire, clone and drop leases
 None == 0
 Conns == 1..MaxConns
 Phases == {"Active", "Draining", "Disconnected"}
-Outcomes == {"pending", "Detached", "Failed", "LeaderDropped"} \cup {[ready |-> n] : n \in Conns}
+\* What a flight's watch channel carries: [kind |-> "pending" | "ready" | "Detached" | "Failed"
+\* | "LeaderDropped", conn |-> the conn for "ready", else None].
+O(k) == [kind |-> k, conn |-> None]
+Ready(n) == [kind |-> "ready", conn |-> n]
 
 VARIABLES
     epoch,      \* PoolState.epoch
@@ -53,7 +56,7 @@ Held(n) == SumOver(Clients, n)
 
 Init ==
     /\ epoch = 0 /\ entry = None /\ recs = [n \in {} |-> 0]
-    /\ flight = None /\ nFlights = 0 /\ out = [f \in {} |-> "pending"]
+    /\ flight = None /\ nFlights = 0 /\ out = [f \in {} |-> O("pending")]
     /\ nConns = 0 /\ open = [n \in Conns |-> FALSE] /\ pooled = [n \in Conns |-> FALSE]
     /\ insEpoch = [n \in Conns |-> 0] /\ pending = {} /\ polite = [n \in Conns |-> 0]
     /\ holds = [c \in Clients |-> [n \in Conns |-> 0]]
@@ -105,7 +108,7 @@ Step(c) == \* one pass of the loop's locked section
           /\ UNCHANGED <<entry, recs, flight, nFlights, out, holds, badLend>>
        ELSE                                                      \* Step::Leader
           /\ flight' = nFlights + 1 /\ nFlights' = nFlights + 1
-          /\ out' = [f \in DOMAIN out \cup {nFlights + 1} |-> IF f = nFlights + 1 THEN "pending" ELSE out[f]]
+          /\ out' = [f \in DOMAIN out \cup {nFlights + 1} |-> IF f = nFlights + 1 THEN O("pending") ELSE out[f]]
           /\ fl' = [fl EXCEPT ![c] = nFlights + 1] /\ pc' = [pc EXCEPT ![c] = "lead"]
           /\ UNCHANGED <<entry, recs, holds, badLend>>
     /\ UNCHANGED <<epoch, nConns, open, pooled, insEpoch, pending, polite, start, mine, badDisc>>
@@ -128,8 +131,8 @@ EndFlight(c, o) ==
 LeadErr(c) ==
     /\ pc[c] = "lead"
     /\ \E kind \in {"Failed", "Cancelled"} :
-         EndFlight(c, IF epoch # start[c] THEN "Detached"
-                      ELSE IF kind = "Cancelled" THEN "LeaderDropped" ELSE "Failed")
+         EndFlight(c, O(IF epoch # start[c] THEN "Detached"
+                        ELSE IF kind = "Cancelled" THEN "LeaderDropped" ELSE "Failed"))
     /\ pc' = [pc EXCEPT ![c] = "idle"]
     /\ UNCHANGED <<epoch, entry, recs, nFlights, nConns, open, pooled, insEpoch, pending, polite,
                    holds, start, fl, mine, badLend, badDisc>>
@@ -137,7 +140,7 @@ LeadErr(c) ==
 \* should_pool(&conn) answered false: the connection stays unpooled.
 NotPooled(c) ==
     /\ pc[c] = "connected"
-    /\ EndFlight(c, "Detached")
+    /\ EndFlight(c, O("Detached"))
     /\ pc' = [pc EXCEPT ![c] = "idle"]
     /\ UNCHANGED <<epoch, entry, recs, nFlights, nConns, open, pooled, insEpoch, pending, polite,
                    holds, start, fl, mine, badLend, badDisc>>
@@ -147,7 +150,7 @@ StillPooled(c) ==
     /\ pc[c] = "connected"
     /\ IF epoch = start[c] /\ flight = fl[c]
        THEN /\ pc' = [pc EXCEPT ![c] = "insert"] /\ UNCHANGED <<flight, out>>
-       ELSE /\ out' = SetOut(fl[c], "Detached") /\ pc' = [pc EXCEPT ![c] = "idle"]
+       ELSE /\ out' = SetOut(fl[c], O("Detached")) /\ pc' = [pc EXCEPT ![c] = "idle"]
             /\ UNCHANGED flight
     /\ UNCHANGED <<epoch, entry, recs, nFlights, nConns, open, pooled, insEpoch, pending, polite,
                    holds, start, fl, mine, badLend, badDisc>>
@@ -162,7 +165,7 @@ Insert(c) ==
            dropOld == old # None /\ old \in DOMAIN recs /\ recs[old].leases = 0
            r2 == IF dropOld THEN Without(r1, old) ELSE r1
        IN IF epoch # start[c]
-          THEN /\ out' = SetOut(fl[c], "Detached")
+          THEN /\ out' = SetOut(fl[c], O("Detached"))
                /\ UNCHANGED <<entry, recs, flight, pooled, insEpoch, pending, polite, holds, badDisc>>
           ELSE /\ flight' = IF flight = fl[c] THEN None ELSE flight
                /\ entry' = n
@@ -172,7 +175,7 @@ Insert(c) ==
                /\ pooled' = [pooled EXCEPT ![n] = TRUE]
                /\ insEpoch' = [insEpoch EXCEPT ![n] = epoch]
                /\ holds' = [holds EXCEPT ![c][n] = 1]
-               /\ out' = SetOut(fl[c], [ready |-> n])
+               /\ out' = SetOut(fl[c], Ready(n))
                /\ IF dropOld /\ recs[old].phase # "Disconnected" /\ open[old]
                   THEN Spawn(old)
                   ELSE UNCHANGED <<pending, polite, badDisc>>
@@ -181,15 +184,15 @@ Insert(c) ==
 
 \* A follower wakes on its flight's outcome.
 Follow(c) ==
-    /\ pc[c] = "follow" /\ out[fl[c]] # "pending"
+    /\ pc[c] = "follow" /\ out[fl[c]].kind # "pending"
     /\ LET o == out[fl[c]] IN
-       IF o \in {"Detached", "Failed"} THEN
+       IF o.kind \in {"Detached", "Failed"} THEN
           /\ pc' = [pc EXCEPT ![c] = "idle"] /\ UNCHANGED <<recs, holds, badLend>>
-       ELSE IF o = "LeaderDropped" THEN
+       ELSE IF o.kind = "LeaderDropped" THEN
           /\ pc' = [pc EXCEPT ![c] = IF epoch # start[c] THEN "idle" ELSE "step"]
           /\ UNCHANGED <<recs, holds, badLend>>
        ELSE \* Ready(weak): try_lease_entry
-          LET n == o.ready IN
+          LET n == o.conn IN
           IF open[n] /\ n \in DOMAIN recs /\ recs[n].phase = "Active"
           THEN /\ Lend(c, n) /\ pc' = [pc EXCEPT ![c] = "idle"]
           ELSE /\ pc' = [pc EXCEPT ![c] = IF epoch # start[c] THEN "idle" ELSE "step"]
@@ -246,7 +249,7 @@ DetachAll ==
     /\ epoch' = epoch + 1 /\ entry' = None
     /\ recs' = [n \in DOMAIN recs |-> IF recs[n].phase = "Active"
                                       THEN [recs[n] EXCEPT !.phase = "Draining"] ELSE recs[n]]
-    /\ flight' = None /\ out' = IF flight # None THEN SetOut(flight, "Detached") ELSE out
+    /\ flight' = None /\ out' = IF flight # None THEN SetOut(flight, O("Detached")) ELSE out
     /\ UNCHANGED <<nFlights, nConns, open, pooled, insEpoch, pending, polite, holds, pc, start,
                    fl, mine, badLend, badDisc>>
 
@@ -257,7 +260,7 @@ CloseAll ==
     /\ recs' = [n \in DOMAIN recs |-> [recs[n] EXCEPT !.phase = "Disconnected", !.watcher = FALSE]]
     /\ open' = [n \in Conns |-> IF n \in DOMAIN recs /\ recs[n].phase # "Disconnected"
                                 THEN FALSE ELSE open[n]]
-    /\ flight' = None /\ out' = IF flight # None THEN SetOut(flight, "Detached") ELSE out
+    /\ flight' = None /\ out' = IF flight # None THEN SetOut(flight, O("Detached")) ELSE out
     /\ UNCHANGED <<nFlights, nConns, pooled, insEpoch, pending, polite, holds, pc, start, fl, mine,
                    badLend, badDisc>>
 
