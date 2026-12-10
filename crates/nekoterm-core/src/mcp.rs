@@ -168,13 +168,13 @@ pub struct McpProfile {
     pub font_size: Option<f32>,
 }
 
-/// Non-secret saved quick command metadata exposed over MCP.
+/// Non-secret saved quick command metadata exposed over MCP. The command text is left out on
+/// purpose: the store treats it as possibly holding a secret.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpQuickCommand {
     pub id: String,
     pub name: String,
     pub description: String,
-    pub command: String,
     pub press_enter: bool,
 }
 
@@ -405,7 +405,7 @@ fn server_tools_schema() -> Value {
         },
         {
             "name": "list_quick_commands",
-            "description": "List saved quick commands (read-only).",
+            "description": "List saved quick commands: name, description and whether Enter is pressed (read-only; the command text is not included).",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -993,7 +993,6 @@ mod tests {
                 id: "qc-1".into(),
                 name: "Disk usage".into(),
                 description: "Check mounted filesystems".into(),
-                command: "df -h".into(),
                 press_enter: true,
             }])
         }
