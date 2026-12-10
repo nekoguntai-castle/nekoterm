@@ -30,30 +30,12 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
+. (Join-Path $PSScriptRoot 'lib.ps1')
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $PkgSrc = Join-Path $RepoRoot 'packaging\windows'
 
 function Fail([string]$m) { throw "package.ps1: $m" }
-
-# PE machine field: e_lfanew at 0x3C, "PE\0\0", then the 16-bit Machine.
-function Get-PeMachine([string]$Path) {
-    $fs = [System.IO.File]::OpenRead($Path)
-    try {
-        $br = New-Object System.IO.BinaryReader($fs)
-        if ($fs.Length -lt 0x40 -or $br.ReadUInt16() -ne 0x5A4D) { Fail "$Path is not a PE file (no MZ header)" }
-        $fs.Position = 0x3C
-        $pe = $br.ReadUInt32()
-        if ($pe + 6 -gt $fs.Length) { Fail "$Path has a bad PE header offset" }
-        $fs.Position = $pe
-        if ($br.ReadUInt32() -ne 0x00004550) { Fail "$Path has no PE signature" }
-        $m = $br.ReadUInt16()
-    } finally { $fs.Dispose() }
-    switch ($m) {
-        0xAA64 { 'arm64' } 0x8664 { 'x64' } 0x014C { 'x86' } 0xA641 { 'arm64ec' }
-        default { 'unknown(0x{0:X4})' -f $m }
-    }
-}
 
 # Relative inputs are relative to the PowerShell location (the .NET calls below use full paths).
 $Exe = [System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Exe))

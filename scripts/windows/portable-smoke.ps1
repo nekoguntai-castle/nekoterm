@@ -39,6 +39,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 3
+. (Join-Path $PSScriptRoot 'lib.ps1')
 
 if (-not (Test-Path -LiteralPath $Exe)) { Write-Error "exe not found: $Exe"; exit 2 }
 $Exe = (Resolve-Path -LiteralPath $Exe).Path
@@ -124,15 +125,6 @@ function Start-Portable([string]$Path, [string]$DataDir) {
     $p = [Diagnostics.Process]::Start($psi)
     $script:Started.Add($p)
     @{ Proc = $p; Watch = $sw; Err = $p.StandardError.ReadToEndAsync() }
-}
-function Wait-Window($run, [int]$TimeoutMs = 20000) {
-    while ($run.Watch.ElapsedMilliseconds -lt $TimeoutMs) {
-        if ($run.Proc.HasExited) { return $null }
-        $h = [PsWin]::FindMain([uint32]$run.Proc.Id)
-        if ($h -ne [IntPtr]::Zero) { return @{ Hwnd = $h; Ms = $run.Watch.Elapsed.TotalMilliseconds } }
-        Start-Sleep -Milliseconds 5
-    }
-    $null
 }
 function Stop-Portable($run, $hwnd, [int]$GraceMs = 6000) {
     $p = $run.Proc
