@@ -2,11 +2,12 @@
 //!
 //! Security model:
 //! - Default is `Write` ("write"): remote/local programs such as `tmux` or Neovim can write text
-//!   to the local clipboard.
+//!   to the local clipboard, but only from the focused pane of the focused window ([`write_allowed`]),
+//!   and each write shows a toast ([`TOAST`]).
 //! - Clipboard reads (`ClipboardLoad`) are ALWAYS refused so remote hosts can never read local
 //!   clipboard secrets.
 //! - Payloads larger than [`MAX_OSC52_BYTES`] (1 MiB) are dropped.
-//! - Rapid floods are rate-limited and only the latest pending write is kept (at most 1 MiB).
+//! - Rapid floods are rate-limited and only the newest pending write is kept (at most 1 MiB).
 //! - Clipboard contents are never written to logs or `Debug` output.
 
 use nekoterm_store::settings::AppSettings;
@@ -58,8 +59,7 @@ pub const TOAST: &str = "Clipboard set by the remote";
 /// focus (the active pane of the shown tab, not hidden by a zoom) in the window that has focus: a
 /// background pane or tab could otherwise replace what the user copied (paste-jacking).
 pub fn write_allowed(pane_focused_and_active: bool, window_active: bool) -> bool {
-    let _ = (pane_focused_and_active, window_active);
-    true
+    pane_focused_and_active && window_active
 }
 
 /// Bounded single-slot queue with token-bucket rate limiting for OSC 52 clipboard writes.
@@ -91,7 +91,8 @@ impl std::fmt::Debug for ClipboardQueue {
 
 impl ClipboardQueue {
     /// Queue a clipboard write if within [`MAX_OSC52_BYTES`] and allowed by the rate limit.
-    /// Returns `true` if accepted, `false` if dropped.
+    /// Returns `true` if it is a new write (the caller wakes the UI), `false` if it was over the
+    /// limit (it then still replaces an older write that waits, see below) or too large.
     pub fn push_at(&mut self, now: Instant, text: String) -> bool {
         if text.len() > MAX_OSC52_BYTES {
             return false;
@@ -113,6 +114,12 @@ impl ClipboardQueue {
             }
         }
         if self.tokens == 0 {
+            // Over the limit: not a new write for the caller to announce, but the newest text
+            // replaces an older one that still waits (the last yank is what the user means). With
+            // nothing waiting it is dropped: nothing would tell the UI to look for it.
+            if let Some(pending) = self.pending.as_mut() {
+                *pending = text;
+            }
             return false;
         }
         self.tokens -= 1;
@@ -182,7 +189,10 @@ mod tests {
     fn a_write_is_allowed_only_from_the_focused_pane_of_the_focused_window() {
         assert!(write_allowed(true, true));
         assert!(!write_allowed(false, true), "a background pane or tab");
-        assert!(!write_allowed(true, false), "the window is not the active one");
+        assert!(
+            !write_allowed(true, false),
+            "the window is not the active one"
+        );
         assert!(!write_allowed(false, false));
     }
 
