@@ -2234,4 +2234,55 @@ mod tests {
             MAX_PASSPHRASE_ATTEMPTS as usize
         );
     }
+
+    /// A legacy encrypted PEM (AES-128-CBC) with a wrong passphrase decrypts to garbage whose
+    /// padding is, by chance (about 1 in 256), valid: then the failure is a DER error, not a
+    /// padding error. That is still "wrong passphrase".
+    #[tokio::test]
+    async fn a_legacy_pem_whose_wrong_passphrase_gives_valid_padding_is_asked_again() {
+        use base64::Engine as _;
+        let pem_for = |n: u32| {
+            let mut body = [0u8; 48]; // a multiple of 3: no base64 padding
+            // The last blocks decide the padding, so the counter goes there.
+            body[40..44].copy_from_slice(&n.to_be_bytes());
+            body[16..20].copy_from_slice(&n.to_be_bytes());
+            format!(
+                "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,000102030405060708090a0b0c0d0e0f\n\n{}\n-----END RSA PRIVATE KEY-----\n",
+                base64::engine::general_purpose::STANDARD.encode(body)
+            )
+        };
+        // Deterministic search for a body that the wrong passphrase decrypts with valid padding.
+        let n = (0u32..100_000)
+            .find(|&n| {
+                matches!(
+                    russh::keys::decode_secret_key(&pem_for(n), Some("wrong")),
+                    Err(e) if !matches!(e, russh::keys::Error::Unpad(_))
+                )
+            })
+            .expect("some body gives valid padding");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("id_legacy");
+        std::fs::write(&path, pem_for(n)).expect("write");
+        let ep = Endpoint::new("host.example", 22, "alice");
+        let prompter = AnsweringPrompter::new("wrong", 0);
+        let ctx = AuthCtx {
+            ep: &ep,
+            prompter: &prompter,
+            net_timeout: Duration::from_secs(5),
+            hop: test_hop(),
+            legacy: false,
+            loss: no_loss(),
+        };
+        match load_key(&ctx, &path).await.expect("load_key") {
+            Loaded::Skip(msg) => assert!(msg.contains("wrong passphrase"), "{msg}"),
+            Loaded::Key(_) => panic!("must not load"),
+        }
+        assert_eq!(
+            prompter
+                .passphrases
+                .load(std::sync::atomic::Ordering::SeqCst),
+            MAX_PASSPHRASE_ATTEMPTS as usize,
+            "asked again, like for any wrong passphrase"
+        );
+    }
 }
