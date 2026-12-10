@@ -465,6 +465,19 @@ mod tests {
         assert_send_sync::<Store>();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn the_database_and_its_sidecars_are_owner_only_after_open() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("data");
+        let _store = Store::open_in_dir(&dir).unwrap();
+        for name in ["nekoterm.db", "nekoterm.db-wal", "nekoterm.db-shm"] {
+            let mode = std::fs::metadata(dir.join(name)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{name} is {mode:o}");
+        }
+    }
+
     #[test]
     fn open_creates_dir_wal_and_latest_schema() {
         let dir = tempfile::tempdir().unwrap();
@@ -677,6 +690,20 @@ mod tests {
                     0,
                     "file ACEs are not inheritable: {a:?}"
                 );
+            }
+        }
+
+        #[test]
+        fn the_database_and_its_wal_and_shm_files_carry_the_protected_dacl() {
+            let t = tempfile::tempdir().expect("tmp");
+            let dir = t.path().join("data");
+            let _store = Store::open_in_dir(&dir).expect("open");
+            for name in ["nekoterm.db", "nekoterm.db-wal", "nekoterm.db-shm"] {
+                let p = dir.join(name);
+                assert!(p.exists(), "{name} exists while the store is open");
+                let d = dacl_of(&p);
+                assert!(d.protected, "{name}: {d:?}");
+                assert_eq!(sorted_sids(&d), expected_sids(), "{name}");
             }
         }
 
