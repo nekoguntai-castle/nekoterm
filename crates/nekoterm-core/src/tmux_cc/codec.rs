@@ -6,7 +6,7 @@
 use std::fmt::Write as _;
 
 use super::layout::TmuxSplitAxis;
-use super::{MAX_SEND_KEYS_CHUNK_BYTES, TmuxPaneId, TmuxWindowId};
+use super::{MAX_SEND_KEYS_CHUNK_BYTES, TmuxPaneId, TmuxSessionId, TmuxWindowId};
 
 /// Encodes arbitrary bytes for `pane` into one or more `send-keys -H -t %<id> xx yy ...`
 /// commands, each carrying at most [`MAX_SEND_KEYS_CHUNK_BYTES`] bytes.
@@ -133,9 +133,99 @@ pub fn encode_detach_client() -> String {
     String::from("detach-client")
 }
 
+/// Longest name (in characters) the rename encoders pass on; the rest is cut.
+pub const MAX_RENAME_CHARS: usize = 200;
+
+/// A user-typed name as one tmux argument, or None when nothing printable is left.
+///
+/// Control characters (a newline would end the control-mode command line) are removed and the
+/// name is cut to [`MAX_RENAME_CHARS`]. tmux expands formats in the new name of `rename-window` and
+/// `rename-session`, so `#` is doubled (`##` is a literal `#`). The result is single-quoted: tmux's
+/// parser takes everything inside single quotes literally (no `$`, `~`, `;`, `{` or `\`), and a
+/// single quote is written as `'"'"'` (adjacent quoted parts join into one argument, as in a shell).
+pub fn quote_name_argument(name: &str) -> Option<String> {
+    let clean: String = name
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_RENAME_CHARS)
+        .collect();
+    if clean.trim().is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(clean.len() + 2);
+    out.push('\'');
+    for c in clean.chars() {
+        match c {
+            '\'' => out.push_str("'\"'\"'"),
+            '#' => out.push_str("##"),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    Some(out)
+}
+
+/// Encodes `rename-window -t @<id> '<name>'`, or None for a name with nothing printable
+/// ([`quote_name_argument`]). A manual name turns tmux's `automatic-rename` off for the window.
+pub fn encode_rename_window(window: TmuxWindowId, name: &str) -> Option<String> {
+    quote_name_argument(name).map(|q| format!("rename-window -t {window} -- {q}"))
+}
+
+/// Encodes `set-window-option -t @<id> automatic-rename on`: tmux names the window after the
+/// program running in it again.
+pub fn encode_automatic_rename(window: TmuxWindowId) -> String {
+    format!("set-window-option -t {window} automatic-rename on")
+}
+
+/// Encodes `rename-session -t '$<id>' '<name>'`, or None for a name with nothing printable. The
+/// target is quoted so tmux does not read `$<id>` as an environment variable.
+pub fn encode_rename_session(session: TmuxSessionId, name: &str) -> Option<String> {
+    quote_name_argument(name).map(|q| format!("rename-session -t '{session}' -- {q}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rename_encoders_quote_the_name_as_one_literal_argument() {
+        let w = TmuxWindowId(3);
+        assert_eq!(
+            encode_rename_window(w, "logs").as_deref(),
+            Some("rename-window -t @3 -- 'logs'")
+        );
+        // Quotes, formats, separators, variables and braces stay literal (the same quoting,
+        // sent to tmux 3.5a, named the window exactly `a #{x} b'c; $HOME ~ {y}`).
+        assert_eq!(
+            encode_rename_window(w, "a #{x} b'c; $HOME ~ {y}").as_deref(),
+            Some("rename-window -t @3 -- 'a ##{x} b'\"'\"'c; $HOME ~ {y}'")
+        );
+        // A newline would end the command line: control characters are dropped.
+        assert_eq!(
+            encode_rename_window(w, "one\ntwo\r\x1b[0m").as_deref(),
+            Some("rename-window -t @3 -- 'onetwo[0m'")
+        );
+        // A name starting with `-` is not read as a flag (`--`; tmux 3.5a refused `'-x y'` with
+        // "unknown flag -x" without it).
+        assert_eq!(
+            encode_rename_window(w, "-x y").as_deref(),
+            Some("rename-window -t @3 -- '-x y'")
+        );
+        assert_eq!(encode_rename_window(w, ""), None);
+        assert_eq!(encode_rename_window(w, " \n\t "), None);
+        let long = "x".repeat(MAX_RENAME_CHARS + 50);
+        let cmd = encode_rename_window(w, &long).unwrap_or_default();
+        assert_eq!(cmd.matches('x').count(), MAX_RENAME_CHARS);
+        assert_eq!(
+            encode_automatic_rename(w),
+            "set-window-option -t @3 automatic-rename on"
+        );
+        assert_eq!(
+            encode_rename_session(TmuxSessionId(5), "work").as_deref(),
+            Some("rename-session -t '$5' -- 'work'")
+        );
+        assert_eq!(encode_rename_session(TmuxSessionId(5), "\n"), None);
+    }
 
     #[test]
     fn send_keys_hex_chunks_safely() {

@@ -408,7 +408,7 @@ fn a_name_the_person_gave_a_session_entry_shows_in_the_row_and_the_picker(cx: &m
                 .expect("gateway in the picker")
         };
         let automatic = main_title(r, cx);
-        assert!(automatic.starts_with("work \u{b7} "), "{automatic}");
+        assert_eq!(automatic, "tmux@g");
         assert_eq!(picker_title(r, cx), automatic);
         assert!(r.ws.set_tab_name(g.tab_id, Some("deploys".into())));
         assert_eq!(main_title(r, cx), "deploys");
@@ -678,11 +678,8 @@ fn the_first_attached_gateway_of_a_tab_owns_its_entry(cx: &mut TestAppContext) {
             let sessions = r.tmux_sessions(&[]);
             assert_eq!(sessions.len(), 1);
             assert_eq!(sessions[0].gateway_pane, first.id);
-            assert!(
-                sessions[0].title.starts_with("first"),
-                "{}",
-                sessions[0].title
-            );
+            let first_host = if first_is_upper { "upper" } else { "lower" };
+            assert_eq!(sessions[0].title, format!("tmux@{first_host}"));
             // The later gateway's window stays an ordinary tab of the main row.
             let main = r.main_row_tab_ids();
             let second_window = r
@@ -843,7 +840,9 @@ fn the_colour_follows_the_session_when_the_gateway_switches_session(cx: &mut Tes
 }
 
 #[gpui::test]
-fn renaming_the_attached_session_repaints_and_changes_the_row_title(cx: &mut TestAppContext) {
+fn renaming_the_attached_session_repaints_and_keeps_the_tmux_at_host_title(
+    cx: &mut TestAppContext,
+) {
     let (root, cx) = test_root(cx);
     let g = root.update_in(cx, |r, window, cx| {
         let g = add_gateway_tab(r, "g", window, cx);
@@ -877,7 +876,11 @@ fn renaming_the_attached_session_repaints_and_changes_the_row_title(cx: &mut Tes
     );
     root.update_in(cx, |r, window, cx| {
         feed(r, &g, "%session-renamed $0 deploys\n", window, cx);
-        assert!(title(r, cx).starts_with("deploys \u{b7} "));
+        assert_eq!(title(r, cx), "tmux@g", "one session on its host: no name");
+        assert_eq!(
+            r.tmux_gateways[&g.id].controller.session_name().as_deref(),
+            Some("deploys")
+        );
     });
     assert!(
         repaints.load(std::sync::atomic::Ordering::SeqCst) > 0,
@@ -1223,6 +1226,84 @@ fn tmux_closing_the_shown_window_shows_its_neighbour_in_the_second_row(cx: &mut 
         feed(r, &g, "%window-close @2\n", window, cx);
         assert!(r.ws.tab_index_by_id(w2).is_none());
         assert_eq!(active_id(r), w3);
+    });
+}
+
+/// Renaming a tmux window's tab or a session's entry renames it in tmux (what the second row's
+/// double click, its right-click menu and the "Rename tab" action open); a plain tab keeps its
+/// own name. The new names show when tmux reports them.
+#[gpui::test]
+fn renaming_a_tmux_window_or_session_entry_renames_it_in_tmux(cx: &mut TestAppContext) {
+    let (root, cx) = test_root(cx);
+    root.update_in(cx, |r, window, cx| {
+        let (_, plain) = add_plain_tab(r, "p", window, cx);
+        let g = add_gateway_tab(r, "g", window, cx);
+        attach(r, &g, window, cx);
+        let win = tab_of(r, 1);
+        assert_eq!(r.tmux_rename_target(plain), None);
+        assert_eq!(
+            r.tmux_rename_target(win),
+            Some(TmuxRename::Window {
+                gateway: g.id,
+                tab_id: win,
+                window: TmuxWindowId(1),
+                current: "one".into(),
+            })
+        );
+        assert_eq!(
+            r.tmux_rename_target(g.tab_id),
+            Some(TmuxRename::Session {
+                gateway: g.id,
+                session: TmuxSessionId(0),
+                current: "work".into(),
+            })
+        );
+        let out = r
+            .tmux_gateways
+            .get_mut(&g.id)
+            .and_then(|s| s.controller.rename_window(win, TmuxWindowId(1), "logs"))
+            .unwrap_or_default();
+        r.write_tmux_gateway(g.id, &out, cx);
+        assert_eq!(g.count("rename-window -t @1 -- 'logs'\n"), 1);
+        // A tab name given before would hide the tmux name: the report clears it.
+        assert!(r.ws.set_tab_name(win, Some("old".into())));
+        // tmux's report (the same for a rename typed on the tmux command line) renames the tab.
+        feed(r, &g, "%window-renamed @1 logs\n", window, cx);
+        let i = r.ws.tab_index_by_id(win).expect("window tab");
+        assert_eq!(r.ws.tabs[i].title, "logs");
+        assert_eq!(r.ws.tabs[i].name, None);
+        let sessions = r.tmux_sessions(&[]);
+        assert!(
+            sessions[0]
+                .windows
+                .iter()
+                .any(|w| w.label.ends_with("logs"))
+        );
+    });
+}
+
+/// Two attached sessions of one host would both read `tmux@<host>`: then each names its session.
+#[gpui::test]
+fn two_sessions_of_one_host_show_their_session_names(cx: &mut TestAppContext) {
+    let (root, cx) = test_root(cx);
+    root.update_in(cx, |r, window, cx| {
+        let a = add_gateway_tab(r, "ops@web", window, cx);
+        attach_named(r, &a, "work", window, cx);
+        let titles = |r: &Root| {
+            let mut t: Vec<String> = r.tmux_sessions(&[]).into_iter().map(|s| s.title).collect();
+            t.sort();
+            t
+        };
+        assert_eq!(titles(r), vec!["tmux@web".to_string()]);
+        let b = add_gateway_tab(r, "web", window, cx);
+        attach_named(r, &b, "build", window, cx);
+        assert_eq!(
+            titles(r),
+            vec![
+                "tmux@web \u{b7} build".to_string(),
+                "tmux@web \u{b7} work".to_string()
+            ]
+        );
     });
 }
 
