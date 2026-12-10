@@ -194,18 +194,26 @@ pub(super) struct TmuxVirtualPane {
     pub pane: TmuxPaneId,
 }
 
-/// What renaming a tab renames on the tmux server (`Root::tmux_rename_target`), with the name it
-/// has now (what the prompt starts with).
+/// What renaming a tab renames on the tmux server (`Root::tmux_rename_target`): which window or
+/// session the prompt was opened for (checked again when the answer comes), and the name it has
+/// now (what the prompt starts with; empty when not known whole).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum TmuxRename {
-    /// The tmux window shown by `tab_id` (`rename-window`).
+    /// The tmux window `window` shown by `tab_id` (`rename-window`).
     Window {
         gateway: PaneId,
         tab_id: u64,
+        window: TmuxWindowId,
         current: String,
     },
-    /// The session whose main-row entry the tab is (`rename-session`).
-    Session { gateway: PaneId, current: String },
+    /// The session `session` whose main-row entry the tab is (`rename-session`).
+    Session {
+        gateway: PaneId,
+        session: TmuxSessionId,
+        current: String,
+    },
+    /// A session's entry before tmux has said which session it is: nothing to rename yet.
+    SessionUnnamed,
 }
 
 /// What a split of a pane means for tmux (decided from the controller's answer for that pane).
@@ -486,13 +494,11 @@ impl Root {
         self.tmux_virtual_tab(tab_id).is_some()
     }
 
-    /// Ask tmux for a new window in the session of the gateway `gateway_id` (the gateway view's
-    /// "New tmux window" button and the second row's "+").
     /// What renaming the tab `tab_id` renames on the tmux server, if anything: the tmux window
     /// the tab shows, or the session whose main-row entry it is. None for any other tab (it gets a
-    /// tab name of its own) and for a session whose name tmux has not said yet.
+    /// tab name of its own).
     pub(super) fn tmux_rename_target(&self, tab_id: u64) -> Option<TmuxRename> {
-        if let Some((gateway, _)) = self.tmux_virtual_tab(tab_id) {
+        if let Some((gateway, window)) = self.tmux_virtual_tab(tab_id) {
             let current = self
                 .tmux_gateways
                 .get(&gateway)
@@ -501,6 +507,7 @@ impl Root {
             return Some(TmuxRename::Window {
                 gateway,
                 tab_id,
+                window,
                 current,
             });
         }
@@ -509,17 +516,21 @@ impl Root {
             .into_iter()
             .find(|s| s.gateway_tab == tab_id)?
             .gateway_pane;
-        let current = self
-            .tmux_gateways
-            .get(&gateway)?
-            .controller
-            .session_name()?;
-        Some(TmuxRename::Session { gateway, current })
+        let controller = &self.tmux_gateways.get(&gateway)?.controller;
+        Some(match (controller.session_id(), controller.session_name()) {
+            (Some(session), Some(current)) => TmuxRename::Session {
+                gateway,
+                session,
+                current,
+            },
+            _ => TmuxRename::SessionUnnamed,
+        })
     }
 
     /// Ask for a new tmux name (a window's or the session's) and send it to tmux. The tab shows
     /// the new name when tmux reports it (`%window-renamed` / `%session-renamed`), the same way a
-    /// rename typed on the tmux command line shows.
+    /// rename typed on the tmux command line shows. An answer equal to the name the prompt started
+    /// with sends nothing (a window rename would turn tmux's automatic naming off).
     pub(super) fn tmux_rename_prompt(
         &mut self,
         target: TmuxRename,
@@ -528,52 +539,85 @@ impl Root {
     ) {
         let this = cx.entity();
         let spec = match target {
+            TmuxRename::SessionUnnamed => {
+                self.toast(
+                    ToastLevel::Info,
+                    "tmux has not named this session yet: try again in a moment.".into(),
+                    cx,
+                );
+                return;
+            }
             TmuxRename::Window {
                 gateway,
                 tab_id,
+                window: tmux_window,
                 current,
             } => app::PromptSpec {
                 title: "Rename tmux window".into(),
                 label:
                     "Window name in tmux (leave empty to name it after the program running in it)"
                         .into(),
-                initial: current,
+                initial: current.clone(),
                 allow_empty: true,
                 confirm_label: "Rename".into(),
                 then: Rc::new(move |name, _window, cx| {
                     this.update(cx, |r, cx| {
+                        if !current.is_empty() && name == current {
+                            return;
+                        }
                         let out = r
                             .tmux_gateways
                             .get_mut(&gateway)
-                            .map(|g| g.controller.rename_window(tab_id, &name))
-                            .unwrap_or_default();
-                        r.write_tmux_gateway(gateway, &out, cx);
-                        r.show_tmux_notices(gateway, cx);
+                            .and_then(|g| g.controller.rename_window(tab_id, tmux_window, &name));
+                        match out {
+                            Some(out) => {
+                                r.write_tmux_gateway(gateway, &out, cx);
+                                r.show_tmux_notices(gateway, cx);
+                            }
+                            None => r.toast(
+                                ToastLevel::Info,
+                                "That tmux window is gone: nothing was renamed.".into(),
+                                cx,
+                            ),
+                        }
                     })
                 }),
             },
-            TmuxRename::Session { gateway, current } => app::PromptSpec {
+            TmuxRename::Session {
+                gateway,
+                session,
+                current,
+            } => app::PromptSpec {
                 title: "Rename tmux session".into(),
                 label: "Session name in tmux".into(),
-                initial: current,
+                initial: current.clone(),
                 allow_empty: false,
                 confirm_label: "Rename".into(),
-                then: Rc::new(move |name, window, cx| {
+                then: Rc::new(move |name, _window, cx| {
                     this.update(cx, |r, cx| {
+                        if name == current {
+                            return;
+                        }
                         let out = r
                             .tmux_gateways
                             .get_mut(&gateway)
-                            .map(|g| g.controller.rename_session(&name))
-                            .unwrap_or_default();
-                        r.write_tmux_gateway(gateway, &out, cx);
-                        r.show_tmux_notices(gateway, cx);
-                        // A tab name given before (to the tab, before tmux started in it) would
-                        // hide the session's title; the name now lives in tmux.
-                        if !out.is_empty()
-                            && let Some(i) = r.ws.tab_index_of(gateway)
-                        {
-                            let tab_id = r.ws.tabs[i].id;
-                            r.set_tab_name(tab_id, "", window, cx);
+                            .and_then(|g| g.controller.rename_session(session, &name));
+                        match out {
+                            Some(out) if out.is_empty() => r.toast(
+                                ToastLevel::Info,
+                                "A tmux session needs a name: nothing was renamed.".into(),
+                                cx,
+                            ),
+                            Some(out) => {
+                                r.write_tmux_gateway(gateway, &out, cx);
+                                r.show_tmux_notices(gateway, cx);
+                            }
+                            None => r.toast(
+                                ToastLevel::Info,
+                                "That tmux session is no longer attached here: nothing was renamed."
+                                    .into(),
+                                cx,
+                            ),
                         }
                     })
                 }),
@@ -582,6 +626,8 @@ impl Root {
         self.open_dialog(DialogKind::Prompt(spec), window, cx);
     }
 
+    /// Ask tmux for a new window in the session of the gateway `gateway_id` (the gateway view's
+    /// "New tmux window" button and the second row's "+").
     pub(super) fn tmux_new_window(&mut self, gateway_id: PaneId, cx: &mut Context<Self>) {
         let out = self
             .tmux_gateways
@@ -619,15 +665,6 @@ impl Root {
                 })
         };
         let mut candidates = Vec::new();
-        // Sessions whose titles would be the same (`tmux@<host>`) also show their names.
-        let mut hosts: HashMap<&str, usize> = HashMap::new();
-        for gw in self.tmux_gateways.values() {
-            if gw.phase == TmuxGatewayPhase::Attached {
-                *hosts
-                    .entry(tmux_rows::host_of_label(&gw.host_label))
-                    .or_default() += 1;
-            }
-        }
         for (&gateway_id, gw) in &self.tmux_gateways {
             if gw.phase != TmuxGatewayPhase::Attached {
                 continue;
@@ -679,19 +716,37 @@ impl Root {
                 tmux_rows::Session {
                     gateway_tab: gateway.id,
                     gateway_pane: gateway_id,
-                    title: tmux_rows::session_title(
-                        &gw.host_label,
-                        name,
-                        hosts
-                            .get(tmux_rows::host_of_label(&gw.host_label))
-                            .is_some_and(|&n| n > 1),
-                    ),
+                    title: tmux_rows::session_title(&gw.host_label, name, false),
                     color_index: gw.color_index,
                     windows,
                 },
             ));
         }
-        tmux_rows::pick_sessions(candidates)
+        let mut sessions = tmux_rows::pick_sessions(candidates);
+        // Sessions shown with the same title (`tmux@<host>`) also show their names.
+        let label = |s: &tmux_rows::Session| {
+            self.tmux_gateways
+                .get(&s.gateway_pane)
+                .map(|g| (g.host_label.as_str(), g.controller.session_name()))
+        };
+        let mut hosts: HashMap<String, usize> = HashMap::new();
+        for s in &sessions {
+            if let Some((host, _)) = label(s) {
+                *hosts
+                    .entry(tmux_rows::host_of_label(host).to_string())
+                    .or_default() += 1;
+            }
+        }
+        for s in &mut sessions {
+            if let Some((host, name)) = label(s)
+                && hosts
+                    .get(tmux_rows::host_of_label(host))
+                    .is_some_and(|&n| n > 1)
+            {
+                s.title = tmux_rows::session_title(host, name.as_deref(), true);
+            }
+        }
+        sessions
     }
 
     /// What the two tab rows show now (marks left out; see `tmux_rows_marked`).
@@ -1967,6 +2022,10 @@ impl Root {
                             }
                         }
                         self.ws.tabs[idx].title = clean;
+                        // The name lives in tmux: a tab name given before would hide it.
+                        if self.ws.set_tab_name(tab_id, None) {
+                            self.schedule_session_save(cx);
+                        }
                     }
                     need_title_refresh = true;
                 }
@@ -1983,7 +2042,14 @@ impl Root {
                     need_notify = true;
                 }
                 TmuxUiAction::SessionRenamed => {
-                    // The row title, the picker and the Overview read the name when drawn.
+                    // The row title, the picker and the Overview read the name when drawn. The
+                    // name lives in tmux: a tab name given to the entry before would hide it.
+                    if let Some(i) = self.ws.tab_index_of(gateway_id) {
+                        let tab_id = self.ws.tabs[i].id;
+                        if self.ws.set_tab_name(tab_id, None) {
+                            self.schedule_session_save(cx);
+                        }
+                    }
                     need_title_refresh = true;
                 }
                 TmuxUiAction::Exited { reason, torn_down } => {

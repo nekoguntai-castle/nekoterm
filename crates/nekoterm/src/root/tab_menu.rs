@@ -959,8 +959,10 @@ impl Root {
                 MenuItem::new("open_tmux_session", "Open tmux session as tabs"),
             );
         }
-        if let Some(TmuxRename::Session { .. }) = rename
-            && let Some(item) = items.iter_mut().find(|i| i.id == "rename")
+        if matches!(
+            rename,
+            Some(TmuxRename::Session { .. } | TmuxRename::SessionUnnamed)
+        ) && let Some(item) = items.iter_mut().find(|i| i.id == "rename")
         {
             item.label = "Rename tmux session\u{2026}".into();
         }
