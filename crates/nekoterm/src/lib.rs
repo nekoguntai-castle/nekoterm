@@ -80,6 +80,7 @@ mod quick_run;
 mod quick_save;
 mod rail_place;
 mod rail_window;
+mod rdp_pins;
 mod readable;
 mod recent;
 mod reconnect;

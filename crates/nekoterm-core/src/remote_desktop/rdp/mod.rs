@@ -10,9 +10,9 @@ pub mod ntlm;
 
 use super::framebuffer::{DirtyRect, Framebuffer, MAX_FB_PIXELS, validate_dimensions};
 use super::{
-    CertPins, CertVerifyCallback, CertificateInfo, DisconnectReason, MAX_DESKTOP_NAME_LEN, RdpClipboardMode,
-    RdpSecurityMode, RemoteDesktopCommand, RemoteDesktopConfig, RemoteDesktopError,
-    RemoteDesktopEvent, sanitize_text, send_frame_updated,
+    CertPins, CertVerifyCallback, CertificateInfo, DisconnectReason, MAX_DESKTOP_NAME_LEN,
+    RdpClipboardMode, RdpSecurityMode, RemoteDesktopCommand, RemoteDesktopConfig,
+    RemoteDesktopError, RemoteDesktopEvent, sanitize_text, send_frame_updated,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
@@ -1831,6 +1831,23 @@ impl ServerCertVerifier for RdpCertVerifier {
         }
 
         if self.accept_self_signed {
+            // Trust on first use: the first certificate seen is pinned, and only that one is
+            // accepted afterwards. This runs inside the TLS handshake, before CredSSP, so a
+            // changed certificate is refused before any credential is sent.
+            if let Some(pins) = &self.pins {
+                match pins.pinned(&self.host, self.port) {
+                    None => pins.pin(&self.host, self.port, &fingerprint),
+                    Some(old) if old == fingerprint => {}
+                    Some(old) => {
+                        if let Ok(mut slot) = self.changed.lock() {
+                            *slot = Some((old, fingerprint));
+                        }
+                        return Err(rustls::Error::General(
+                            "RDP certificate differs from the pinned one".into(),
+                        ));
+                    }
+                }
+            }
             return Ok(ServerCertVerified::assertion());
         }
 
