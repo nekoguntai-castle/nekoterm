@@ -245,6 +245,14 @@ pub enum TmuxEvent {
         session: TmuxSessionId,
         name: String,
     },
+    /// `%subscription-changed name session window index pane : value` for a subscription made
+    /// with `refresh-client -B`. `session` is `None` when the notice names none (`-`). The
+    /// value is server text: cleaned of control characters and bounded, never trusted.
+    SubscriptionChanged {
+        name: String,
+        session: Option<TmuxSessionId>,
+        value: String,
+    },
     SessionsChanged,
     SessionWindowChanged {
         session: TmuxSessionId,
@@ -527,6 +535,12 @@ impl TmuxClient {
         self.queue_command(&cmd)
     }
 
+    /// Enqueues the window-order subscription (`refresh-client -B`, tmux 3.2+).
+    pub fn subscribe_window_order(&mut self) -> Result<CommandId, TmuxError> {
+        let cmd = codec::encode_subscribe_window_order();
+        self.queue_command(&cmd)
+    }
+
     /// Enqueues `refresh-client -A %<pane>:continue`.
     pub fn continue_pane(&mut self, pane: TmuxPaneId) -> Result<CommandId, TmuxError> {
         let cmd = codec::encode_continue_pane(pane);
@@ -770,6 +784,7 @@ fn apply_event(
         | TmuxEvent::UnlinkedWindowClose(_)
         | TmuxEvent::UnlinkedWindowRenamed { .. }
         | TmuxEvent::SessionsChanged
+        | TmuxEvent::SubscriptionChanged { .. }
         | TmuxEvent::CommandResponse { .. }
         | TmuxEvent::ProtocolError(_) => {}
     }
@@ -1060,6 +1075,49 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn subscription_changed_carries_name_session_and_value() {
+        let mut client = TmuxClient::new();
+        client.feed(b"\x1bP1000p%session-changed $0 main\n");
+        let out = client.feed(b"%subscription-changed nekoterm-order $0 - - - : @0.0 @2.1 @1.2 \n");
+        assert!(out.events.contains(&TmuxEvent::SubscriptionChanged {
+            name: String::from("nekoterm-order"),
+            session: Some(TmuxSessionId(0)),
+            value: String::from("@0.0 @2.1 @1.2 "),
+        }));
+        // A client-wide subscription has no session; an empty value is a value.
+        let out = client
+            .feed(b"%subscription-changed x - - - - : \n%subscription-changed y $3 @1 0 - :\n");
+        assert!(out.events.contains(&TmuxEvent::SubscriptionChanged {
+            name: String::from("x"),
+            session: None,
+            value: String::new(),
+        }));
+        assert!(out.events.contains(&TmuxEvent::SubscriptionChanged {
+            name: String::from("y"),
+            session: Some(TmuxSessionId(3)),
+            value: String::new(),
+        }));
+        // A value may itself contain " : ".
+        let out = client.feed(b"%subscription-changed z $0 - - - : a : b\n");
+        assert!(out.events.contains(&TmuxEvent::SubscriptionChanged {
+            name: String::from("z"),
+            session: Some(TmuxSessionId(0)),
+            value: String::from("a : b"),
+        }));
+        // Garbled lines are ignored: no event, no protocol error.
+        for bad in [
+            "%subscription-changed\n",
+            "%subscription-changed name\n",
+            "%subscription-changed name $0 - - -\n",
+            "%subscription-changed name $x - - - : v\n",
+            "%subscription-changed  $0 - - - : v\n",
+        ] {
+            let out = client.feed(bad.as_bytes());
+            assert!(out.events.is_empty(), "{bad:?}: {:?}", out.events);
+        }
     }
 
     #[test]

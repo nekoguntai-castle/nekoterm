@@ -480,6 +480,12 @@ impl Parser {
                     }));
                 }
             }
+            b"%subscription-changed" => {
+                // A notice that does not parse is ignored: a subscription is only a hint.
+                if let Some(ev) = parse_subscription_changed(rest) {
+                    on_event(ParsedEvent::Event(ev));
+                }
+            }
             b"%sessions-changed" => {
                 on_event(ParsedEvent::Event(TmuxEvent::SessionsChanged));
             }
@@ -638,6 +644,28 @@ fn parse_session_and_name(rest: Option<&[u8]>) -> Option<(TmuxSessionId, String)
     let session = TmuxSessionId::parse_bytes(sess_bytes)?;
     let name = sanitize_label(&String::from_utf8_lossy(name_bytes), MAX_LABEL_CHARS);
     Some((session, name))
+}
+
+/// `name session window index pane : value`: the five header fields are ids (or `-`), so the
+/// first " :" ends them and the value may hold anything, including that separator.
+fn parse_subscription_changed(rest: Option<&[u8]>) -> Option<TmuxEvent> {
+    let rest = rest?;
+    let sep = rest
+        .windows(2)
+        .position(|w| w == b" :")
+        .filter(|&i| i + 2 == rest.len() || rest[i + 2] == b' ')?;
+    let value_bytes = rest.get(sep + 3..).unwrap_or(&[]);
+    let mut header = rest[..sep].split(|&b| b == b' ');
+    let name_bytes = header.next().filter(|n| !n.is_empty())?;
+    let session = match header.next()? {
+        b"-" => None,
+        token => Some(TmuxSessionId::parse_bytes(token)?),
+    };
+    Some(TmuxEvent::SubscriptionChanged {
+        name: sanitize_label(&String::from_utf8_lossy(name_bytes), MAX_LABEL_CHARS),
+        session,
+        value: sanitize_label(&String::from_utf8_lossy(value_bytes), MAX_LINE_BYTES),
+    })
 }
 
 fn parse_session_window_changed(rest: Option<&[u8]>) -> Option<(TmuxSessionId, TmuxWindowId)> {

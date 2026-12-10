@@ -244,7 +244,7 @@ What happens next:
 * **Renaming** goes to tmux, so NekoTerm and the tmux command line stay in step. Double-click a window in the second row, or right-click it and choose **Rename tmux window…**, to rename that tmux window (`rename-window`); leave the name empty to let tmux name it after the program running in it again (its automatic name). Double-click **Overview**, or right-click the session's tab and choose **Rename tmux session…**, to rename the session (`rename-session`; its name shows in Overview). **Rename tab** in the command palette does the same for the window or session you are looking at. A rename made with `tmux rename-window` or `tmux rename-session` on the server shows in the tabs too. tmux turns automatic naming off for a window you rename, as it does for a rename on its command line; tmux changes `.` and `:` in a session name to `_`.
 * A session's windows and panes stay in its rows: they cannot be dragged to another tab, split off or moved to another window. The session's own tab moves to another window only after **Detach tmux** (it says "Detach tmux first").
 
-Known limit: tmux does not announce `swap-window` or other reordering, so after one the second row's order and index labels are corrected at the next window add, close or window change, not at once.
+After `swap-window` or another reordering, tmux sends no notice of its own, so NekoTerm asks tmux to report the session's window order (a format subscription, which is why tmux 3.2 is needed) and the second row's order and index labels follow within about a second.
 
 The setting is Settings, Terminal, **tmux control mode**: *Off* (never offered; the menu entries say so and do nothing), *Ask* (the banner above, the default) or *Auto* (attach at once).
 
