@@ -251,3 +251,32 @@ pub(crate) fn path_matches_for_os(a: &Path, b: &Path, case_insensitive: bool) ->
 pub(crate) fn path_matches(a: &Path, b: &Path) -> bool {
     path_matches_for_os(a, b, cfg!(windows))
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_private_removes_its_file_when_the_flush_fails() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("part.tmp");
+        let r = create_private_with(&p, b"data", |_| {
+            Err(std::io::Error::other("injected fsync failure"))
+        });
+        assert!(r.is_err());
+        assert!(!p.exists(), "a partial temporary file was left behind");
+    }
+
+    #[test]
+    fn create_private_keeps_the_file_and_mode_on_success() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("ok.tmp");
+        create_private(&p, b"data").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"data");
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+}
