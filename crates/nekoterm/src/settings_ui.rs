@@ -5637,7 +5637,7 @@ impl SettingsDialog {
                     crate::tmux_ui::SETTING_KEY,
                     form_row_stacked(
                         "tmux control mode",
-                        Some("How to handle tmux -CC control mode sequences. Ask confirms before opening native tabs; Off passes bytes straight through; Auto attaches immediately".into()),
+                        Some(crate::tmux_ui::MODE_HELP.into()),
                         segmented("tmux-cc-mode", p, tmux_segs),
                         p,
                     ),
