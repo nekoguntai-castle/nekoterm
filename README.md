@@ -174,7 +174,7 @@ nekoterm --mcp                     # read-only stdio MCP server (zero secrets)
 
 ## Contributing
 
-One branch and one pull request per feature; `main` is protected and CI must be green. See [CLAUDE.md](CLAUDE.md) for working rules and pre-PR checks, and [docs/TRACKER.md](docs/TRACKER.md) for active work.
+One branch and one pull request per feature; `main` is protected and CI must be green. See [CLAUDE.md](CLAUDE.md) for working rules and pre-PR checks, and [docs/TRACKER.md](docs/TRACKER.md) and the item files in [docs/tracker/](docs/tracker/README.md) for active work.
 
 ## License
 

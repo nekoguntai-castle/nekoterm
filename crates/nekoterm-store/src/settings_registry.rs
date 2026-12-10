@@ -53,6 +53,10 @@ pub struct Choice {
     pub label: &'static str,
 }
 
+const fn ch(value: &'static str, label: &'static str) -> Choice {
+    Choice { value, label }
+}
+
 /// The type of a value, with its limits.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Kind {
@@ -78,6 +82,15 @@ pub enum Kind {
     ObjectList,
     /// Global toolbar configuration (`toolbar::ToolbarConfig`).
     Toolbar,
+}
+
+impl Kind {
+    const fn int(min: i64, max: i64) -> Kind {
+        Kind::Int { min, max }
+    }
+    const fn float(min: f64, max: f64) -> Kind {
+        Kind::Float { min, max }
+    }
 }
 
 /// The default, in a form a `static` can hold.
@@ -484,395 +497,141 @@ const GLOBAL_PROFILE: &[Scope] = &[Scope::Global, Scope::Profile];
 const GLOBAL_PROFILE_CONNECTION: &[Scope] = &[Scope::Global, Scope::Profile, Scope::Connection];
 
 const CURSOR_STYLES: &[Choice] = &[
-    Choice {
-        value: "block",
-        label: "Block",
-    },
-    Choice {
-        value: "beam",
-        label: "Beam",
-    },
-    Choice {
-        value: "underline",
-        label: "Underline",
-    },
+    ch("block", "Block"),
+    ch("beam", "Beam"),
+    ch("underline", "Underline"),
 ];
 
 const UPDATE_CHANNELS: &[Choice] = &[
-    Choice {
-        value: "follow",
-        label: "Follow this build",
-    },
-    Choice {
-        value: "stable",
-        label: "Stable",
-    },
-    Choice {
-        value: "rc",
-        label: "Release candidates",
-    },
+    ch("follow", "Follow this build"),
+    ch("stable", "Stable"),
+    ch("rc", "Release candidates"),
 ];
 
 const SECRET_BACKENDS: &[Choice] = &[
-    Choice {
-        value: "auto",
-        label: "Automatic",
-    },
-    Choice {
-        value: "keychain",
-        label: "System keychain",
-    },
-    Choice {
-        value: "vault",
-        label: "Encrypted vault",
-    },
+    ch("auto", "Automatic"),
+    ch("keychain", "System keychain"),
+    ch("vault", "Encrypted vault"),
 ];
 
 const RESOLVED_BACKENDS: &[Choice] = &[
-    Choice {
-        value: "keychain",
-        label: "System keychain",
-    },
-    Choice {
-        value: "vault",
-        label: "Encrypted vault",
-    },
+    ch("keychain", "System keychain"),
+    ch("vault", "Encrypted vault"),
 ];
 
 const LEFT_PANEL_MODES: &[Choice] = &[
-    Choice {
-        value: "bookmarks",
-        label: "Bookmarks",
-    },
-    Choice {
-        value: "files",
-        label: "Files",
-    },
-    Choice {
-        value: "both",
-        label: "Both",
-    },
+    ch("bookmarks", "Bookmarks"),
+    ch("files", "Files"),
+    ch("both", "Both"),
 ];
 
 const RAIL_PLACES: &[Choice] = &[
-    Choice {
-        value: "left",
-        label: "Left edge",
-    },
-    Choice {
-        value: "right",
-        label: "Right edge",
-    },
-    Choice {
-        value: "top",
-        label: "Top edge",
-    },
-    Choice {
-        value: "bottom",
-        label: "Bottom edge",
-    },
-    Choice {
-        value: "floating",
-        label: "Own window",
-    },
+    ch("left", "Left edge"),
+    ch("right", "Right edge"),
+    ch("top", "Top edge"),
+    ch("bottom", "Bottom edge"),
+    ch("floating", "Own window"),
 ];
 
-const FILES_ARRANGES: &[Choice] = &[
-    Choice {
-        value: "stacked",
-        label: "Stacked",
-    },
-    Choice {
-        value: "side_by_side",
-        label: "Side by side",
-    },
-];
+const FILES_ARRANGES: &[Choice] = &[ch("stacked", "Stacked"), ch("side_by_side", "Side by side")];
 
 const FILES_SIDES: &[Choice] = &[
-    Choice {
-        value: "remote",
-        label: "Remote",
-    },
-    Choice {
-        value: "local",
-        label: "Local",
-    },
-    Choice {
-        value: "both",
-        label: "Both",
-    },
+    ch("remote", "Remote"),
+    ch("local", "Local"),
+    ch("both", "Both"),
 ];
 
-const LOG_MODES: &[Choice] = &[
-    Choice {
-        value: "off",
-        label: "Off",
-    },
-    Choice {
-        value: "text",
-        label: "Text",
-    },
-    Choice {
-        value: "raw",
-        label: "Raw",
-    },
-];
+const LOG_MODES: &[Choice] = &[ch("off", "Off"), ch("text", "Text"), ch("raw", "Raw")];
 
 const STARTUP_RESTORE_CHOICES: &[Choice] = &[
-    Choice {
-        value: "off",
-        label: "Off",
-    },
-    Choice {
-        value: "last_session",
-        label: "Last session",
-    },
-    Choice {
-        value: "layout",
-        label: "Saved layout",
-    },
+    ch("off", "Off"),
+    ch("last_session", "Last session"),
+    ch("layout", "Saved layout"),
 ];
 
 /// The window effect used below 100% opacity. `none` and `mica_alt` are older stored values
 /// (`none` meant "opaque"; `mica_alt` is shown as Tinted); the app reads them but no longer offers them.
 const BACKDROPS: &[Choice] = &[
-    Choice {
-        value: "none",
-        label: "Solid",
-    },
-    Choice {
-        value: "mica",
-        label: "Tinted",
-    },
-    Choice {
-        value: "mica_alt",
-        label: "Tinted (alt)",
-    },
-    Choice {
-        value: "acrylic",
-        label: "Frosted",
-    },
-    Choice {
-        value: "clear",
-        label: "Clear",
-    },
+    ch("none", "Solid"),
+    ch("mica", "Tinted"),
+    ch("mica_alt", "Tinted (alt)"),
+    ch("acrylic", "Frosted"),
+    ch("clear", "Clear"),
 ];
 
 const IMAGE_FITS: &[Choice] = &[
-    Choice {
-        value: "fill",
-        label: "Fill",
-    },
-    Choice {
-        value: "fit",
-        label: "Fit",
-    },
-    Choice {
-        value: "center",
-        label: "Center",
-    },
-    Choice {
-        value: "tile",
-        label: "Tile",
-    },
+    ch("fill", "Fill"),
+    ch("fit", "Fit"),
+    ch("center", "Center"),
+    ch("tile", "Tile"),
 ];
 
 const IMAGE_POSITIONS: &[Choice] = &[
-    Choice {
-        value: "center",
-        label: "Center",
-    },
-    Choice {
-        value: "top",
-        label: "Top",
-    },
-    Choice {
-        value: "bottom",
-        label: "Bottom",
-    },
-    Choice {
-        value: "left",
-        label: "Left",
-    },
-    Choice {
-        value: "right",
-        label: "Right",
-    },
-    Choice {
-        value: "top_left",
-        label: "Top left",
-    },
-    Choice {
-        value: "top_right",
-        label: "Top right",
-    },
-    Choice {
-        value: "bottom_left",
-        label: "Bottom left",
-    },
-    Choice {
-        value: "bottom_right",
-        label: "Bottom right",
-    },
+    ch("center", "Center"),
+    ch("top", "Top"),
+    ch("bottom", "Bottom"),
+    ch("left", "Left"),
+    ch("right", "Right"),
+    ch("top_left", "Top left"),
+    ch("top_right", "Top right"),
+    ch("bottom_left", "Bottom left"),
+    ch("bottom_right", "Bottom right"),
 ];
 
 const MIN_CONTRASTS: &[Choice] = &[
-    Choice {
-        value: "auto",
-        label: "Automatic",
-    },
-    Choice {
-        value: "off",
-        label: "Off",
-    },
-    Choice {
-        value: "3",
-        label: "3 : 1",
-    },
-    Choice {
-        value: "4.5",
-        label: "4.5 : 1",
-    },
-    Choice {
-        value: "7",
-        label: "7 : 1",
-    },
+    ch("auto", "Automatic"),
+    ch("off", "Off"),
+    ch("3", "3 : 1"),
+    ch("4.5", "4.5 : 1"),
+    ch("7", "7 : 1"),
 ];
 
 const RIGHT_CLICK: &[Choice] = &[
-    Choice {
-        value: "menu",
-        label: "Show the menu",
-    },
-    Choice {
-        value: "copy",
-        label: "Copy, or paste with no selection",
-    },
+    ch("menu", "Show the menu"),
+    ch("copy", "Copy, or paste with no selection"),
 ];
 
 const LOCALES: &[Choice] = &[
-    Choice {
-        value: "auto",
-        label: "Automatic",
-    },
-    Choice {
-        value: "en",
-        label: "English",
-    },
-    Choice {
-        value: "ja",
-        label: "Japanese",
-    },
-    Choice {
-        value: "zh-CN",
-        label: "Chinese (Simplified)",
-    },
-    Choice {
-        value: "es",
-        label: "Spanish",
-    },
+    ch("auto", "Automatic"),
+    ch("en", "English"),
+    ch("ja", "Japanese"),
+    ch("zh-CN", "Chinese (Simplified)"),
+    ch("es", "Spanish"),
 ];
 
 const AI_PROVIDERS: &[Choice] = &[
-    Choice {
-        value: "disabled",
-        label: "Disabled",
-    },
-    Choice {
-        value: "openai_compat",
-        label: "OpenAI-compatible",
-    },
-    Choice {
-        value: "anthropic",
-        label: "Anthropic",
-    },
+    ch("disabled", "Disabled"),
+    ch("openai_compat", "OpenAI-compatible"),
+    ch("anthropic", "Anthropic"),
 ];
 
 const AI_KEY_SOURCES: &[Choice] = &[
-    Choice {
-        value: "none",
-        label: "None",
-    },
-    Choice {
-        value: "vault",
-        label: "Vault / Keychain",
-    },
-    Choice {
-        value: "env",
-        label: "Env variable",
-    },
+    ch("none", "None"),
+    ch("vault", "Vault / Keychain"),
+    ch("env", "Env variable"),
 ];
 
-const OSC52_MODES: &[Choice] = &[
-    Choice {
-        value: "off",
-        label: "Off",
-    },
-    Choice {
-        value: "write",
-        label: "Write only",
-    },
-];
+const OSC52_MODES: &[Choice] = &[ch("off", "Off"), ch("write", "Write only")];
 
 const NOTIFICATION_MODES: &[Choice] = &[
-    Choice {
-        value: "off",
-        label: "Off",
-    },
-    Choice {
-        value: "background",
-        label: "Background tabs",
-    },
-    Choice {
-        value: "always",
-        label: "Always",
-    },
+    ch("off", "Off"),
+    ch("background", "Background tabs"),
+    ch("always", "Always"),
 ];
 
 const BELL_MODES: &[Choice] = &[
-    Choice {
-        value: "off",
-        label: "Off",
-    },
-    Choice {
-        value: "visual",
-        label: "Visual",
-    },
-    Choice {
-        value: "audible",
-        label: "Audible",
-    },
+    ch("off", "Off"),
+    ch("visual", "Visual"),
+    ch("audible", "Audible"),
 ];
 
 const PROD_SHIELD_BROADCAST_GUARDS: &[Choice] = &[
-    Choice {
-        value: "confirm",
-        label: "Ask before mixing",
-    },
-    Choice {
-        value: "block",
-        label: "Block mixing",
-    },
-    Choice {
-        value: "off",
-        label: "Off",
-    },
+    ch("confirm", "Ask before mixing"),
+    ch("block", "Block mixing"),
+    ch("off", "Off"),
 ];
 
-const TMUX_CC_MODES: &[Choice] = &[
-    Choice {
-        value: "off",
-        label: "Off",
-    },
-    Choice {
-        value: "ask",
-        label: "Ask",
-    },
-    Choice {
-        value: "auto",
-        label: "Auto",
-    },
-];
+const TMUX_CC_MODES: &[Choice] = &[ch("off", "Off"), ch("ask", "Ask"), ch("auto", "Auto")];
 
 /// Validate `ui.discovery_aws_profile` / `ui.discovery_aws_region`: empty (default) or
 /// `^[A-Za-z0-9._-]{1,64}$` with no leading `-`.
@@ -1159,10 +918,7 @@ static REGISTRY: &[SettingInfo] = &[
     .keywords(&["recent", "remember", "privacy", "suggestions"]),
     row(
         "history_max_connections",
-        Kind::Int {
-            min: 0,
-            max: 100_000,
-        },
+        Kind::int(0, 100_000),
         DefaultValue::Int(100),
         Some(Page::Connections),
         "Connections kept",
@@ -1172,10 +928,7 @@ static REGISTRY: &[SettingInfo] = &[
     .keywords(&["recent", "limit", "history"]),
     row(
         "history_max_quick_connect",
-        Kind::Int {
-            min: 0,
-            max: 100_000,
-        },
+        Kind::int(0, 100_000),
         DefaultValue::Int(50),
         Some(Page::Connections),
         "Quick-connect entries kept",
@@ -1375,10 +1128,7 @@ static REGISTRY: &[SettingInfo] = &[
     .keywords(&["typeface", "monospace", "text"]),
     row(
         "font_size",
-        Kind::Float {
-            min: 1.0,
-            max: 200.0,
-        },
+        Kind::float(1.0, 200.0),
         DefaultValue::Float(14.0),
         Some(Page::Appearance),
         "Font size",
@@ -1814,10 +1564,7 @@ static REGISTRY: &[SettingInfo] = &[
     .keywords(&["blink", "flash", "caret"]),
     row(
         "scrollback_lines",
-        Kind::Int {
-            min: 0,
-            max: 10_000_000,
-        },
+        Kind::int(0, 10_000_000),
         DefaultValue::Int(10_000),
         Some(Page::Terminal),
         "Scrollback lines",
@@ -1901,10 +1648,7 @@ static REGISTRY: &[SettingInfo] = &[
         "session_log",
         "session_log.rotate_mib",
         "rotate_mib",
-        Kind::Int {
-            min: 0,
-            max: 100_000,
-        },
+        Kind::int(0, 100_000),
         DefaultValue::Int(10),
         "Rotate at (MiB)",
         "0 means never",
@@ -1962,10 +1706,7 @@ static REGISTRY: &[SettingInfo] = &[
     ]),
     row(
         "auto_lock_minutes",
-        Kind::Int {
-            min: 0,
-            max: 100_000,
-        },
+        Kind::int(0, 100_000),
         DefaultValue::Int(DEFAULT_AUTO_LOCK_MINUTES as i64),
         Some(Page::Secrets),
         "Auto-lock the vault after",
@@ -1986,10 +1727,7 @@ static REGISTRY: &[SettingInfo] = &[
     .secret(),
     row(
         "ui.sidebar_width",
-        Kind::Float {
-            min: 180.0,
-            max: 100_000.0,
-        },
+        Kind::float(180.0, 100_000.0),
         DefaultValue::Absent(&DefaultValue::Float(260.0)),
         None,
         "Sidebar width",
@@ -2005,10 +1743,7 @@ static REGISTRY: &[SettingInfo] = &[
     ),
     row(
         "ui.settings_width",
-        Kind::Float {
-            min: 0.0,
-            max: 100_000.0,
-        },
+        Kind::float(0.0, 100_000.0),
         DefaultValue::Absent(&DefaultValue::Float(780.0)),
         None,
         "Settings width",
@@ -2016,10 +1751,7 @@ static REGISTRY: &[SettingInfo] = &[
     ),
     row(
         "ui.settings_height",
-        Kind::Float {
-            min: 0.0,
-            max: 100_000.0,
-        },
+        Kind::float(0.0, 100_000.0),
         DefaultValue::Absent(&DefaultValue::Float(589.0)),
         None,
         "Settings height",
@@ -2067,10 +1799,7 @@ static REGISTRY: &[SettingInfo] = &[
     ),
     row(
         "ui.right_width",
-        Kind::Float {
-            min: 180.0,
-            max: 100_000.0,
-        },
+        Kind::float(180.0, 100_000.0),
         DefaultValue::Absent(&DefaultValue::Float(260.0)),
         None,
         "Right panel width",
@@ -2206,10 +1935,7 @@ static REGISTRY: &[SettingInfo] = &[
     ),
     row(
         "ui.bottom_height",
-        Kind::Float {
-            min: 120.0,
-            max: 100_000.0,
-        },
+        Kind::float(120.0, 100_000.0),
         DefaultValue::Absent(&DefaultValue::Float(240.0)),
         None,
         "Bottom dock height",

@@ -29,43 +29,17 @@
 # The shots must be looked at by eye; the checks are the facts the script can see.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-. "$ROOT/scripts/lib-xvfb.sh"
 OUT=${1:-$ROOT/target/e2e-bindings}
-BIN=${NEKOTERM_BIN:-$ROOT/target/release/nekoterm}
-. "$ROOT/scripts/lib-test-hooks.sh"
 export PATH="$HOME/.cargo/bin:$PATH"
 rm -rf "$OUT"; mkdir -p "$OUT"
-DATA="$OUT/data"
-export NEKOTERM_DATA_DIR="$DATA" NEKOTERM_SSH_CONFIG="$OUT/none" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts" SHELL=/bin/bash
-export NEKOTERM_NO_SHELL_HINT=1   # the one-time shell integration toast would cover the top of screenshots
+E2E_WIN_RE=1000x640 E2E_WIN_TRIES=150 E2E_WIN_SLEEP=0.1 E2E_SETTLE=1.2
+. "$ROOT/scripts/lib-e2e.sh"
+export NEKOTERM_SSH_CONFIG="$OUT/none" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts"
 unset SSH_AUTH_SOCK
 # The throwaway profile must never reach the real OS keychain (the secret-service probe can also block a
 # connect for as long as that service does). No session bus: the app falls back to its own vault.
 export DBUS_SESSION_BUS_ADDRESS=unix:path="$OUT/no-session-bus"
-export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}
-N=$((90 + RANDOM % 500)); while [ -e "/tmp/.X11-unix/X$N" ]; do N=$((N + 1)); done
-export DISPLAY=:$N
-Xvfb "$DISPLAY" -screen 0 1280x800x24 -noreset >"$OUT/xvfb.log" 2>&1 & XVFB=$!
-trap 'kill ${POKER:-0} ${APP:-0} $XVFB 2>/dev/null' EXIT
-for _ in $(seq 50); do [ -e "/tmp/.X11-unix/X$N" ] && break; sleep 0.1; done
-XI="python3 $ROOT/scripts/xinput.py"
-FAIL=0
-check() { if eval "$2"; then echo "ok:   $1"; else echo "FAIL: $1"; FAIL=1; fi; }
-. "$ROOT/scripts/lib-shot.sh"
-key() { $XI key "$1"; sleep "${2:-0.25}"; }
 click() { $XI click $((WX+$1)) $((WY+$2)); sleep "${3:-0.6}"; }
-alive() { kill -0 "$APP" 2>/dev/null; }
-start_app() {
-  ensure_xvfb || exit 1
-  "$BIN" >>"$OUT/app.log" 2>&1 & APP=$!
-  W=""; for _ in $(seq 150); do W=$(xwininfo -root -tree | grep -E '1000x640' | grep -oE '0x[0-9a-f]+' | head -1); [ -n "$W" ] && break; sleep 0.1; done
-  [ -z "$W" ] && { echo "no window"; cat "$OUT/app.log"; exit 1; }
-  ( while kill -0 $APP 2>/dev/null; do xprop -id "$W" -set WM_NAME poke 2>/dev/null; sleep 0.1; done ) & POKER=$!
-  WX=$(xwininfo -id "$W" | awk '/Absolute upper-left X/{print $4}'); WY=$(xwininfo -id "$W" | awk '/Absolute upper-left Y/{print $4}')
-  sleep 1.2
-  $XI move $((WX+600)) $((WY+300))
-}
-stop_app() { kill $APP 2>/dev/null; wait $APP 2>/dev/null; kill $POKER 2>/dev/null; sleep 0.15; }
 dbq() { python3 -c 'import sqlite3,sys; r=sqlite3.connect(sys.argv[1]).execute(sys.argv[2]).fetchone(); print(r[0] if r else "")' "$DATA/nekoterm.db" "$1"; }
 
 # The export file: a bookmark that starts a local program (which leaves a marker), and the shortcuts.

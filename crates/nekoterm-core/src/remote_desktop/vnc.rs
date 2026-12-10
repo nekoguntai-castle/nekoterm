@@ -250,6 +250,19 @@ fn encode_client_cut_text(text: &str) -> Vec<u8> {
     out
 }
 
+/// Add `n` decoded bytes to the running total of one FramebufferUpdate; an error once it passes the
+/// cumulative budget.
+fn charge_decoded(total: usize, n: usize) -> Result<usize, RemoteDesktopError> {
+    total
+        .checked_add(n)
+        .filter(|&b| b <= 2 * MAX_FB_BYTES)
+        .ok_or_else(|| {
+            RemoteDesktopError::Protocol(
+                "VNC FramebufferUpdate exceeds cumulative byte budget".into(),
+            )
+        })
+}
+
 fn decode_rfb_text(raw: &[u8]) -> String {
     match std::str::from_utf8(raw) {
         Ok(s) => sanitize_clipboard(s),
@@ -668,14 +681,7 @@ where
                                         guard.validate_rect(x, y, w, h)?
                                     };
                                     let raw_len = (w as usize) * (h as usize) * bpp;
-                                    total_decoded_bytes = total_decoded_bytes
-                                        .checked_add(raw_len)
-                                        .filter(|&b| b <= 2 * MAX_FB_BYTES)
-                                        .ok_or_else(|| {
-                                            RemoteDesktopError::Protocol(
-                                                "VNC FramebufferUpdate exceeds cumulative byte budget".into(),
-                                            )
-                                        })?;
+                                    total_decoded_bytes = charge_decoded(total_decoded_bytes, raw_len)?;
                                     if raw_len > 0 {
                                         scratch.resize(raw_len, 0);
                                         read_exact(&mut reader, &mut scratch[..raw_len]).await?;
@@ -694,14 +700,7 @@ where
                                     let src_y = read_u16_be(&mut reader).await?;
                                     let rect = DirtyRect { x, y, width: w, height: h };
                                     let rect_bytes = (w as usize) * (h as usize) * bpp;
-                                    total_decoded_bytes = total_decoded_bytes
-                                        .checked_add(rect_bytes)
-                                        .filter(|&b| b <= 2 * MAX_FB_BYTES)
-                                        .ok_or_else(|| {
-                                            RemoteDesktopError::Protocol(
-                                                "VNC FramebufferUpdate exceeds cumulative byte budget".into(),
-                                            )
-                                        })?;
+                                    total_decoded_bytes = charge_decoded(total_decoded_bytes, rect_bytes)?;
                                     {
                                         let mut guard = fb
                                             .lock()
@@ -721,14 +720,7 @@ where
                                         guard.validate_rect(x, y, w, h)?
                                     };
                                     let expected = (w as usize) * (h as usize) * bpp;
-                                    total_decoded_bytes = total_decoded_bytes
-                                        .checked_add(expected)
-                                        .filter(|&b| b <= 2 * MAX_FB_BYTES)
-                                        .ok_or_else(|| {
-                                            RemoteDesktopError::Protocol(
-                                                "VNC FramebufferUpdate exceeds cumulative byte budget".into(),
-                                            )
-                                        })?;
+                                    total_decoded_bytes = charge_decoded(total_decoded_bytes, expected)?;
                                     let comp_len = read_u32_be(&mut reader).await? as usize;
                                     if comp_len > MAX_ZLIB_COMPRESSED_BYTES {
                                         return Err(RemoteDesktopError::Protocol(format!(
