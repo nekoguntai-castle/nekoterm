@@ -4051,6 +4051,11 @@ mod gpui_tests {
         }
     }
 
+    /// The protocol's abort: five CAN bytes in a row (a ZDLE alone, as in a header, is one).
+    fn has_abort_run(written: &[u8]) -> bool {
+        written.windows(5).any(|w| w.iter().all(|b| *b == 0x18))
+    }
+
     fn click_bounds(cx: &mut VisualTestContext, b: Bounds<Pixels>) {
         let center = point(
             b.origin.x + b.size.width * 0.5,
@@ -4156,9 +4161,12 @@ mod gpui_tests {
         wait_until(cx, |cx| {
             cx.update(|_, app| !term.read(app).has_active_inband_transfer())
         });
+        // The view leaves the transfer when the driver reports its end; the abort bytes go out
+        // through the driver's writer, which can be a moment behind that report.
+        wait_until(cx, |_| has_abort_run(&byte.written_snapshot()));
         let after_cancel = byte.take_written();
         assert!(
-            after_cancel.contains(&0x18),
+            has_abort_run(&after_cancel),
             "cancel should send protocol abort CAN bytes: {after_cancel:?}"
         );
 
@@ -4214,9 +4222,12 @@ mod gpui_tests {
         wait_until(cx, |cx| {
             cx.update(|_, app| !term.read(app).has_active_inband_transfer())
         });
+        // The abort bytes go out through the driver's writer, which can be a moment behind the
+        // report that ends the transfer: wait for them, not for the order.
+        wait_until(cx, |_| has_abort_run(&byte.written_snapshot()));
         let written = byte.written_snapshot();
         assert!(
-            written.contains(&0x18) && !written.contains(&0x1b),
+            !written.contains(&0x1b),
             "Esc should cancel protocol, not send raw ESC byte: {written:?}"
         );
     }
