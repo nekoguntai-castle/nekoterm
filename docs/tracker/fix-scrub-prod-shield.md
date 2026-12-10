@@ -20,4 +20,15 @@ not). Not covered: `eval`, here-documents, aliases and functions that wrap a des
 
 ## Follow-ups
 
-- `eval "rm -rf /"` is still not unwrapped.
+- `eval "rm -rf /"` is still not unwrapped. `xargs --long-flag VALUE` (separate value) is not skipped.
+
+## Review round (C1-C9)
+
+Also covered after review: `time`/keywords/wrappers in any order, `function NAME` and `coproc`,
+`env -S`, `$'...'` ANSI-C quotes (splitters, `$( )` scanner and tokenizer), leading redirections,
+the wrappers `xargs`, `setsid`, `stdbuf`, `flock`, `busybox`, the shells `fish`, `csh`, `tcsh`,
+`mksh`, `su -c`, an escaped `>` before `&`, quote-aware `$( )` scanning, and a fail-closed rule
+past the nesting limit: text nested deeper than `MAX_SUBSHELL_DEPTH` is refused only if it still
+names a guarded command (rule `nested_too_deep`). The splitters, the `$( )` scanner and the
+tokenizer each have their own small quote state machine; they handle the same quote forms but
+are not one shared scanner.
