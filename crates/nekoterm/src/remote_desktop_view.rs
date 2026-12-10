@@ -1479,6 +1479,7 @@ impl RemoteDesktopView {
             connect_timeout: Duration::from_secs(15),
             tls_accept_self_signed: self.plan.tls_accept_self_signed,
             cert_verifier: None,
+            cert_pins: None,
             security_mode: self.plan.security_mode,
             clipboard_mode: self.effective_clipboard_mode(),
         };

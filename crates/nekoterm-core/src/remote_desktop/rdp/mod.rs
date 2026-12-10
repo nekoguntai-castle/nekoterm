@@ -10,7 +10,7 @@ pub mod ntlm;
 
 use super::framebuffer::{DirtyRect, Framebuffer, MAX_FB_PIXELS, validate_dimensions};
 use super::{
-    CertVerifyCallback, CertificateInfo, DisconnectReason, MAX_DESKTOP_NAME_LEN, RdpClipboardMode,
+    CertPins, CertVerifyCallback, CertificateInfo, DisconnectReason, MAX_DESKTOP_NAME_LEN, RdpClipboardMode,
     RdpSecurityMode, RemoteDesktopCommand, RemoteDesktopConfig, RemoteDesktopError,
     RemoteDesktopEvent, sanitize_text, send_frame_updated,
 };
@@ -1786,6 +1786,9 @@ struct RdpCertVerifier {
     port: u16,
     accept_self_signed: bool,
     callback: Option<CertVerifyCallback>,
+    pins: Option<Arc<dyn CertPins>>,
+    /// Set when a pinned certificate did not match: `(pinned, presented)`.
+    changed: Arc<Mutex<Option<(String, String)>>>,
     platform: Option<Arc<dyn ServerCertVerifier>>,
     provider: Arc<rustls::crypto::CryptoProvider>,
 }
@@ -1875,9 +1878,11 @@ impl ServerCertVerifier for RdpCertVerifier {
     }
 }
 
+type ChangedSlot = Arc<Mutex<Option<(String, String)>>>;
+
 fn build_tls_connector(
     config: &RemoteDesktopConfig,
-) -> Result<tokio_rustls::TlsConnector, RemoteDesktopError> {
+) -> Result<(tokio_rustls::TlsConnector, ChangedSlot), RemoteDesktopError> {
     let provider = Arc::new(crate::tls_crypto_provider());
     let platform = if !config.tls_accept_self_signed && config.cert_verifier.is_none() {
         rustls_platform_verifier::Verifier::new(Arc::clone(&provider))
@@ -1886,11 +1891,14 @@ fn build_tls_connector(
     } else {
         None
     };
+    let changed: ChangedSlot = Arc::new(Mutex::new(None));
     let verifier = Arc::new(RdpCertVerifier {
         host: config.host.clone(),
         port: config.port,
         accept_self_signed: config.tls_accept_self_signed,
         callback: config.cert_verifier.clone(),
+        pins: config.cert_pins.clone(),
+        changed: Arc::clone(&changed),
         platform,
         provider: Arc::clone(&provider),
     });
@@ -1900,7 +1908,17 @@ fn build_tls_connector(
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
-    Ok(tokio_rustls::TlsConnector::from(Arc::new(tls_cfg)))
+    Ok((tokio_rustls::TlsConnector::from(Arc::new(tls_cfg)), changed))
+}
+
+/// The error for a failed TLS handshake: a certificate that no longer matches its pin is named
+/// as such (it needs a different answer from the user than any other TLS failure).
+fn tls_failure(err: &std::io::Error, changed: &ChangedSlot) -> RemoteDesktopError {
+    let seen = changed.lock().ok().and_then(|g| g.clone());
+    match seen {
+        Some((old, new)) => RemoteDesktopError::CertChanged { old, new },
+        None => RemoteDesktopError::TlsRejected(err.to_string()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1987,13 +2005,13 @@ pub(crate) async fn run_session(
             }
         }
 
-        let connector = build_tls_connector(&config)?;
+        let (connector, changed) = build_tls_connector(&config)?;
         let server_name = ServerName::try_from(config.host.trim().to_string())
             .map_err(|_| RemoteDesktopError::InvalidConfig("invalid TLS server name".into()))?;
         let mut tls_stream = connector
             .connect(server_name, tcp)
             .await
-            .map_err(|e| RemoteDesktopError::TlsRejected(e.to_string()))?;
+            .map_err(|e| tls_failure(&e, &changed))?;
 
         let selected_bits = if selected == SelectedProtocol::Hybrid {
             let leaf_cert_der = tls_stream
@@ -3000,6 +3018,79 @@ mod tests {
     };
     use std::time::Duration;
     use tokio::net::TcpListener;
+
+    #[derive(Default)]
+    struct MemPins(Mutex<std::collections::HashMap<(String, u16), String>>);
+
+    impl CertPins for MemPins {
+        fn pinned(&self, host: &str, port: u16) -> Option<String> {
+            self.0.lock().ok()?.get(&(host.to_string(), port)).cloned()
+        }
+        fn pin(&self, host: &str, port: u16, fingerprint: &str) {
+            if let Ok(mut m) = self.0.lock() {
+                m.insert((host.to_string(), port), fingerprint.to_string());
+            }
+        }
+    }
+
+    fn pinning_verifier(pins: Arc<MemPins>, port: u16) -> RdpCertVerifier {
+        RdpCertVerifier {
+            host: "rdp.example".into(),
+            port,
+            accept_self_signed: true,
+            callback: None,
+            pins: Some(pins),
+            changed: Arc::new(Mutex::new(None)),
+            platform: None,
+            provider: Arc::new(crate::tls_crypto_provider()),
+        }
+    }
+
+    fn verify(v: &RdpCertVerifier, der: &[u8]) -> Result<ServerCertVerified, rustls::Error> {
+        let name = ServerName::try_from("rdp.example").expect("name");
+        v.verify_server_cert(
+            &CertificateDer::from(der.to_vec()),
+            &[],
+            &name,
+            &[],
+            UnixTime::now(),
+        )
+    }
+
+    /// F-2: an accepted self-signed certificate is pinned on first use; a different one at the
+    /// same host and port is refused (before any credential is sent), a matching one connects.
+    #[test]
+    fn accepted_self_signed_certificate_is_pinned_and_another_one_is_refused() {
+        let pins = Arc::new(MemPins::default());
+        let v = pinning_verifier(Arc::clone(&pins), 3389);
+        assert!(verify(&v, b"certificate A").is_ok(), "first use");
+        assert!(verify(&v, b"certificate A").is_ok(), "same certificate");
+        let refused = verify(&v, b"certificate B");
+        assert!(refused.is_err(), "certificate B must be refused");
+        let seen = v.changed.lock().expect("lock").clone();
+        let (old, new) = seen.expect("the change is recorded");
+        assert_ne!(old, new);
+        // The pin is not replaced by the refused certificate.
+        assert_eq!(pins.pinned("rdp.example", 3389), Some(old));
+        // Another port is another host.
+        let other = pinning_verifier(Arc::clone(&pins), 3390);
+        assert!(verify(&other, b"certificate B").is_ok());
+    }
+
+    #[test]
+    fn a_pin_mismatch_surfaces_as_cert_changed_not_a_generic_tls_error() {
+        let slot: ChangedSlot = Arc::new(Mutex::new(Some(("SHA256:a".into(), "SHA256:b".into()))));
+        let io = std::io::Error::other("handshake");
+        assert!(matches!(
+            tls_failure(&io, &slot),
+            RemoteDesktopError::CertChanged { .. }
+        ));
+        let none: ChangedSlot = Arc::new(Mutex::new(None));
+        assert!(matches!(
+            tls_failure(&io, &none),
+            RemoteDesktopError::TlsRejected(_)
+        ));
+    }
 
     /// The client always asks for `drdynvc`, so whether the desktop follows the pane is decided at
     /// run time by the tab's Auto-resize toggle, never by what the session was opened with.
