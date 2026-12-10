@@ -3299,30 +3299,7 @@ impl TerminalView {
             if line == p.line {
                 target_row_idx = rows.len();
             }
-            let src = &grid[line];
-            let wrapped = grid_cols > 0
-                && src[alacritty_terminal::index::Column(grid_cols - 1)]
-                    .flags
-                    .contains(alacritty_terminal::term::cell::Flags::WRAPLINE);
-            let mut chars = Vec::with_capacity(grid_cols);
-            let mut links = Vec::with_capacity(grid_cols);
-            for c in 0..grid_cols {
-                let cell = &src[alacritty_terminal::index::Column(c)];
-                if cell
-                    .flags
-                    .contains(alacritty_terminal::term::cell::Flags::WIDE_CHAR_SPACER)
-                {
-                    chars.push('\0');
-                } else {
-                    chars.push(cell.c);
-                }
-                links.push(cell.hyperlink().map(|h| h.uri().to_string()));
-            }
-            rows.push(GridLinkRow {
-                chars,
-                links,
-                wrapped,
-            });
+            rows.push(grid_link_row(&grid[line], grid_cols));
         }
         let mut resolved = crate::term_menu::link_at(&rows, target_row_idx, col)?;
         resolved.spans = resolved
@@ -3863,6 +3840,36 @@ impl TerminalView {
         if copy {
             self.copy(cx);
         }
+    }
+}
+
+/// One grid row as the link resolver reads it, taken while the terminal lock is held.
+fn grid_link_row(
+    src: &alacritty_terminal::grid::Row<alacritty_terminal::term::cell::Cell>,
+    grid_cols: usize,
+) -> GridLinkRow {
+    let wrapped = grid_cols > 0
+        && src[alacritty_terminal::index::Column(grid_cols - 1)]
+            .flags
+            .contains(alacritty_terminal::term::cell::Flags::WRAPLINE);
+    let mut chars = Vec::with_capacity(grid_cols);
+    let mut links = Vec::with_capacity(grid_cols);
+    for c in 0..grid_cols {
+        let cell = &src[alacritty_terminal::index::Column(c)];
+        if cell
+            .flags
+            .contains(alacritty_terminal::term::cell::Flags::WIDE_CHAR_SPACER)
+        {
+            chars.push('\0');
+        } else {
+            chars.push(cell.c);
+        }
+        links.push(cell.hyperlink().map(|h| h.uri().to_string()));
+    }
+    GridLinkRow {
+        chars,
+        links,
+        wrapped,
     }
 }
 
@@ -5361,6 +5368,26 @@ fn hover_of_files_drag(d: &crate::files::rows::DragData, cx: &App) -> crate::ter
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// D-3: the row snapshot taken under the terminal lock shares the hyperlink text of the
+    /// cells; it does not copy the URI of every linked cell on screen.
+    #[test]
+    fn link_row_snapshot_does_not_copy_uris_under_the_lock() {
+        use alacritty_terminal::term::cell::{Cell, Hyperlink};
+        let link = Hyperlink::new(Some("id"), "https://example.com/a".to_string());
+        let mut row = alacritty_terminal::grid::Row::<Cell>::new(8);
+        for c in 0..8 {
+            row[alacritty_terminal::index::Column(c)].set_hyperlink(Some(link.clone()));
+        }
+        let snap = grid_link_row(&row, 8);
+        let src = link.uri().as_ptr();
+        for c in 0..8 {
+            use crate::term_menu::LinkRowSource;
+            let got = snap.cell_hyperlink(c).expect("linked");
+            assert_eq!(got, link.uri());
+            assert_eq!(got.as_ptr(), src, "cell {c} copied the URI");
+        }
+    }
 
     fn metrics() -> Metrics {
         Metrics {
