@@ -29,6 +29,49 @@ impl ShellMenu {
 /// How long discovered shells stay fresh before re-probing in the background on menu open.
 const SHELL_REFRESH_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// What a tab copy is: "Duplicate tab" opens a second tab like this one, "Save tab as layout"
+/// writes the tab's panes down as a template.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TabCopy {
+    Duplicate,
+    SaveLayout,
+}
+
+/// The one rule for copying a tab: a tmux window is never duplicated or captured. Its panes are
+/// virtual (a local pane opened from the gateway's bookmark), so a copy would open the gateway's
+/// plain SSH login or a new local shell, not the window. `Some(reason)` is the refusal, shown in
+/// the menu and as a toast when the action is reached another way.
+pub(super) fn tmux_window_copy_refusal(
+    is_tmux_window: bool,
+    copy: TabCopy,
+) -> Option<&'static str> {
+    if !is_tmux_window {
+        return None;
+    }
+    Some(match copy {
+        TabCopy::Duplicate => "A tmux window can't be duplicated; use New window",
+        TabCopy::SaveLayout => "A tmux window can't be saved to a layout",
+    })
+}
+
+/// The menu of a tmux window tab: rename and close, with the copy items shown disabled and the
+/// reason in their label.
+fn tmux_window_menu_items() -> Vec<MenuItem> {
+    let disabled = |id: &str, name: &str, copy: TabCopy| {
+        let label = match tmux_window_copy_refusal(true, copy) {
+            Some(reason) => format!("{name}: {reason}"),
+            None => name.to_string(),
+        };
+        MenuItem::new(id, label).enabled(false)
+    };
+    vec![
+        MenuItem::new("rename", "Rename tmux window\u{2026}"),
+        disabled("duplicate", "Duplicate tab", TabCopy::Duplicate),
+        disabled("save_layout", "Save tab as layout", TabCopy::SaveLayout),
+        MenuItem::new("close", "Close tmux window").separator(),
+    ]
+}
+
 /// What an open tab-bar menu is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TabMenuKind {
@@ -905,7 +948,13 @@ impl Root {
         }
     }
 
-    fn tab_menu_caps(&self, idx: usize, cx: &gpui::App) -> (bool, bool) {
+    /// Why tab `tab_id` cannot be copied (duplicated or saved as a layout), if it cannot: the one
+    /// rule ([`tmux_window_copy_refusal`]) the menu, the actions and the capture all ask.
+    pub(super) fn tab_copy_refusal(&self, tab_id: u64, copy: TabCopy) -> Option<&'static str> {
+        tmux_window_copy_refusal(self.is_tmux_tab(tab_id), copy)
+    }
+
+    pub(super) fn tab_menu_caps(&self, idx: usize, cx: &gpui::App) -> (bool, bool) {
         let Some(t) = self.ws.tabs.get(idx) else {
             return (false, false);
         };
@@ -913,18 +962,19 @@ impl Root {
             return (false, false);
         };
         let can_reconnect = matches!(ps.view, Pane::Ssh(_) | Pane::Stream(_));
-        let can_duplicate = match &ps.view {
-            Pane::Local(_) => true,
-            Pane::Ssh(v) if v.read(cx).is_files_pane() => {
-                !ps.private && !ps.is_edited(cx) && ps.live_bookmark_id(cx).is_some()
-            }
-            Pane::Ssh(_) | Pane::Stream(_) => {
-                !ps.private
-                    && !ps.is_edited(cx)
-                    && (ps.live_bookmark_id(cx).is_some() || ps.quick_text.is_some())
-            }
-            Pane::RemoteDesktop(_) | Pane::Notice(_) => false,
-        };
+        let can_duplicate = self.tab_copy_refusal(t.id, TabCopy::Duplicate).is_none()
+            && match &ps.view {
+                Pane::Local(_) => true,
+                Pane::Ssh(v) if v.read(cx).is_files_pane() => {
+                    !ps.private && !ps.is_edited(cx) && ps.live_bookmark_id(cx).is_some()
+                }
+                Pane::Ssh(_) | Pane::Stream(_) => {
+                    !ps.private
+                        && !ps.is_edited(cx)
+                        && (ps.live_bookmark_id(cx).is_some() || ps.quick_text.is_some())
+                }
+                Pane::RemoteDesktop(_) | Pane::Notice(_) => false,
+            };
         (can_reconnect, can_duplicate)
     }
 
@@ -989,11 +1039,13 @@ impl Root {
         let rename = self.tmux_rename_target(tab_id);
         // A tmux window (its item in the session's second row): what makes sense for the window.
         if let Some(TmuxRename::Window { .. }) = rename {
-            let items = vec![
-                MenuItem::new("rename", "Rename tmux window\u{2026}"),
-                MenuItem::new("close", "Close tmux window").separator(),
-            ];
-            self.show_tab_popup(TabMenuKind::Tab(tab_id), items, at, window, cx);
+            self.show_tab_popup(
+                TabMenuKind::Tab(tab_id),
+                tmux_window_menu_items(),
+                at,
+                window,
+                cx,
+            );
             return;
         }
         let other_windows =
@@ -1373,10 +1425,19 @@ impl Root {
         }
     }
 
-    fn duplicate_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn duplicate_tab(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(t) = self.ws.tabs.get(idx) else {
             return;
         };
+        if let Some(why) = self.tab_copy_refusal(t.id, TabCopy::Duplicate) {
+            self.toast(ToastLevel::Info, why.into(), cx);
+            return;
+        }
         let Some(ps) = self.ws.pane(t.active) else {
             return;
         };
@@ -1739,6 +1800,36 @@ mod tests {
                 true, false, false
             ]
         );
+    }
+
+    #[test]
+    fn a_tmux_window_is_never_copied() {
+        for copy in [TabCopy::Duplicate, TabCopy::SaveLayout] {
+            let reason = tmux_window_copy_refusal(true, copy).expect("refused");
+            assert!(reason.contains("tmux window"), "{reason}");
+            assert_eq!(tmux_window_copy_refusal(false, copy), None);
+        }
+        assert!(
+            tmux_window_copy_refusal(true, TabCopy::Duplicate)
+                .expect("refused")
+                .contains("New window")
+        );
+    }
+
+    #[test]
+    fn the_tmux_window_menu_shows_copy_items_disabled_with_the_reason() {
+        let items = tmux_window_menu_items();
+        let by_id = |id: &str| items.iter().find(|i| i.id == id).expect(id).clone();
+        for (id, copy) in [
+            ("duplicate", TabCopy::Duplicate),
+            ("save_layout", TabCopy::SaveLayout),
+        ] {
+            let item = by_id(id);
+            assert!(!item.enabled, "{id}");
+            let reason = tmux_window_copy_refusal(true, copy).expect("refused");
+            assert!(item.label.contains(reason), "{}", item.label);
+        }
+        assert!(by_id("rename").enabled && by_id("close").enabled);
     }
 
     #[test]
