@@ -136,6 +136,74 @@ impl Root {
         self.docks.iter().position(|d| &d.host == host)
     }
 
+    /// What the docked browser at `i` is connected to (its own view's target).
+    pub(super) fn dock_destination(
+        &self,
+        i: usize,
+        cx: &gpui::App,
+    ) -> Option<nekoterm_store::Destination> {
+        match &self.docks.get(i)?.state.view {
+            Pane::Ssh(v) => Some(v.read(cx).current_destination()),
+            _ => None,
+        }
+    }
+
+    /// The saved bookmarks the docked browsers belong to were read again: a dock whose bookmark
+    /// now points to another host or port (`files_toggle::dock_outdated`) is closed, asking first
+    /// while transfers run. It served the old place; a tab opened from the bookmark goes to the
+    /// new one.
+    pub(super) fn retire_outdated_docks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let reads: Vec<(files_toggle::HostKey, String, nekoterm_store::Destination)> = self
+            .docks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, d)| match &d.host {
+                files_toggle::HostKey::Bookmark(b) => {
+                    Some((d.host.clone(), b.clone(), self.dock_destination(i, cx)?))
+                }
+                files_toggle::HostKey::Target { .. } => None,
+            })
+            .collect();
+        if reads.is_empty() {
+            return;
+        }
+        let svc = app::services(cx);
+        app::bg_in(
+            window,
+            cx,
+            move || {
+                let st = svc.as_ref()?.store().clone();
+                Some(
+                    reads
+                        .into_iter()
+                        .filter_map(|(host, id, dock)| {
+                            let b = st.get_bookmark(&id).ok()?;
+                            matches!(b.session, nekoterm_store::model::Session::Ssh(_)).then(|| {
+                                (
+                                    host,
+                                    dock,
+                                    nekoterm_store::Destination::of_session(&b.session),
+                                )
+                            })
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            },
+            move |root: &mut Root, r, window, cx| {
+                for (host, dock, stored) in r.unwrap_or_default() {
+                    // Still the dock that was read for (it may have been closed or replaced).
+                    let same = root
+                        .dock_at(&host)
+                        .and_then(|i| root.dock_destination(i, cx))
+                        .is_some_and(|now| now == dock);
+                    if same && files_toggle::dock_outdated(&dock, &stored) {
+                        root.request_close_dock(host, window, cx);
+                    }
+                }
+            },
+        );
+    }
+
     pub(super) fn dock_by_id(&self, id: PaneId) -> Option<usize> {
         self.docks.iter().position(|d| d.id == id)
     }
@@ -465,9 +533,8 @@ impl Root {
         };
         let current = self.panel_loaded.then_some((self.panel, self.panel_saved));
         let (state, saved) = left_panel::mirror(current, stored);
-        self.quick_drawer_prev_mode = self
-            .quick_drawer_prev_mode
-            .after_load(self.panel_saved, saved);
+        // The way back is the app's (`PanelMemory::quick`), forgotten by the hub for another layout.
+        self.quick_drawer_prev_mode = v.memory.quick;
         self.widened = v.memory.widened;
         self.panel = state;
         self.panel_saved = saved;
@@ -492,6 +559,7 @@ impl Root {
                 |r| {
                     r.view_last = moved.last.record(r.panel.sides);
                     r.widened = moved.widened;
+                    r.quick_drawer_prev_mode = moved.quick;
                 },
                 window,
                 cx,
@@ -543,6 +611,7 @@ impl Root {
             left_panel::PanelMemory {
                 last: self.view_last,
                 widened: self.widened,
+                quick: self.quick_drawer_prev_mode,
             },
         )
     }
@@ -762,6 +831,7 @@ impl Root {
     ) {
         let was_in_left = self.left_has_focus(window, cx);
         let changed = self.panel_saved != saved;
+        let quick_before = self.quick_drawer_prev_mode;
         // What the drawer's side goes back to when the drawer alone is toggled off
         // (`left_panel::quick_toggle`).
         let qc = View::QuickCommands;
@@ -795,7 +865,11 @@ impl Root {
         let floats_before = self.panel.floats;
         self.panel.floats = floats_before.off(sides).off(saved);
         self.floats_changed(floats_before, window, cx);
-        if save && (changed || self.view_last != last_before) {
+        if save
+            && (changed
+                || self.view_last != last_before
+                || self.quick_drawer_prev_mode != quick_before)
+        {
             self.save_panel(cx);
         }
         if !sides.shows(qc) && self.quick_drawer_opened_sidebar {
@@ -932,14 +1006,29 @@ impl Root {
             });
             return;
         }
+        let (host, pane_dest) = match self.ws.pane(pane_id).map(|p| &p.view) {
+            Some(Pane::Ssh(v)) => (v.read(cx).host_key(), v.read(cx).current_destination()),
+            _ => return,
+        };
+        // A dock found by the bookmark's id that is connected somewhere else (the bookmark was
+        // edited after it opened) is not this tab's Server view: it is closed (asking first
+        // while transfers run), never shared.
+        if let Some(i) = self.dock_at(&host)
+            && let Some(dock_dest) = self.dock_destination(i, cx)
+            && !files_toggle::dock_serves(&dock_dest, &pane_dest)
+        {
+            self.request_close_dock(host.clone(), window, cx);
+            if self.dock_at(&host).is_some() {
+                return;
+            }
+        }
+        let opening_for = self.dock_opening.get(&host).map(|t| t.elapsed());
         let Some(ps) = self.ws.pane(pane_id) else {
             return;
         };
         let Pane::Ssh(v) = &ps.view else {
             return;
         };
-        let host = v.read(cx).host_key();
-        let opening_for = self.dock_opening.get(&host).map(|t| t.elapsed());
         if !left_panel::may_open_dock(self.dock_at(&host).is_some(), opening_for) {
             return;
         }
