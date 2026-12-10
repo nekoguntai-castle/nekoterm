@@ -7769,6 +7769,30 @@ impl Root {
     }
 
     #[cfg(all(test, not(windows)))]
+    pub(crate) fn window_id_for_test(&self) -> gpui::WindowId {
+        self.window_id
+    }
+
+    /// A drop upload waiting for a host's browser: an unfinished transfer of this window.
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn queue_drop_upload_for_test(&mut self) {
+        self.pending_drop_uploads
+            .entry(files_toggle::HostKey::Target {
+                user: "ops".into(),
+                host: "web.example".into(),
+                port: 22,
+                private: false,
+            })
+            .or_default()
+            .push(left::PendingDropUpload {
+                expected_dest: nekoterm_store::Destination::new("web.example", 22, "ops"),
+                target_dir: Some("/tmp".into()),
+                paths: vec![std::path::PathBuf::from("/local/file.txt")],
+                route: crate::transfer_strip::StripRoute::Server(None),
+            });
+    }
+
+    #[cfg(all(test, not(windows)))]
     pub(crate) fn modal_count_for_test(&self) -> usize {
         self.modals.len()
     }
