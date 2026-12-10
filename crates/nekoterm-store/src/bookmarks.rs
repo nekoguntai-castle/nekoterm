@@ -744,6 +744,23 @@ impl Store {
         Ok(items)
     }
 
+    /// Make a new top-level group named `name` and put `items` in it.
+    pub fn bulk_create_in_new_group(
+        &self,
+        name: &str,
+        items: Vec<Bookmark>,
+    ) -> Result<(Group, Vec<Bookmark>)> {
+        let g = self.create_group(name, None)?;
+        let items = items
+            .into_iter()
+            .map(|mut b| {
+                b.group_id = Some(g.id.clone());
+                b
+            })
+            .collect();
+        Ok((g, self.bulk_create(items)?))
+    }
+
     /// Ids that existed are deleted; the report says which, plus secrets to purge
     /// from a keychain and jump references left dangling.
     pub fn bulk_delete(&self, ids: &[String]) -> Result<DeleteBookmarksReport> {
@@ -1513,6 +1530,24 @@ mod tests {
 
     fn ssh(title: &str, host: &str, user: &str) -> Bookmark {
         Bookmark::ssh(title, host, user)
+    }
+
+    #[test]
+    fn a_failed_bulk_create_in_a_new_group_leaves_no_group_and_no_bookmark() {
+        let s = st();
+        let good = ssh("good", "h1", "u");
+        let mut bad = ssh("bad", "h2", "u");
+        bad.title = "  ".into();
+        assert!(s
+            .bulk_create_in_new_group("Imported", vec![good, bad])
+            .is_err());
+        assert!(s.list_groups().unwrap().is_empty());
+        assert!(s.list_bookmarks().unwrap().is_empty());
+        let (g, made) = s
+            .bulk_create_in_new_group("Imported", vec![ssh("a", "h", "u")])
+            .unwrap();
+        assert_eq!(made.len(), 1);
+        assert_eq!(made[0].group_id.as_deref(), Some(g.id.as_str()));
     }
 
     #[test]
