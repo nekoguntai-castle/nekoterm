@@ -716,6 +716,21 @@ mod tests {
     }
 
     #[test]
+    fn an_osc_ended_by_can_or_sub_is_over_for_the_scanner_too() {
+        // The emulator's parser ends an OSC at CAN and SUB: the plain text after it is output, however
+        // much of it follows.
+        for end in [0x18u8, 0x1a] {
+            let mut data = b"\x1b]2;x".to_vec();
+            data.push(end);
+            data.extend(std::iter::repeat_n(b'A', MAX_PASSTHROUGH_OSC_BYTES + 1000));
+            let frames: Vec<&[u8]> = data.chunks(4096).collect();
+            let parsers = emulator_input(&frames);
+            assert_eq!(parsers.len(), 1, "end byte {end:#x}: no cancel");
+            assert!(parsers[0] == data, "end byte {end:#x}: nothing is dropped");
+        }
+    }
+
+    #[test]
     fn an_osc_52_at_its_size_limit_reaches_the_emulator_whole() {
         // 1 MiB decoded is about 1.4 MiB of base64.
         let mut data = b"\x1b]52;c;".to_vec();
