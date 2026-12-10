@@ -78,6 +78,8 @@ unsafe impl GlobalAlloc for Counting {
     }
 }
 
+// This allocator wraps every test in the nekoterm-core lib test binary (a binary has one global
+// allocator), not only the ones in this file. It costs one thread-local access per allocation.
 #[global_allocator]
 static ALLOC: Counting = Counting;
 
