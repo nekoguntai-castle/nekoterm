@@ -37,10 +37,11 @@ pub use client::{
 };
 pub use compare::{
     CancellationToken, CompareOptions, CompareResult, DiffEntry, DiffStatus, EntryMeta,
-    PlannedAction, RemoveOutcome, ScannedEntry, SyncDirection, SyncOp, build_mkdir_targets,
-    build_transfer_specs, changed_since_scan, compare_dirs, diff_maps, is_safe_local_rel_path,
-    local_mkdir_rel, local_remove_rel, local_remove_rel_checked, plan_sync, plan_sync_result,
-    remote_delete_scans, validate_rel_path,
+    KeptTracker, LocalRemoveBatch, NowKind, PlannedAction, RemoveOutcome, ScannedEntry,
+    SyncDirection, SyncOp, build_mkdir_targets, build_transfer_specs, changed_since_scan,
+    compare_dirs, diff_maps, is_safe_local_rel_path, local_mkdir_rel, local_remove_batch,
+    local_remove_rel, local_remove_rel_checked, plan_sync, plan_sync_result, remote_delete_scans,
+    validate_rel_path,
 };
 pub use engine::{CANCEL_GRACE, TransferHooks, TransferResult, run_transfer, run_transfer_with};
 pub use error::SftpError;
