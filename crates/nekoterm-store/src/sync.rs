@@ -1220,6 +1220,16 @@ struct DiffOut {
     conflicts: Vec<SyncConflict>,
 }
 
+/// Entities of one kind by id.
+fn by_id<'a, T>(items: &'a [T], id: impl Fn(&'a T) -> &'a str) -> HashMap<&'a str, &'a T> {
+    items.iter().map(|x| (id(x), x)).collect()
+}
+
+/// The sorted union of two id sets.
+fn union_ids<K: Ord>(a: impl Iterator<Item = K>, b: impl Iterator<Item = K>) -> BTreeSet<K> {
+    a.chain(b).collect()
+}
+
 fn classify_kind(
     kind: SyncEntityKind,
     base: &BTreeMap<String, String>,
@@ -1420,16 +1430,8 @@ fn compute_risk_warnings(
     let Some(remote) = remote_doc else {
         return Vec::new();
     };
-    let lb: HashMap<&str, &Bookmark> = local_doc
-        .bookmarks
-        .iter()
-        .map(|b| (b.id.as_str(), b))
-        .collect();
-    let rb: HashMap<&str, &Bookmark> = remote
-        .bookmarks
-        .iter()
-        .map(|b| (b.id.as_str(), b))
-        .collect();
+    let lb = by_id(&local_doc.bookmarks, |b| &b.id);
+    let rb = by_id(&remote.bookmarks, |b| &b.id);
 
     let mut incoming: Vec<(&str, bool)> = Vec::new();
     for a in actions {
@@ -1501,8 +1503,7 @@ fn compute_risk_warnings(
         }
     }
 
-    let rl: HashMap<&str, &SavedLayout> =
-        remote.layouts.iter().map(|l| (l.id.as_str(), l)).collect();
+    let rl = by_id(&remote.layouts, |l| &l.id);
     let mut incoming_layouts: Vec<&str> = Vec::new();
     for a in actions {
         if let SyncAction::PullToLocal {
@@ -1666,14 +1667,10 @@ pub fn prepare_sync(
     let mut diff = DiffOut::default();
 
     // Groups
-    let lg: HashMap<&str, &Group> = local_doc
-        .groups
-        .iter()
-        .map(|g| (g.id.as_str(), g))
-        .collect();
-    let rg: HashMap<&str, &Group> = remote_doc
+    let lg = by_id(&local_doc.groups, |g| &g.id);
+    let rg = remote_doc
         .as_ref()
-        .map(|d| d.groups.iter().map(|g| (g.id.as_str(), g)).collect())
+        .map(|d| by_id(&d.groups, |g| &g.id))
         .unwrap_or_default();
     classify_kind(
         SyncEntityKind::Group,
@@ -1699,14 +1696,10 @@ pub fn prepare_sync(
     );
 
     // Profiles
-    let lp: HashMap<&str, &Profile> = local_doc
-        .profiles
-        .iter()
-        .map(|p| (p.id.as_str(), p))
-        .collect();
-    let rp: HashMap<&str, &Profile> = remote_doc
+    let lp = by_id(&local_doc.profiles, |p| &p.id);
+    let rp = remote_doc
         .as_ref()
-        .map(|d| d.profiles.iter().map(|p| (p.id.as_str(), p)).collect())
+        .map(|d| by_id(&d.profiles, |p| &p.id))
         .unwrap_or_default();
     classify_kind(
         SyncEntityKind::Profile,
@@ -1732,14 +1725,10 @@ pub fn prepare_sync(
     );
 
     // Bookmarks
-    let lb: HashMap<&str, &Bookmark> = local_doc
-        .bookmarks
-        .iter()
-        .map(|b| (b.id.as_str(), b))
-        .collect();
-    let rb: HashMap<&str, &Bookmark> = remote_doc
+    let lb = by_id(&local_doc.bookmarks, |b| &b.id);
+    let rb = remote_doc
         .as_ref()
-        .map(|d| d.bookmarks.iter().map(|b| (b.id.as_str(), b)).collect())
+        .map(|d| by_id(&d.bookmarks, |b| &b.id))
         .unwrap_or_default();
     classify_kind(
         SyncEntityKind::Bookmark,
@@ -1763,14 +1752,10 @@ pub fn prepare_sync(
     );
 
     // Themes
-    let lt: HashMap<&str, &Theme> = local_doc
-        .themes
-        .iter()
-        .map(|t| (t.id.as_str(), t))
-        .collect();
-    let rt: HashMap<&str, &Theme> = remote_doc
+    let lt = by_id(&local_doc.themes, |t| &t.id);
+    let rt = remote_doc
         .as_ref()
-        .map(|d| d.themes.iter().map(|t| (t.id.as_str(), t)).collect())
+        .map(|d| by_id(&d.themes, |t| &t.id))
         .unwrap_or_default();
     classify_kind(
         SyncEntityKind::Theme,
@@ -1796,19 +1781,10 @@ pub fn prepare_sync(
     );
 
     // Quick commands
-    let lq: HashMap<&str, &QuickCommand> = local_doc
-        .quick_commands
-        .iter()
-        .map(|q| (q.id.as_str(), q))
-        .collect();
-    let rq: HashMap<&str, &QuickCommand> = remote_doc
+    let lq = by_id(&local_doc.quick_commands, |q| &q.id);
+    let rq = remote_doc
         .as_ref()
-        .map(|d| {
-            d.quick_commands
-                .iter()
-                .map(|q| (q.id.as_str(), q))
-                .collect()
-        })
+        .map(|d| by_id(&d.quick_commands, |q| &q.id))
         .unwrap_or_default();
     classify_kind(
         SyncEntityKind::QuickCommand,
@@ -1832,14 +1808,10 @@ pub fn prepare_sync(
     );
 
     // Layouts
-    let ll: HashMap<&str, &SavedLayout> = local_doc
-        .layouts
-        .iter()
-        .map(|l| (l.id.as_str(), l))
-        .collect();
-    let rl: HashMap<&str, &SavedLayout> = remote_doc
+    let ll = by_id(&local_doc.layouts, |l| &l.id);
+    let rl = remote_doc
         .as_ref()
-        .map(|d| d.layouts.iter().map(|l| (l.id.as_str(), l)).collect())
+        .map(|d| by_id(&d.layouts, |l| &l.id))
         .unwrap_or_default();
     classify_kind(
         SyncEntityKind::Layout,
@@ -1863,14 +1835,10 @@ pub fn prepare_sync(
     );
 
     // Pinned remote paths
-    let lpin: HashMap<&str, &PinnedPath> = local_doc
-        .pinned_paths
-        .iter()
-        .map(|p| (p.id.as_str(), p))
-        .collect();
-    let rpin: HashMap<&str, &PinnedPath> = remote_doc
+    let lpin = by_id(&local_doc.pinned_paths, |p| &p.id);
+    let rpin = remote_doc
         .as_ref()
-        .map(|d| d.pinned_paths.iter().map(|p| (p.id.as_str(), p)).collect())
+        .map(|d| by_id(&d.pinned_paths, |p| &p.id))
         .unwrap_or_default();
     classify_kind(
         SyncEntityKind::PinnedPath,
@@ -2246,18 +2214,11 @@ fn build_merged_model(plan: &SyncPlan, warnings: &mut Vec<String>) -> MergedMode
 
     // ---- Groups
     let g_res = build_resolution_map(SyncEntityKind::Group, &plan.actions, &plan.conflicts);
-    let lg: HashMap<&str, &Group> = plan
-        .local_doc
-        .groups
-        .iter()
-        .map(|g| (g.id.as_str(), g))
-        .collect();
-    let rg: HashMap<&str, &Group> = remote
-        .map(|d| d.groups.iter().map(|g| (g.id.as_str(), g)).collect())
+    let lg = by_id(&plan.local_doc.groups, |g| &g.id);
+    let rg = remote
+        .map(|d| by_id(&d.groups, |g| &g.id))
         .unwrap_or_default();
-    let mut g_ids = BTreeSet::new();
-    g_ids.extend(lg.keys().copied());
-    g_ids.extend(rg.keys().copied());
+    let g_ids = union_ids(lg.keys().copied(), rg.keys().copied());
     for id in g_ids {
         match g_res.get(id).copied().unwrap_or(Resolution::KeepLocal) {
             Resolution::KeepLocal | Resolution::KeepBoth => {
@@ -2313,18 +2274,11 @@ fn build_merged_model(plan: &SyncPlan, warnings: &mut Vec<String>) -> MergedMode
 
     // ---- Profiles
     let p_res = build_resolution_map(SyncEntityKind::Profile, &plan.actions, &plan.conflicts);
-    let lp: HashMap<&str, &Profile> = plan
-        .local_doc
-        .profiles
-        .iter()
-        .map(|p| (p.id.as_str(), p))
-        .collect();
-    let rp: HashMap<&str, &Profile> = remote
-        .map(|d| d.profiles.iter().map(|p| (p.id.as_str(), p)).collect())
+    let lp = by_id(&plan.local_doc.profiles, |p| &p.id);
+    let rp = remote
+        .map(|d| by_id(&d.profiles, |p| &p.id))
         .unwrap_or_default();
-    let mut p_ids = BTreeSet::new();
-    p_ids.extend(lp.keys().copied());
-    p_ids.extend(rp.keys().copied());
+    let p_ids = union_ids(lp.keys().copied(), rp.keys().copied());
     for id in p_ids {
         match p_res.get(id).copied().unwrap_or(Resolution::KeepLocal) {
             Resolution::KeepLocal => {
@@ -2370,18 +2324,11 @@ fn build_merged_model(plan: &SyncPlan, warnings: &mut Vec<String>) -> MergedMode
 
     // ---- Bookmarks
     let b_res = build_resolution_map(SyncEntityKind::Bookmark, &plan.actions, &plan.conflicts);
-    let lb: HashMap<&str, &Bookmark> = plan
-        .local_doc
-        .bookmarks
-        .iter()
-        .map(|b| (b.id.as_str(), b))
-        .collect();
-    let rb: HashMap<&str, &Bookmark> = remote
-        .map(|d| d.bookmarks.iter().map(|b| (b.id.as_str(), b)).collect())
+    let lb = by_id(&plan.local_doc.bookmarks, |b| &b.id);
+    let rb = remote
+        .map(|d| by_id(&d.bookmarks, |b| &b.id))
         .unwrap_or_default();
-    let mut b_ids = BTreeSet::new();
-    b_ids.extend(lb.keys().copied());
-    b_ids.extend(rb.keys().copied());
+    let b_ids = union_ids(lb.keys().copied(), rb.keys().copied());
     for id in b_ids {
         match b_res.get(id).copied().unwrap_or(Resolution::KeepLocal) {
             Resolution::KeepLocal => {
@@ -2477,18 +2424,11 @@ fn build_merged_model(plan: &SyncPlan, warnings: &mut Vec<String>) -> MergedMode
 
     // ---- Themes
     let t_res = build_resolution_map(SyncEntityKind::Theme, &plan.actions, &plan.conflicts);
-    let lt: HashMap<&str, &Theme> = plan
-        .local_doc
-        .themes
-        .iter()
-        .map(|t| (t.id.as_str(), t))
-        .collect();
-    let rt: HashMap<&str, &Theme> = remote
-        .map(|d| d.themes.iter().map(|t| (t.id.as_str(), t)).collect())
+    let lt = by_id(&plan.local_doc.themes, |t| &t.id);
+    let rt = remote
+        .map(|d| by_id(&d.themes, |t| &t.id))
         .unwrap_or_default();
-    let mut t_ids = BTreeSet::new();
-    t_ids.extend(lt.keys().copied());
-    t_ids.extend(rt.keys().copied());
+    let t_ids = union_ids(lt.keys().copied(), rt.keys().copied());
     for id in t_ids {
         match t_res.get(id).copied().unwrap_or(Resolution::KeepLocal) {
             Resolution::KeepLocal => {
@@ -2541,23 +2481,11 @@ fn build_merged_model(plan: &SyncPlan, warnings: &mut Vec<String>) -> MergedMode
 
     // ---- Quick commands
     let q_res = build_resolution_map(SyncEntityKind::QuickCommand, &plan.actions, &plan.conflicts);
-    let lq: HashMap<&str, &QuickCommand> = plan
-        .local_doc
-        .quick_commands
-        .iter()
-        .map(|q| (q.id.as_str(), q))
-        .collect();
-    let rq: HashMap<&str, &QuickCommand> = remote
-        .map(|d| {
-            d.quick_commands
-                .iter()
-                .map(|q| (q.id.as_str(), q))
-                .collect()
-        })
+    let lq = by_id(&plan.local_doc.quick_commands, |q| &q.id);
+    let rq = remote
+        .map(|d| by_id(&d.quick_commands, |q| &q.id))
         .unwrap_or_default();
-    let mut q_ids = BTreeSet::new();
-    q_ids.extend(lq.keys().copied());
-    q_ids.extend(rq.keys().copied());
+    let q_ids = union_ids(lq.keys().copied(), rq.keys().copied());
     for id in q_ids {
         match q_res.get(id).copied().unwrap_or(Resolution::KeepLocal) {
             Resolution::KeepLocal => {
@@ -2602,18 +2530,11 @@ fn build_merged_model(plan: &SyncPlan, warnings: &mut Vec<String>) -> MergedMode
         }
     }
     let l_res = build_resolution_map(SyncEntityKind::Layout, &plan.actions, &plan.conflicts);
-    let ll: HashMap<&str, &SavedLayout> = plan
-        .local_doc
-        .layouts
-        .iter()
-        .map(|l| (l.id.as_str(), l))
-        .collect();
-    let rl: HashMap<&str, &SavedLayout> = remote
-        .map(|d| d.layouts.iter().map(|l| (l.id.as_str(), l)).collect())
+    let ll = by_id(&plan.local_doc.layouts, |l| &l.id);
+    let rl = remote
+        .map(|d| by_id(&d.layouts, |l| &l.id))
         .unwrap_or_default();
-    let mut l_ids = BTreeSet::new();
-    l_ids.extend(ll.keys().copied());
-    l_ids.extend(rl.keys().copied());
+    let l_ids = union_ids(ll.keys().copied(), rl.keys().copied());
     for id in l_ids {
         match l_res.get(id).copied().unwrap_or(Resolution::KeepLocal) {
             Resolution::KeepLocal => {
@@ -2656,18 +2577,11 @@ fn build_merged_model(plan: &SyncPlan, warnings: &mut Vec<String>) -> MergedMode
     //      any pin referencing a deleted/nonexistent bookmark is pruned).
     let live_bm_ids: HashSet<&str> = m.bookmarks.iter().map(|b| b.id.as_str()).collect();
     let pin_res = build_resolution_map(SyncEntityKind::PinnedPath, &plan.actions, &plan.conflicts);
-    let lpin: HashMap<&str, &PinnedPath> = plan
-        .local_doc
-        .pinned_paths
-        .iter()
-        .map(|p| (p.id.as_str(), p))
-        .collect();
-    let rpin: HashMap<&str, &PinnedPath> = remote
-        .map(|d| d.pinned_paths.iter().map(|p| (p.id.as_str(), p)).collect())
+    let lpin = by_id(&plan.local_doc.pinned_paths, |p| &p.id);
+    let rpin = remote
+        .map(|d| by_id(&d.pinned_paths, |p| &p.id))
         .unwrap_or_default();
-    let mut pin_ids = BTreeSet::new();
-    pin_ids.extend(lpin.keys().copied());
-    pin_ids.extend(rpin.keys().copied());
+    let pin_ids = union_ids(lpin.keys().copied(), rpin.keys().copied());
     for id in pin_ids {
         match pin_res.get(id).copied().unwrap_or(Resolution::KeepLocal) {
             Resolution::KeepLocal => {
@@ -2740,9 +2654,7 @@ fn build_merged_model(plan: &SyncPlan, warnings: &mut Vec<String>) -> MergedMode
     let rs = remote
         .map(|d| normalized_exchanged_settings(&d.settings))
         .unwrap_or_default();
-    let mut s_keys = BTreeSet::new();
-    s_keys.extend(ls.keys().cloned());
-    s_keys.extend(rs.keys().cloned());
+    let s_keys = union_ids(ls.keys().cloned(), rs.keys().cloned());
     for k in s_keys {
         match s_res.get(&k).copied().unwrap_or(Resolution::KeepLocal) {
             Resolution::KeepLocal | Resolution::KeepBoth => {

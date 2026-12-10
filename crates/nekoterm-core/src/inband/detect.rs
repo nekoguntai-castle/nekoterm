@@ -278,10 +278,6 @@ impl Detector {
         self.hold_since = None;
         std::mem::take(&mut self.hold)
     }
-
-    pub fn is_holding(&self) -> bool {
-        !self.hold.is_empty()
-    }
 }
 
 #[cfg(test)]
