@@ -260,11 +260,16 @@ pub fn run_peer_faulty(
                     return;
                 }
             }
+            // The peer may have finished on input it read just above (several writes were queued
+            // when it looked): its prompt goes out now, not after the next write, which never comes.
+            if suffix.is_some() && peer.phase() != Phase::Running {
+                continue;
+            }
             if peer.wants_pump() {
                 tokio::task::yield_now().await;
                 continue;
             }
-            let dl = peer.deadline().filter(|_| peer.phase() == Phase::Running);
+            let dl =peer.deadline().filter(|_| peer.phase() == Phase::Running);
             let sleep = async {
                 match dl {
                     Some(d) => tokio::time::sleep_until(tokio::time::Instant::from_std(d)).await,

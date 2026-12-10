@@ -34,6 +34,12 @@
 //!   goes on in the current file, which then grows past the limit; the error is in
 //!   [`LogStats::rotation_error`] and rotation is tried again after another 64 KiB or one second,
 //!   whichever comes first. Writes between attempts are not slowed.
+//! * **One planned name, several sessions.** Rotation leaves the planned name free for a moment
+//!   (the file is moved aside, then the new one is created), and a session that opens in that gap
+//!   would take the name and make the rotation fail. Within one process the claim of a name in
+//!   a folder and the rotation of a file in it exclude each other (one lock per folder), so that
+//!   cannot happen between two sessions of the app. Two *processes* logging to one planned
+//!   name can still race.
 //! * **Files** (Unix): opened with mode 0600, never through a symbolic link (`O_NOFOLLOW`), never
 //!   blocking on a FIFO. After opening, the file must be a regular file owned by the current user
 //!   with a single hard link, otherwise the open fails; its mode is set to 0600 (an old 0644 log
@@ -284,6 +290,21 @@ struct Inner {
     /// Set by the writer thread when it has flushed and closed the file.
     done: Mutex<bool>,
     done_cv: Condvar,
+}
+
+/// The lock that keeps the claiming of a file name in `dir` and the rotation of a file in `dir`
+/// from interleaving (see "One planned name, several sessions" above). One per folder, so a hung
+/// share stalls only the logs on it. Entries nobody holds any more are dropped on the way.
+fn folder_lock(dir: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: Mutex<Vec<(PathBuf, Arc<Mutex<()>>)>> = Mutex::new(Vec::new());
+    let mut all = lock(&LOCKS);
+    all.retain(|(_, l)| Arc::strong_count(l) > 1);
+    if let Some((_, l)) = all.iter().find(|(d, _)| d == dir) {
+        return l.clone();
+    }
+    let l = Arc::new(Mutex::new(()));
+    all.push((dir.to_path_buf(), l.clone()));
+    l
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -665,6 +686,10 @@ fn open_session_file(cfg: &LogConfig) -> io::Result<(File, PathBuf)> {
     if !cfg.unique {
         return open_private(&cfg.path, false).map(|f| (f, cfg.path.clone()));
     }
+    // A rotation in the folder may have the planned name free for a moment: look and create under
+    // the folder's lock, or the new file takes the name the rotation is about to create.
+    let folder = folder_lock(cfg.path.parent().unwrap_or(Path::new("")));
+    let _claiming = lock(&folder);
     let mut path = cfg.path.clone();
     for _ in 0..32 {
         // A name is taken by the file itself and by an earlier session's rotated files
@@ -1347,6 +1372,9 @@ impl Writer {
         rotation_target_ok(&rotate::parked(&self.cfg.path))?;
         self.file = None;
         self.clear_dirty();
+        // The planned name is free between the shift and the new file: nobody may claim it then.
+        let folder = folder_lock(self.cfg.path.parent().unwrap_or(Path::new("")));
+        let _rotating = lock(&folder);
         if let Err(e) = rotate::shift(&self.cfg.path, self.cfg.keep, &mut rotate::RealOps) {
             // The files are as they were: carry on with the log we had.
             return match open_private(&self.cfg.path, false) {

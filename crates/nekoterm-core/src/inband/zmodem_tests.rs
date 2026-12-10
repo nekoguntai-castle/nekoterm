@@ -1299,3 +1299,38 @@ fn a_repeated_zfin_does_not_end_the_wait_for_oo() {
         assert_eq!(r.take_rest(), b"\r\n$ ");
     }
 }
+
+/// The grace period for a repeated ZRPOS belongs to one file. The next file's first ZRPOS(0) comes
+/// right after the last file's own, and was taken for its echo: the sender then sat silent until
+/// the receiver's retry timer (5 s) ran out, once per file.
+#[test]
+fn a_batch_of_small_files_does_not_wait_for_a_retry_between_files() {
+    let files = [
+        file("a", 3_000, 1),
+        file("empty", 0, 2),
+        file("b", 5, 3),
+        file("c", 700, 4),
+    ];
+    let t0 = Instant::now();
+    let outs: Vec<OutFile> = files
+        .iter()
+        .map(|(n, d)| MemSource::file(n, d.clone()))
+        .collect();
+    let sink = MemSink::new();
+    let s = Sender::new(PipeProps::CLEAN, Limits::default(), outs, t0);
+    let r = Receiver::new(
+        PipeProps::CLEAN,
+        Limits::default(),
+        Box::new(sink.clone()),
+        t0,
+    );
+    let mut sim = Sim::new(Box::new(s), Box::new(r), Chunking::Whole);
+    let out = sim.run(100_000);
+    let run = Run { sink, out };
+    check_ok(&files, &run);
+    let waited = sim.now.saturating_duration_since(t0);
+    assert!(
+        waited < Duration::from_secs(1),
+        "the batch waited {waited:?} on timers"
+    );
+}
