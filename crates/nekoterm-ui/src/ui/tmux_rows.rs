@@ -500,7 +500,7 @@ pub fn second_row_view(
             .on_click(move |e: &ClickEvent, w, cx| {
                 sel(tid, w, cx);
                 // A double click renames the window (or, on Overview, the session) in tmux.
-                if e.click_count() >= 2 {
+                if e.click_count() == 2 {
                     rename(tid, w, cx);
                 }
             })

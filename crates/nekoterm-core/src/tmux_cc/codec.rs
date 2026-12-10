@@ -146,7 +146,7 @@ pub fn quote_name_argument(name: &str) -> Option<String> {
 /// Encodes `rename-window -t @<id> '<name>'`, or None for a name with nothing printable
 /// ([`quote_name_argument`]). A manual name turns tmux's `automatic-rename` off for the window.
 pub fn encode_rename_window(window: TmuxWindowId, name: &str) -> Option<String> {
-    quote_name_argument(name).map(|q| format!("rename-window -t {window} {q}"))
+    quote_name_argument(name).map(|q| format!("rename-window -t {window} -- {q}"))
 }
 
 /// Encodes `set-window-option -t @<id> automatic-rename on`: tmux names the window after the
@@ -158,7 +158,7 @@ pub fn encode_automatic_rename(window: TmuxWindowId) -> String {
 /// Encodes `rename-session -t '$<id>' '<name>'`, or None for a name with nothing printable. The
 /// target is quoted so tmux does not read `$<id>` as an environment variable.
 pub fn encode_rename_session(session: TmuxSessionId, name: &str) -> Option<String> {
-    quote_name_argument(name).map(|q| format!("rename-session -t '{session}' {q}"))
+    quote_name_argument(name).map(|q| format!("rename-session -t '{session}' -- {q}"))
 }
 
 #[cfg(test)]
@@ -170,18 +170,24 @@ mod tests {
         let w = TmuxWindowId(3);
         assert_eq!(
             encode_rename_window(w, "logs").as_deref(),
-            Some("rename-window -t @3 'logs'")
+            Some("rename-window -t @3 -- 'logs'")
         );
         // Quotes, formats, separators, variables and braces stay literal (the same quoting,
         // sent to tmux 3.5a, named the window exactly `a #{x} b'c; $HOME ~ {y}`).
         assert_eq!(
             encode_rename_window(w, "a #{x} b'c; $HOME ~ {y}").as_deref(),
-            Some("rename-window -t @3 'a ##{x} b'\"'\"'c; $HOME ~ {y}'")
+            Some("rename-window -t @3 -- 'a ##{x} b'\"'\"'c; $HOME ~ {y}'")
         );
         // A newline would end the command line: control characters are dropped.
         assert_eq!(
             encode_rename_window(w, "one\ntwo\r\x1b[0m").as_deref(),
-            Some("rename-window -t @3 'onetwo[0m'")
+            Some("rename-window -t @3 -- 'onetwo[0m'")
+        );
+        // A name starting with `-` is not read as a flag (`--`; tmux 3.5a refused `'-x y'` with
+        // "unknown flag -x" without it).
+        assert_eq!(
+            encode_rename_window(w, "-x y").as_deref(),
+            Some("rename-window -t @3 -- '-x y'")
         );
         assert_eq!(encode_rename_window(w, ""), None);
         assert_eq!(encode_rename_window(w, " \n\t "), None);
@@ -194,7 +200,7 @@ mod tests {
         );
         assert_eq!(
             encode_rename_session(TmuxSessionId(5), "work").as_deref(),
-            Some("rename-session -t '$5' 'work'")
+            Some("rename-session -t '$5' -- 'work'")
         );
         assert_eq!(encode_rename_session(TmuxSessionId(5), "\n"), None);
     }

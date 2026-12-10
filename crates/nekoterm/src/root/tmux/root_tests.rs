@@ -1249,6 +1249,7 @@ fn renaming_a_tmux_window_or_session_entry_renames_it_in_tmux(cx: &mut TestAppCo
             Some(TmuxRename::Window {
                 gateway: g.id,
                 tab_id: win,
+                window: TmuxWindowId(1),
                 current: "one".into(),
             })
         );
@@ -1256,20 +1257,24 @@ fn renaming_a_tmux_window_or_session_entry_renames_it_in_tmux(cx: &mut TestAppCo
             r.tmux_rename_target(g.tab_id),
             Some(TmuxRename::Session {
                 gateway: g.id,
+                session: TmuxSessionId(0),
                 current: "work".into(),
             })
         );
         let out = r
             .tmux_gateways
             .get_mut(&g.id)
-            .map(|s| s.controller.rename_window(win, "logs"))
+            .and_then(|s| s.controller.rename_window(win, TmuxWindowId(1), "logs"))
             .unwrap_or_default();
         r.write_tmux_gateway(g.id, &out, cx);
-        assert_eq!(g.count("rename-window -t @1 'logs'\n"), 1);
+        assert_eq!(g.count("rename-window -t @1 -- 'logs'\n"), 1);
+        // A tab name given before would hide the tmux name: the report clears it.
+        assert!(r.ws.set_tab_name(win, Some("old".into())));
         // tmux's report (the same for a rename typed on the tmux command line) renames the tab.
         feed(r, &g, "%window-renamed @1 logs\n", window, cx);
         let i = r.ws.tab_index_by_id(win).expect("window tab");
         assert_eq!(r.ws.tabs[i].title, "logs");
+        assert_eq!(r.ws.tabs[i].name, None);
         let sessions = r.tmux_sessions(&[]);
         assert!(
             sessions[0]
