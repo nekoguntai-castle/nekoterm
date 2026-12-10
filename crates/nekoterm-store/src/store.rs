@@ -94,7 +94,7 @@ impl Store {
     pub fn open_in_dir(dir: impl AsRef<Path>) -> Result<Store> {
         let dir = dir.as_ref();
         std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
-        restrict_dir(dir);
+        warn_restrict("data directory", try_restrict_dir(dir));
         Store::open(dir.join(DB_FILE_NAME))
     }
 
@@ -102,7 +102,10 @@ impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Store> {
         let path = path.as_ref().to_path_buf();
         let conn = open_conn(&path)?;
-        Store::from_conn(conn, Some(path))
+        let store = Store::from_conn(conn, Some(path.clone()))?;
+        // The migrations just wrote the `-wal`/`-shm` sidecars (SQLite makes them lazily).
+        restrict_database_files(&path);
+        Ok(store)
     }
 
     /// An in-memory store, for tests and previews.
@@ -404,6 +407,16 @@ fn open_conn(path: &Path) -> Result<Connection> {
             std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
         }
     }
+    // Created owner-only from the start (Unix); SQLite gives the -wal/-shm files the same mode.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .open(path);
+    }
     let conn = Connection::open(path)?;
     // First thing: wait for locks (two processes may open a fresh database at once).
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -422,33 +435,77 @@ fn open_conn(path: &Path) -> Result<Connection> {
     conn.pragma_update(None, "temp_store", "MEMORY")?;
     conn.pragma_update(None, "cache_size", -8000i64)?;
     conn.set_prepared_statement_cache_capacity(64);
-    restrict_file(path);
+    restrict_database_files(path);
     Ok(conn)
 }
 
-#[cfg(unix)]
-pub(crate) fn restrict_dir(p: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700));
+/// Permission work on the data directory and the database files is best effort: a volume without
+/// permissions (FAT, some network shares) must not make the store unopenable, so a failure is
+/// reported on stderr (never with the path or any content) and the store opens anyway.
+fn warn_restrict(what: &str, r: std::io::Result<()>) {
+    if let Err(e) = r {
+        eprintln!(
+            "nekoterm: could not restrict access to the {what} ({:?}); it keeps the permissions it has",
+            e.kind()
+        );
+    }
 }
-#[cfg(windows)]
-pub(crate) fn restrict_dir(p: &Path) {
-    winacl::restrict_dir(p);
+
+/// `<db path>-wal` / `<db path>-shm`: where SQLite puts the sidecars of `path`.
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_os_string();
+    s.push(suffix);
+    PathBuf::from(s)
 }
-#[cfg(not(any(unix, windows)))]
-pub(crate) fn restrict_dir(_: &Path) {}
+
+/// The database file and the WAL sidecars that exist now get owner-only access.
+fn restrict_database_files(path: &Path) {
+    for p in [
+        path.to_path_buf(),
+        sidecar(path, "-wal"),
+        sidecar(path, "-shm"),
+    ] {
+        if p.exists() {
+            warn_restrict("database files", try_restrict_file(&p));
+        }
+    }
+}
 
 #[cfg(unix)]
-pub(crate) fn restrict_file(p: &Path) {
+pub(crate) fn try_restrict_dir(p: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700))
 }
 #[cfg(windows)]
-pub(crate) fn restrict_file(p: &Path) {
-    winacl::restrict_file(p);
+pub(crate) fn try_restrict_dir(p: &Path) -> std::io::Result<()> {
+    winacl::try_restrict_dir(p)
 }
 #[cfg(not(any(unix, windows)))]
-pub(crate) fn restrict_file(_: &Path) {}
+pub(crate) fn try_restrict_dir(_: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn try_restrict_file(p: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600))
+}
+#[cfg(windows)]
+pub(crate) fn try_restrict_file(p: &Path) -> std::io::Result<()> {
+    winacl::try_restrict_file(p)
+}
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn try_restrict_file(_: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+pub(crate) fn restrict_dir(p: &Path) {
+    let _ = try_restrict_dir(p);
+}
+
+pub(crate) fn restrict_file(p: &Path) {
+    let _ = try_restrict_file(p);
+}
 
 #[cfg(windows)]
 #[path = "winacl.rs"]
