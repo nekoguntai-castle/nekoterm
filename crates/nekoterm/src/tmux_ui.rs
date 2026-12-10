@@ -737,6 +737,18 @@ fn push_chunked(ch: &PaneChannel, bytes: &[u8]) {
     }
 }
 
+/// A tmux name as a rename prompt starts with it: whole (never cut to the tab title's length),
+/// minus control characters.
+fn prompt_text(raw: &str) -> String {
+    raw.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// A tmux window's name as a tab shows it. The controller keeps the name tmux gave (the one
+/// owner of it); this is its only cut.
+fn shown_window_name(window: TmuxWindowId, raw: &str) -> String {
+    tab_title_text(raw, &window.to_string())
+}
+
 fn push_bounded_tail(buf: &mut VecDeque<u8>, data: &[u8], cap: usize) {
     if data.is_empty() || cap == 0 {
         return;
@@ -1417,6 +1429,15 @@ impl TmuxController {
             .map(|(_, name)| tab_title_text(name, "tmux"))
     }
 
+    /// The attached session's name as tmux has it (for a rename prompt).
+    pub fn session_raw_name(&self) -> Option<String> {
+        self.client
+            .state()
+            .session
+            .as_ref()
+            .map(|(_, name)| prompt_text(name))
+    }
+
     /// Snapshot of gateway health and active windows for rendering the gateway status view.
     pub fn gateway_summary(&self) -> GatewaySummary {
         let active_win = self.active_window();
@@ -1425,11 +1446,10 @@ impl TmuxController {
             .window_to_tab
             .iter()
             .map(|(&window, &tab_id)| {
-                let name = self
-                    .window_names
-                    .get(&window)
-                    .cloned()
-                    .unwrap_or_else(|| window.to_string());
+                let name = shown_window_name(
+                    window,
+                    self.window_names.get(&window).map_or("", String::as_str),
+                );
                 let pane_count = self.window_panes.get(&window).map_or(0, Vec::len);
                 GatewayWindowInfo {
                     window,
@@ -1538,8 +1558,8 @@ impl TmuxController {
                     self.request_listing();
                 }
                 TmuxEvent::WindowRenamed { window, name } => {
-                    let clean = tab_title_text(&name, &window.to_string());
-                    self.window_names.insert(window, clean.clone());
+                    let clean = shown_window_name(window, &name);
+                    self.window_names.insert(window, name);
                     if let Some(&tab_id) = self.window_to_tab.get(&window) {
                         actions.push(TmuxUiAction::WindowRenamed {
                             tab_id,
@@ -1688,33 +1708,88 @@ impl TmuxController {
                                     self.request_listing();
                                 }
                                 if ok {
-                                    for line in &lines {
-                                        if let Some(listed) = parse_list_windows_line(line) {
-                                            // A window tmux has closed since the listing was
-                                            // sent never comes back, and leaves nothing behind.
-                                            if self.closed_windows.contains(&listed.window) {
-                                                continue;
+                                    // A listing is good when every line is a window.
+                                    let mut good = true;
+                                    let mut listed_all = Vec::new();
+                                    for line in lines.iter().filter(|l| !l.trim().is_empty()) {
+                                        match parse_list_windows_line(line) {
+                                            Some(listed) => listed_all.push(listed),
+                                            None => good = false,
+                                        }
+                                    }
+                                    let named: HashSet<TmuxWindowId> =
+                                        listed_all.iter().map(|l| l.window).collect();
+                                    for listed in listed_all {
+                                        // A window tmux has closed since the listing was
+                                        // sent never comes back, and leaves nothing behind.
+                                        if self.closed_windows.contains(&listed.window) {
+                                            continue;
+                                        }
+                                        // The tab shows the name the listing gives: a tab made
+                                        // before its window was named shows the id until now.
+                                        let renamed = self
+                                            .window_names
+                                            .get(&listed.window)
+                                            .is_none_or(|n| *n != listed.name);
+                                        let shown = shown_window_name(listed.window, &listed.name);
+                                        self.window_names.insert(listed.window, listed.name);
+                                        self.window_indexes.insert(listed.window, listed.index);
+                                        if listed.active {
+                                            self.listed_active = Some(listed.window);
+                                        }
+                                        // A window with a tab has its layout from
+                                        // `%layout-change`; the list only gives it its index
+                                        // and name. A window with no tab gets it here: tmux
+                                        // sends no `%layout-change` for a `new-window` that
+                                        // already has the client's size.
+                                        if let Some(&tab_id) =
+                                            self.window_to_tab.get(&listed.window)
+                                        {
+                                            if renamed {
+                                                actions.push(TmuxUiAction::WindowRenamed {
+                                                    tab_id,
+                                                    name: shown,
+                                                });
                                             }
-                                            self.window_names.insert(listed.window, listed.name);
-                                            self.window_indexes.insert(listed.window, listed.index);
-                                            if listed.active {
-                                                self.listed_active = Some(listed.window);
-                                            }
-                                            // A window with a tab has its layout from
-                                            // `%layout-change`; the list only gives it its index
-                                            // and name. A window with no tab gets it here: tmux
-                                            // sends no `%layout-change` for a `new-window` that
-                                            // already has the client's size.
-                                            if self.window_to_tab.contains_key(&listed.window) {
-                                                continue;
-                                            }
-                                            if let Some(sync) = self.apply_window_layout(
-                                                listed.window,
-                                                &listed.layout,
-                                                listed.active,
-                                                true,
-                                            ) {
-                                                actions.push(sync);
+                                            continue;
+                                        }
+                                        if let Some(sync) = self.apply_window_layout(
+                                            listed.window,
+                                            &listed.layout,
+                                            listed.active,
+                                            true,
+                                        ) {
+                                            actions.push(sync);
+                                        }
+                                    }
+                                    // A good listing is every window the session has: a window
+                                    // with a tab that it leaves out is gone (tmux does not send a
+                                    // close for every way a window goes). Only a window an
+                                    // earlier listing named counts: replies come in the order
+                                    // tmux ran the commands, so no later reply predates that
+                                    // listing, while a window that came by `%layout-change`
+                                    // since the last listing may not be in a reply that ran
+                                    // before it.
+                                    if good && !named.is_empty() {
+                                        let mut gone: Vec<TmuxWindowId> = self
+                                            .window_to_tab
+                                            .keys()
+                                            .filter(|w| {
+                                                !named.contains(w)
+                                                    && self.window_indexes.contains_key(w)
+                                            })
+                                            .copied()
+                                            .collect();
+                                        gone.sort();
+                                        for window in gone {
+                                            self.closed_windows.insert(window);
+                                            if let Some(closed) = self
+                                                .close_window_mapping(window, SessionEnd::Exited(0))
+                                            {
+                                                actions.push(TmuxUiAction::WindowClosed {
+                                                    tab_id: closed.tab_id,
+                                                    pane_ids: closed.pane_ids,
+                                                });
                                             }
                                         }
                                     }
@@ -1986,14 +2061,15 @@ impl TmuxController {
         Some(self.client.take_outbound())
     }
 
-    /// The tmux name of the window behind tab `tab_id` as a rename prompt starts with: None
-    /// while only its id is known (before the listing names it) or when the shown name was cut.
+    /// The tmux name of the window behind tab `tab_id` as a rename prompt starts with: the whole
+    /// name tmux has, never the cut one a tab shows. None while only its id is known (before the
+    /// listing names it).
     pub fn window_name_for_tab(&self, tab_id: u64) -> Option<String> {
         let window = self.window_for_tab(tab_id)?;
         self.window_names
             .get(&window)
-            .filter(|n| **n != window.to_string() && !n.ends_with('\u{2026}'))
-            .cloned()
+            .filter(|n| **n != window.to_string())
+            .map(|n| prompt_text(n))
     }
 
     /// Detach cleanly from tmux (`detach-client`) without killing the remote tmux session, and
@@ -2489,11 +2565,10 @@ impl TmuxController {
             .or_insert((parsed.root.width(), parsed.root.height()));
 
         let layout = tmux_layout_to_panes_layout(&parsed.root, &self.pane_to_local)?;
-        let name = self
-            .window_names
-            .get(&window)
-            .cloned()
-            .unwrap_or_else(|| window.to_string());
+        let name = shown_window_name(
+            window,
+            self.window_names.get(&window).map_or("", String::as_str),
+        );
 
         Some(TmuxUiAction::WindowSynced {
             window,
@@ -2858,7 +2933,8 @@ mod tests {
         let mut ctl = attached_with_one_window();
         let lay2 = with_checksum("80x24,0,0,6");
         let _ = ctl.feed_wire_bytes(b"%window-add @2\n%window-close @2\n");
-        let reply = format!("%begin 4 4 1\n@2 1 0 {lay2} b\n%end 4 4 1\n");
+        let lay1 = with_checksum("80x24,0,0,5");
+        let reply = format!("%begin 4 4 1\n@1 0 0 {lay1} a\n@2 1 0 {lay2} b\n%end 4 4 1\n");
         let actions = ctl.feed_wire_bytes(reply.as_bytes());
         assert!(synced_windows(&actions).is_empty());
         assert_eq!(ctl.all_virtual_tab_ids().len(), 1);
@@ -2955,16 +3031,138 @@ mod tests {
         assert_eq!(ctl.rename_session(TmuxSessionId(4), "x"), None);
     }
 
-    /// The prompt starts empty while the window is known only by its id, or its name was cut.
+    /// The rename prompts start with the name tmux has (T7): a long name is shown cut, but the
+    /// prompt gets it whole, so confirming it unchanged sends nothing. Only a window known by its
+    /// id alone (before the listing names it) starts empty.
     #[test]
-    fn a_rename_prompt_starts_only_with_a_whole_window_name() {
+    fn a_rename_prompt_starts_with_the_raw_tmux_name() {
         let mut ctl = attached_with_one_window();
         let tab = ctl.all_virtual_tab_ids()[0];
         let long = "n".repeat(200);
-        let _ = ctl.feed_wire_bytes(format!("%window-renamed @1 {long}\n").as_bytes());
-        assert_eq!(ctl.window_name_for_tab(tab), None);
+        let actions = ctl.feed_wire_bytes(format!("%window-renamed @1 {long}\n").as_bytes());
+        assert_eq!(ctl.window_name_for_tab(tab).as_deref(), Some(long.as_str()));
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                TmuxUiAction::WindowRenamed { name, .. } if name.chars().count() <= 80
+            )),
+            "what the tab shows is still cut"
+        );
+        assert!(
+            ctl.gateway_summary().windows[0].name.chars().count() <= 80,
+            "so is the summary"
+        );
         ctl.window_names.insert(TmuxWindowId(1), "@1".into());
         assert_eq!(ctl.window_name_for_tab(tab), None);
+        // The session's prompt too.
+        let long = "s".repeat(200);
+        let _ = ctl.feed_wire_bytes(format!("%session-renamed $0 {long}\n").as_bytes());
+        assert_eq!(ctl.session_raw_name().as_deref(), Some(long.as_str()));
+        assert!(ctl.session_name().is_some_and(|n| n.chars().count() <= 80));
+    }
+
+    fn renamed_tabs(actions: &[TmuxUiAction]) -> Vec<(u64, String)> {
+        actions
+            .iter()
+            .filter_map(|a| match a {
+                TmuxUiAction::WindowRenamed { tab_id, name } => Some((*tab_id, name.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn closed_tabs(actions: &[TmuxUiAction]) -> Vec<u64> {
+        actions
+            .iter()
+            .filter_map(|a| match a {
+                TmuxUiAction::WindowClosed { tab_id, .. } => Some(*tab_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// T3: a listing whose name for a window differs from what its tab shows renames the tab.
+    #[test]
+    fn a_listing_with_another_name_renames_the_tab() {
+        let mut ctl = attached_with_one_window();
+        let tab = ctl.all_virtual_tab_ids()[0];
+        let (lay1, lay2) = (with_checksum("80x24,0,0,5"), with_checksum("80x24,0,0,6"));
+        let _ = ctl.feed_wire_bytes(b"%window-add @2\n");
+        let reply = format!("%begin 4 4 1\n@1 0 0 {lay1} renamed\n@2 1 1 {lay2} b\n%end 4 4 1\n");
+        let actions = ctl.feed_wire_bytes(reply.as_bytes());
+        assert_eq!(renamed_tabs(&actions), vec![(tab, "renamed".to_string())]);
+        // The same names again: nothing to rename.
+        let _ = ctl.feed_wire_bytes(b"%window-add @3\n");
+        let lay3 = with_checksum("80x24,0,0,7");
+        let reply = format!(
+            "%begin 5 5 1\n@1 0 0 {lay1} renamed\n@2 1 1 {lay2} b\n@3 2 0 {lay3} c\n%end 5 5 1\n"
+        );
+        let actions = ctl.feed_wire_bytes(reply.as_bytes());
+        assert!(renamed_tabs(&actions).is_empty());
+    }
+
+    /// T3: a tab made from a `%layout-change` before the listing named its window shows the id;
+    /// the listing's name replaces it.
+    #[test]
+    fn a_tab_made_before_its_window_was_named_gets_the_name_from_the_listing() {
+        let mut ctl = attached_with_one_window();
+        let (lay1, lay2) = (with_checksum("80x24,0,0,5"), with_checksum("80x24,0,0,6"));
+        let actions = ctl.feed_wire_bytes(
+            format!("%window-add @2\n%layout-change @2 {lay2} {lay2} *\n").as_bytes(),
+        );
+        let name_at_birth = actions.iter().find_map(|a| match a {
+            TmuxUiAction::WindowSynced { window, name, .. } if *window == TmuxWindowId(2) => {
+                Some(name.clone())
+            }
+            _ => None,
+        });
+        assert_eq!(name_at_birth.as_deref(), Some("@2"));
+        let tab2 = ctl.window_to_tab[&TmuxWindowId(2)];
+        let reply = format!("%begin 4 4 1\n@1 0 0 {lay1} a\n@2 1 1 {lay2} build\n%end 4 4 1\n");
+        let actions = ctl.feed_wire_bytes(reply.as_bytes());
+        assert_eq!(renamed_tabs(&actions), vec![(tab2, "build".to_string())]);
+    }
+
+    /// T4: a window with a tab that a good listing leaves out is closed, with its tab.
+    #[test]
+    fn a_window_a_good_listing_leaves_out_is_closed() {
+        let mut ctl = attached_with_windows(0, 2);
+        let (w1, w2) = (TmuxWindowId(1), TmuxWindowId(2));
+        let tab2 = ctl.window_to_tab[&w2];
+        let (lay1, lay3) = (with_checksum("80x24,0,0,1"), with_checksum("80x24,0,0,6"));
+        let _ = ctl.feed_wire_bytes(b"%window-add @3\n");
+        let reply = format!("%begin 4 4 1\n@1 0 1 {lay1} w0\n@3 1 0 {lay3} c\n%end 4 4 1\n");
+        let actions = ctl.feed_wire_bytes(reply.as_bytes());
+        assert_eq!(closed_tabs(&actions), vec![tab2]);
+        assert!(!ctl.window_to_tab.contains_key(&w2));
+        assert!(ctl.window_to_tab.contains_key(&w1));
+        assert!(ctl.window_to_tab.contains_key(&TmuxWindowId(3)));
+        // It does not come back from a later listing that still names it (an older reply).
+        assert!(ctl.closed_windows.contains(&w2));
+    }
+
+    /// T4: a listing that failed, or has a line that does not parse, or names nothing, says
+    /// nothing about which windows exist.
+    #[test]
+    fn a_listing_that_is_not_good_closes_nothing() {
+        let lay1 = with_checksum("80x24,0,0,1");
+        // An error reply.
+        let mut ctl = attached_with_windows(0, 2);
+        let _ = ctl.feed_wire_bytes(b"%window-add @3\n");
+        let actions = ctl.feed_wire_bytes(b"%begin 4 4 1\nnope\n%error 4 4 1\n");
+        assert!(closed_tabs(&actions).is_empty());
+        // A line that does not parse.
+        let mut ctl = attached_with_windows(0, 2);
+        let _ = ctl.feed_wire_bytes(b"%window-add @3\n");
+        let reply = format!("%begin 4 4 1\n@1 0 1 {lay1} w0\nsurprise\n%end 4 4 1\n");
+        let actions = ctl.feed_wire_bytes(reply.as_bytes());
+        assert!(closed_tabs(&actions).is_empty());
+        // A reply with no window in it.
+        let mut ctl = attached_with_windows(0, 2);
+        let _ = ctl.feed_wire_bytes(b"%window-add @3\n");
+        let actions = ctl.feed_wire_bytes(b"%begin 4 4 1\n%end 4 4 1\n");
+        assert!(closed_tabs(&actions).is_empty());
+        assert_eq!(ctl.all_virtual_tab_ids().len(), 2);
     }
 
     #[test]
