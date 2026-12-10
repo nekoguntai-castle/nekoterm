@@ -24,6 +24,10 @@ const MAX_KEY_ATTEMPTS: usize = 5;
 const MAX_PASSWORD_ATTEMPTS: u32 = 3;
 const MAX_KBD_ROUNDS: usize = 8;
 const MAX_PASSPHRASE_ATTEMPTS: u32 = 3;
+/// How many times a server may answer "partial success" before the login is given up. A server
+/// that always does (two methods that each only move to the other) would otherwise ask for the
+/// same password again and again.
+const MAX_PARTIAL_ROUNDS: usize = 8;
 
 pub(crate) struct AuthCtx<'a> {
     pub ep: &'a Endpoint,
@@ -125,6 +129,7 @@ pub(crate) async fn authenticate(
         }
     }
     let mut attempted: HashSet<AuthMethod> = HashSet::new();
+    let mut partial_rounds = 0usize;
     loop {
         let mut progressed = false;
         for &m in &ctx.ep.auth {
@@ -157,6 +162,14 @@ pub(crate) async fn authenticate(
                 Outcome::Failed { partial } => {
                     st.tried.push(method_name(m).to_string());
                     if partial {
+                        partial_rounds += 1;
+                        if partial_rounds >= MAX_PARTIAL_ROUNDS {
+                            st.tried.dedup();
+                            st.tried.push(format!(
+                                "gave up: the server answered partial success {MAX_PARTIAL_ROUNDS} times without accepting the login"
+                            ));
+                            return Err(SshError::AuthFailed { tried: st.tried });
+                        }
                         // The server moved to the next stage: earlier methods may be needed again.
                         attempted.clear();
                         attempted.insert(m);
@@ -790,11 +803,28 @@ async fn load_key(ctx: &AuthCtx<'_>, path: &Path) -> Result<Loaded, SshError> {
         })
         .await
         .map_err(|e| SshError::Io(e.to_string()))?;
-        if let Ok(k) = r {
-            return Ok(Loaded::Key(Box::new(k)));
+        match r {
+            Ok(k) => return Ok(Loaded::Key(Box::new(k))),
+            Err(e) if is_wrong_passphrase(&e) => {}
+            // Another reason (unsupported cipher, corrupt or mismatched key): asking again
+            // cannot help, and "wrong passphrase" would send the user the wrong way.
+            Err(e) => return Ok(Loaded::Skip(e.to_string())),
         }
     }
     Ok(Loaded::Skip("wrong passphrase".into()))
+}
+
+/// The decrypt errors a wrong passphrase causes: the OpenSSH format's check value does not
+/// match, the padding of a PKCS#5/PKCS#8 body is wrong, or PKCS#8 reports a failed decryption.
+/// Anything else (unsupported cipher or KDF, truncated or inconsistent key) is not the
+/// passphrase's fault.
+fn is_wrong_passphrase(e: &russh::keys::Error) -> bool {
+    use russh::keys::Error as E;
+    match e {
+        E::SshKey(russh::keys::ssh_key::Error::Crypto) | E::Unpad(_) => true,
+        E::Pkcs8(p) => p.to_string().contains("decryption failed"),
+        _ => false,
+    }
 }
 
 async fn try_keys(
