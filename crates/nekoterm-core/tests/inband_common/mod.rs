@@ -269,7 +269,7 @@ pub fn run_peer_faulty(
                 tokio::task::yield_now().await;
                 continue;
             }
-            let dl =peer.deadline().filter(|_| peer.phase() == Phase::Running);
+            let dl = peer.deadline().filter(|_| peer.phase() == Phase::Running);
             let sleep = async {
                 match dl {
                     Some(d) => tokio::time::sleep_until(tokio::time::Instant::from_std(d)).await,
