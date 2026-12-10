@@ -1,0 +1,49 @@
+name: formal
+
+# Model checking of the TLA+ specs in specs/ (see specs/README.md). Kept out of ci.yml so it
+# runs only when a spec, its runner or a modelled module changes, plus nightly on main.
+on:
+  pull_request:
+    paths:
+      - 'specs/**'
+      - 'scripts/ci/tlc.sh'
+      - '.forgejo/workflows/formal.yml'
+      - 'crates/nekoterm-core/src/ssh/pool.rs'
+      - 'crates/nekoterm-core/src/log/mod.rs'
+  schedule:
+    # Next to ci.yml's nightly run (10:00 UTC).
+    - cron: '30 10 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: formal-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tlc:
+    name: tlc
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:c8238aa647436ef6f03c28bcb890099105c72f5a897d4433387944e2841cdb17
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Restore TLC tools
+        uses: https://data.forgejo.org/actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: target/tlc-tools
+          key: tlc-tools-${{ hashFiles('scripts/ci/tlc.sh') }}
+
+      - name: Model-check the specs
+        run: bash scripts/ci/tlc.sh
+
+      - name: Save TLC tools
+        if: always()
+        uses: https://data.forgejo.org/actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            target/tlc-tools/jre.tar.gz
+            target/tlc-tools/tla2tools.jar
+          key: tlc-tools-${{ hashFiles('scripts/ci/tlc.sh') }}
