@@ -61,7 +61,7 @@ w("not legal advice. The workspace crates themselves declare `PolyForm-Noncommer
 w("")
 w("What ships in each release package is a narrower per-target `THIRD-PARTY-RUST.txt` generated for the crates compiled")
 w("into that platform's binaries, with their full licence texts (`scripts/windows/gen-third-party.ps1`,")
-w("`scripts/macos/gen-third-party.py`, and `scripts/linux/gen-third-party.py`; see `docs/building.md`).")
+w("`scripts/gen-third-party.py`, with `--platform macos` or `linux`; see `docs/building.md`).")
 w("")
 w("## How dual-licensed crates are used")
 w("")

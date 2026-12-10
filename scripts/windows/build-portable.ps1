@@ -30,6 +30,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
+. (Join-Path $PSScriptRoot 'lib.ps1')
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 if (-not $OutDir) { $OutDir = Join-Path $RepoRoot 'dist' }
@@ -48,22 +49,6 @@ $env:RUSTUP_AUTO_INSTALL = '0'   # a child rustup never installs anything behind
 function Step([string]$m) { Write-Host "`n== $m ==" -ForegroundColor Cyan }
 function Fail([string]$m) { throw "build-portable.ps1: $m" }
 
-# PE machine field of a file: e_lfanew at 0x3C, "PE\0\0", then the 16-bit Machine.
-function Get-PeMachine([string]$Path) {
-    $fs = [IO.File]::OpenRead($Path)
-    try {
-        $br = New-Object IO.BinaryReader($fs)
-        if ($fs.Length -lt 0x40 -or $br.ReadUInt16() -ne 0x5A4D) { Fail "$Path is not a PE file" }
-        $fs.Position = 0x3C
-        $pe = $br.ReadUInt32()
-        if ($pe + 6 -gt $fs.Length) { Fail "$Path has a bad PE header offset" }
-        $fs.Position = $pe
-        if ($br.ReadUInt32() -ne 0x00004550) { Fail "$Path has no PE signature" }
-        $m = $br.ReadUInt16()
-    } finally { $fs.Dispose() }
-    switch ($m) { 0xAA64 { 'arm64' } 0x8664 { 'x64' } 0x014C { 'x86' } default { 'unknown(0x{0:X4})' -f $m } }
-}
-
 # Version: the one parser (get-nekoterm-version.ps1).
 function Get-Version { & (Join-Path $PSScriptRoot get-nekoterm-version.ps1) }
 
@@ -75,19 +60,6 @@ function Find-VsRoot {
         if ($p -and (Test-Path -LiteralPath $p)) { return $p }
     }
     Fail 'Visual Studio Build Tools were not found (vswhere). Nothing was installed.'
-}
-
-function Enter-VsEnvironment([string]$VcArg) {
-    $bat = Join-Path (Find-VsRoot) 'VC\Auxiliary\Build\vcvarsall.bat'
-    if (-not (Test-Path -LiteralPath $bat)) { Fail "vcvarsall.bat not found: $bat" }
-    $cmdFile = Join-Path ([IO.Path]::GetTempPath()) ('nekoterm-vcvars-' + [guid]::NewGuid().ToString('N') + '.cmd')
-    try {
-        [IO.File]::WriteAllText($cmdFile, "@echo off`r`ncall `"$bat`" $VcArg >nul`r`nif errorlevel 1 exit /b 1`r`nset`r`n")
-        $lines = & cmd.exe /d /c $cmdFile 2>&1
-        $code = $LASTEXITCODE
-    } finally { Remove-Item -LiteralPath $cmdFile -Force -ErrorAction SilentlyContinue }
-    if ($code -ne 0) { Fail "vcvarsall.bat $VcArg failed (exit $code)" }
-    foreach ($l in $lines) { if ($l -match '^([^=]+)=(.*)$') { Set-Item -LiteralPath "Env:$($Matches[1])" -Value $Matches[2] } }
 }
 
 function Find-Fxc {
@@ -125,7 +97,7 @@ foreach ($a in $Arches) {
     if ($SkipBuild) { Step "Build $a skipped (-SkipBuild)" }
     else {
         Step "Build $a ($($Triples[$a]))"
-        Enter-VsEnvironment $VcArgs[$HostArch][$a]
+        Enter-VsEnvironment (Find-VsRoot) $VcArgs[$HostArch][$a]
         Push-Location $RepoRoot
         try { & cargo build --release -p nekoterm --target $Triples[$a]; $code = $LASTEXITCODE } finally { Pop-Location }
         if ($code -ne 0) { Fail "cargo build failed for $a (exit $code)" }
