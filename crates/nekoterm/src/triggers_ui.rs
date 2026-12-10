@@ -99,6 +99,22 @@ pub(crate) fn apply_edit(
     Ok(next)
 }
 
+/// What a store write of the triggers brings back: the outcome, and the list as stored when the
+/// write did not land (None when it did, or it could not be read).
+type PersistResult = (
+    nekoterm_store::Result<Result<Vec<TriggerRule>, String>>,
+    Option<Vec<TriggerRule>>,
+);
+
+/// The list the dialog shows after a write that did not land: what is stored now when it could be
+/// read (a rule another window deleted must not come back on screen), else what was shown.
+pub(crate) fn rules_after_failure(
+    shown: Vec<TriggerRule>,
+    stored: Option<Vec<TriggerRule>>,
+) -> Vec<TriggerRule> {
+    stored.unwrap_or(shown)
+}
+
 /// The line shown next to a rule's Bell flag when the Bell setting makes it do nothing.
 pub(crate) fn bell_flag_note(mode: crate::view::BellMode) -> Option<&'static str> {
     (mode == crate::view::BellMode::Off).then_some("Bell is off in Settings: this does nothing.")
@@ -292,7 +308,7 @@ impl TriggersDialog {
         if self.saving {
             return;
         }
-        // Shown at once; replaced by what was written, or put back on a failure.
+        // Shown at once; replaced by what was written, or by what is stored when it was not.
         let prev = self.rules.clone();
         if let Ok(shown) = apply_edit(prev.clone(), &edit) {
             self.rules = shown;
@@ -315,7 +331,17 @@ impl TriggersDialog {
                         }
                     }
                 });
-                written.map(|_| outcome)
+                // What is stored now, for a write that did not land: the dialog must not keep
+                // showing a rule another window removed.
+                let stored = match (&written, &outcome) {
+                    (Ok(_), Ok(_)) => None,
+                    _ => svc
+                        .store()
+                        .settings()
+                        .ok()
+                        .map(|s| triggers::load_rules(s.extra.get(SETTING_KEY))),
+                };
+                (written.map(|_| outcome), stored)
             },
             move |this, res, cx| this.finish_persist(prev, res, cx),
         );
@@ -324,21 +350,21 @@ impl TriggersDialog {
     fn finish_persist(
         &mut self,
         prev: Vec<TriggerRule>,
-        res: Option<nekoterm_store::Result<Result<Vec<TriggerRule>, String>>>,
+        res: Option<PersistResult>,
         cx: &mut Context<Self>,
     ) {
         self.saving = false;
         match res {
-            Some(Ok(Ok(written))) => self.rules = written,
-            Some(Ok(Err(why))) => {
-                self.rules = prev;
+            Some((Ok(Ok(written)), _)) => self.rules = written,
+            Some((Ok(Err(why)), stored)) => {
+                self.rules = rules_after_failure(prev, stored);
                 cx.emit(AppRequest::Toast(
                     ToastLevel::Warning,
                     format!("Triggers not saved: {why}"),
                 ));
             }
-            Some(Err(e)) => {
-                self.rules = prev;
+            Some((Err(e), stored)) => {
+                self.rules = rules_after_failure(prev, stored);
                 cx.emit(AppRequest::Toast(
                     ToastLevel::Error,
                     format!(
@@ -820,6 +846,18 @@ mod edit_tests {
     }
 
     #[test]
+    fn a_failed_write_shows_the_stored_list_not_the_dialogs_old_copy() {
+        let shown = vec![rule("t-1", "A"), rule("t-2", "B")];
+        // Another window deleted t-2 meanwhile.
+        let stored = vec![rule("t-1", "A")];
+        assert_eq!(
+            rules_after_failure(shown.clone(), Some(stored.clone())),
+            stored
+        );
+        assert_eq!(rules_after_failure(shown.clone(), None), shown);
+    }
+
+    #[test]
     fn the_bell_and_notify_flags_say_when_their_setting_silences_them() {
         assert!(bell_flag_note(BellMode::Off).unwrap().contains("off"));
         assert!(bell_flag_note(BellMode::Visual).is_none());
@@ -900,7 +938,7 @@ mod ui_tests {
             d.rules = optimistic;
             d.finish_persist(
                 initial.clone(),
-                Some(Err(nekoterm_store::Error::VaultLocked)),
+                Some((Err(nekoterm_store::Error::VaultLocked), None)),
                 cx,
             );
             assert!(!d.saving);

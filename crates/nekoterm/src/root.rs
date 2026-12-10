@@ -1297,6 +1297,9 @@ pub struct Root {
     docks: Vec<left::Dock>,
     /// Hosts whose docked browser is being opened (a connect, a question), and since when.
     dock_opening: HashMap<files_toggle::HostKey, Instant>,
+    /// Docks whose "close this stale Server view" question was asked (once per dock, until it
+    /// closes or matches its bookmark again): `files_toggle::stale_dock_step`.
+    stale_dock_asked: std::collections::HashSet<files_toggle::HostKey>,
     /// Confirmed SSH terminal-drop uploads waiting for a host's docked browser to be installed.
     pending_drop_uploads: HashMap<files_toggle::HostKey, Vec<left::PendingDropUpload>>,
     /// The views the user chose for each side (what is saved); `panel.sides` may show more for
@@ -1985,6 +1988,7 @@ impl Root {
             panel: Default::default(),
             docks: Vec::new(),
             dock_opening: HashMap::new(),
+            stale_dock_asked: Default::default(),
             pending_drop_uploads: HashMap::new(),
             panel_saved: Default::default(),
             view_last: Default::default(),
