@@ -1982,21 +1982,25 @@ mod tests {
     }
 
     #[test]
-    fn content_check_depends_on_mtime_closeness_not_time_since_download() {
-        // The file was modified just before we downloaded it, and the user saves 10 s later.
-        // A same-size change in that same mtime second keeps size and mtime, so only the hash
-        // can see it.
-        let observed = SystemTime::now() - Duration::from_secs(10);
-        let attrs = file_attrs(8, epoch_secs(observed));
-        let base = RemoteBaseline::from_attrs(&attrs, sha256_bytes(b"v1-aaaaa"), observed);
-        assert!(
-            base.needs_content_check(&attrs),
-            "mtime within the window of observed_at must be hash-checked however late the save is"
-        );
-        // A file that was already old when downloaded is trusted by size+mtime.
-        let old = file_attrs(8, epoch_secs(observed) - 3600);
-        let base_old = RemoteBaseline::from_attrs(&old, sha256_bytes(b"v1-aaaaa"), observed);
-        assert!(!base_old.needs_content_check(&old));
+    fn every_baseline_of_a_capped_file_is_hash_checked_before_an_upload() {
+        // A same-size change in the same mtime second keeps size and mtime, so only the hash can
+        // see it. That must hold however the clocks and the timing are: mtime close to the
+        // baseline time, a server clock hours away from ours (either way), a baseline taken
+        // long after the file was written.
+        let observed = SystemTime::now();
+        for mtime in [
+            epoch_secs(observed),
+            epoch_secs(observed) - 10,
+            epoch_secs(observed) - 3600,
+            epoch_secs(observed) + 3600,
+        ] {
+            let attrs = file_attrs(8, mtime);
+            let base = RemoteBaseline::from_attrs(&attrs, sha256_bytes(b"v1-aaaaa"), observed);
+            assert!(
+                base.needs_content_check(&attrs),
+                "mtime {mtime} must still be hash-checked (skewed clock case)"
+            );
+        }
     }
 
     #[test]
@@ -2013,7 +2017,7 @@ mod tests {
         // Unchanged attrs stay trusted.
         let stable =
             RemoteBaseline::from_download(&before, &before, sha256_bytes(b"x"), observed).unwrap();
-        assert!(!stable.needs_content_check(&before));
+        assert!(stable.needs_content_check(&before));
     }
 
     #[test]
