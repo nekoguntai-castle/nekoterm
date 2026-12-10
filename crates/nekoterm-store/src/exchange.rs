@@ -2979,6 +2979,36 @@ mod tests {
         assert!(t.list_user_themes().unwrap().is_empty());
     }
 
+    #[test]
+    fn import_rejects_unsafe_bookmark_group_and_theme_ids() {
+        let t = Store::open_in_memory().unwrap();
+        let mut doc = ExportDoc::empty();
+        let mut b = Bookmark::ssh("bad-id", "h", "u");
+        b.id = "bm\u{1b}[31m".into();
+        doc.bookmarks.push(b);
+        doc.groups.push(Group {
+            id: "g\u{202e}x".into(),
+            name: "bad group".into(),
+            parent_id: None,
+            color: None,
+            sort_order: 0,
+            created_at: 1,
+            updated_at: 1,
+            extra: Extra::new(),
+        });
+        let mut th = crate::theme::builtin_theme("builtin:nord").unwrap();
+        th.id = "th\u{0}x".into();
+        th.name = "bad theme".into();
+        doc.themes.push(th);
+        let r = t.import(&doc, &ImportOptions::default()).unwrap();
+        assert_eq!(r.bookmarks.created, 0, "{r:?}");
+        assert_eq!(r.groups.created, 0, "{r:?}");
+        assert_eq!(r.themes.created, 0, "{r:?}");
+        assert!(t.list_bookmarks().unwrap().is_empty());
+        assert!(t.list_groups().unwrap().is_empty());
+        assert!(t.list_user_themes().unwrap().is_empty());
+    }
+
     fn jump_refs(b: &Bookmark) -> Vec<String> {
         match &b.session {
             Session::Ssh(x) => x
