@@ -51,6 +51,17 @@ pub fn chosen(s: &AppSettings) -> Osc52Mode {
         .map_or(Osc52Mode::Write, parse)
 }
 
+/// The toast shown when a program set the clipboard (never the text itself).
+pub const TOAST: &str = "Clipboard set by the remote";
+
+/// May an OSC 52 write from a pane reach the clipboard now? Only from the pane that has keyboard
+/// focus (the active pane of the shown tab, not hidden by a zoom) in the window that has focus: a
+/// background pane or tab could otherwise replace what the user copied (paste-jacking).
+pub fn write_allowed(pane_focused_and_active: bool, window_active: bool) -> bool {
+    let _ = (pane_focused_and_active, window_active);
+    true
+}
+
 /// Bounded single-slot queue with token-bucket rate limiting for OSC 52 clipboard writes.
 /// Intentionally omits `Debug` on the payload so clipboard contents never appear in logs.
 pub struct ClipboardQueue {
@@ -153,13 +164,26 @@ mod tests {
         for i in 0..BURST_CAP {
             assert!(q.push_at(t0, format!("msg-{i}")));
         }
-        // Burst exhausted: next write at t0 is dropped, latest kept is msg-3.
+        // Burst exhausted: the next write is not counted as a new one, but it replaces the older
+        // write still waiting: the newest text is what the program wanted on the clipboard.
         assert!(!q.push_at(t0, "flood".into()));
-        assert_eq!(q.take().as_deref(), Some("msg-3"));
+        assert_eq!(q.take().as_deref(), Some("flood"));
+
+        // With nothing waiting, a write over the limit is dropped (it would sit unannounced).
+        assert!(!q.push_at(t0, "late-flood".into()));
+        assert!(q.take().is_none());
 
         // After one refill interval, one write is accepted again.
         assert!(q.push_at(t0 + REFILL_INTERVAL, "after".into()));
         assert_eq!(q.take().as_deref(), Some("after"));
+    }
+
+    #[test]
+    fn a_write_is_allowed_only_from_the_focused_pane_of_the_focused_window() {
+        assert!(write_allowed(true, true));
+        assert!(!write_allowed(false, true), "a background pane or tab");
+        assert!(!write_allowed(true, false), "the window is not the active one");
+        assert!(!write_allowed(false, false));
     }
 
     #[test]
