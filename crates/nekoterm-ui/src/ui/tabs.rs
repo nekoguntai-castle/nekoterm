@@ -162,8 +162,8 @@ pub struct TabSpec {
     pub zoomed: bool,
     /// Native virtual tab mirrored from a `tmux -CC` window: renders a compact `"tmux"` badge.
     pub tmux: bool,
-    /// The entry of a tmux session in the main row (its gateway tab): a `"tmux · N"` badge and a
-    /// strip in the session's colour along the top edge, whether or not the tab is active.
+    /// The entry of a tmux session in the main row (its gateway tab): a `"tmux · N"` badge and an
+    /// earmark in the session's colour in the top-left corner, whether or not the tab is active.
     pub session: Option<SessionSpec>,
     /// The tab's place among the workspace's tabs: the slot a drag over it means. The strip may
     /// leave tabs out (a session's windows), so this is not its place in the strip.
