@@ -203,9 +203,11 @@ What to expect, and check, on the real machine:
   the vendor/product/serial number used to refuse a different device on reconnect comes from there. USB serial
   adapters without a serial number look identical to each other. Enumeration happens before every reopen attempt
   (once per `interval`) while the device is away.
-* **Log files.** The text/raw session log is created with the directory's inherited ACL; there is no 0600
-  mode, no `O_NOFOLLOW`, and no hard-link count check (only "is a regular file" is checked). A log file that a
-  different local user can already write to can be appended to by that user. Rotation renames `name.log` to
+* **Log files.** The text/raw session log is created with the protected owner-only DACL (current user, SYSTEM,
+  Administrators; `platform::restrict_file`, the Windows counterpart of 0600), also for an existing log that is
+  opened for append. There is still no `O_NOFOLLOW` and no hard-link count check (only "is a regular file" is
+  checked), and the folder a log is written into keeps its own ACL: a user who can write to that folder can still
+  delete or replace the file. Rotation renames `name.log` to
   `name.log.1`. While another process holds a log file open without delete sharing (an editor, a viewer, an indexer),
   rotation is retried briefly, then skipped: the log keeps growing past its size limit, with the error in `LogStats::rotation_error` (and a notice in the tab),
   until the file is released.
