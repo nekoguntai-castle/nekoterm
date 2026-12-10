@@ -42,6 +42,29 @@ struct LimaInstanceJson {
 /// Skips `docker-desktop*` helper distributions and validates names against option
 /// injection, whitespace, quotes, and metacharacters.
 pub fn parse_wsl_verbose(raw_bytes: &[u8]) -> Vec<DiscoveredHost> {
+    parse_wsl_with_running(raw_bytes, None)
+}
+
+/// The distribution names `wsl.exe -l --running -q` printed (UTF-16LE or UTF-8), one per line.
+/// A distribution is running or not whatever language `wsl -l -v` printed its state in, so this
+/// list, not the state text, says which are online.
+pub fn parse_wsl_running(raw_bytes: &[u8]) -> Vec<String> {
+    crate::shell::decode_wsl_output(raw_bytes)
+        .lines()
+        .map(|l| {
+            l.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}' || c == '\0')
+                .trim_start_matches('*')
+                .trim()
+        })
+        .filter(|l| !l.contains(char::is_whitespace) && validate_vm_name(l))
+        .map(str::to_string)
+        .collect()
+}
+
+/// [`parse_wsl_verbose`], with the running distributions when they are known. `None` (the second
+/// query failed): only the English words are understood, and any other state text is shown as
+/// printed with a note that it was not checked, never taken as offline.
+pub fn parse_wsl_with_running(raw_bytes: &[u8], running: Option<&[String]>) -> Vec<DiscoveredHost> {
     let text = crate::shell::decode_wsl_output(raw_bytes);
     let mut hosts = Vec::new();
 
@@ -78,11 +101,22 @@ pub fn parse_wsl_verbose(raw_bytes: &[u8]) -> Vec<DiscoveredHost> {
             continue;
         }
         let state = sanitize_text(&cols[1..cols.len() - 1].join(" "), 48);
-        let online = state.eq_ignore_ascii_case("running");
+        let english_running = state.eq_ignore_ascii_case("running");
+        let (online, checked) = match running {
+            Some(r) => (r.iter().any(|n| n == name), true),
+            None => (
+                english_running,
+                english_running || state.eq_ignore_ascii_case("stopped"),
+            ),
+        };
 
         let mut detail_parts = vec![format!("WSL {version_raw}")];
         if !state.is_empty() {
-            detail_parts.push(state);
+            detail_parts.push(if checked {
+                state
+            } else {
+                format!("{state} (not checked)")
+            });
         }
         let detail = detail_parts.join(" \u{b7} ");
 
@@ -252,7 +286,19 @@ pub fn parse_lima_ndjson(stdout: &str) -> Result<Vec<DiscoveredHost>, String> {
 #[cfg(windows)]
 fn discover_wsl() -> (SourceStatus, Vec<DiscoveredHost>) {
     match run_bounded_cmd("wsl.exe", &["-l", "-v"], LOCAL_TIMEOUT) {
-        RunOutcome::Ok(bytes) => (SourceStatus::Ok, parse_wsl_verbose(&bytes)),
+        RunOutcome::Ok(bytes) => {
+            // Which distributions run is asked in a way no language changes; if that query fails
+            // the state text is shown as printed (see `parse_wsl_with_running`).
+            let running =
+                match run_bounded_cmd("wsl.exe", &["-l", "--running", "-q"], LOCAL_TIMEOUT) {
+                    RunOutcome::Ok(out) => Some(parse_wsl_running(&out)),
+                    _ => None,
+                };
+            (
+                SourceStatus::Ok,
+                parse_wsl_with_running(&bytes, running.as_deref()),
+            )
+        }
         RunOutcome::NotFound => (
             SourceStatus::Unavailable("WSL is not installed.".into()),
             Vec::new(),
@@ -420,10 +466,26 @@ mod tests {
         let hosts = parse_wsl_verbose(&utf16le(localized, true));
         assert_eq!(hosts.len(), 2);
         assert_eq!(hosts[0].name, "Debian");
-        assert_eq!(hosts[0].detail, "WSL 1 \u{b7} Angehalten");
+        // Without the running list, a state in another language is said not to be checked.
+        assert_eq!(hosts[0].detail, "WSL 1 \u{b7} Angehalten (not checked)");
         assert_eq!(hosts[1].name, "Ubuntu-24.04");
-        assert_eq!(hosts[1].detail, "WSL 2 \u{b7} Wird ausgeführt");
+        assert_eq!(
+            hosts[1].detail,
+            "WSL 2 \u{b7} Wird ausgeführt (not checked)"
+        );
         assert_eq!(hosts[1].tags, vec!["wsl", "default"]);
+
+        // The same rows with the running list known: it decides, in any language.
+        let running = parse_wsl_running(&utf16le("Ubuntu-24.04\r\n", true));
+        assert_eq!(running, vec!["Ubuntu-24.04"]);
+        let hosts = parse_wsl_with_running(&utf16le(localized, true), Some(&running));
+        let online = |n: &str| hosts.iter().find(|h| h.name == n).map(|h| h.online);
+        assert_eq!(
+            online("Ubuntu-24.04"),
+            Some(true),
+            "the running one is online"
+        );
+        assert_eq!(online("Debian"), Some(false), "the other is offline");
 
         let prose = "\
 Windows Subsystem for Linux has no installed distributions.\r\n\

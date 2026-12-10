@@ -3731,7 +3731,13 @@ impl Root {
         notice.update(cx, |v, cx| v.set_reconnect_error(None, cx));
         let notice = notice.downgrade();
         let at = Placement::ReplaceInPlace(id);
-        if let RestoreTarget::ShellProfile { id: profile_id } = target {
+        if let RestoreTarget::ShellProfile {
+            id: profile_id,
+            cwd,
+        } = target
+        {
+            // The directory it was in, when it still is one (as a plain shell's is checked).
+            let start_dir = crate::session_restore::validated_cwd(cwd.as_deref());
             // The shell list is probed off the UI thread, as the new tab menu does.
             app::bg_in(
                 window,
@@ -3756,7 +3762,7 @@ impl Root {
                     };
                     match this.open_profile_at(
                         &profile,
-                        None,
+                        start_dir,
                         Placement::ReplaceInPlace(id),
                         window,
                         cx,
@@ -10760,7 +10766,7 @@ impl Root {
             return;
         }
         let result = match &target {
-            RestoreTarget::ShellProfile { id: profile_id } => {
+            RestoreTarget::ShellProfile { id: profile_id, .. } => {
                 let profile_id = profile_id.clone();
                 let start_dir = self.start_dir_for_new_shell(cx);
                 // The shell list is probed off the UI thread, as the new tab menu does.
