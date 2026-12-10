@@ -72,10 +72,16 @@ pub fn format_toast(tab_label: &str, title: &str, body: &str) -> String {
 /// `text` with "(+N more)" when `more` notices were held back by a rate limit since the last
 /// one shown (nothing added for 0).
 pub fn with_more(text: String, more: usize) -> String {
+    with_more_of(text, more, "more")
+}
+
+/// [`with_more`] saying what was held back: "(+N more alerts)". The count is shared by every
+/// rule of a pane, so it names alerts, not the rule that is shown.
+pub fn with_more_of(text: String, more: usize, what: &str) -> String {
     match (more, text.is_empty()) {
         (0, _) => text,
-        (n, true) => format!("+{n} more"),
-        (n, false) => format!("{text} (+{n} more)"),
+        (n, true) => format!("+{n} {what}"),
+        (n, false) => format!("{text} (+{n} {what})"),
     }
 }
 
@@ -85,7 +91,8 @@ pub struct NotificationQueue {
     items: VecDeque<TermNotification>,
     last_accepted: Option<Instant>,
     /// Notifications refused by the rate limit since the last accepted one: the next accepted one
-    /// says so ("+N more"), so a flood leaves a trace.
+    /// says so ("+N more"). A flood that ends with no later notification leaves no trace: nothing
+    /// is accepted to carry the count.
     suppressed: usize,
 }
 
@@ -189,6 +196,10 @@ mod tests {
         assert_eq!(with_more("Done".into(), 0), "Done");
         assert_eq!(with_more("Done".into(), 3), "Done (+3 more)");
         assert_eq!(with_more(String::new(), 1), "+1 more");
+        assert_eq!(
+            with_more_of("Rule".into(), 2, "more alerts"),
+            "Rule (+2 more alerts)"
+        );
     }
 
     #[test]

@@ -1586,19 +1586,49 @@ impl TerminalView {
     /// Security invariant: NEVER reads the terminal grid when Observe mode is active, when
     /// `input_hidden()` is true (no-echo / password prompt), or when the alternate screen is active.
     pub fn current_input_line(&self) -> Option<String> {
+        self.current_input().map(|r| r.text)
+    }
+
+    /// [`current_input_line`](Self::current_input_line) with how it was read and every text the
+    /// firewall must check (`crate::shell_state::InputRead`). Same security invariant.
+    pub fn current_input(&self) -> Option<crate::shell_state::InputRead> {
         if self.observe || self.input_hidden() || self.mode().contains(TermMode::ALT_SCREEN) {
             return None;
         }
         let t = self.lifecycle.terminal()?;
         let term = t.term.lock();
-        let line = t
+        let read = t
             .shared
             .shell
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .current_input_line(&term, 4096);
+            .current_input(&term, 4096);
         drop(term);
-        line
+        read
+    }
+
+    /// The firewall's verdict on the command being typed: the text that hit and the hit. Checks
+    /// every text of the read, so the join of continued rows never makes it look at less than the
+    /// cursor's own line.
+    pub fn firewall_hit(
+        &self,
+        custom_rules: &[String],
+    ) -> Option<(String, crate::prod_shield::FirewallHit)> {
+        let read = self.current_input()?;
+        crate::prod_shield::inspect_candidates(&read.candidates, custom_rules)
+    }
+
+    /// Is the command being typed placed by a prompt mark (true), or would the firewall have to
+    /// guess where it starts from the screen (false: no marks, a nested shell that sends none,
+    /// a command still running)? Drives the "limited" badge of a Production pane.
+    pub fn input_marked(&self) -> bool {
+        self.lifecycle.terminal().is_some_and(|t| {
+            t.shared
+                .shell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .input_marked()
+        })
     }
 
     /// Send a submit keystroke that was held by Prod Shield and explicitly confirmed by the user.
@@ -2564,9 +2594,10 @@ impl TerminalView {
             let now = Instant::now();
             for alert in fresh_alerts {
                 if let Some(more) = self.trigger_alerts.allow(&alert.rule_id, now) {
-                    cx.emit(ViewEvent::TriggerAlert(crate::notifications::with_more(
+                    cx.emit(ViewEvent::TriggerAlert(crate::notifications::with_more_of(
                         alert.rule_name,
                         more,
+                        "more alerts",
                     )));
                 }
             }
@@ -3105,9 +3136,7 @@ impl TerminalView {
         {
             if !self.input_hidden()
                 && !self.mode().contains(TermMode::ALT_SCREEN)
-                && let Some(line) = self.current_input_line()
-                && let Some(hit) =
-                    crate::prod_shield::inspect_command(&line, &self.prod_custom_rules)
+                && let Some((line, hit)) = self.firewall_hit(&self.prod_custom_rules)
             {
                 cx.stop_propagation();
                 cx.emit(ViewEvent::FirewallBlocked {

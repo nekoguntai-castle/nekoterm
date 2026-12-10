@@ -454,6 +454,18 @@ pub fn inspect_command(raw: &str, custom_rules: &[String]) -> Option<FirewallHit
     inspect_command_depth(raw, custom_rules, 0)
 }
 
+/// Inspect every text of one screen read (`InputRead::candidates`): a hit in any of them blocks,
+/// so a line that was joined to the rows above it (output ending in a backslash) can never make
+/// the check look at LESS than the cursor's own line. Returns the text that hit.
+pub fn inspect_candidates(
+    candidates: &[String],
+    custom_rules: &[String],
+) -> Option<(String, FirewallHit)> {
+    candidates
+        .iter()
+        .find_map(|c| inspect_command(c, custom_rules).map(|h| (c.clone(), h)))
+}
+
 /// Inspect multi-line text (paste, quick command, toolbar `SendText`, AI Run).
 pub fn inspect_multiline(text: &str, custom_rules: &[String]) -> Option<FirewallHit> {
     // Check full text first for fork bombs or multi-line SQL statements.
@@ -605,7 +617,10 @@ fn tokenize(seg: &str) -> Vec<String> {
             if c == '"' {
                 in_double = false;
             } else if c == '\\' {
-                if let Some(next) = chars.next() {
+                // A backslash before a newline is a line continuation: it vanishes.
+                if let Some(next) = chars.next()
+                    && next != '\n'
+                {
                     cur.push(next);
                 }
             } else {
@@ -624,9 +639,13 @@ fn tokenize(seg: &str) -> Vec<String> {
                 have = true;
             }
             '\\' => {
-                if let Some(next) = chars.next() {
-                    cur.push(next);
-                    have = true;
+                match chars.next() {
+                    // A line continuation vanishes: the word goes on after it.
+                    Some('\n') | None => {}
+                    Some(next) => {
+                        cur.push(next);
+                        have = true;
+                    }
                 }
             }
             c if c.is_whitespace() => {
@@ -1355,6 +1374,25 @@ fn hit(rule: &'static str, detail: &str, matched_segment: &str) -> FirewallHit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_joined_read_never_hides_the_cursor_line_from_the_firewall() {
+        // Output "echo \" above the prompt: the joined text runs echo, the cursor line is rm.
+        let joined = "echo \\\n$ rm -rf /".to_string();
+        assert!(
+            inspect_command(&joined, &[]).is_none(),
+            "the joined text alone misses it"
+        );
+        let candidates = vec![joined, "$ rm -rf /".to_string()];
+        let (text, _hit) = inspect_candidates(&candidates, &[]).expect("blocked");
+        assert_eq!(text, "$ rm -rf /");
+    }
+
+    #[test]
+    fn a_line_continuation_does_not_hide_a_flag_from_the_rule() {
+        assert!(inspect_command("rm \\\n-rf /", &[]).is_some());
+        assert!(inspect_command("$ rm \\\n  -rf /", &[]).is_some());
+    }
 
     #[test]
     fn the_firewall_is_limited_only_on_a_production_pane_without_prompt_marks() {

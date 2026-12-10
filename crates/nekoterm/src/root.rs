@@ -11706,7 +11706,7 @@ impl Root {
             .find(|(_, ps)| matches!(&ps.view, Pane::Ssh(v) if v == view))
             .and_then(|(_, ps)| ps.live_bookmark_id(cx).map(str::to_string));
         let store = cx.try_global::<Services>().map(|s| s.store().clone());
-        let save: Option<app::SaveForwardCb> = bookmark_id.map(|id| {
+        let save: Option<app::SaveForwardCb> = bookmark_id.clone().map(|id| {
             let store = store.clone();
             let cb: app::SaveForwardCb = std::rc::Rc::new(move |spec, _cx| {
                 let store = store
@@ -11721,15 +11721,38 @@ impl Root {
             });
             cb
         });
-        let spec = app::PortForwardsSpec {
+        let connect_time = view.read(cx).configured_forwards();
+        let make = move |saved: Vec<nekoterm_core::ssh::ForwardSpec>| app::PortForwardsSpec {
             backend,
             on_change: Some(std::rc::Rc::new(move |cx| {
                 let _ = weak.update(cx, |_, cx| cx.notify());
             })),
-            saved: view.read(cx).configured_forwards(),
+            saved,
             save,
         };
-        self.open_dialog(DialogKind::PortForwards(spec), window, cx);
+        // The bookmark's forwards are read when the dialog opens, off the UI thread: a forward
+        // saved earlier (or removed in the editor) shows as it is now, not as it was at connect
+        // time. The connect-time list stands in when the store cannot be read.
+        let (Some(id), Some(store)) = (bookmark_id, store) else {
+            self.open_dialog(DialogKind::PortForwards(make(connect_time)), window, cx);
+            return;
+        };
+        let read = cx.background_spawn(async move {
+            store
+                .get_bookmark(&id)
+                .ok()
+                .map(|b| crate::forwards_ui::saved_specs(&b))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let saved = read.await.unwrap_or(connect_time);
+            let _ = this.update_in(cx, |root, window, cx| {
+                if root.has_port_forwards_modal() || root.focus_state(window, cx).blocks_content() {
+                    return;
+                }
+                root.open_dialog(DialogKind::PortForwards(make(saved)), window, cx);
+            });
+        })
+        .detach();
     }
 
     /// Open the file browser (a Files pane). With a bookmark (from the sidebar's menu) it goes
@@ -13147,9 +13170,7 @@ impl Root {
             let Some(tv) = self.ws.pane(p).and_then(|ps| ps.view.terminal(cx)) else {
                 continue;
             };
-            if let Some(line) = tv.read(cx).current_input_line()
-                && let Some(hit) = crate::prod_shield::inspect_command(&line, custom_rules)
-            {
+            if let Some((line, hit)) = tv.read(cx).firewall_hit(custom_rules) {
                 return Some((p, line, hit));
             }
         }
