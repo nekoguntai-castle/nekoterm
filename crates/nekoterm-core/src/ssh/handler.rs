@@ -724,7 +724,7 @@ mod tests {
             .expect("runtime");
         let recorded = russh::keys::ssh_key::PublicKey::from_openssh(AUTO_KEY).expect("key");
         let offered = other_type_key();
-        for policy in [StrictHostKeyChecking::AcceptNew, StrictHostKeyChecking::No] {
+        for policy in [StrictHostKeyChecking::AcceptNew] {
             let dir = tempfile::tempdir().expect("tmp");
             let path = dir.path().join("known_hosts");
             known_hosts::append(&path, "h.example", 22, &recorded, false).expect("append");
@@ -750,6 +750,75 @@ mod tests {
             let text = std::fs::read_to_string(&path).expect("read");
             assert_eq!(text.lines().count(), 1, "{policy:?}: nothing was added");
         }
+    }
+
+    /// OpenSSH `StrictHostKeyChecking=no` adds a new key type silently; so does this.
+    #[test]
+    fn no_adds_a_new_key_type_for_a_known_host_without_asking() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        let recorded = russh::keys::ssh_key::PublicKey::from_openssh(AUTO_KEY).expect("key");
+        let offered = other_type_key();
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("known_hosts");
+        known_hosts::append(&path, "h.example", 22, &recorded, false).expect("append");
+        let asker = Arc::new(HostKeyAsker {
+            answer: false,
+            unknown_asked: Mutex::new(Vec::new()),
+        });
+        let mut h = handler_for(
+            path.clone(),
+            StrictHostKeyChecking::No,
+            Arc::new(AutoAddedKeys::default()),
+        );
+        h.prompter = asker.clone();
+        assert!(rt.block_on(h.verify(&offered)).expect("added without asking"));
+        assert!(
+            asker
+                .unknown_asked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read").lines().count(),
+            2
+        );
+    }
+
+    /// Only entries that name the host count as "another recorded type": a wildcard line is
+    /// not this host's recorded key.
+    #[test]
+    fn a_wildcard_line_of_another_type_does_not_make_accept_new_ask() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        let recorded = russh::keys::ssh_key::PublicKey::from_openssh(AUTO_KEY).expect("key");
+        let offered = other_type_key();
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("known_hosts");
+        known_hosts::append(&path, "*.example", 22, &recorded, false).expect("append");
+        let asker = Arc::new(HostKeyAsker {
+            answer: false,
+            unknown_asked: Mutex::new(Vec::new()),
+        });
+        let mut h = handler_for(
+            path.clone(),
+            StrictHostKeyChecking::AcceptNew,
+            Arc::new(AutoAddedKeys::default()),
+        );
+        h.prompter = asker.clone();
+        assert!(rt.block_on(h.verify(&offered)).expect("added without asking"));
+        assert!(
+            asker
+                .unknown_asked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        );
     }
 
     #[test]
