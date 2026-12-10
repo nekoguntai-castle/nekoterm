@@ -773,32 +773,31 @@ async fn load_key(ctx: &AuthCtx<'_>, path: &Path) -> Result<Loaded, SshError> {
             info.algorithm
         )));
     }
+    // The file is read once (bounded); every attempt decodes this text.
     let p = path.to_path_buf();
-    let first = tokio::task::spawn_blocking(move || russh::keys::load_secret_key(&p, None))
+    let text = match tokio::task::spawn_blocking(move || read_key_text(&p))
+        .await
+        .map_err(|e| SshError::Io(e.to_string()))?
+    {
+        Ok(t) => Arc::new(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Loaded::Skip("not found".into()));
+        }
+        Err(e) => return Ok(Loaded::Skip(e.to_string())),
+    };
+    let t = text.clone();
+    let first = tokio::task::spawn_blocking(move || russh::keys::decode_secret_key(&t, None))
         .await
         .map_err(|e| SshError::Io(e.to_string()))?;
     match first {
         Ok(k) => return Ok(Loaded::Key(Box::new(k))),
         Err(russh::keys::Error::KeyIsEncrypted) => {}
-        Err(russh::keys::Error::IO(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Loaded::Skip("not found".into()));
-        }
         Err(e) => return Ok(Loaded::Skip(e.to_string())),
     }
     // A legacy PEM (Proc-Type: 4,ENCRYPTED) has no check value: a wrong passphrase mostly fails
     // on padding but, 1 time in about 256, leaves valid padding and fails later, in the key
     // parser. For such a file every decode error after a passphrase was supplied means "wrong".
-    let legacy_pem = {
-        let p = path.to_path_buf();
-        tokio::task::spawn_blocking(move || {
-            std::fs::read(&p).is_ok_and(|b| {
-                b.windows(PROC_TYPE_ENCRYPTED.len())
-                    .any(|w| w == PROC_TYPE_ENCRYPTED)
-            })
-        })
-        .await
-        .unwrap_or(false)
-    };
+    let legacy_pem = is_legacy_encrypted_pem(text.as_bytes());
     for attempt in 1..=MAX_PASSPHRASE_ATTEMPTS {
         let Some(pass) = ctx
             .prompter
@@ -811,9 +810,9 @@ async fn load_key(ctx: &AuthCtx<'_>, path: &Path) -> Result<Loaded, SshError> {
         else {
             return Err(SshError::Cancelled);
         };
-        let p = path.to_path_buf();
+        let t = text.clone();
         let r = tokio::task::spawn_blocking(move || {
-            russh::keys::load_secret_key(&p, Some(pass.expose()))
+            russh::keys::decode_secret_key(&t, Some(pass.expose()))
         })
         .await
         .map_err(|e| SshError::Io(e.to_string()))?;
@@ -837,18 +836,51 @@ fn is_wrong_passphrase(e: &russh::keys::Error, legacy_pem: bool) -> bool {
     match e {
         E::SshKey(russh::keys::ssh_key::Error::Crypto) | E::Unpad(_) => true,
         E::Pkcs8(p) => p.to_string().contains("decryption failed"),
-        E::IO(_) => false,
-        _ => legacy_pem,
+        // A legacy PEM has no check value: after valid padding the garbage fails in the parser.
+        // An unsupported key type or cipher (and an I/O error) is not that.
+        E::Der(_) | E::Pkcs1(_) | E::Rsa(_) | E::KeyIsCorrupt => legacy_pem,
+        _ => false,
     }
 }
 
-const PROC_TYPE_ENCRYPTED: &[u8] = b"Proc-Type: 4,ENCRYPTED";
+/// Largest key file read (private keys are a few KiB; RSA 16384 about 13 KiB).
+const MAX_KEY_FILE_BYTES: u64 = 256 * 1024;
 
-/// Whether this is a legacy encrypted PEM: the marker is in the header block.
+fn read_key_text(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_KEY_FILE_BYTES + 1)
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_KEY_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "key file is larger than 256 KiB",
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// Whether this is a legacy encrypted PEM: `Proc-Type: 4,ENCRYPTED` in the header block, that
+/// is between the BEGIN line and the first blank line (the same text in a comment before the
+/// key or in the body does not count).
 fn is_legacy_encrypted_pem(bytes: &[u8]) -> bool {
-    bytes
-        .windows(PROC_TYPE_ENCRYPTED.len())
-        .any(|w| w == PROC_TYPE_ENCRYPTED)
+    let text = String::from_utf8_lossy(bytes);
+    let mut in_header = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if !in_header {
+            in_header = line.starts_with("-----BEGIN ");
+            continue;
+        }
+        if line.is_empty() || !line.contains(':') {
+            return false;
+        }
+        if line == "Proc-Type: 4,ENCRYPTED" {
+            return true;
+        }
+    }
+    false
 }
 
 async fn try_keys(
