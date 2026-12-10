@@ -98,6 +98,32 @@ Must never happen (invariants):
 | `NoLostDelivery` | When no task is in the middle of anything, no registered lease still holds a value of an old generation and no registered watch is still armed on an old generation: every lock reached every observer. |
 | `ConnIsExclusive` | Model sanity: one task at a time holds the connection mutex. |
 
+What these checks can and cannot catch. Five invariants are definitional: they cannot fail unless
+the definition of an action changes (`GenerationOnlyGrows`, `ChangedAtNeverAhead`,
+`WatchFiresAtMostOnce`, `NoObserverWhileConnHeld`, `ConnIsExclusive`; each is true because the
+action that writes the variable is written that way). `WithNeverStale` and `UnlockNeverRevives`
+restate what `CellWith` and `Mk` do, so they hold by construction of those two actions. They
+guard the spec against a later edit and tie the model to the Rust test, nothing more. The checks
+that test interactions between threads are `NoLostDelivery` and the two liveness properties
+(`LockWipesLeases`, `WatchesFire`): they depend on the order of `pending`, the snapshot, the
+final check after registering and the delivery steps.
+
+To show that each property can fail, the spec was mutated by hand (the mutants are in the
+author's scratch folder, not in the repository) and TLC run on each:
+
+| Mutant (one change to the spec) | TLC reports |
+| --- | --- |
+| `with` does not compare the token with the generation | `WithNeverStale` |
+| `deliver` runs observers inside the connection mutex | `NoObserverWhileConnHeld` |
+| unlock gives the old generation back | `GenerationOnlyGrows` (and `WithNeverStale` when only the lease is stale) |
+| a "no value" cell answers with a value again | `UnlockNeverRevives` |
+| a watch callback runs twice | `WatchFiresAtMostOnce` |
+| `changed_at` stored before the `fetch_add` | `ChangedAtNeverAhead` |
+| `pending` cleared after the snapshot | `NoLostDelivery` |
+| lease or watch without the final check after registering | `NoLostDelivery`; `LockWipesLeases` / `WatchesFire` in the liveness configs |
+| `Vault::lock` does not call `deliver` | `NoLostDelivery` |
+| `deliver` never runs the observers | `LockWipesLeases` (liveness config) |
+
 Must eventually happen (liveness; `SecretsLeaseLive.cfg` checks the first, `SecretsLeaseLiveWatches.cfg` the second, each with one lock, tasks that only lease or only watch, no release or drop and no symmetry, because TLC needs over twelve minutes for the temporal check of the whole model):
 
 | Name | In plain words |
@@ -110,7 +136,8 @@ Known and harmless, expected to fail in `SecretsLeaseSpurious.cfg` (its line in 
 lock after its token was taken. It does not hold: `bump` sets `pending` before `deliver` takes its
 snapshot, so a watch registered in between (on an already locked vault, with the new generation as
 its token) is told about the lock that came before it. The same holds for a lease, which is then
-wiped although its token is current. Both errors are on the safe side (a spurious cancel or wipe,
+wiped although its token is current (`Leased::locked` ignores the token, like `LockWatch::locked`),
+pinned by `SecretsLeaseSpuriousCell.cfg` (`fail:CellWipedOnlyAfterItsLock`). Both errors are on the safe side (a spurious cancel or wipe,
 never a missed one).
 
 Assumptions and what is left out: a thread in the middle of an operation finishes it (fairness);
@@ -127,6 +154,21 @@ invariant is per thread, which is what matters (the observer's own store call wo
 only on its own thread's guard). Between `Vault::lock` taking the key and its `fetch_add`, a
 `with` on a lease of the old generation still answers (the key is already gone, the generation has
 not moved yet): the guarantee is about the generation, not the key.
+
+Not modelled / known gaps:
+
+* A single `pending` flag. If another thread's `deliver` already swapped it to false, a
+  `Vault::lock` (vault.rs:317-322) can return before any observer ran: the other thread is still
+  between its swap and its snapshot. Safety still holds, because `Leased::with` compares the token
+  with the generation itself, but the module doc's "the lock itself calls the observers" is not
+  strictly true. The spec has the same flag, so it shows this behaviour (a lease stays held for a
+  while after a lock) but does not call it out.
+* A `Vault::lock` that lands while `unlock` derives its key (vault.rs:292-313) does nothing: no key
+  is held yet, so `had` is false and the generation does not move. Then `unlock` caches the key and
+  the vault is unlocked, so the lock is lost. The model cannot express it: `VLock` needs a held key
+  and `ConnUnlock` is one atomic step (the derivation is not a step). The test
+  `a_lock_during_unlock_is_not_lost` in `lease_model_tests.rs` fails against the real code (a costly KDF stored in the vault row makes the derivation long, and the lock lands in its middle); it is
+  `#[ignore]`d until a follow-up decides what the behaviour should be.
 
 The model-based test `crates/nekoterm-store/src/lease_model_tests.rs` is the link to the code. It
 drives the real store (two handles on one database file, the weak key-derivation settings, no
