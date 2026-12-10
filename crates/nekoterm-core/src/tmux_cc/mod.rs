@@ -446,6 +446,19 @@ impl TmuxClient {
                     out.events.push(TmuxEvent::ProtocolError(err));
                 }
                 ParsedEvent::Event(ev) => {
+                    // tmux writes a window's close notification after unlinking it, so a closed
+                    // window of the attached session (`kill-window`, its last shell exiting)
+                    // arrives as `%unlinked-window-close` (seen with tmux 3.5a). A window this
+                    // client tracks is one of ours: report it as a plain close. A window it never
+                    // tracked belongs to another session and stays unlinked.
+                    let ev = match ev {
+                        TmuxEvent::UnlinkedWindowClose(window)
+                            if state.windows.contains_key(&window) =>
+                        {
+                            TmuxEvent::WindowClose(window)
+                        }
+                        other => other,
+                    };
                     let extra_err = apply_event(phase, state, pending, outbound, &ev);
                     out.events.push(ev);
                     if let Some(err) = extra_err {
@@ -1193,6 +1206,19 @@ mod tests {
         assert!(client.state().windows.is_empty());
         assert_eq!(client.state().active_window, None);
         assert!(client.state().paused_panes.is_empty());
+
+        // tmux reports a closed window of the attached session as `%unlinked-window-close`
+        // (the window is unlinked before the notification is written). A known window is
+        // closed; an unknown one (another session's) is passed through untouched.
+        client.feed(b"%window-add @5\n");
+        let out = client.feed(b"%unlinked-window-close @5\n");
+        assert_eq!(out.events, vec![TmuxEvent::WindowClose(TmuxWindowId(5))]);
+        assert!(client.state().windows.is_empty());
+        let out = client.feed(b"%unlinked-window-close @6\n");
+        assert_eq!(
+            out.events,
+            vec![TmuxEvent::UnlinkedWindowClose(TmuxWindowId(6))]
+        );
 
         // Window count cap is enforced without unbounded growth.
         for i in 0..=MAX_TMUX_WINDOWS {
