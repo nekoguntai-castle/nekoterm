@@ -1,0 +1,5 @@
+# spec            config                         expected   (run by scripts/ci/tlc.sh)
+SshPool.tla       SshPool.cfg                    pass
+SshPool.tla       SshPoolLive.cfg                pass
+LogRotation.tla   LogRotationOneProcess.cfg      pass
+LogRotation.tla   LogRotationTwoProcesses.cfg    fail
