@@ -193,10 +193,13 @@ fn detect_eol(text: &str) -> &'static str {
     }
 }
 
-fn read_or_empty(path: &Path) -> std::io::Result<String> {
-    match std::fs::read_to_string(path) {
+/// The file's raw bytes (empty when missing). A comment in another encoding (a Latin-1 byte
+/// from a Windows editor) must not make the file unreadable, so callers decode with
+/// [`String::from_utf8_lossy`] for matching and write back the original bytes of lines they keep.
+fn read_or_empty(path: &Path) -> std::io::Result<Vec<u8>> {
+    match std::fs::read(path) {
         Ok(t) => Ok(t),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e),
     }
 }
@@ -218,7 +221,8 @@ pub fn check_full(
     port: u16,
     key: &PublicKey,
 ) -> std::io::Result<CheckResult> {
-    let text = read_or_empty(path)?;
+    let bytes = read_or_empty(path)?;
+    let text = String::from_utf8_lossy(&bytes);
     let names = lookup_names(host, port);
     let mut warnings = Vec::new();
     let lines = parse_lines(&text, &mut warnings);
@@ -261,9 +265,10 @@ pub fn check_full(
 
 /// Host key algorithms recorded for this host (used to prefer them in kex).
 pub fn known_algorithms(path: &Path, host: &str, port: u16) -> Vec<russh::keys::Algorithm> {
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(bytes) = std::fs::read(path) else {
         return Vec::new();
     };
+    let text = String::from_utf8_lossy(&bytes);
     let names = lookup_names(host, port);
     parse_lines(&text, &mut Vec::new())
         .iter()
@@ -410,10 +415,6 @@ fn rename_retrying(from: &Path, to: &Path) -> std::io::Result<()> {
 /// directory, fsync, rename. An existing file keeps its permission bits on Unix. On Windows the
 /// temp file gets the protected DACL (see `platform`) before any content is written, so a
 /// rewrite replaces an existing file with one carrying that DACL (`copy_permissions` is a no-op there).
-fn write_atomic(target: &Path, content: &str) -> std::io::Result<()> {
-    write_atomic_bytes(target, content.as_bytes())
-}
-
 fn write_atomic_bytes(target: &Path, content: &[u8]) -> std::io::Result<()> {
     let dir = target
         .parent()
@@ -524,12 +525,12 @@ fn append_locked(
     hashed: bool,
 ) -> std::io::Result<()> {
     let existing = read_or_empty(target)?;
+    let eol = detect_eol(&String::from_utf8_lossy(&existing));
     let openssh = key
         .to_openssh()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
     let mut line = String::new();
-    let eol = detect_eol(&existing);
-    if !existing.is_empty() && !existing.ends_with('\n') {
+    if !existing.is_empty() && !existing.ends_with(b"\n") {
         line.push_str(eol);
     }
     line.push_str(&format!(
@@ -583,7 +584,8 @@ pub fn replace(
     let target = resolve_symlinks(path);
     ensure_dir(&target)?;
     let _lock = FileLock::acquire(&target)?;
-    let text = read_or_empty(&target)?;
+    let bytes = read_or_empty(&target)?;
+    let text = String::from_utf8_lossy(&bytes);
     let names = lookup_names(host, port);
     let mut done = Replaced::default();
     // line number -> None (drop) or the new host field
@@ -622,36 +624,45 @@ pub fn replace(
     }
     if !edits.is_empty() {
         // Every kept line keeps its own ending; only an unterminated last line gets the file's style.
-        let eol = detect_eol(&text);
-        let mut kept = String::new();
-        for (i, chunk) in text.split_inclusive('\n').enumerate() {
-            let (body, ending) = if let Some(b) = chunk.strip_suffix("\r\n") {
-                (b, "\r\n")
-            } else if let Some(b) = chunk.strip_suffix('\n') {
-                (b, "\n")
+        // Work on the original bytes so a line that is not valid UTF-8 keeps every byte.
+        let eol = detect_eol(&text).as_bytes();
+        let mut kept: Vec<u8> = Vec::with_capacity(bytes.len());
+        for (i, chunk) in bytes.split_inclusive(|&b| b == b'\n').enumerate() {
+            let (body, ending): (&[u8], &[u8]) = if let Some(b) = chunk.strip_suffix(b"\r\n") {
+                (b, b"\r\n")
+            } else if let Some(b) = chunk.strip_suffix(b"\n") {
+                (b, b"\n")
             } else {
                 (chunk, eol)
             };
             match edits.get(&(i + 1)) {
-                None => kept.push_str(body),
+                None => kept.extend_from_slice(body),
                 Some(None) => continue,
-                Some(Some(field)) => kept.push_str(&swap_first_field(body, field)),
+                Some(Some(field)) => kept.extend_from_slice(&swap_first_field(body, field)),
             }
-            kept.push_str(ending);
+            kept.extend_from_slice(ending);
         }
-        write_atomic(&target, &kept)?;
+        write_atomic_bytes(&target, &kept)?;
     }
     append_locked(&target, host, port, key, hashed)?;
     Ok(done)
 }
 
-/// `raw` with its first whitespace-separated field replaced.
-fn swap_first_field(raw: &str, field: &str) -> String {
-    let start = raw.len() - raw.trim_start().len();
+/// `raw` with its first whitespace-separated field replaced (byte-wise: the rest of the line
+/// is copied as it is, valid UTF-8 or not).
+fn swap_first_field(raw: &[u8], field: &str) -> Vec<u8> {
+    let start = raw
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(raw.len());
     let end = raw[start..]
-        .find(char::is_whitespace)
+        .iter()
+        .position(|b| b.is_ascii_whitespace())
         .map_or(raw.len(), |i| start + i);
-    format!("{}{field}{}", &raw[..start], &raw[end..])
+    let mut out = raw[..start].to_vec();
+    out.extend_from_slice(field.as_bytes());
+    out.extend_from_slice(&raw[end..]);
+    out
 }
 
 /// Hard cap on known_hosts file size read by [`list_entries`] and [`remove_entry`].
@@ -1594,11 +1605,8 @@ mod tests {
     fn replace_keeps_the_non_utf8_comment_on_an_edited_line() {
         let d = tempfile::tempdir().expect("tmp");
         let p = d.path().join("kh");
-        let mut content = format!("a.example,b.example {K1} caf\u{0}\n").into_bytes();
-        let n = content.len();
-        content[n - 3] = 0xe9;
-        content.truncate(n - 2);
-        content.push(b'\n');
+        let mut content = format!("a.example,b.example {K1} caf").into_bytes();
+        content.extend_from_slice(b"\xe9\n");
         std::fs::write(&p, &content).expect("w");
         replace(&p, "a.example", 22, &key(K2), false).expect("replace");
         let after = std::fs::read(&p).expect("r");
