@@ -198,10 +198,24 @@ fn detect_eol(text: &str) -> &'static str {
 /// [`String::from_utf8_lossy`] for matching and write back the original bytes of lines they keep.
 fn read_or_empty(path: &Path) -> std::io::Result<Vec<u8>> {
     match std::fs::read(path) {
-        Ok(t) => Ok(t),
+        Ok(t) => ensure_text(&t).map(|()| t),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e),
     }
+}
+
+/// Refuse a file that is not 8-bit text. Windows PowerShell 5.1 writes UTF-16 (`>`,
+/// `Out-File`): read as UTF-8 it would look empty, every host would be new, `@revoked` lines
+/// would not count and an appended UTF-8 line would corrupt the file. Say what to do instead.
+fn ensure_text(bytes: &[u8]) -> std::io::Result<()> {
+    if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) || bytes.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "known_hosts is UTF-16 or not a text file (it has a byte order mark or NUL bytes); \
+             convert it to UTF-8",
+        ));
+    }
+    Ok(())
 }
 
 /// Look `key` up for `host:port`. A missing file means unknown.
@@ -268,6 +282,9 @@ pub fn known_algorithms(path: &Path, host: &str, port: u16) -> Vec<russh::keys::
     let Ok(bytes) = std::fs::read(path) else {
         return Vec::new();
     };
+    if ensure_text(&bytes).is_err() {
+        return Vec::new();
+    }
     let text = String::from_utf8_lossy(&bytes);
     let names = lookup_names(host, port);
     parse_lines(&text, &mut Vec::new())
@@ -648,20 +665,25 @@ pub fn replace(
     Ok(done)
 }
 
-/// `raw` with its first whitespace-separated field replaced (byte-wise: the rest of the line
-/// is copied as it is, valid UTF-8 or not).
+/// `raw` with its first whitespace-separated field replaced. The field is split off with the
+/// same definition of white space the parser uses (`str::trim` / `split_whitespace`, Unicode):
+/// the valid UTF-8 prefix of the line is split as text, and whatever follows it (bytes that are
+/// not UTF-8, only ever in a comment, since a line that matched has a valid host field) is
+/// copied as it is.
 fn swap_first_field(raw: &[u8], field: &str) -> Vec<u8> {
-    let start = raw
-        .iter()
-        .position(|b| !b.is_ascii_whitespace())
-        .unwrap_or(raw.len());
-    let end = raw[start..]
-        .iter()
-        .position(|b| b.is_ascii_whitespace())
-        .map_or(raw.len(), |i| start + i);
-    let mut out = raw[..start].to_vec();
-    out.extend_from_slice(field.as_bytes());
-    out.extend_from_slice(&raw[end..]);
+    let (text, rest) = match std::str::from_utf8(raw) {
+        Ok(t) => (t, &raw[raw.len()..]),
+        Err(e) => {
+            let (ok, rest) = raw.split_at(e.valid_up_to());
+            (std::str::from_utf8(ok).unwrap_or(""), rest)
+        }
+    };
+    let start = text.len() - text.trim_start().len();
+    let end = text[start..]
+        .find(char::is_whitespace)
+        .map_or(text.len(), |i| start + i);
+    let mut out = format!("{}{field}{}", &text[..start], &text[end..]).into_bytes();
+    out.extend_from_slice(rest);
     out
 }
 
@@ -757,6 +779,7 @@ fn read_bounded(path: &Path) -> Result<Option<Vec<u8>>, KnownHostsError> {
             max_bytes: MAX_KNOWN_HOSTS_BYTES,
         });
     }
+    ensure_text(&buf)?;
     Ok(Some(buf))
 }
 
@@ -832,10 +855,9 @@ pub fn remove_entry(
                 .strip_suffix(b"\r\n")
                 .or_else(|| chunk.strip_suffix(b"\n"))
                 .unwrap_or(chunk);
-            let body_str = std::str::from_utf8(body).map_err(|e| {
-                KnownHostsError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-            })?;
-            if let Some(entry) = parse_entry_line(i, body_str)
+            // The same lossy reading list_entries shows; the bytes that are kept are the original.
+            let body_str = String::from_utf8_lossy(body);
+            if let Some(entry) = parse_entry_line(i, &body_str)
                 && entry.fingerprint == expected_fingerprint
             {
                 matched = true;

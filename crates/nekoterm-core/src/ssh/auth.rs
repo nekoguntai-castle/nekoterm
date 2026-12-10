@@ -785,6 +785,20 @@ async fn load_key(ctx: &AuthCtx<'_>, path: &Path) -> Result<Loaded, SshError> {
         }
         Err(e) => return Ok(Loaded::Skip(e.to_string())),
     }
+    // A legacy PEM (Proc-Type: 4,ENCRYPTED) has no check value: a wrong passphrase mostly fails
+    // on padding but, 1 time in about 256, leaves valid padding and fails later, in the key
+    // parser. For such a file every decode error after a passphrase was supplied means "wrong".
+    let legacy_pem = {
+        let p = path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            std::fs::read(&p).is_ok_and(|b| {
+                b.windows(PROC_TYPE_ENCRYPTED.len())
+                    .any(|w| w == PROC_TYPE_ENCRYPTED)
+            })
+        })
+        .await
+        .unwrap_or(false)
+    };
     for attempt in 1..=MAX_PASSPHRASE_ATTEMPTS {
         let Some(pass) = ctx
             .prompter
@@ -805,7 +819,7 @@ async fn load_key(ctx: &AuthCtx<'_>, path: &Path) -> Result<Loaded, SshError> {
         .map_err(|e| SshError::Io(e.to_string()))?;
         match r {
             Ok(k) => return Ok(Loaded::Key(Box::new(k))),
-            Err(e) if is_wrong_passphrase(&e) => {}
+            Err(e) if is_wrong_passphrase(&e, legacy_pem) => {}
             // Another reason (unsupported cipher, corrupt or mismatched key): asking again
             // cannot help, and "wrong passphrase" would send the user the wrong way.
             Err(e) => return Ok(Loaded::Skip(e.to_string())),
@@ -818,14 +832,17 @@ async fn load_key(ctx: &AuthCtx<'_>, path: &Path) -> Result<Loaded, SshError> {
 /// match, the padding of a PKCS#5/PKCS#8 body is wrong, or PKCS#8 reports a failed decryption.
 /// Anything else (unsupported cipher or KDF, truncated or inconsistent key) is not the
 /// passphrase's fault.
-fn is_wrong_passphrase(e: &russh::keys::Error) -> bool {
+fn is_wrong_passphrase(e: &russh::keys::Error, legacy_pem: bool) -> bool {
     use russh::keys::Error as E;
     match e {
         E::SshKey(russh::keys::ssh_key::Error::Crypto) | E::Unpad(_) => true,
         E::Pkcs8(p) => p.to_string().contains("decryption failed"),
-        _ => false,
+        E::IO(_) => false,
+        _ => legacy_pem,
     }
 }
+
+const PROC_TYPE_ENCRYPTED: &[u8] = b"Proc-Type: 4,ENCRYPTED";
 
 async fn try_keys(
     handle: &mut Handle<ClientHandler>,

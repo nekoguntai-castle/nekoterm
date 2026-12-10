@@ -403,16 +403,24 @@ impl SshConnection {
         self.defaults.clone()
     }
 
+    /// A new session channel, with a limit on how long the server may take to open it.
+    async fn session_channel(&self) -> Result<russh::Channel<russh::client::Msg>, SshError> {
+        let handle = self.handle.clone();
+        match shell::open_bounded(async move { handle.channel_open_session().await }).await {
+            Some(r) => r.map_err(SshError::from),
+            None => Err(SshError::Channel(format!(
+                "no answer to the channel open within {:?}",
+                shell::CHANNEL_OPEN_TIMEOUT
+            ))),
+        }
+    }
+
     /// Open a shell channel (a second, third, ... one on the same connection is fine).
     pub async fn open_shell(
         &self,
         opts: &ShellOptions,
     ) -> Result<(ShellSession, mpsc::Receiver<ShellEvent>), SshError> {
-        let ch = self
-            .handle
-            .channel_open_session()
-            .await
-            .map_err(SshError::from)?;
+        let ch = self.session_channel().await?;
         shell::start(
             ch,
             opts,
@@ -437,32 +445,36 @@ impl SshConnection {
     /// A session channel for subsystems such as SFTP. It does not keep the connection alive;
     /// see [`open_session_channel_owned`](Self::open_session_channel_owned).
     pub async fn open_session_channel(&self) -> Result<SessionChannel, SshError> {
-        let ch = self
-            .handle
-            .channel_open_session()
-            .await
-            .map_err(SshError::from)?;
+        let ch = self.session_channel().await?;
         Ok(SessionChannel::new(ch, None))
     }
 
     /// Like [`open_session_channel`](Self::open_session_channel), but the channel (and the stream
     /// made from it) keeps the connection alive, as `open_shell_owned` does for shells.
     pub async fn open_session_channel_owned(self: &Arc<Self>) -> Result<SessionChannel, SshError> {
-        let ch = self
-            .handle
-            .channel_open_session()
-            .await
-            .map_err(SshError::from)?;
+        let ch = self.session_channel().await?;
         Ok(SessionChannel::new(ch, Some(self.clone())))
     }
 
     /// A TCP connection to `host:port` made by the server (direct-tcpip), as a byte stream.
     pub async fn open_direct_tcpip(&self, host: &str, port: u16) -> Result<ChannelIo, SshError> {
-        let ch = self
-            .handle
-            .channel_open_direct_tcpip(host.to_string(), u32::from(port), "127.0.0.1", 0)
-            .await
-            .map_err(SshError::from)?;
+        let handle = self.handle.clone();
+        let host = host.to_string();
+        let ch = match shell::open_bounded(async move {
+            handle
+                .channel_open_direct_tcpip(host, u32::from(port), "127.0.0.1", 0)
+                .await
+        })
+        .await
+        {
+            Some(r) => r.map_err(SshError::from)?,
+            None => {
+                return Err(SshError::Channel(format!(
+                    "no answer to the channel open within {:?}",
+                    shell::CHANNEL_OPEN_TIMEOUT
+                )));
+            }
+        };
         let (read, write) = ch.split();
         Ok(ChannelIo::new(read, write, None))
     }
