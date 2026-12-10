@@ -1,19 +1,22 @@
-# Release: build Windows (arm64, x64), macOS (arm64, x64), and Linux (x64, arm64) on GitHub-hosted runners when a
-# v<X.Y.Z> or v<X.Y.Z-rc.N> tag is pushed, sign every asset with minisign, verify the signatures,
-# and publish a GitHub release (a pre-release, never "latest", for an rc tag).
+# Release builds on GitHub-hosted runners. Nothing here signs with the release key or publishes.
+#   Tag push v<X.Y.Z> / v<X.Y.Z-rc.N>: check the tag, then build macOS (arm64, x64) and Linux (x64, arm64) and keep them
+#     as run artifacts with SHA-256 manifests. The release machine builds and signs Windows, then
+#     scripts/windows/add-unix-release-assets.ps1 downloads these four files, checks them against the manifests, signs them
+#     with the same local key, and publish-github-release.ps1 uploads all of them in one release (one publisher, and the
+#     key never leaves that machine).
+#   Manual run: also builds Windows (arm64, x64), then signs everything with a throwaway key and verifies ("dry-run").
 # Details: docs/windows-arm64.md ("Release workflow (GitHub)") and docs/macos.md.
 #
 # Forgejo ignores this directory: its runner reads the first of .forgejo/workflows, .gitea/workflows,
 # .github/workflows that exists, and .forgejo/workflows exists. Every job is also guarded with
 # github.server_url, so even a runner that did pick this file up would skip it.
 #
-# Where the signing key can be reached: only the "publish" job, which runs for tag pushes under the
-# "release" environment (the secret lives in that environment, whose deployment tags are limited to v*).
-# The manual run ("dry-run" job) has no environment and no secret: it signs with a throwaway key.
+# No job reads the release signing key. The manual run ("dry-run" job) signs with a throwaway key.
 # Third-party actions are pinned to a commit (the tag is in the comment).
 name: release
 
 on:
+  # Tag push: macOS and Linux build artifacts for the release machine to sign and publish.
   push:
     tags: ['v*']
   # Manual run: build, then sign with a throwaway key and verify. No release, no signed upload.
@@ -84,7 +87,8 @@ jobs:
   build:
     name: build ${{ matrix.arch }}
     needs: guard
-    if: github.server_url == 'https://github.com'
+    # The release machine builds and signs the Windows files; on GitHub they are built only by a manual run.
+    if: github.server_url == 'https://github.com' && github.event_name != 'push'
     strategy:
       fail-fast: true
       matrix:
@@ -479,115 +483,3 @@ jobs:
 
       - name: Done
         run: Write-Host 'Dry run finished with a throwaway key. Nothing was published or uploaded. packaging/minisign.pub is only checked by a real release.'
-
-  publish:
-    name: sign and publish
-    needs: [build, build-macos, build-linux]
-    if: github.server_url == 'https://github.com' && github.event_name == 'push'
-    runs-on: windows-latest
-    # The signing key is an environment secret: this job is the only one that can read it, and only
-    # for a ref the environment allows (tags v*).
-    environment: release
-    timeout-minutes: 30
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Version (tag must match Cargo.toml)
-        id: version
-        env:
-          REF_NAME: ${{ github.ref_name }}
-          EVENT_NAME: ${{ github.event_name }}
-        run: ./scripts/ci/release-version.ps1 -RefName $env:REF_NAME -EventName $env:EVENT_NAME
-
-      - name: Tagged commit is on main and the tag has not moved
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SHA: ${{ github.sha }}
-          TAG: ${{ github.ref_name }}
-          REPO: ${{ github.repository }}
-        run: ./scripts/ci/check-release-ref.ps1 -Sha $env:SHA -Tag $env:TAG -Repo $env:REPO
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: dist-*
-          merge-multiple: true
-          path: dist
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: manifest-*
-          merge-multiple: true
-          path: manifest
-
-      - name: Check the files against the build jobs' manifests
-        run: ./scripts/ci/hash-manifest.ps1 -Dir dist -ManifestDir manifest -Check
-
-      - name: minisign (pinned by SHA-256)
-        env:
-          MINISIGN_DIR: ${{ runner.temp }}\minisign
-        run: ./scripts/ci/fetch-minisign.ps1 -OutDir $env:MINISIGN_DIR
-
-      - name: Sign every asset
-        env:
-          NEKOTERM_RELEASE_SIGNING_KEY: ${{ secrets.NEKOTERM_RELEASE_SIGNING_KEY }}
-          VERSION: ${{ steps.version.outputs.version }}
-        run: ./scripts/ci/sign-release-assets.ps1 -Dir dist -Version $env:VERSION -MacOsArches arm64,x64 -LinuxArches arm64,x64 -Minisign $env:MINISIGN
-
-      - name: Remove the signing key file
-        if: always()
-        run: Remove-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'release-signing.key') -Force -ErrorAction SilentlyContinue
-
-      - name: Verify signatures with packaging/minisign.pub
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: ./scripts/ci/verify-release-assets.ps1 -Dir dist -Version $env:VERSION -MacOsArches arm64,x64 -LinuxArches arm64,x64 -Minisign $env:MINISIGN
-
-      - name: Create or resume the draft release, upload, publish
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
-          SHA: ${{ github.sha }}
-          VERSION: ${{ steps.version.outputs.version }}
-          PRERELEASE: ${{ steps.version.outputs.prerelease }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $isRc = $env:PRERELEASE -eq 'true'
-          if ($isRc -ne ($env:VERSION -match '-rc\.')) { throw "prerelease=$env:PRERELEASE does not fit version $env:VERSION" }
-          $files = @(Get-ChildItem -LiteralPath dist -File | Sort-Object Name)
-          if ($files.Count -ne 20) { throw "expected 20 files (10 assets and 10 signatures), found $($files.Count)" }
-
-          # An existing release for this tag: a draft is resumed, a published one is final.
-          $json = gh release view $env:TAG --json isDraft,tagName 2>&1
-          if ($LASTEXITCODE -eq 0) {
-            $rel = $json | ConvertFrom-Json
-            if (-not $rel.isDraft) { throw "release $env:TAG is already published. Never replace published files: delete the release and the tag by hand and release a new version (docs/windows-arm64.md, 'If a release goes wrong')." }
-            Write-Host "resuming the existing draft release $env:TAG"
-          } elseif (("$json") -match 'release not found') {
-            $notes = "NekoTerm $env:VERSION for Windows (ARM64 and x64: installer Setup, portable exe, zip package), macOS (ARM64 and x64: .dmg disk image), and Linux (x64 and ARM64: .tar.gz archive). Every file has a .minisig signature made with the NekoTerm release key (key id EA8BA53E8E3CAB99); the signed comment is 'file:<name> version:$env:VERSION'."
-            # A release candidate is a pre-release from the start (never "latest").
-            $kind = if ($isRc) { @('--prerelease') } else { @() }
-            if ($isRc) { $notes = "Release candidate. $notes" }
-            gh release create $env:TAG --draft @kind --verify-tag --target $env:SHA --title "NekoTerm $env:VERSION" --notes $notes
-            if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }
-          } else { throw "gh release view failed: $json" }
-
-          gh release upload $env:TAG ($files | ForEach-Object FullName) --clobber
-          if ($LASTEXITCODE -ne 0) { throw 'gh release upload failed' }
-
-          # Exactly the 20 files must be attached before the draft goes public.
-          $have = @((gh release view $env:TAG --json assets | ConvertFrom-Json).assets | ForEach-Object name | Sort-Object)
-          $want = @($files | ForEach-Object Name)
-          if (($have -join '|') -cne ($want -join '|')) { throw "draft has [$($have -join ', ')], expected [$($want -join ', ')]" }
-
-          # The draft goes public here, for a final release and for a release candidate alike. A candidate is
-          # published as a pre-release and explicitly not "latest" (also when an earlier run's draft is resumed).
-          if ($isRc) { gh release edit $env:TAG --draft=false --prerelease --latest=false }
-          else { gh release edit $env:TAG --draft=false --prerelease=false --latest }
-          if ($LASTEXITCODE -ne 0) { throw 'gh release edit failed' }
-          Write-Host "published $env:TAG"

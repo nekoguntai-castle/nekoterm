@@ -40,6 +40,9 @@ param(
     [string]$Notes = '',
     [string]$GitHubRepo = 'nekoguntai-castle/nekoterm',
     [string[]]$Arches = @('arm64', 'x64'),
+    # macOS and Linux files of the release (as for publish-github-release.ps1); default none.
+    [string[]]$MacOsArches = @(),
+    [string[]]$LinuxArches = @(),
     [string]$Minisign = '',
     [string]$ExpectedCommit = '',
     [string]$PubKeyFile = '',
@@ -56,6 +59,8 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
 . (Join-Path $PSScriptRoot 'publish-lib.ps1')
+$MacOsArches = Split-ArchList $MacOsArches '-MacOsArches'
+$LinuxArches = Split-ArchList $LinuxArches '-LinuxArches'
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $Tag = "v$Version"
 
@@ -83,7 +88,7 @@ if ($FromGitHub) {
     $Minisign = Resolve-Minisign $Minisign
     $pubFile = if ($PubKeyFile) { (Resolve-Path -LiteralPath $PubKeyFile).Path } else { Join-Path $RepoRoot 'packaging\minisign.pub' }
     Write-Host '== Local checks =='
-    & (Join-Path $RepoRoot 'scripts\ci\verify-release-assets.ps1') -Dir $UploadDir -Version $Version -Minisign $Minisign -Arches $Arches -KeyId $KeyId -PubKeyFile $pubFile
+    & (Join-Path $RepoRoot 'scripts\ci\verify-release-assets.ps1') -Dir $UploadDir -Version $Version -Minisign $Minisign -Arches $Arches -MacOsArches $MacOsArches -LinuxArches $LinuxArches -KeyId $KeyId -PubKeyFile $pubFile
     if (-not $ExpectedCommit) {
         $ExpectedCommit = (& git -C $RepoRoot rev-parse --verify --quiet "$Tag^{commit}" 2>$null | Select-Object -First 1)
         if ($LASTEXITCODE -ne 0 -or -not $ExpectedCommit) { throw "tag $Tag does not exist in this repository (git rev-parse $Tag^{commit})" }
@@ -92,7 +97,7 @@ if ($FromGitHub) {
     Assert-CommitRecord $UploadDir $ExpectedCommit
     Write-Host "the files were built at commit $ExpectedCommit (record: $(Get-CommitRecordPath $UploadDir))"
     $pubLine = Get-Content -LiteralPath $pubFile | Where-Object { $_.Trim() -match '^RW[A-Za-z0-9+/]{54}$' } | Select-Object -First 1
-    if (-not $Notes) { $Notes = Get-ReleaseNotesText $Version $pubLine.Trim() }
+    if (-not $Notes) { $Notes = Get-ReleaseNotesText $Version $pubLine.Trim() $Arches $MacOsArches $LinuxArches }
     $files = @(Get-ChildItem -LiteralPath $UploadDir -File | Sort-Object Name)
 }
 
@@ -187,12 +192,12 @@ try {
         }
         $files = @(Get-ChildItem -LiteralPath $dl -File | Sort-Object Name)
         # The expected release files (assets and signatures) are verified like a folder release; any other asset is mirrored as it is.
-        $expect = @(Get-ReleaseAssetNames $Version $Arches)
+        $expect = @(Get-ReleaseAssetNames $Version $Arches $MacOsArches $LinuxArches)
         $expect = $expect + @($expect | ForEach-Object { "$_.minisig" })
         $vd = Join-Path $stage 'verify'
         New-Item -ItemType Directory -Path $vd | Out-Null
         foreach ($f in $files) { if ($expect -ccontains $f.Name) { Copy-Item -LiteralPath $f.FullName -Destination $vd } }
-        & (Join-Path $RepoRoot 'scripts\ci\verify-release-assets.ps1') -Dir $vd -Version $Version -Minisign $Minisign -Arches $Arches -KeyId $KeyId -PubKeyFile $pubFile
+        & (Join-Path $RepoRoot 'scripts\ci\verify-release-assets.ps1') -Dir $vd -Version $Version -Minisign $Minisign -Arches $Arches -MacOsArches $MacOsArches -LinuxArches $LinuxArches -KeyId $KeyId -PubKeyFile $pubFile
         foreach ($f in $files) { if ($expect -cnotcontains $f.Name) { Write-Host "note: $(Safe $f.Name) is not a standard release file; mirrored without a signature check" } }
     }
     $want = @{}
