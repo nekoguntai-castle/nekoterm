@@ -12,7 +12,7 @@ export NEKOTERM_DATA_DIR="$DATA" SHELL=/bin/bash NEKOTERM_NO_SHELL_HINT=1
 export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}
 N=$((90 + RANDOM % 500)); while [ -e "/tmp/.X11-unix/X$N" ]; do N=$((N + 1)); done
 export DISPLAY=:$N
-Xvfb "$DISPLAY" -screen 0 1280x800x24 >"$OUT/xvfb.log" 2>&1 & XVFB=$!
+Xvfb "$DISPLAY" -screen 0 1280x800x24 -noreset >"$OUT/xvfb.log" 2>&1 & XVFB=$!
 cleanup_lib() {
   for p in "${POKER:-}" "${APP:-}" "${XVFB:-}" "${DEVICE:-}"; do [ -n "$p" ] && kill "$p" 2>/dev/null; done
   type cleanup_extra >/dev/null 2>&1 && cleanup_extra
