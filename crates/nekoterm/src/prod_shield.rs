@@ -539,17 +539,30 @@ fn inspect_command_depth(raw: &str, custom_rules: &[String], depth: usize) -> Op
     }
     for seg in split_segments(stripped) {
         let seg_trimmed = seg.trim();
+        if !seg_trimmed.is_empty()
+            && let Some(hit) = check_sql(seg_trimmed)
+        {
+            return Some(hit);
+        }
+    }
+    // `$(...)` and backticks inside double quotes still run.
+    if depth < MAX_SUBSHELL_DEPTH {
+        for inner in quoted_substitutions(stripped) {
+            if let Some(hit) = inspect_command_depth(&inner, custom_rules, depth + 1) {
+                return Some(hit);
+            }
+        }
+    }
+    for seg in split_commands(stripped) {
+        let seg_trimmed = seg.trim();
         if seg_trimmed.is_empty() {
             continue;
-        }
-        if let Some(hit) = check_sql(seg_trimmed) {
-            return Some(hit);
         }
         let tokens = tokenize(seg_trimmed);
         if tokens.is_empty() {
             continue;
         }
-        let cmd_tokens = strip_wrappers(&tokens);
+        let cmd_tokens = strip_wrappers(strip_keywords(&tokens));
         if cmd_tokens.is_empty() {
             continue;
         }
@@ -562,6 +575,17 @@ fn inspect_command_depth(raw: &str, custom_rules: &[String], depth: usize) -> Op
 
 /// Split a shell line on unquoted `;`, `&&`, `||`, `|`, and `\n`.
 fn split_segments(line: &str) -> Vec<String> {
+    split_segments_with(line, false)
+}
+
+/// Like `split_segments`, plus the separators that only matter when the text runs as shell
+/// commands: a lone `&` (not a redirection such as `2>&1` or `&>`), `(`, `)` and backticks.
+/// SQL is checked on the plain split, where `(` and `&` are ordinary text.
+fn split_commands(line: &str) -> Vec<String> {
+    split_segments_with(line, true)
+}
+
+fn split_segments_with(line: &str, shell: bool) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut chars = line.chars().peekable();
@@ -617,6 +641,12 @@ fn split_segments(line: &str) -> Vec<String> {
                 chars.next();
                 out.push(std::mem::take(&mut cur));
             }
+            '&' if shell && chars.peek() != Some(&'>') && !cur.ends_with(['>', '<']) => {
+                out.push(std::mem::take(&mut cur));
+            }
+            '(' | ')' | '`' if shell => {
+                out.push(std::mem::take(&mut cur));
+            }
             _ => cur.push(c),
         }
     }
@@ -624,6 +654,80 @@ fn split_segments(line: &str) -> Vec<String> {
         out.push(cur);
     }
     out
+}
+
+/// The texts of `$(...)` and backtick substitutions that sit inside double quotes (outside
+/// quotes the segment split already separates them; inside single quotes they are plain text).
+fn quoted_substitutions(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let chars: Vec<char> = line.chars().collect();
+    let (mut i, mut in_single, mut in_double) = (0, false, false);
+    while i < chars.len() {
+        let c = chars[i];
+        if in_single {
+            in_single = c != '\'';
+        } else if c == '\\' {
+            i += 1;
+        } else if c == '\'' && !in_double {
+            in_single = true;
+        } else if c == '"' {
+            in_double = !in_double;
+        } else if in_double && c == '`' {
+            let start = i + 1;
+            let mut j = start;
+            while j < chars.len() && chars[j] != '`' {
+                if chars[j] == '\\' {
+                    j += 1;
+                }
+                j += 1;
+            }
+            out.push(chars[start..j.min(chars.len())].iter().collect());
+            i = j;
+        } else if in_double && c == '$' && chars.get(i + 1) == Some(&'(') {
+            let start = i + 2;
+            let (mut j, mut nest) = (start, 1);
+            while j < chars.len() {
+                match chars[j] {
+                    '(' => nest += 1,
+                    ')' => {
+                        nest -= 1;
+                        if nest == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            out.push(chars[start..j.min(chars.len())].iter().collect());
+            i = j;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Drop leading shell keywords and grouping words, so the command after `then`, `do`, `else`,
+/// `!`, `{` and the like is the one that gets checked.
+fn strip_keywords(mut tokens: &[String]) -> &[String] {
+    while let Some(first) = tokens.first() {
+        if matches!(
+            first.as_str(),
+            "if" | "then" | "else" | "elif" | "do" | "while" | "until" | "!" | "{" | "}"
+        ) {
+            tokens = &tokens[1..];
+        } else {
+            break;
+        }
+    }
+    tokens
+}
+
+/// Whether a shell argument is a short-option cluster that includes `c` (`-c`, `-lc`, `-ec`).
+fn is_shell_command_flag(arg: &str) -> bool {
+    arg.strip_prefix('-').is_some_and(|rest| {
+        !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphabetic()) && rest.contains('c')
+    })
 }
 
 /// Tokenize one command segment, unquoting single/double quotes and backslash escapes.
@@ -875,8 +979,11 @@ fn check_command_tokens(
 
     // Inspect inline shell invocations (`sh -c "..."`, `bash -c "..."`, `zsh -c "..."`).
     if depth < MAX_SUBSHELL_DEPTH
-        && matches!(cmd_lower.as_str(), "sh" | "bash" | "zsh" | "dash")
-        && let Some(pos) = args.iter().position(|a| a == "-c" || a == "-lc")
+        && matches!(
+            cmd_lower.as_str(),
+            "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash"
+        )
+        && let Some(pos) = args.iter().position(|a| is_shell_command_flag(a))
         && let Some(inner) = args.get(pos + 1)
         && let Some(hit) = inspect_command_depth(inner, custom_rules, depth + 1)
     {
@@ -1097,6 +1204,15 @@ fn check_rm(args: &[String], raw_seg: &str) -> Option<FirewallHit> {
 fn is_dangerous_rm_target(raw: &str) -> bool {
     if raw.is_empty() {
         return false;
+    }
+    // The home directory itself, however it is written: `~/`, `$HOME/`, `${HOME}/*`.
+    for home in ["~", "$HOME", "${HOME}"] {
+        if let Some(rest) = raw.strip_prefix(home)
+            && (rest.is_empty() || rest.starts_with('/'))
+            && matches!(rest.trim_matches('/'), "" | "*" | ".*" | ".")
+        {
+            return true;
+        }
     }
     if matches!(
         raw,
