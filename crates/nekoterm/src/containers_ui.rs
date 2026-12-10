@@ -83,6 +83,8 @@ pub struct ContainersDialog {
     result: Option<DiscoveryResult>,
     /// When `result` arrived: the footer says how old the listing is.
     listed_at: Option<std::time::Instant>,
+    /// Redraws the footer's age line while a listing is shown.
+    age_tick: Option<gpui::Task<()>>,
     scroll: ScrollHandle,
     focus: FocusHandle,
     _sub: Subscription,
@@ -145,6 +147,7 @@ impl ContainersDialog {
             attached: Default::default(),
             result: None,
             listed_at: None,
+            age_tick: None,
             scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             _sub: sub,
@@ -163,6 +166,7 @@ impl ContainersDialog {
             this.loading = false;
             this.result = Some(result);
             this.listed_at = Some(std::time::Instant::now());
+            crate::host_discovery_ui::ensure_age_tick(&mut this.age_tick, cx);
             cx.notify();
         });
     }

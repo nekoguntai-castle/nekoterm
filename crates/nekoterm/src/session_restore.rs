@@ -250,10 +250,21 @@ fn clean_pane_kind(kind: RestoredPaneKind) -> Option<RestoredPaneKind> {
                 label: text::title(&label, TITLE_MAX),
             })
         }
-        RestoredPaneKind::Target { target, label } => Some(RestoredPaneKind::Target {
-            target,
-            label: text::title(&label, TITLE_MAX),
-        }),
+        RestoredPaneKind::Target { target, label } => {
+            // A shell-list tab's directory is cleaned like a plain shell's (and checked again
+            // against the disk when it is used).
+            let target = match target {
+                RestoreTarget::ShellProfile { id, cwd } => RestoreTarget::ShellProfile {
+                    id,
+                    cwd: clean_cwd(cwd),
+                },
+                other => other,
+            };
+            Some(RestoredPaneKind::Target {
+                target,
+                label: text::title(&label, TITLE_MAX),
+            })
+        }
     }
 }
 
@@ -547,9 +558,20 @@ impl SessionSnapshot {
     }
 }
 
+/// [`parse`], and what the read left out even when nothing could be restored (a file whose tabs
+/// are all unreadable gives `None` and a count, so the restore can still say so).
+pub fn parse_counted(bytes: &[u8]) -> (Option<SessionSnapshot>, LeftOut) {
+    parse_inner(bytes).unwrap_or((None, LeftOut::default()))
+}
+
 /// Parse and sanitize a `session-restore.json` byte slice. Returns `None` on oversized,
 /// malformed, or unusable files.
+#[cfg(test)]
 pub fn parse(bytes: &[u8]) -> Option<SessionSnapshot> {
+    parse_counted(bytes).0
+}
+
+fn parse_inner(bytes: &[u8]) -> Option<(Option<SessionSnapshot>, LeftOut)> {
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return None;
     }
@@ -594,9 +616,9 @@ pub fn parse(bytes: &[u8]) -> Option<SessionSnapshot> {
             .iter()
             .map(|w| w.tabs.len())
             .sum::<usize>();
-    left_out.over_window_limit += cleaned_tabs - kept;
-    snap.left_out = left_out;
-    (!snap.tabs.is_empty()).then_some(snap)
+    left_out.over_window_limit += cleaned_tabs.saturating_sub(kept);
+    snap.left_out = left_out.clone();
+    Some(((!snap.tabs.is_empty()).then_some(snap), left_out))
 }
 
 /// What a save should do with `session-restore.json`.
@@ -811,18 +833,26 @@ pub fn startup_first_place() -> Option<MainWindowBounds> {
 }
 
 pub fn read(dir: &Path) -> Option<SessionSnapshot> {
+    read_counted(dir).0
+}
+
+/// [`read`], and what the read left out (also when no tab could be restored at all).
+pub fn read_counted(dir: &Path) -> (Option<SessionSnapshot>, LeftOut) {
+    let none = (None, LeftOut::default());
     let path = dir.join(FILE);
-    let meta = std::fs::symlink_metadata(&path).ok()?;
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return none;
+    };
     if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
-        return None;
+        return none;
     }
     let mut buf = Vec::new();
-    std::fs::File::open(&path)
-        .ok()?
-        .take(MAX_FILE_BYTES + 1)
-        .read_to_end(&mut buf)
-        .ok()?;
-    parse(&buf)
+    let read =
+        std::fs::File::open(&path).and_then(|f| f.take(MAX_FILE_BYTES + 1).read_to_end(&mut buf));
+    if read.is_err() {
+        return none;
+    }
+    parse_counted(&buf)
 }
 
 /// What startup should open after CLI requests and the one-time update restore have run.
@@ -1174,6 +1204,49 @@ mod tests {
         assert_eq!(names(&ws[0]), ["a1", "a2"]);
         assert_eq!(ws[0].active, 1);
         assert_eq!(names(&ws[1]), ["b1"]);
+    }
+
+    #[test]
+    fn a_file_whose_tabs_are_all_unreadable_still_reports_them() {
+        let bad = |t: &str| RestoredTab {
+            title: t.into(),
+            name: None,
+            tree: RestoredNode::Leaf(RestoredPaneKind::Unknown),
+        };
+        let mut snap = SessionSnapshot::build(Vec::new(), 0);
+        snap.tabs = vec![bad("a"), bad("b")];
+        let (parsed, left) = parse_counted(&serde_json::to_vec(&snap).unwrap());
+        assert!(parsed.is_none(), "nothing to restore");
+        assert_eq!(left.unreadable, 2);
+        assert!(left.message().expect("a message").starts_with("2 tabs"));
+    }
+
+    #[test]
+    fn a_shell_list_tab_directory_is_cleaned_when_read() {
+        let shell = |cwd: &str| RestoredTab {
+            title: "s".into(),
+            name: None,
+            tree: RestoredNode::Leaf(RestoredPaneKind::Target {
+                target: RestoreTarget::ShellProfile {
+                    id: "pwsh".into(),
+                    cwd: Some(cwd.into()),
+                },
+                label: "PowerShell".into(),
+            }),
+        };
+        let mut snap = SessionSnapshot::build(Vec::new(), 0);
+        snap.tabs = vec![shell("relative/../x"), shell("/tmp\nrm")];
+        let back = parse(&serde_json::to_vec(&snap).unwrap()).expect("parses");
+        for t in &back.tabs {
+            let RestoredNode::Leaf(RestoredPaneKind::Target {
+                target: RestoreTarget::ShellProfile { cwd, .. },
+                ..
+            }) = &t.tree
+            else {
+                panic!("a shell target")
+            };
+            assert_eq!(*cwd, None, "an unsafe directory is dropped");
+        }
     }
 
     #[test]

@@ -772,13 +772,18 @@ impl Root {
         if mode == StartupRestoreMode::Off {
             return;
         }
-        let snap = if mode == StartupRestoreMode::LastSession {
+        let (snap, left_out) = if mode == StartupRestoreMode::LastSession {
             nekoterm_store::default_data_dir()
                 .ok()
-                .and_then(|dir| session_restore::read(&dir))
+                .map(|dir| session_restore::read_counted(&dir))
+                .unwrap_or_default()
         } else {
-            None
+            Default::default()
         };
+        // Said even when nothing could be restored (every tab unreadable).
+        if let Some(msg) = left_out.message() {
+            self.toast(ToastLevel::Info, msg, cx);
+        }
         let layout_id = startup_layout_id(&self.settings);
         let chosen_layout = layout_id
             .as_deref()
@@ -804,9 +809,6 @@ impl Root {
                 }
             }
             StartupAction::RestoreSession(snapshot) => {
-                if let Some(msg) = snapshot.left_out.message() {
-                    self.toast(ToastLevel::Info, msg, cx);
-                }
                 // The first saved window opens here; every further one opens as its own window
                 // (after this update, so the new windows never touch this one mid-update).
                 let mut saved = snapshot.into_windows().into_iter();
