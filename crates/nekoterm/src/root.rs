@@ -1486,6 +1486,9 @@ pub struct Root {
     /// its length does not count pushes).
     #[cfg(all(test, not(windows)))]
     toast_log: Vec<String>,
+    /// Per pane, when the last "clipboard set" and "clipboard write blocked" toasts were shown.
+    clip_set_toasts: crate::osc52::PaneGate<PaneId>,
+    clip_blocked_toasts: crate::osc52::PaneGate<PaneId>,
     pending: PendingQueue,
     /// The in-memory profile is in use: nothing is saved (a banner says so).
     temporary: bool,
@@ -2073,6 +2076,8 @@ impl Root {
             toast_log: Vec::new(),
             folder_toasts: Vec::new(),
             pending: PendingQueue::default(),
+            clip_set_toasts: crate::osc52::PaneGate::new(crate::osc52::SET_TOAST_GAP),
+            clip_blocked_toasts: crate::osc52::PaneGate::new(crate::osc52::BLOCKED_TOAST_GAP),
             temporary: false,
             profile_existed: false,
             pending_restore: (None, crate::update::restore::Taken::NoFile),
@@ -3190,6 +3195,9 @@ impl Root {
                     ViewEvent::Notification { title, body } => {
                         this.pane_notification(id, title, body, window, cx)
                     }
+                    ViewEvent::ClipboardWrite(text) => {
+                        this.pane_clipboard_write(id, text.clone(), window, cx)
+                    }
                     ViewEvent::ScrollChanged => {
                         if this.ws.is_active(id) && crate::status_bar::enabled(&this.settings) {
                             cx.notify();
@@ -3345,6 +3353,9 @@ impl Root {
                     SshEvent::Notification { title, body } => {
                         this.pane_notification(id, title, body, window, cx)
                     }
+                    SshEvent::ClipboardWrite(text) => {
+                        this.pane_clipboard_write(id, text.clone(), window, cx)
+                    }
                     SshEvent::ScrollChanged => {
                         if this.ws.is_active(id) && crate::status_bar::enabled(&this.settings) {
                             cx.notify();
@@ -3467,6 +3478,9 @@ impl Root {
                     }
                     StreamEvent::Notification { title, body } => {
                         this.pane_notification(id, title, body, window, cx)
+                    }
+                    StreamEvent::ClipboardWrite(text) => {
+                        this.pane_clipboard_write(id, text.clone(), window, cx)
                     }
                     StreamEvent::ScrollChanged => {
                         if this.ws.is_active(id) && crate::status_bar::enabled(&this.settings) {
@@ -6211,6 +6225,40 @@ impl Root {
         self.broadcast_reconcile(true, cx);
         if self.ws.pane(pane).is_some() {
             self.toast(ToastLevel::Warning, text, cx);
+        }
+    }
+
+    /// A program in `pane` set the clipboard (`OSC 52`). It is written only when that pane is the
+    /// active one of the shown tab in the window that has focus (`osc52::write_allowed`), and a
+    /// toast says so (one per pane per `SET_TOAST_GAP`, so a flood is one toast). Any other pane
+    /// is refused: a background pane or tab must not replace what the user copied. That says so
+    /// once per pane per `BLOCKED_TOAST_GAP`. No toast carries the text.
+    fn pane_clipboard_write(
+        &mut self,
+        pane: PaneId,
+        text: String,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focused_active = self.ws.tab_index_of(pane).is_some_and(|tab| {
+            let zoomed = self.ws.tabs.get(tab).and_then(|t| t.zoomed);
+            crate::tab_activity::on_screen(tab == self.ws.active, zoomed, pane)
+                && self.ws.is_active(pane)
+        });
+        let now = std::time::Instant::now();
+        if !crate::osc52::write_allowed(focused_active, window.is_window_active()) {
+            if self.clip_blocked_toasts.allow(pane, now) {
+                self.toast(
+                    ToastLevel::Info,
+                    crate::osc52::BLOCKED_TOAST.to_string(),
+                    cx,
+                );
+            }
+            return;
+        }
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        if self.clip_set_toasts.allow(pane, now) {
+            self.toast(ToastLevel::Info, crate::osc52::TOAST.to_string(), cx);
         }
     }
 
