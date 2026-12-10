@@ -2682,6 +2682,7 @@ impl Root {
         self.reload_all_files_pins(cx);
         self.revalidate_offers(cx);
         self.refresh_tints(window, cx);
+        self.retire_outdated_docks(window, cx);
         self.refresh_toolbar_refs(cx);
         self.reload_discovery_saved_marks(cx);
         self.sync_focus(window, cx);
