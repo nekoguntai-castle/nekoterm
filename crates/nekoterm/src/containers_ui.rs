@@ -81,6 +81,8 @@ pub struct ContainersDialog {
     loading: bool,
     attached: crate::ui::in_flight::InFlight,
     result: Option<DiscoveryResult>,
+    /// When `result` arrived: the footer says how old the listing is.
+    listed_at: Option<std::time::Instant>,
     scroll: ScrollHandle,
     focus: FocusHandle,
     _sub: Subscription,
@@ -142,6 +144,7 @@ impl ContainersDialog {
             loading: false,
             attached: Default::default(),
             result: None,
+            listed_at: None,
             scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             _sub: sub,
@@ -159,6 +162,7 @@ impl ContainersDialog {
         bg(cx, containers::discover_all, |this, result, cx| {
             this.loading = false;
             this.result = Some(result);
+            this.listed_at = Some(std::time::Instant::now());
             cx.notify();
         });
     }
@@ -301,6 +305,9 @@ impl Render for ContainersDialog {
                     }
                     ToolStatus::Ok => {
                         let shown = filter_docker(&res.docker, &query);
+                        if let Some(n) = containers::cut_notice(res.docker_cut) {
+                            list = list.child(message(n, p.warn));
+                        }
                         if shown.is_empty() {
                             list = list.child(
                                 div()
@@ -341,6 +348,9 @@ impl Render for ContainersDialog {
                     }
                     ToolStatus::Ok => {
                         let shown = filter_pods(&res.kube, &query);
+                        if let Some(n) = containers::cut_notice(res.kube_cut) {
+                            list = list.child(message(n, p.warn));
+                        }
                         if shown.is_empty() {
                             list = list.child(
                                 div()
@@ -383,9 +393,20 @@ impl Render for ContainersDialog {
                     .child(list),
             );
 
-        let footer = div()
-            .flex()
-            .gap(px(8.0))
+        let mut footer = div().flex().items_center().gap(px(8.0));
+        if let Some(at) = self.listed_at {
+            footer = footer.child(
+                div()
+                    .id("containers-age")
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(11.5))
+                    .text_color(hsla(p.text_dim))
+                    .child(crate::host_discovery_ui::listing_age_text(at.elapsed())),
+            );
+        }
+        let footer = footer
             .child(button(
                 "containers-refresh",
                 if self.loading {
@@ -620,6 +641,7 @@ mod ui_tests {
                             state: "running".into(),
                         })
                         .collect(),
+                    docker_cut: false,
                     kube_status: ToolStatus::Ok,
                     kube_context: Some("prod".into()),
                     kube: (0..5)
@@ -631,6 +653,7 @@ mod ui_tests {
                             containers: vec!["app".into()],
                         })
                         .collect(),
+                    kube_cut: false,
                 });
                 d
             });

@@ -2613,6 +2613,7 @@ impl Root {
         self.quick_drawer.update(cx, |q, cx| q.reload(cx));
         self.refresh_toolbar_refs(cx);
         self.reload_discovery_saved_marks(cx);
+        self.relist_open_discovery(cx);
     }
 
     pub(crate) fn on_runtime_store_ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2698,6 +2699,20 @@ impl Root {
                 .downcast::<crate::host_discovery_ui::HostDiscoveryDialog>()
             {
                 d.update(cx, |d, cx| d.reload_saved(cx));
+            }
+        }
+    }
+
+    /// List again in an open host discovery dialog whose listing used other settings than the ones
+    /// in force now (it was opened before the store was ready and listed with the defaults).
+    fn relist_open_discovery(&self, cx: &mut Context<Self>) {
+        for m in &self.modals {
+            if let Ok(d) = m
+                .view
+                .clone()
+                .downcast::<crate::host_discovery_ui::HostDiscoveryDialog>()
+            {
+                d.update(cx, |d, cx| d.relist_if_settings_changed(cx));
             }
         }
     }
@@ -2936,10 +2951,26 @@ impl Root {
                 eprintln!(
                     "nekoterm: update: the saved tabs from before a restart were ignored ({why:?})"
                 );
+                if self.settings.reopen_tabs_after_update {
+                    self.toast(
+                        ToastLevel::Info,
+                        format!(
+                            "Tabs from before the update were not reopened: {}.",
+                            why.message()
+                        ),
+                        cx,
+                    );
+                }
                 return false;
             }
             Taken::Found(s) => Ok(*s),
         };
+        if self.settings.reopen_tabs_after_update
+            && let Ok(s) = &read
+            && let Some(msg) = restore::left_out_message(s.left_out())
+        {
+            self.toast(ToastLevel::Info, msg, cx);
+        }
         let tabs = restore::decide(read, self.settings.reopen_tabs_after_update);
         if tabs.is_empty() {
             return false;
