@@ -832,4 +832,43 @@ mod tests {
         drain_to_end(&pipe).await;
         assert!(!pipe.peer_closed());
     }
+
+    #[test]
+    fn a_hostile_flood_of_tiny_or_empty_items_cannot_grow_the_queue() {
+        let mut st = State::default();
+        // One million one-byte stderr messages fit the window but must not become a million items.
+        for _ in 0..1_000_000 {
+            push(&mut st, Bytes::from_static(b"e"), true);
+        }
+        assert!(st.queue.len() <= 100, "{} queued items", st.queue.len());
+        assert_eq!(st.queued_bytes, 1_000_000);
+        // Zero-length data costs no window, so it must not be queued at all.
+        let before = st.queue.len();
+        for _ in 0..1_000_000 {
+            push(&mut st, Bytes::new(), false);
+            push(&mut st, Bytes::new(), true);
+        }
+        assert_eq!(st.queue.len(), before);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn repeated_exit_and_eof_messages_are_queued_once() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let pipe = Pipe::start_inner(FakeRead(rx), Arc::new(FakeWrite::default()));
+        for _ in 0..10_000 {
+            tx.send(ChannelMsg::ExitStatus { exit_status: 3 }).unwrap();
+            tx.send(ChannelMsg::Eof).unwrap();
+        }
+        tx.send(ChannelMsg::Close).unwrap();
+        let (mut statuses, mut eofs) = (0, 0);
+        loop {
+            match pipe.next().await {
+                Item::ExitStatus(3) => statuses += 1,
+                Item::Eof => eofs += 1,
+                Item::End => break,
+                _ => {}
+            }
+        }
+        assert_eq!((statuses, eofs), (1, 1));
+    }
 }
