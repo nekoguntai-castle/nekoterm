@@ -5,7 +5,7 @@ A new, from-scratch native terminal and remote-access client.
 
 Repository: the owner's private Forgejo; main and tags are mirrored to https://github.com/nekoguntai-castle/nekoterm.
 
-**Before starting any work, read `docs/TRACKER.md`**: what is done, what is in flight and on which branch, the build order, and how to claim an item. Update it in the same PR that changes an item's state.
+**Before starting any work, read `docs/TRACKER.md`**: what is done, what is in flight and on which branch, the build order, and how to claim an item. Also read the item files in `docs/tracker/`. A feature PR records its state in its own item file, `docs/tracker/<branch>.md` (template in `docs/tracker/README.md`), in the same PR that changes the state, and does not edit `docs/TRACKER.md` itself: rows added there by two PRs at once conflict in the merge queue.
 
 ## Layout
 

@@ -8,9 +8,12 @@ Last full update: 2026-11-27, by the Linux coordinating session.
 
 ## How to use this file
 
-- Read it before starting work. Take the next unclaimed item in **Build order**, or an item from **Follow-ups**.
-- **Claim before you start**: put your session and branch in the row, in a small PR of its own or in the first commit of your branch. An item with a branch name is taken.
-- Update the row when the state changes (in progress → in review → merged) in the same PR that changes the state.
+- Read it before starting work, together with the item files in [`docs/tracker/`](tracker/README.md). Take the next unclaimed item in **Build order**, or an item from **Follow-ups**.
+- **One file per item (since 2026-12-10)**: a feature PR does not edit this file. It adds or edits its own item file `docs/tracker/<branch>.md` (the branch name with `/` written as `-`, for example `docs/tracker/fix-tmux-close.md`); the template is in [`docs/tracker/README.md`](tracker/README.md). Two PRs that each add a row here used to conflict in the merge queue; two PRs that each add their own file never do. A new follow-up found while working goes in the same item file, under "Follow-ups".
+- **Claim before you start**: add the item file with your session and branch, in a small PR of its own or in the first commit of your branch. An item with a branch name is taken.
+- Update the item file when the state changes (in progress → in review → merged) in the same PR that changes the state.
+- Now and then, at a quiet moment, one PR of its own folds the item files of merged work into **Done** and **Follow-ups** below and deletes them. That is the only kind of PR that edits this file, apart from planning changes the owner asks for.
+- The rows already in **In flight** and **Follow-ups** below stay where they are. To change an existing row's state, move it to an item file in your PR (delete the row here, one line) rather than editing it in place.
 - States: `not started`, `in progress` (being built), `verifying` (built; the coordinator is rerunning checks), `in review` (independent review or fix round), `merged`.
 - A feature is `merged` only after the gates in `CLAUDE.md`: checks rerun by someone other than the author, an independent review including implicit-state bugs, fixes with regression tests, green CI.
 - Sessions: **Linux** = the coordinating session on the Linux x86_64 machine (builds features); **Windows** = the session on the Windows 11 ARM64 machine (on-device verification and Windows-only code; its detailed state is in `docs/windows-arm64.md`).
@@ -46,6 +49,8 @@ Rules the code enforces, each written at the top of the file named:
 - Binding: a saved secret is used only for the destination it was saved for (`crates/nekoterm-store/src/binding.rs`).
 
 ## In flight
+
+New items: one file each in [`docs/tracker/`](tracker/README.md). The rows below were written before 2026-12-10.
 
 | Item | Session | Branch | State | Notes |
 |---|---|---|---|---|
