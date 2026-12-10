@@ -28,16 +28,38 @@ function Assert-TagMatches([string]$Tag, [string]$LocalCommit, [string]$RemoteCo
     if ($RemoteCommit -cne $LocalCommit) { throw "tag $Tag points at $RemoteCommit on $Where but at $LocalCommit locally" }
 }
 
+# An architecture list as given on the command line: `pwsh -File x.ps1 -MacOsArches arm64,x64` passes ONE string
+# "arm64,x64", so commas are split here. Only arm64 and x64 are known; a repeat is refused.
+function Split-ArchList([string[]]$List, [string]$What) {
+    $out = @(foreach ($s in @($List)) { foreach ($p in ($s -split ',')) { $p.Trim() } }) | Where-Object { $_ }
+    $out = @($out)
+    foreach ($a in $out) { if ($a -cnotin @('arm64', 'x64')) { throw "${What}: unknown architecture '$a' (arm64 or x64)" } }
+    if (@($out | Select-Object -Unique).Count -ne $out.Count) { throw "${What}: an architecture is given twice" }
+    , $out
+}
+
 # The release notes text. Edit this template to change what every release says.
-function Get-ReleaseNotesText([string]$Version, [string]$PubKeyLine) {
+# Without -MacOsArches and -LinuxArches it is the Windows-only text.
+function Get-ReleaseNotesText([string]$Version, [string]$PubKeyLine, [string[]]$Arches = @('arm64', 'x64'), [string[]]$MacOsArches = @(), [string[]]$LinuxArches = @()) {
     $nl = "`n"
-    $names = (@(Get-ReleaseAssetNames $Version @('arm64', 'x64')) | ForEach-Object { "- ``$_``" }) -join $nl
+    $names = (@(Get-ReleaseAssetNames $Version $Arches $MacOsArches $LinuxArches) | ForEach-Object { "- ``$_``" }) -join $nl
     $fence = '```'
-    $lines = @("NekoTerm $Version for Windows.", '')
+    $unix = ($MacOsArches.Count + $LinuxArches.Count) -gt 0
+    $oses = @('Windows') + @(if ($MacOsArches.Count) { 'macOS' }) + @(if ($LinuxArches.Count) { 'Linux' })
+    $forOs = if ($oses.Count -eq 1) { $oses[0] } elseif ($oses.Count -eq 2) { $oses -join ' and ' } else { ($oses[0..($oses.Count - 2)] -join ', ') + ' and ' + $oses[-1] }
+    $lines = @("NekoTerm $Version for $forOs.", '')
     if (-not (Test-FinalVersion $Version)) { $lines += @('This is a release candidate: a test build, not for general use.', '') }
+    if ($unix) {
+        $label = @{ arm64 = 'ARM64'; x64 = 'x64' }
+        $macLabel = @{ arm64 = 'Apple silicon'; x64 = 'Intel' }
+        $files = @('Files: a zip, a setup installer and a single-file portable exe for Windows (' + (($Arches | ForEach-Object { $label[$_] }) -join ', ') + ')')
+        if ($MacOsArches.Count) { $files += 'a `.dmg` for macOS (' + (($MacOsArches | ForEach-Object { $macLabel[$_] }) -join ', ') + ')' }
+        if ($LinuxArches.Count) { $files += 'a `.tar.gz` for Linux (' + (($LinuxArches | ForEach-Object { $label[$_] }) -join ', ') + ')' }
+        $lines += @((($files -join '; ') + '. Every file has a matching `.minisig` signature.'), '')
+    } else {
+        $lines += @('Files: a zip, a setup installer and a single-file portable exe, each for Windows ARM64 and for Windows x64. Every file has a matching `.minisig` signature.', '')
+    }
     $lines += @(
-        'Files: a zip, a setup installer and a single-file portable exe, each for Windows ARM64 and for Windows x64. Every file has a matching `.minisig` signature.',
-        '',
         $names,
         '',
         'Check a download with minisign (https://jedisct1.github.io/minisign/); the public key id is EA8BA53E8E3CAB99:',
@@ -46,8 +68,10 @@ function Get-ReleaseNotesText([string]$Version, [string]$PubKeyLine) {
         "minisign -Vm <file> -P $PubKeyLine",
         $fence,
         '',
-        "The printed trusted comment must read ``file:<file name> version:$Version``. The signature covers the file; there are no separate checksum files. The programs are not Authenticode-signed, so SmartScreen may warn. NekoTerm's in-app update check verifies these signatures itself."
+        "The printed trusted comment must read ``file:<file name> version:$Version``. The signature covers the file; there are no separate checksum files. The $(if ($unix) { 'Windows programs' } else { 'programs' }) are not Authenticode-signed, so SmartScreen may warn. NekoTerm's in-app update check verifies these signatures itself."
     )
+    if ($MacOsArches.Count) { $lines += @('', 'The macOS app is not notarized by Apple. The first time, macOS refuses to open it: allow it under System Settings > Privacy & Security > Open Anyway.') }
+    if ($unix) { $lines += @('', 'The macOS and Linux builds are made on GitHub Actions and have not been tested on real hardware yet.') }
     ($lines -join $nl) + $nl
 }
 

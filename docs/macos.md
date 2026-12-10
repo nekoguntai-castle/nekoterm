@@ -5,10 +5,12 @@ Back to [building.md](building.md).
 ## Release assets
 
 When a `v<X.Y.Z>` or `v<X.Y.Z-rc.N>` tag is pushed on GitHub, `.github/workflows/release.yml`
-builds Windows (`arm64`, `x64`), macOS (`arm64`, `x64`), and Linux (`x64`, `arm64`) together, verifies every build job's
-SHA-256 manifest, signs every asset with the project's minisign release key (key id
-`EA8BA53E8E3CAB99`, trusted comment `file:<name> version:<version>`), and publishes all assets
-under the same GitHub release.
+builds macOS (`arm64`, `x64`) and Linux (`x64`, `arm64`) and keeps them as run artifacts with SHA-256 manifests; it
+signs and publishes nothing. On the release machine, `scripts/windows/add-unix-release-assets.ps1` downloads them,
+checks them against the manifests, and signs them with the project's minisign release key (key id
+`EA8BA53E8E3CAB99`, trusted comment `file:<name> version:<version>`) next to the Windows files, and
+`publish-github-release.ps1 -MacOsArches arm64,x64 -LinuxArches x64,arm64` publishes all assets under the same GitHub
+release. See "Release workflow (GitHub)" in `docs/windows-arm64.md`.
 
 macOS release assets:
 

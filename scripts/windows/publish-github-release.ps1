@@ -20,7 +20,9 @@
 .PARAMETER Version   X.Y.Z-rc.N or X.Y.Z.
 .PARAMETER Notes     Release notes text. Default: the template in publish-lib.ps1 (Get-ReleaseNotesText).
 .PARAMETER Repo      owner/name on GitHub.
-.PARAMETER Arches    Architectures in -Dir.
+.PARAMETER Arches    Windows architectures in -Dir.
+.PARAMETER MacOsArches, LinuxArches  macOS and Linux files in -Dir, added and signed by add-unix-release-assets.ps1 (for example
+                      -MacOsArches arm64,x64 -LinuxArches x64,arm64). Default: none, a Windows-only release.
 .PARAMETER ExpectedCommit  Commit the tag must point at; default: git rev-parse v<version>^{commit} in this repository.
 .PARAMETER PubKeyFile  Public key to verify with (default packaging/minisign.pub; tests only).
 .PARAMETER KeyId     Expected key id (tests only).
@@ -39,6 +41,8 @@ param(
     [string]$Notes = '',
     [string]$Repo = 'nekoguntai-castle/nekoterm',
     [string[]]$Arches = @('arm64', 'x64'),
+    [string[]]$MacOsArches = @(),
+    [string[]]$LinuxArches = @(),
     [string]$Minisign = '',
     [string]$ExpectedCommit = '',
     [string]$PubKeyFile = '',
@@ -54,6 +58,8 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
 . (Join-Path $PSScriptRoot 'publish-lib.ps1')
+$MacOsArches = Split-ArchList $MacOsArches '-MacOsArches'
+$LinuxArches = Split-ArchList $LinuxArches '-LinuxArches'
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $Tag = "v$Version"
 
@@ -65,7 +71,7 @@ $Minisign = Resolve-Minisign $Minisign
 $pubFile = if ($PubKeyFile) { (Resolve-Path -LiteralPath $PubKeyFile).Path } else { Join-Path $RepoRoot 'packaging\minisign.pub' }
 
 Write-Host '== Local checks =='
-& (Join-Path $RepoRoot 'scripts\ci\verify-release-assets.ps1') -Dir $Dir -Version $Version -Minisign $Minisign -Arches $Arches -KeyId $KeyId -PubKeyFile $pubFile
+& (Join-Path $RepoRoot 'scripts\ci\verify-release-assets.ps1') -Dir $Dir -Version $Version -Minisign $Minisign -Arches $Arches -MacOsArches $MacOsArches -LinuxArches $LinuxArches -KeyId $KeyId -PubKeyFile $pubFile
 if (-not $ExpectedCommit) {
     $ExpectedCommit = (& git -C $RepoRoot rev-parse --verify --quiet "$Tag^{commit}" 2>$null | Select-Object -First 1)
     if ($LASTEXITCODE -ne 0 -or -not $ExpectedCommit) { throw "tag $Tag does not exist in this repository (git rev-parse $Tag^{commit})" }
@@ -85,13 +91,13 @@ if ($Forgejo) {
     $fjTokenText = $null
     Write-Host "Forgejo is ready: tag $Tag is there at the same commit"
 }
-$forgejoArgs = @{ UploadDir = $Dir; Version = $Version; Minisign = $Minisign; Arches = $Arches; ExpectedCommit = $ExpectedCommit; PubKeyFile = $pubFile; KeyId = $KeyId; AllowFinal = [bool]$AllowFinal; Remote = $Remote; GitHubRepo = $Repo }
+$forgejoArgs = @{ UploadDir = $Dir; Version = $Version; Minisign = $Minisign; Arches = $Arches; MacOsArches = $MacOsArches; LinuxArches = $LinuxArches; ExpectedCommit = $ExpectedCommit; PubKeyFile = $pubFile; KeyId = $KeyId; AllowFinal = [bool]$AllowFinal; Remote = $Remote; GitHubRepo = $Repo }
 if ($Notes) { $forgejoArgs.Notes = $Notes }
 if ($RemoteUrl) { $forgejoArgs.RemoteUrl = $RemoteUrl }
 if ($ForgejoHost) { $forgejoArgs.ForgejoHost = $ForgejoHost }
 if ($HttpInvoker) { $forgejoArgs.HttpInvoker = $HttpInvoker }
 $pubLine = Get-Content -LiteralPath $pubFile | Where-Object { $_.Trim() -match '^RW[A-Za-z0-9+/]{54}$' } | Select-Object -First 1
-if (-not $Notes) { $Notes = Get-ReleaseNotesText $Version $pubLine.Trim() }
+if (-not $Notes) { $Notes = Get-ReleaseNotesText $Version $pubLine.Trim() $Arches $MacOsArches $LinuxArches }
 $files = @(Get-ChildItem -LiteralPath $Dir -File | Sort-Object Name)
 
 if ($DryRun) {
@@ -157,7 +163,7 @@ try {
             if (-not (Test-Path -LiteralPath $local)) { throw "GitHub has an unexpected asset $($a.name)" }
             if ((Get-FileHash -LiteralPath $local -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath (Join-Path $back $a.name) -Algorithm SHA256).Hash) { throw "$($a.name) differs after the round trip" }
         }
-        & (Join-Path $RepoRoot 'scripts\ci\verify-release-assets.ps1') -Dir $back -Version $Version -Minisign $Minisign -Arches $Arches -KeyId $KeyId -PubKeyFile $pubFile
+        & (Join-Path $RepoRoot 'scripts\ci\verify-release-assets.ps1') -Dir $back -Version $Version -Minisign $Minisign -Arches $Arches -MacOsArches $MacOsArches -LinuxArches $LinuxArches -KeyId $KeyId -PubKeyFile $pubFile
     } finally { Remove-Item -LiteralPath $back -Recurse -Force -ErrorAction SilentlyContinue }
 
     Write-Host "`n== Publish =="
