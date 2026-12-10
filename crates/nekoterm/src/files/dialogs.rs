@@ -6,7 +6,7 @@ use super::board::describe_sizes;
 use super::model::format_mtime;
 use crate::confirm::in_grace;
 use crate::ui::flex::LayoutExt;
-use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
+use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::widgets::{Btn, checkbox};
 use gpui::{
@@ -193,9 +193,7 @@ impl Render for ConflictDialog {
                     )),
             );
         }
-        let footer = div()
-            .flex()
-            .gap(px(8.0))
+        let footer = dialog_footer()
             .child(
                 Btn::primary("conflict-skip", "Skip", &p)
                     .on(cx.listener(|this, _e, _w, cx| this.choose(ConflictAction::Skip, cx)))
@@ -219,18 +217,14 @@ impl Render for ConflictDialog {
                     .on(cx.listener(|this, _e, _w, cx| this.choose(ConflictAction::Cancel, cx))),
             )
             .into_any_element();
-        div()
-            .id("conflict-dialog")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::on_key))
-            .child(modal_frame(
-                &p,
-                window,
-                "File already exists".to_string(),
-                520.0,
-                body.into_any_element(),
-                Some(footer),
-            ))
+        dialog_root("conflict-dialog", &self.focus, cx.listener(Self::on_key)).child(modal_frame(
+            &p,
+            window,
+            "File already exists".to_string(),
+            520.0,
+            body.into_any_element(),
+            Some(footer),
+        ))
     }
 }
 

@@ -8,7 +8,7 @@
 use crate::app::{AppRequest, DialogKind, EditTarget, SettingsSection, bg};
 use crate::ui::display::display_text;
 use crate::ui::flex::LayoutExt;
-use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
+use crate::ui::modal::{ModalKey, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
@@ -946,18 +946,19 @@ impl Render for HostDiscoveryDialog {
                 .on(cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::CloseDialog))),
             );
 
-        div()
-            .id("host-discovery-dialog")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::on_key))
-            .child(modal_frame(
-                &p,
-                window,
-                crate::i18n::t(locale, crate::i18n::Msg::HostDiscoveryTitle),
-                660.0,
-                body.into_any_element(),
-                Some(footer.into_any_element()),
-            ))
+        dialog_root(
+            "host-discovery-dialog",
+            &self.focus,
+            cx.listener(Self::on_key),
+        )
+        .child(modal_frame(
+            &p,
+            window,
+            crate::i18n::t(locale, crate::i18n::Msg::HostDiscoveryTitle),
+            660.0,
+            body.into_any_element(),
+            Some(footer.into_any_element()),
+        ))
     }
 }
 

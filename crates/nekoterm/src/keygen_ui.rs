@@ -3,7 +3,7 @@
 use crate::app::{AppRequest, ConfirmSpec, DialogKind, bg};
 use crate::ui::display::display_text;
 use crate::ui::flex::LayoutExt;
-use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
+use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
@@ -11,8 +11,8 @@ use crate::ui::toast::ToastLevel;
 use crate::ui::widgets::{Btn, checkbox, form_row, message, segment, segmented};
 use gpui::{
     App, AppContext, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, Styled,
-    Subscription, Window, div, px,
+    IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, Styled, Subscription, Window,
+    div, px,
 };
 use nekoterm_core::ssh::SshConnection;
 use nekoterm_core::ssh::keygen::{self, CopyKeyOutcome, GeneratedKey, KeyAlgorithm, KeygenSpec};
@@ -510,9 +510,7 @@ impl Render for KeygenDialog {
             .w_full()
             .child(inner);
 
-        let footer = div()
-            .flex()
-            .gap(px(8.0))
+        let footer = dialog_footer()
             .child(
                 Btn::primary(
                     "kg-generate",
@@ -535,18 +533,14 @@ impl Render for KeygenDialog {
                 .on(cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::CloseDialog))),
             );
 
-        div()
-            .id("keygen-dialog")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::on_key))
-            .child(modal_frame(
-                &p,
-                window,
-                crate::i18n::t(locale, crate::i18n::Msg::KeygenTitle),
-                560.0,
-                body.into_any_element(),
-                Some(footer.into_any_element()),
-            ))
+        dialog_root("keygen-dialog", &self.focus, cx.listener(Self::on_key)).child(modal_frame(
+            &p,
+            window,
+            crate::i18n::t(locale, crate::i18n::Msg::KeygenTitle),
+            560.0,
+            body.into_any_element(),
+            Some(footer.into_any_element()),
+        ))
     }
 }
 

@@ -4,13 +4,13 @@
 //! file did not change on the server while being edited (both before and mid-upload).
 
 use crate::confirm::in_grace;
-use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
+use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::widgets::Btn;
 use futures::future::BoxFuture;
 use gpui::{
     Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, Styled, Window, div, px,
+    ParentElement, Render, Styled, Window, div,
 };
 use nekoterm_core::ssh::sftp::{
     Attrs, Conflict, ConflictAction, ConflictDecision, ConflictPolicy, ConflictResolver,
@@ -1732,9 +1732,7 @@ impl Render for EditConflictDialog {
         }
         let p = palette::current(cx);
         let body = div().text_color(hsla(p.text)).child(self.message.clone());
-        let footer = div()
-            .flex()
-            .gap(px(8.0))
+        let footer = dialog_footer()
             .child(
                 Btn::secondary("edit-conflict-cancel", "Cancel", &p)
                     .on(cx.listener(|this, _e, _w, cx| this.choose(EditConflictChoice::Cancel, cx)))
@@ -1748,18 +1746,19 @@ impl Render for EditConflictDialog {
                     .track_focus(&self.confirm_focus),
             )
             .into_any_element();
-        div()
-            .id("edit-conflict-dialog")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::on_key))
-            .child(modal_frame(
-                &p,
-                window,
-                "Remote file changed".to_string(),
-                460.0,
-                body.into_any_element(),
-                Some(footer),
-            ))
+        dialog_root(
+            "edit-conflict-dialog",
+            &self.focus,
+            cx.listener(Self::on_key),
+        )
+        .child(modal_frame(
+            &p,
+            window,
+            "Remote file changed".to_string(),
+            460.0,
+            body.into_any_element(),
+            Some(footer),
+        ))
     }
 }
 

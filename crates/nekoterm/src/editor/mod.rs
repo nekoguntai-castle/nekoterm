@@ -15,7 +15,7 @@ use crate::connect::{
 };
 use crate::edit_merge::{Pick, merge_bookmark, secrets_bound_elsewhere};
 use crate::ui::flex::LayoutExt;
-use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
+use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::select::{Select, SelectEvent, SelectOption};
@@ -3679,9 +3679,7 @@ impl Render for BookmarkEditor {
             .child(status)
             .into_any_element();
         let ready = self.is_ready();
-        let footer = div()
-            .flex()
-            .gap(px(8.0))
+        let footer = dialog_footer()
             .when_ssh(!other && self.m.kind == Kind::Ssh, |d| {
                 d.child(
                     Btn::secondary(
@@ -3718,11 +3716,14 @@ impl Render for BookmarkEditor {
                 )
             })
             .into_any_element();
-        div()
-            .id("bookmark-editor")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::on_key))
-            .child(modal_frame(&p, window, title, 680.0, body, Some(footer)))
+        dialog_root("bookmark-editor", &self.focus, cx.listener(Self::on_key)).child(modal_frame(
+            &p,
+            window,
+            title,
+            680.0,
+            body,
+            Some(footer),
+        ))
     }
 }
 

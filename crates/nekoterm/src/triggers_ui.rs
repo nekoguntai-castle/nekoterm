@@ -6,7 +6,7 @@
 use crate::app::{AppRequest, with_store};
 use crate::ui::display::display_text;
 use crate::ui::flex::LayoutExt;
-use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
+use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
@@ -638,7 +638,7 @@ impl Render for TriggersDialog {
             .w_full()
             .child(content);
 
-        let footer = div().flex().gap(px(8.0)).child(
+        let footer = dialog_footer().child(
             Btn::primary(
                 "triggers-close",
                 crate::i18n::t(locale, crate::i18n::Msg::BtnClose),
@@ -647,18 +647,14 @@ impl Render for TriggersDialog {
             .on(cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::CloseDialog))),
         );
 
-        div()
-            .id("triggers-dialog")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::on_key))
-            .child(modal_frame(
-                &p,
-                window,
-                crate::i18n::t(locale, crate::i18n::Msg::TriggersTitle),
-                640.0,
-                body.into_any_element(),
-                Some(footer.into_any_element()),
-            ))
+        dialog_root("triggers-dialog", &self.focus, cx.listener(Self::on_key)).child(modal_frame(
+            &p,
+            window,
+            crate::i18n::t(locale, crate::i18n::Msg::TriggersTitle),
+            640.0,
+            body.into_any_element(),
+            Some(footer.into_any_element()),
+        ))
     }
 }
 

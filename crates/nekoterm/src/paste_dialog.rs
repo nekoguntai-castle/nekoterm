@@ -14,7 +14,7 @@ use crate::confirm::{confirm_click_in_grace, in_grace, key_in_grace};
 use crate::paste_confirm::{PASSWORD_HINT, Preview, preview};
 use crate::ui::flex::LayoutExt;
 use crate::ui::list::virtual_list;
-use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
+use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, modal_frame};
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::widgets::{Btn, checkbox};
 use gpui::{
@@ -335,9 +335,7 @@ impl Render for PasteDialog {
                 .track_focus(&self.dont_ask_focus),
             );
         }
-        let footer = div()
-            .flex()
-            .gap(px(8.0))
+        let footer = dialog_footer()
             .child(
                 Btn::secondary("paste-cancel", "Cancel", &p)
                     .on(cx.listener(|this, e: &gpui::ClickEvent, _w, cx| {

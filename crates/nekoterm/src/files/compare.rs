@@ -5,7 +5,7 @@ use super::board::plain_error;
 use super::model::{format_size, safe_text};
 use crate::ui::flex::LayoutExt;
 use crate::ui::list::{SCROLLBAR_GUTTER, virtual_list};
-use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
+use crate::ui::modal::{ModalKey, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::widgets::{Btn, ButtonKind, button, checkbox, segment, segmented};
 use futures::StreamExt;
@@ -1104,18 +1104,14 @@ impl Render for CompareDialog {
             )
             .into_any_element();
 
-        div()
-            .id("compare-dialog")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::on_key))
-            .child(modal_frame(
-                &p,
-                window,
-                "Compare & Sync".to_string(),
-                760.0,
-                body.into_any_element(),
-                Some(footer),
-            ))
+        dialog_root("compare-dialog", &self.focus, cx.listener(Self::on_key)).child(modal_frame(
+            &p,
+            window,
+            "Compare & Sync".to_string(),
+            760.0,
+            body.into_any_element(),
+            Some(footer),
+        ))
     }
 }
 

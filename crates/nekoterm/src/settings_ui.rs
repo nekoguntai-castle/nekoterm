@@ -24,7 +24,7 @@ use crate::app::{
 use crate::binding_trust::{self, Trust};
 use crate::ui::combo::{Combo, ComboEvent};
 use crate::ui::display::display_text;
-use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
+use crate::ui::modal::{ModalKey, dialog_key, dialog_root, modal_frame};
 use crate::ui::number::{NumberEvent, NumberField};
 use crate::ui::palette::{self, Palette, contrast, hsla};
 use crate::ui::scroll::scroll_container;
@@ -6385,23 +6385,19 @@ impl Render for SettingsDialog {
         }
         let footer = footer.child(close).into_any_element();
         let grips = self.resize_grips((dialog_w, dialog_h), &p, cx);
-        div()
-            .id("settings-dialog")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::on_key))
-            .child(
-                modal_frame(
-                    &p,
-                    window,
-                    crate::i18n::t(locale, crate::i18n::Msg::SettingsTitle),
-                    dialog_w,
-                    body,
-                    Some(footer),
-                )
-                .debug_selector(|| "settings-frame".to_string())
-                .relative()
-                .children(grips),
+        dialog_root("settings-dialog", &self.focus, cx.listener(Self::on_key)).child(
+            modal_frame(
+                &p,
+                window,
+                crate::i18n::t(locale, crate::i18n::Msg::SettingsTitle),
+                dialog_w,
+                body,
+                Some(footer),
             )
+            .debug_selector(|| "settings-frame".to_string())
+            .relative()
+            .children(grips),
+        )
     }
 }
 

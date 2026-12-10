@@ -7,7 +7,7 @@
 
 use crate::app::{AppRequest, DialogKind, Services, describe_store_error, services};
 use crate::ui::list::virtual_list;
-use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
+use crate::ui::modal::{ModalKey, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
@@ -16,9 +16,9 @@ use crate::ui::widgets::{
     ButtonKind, button, checkbox, message, segment, segmented, segmented_fit,
 };
 use gpui::{
-    AnyElement, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PathPromptOptions, Render,
-    ScrollHandle, Styled, Subscription, UniformListScrollHandle, Window, div, px,
+    AnyElement, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
+    KeyDownEvent, ParentElement, PathPromptOptions, Render, ScrollHandle, Styled, Subscription,
+    UniformListScrollHandle, Window, div, px,
 };
 use nekoterm_store::Error as StoreError;
 use nekoterm_store::exchange::{Action, ExportOptions, ImportOptions, ImportReport, MergeStrategy};
@@ -2087,18 +2087,19 @@ impl Render for ImportExportDialog {
                 cx.listener(|this, _e, _w, cx| this.request_close(cx)),
             ))
             .into_any_element();
-        div()
-            .id("import-export-dialog")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::on_key))
-            .child(modal_frame(
-                &p,
-                window,
-                "Import / export",
-                740.0,
-                body,
-                Some(footer),
-            ))
+        dialog_root(
+            "import-export-dialog",
+            &self.focus,
+            cx.listener(Self::on_key),
+        )
+        .child(modal_frame(
+            &p,
+            window,
+            "Import / export",
+            740.0,
+            body,
+            Some(footer),
+        ))
     }
 }
 

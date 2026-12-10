@@ -6,7 +6,7 @@
 use crate::app::{AppRequest, X11TrustSpec};
 use crate::confirm::{confirm_click_in_grace, key_in_grace};
 use crate::ui::flex::LayoutExt;
-use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
+use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::widgets::Btn;
 use crate::x11::{Answer, allow_writes};
@@ -142,9 +142,7 @@ impl Render for X11TrustDialog {
                     .text_color(hsla(p.text_dim))
                     .child(format!("Host key: {key}")),
             );
-        let footer = div()
-            .flex()
-            .gap(px(8.0))
+        let footer = dialog_footer()
             .child(
                 Btn::secondary("x11-cancel", "Cancel the connection", &p)
                     .on(cx.listener(|this, e: &gpui::ClickEvent, window, cx| {
