@@ -10,13 +10,15 @@
 
 Fixes from the 2026-12-10 bug scrub, each with its failing test committed first:
 
-- B-1: save-back of an edited remote file compares the content hash whenever the server mtime lies
-  within 2 s of the moment the baseline was taken (`RemoteBaseline::needs_content_check`), not only
-  when the save comes within 2 s of the download. A download whose size or mtime moved while it was
-  being read is refused (`RemoteBaseline::from_download`) instead of opened with a possibly mixed copy.
+- B-1: save-back of an edited remote file always compares the content hash first (the file is capped
+  at 10 MiB, `RemoteBaseline::needs_content_check`); it used to do so only for a save within 2 s of
+  the download. Size and mtime stay as a first check that can only add a conflict. A download whose
+  size or mtime moved while it was being read is refused (`RemoteBaseline::from_download`) instead
+  of opened with a possibly mixed copy.
 - B-2: Compare & Sync deletes carry what the scan saw (`PlannedAction::scanned`); right before a
-  local or remote delete the item is looked at again and left alone when its size or mtime changed
-  (`changed_since_scan`, `local_remove_rel_checked`, `remote_delete_scans`). The sync ends with a
+  local or remote delete the item is looked at again and left alone when its kind (folder, file,
+  link), size or mtime changed, and a folder that keeps such a child is left alone quietly
+  (`changed_since_scan`, `local_remove_rel_checked`, `remote_delete_scans`, `KeptTracker`). The sync ends with a
   warning toast naming how many items were left alone.
 - B-3: Unix `create_private` removes its temporary file when the write or the flush fails.
 - B-5: a transfer that replaces an existing file fsyncs the new data before the publishing rename,
