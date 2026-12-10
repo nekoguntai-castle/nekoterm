@@ -451,14 +451,17 @@ fn the_picker_the_palette_numbers_and_the_widgets_count_use_the_main_row(cx: &mu
         for w in r.tmux_window_tabs() {
             assert_eq!(num_of(w.0), None);
         }
-        // The widgets panel counts the row, and not the windows' panes as local shells.
-        let fleet = r.fleet_summary_for_test(cx);
-        assert_eq!(fleet.tabs, 3);
-        let mirrored = r.tmux_window_tabs().len();
-        assert!(mirrored > 0);
-        assert!(
-            fleet.local_panes + fleet.ssh_panes <= r.ws.panes().count() - mirrored_panes(r),
-            "{fleet:?}"
+        // The widgets panel counts the row, and a window added to the session changes neither
+        // the tab count nor the pane counts (its mirrored panes are not local shells).
+        let before = r.fleet_summary_for_test(cx);
+        assert_eq!(before.tabs, 3);
+        assert!(mirrored_panes(r) > 0);
+        add_tmux_window(r, &g, 3, window, cx);
+        let after = r.fleet_summary_for_test(cx);
+        assert_eq!(after.tabs, 3);
+        assert_eq!(
+            (after.local_panes, after.ssh_panes),
+            (before.local_panes, before.ssh_panes)
         );
     });
 }
@@ -475,13 +478,17 @@ fn the_window_is_named_after_the_main_row_entry_not_the_tmux_window(cx: &mut Tes
     root.update_in(cx, |r, window, cx| {
         let g = add_gateway_tab(r, "g", window, cx);
         attach(r, &g, window, cx);
-        let w = add_tmux_window(r, &g, 2, window, cx);
-        let _ = w;
+        add_tmux_window(r, &g, 2, window, cx);
         let idx = r.ws.tab_index_by_id(tab_of(r, 2)).expect("window tab");
         r.select(idx, window, cx);
         let (specs, active, _) = r.picker_list(cx);
         assert_eq!(specs[active].id, g.tab_id);
         assert_eq!(specs[active].title, "tmux@g");
+        let titles: Vec<String> = specs.iter().map(|s| s.title.clone()).collect();
+        assert_eq!(
+            crate::root::tab_menu::window_meta_title(&titles, active),
+            "tmux@g"
+        );
     });
 }
 

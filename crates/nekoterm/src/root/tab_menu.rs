@@ -232,6 +232,9 @@ pub(super) fn close_tabs_message(tabs: usize, live: usize, tmux: usize) -> Strin
 /// How many session titles a close or quit question lists before it says "and N more".
 pub(crate) const DETAIL_LINES_MAX: usize = 8;
 
+/// The longest a title is drawn in a detail line (the text is a program's or a server's).
+const TITLE_MAX: usize = 120;
+
 /// The detail lines of a close or quit question: the titles of the live sessions it ends (the
 /// first `DETAIL_LINES_MAX`), then one line saying how many more there are.
 pub(crate) fn running_detail_lines(titles: &[String]) -> Vec<crate::binding_trust::DetailLine> {
@@ -243,7 +246,7 @@ pub(crate) fn running_detail_lines(titles: &[String]) -> Vec<crate::binding_trus
     let mut out: Vec<_> = titles
         .iter()
         .take(DETAIL_LINES_MAX)
-        .map(|t| line(t.clone()))
+        .map(|t| line(crate::ui::display::display_text(t, TITLE_MAX)))
         .collect();
     if titles.len() > DETAIL_LINES_MAX {
         out.push(line(format!(
@@ -298,6 +301,16 @@ pub(super) fn tab_close_message(
             "\"{title}\" has {panes} panes; {live} sessions are still running. Closing the tab ends them."
         )
     }
+}
+
+/// What the window is called in the Move-to-window menu: the title of the main-row entry that
+/// holds the active tab (`main`, the titles the tab bar shows, and `active_main` its place), so a
+/// tmux session is named by its title and not by the name of its active window; "NekoTerm" with
+/// no tab at all.
+pub(super) fn window_meta_title(main: &[String], active_main: usize) -> String {
+    main.get(active_main)
+        .cloned()
+        .unwrap_or_else(|| "NekoTerm".into())
 }
 
 pub(super) fn other_tab_ids(tab_ids: &[u64], keep_tab_id: u64) -> Vec<u64> {
@@ -1808,6 +1821,17 @@ pub(super) fn can_batch_close(current_tab_ids: &[u64], keep_tab_id: u64, targets
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit 3 U9: a tmux session's window is named after the session's entry, as the tab bar
+    /// shows it, not after its active tmux window.
+    #[test]
+    fn the_window_meta_title_is_the_main_row_entry_title() {
+        let main = vec!["web".to_string(), "tmux@g".to_string()];
+        // The active tab is the tmux window "1 editor"; the entry shown is the session's.
+        assert_eq!(window_meta_title(&main, 1), "tmux@g");
+        assert_eq!(window_meta_title(&main, 0), "web");
+        assert_eq!(window_meta_title(&[], 0), "NekoTerm");
+    }
 
     /// Audit 3 N1: the detail lines of a question are the titles it counts, capped, with the rest
     /// said in one line.

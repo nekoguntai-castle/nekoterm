@@ -6615,9 +6615,8 @@ impl Root {
         // that holds the active tab (a tmux session's title, not its window's name), as the tab
         // bar shows it, and the count of the entries the main row shows (a session is one).
         let (main_specs, main_active, _) = self.picker_list(cx);
-        let tab_title = main_specs
-            .get(main_active)
-            .map_or_else(|| "NekoTerm".into(), |s| s.title.clone());
+        let titles: Vec<String> = main_specs.iter().map(|s| s.title.clone()).collect();
+        let tab_title = tab_menu::window_meta_title(&titles, main_active);
         let entries = main_specs.len();
         crate::window_hub::update_window_meta(window, tab_title, entries, cx);
         self.sync_focus(window, cx);
