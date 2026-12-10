@@ -46,23 +46,42 @@ pub fn session_color(index: usize, dark_theme: bool) -> Color {
     hsl(hue, sat, if dark_theme { 0.60 } else { 0.40 })
 }
 
-/// What a session is told apart by: the gateway's host and the session name; the gateway tab's id
-/// while the name is not known yet.
-pub fn session_identity(host: &str, name: Option<&str>, gateway_tab: u64) -> String {
+/// What the connection a gateway runs over is told apart by, besides its label: the bookmark it
+/// was opened from, else the address it was opened with (`PaneState::history_target`), else
+/// nothing (a local shell). Two bookmarks with one title, or two quick connects to different
+/// addresses that end up with one label, are two connections.
+pub fn connection_identity(bookmark_id: Option<&str>, target: Option<&str>) -> String {
+    match (bookmark_id, target) {
+        (Some(id), _) => format!("bookmark:{id}"),
+        (None, Some(t)) => format!("target:{t}"),
+        (None, None) => String::new(),
+    }
+}
+
+/// What a session is told apart by: the gateway's host label, the connection it runs over
+/// (`connection_identity`) and the session name; the gateway tab's id while the name is not known
+/// yet.
+pub fn session_identity(
+    host: &str,
+    connection: &str,
+    name: Option<&str>,
+    gateway_tab: u64,
+) -> String {
     match name {
-        Some(n) if !n.is_empty() => format!("{host}\u{1f}{n}"),
-        _ => format!("{host}\u{1f}#{gateway_tab}"),
+        Some(n) if !n.is_empty() => format!("{host}\u{1f}{connection}\u{1f}{n}"),
+        _ => format!("{host}\u{1f}{connection}\u{1f}#{gateway_tab}"),
     }
 }
 
 /// The palette entry of a gateway's session, and whether it is final. `current` is what the
-/// gateway had before (`None` the first time). The colour is the session's own: host plus session
+/// gateway had before (`None` the first time). The colour is the session's own: host label, connection and session
 /// name, so the same session attached again from another tab looks the same. It is derived the
 /// first time the name is known and then stays (a rename keeps it); until then the gateway tab
 /// stands in and the entry is not final. A gateway that switches to another session passes
 /// `None` for `current` and settles again.
 pub fn settle_color(
     host: &str,
+    connection: &str,
     name: Option<&str>,
     gateway_tab: u64,
     current: Option<(usize, bool)>,
@@ -72,14 +91,14 @@ pub fn settle_color(
     }
     if name.is_some_and(|n| !n.is_empty()) {
         return (
-            session_palette_index(&session_identity(host, name, gateway_tab)),
+            session_palette_index(&session_identity(host, connection, name, gateway_tab)),
             true,
         );
     }
     match current {
         Some(unsettled) => unsettled,
         None => (
-            session_palette_index(&session_identity(host, None, gateway_tab)),
+            session_palette_index(&session_identity(host, connection, None, gateway_tab)),
             false,
         ),
     }
@@ -345,6 +364,49 @@ pub fn move_target(rows: &Rows, tab_index: usize, right: bool) -> Option<usize> 
 /// `now` tall (the area gives its height to the row and takes it back).
 pub fn corrected_height(measured: f32, seen: f32, now: f32) -> f32 {
     (measured + seen - now).max(1.0)
+}
+
+/// The height the second row takes in `rows`: its own while the active tab belongs to a tmux
+/// session, else nothing. The one rule: `Root::tmux_row_height` and the frame's render both read
+/// it, so neither works the height out again.
+pub fn row_height(rows: &Rows) -> f32 {
+    if rows.second.is_some() {
+        TMUX_ROW_HEIGHT
+    } else {
+        0.0
+    }
+}
+
+/// The second row's height as of the last frame (`seen`) against `now`: the height it had before,
+/// when the row came or went since (`None` when it did not). The caller writes `now` as the new
+/// `seen` and fixes the area it measured under the old height.
+pub fn row_height_change(seen: f32, now: f32) -> Option<f32> {
+    ((seen - now).abs() > 0.01).then_some(seen)
+}
+
+/// The title of a session's card (the tmux gateway pane's overlay): the title its main-row entry
+/// has (`Session::title`, with the session name when two sessions share a host), taken from the
+/// session list so the card and the row say the same; `fallback` while the session is not in the
+/// list (still attaching).
+pub fn card_title(sessions: &[Session], gateway_pane: PaneId, fallback: &str) -> String {
+    sessions
+        .iter()
+        .find(|s| s.gateway_pane == gateway_pane)
+        .map_or_else(|| fallback.to_string(), |s| s.title.clone())
+}
+
+/// The health line of a session's card: the connection's state and nothing else. Counts and the
+/// window list are the second row's (one source), so none is repeated here.
+pub fn card_health(synchronizing: bool, paused_panes: usize) -> String {
+    let mut s = if synchronizing {
+        "Connected \u{00b7} synchronizing tmux windows\u{2026}".to_string()
+    } else {
+        "Connected".to_string()
+    };
+    if paused_panes > 0 {
+        s.push_str(&format!(" \u{00b7} {paused_panes} paused"));
+    }
+    s
 }
 
 /// The tab to show after the active main-row entry closes (with the other tabs of `closing`): the
@@ -636,6 +698,7 @@ mod tests {
             title: format!("main \u{b7} web-01 #{gateway_tab}"),
             color_index: session_palette_index(&session_identity(
                 "web-01",
+                "",
                 Some("main"),
                 gateway_tab,
             )),
@@ -853,15 +916,15 @@ mod tests {
 
     #[test]
     fn a_session_keeps_its_colour_and_two_sessions_may_differ() {
-        let a = session_identity("web-01", Some("main"), 2);
+        let a = session_identity("web-01", "c1", Some("main"), 2);
         assert_eq!(session_palette_index(&a), session_palette_index(&a));
         assert_eq!(
             session_palette_index(&a),
-            session_palette_index(&session_identity("web-01", Some("main"), 40)),
+            session_palette_index(&session_identity("web-01", "c1", Some("main"), 40)),
             "the tab id is only used while the name is unknown"
         );
-        let unnamed = session_identity("web-01", None, 2);
-        assert_ne!(unnamed, session_identity("web-01", None, 3));
+        let unnamed = session_identity("web-01", "c1", None, 2);
+        assert_ne!(unnamed, session_identity("web-01", "c1", None, 3));
         // Fixed by the hash's definition, so it never changes between builds.
         assert_eq!(
             session_palette_index("x"),
@@ -876,15 +939,15 @@ mod tests {
     #[test]
     fn a_session_colour_follows_host_and_name_and_a_rename_never_changes_it() {
         // Same host and session name from two different gateway tabs: the same colour.
-        let (a, a_fixed) = settle_color("web-01", Some("main"), 2, None);
-        let (b, b_fixed) = settle_color("web-01", Some("main"), 40, None);
+        let (a, a_fixed) = settle_color("web-01", "c1", Some("main"), 2, None);
+        let (b, b_fixed) = settle_color("web-01", "c1", Some("main"), 40, None);
         assert_eq!(a, b);
         assert!(a_fixed && b_fixed);
         // Name unknown at first: the tab-based fallback, not fixed; learning the name fixes it.
-        let (early, early_fixed) = settle_color("web-01", None, 2, None);
+        let (early, early_fixed) = settle_color("web-01", "c1", None, 2, None);
         assert!(!early_fixed);
         let (learned, learned_fixed) =
-            settle_color("web-01", Some("main"), 2, Some((early, early_fixed)));
+            settle_color("web-01", "c1", Some("main"), 2, Some((early, early_fixed)));
         assert!(learned_fixed);
         assert_eq!(
             learned, a,
@@ -893,15 +956,87 @@ mod tests {
         // A rename afterwards leaves it alone, whatever the new name hashes to.
         for new_name in ["work", "build", "x", "y"] {
             assert_eq!(
-                settle_color("web-01", Some(new_name), 2, Some((learned, true))),
+                settle_color("web-01", "c1", Some(new_name), 2, Some((learned, true))),
                 (learned, true)
             );
         }
         // An empty name is not a name.
         assert_eq!(
-            settle_color("web-01", Some(""), 2, Some((early, false))),
+            settle_color("web-01", "c1", Some(""), 2, Some((early, false))),
             (early, false)
         );
+    }
+
+    #[test]
+    fn one_label_and_session_name_on_two_connections_are_two_sessions_of_their_own_colour() {
+        // Two bookmarks both titled "web", both running a session called "main".
+        let a = connection_identity(Some("bm-1"), None);
+        let b = connection_identity(Some("bm-2"), None);
+        assert_ne!(a, b);
+        assert_ne!(
+            session_identity("web", &a, Some("main"), 2),
+            session_identity("web", &b, Some("main"), 2)
+        );
+        // Across many connections the colours are not all one: the connection is hashed in.
+        let colours: std::collections::HashSet<usize> = (0..40)
+            .map(|i| settle_color("web", &format!("bookmark:{i}"), Some("main"), 2, None).0)
+            .collect();
+        assert!(colours.len() > 1, "{colours:?}");
+        // The same connection attached from another tab still gets the same colour.
+        assert_eq!(
+            settle_color("web", &a, Some("main"), 2, None),
+            settle_color("web", &a, Some("main"), 40, None)
+        );
+    }
+
+    #[test]
+    fn a_connection_is_its_bookmark_else_its_address_else_nothing() {
+        assert_eq!(connection_identity(Some("b"), Some("t")), "bookmark:b");
+        assert_eq!(connection_identity(None, Some("host:22")), "target:host:22");
+        assert_eq!(connection_identity(None, None), "");
+    }
+
+    #[test]
+    fn the_second_row_has_one_height_rule_for_the_frame_and_the_sizing() {
+        let none = build_rows(&TABS, 0, &one_session());
+        assert_eq!(row_height(&none), 0.0, "a plain tab shown: no second row");
+        let some = build_rows(&TABS, 2, &one_session());
+        assert_eq!(row_height(&some), TMUX_ROW_HEIGHT);
+        assert_eq!(row_height(&Rows::default()), 0.0);
+        // The row came or went since the last frame: the old height is returned once.
+        assert_eq!(row_height_change(0.0, TMUX_ROW_HEIGHT), Some(0.0));
+        assert_eq!(
+            row_height_change(TMUX_ROW_HEIGHT, 0.0),
+            Some(TMUX_ROW_HEIGHT)
+        );
+        assert_eq!(row_height_change(TMUX_ROW_HEIGHT, TMUX_ROW_HEIGHT), None);
+        assert_eq!(row_height_change(0.0, 0.0), None);
+    }
+
+    #[test]
+    fn the_card_says_the_connection_state_and_no_counts() {
+        assert_eq!(card_health(false, 0), "Connected");
+        assert_eq!(card_health(false, 2), "Connected \u{00b7} 2 paused");
+        assert_eq!(
+            card_health(true, 0),
+            "Connected \u{00b7} synchronizing tmux windows\u{2026}"
+        );
+        for s in [card_health(false, 0), card_health(true, 3)] {
+            assert!(
+                !s.contains("window,") && !s.contains("windows,") && !s.contains("pane"),
+                "{s}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_card_title_is_the_title_of_the_session_list() {
+        let mut s = one_session();
+        s[0].title = "tmux@web \u{b7} work".into();
+        let pane = s[0].gateway_pane;
+        assert_eq!(card_title(&s, pane, "tmux@web"), "tmux@web \u{b7} work");
+        assert_eq!(card_title(&s, PaneId::alloc(), "tmux@web"), "tmux@web");
+        assert_eq!(card_title(&[], pane, "tmux@web"), "tmux@web");
     }
 
     #[test]

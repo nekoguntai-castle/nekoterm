@@ -1287,7 +1287,7 @@ pub struct Root {
     /// Counts the tmux gateways seen (`TmuxGatewayState::attach_seq`).
     tmux_attach_counter: u64,
     /// The second row's height as of the last frame (`tmux_row_seen` changing makes the tiled area
-    /// be measured again).
+    /// be measured again). Written only by `Root::note_tmux_row_height`.
     tmux_row_seen: f32,
     /// Scroll state of the second tab row (a session with more windows than fit).
     tmux_row_scroll: gpui::ScrollHandle,
@@ -12261,6 +12261,10 @@ impl Root {
         if !crate::window_hub::global_broadcast(cx).is_on() {
             return;
         }
+        // Worded for the tab the broadcast was started in: a tmux window is not "a tab".
+        let tmux_window = crate::window_hub::global_broadcast(cx)
+            .active_scope_tab()
+            .is_some_and(|t| self.tmux_virtual_tab(t).is_some());
         let local_all = self.all_panes();
         let local_eligible = self.eligible_panes(cx);
         let shown = if check_tab {
@@ -12273,22 +12277,31 @@ impl Root {
             Some((self.window_id, &local_all, &local_eligible, shown)),
             cx,
         );
-        self.broadcast_ended(ended, cx);
+        self.broadcast_ended(ended, tmux_window, cx);
     }
 
     fn broadcast_active_closed(&mut self, id: PaneId, cx: &mut Context<Self>) {
         if crate::window_hub::global_broadcast(cx).is_on() {
             self.publish_local_prod_panes(cx);
             let ended = crate::window_hub::broadcast_active_closed(Some(self.window_id), id, cx);
-            self.broadcast_ended(ended, cx);
+            self.broadcast_ended(ended, false, cx);
         }
     }
 
     /// Say why broadcast ended by itself.
-    fn broadcast_ended(&mut self, ended: Option<broadcast::Ended>, cx: &mut Context<Self>) {
+    fn broadcast_ended(
+        &mut self,
+        ended: Option<broadcast::Ended>,
+        tmux_window: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.derive_broadcast_flags(cx);
         if let Some(e) = ended {
-            self.toast(ToastLevel::Info, e.message().into(), cx);
+            self.toast(
+                ToastLevel::Info,
+                tmux::broadcast_end_text(e, tmux_window).into(),
+                cx,
+            );
         }
         cx.notify();
     }
@@ -12346,7 +12359,7 @@ impl Root {
                     .into(),
                 cx,
             );
-            self.broadcast_ended(ended, cx);
+            self.broadcast_ended(ended, false, cx);
         }
         let bc = self.effective_broadcast(cx);
         plan.deliver
@@ -13350,6 +13363,10 @@ impl Root {
         }
         let next = !ps.view.is_observe(cx);
         ps.view.set_observe(next, cx);
+        // A gateway's Observe is its tmux panes' too, those that exist already included.
+        if self.tmux_gateways.contains_key(&pane) {
+            self.reapply_tmux_observe(pane, cx);
+        }
         self.broadcast_reconcile(true, cx);
         self.apply_sizes(window, cx);
         cx.notify();
@@ -17489,15 +17506,10 @@ impl Render for Root {
         let tmux_sessions = self.tmux_sessions(&all_specs);
         let ids: Vec<u64> = self.ws.tabs.iter().map(|t| t.id).collect();
         let tmux_rows = crate::ui::tmux_rows::build_rows(&ids, self.ws.active, &tmux_sessions);
-        let tmux_h = if tmux_rows.second.is_some() {
-            crate::ui::tabs::TMUX_ROW_HEIGHT
-        } else {
-            0.0
-        };
-        if (self.tmux_row_seen - tmux_h).abs() > 0.01 {
+        let tmux_h = crate::ui::tmux_rows::row_height(&tmux_rows);
+        if self.note_tmux_row_height(tmux_h).is_some() {
             // The second row came or went: the tiled area measured under the old height is stale
             // (it is measured again as it paints, and the panes are sized for it).
-            self.tmux_row_seen = tmux_h;
             self.measured.set(None);
         }
         let keychain_waiting = crate::window_hub::keychain_waiting(cx);
