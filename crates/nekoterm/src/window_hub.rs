@@ -5081,7 +5081,11 @@ mod gpui_tests {
         let _store = setup_runtime(cx);
         let h = open_win(cx);
         cx.update(|app| {
-            app.update_global::<AppRuntime, _>(|rt, _| rt.settings.confirm_on_close = false);
+            app.update_global::<AppRuntime, _>(|rt, _| {
+                let mut s = (*rt.settings).clone();
+                s.confirm_on_close = false;
+                rt.settings = std::sync::Arc::new(s);
+            });
         });
         let wid = cx.update(|app| h.entity(app).expect("root").read(app).window_id_for_test());
         cx.update(|app| {
