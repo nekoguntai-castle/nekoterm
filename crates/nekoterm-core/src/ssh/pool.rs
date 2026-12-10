@@ -23,7 +23,7 @@
 //!   `Debug` output; credential material is hashed immediately with a per-process random salt.
 //! - Each channel, shell, SFTP client, and port forward holds a [`SharedSshLease`] reference.
 //!   Closing one pane drops only its channel and its lease; the underlying transport is only
-//!   disconnected once the final lease drops (or on explicit `close_all` / `disconnect_key`).
+//!   disconnected once the final lease drops (or on explicit `close_all`).
 
 use super::connection::SshConnection;
 use super::error::SshError;
@@ -1280,26 +1280,6 @@ impl SshConnectionPool {
             let _ = f.tx.send(Some(FlightOutcome::Detached));
         }
         drop(drained_entries);
-    }
-
-    /// Evict `key` AND politely disconnect its underlying connection right away (even if leases
-    /// remain open — they will observe transport loss).
-    pub async fn disconnect_key(&self, key: &SshShareKey) {
-        let target = {
-            let mut st = lock(&self.core.state);
-            if let Some(entry) = st.entries.remove(key) {
-                let abort = st.mark_disconnected(entry.id);
-                Some((entry, abort))
-            } else {
-                None
-            }
-        };
-        if let Some((entry, abort)) = target {
-            if let Some(a) = abort {
-                a.abort();
-            }
-            entry.conn.disconnect().await;
-        }
     }
 
     /// Evict every pooled entry and disconnect all live connections immediately (including any

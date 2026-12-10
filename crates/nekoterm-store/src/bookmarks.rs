@@ -911,20 +911,6 @@ impl Store {
         Ok(())
     }
 
-    pub fn set_group_color(&self, id: &str, color: Option<&str>) -> Result<()> {
-        let n = self.with_conn(|c| {
-            Ok(
-                c.prepare_cached("UPDATE groups SET color = ?2, updated_at = ?3 WHERE id = ?1")?
-                    .execute(params![id, color, now_ms()])?,
-            )
-        })?;
-        if n == 0 {
-            return Err(Error::not_found("group", id));
-        }
-        self.notify_event(&crate::store::StoreEvent::Groups);
-        Ok(())
-    }
-
     /// Set (`Some`) or clear (`None`) the environment label of a folder (see [`crate::env_label`]).
     /// An id that is not a well-formed label id is refused.
     pub fn set_group_env_label(&self, id: &str, label: Option<&str>) -> Result<()> {
