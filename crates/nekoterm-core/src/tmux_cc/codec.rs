@@ -55,6 +55,20 @@ pub fn encode_refresh_client_flags(pause_after_secs: Option<u32>, read_only: boo
     }
 }
 
+/// Encodes the format subscription that reports the session's window order: tmux sends no
+/// notice for `swap-window`, but evaluates this format about once a second and sends
+/// `%subscription-changed` when its text changes (tmux 3.2+; older tmux answers `%error`). The
+/// format must stay quoted: unquoted, tmux's command parser rejects the `#{`.
+pub fn encode_subscribe_window_order() -> String {
+    String::from(SUBSCRIBE_WINDOW_ORDER)
+}
+
+/// The subscription name used by [`encode_subscribe_window_order`].
+pub const WINDOW_ORDER_SUBSCRIPTION: &str = "nekoterm-order";
+
+const SUBSCRIBE_WINDOW_ORDER: &str =
+    r##"refresh-client -B "nekoterm-order::#{W:#{window_id}.#{window_index} }""##;
+
 /// Encodes `refresh-client -A %<id>:continue` to resume output for a paused pane.
 pub fn encode_continue_pane(pane: TmuxPaneId) -> String {
     format!("refresh-client -A {pane}:continue")
@@ -284,6 +298,10 @@ mod tests {
         assert_eq!(
             encode_refresh_client_flags(None, false),
             "refresh-client -f !read-only"
+        );
+        assert_eq!(
+            encode_subscribe_window_order(),
+            r##"refresh-client -B "nekoterm-order::#{W:#{window_id}.#{window_index} }""##
         );
         assert_eq!(
             encode_continue_pane(TmuxPaneId(2)),

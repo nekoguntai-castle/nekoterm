@@ -9,10 +9,11 @@ use crate::session::{Connected, EventSource, Session, SessionEnd, SessionEvent};
 use crate::ui::display::{message_text, tab_title_text};
 use crate::ui::panes::{self, Axis, Layout, PaneId};
 use bytes::Bytes;
+use nekoterm_core::tmux_cc::codec::WINDOW_ORDER_SUBSCRIPTION;
 use nekoterm_core::tmux_cc::{
-    CommandId, MAX_INFLIGHT_COMMANDS, MAX_SEND_KEYS_CHUNK_BYTES, MAX_TMUX_PANES, TmuxClient,
-    TmuxError, TmuxEvent, TmuxLayout, TmuxLayoutNode, TmuxPaneId, TmuxPhase, TmuxSessionId,
-    TmuxSplitAxis, TmuxWindowId, parse_layout, unescape_octal,
+    CommandId, MAX_INFLIGHT_COMMANDS, MAX_SEND_KEYS_CHUNK_BYTES, MAX_TMUX_PANES, MAX_TMUX_WINDOWS,
+    TmuxClient, TmuxError, TmuxEvent, TmuxLayout, TmuxLayoutNode, TmuxPaneId, TmuxPhase,
+    TmuxSessionId, TmuxSplitAxis, TmuxWindowId, parse_layout, unescape_octal,
 };
 use nekoterm_store::settings::AppSettings;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -978,6 +979,9 @@ enum InflightKind {
     /// A `send-keys` chunk of typed/pasted input for this pane; an `%error` reply drops the pane's
     /// queued input and is reported once.
     Input(TmuxPaneId),
+    /// The `refresh-client -B` window-order subscription. tmux older than 3.2 answers `%error`:
+    /// harmless, the order then follows the window events only.
+    SubscribeOrder,
     /// The automatic `refresh-client -C :CxR` after a viewport change. Needs tmux 3.2+, so a
     /// failure is reported once per gateway rather than per resize.
     Resize,
@@ -1299,6 +1303,50 @@ impl TmuxController {
         };
     }
 
+    /// Whether a window-order report (`@id.index @id.index `) differs from what this controller
+    /// last had listed: a window with another index, a window it has no index for, or a listed
+    /// window the report leaves out (a link, move or swap across sessions need not send a window
+    /// event). Closed windows do not count. Before the first listing has answered (no indexes
+    /// yet) the report is left to that listing. A report that does not parse, names no window,
+    /// or names more windows than tmux is tracked for, is ignored.
+    fn window_order_changed(&self, value: &str) -> bool {
+        if self.window_indexes.is_empty() {
+            return false;
+        }
+        let mut seen = 0usize;
+        let mut named: Vec<TmuxWindowId> = Vec::new();
+        let mut changed = false;
+        for token in value.split_ascii_whitespace() {
+            seen += 1;
+            if seen > MAX_TMUX_WINDOWS {
+                return false;
+            }
+            let Some((window, index)) = token.split_once('.') else {
+                return false;
+            };
+            let (Some(window), Ok(index)) = (TmuxWindowId::parse(window), index.parse::<u32>())
+            else {
+                return false;
+            };
+            named.push(window);
+            if self.closed_windows.contains(&window) {
+                continue;
+            }
+            match self.window_indexes.get(&window) {
+                Some(known) if *known == index => {}
+                _ => changed = true,
+            }
+        }
+        if named.is_empty() {
+            return false;
+        }
+        changed
+            || self
+                .window_indexes
+                .keys()
+                .any(|w| !self.closed_windows.contains(w) && !named.contains(w))
+    }
+
     /// The window `tp` is in (as tmux last reported it), if any.
     fn window_of(&self, tp: TmuxPaneId) -> Option<TmuxWindowId> {
         self.window_panes
@@ -1424,6 +1472,11 @@ impl TmuxController {
                         self.inflight.insert(id, InflightKind::FlowControl);
                     }
                     self.request_listing();
+                    // tmux sends no notice for `swap-window`: have it report the window order.
+                    // After the listing, so the attach replies keep their order.
+                    if let Ok(id) = self.client.subscribe_window_order() {
+                        self.inflight.insert(id, InflightKind::SubscribeOrder);
+                    }
                     actions.push(TmuxUiAction::Entered);
                 }
                 TmuxEvent::SessionChanged { session, .. } => {
@@ -1531,7 +1584,9 @@ impl TmuxController {
                         && let Some(kind) = self.inflight.remove(&cmd_id)
                     {
                         match kind {
-                            InflightKind::FlowControl | InflightKind::Unused => {}
+                            InflightKind::FlowControl
+                            | InflightKind::Unused
+                            | InflightKind::SubscribeOrder => {}
                             InflightKind::Input(pane) => {
                                 if !ok {
                                     // Later chunks of this pane's input would be out of order
@@ -1717,6 +1772,19 @@ impl TmuxController {
                 | TmuxEvent::UnlinkedWindowClose(_)
                 | TmuxEvent::UnlinkedWindowRenamed { .. }
                 | TmuxEvent::SessionsChanged => {}
+                TmuxEvent::SubscriptionChanged {
+                    name,
+                    session,
+                    value,
+                } => {
+                    if name == WINDOW_ORDER_SUBSCRIPTION
+                        && session.is_some()
+                        && session == self.current_session
+                        && self.window_order_changed(&value)
+                    {
+                        self.request_listing();
+                    }
+                }
                 TmuxEvent::SessionRenamed { session, .. } => {
                     // The notification covers every session on the server; only ours is shown.
                     if self.session_id() == Some(session) {
@@ -2562,6 +2630,149 @@ mod tests {
         ctl
     }
 
+    /// A controller attached to session `$0 sess<k>` listing `n` windows, every command answered.
+    fn attached_with_windows(k: usize, n: usize) -> TmuxController {
+        let mut ctl = TmuxController::new(None);
+        let _ = ctl.feed_wire_bytes(b"\x1bP1000p");
+        let mut list = String::new();
+        for i in 0..n {
+            let id = 1000 * k + i + 1;
+            let lay = with_checksum(&format!("80x24,0,0,{id}"));
+            list.push_str(&format!("@{id} {i} {} {lay} w{i}\n", u8::from(i == 0)));
+        }
+        let init = format!(
+            "%begin 1 1 0\n%end 1 1 0\n%session-changed $0 sess{k}\n%begin 2 2 1\n%end 2 2 1\n%begin 3 3 1\n{list}%end 3 3 1\n"
+        );
+        let _ = ctl.feed_wire_bytes(init.as_bytes());
+        let mut replies = String::new();
+        for c in 10..10 + ctl.client.pending_command_count() {
+            replies.push_str(&format!("%begin {c} {c} 1\n%end {c} {c} 1\n"));
+        }
+        let _ = ctl.feed_wire_bytes(replies.as_bytes());
+        ctl
+    }
+
+    fn pct(sorted: &[f64], p: f64) -> f64 {
+        sorted[((sorted.len() as f64 * p) as usize).min(sorted.len() - 1)]
+    }
+
+    /// Times what `Root::tmux_row_height` does on every call, piece by piece (`Root` itself is not
+    /// buildable in a unit test). Run: `cargo test --release -p nekoterm --lib tmux_rows_cost --
+    /// --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing table; run by hand in release mode"]
+    fn tmux_rows_cost_table() {
+        use crate::ui::tmux_rows;
+        use std::hint::black_box;
+        use std::time::Instant;
+        println!(
+            "scenario | gateway_summary | order+label | session_title+pick | build_rows | whole tmux_rows (us, median / p99)"
+        );
+        for (name, sessions, windows, plain) in [
+            ("1x5 + 20 plain", 1usize, 5usize, 20usize),
+            ("1x30 + 20 plain", 1, 30, 20),
+            ("4x50 + 20 plain", 4, 50, 20),
+        ] {
+            let ctls: Vec<TmuxController> = (0..sessions)
+                .map(|k| attached_with_windows(k, windows))
+                .collect();
+            // Workspace tabs: plain tabs, then per session a gateway tab and its window tabs.
+            let mut tabs: Vec<(u64, String)> = (1..=plain as u64)
+                .map(|i| (i, format!("plain tab {i}")))
+                .collect();
+            let mut gateways = Vec::new();
+            for (k, c) in ctls.iter().enumerate() {
+                let gid = 9_000_000 + k as u64;
+                tabs.push((gid, format!("gateway {k}")));
+                gateways.push(gid);
+                for t in c.tab_ids() {
+                    tabs.push((t, format!("window title of tab {t}")));
+                }
+            }
+            let ids: Vec<u64> = tabs.iter().map(|t| t.0).collect();
+            assert_eq!(ids.len(), plain + sessions * (windows + 1));
+            let active = ids.len() - 1;
+            const N: usize = 3000;
+            let mut t_sum = Vec::with_capacity(N);
+            let mut t_ord = Vec::with_capacity(N);
+            let mut t_tit = Vec::with_capacity(N);
+            let mut t_bld = Vec::with_capacity(N);
+            let mut t_all = Vec::with_capacity(N);
+            for _ in 0..N {
+                let t0 = Instant::now();
+                let mut cands = Vec::new();
+                let (mut a, mut b, mut c2) = (0.0, 0.0, 0.0);
+                for (k, ctl) in ctls.iter().enumerate() {
+                    let s0 = Instant::now();
+                    let summary = ctl.gateway_summary();
+                    a += s0.elapsed().as_secs_f64();
+                    let s1 = Instant::now();
+                    let owned: Vec<u64> = ctl.tab_ids().collect();
+                    let listed: Vec<u64> = summary.windows.iter().map(|w| w.tab_id).collect();
+                    let items: Vec<tmux_rows::WindowItem> =
+                        tmux_rows::order_window_tabs(&owned, &listed)
+                            .into_iter()
+                            .filter_map(|tab_id| {
+                                let idx = tabs.iter().position(|t| t.0 == tab_id)?;
+                                let index = summary
+                                    .windows
+                                    .iter()
+                                    .find(|w| w.tab_id == tab_id)
+                                    .and_then(|w| w.index);
+                                Some(tmux_rows::WindowItem {
+                                    tab_id,
+                                    label: tmux_rows::window_label(index, &tabs[idx].1),
+                                    attention: false,
+                                    activity: crate::tab_activity::Activity::None,
+                                })
+                            })
+                            .collect();
+                    b += s1.elapsed().as_secs_f64();
+                    let s2 = Instant::now();
+                    let title = tmux_rows::session_title(
+                        "host.example",
+                        summary.session_name.as_deref(),
+                        false,
+                    );
+                    c2 += s2.elapsed().as_secs_f64();
+                    cands.push((
+                        k as u64,
+                        tmux_rows::Session {
+                            gateway_tab: gateways[k],
+                            gateway_pane: PaneId::alloc(),
+                            title,
+                            color_index: k,
+                            windows: items,
+                        },
+                    ));
+                }
+                let s3 = Instant::now();
+                let picked = tmux_rows::pick_sessions(cands);
+                c2 += s3.elapsed().as_secs_f64();
+                let s4 = Instant::now();
+                let rows = tmux_rows::build_rows(&ids, active, &picked);
+                t_bld.push(s4.elapsed().as_secs_f64());
+                black_box(rows.second.is_some());
+                t_all.push(t0.elapsed().as_secs_f64());
+                t_sum.push(a);
+                t_ord.push(b);
+                t_tit.push(c2);
+            }
+            let row = |v: &mut Vec<f64>| {
+                v.sort_by(|x, y| x.total_cmp(y));
+                format!("{:.1} / {:.1}", pct(v, 0.5) * 1e6, pct(v, 0.99) * 1e6)
+            };
+            println!(
+                "{name} | {} | {} | {} | {} | {}",
+                row(&mut t_sum),
+                row(&mut t_ord),
+                row(&mut t_tit),
+                row(&mut t_bld),
+                row(&mut t_all)
+            );
+        }
+    }
+
     fn synced_windows(actions: &[TmuxUiAction]) -> Vec<TmuxWindowId> {
         actions
             .iter()
@@ -2768,6 +2979,162 @@ mod tests {
         assert_eq!(ctl.active_window(), Some(TmuxWindowId(9)));
         let _ = ctl.feed_wire_bytes(format!("%layout-change @2 {lay_b} {lay_b} *\n").as_bytes());
         assert_eq!(ctl.active_window(), Some(TmuxWindowId(2)));
+    }
+
+    /// The subscription tmux is asked for on attach (tmux sends no notice for `swap-window`).
+    const ORDER_SUBSCRIPTION: &str =
+        "refresh-client -B \"nekoterm-order::#{W:#{window_id}.#{window_index} }\"\n";
+
+    /// Answer every command still in flight with an empty `%end` reply.
+    fn answer_all(ctl: &mut TmuxController) -> Vec<TmuxUiAction> {
+        let mut out = Vec::new();
+        for n in 100..100 + ctl.client.pending_command_count() {
+            out.extend(
+                ctl.feed_wire_bytes(format!("%begin {n} {n} 1\n%end {n} {n} 1\n").as_bytes()),
+            );
+        }
+        out
+    }
+
+    /// `attached_with_one_window` plus window `@2` (index 1), listed and answered.
+    fn attached_with_two_windows() -> TmuxController {
+        let mut ctl = attached_with_one_window();
+        let (lay1, lay2) = (with_checksum("80x24,0,0,5"), with_checksum("80x24,0,0,6"));
+        let _ = ctl.feed_wire_bytes(b"%window-add @2\n");
+        let reply = format!("%begin 4 4 1\n@1 1 0 {lay1} a\n@2 0 1 {lay2} b\n%end 4 4 1\n");
+        let _ = ctl.feed_wire_bytes(reply.as_bytes());
+        let _ = answer_all(&mut ctl);
+        assert_eq!(ctl.client.pending_command_count(), 0);
+        ctl
+    }
+
+    fn summary_order(ctl: &TmuxController) -> Vec<(u64, Option<u32>)> {
+        ctl.gateway_summary()
+            .windows
+            .iter()
+            .map(|w| (w.window.as_u64(), w.index))
+            .collect()
+    }
+
+    #[test]
+    fn attach_subscribes_to_the_window_order() {
+        let mut ctl = TmuxController::new(None);
+        let wire = wire_of(&ctl.feed_wire_bytes(b"\x1bP1000p"));
+        assert!(wire.contains(ORDER_SUBSCRIPTION), "{wire:?}");
+        // A second attach on the same controller subscribes again (a new tmux client).
+        let _ = ctl.feed_wire_bytes(b"%exit\n");
+        let wire = wire_of(&ctl.feed_wire_bytes(b"\x1bP1000p"));
+        assert!(wire.contains(ORDER_SUBSCRIPTION), "{wire:?}");
+    }
+
+    #[test]
+    fn an_error_reply_to_the_subscription_leaves_later_replies_matched() {
+        // tmux older than 3.2 has no `refresh-client -B`: it answers `%error`.
+        let mut ctl = TmuxController::new(None);
+        let _ = ctl.feed_wire_bytes(b"\x1bP1000p");
+        let lay = with_checksum("80x24,0,0,5");
+        // Replies in the order the commands were sent: attach block, flow control, then every
+        // command after it; the subscription fails and the listing still lands on its own reply.
+        let wire = ctl.client.pending_command_count();
+        assert!(wire >= 3, "flow control, listing and subscription: {wire}");
+        let mut replies = String::from("%begin 1 1 0\n%end 1 1 0\n%begin 2 2 1\n%end 2 2 1\n");
+        replies.push_str(&format!("%begin 3 3 1\n@1 1 0 {lay} a\n%end 3 3 1\n"));
+        replies.push_str("%begin 4 4 1\nunknown flag -B\n%error 4 4 1\n");
+        let actions = ctl.feed_wire_bytes(replies.as_bytes());
+        assert_eq!(
+            ctl.all_virtual_tab_ids().len(),
+            1,
+            "the listing reply applied"
+        );
+        assert!(
+            !actions.iter().any(|a| matches!(
+                a,
+                TmuxUiAction::CommandFailed { .. } | TmuxUiAction::Aborted { .. }
+            )),
+            "a refused subscription is harmless"
+        );
+        let _ = answer_all(&mut ctl);
+        assert_eq!(ctl.client.pending_command_count(), 0);
+    }
+
+    #[test]
+    fn a_new_window_order_from_tmux_is_listed_and_reorders_the_summary() {
+        let mut ctl = attached_with_two_windows();
+        assert_eq!(summary_order(&ctl), vec![(1, Some(0)), (2, Some(1))]);
+        // `swap-window` sends no notice; the subscription reports the new order.
+        let actions =
+            ctl.feed_wire_bytes(b"%subscription-changed nekoterm-order $0 - - - : @2.0 @1.1 \n");
+        assert!(wire_of(&actions).contains("list-windows -F"));
+        let (lay1, lay2) = (with_checksum("80x24,0,0,5"), with_checksum("80x24,0,0,6"));
+        let reply = format!("%begin 5 5 1\n@2 0 0 {lay2} b\n@1 1 1 {lay1} a\n%end 5 5 1\n");
+        let actions = ctl.feed_wire_bytes(reply.as_bytes());
+        assert_eq!(summary_order(&ctl), vec![(2, Some(0)), (1, Some(1))]);
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, TmuxUiAction::ActiveWindowChanged)),
+            "the tab row repaints"
+        );
+        assert_eq!(ctl.all_virtual_tab_ids().len(), 2, "no tab is duplicated");
+    }
+
+    #[test]
+    fn an_unchanged_or_unrelated_subscription_notice_asks_for_nothing() {
+        let mut ctl = attached_with_two_windows();
+        for line in [
+            // The order the controller already has (the first notice after subscribing).
+            "%subscription-changed nekoterm-order $0 - - - : @1.0 @2.1 \n",
+            // Another name, another session, a window-scoped notice: not ours.
+            "%subscription-changed other $0 - - - : @2.0 @1.1 \n",
+            "%subscription-changed nekoterm-order $7 - - - : @2.0 @1.1 \n",
+            // Garbage and oversized values never panic and never list.
+            "%subscription-changed\n",
+            "%subscription-changed nekoterm-order\n",
+            "%subscription-changed nekoterm-order $0 - - - :\n",
+            "%subscription-changed nekoterm-order $0 - - - : @x.y @1 .2 @3.-1 zz\n",
+        ] {
+            let actions = ctl.feed_wire_bytes(line.as_bytes());
+            assert!(!wire_of(&actions).contains("list-windows"), "{line:?}");
+            assert!(
+                !actions
+                    .iter()
+                    .any(|a| matches!(a, TmuxUiAction::Aborted { .. })),
+                "{line:?}"
+            );
+        }
+        let long = format!(
+            "%subscription-changed nekoterm-order $0 - - - : {}\n",
+            "@1.0 ".repeat(20_000)
+        );
+        let actions = ctl.feed_wire_bytes(long.as_bytes());
+        assert!(!wire_of(&actions).contains("list-windows"));
+        assert_eq!(summary_order(&ctl), vec![(1, Some(0)), (2, Some(1))]);
+    }
+
+    #[test]
+    fn a_window_order_with_a_window_more_or_less_is_listed() {
+        // A window the controller has not heard of (a link or move that sent no window event).
+        let mut ctl = attached_with_two_windows();
+        let actions = ctl
+            .feed_wire_bytes(b"%subscription-changed nekoterm-order $0 - - - : @1.0 @2.1 @9.2 \n");
+        assert_eq!(wire_of(&actions).matches("list-windows").count(), 1);
+        // A window it knows that the order no longer names.
+        let mut ctl = attached_with_two_windows();
+        let actions =
+            ctl.feed_wire_bytes(b"%subscription-changed nekoterm-order $0 - - - : @1.0 \n");
+        assert_eq!(wire_of(&actions).matches("list-windows").count(), 1);
+    }
+
+    #[test]
+    fn a_burst_of_order_notices_shares_one_listing() {
+        let mut ctl = attached_with_two_windows();
+        let first =
+            ctl.feed_wire_bytes(b"%subscription-changed nekoterm-order $0 - - - : @2.0 @1.1 \n");
+        assert_eq!(wire_of(&first).matches("list-windows").count(), 1);
+        // Its reply has not come: a further change waits for it (one more listing follows).
+        let again =
+            ctl.feed_wire_bytes(b"%subscription-changed nekoterm-order $0 - - - : @1.0 @2.1 \n");
+        assert_eq!(wire_of(&again).matches("list-windows").count(), 0);
     }
 
     #[test]
@@ -3020,7 +3387,7 @@ mod tests {
         // then list-windows reply (flags=1).
         let lay5 = with_checksum("80x24,0,0,5");
         let response = format!(
-            "%begin 1 1 0\n%end 1 1 0\n%begin 2 2 1\n%end 2 2 1\n%begin 3 3 1\n@1 1 0 {lay5} main shell\n%end 3 3 1\n"
+            "%begin 1 1 0\n%end 1 1 0\n%begin 2 2 1\n%end 2 2 1\n%begin 3 3 1\n@1 1 0 {lay5} main shell\n%end 3 3 1\n%begin 9 9 1\n%end 9 9 1\n"
         );
         let actions = ctl.feed_wire_bytes(response.as_bytes());
         let mut pane5 = None;
@@ -3184,7 +3551,7 @@ mod tests {
         // superseded by capture-pane rather than duplicated ahead of scrollback.
         let lay5 = with_checksum("80x24,0,0,5");
         let list_reply = format!(
-            "%output %5 stale-pre\n%begin 1 1 0\n%end 1 1 0\n%begin 2 2 1\n%end 2 2 1\n%begin 3 3 1\n@1 1 0 {lay5} work\n%end 3 3 1\n"
+            "%output %5 stale-pre\n%begin 1 1 0\n%end 1 1 0\n%begin 2 2 1\n%end 2 2 1\n%begin 3 3 1\n@1 1 0 {lay5} work\n%end 3 3 1\n%begin 9 9 1\n%end 9 9 1\n"
         );
         let actions = ctl.feed_wire_bytes(list_reply.as_bytes());
         let mut pane5 = actions
@@ -3256,7 +3623,7 @@ mod tests {
         let _ = ctl.feed_wire_bytes(b"\x1bP1000p");
         let lay5 = with_checksum("80x24,0,0,5");
         let list_reply = format!(
-            "%output %5 pre-buf\n%begin 1 1 0\n%end 1 1 0\n%begin 2 2 1\n%end 2 2 1\n%begin 3 3 1\n@1 1 0 {lay5} work\n%end 3 3 1\n"
+            "%output %5 pre-buf\n%begin 1 1 0\n%end 1 1 0\n%begin 2 2 1\n%end 2 2 1\n%begin 3 3 1\n@1 1 0 {lay5} work\n%end 3 3 1\n%begin 9 9 1\n%end 9 9 1\n"
         );
         let actions = ctl.feed_wire_bytes(list_reply.as_bytes());
         let mut pane5 = actions
