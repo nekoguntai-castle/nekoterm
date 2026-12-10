@@ -580,11 +580,6 @@ impl Parser {
         self.data.clear();
         self.hunting();
     }
-
-    /// Frames a data subpacket's bytes were lost in (for the machine's error counting).
-    pub fn in_data(&self) -> bool {
-        matches!(self.st, PS::Data { .. } | PS::DataCrc { .. })
-    }
 }
 
 // ----- the file information string ---------------------------------------------------------------
