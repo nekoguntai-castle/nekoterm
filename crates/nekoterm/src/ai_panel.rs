@@ -1553,10 +1553,31 @@ mod tests {
     /// changes, never from `render`.
     #[test]
     fn root_pushes_the_private_flag_from_its_sync_not_from_render() {
-        let src = include_str!("root.rs");
-        assert_eq!(src.matches(".set_pane_private(").count(), 1);
+        // Every file of Root: root.rs and root/*.rs.
+        let mut files = vec![("root.rs".to_string(), include_str!("root.rs").to_string())];
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/root");
+        let mut stack = vec![dir];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).expect("root dir").flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let text = std::fs::read_to_string(&p).expect("read");
+                    files.push((p.display().to_string(), text));
+                }
+            }
+        }
+        let calls: usize = files
+            .iter()
+            .map(|(_, s)| s.matches(".set_pane_private(").count())
+            .sum();
+        assert_eq!(calls, 1, "one writer of the flag");
+        let src = &files[0].1;
         let at = src.find("fn sync_ai_private").expect("sync_ai_private");
-        let call = src.find(".set_pane_private(").expect("call");
+        let call = src
+            .find(".set_pane_private(")
+            .expect("the call is in root.rs");
         assert!(
             call > at && call - at < 600,
             "the one call is inside sync_ai_private"
@@ -1953,7 +1974,7 @@ mod ui_tests {
             p.clear_history(cx);
             assert_ne!(p.mcp_output_gen, stale_gen);
 
-            // Stale completion after clear_history must not write mcp_output or error.
+            // Stale completion after clear_history must not write mcp_output; it sets the dropped-result note instead.
             p.finish_invoke_mcp_tool(
                 "s1",
                 stale_gen,
@@ -1965,6 +1986,7 @@ mod ui_tests {
                 cx,
             );
             assert!(!p.mcp_busy.is_busy("s1"));
+            assert!(p.mcp_output.is_none());
             assert!(
                 p.error
                     .as_deref()

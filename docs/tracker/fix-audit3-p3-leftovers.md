@@ -18,3 +18,6 @@ One row per plan item, each item its own commit starting "Audit 3 item N:".
 ## Follow-ups
 
 - P12, floating toolbar draws the last-used window's copy: not done here.
+- Limit (P12 mark): the "Saving..." mark is drawn on the visible top bar only. A change that makes a hidden toolbar visible (Hidden to Top) has no bar to carry the mark until it is stored.
+- Limit (P6): the banner compares the tab's toggles with the plan the tab last started from (`start_toggles`: the bookmark as it was at that start), not with the bookmark as it is stored now; the current bookmark is not read while the banner is up.
+- Review fixes (items 18 and 22): a refused `RequestResize` re-schedules the resize; the pending-update clear is compare-and-remove again (`clear_pending_rows` takes the value that was read); `copy_pinned_paths` ends quietly only on the pin limits and a failed copy is a warning toast; the render-write scan tests cover the whole render fn and all of `root/`.

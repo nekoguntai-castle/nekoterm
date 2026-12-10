@@ -14677,11 +14677,23 @@ impl Root {
                         window,
                         cx,
                         move || {
-                            for (from, to) in pin_copies {
-                                let _ = svc.store().copy_pinned_paths(&from, &to);
+                            pin_copies
+                                .iter()
+                                .filter(|(from, to)| {
+                                    svc.store().copy_pinned_paths(from, to).is_err()
+                                })
+                                .count()
+                        },
+                        |root: &mut Root, failed, _, cx| {
+                            if failed > 0 {
+                                root.toast(
+                                    ToastLevel::Warning,
+                                    "The pinned folders could not be copied to the new bookmark."
+                                        .into(),
+                                    cx,
+                                );
                             }
                         },
-                        |_, (), _, _| {},
                     );
                 }
                 cx.notify();
