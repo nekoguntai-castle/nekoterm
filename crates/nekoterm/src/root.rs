@@ -3723,11 +3723,20 @@ impl Root {
                         );
                         return;
                     };
-                    if this
-                        .open_profile_at(&profile, None, Placement::ReplaceInPlace(id), window, cx)
-                        .is_none()
-                    {
-                        this.fail_target_reconnect(id, "The shell could not be opened.".into(), cx);
+                    match this.open_profile_at(
+                        &profile,
+                        None,
+                        Placement::ReplaceInPlace(id),
+                        window,
+                        cx,
+                    ) {
+                        Ok(Some(_)) => {}
+                        Ok(None) => this.fail_target_reconnect(
+                            id,
+                            "The shell could not be opened.".into(),
+                            cx,
+                        ),
+                        Err(e) => this.fail_target_reconnect(id, e, cx),
                     }
                 },
             );
@@ -4842,10 +4851,13 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let start_dir = self.start_dir_for_new_shell(cx);
-        self.open_profile_at(profile, start_dir, Placement::NewTab, window, cx);
+        if let Err(e) = self.open_profile_at(profile, start_dir, Placement::NewTab, window, cx) {
+            self.toast(ToastLevel::Error, e, cx);
+        }
     }
 
     /// A shell from the shell list at `at`. The new pane's id, or None when it could not be placed.
+    /// `Err`: a WSL distro that did not pass the discovery validators (nothing was started).
     fn open_profile_at(
         &mut self,
         profile: &nekoterm_core::shell::ShellProfile,
@@ -4853,26 +4865,23 @@ impl Root {
         at: Placement,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<PaneId> {
+    ) -> Result<Option<PaneId>, String> {
         // A WSL distro is one target: it opens as the discovery dialog opens it.
         if let Some(target) = crate::pane_origin::wsl_profile_target(profile)
             && let crate::pane_origin::RestoreTarget::Wsl { name } = &target
             && let Some(connect) = target.host_connect()
         {
-            return self
-                .open_discovered_local_at(
-                    name.clone(),
-                    &connect,
-                    nekoterm_core::host_discovery::HostPlatform::Unix,
-                    at,
-                    window,
-                    cx,
-                )
-                .ok()
-                .flatten();
+            return self.open_discovered_local_at(
+                name.clone(),
+                &connect,
+                nekoterm_core::host_discovery::HostPlatform::Unix,
+                at,
+                window,
+                cx,
+            );
         }
         let local = crate::shell_picker::local_session_for(profile);
-        self.new_local_at_with_kind(
+        Ok(self.new_local_at_with_kind(
             Some(local),
             Some(profile.kind),
             None,
@@ -4887,7 +4896,7 @@ impl Root {
             at,
             window,
             cx,
-        )
+        ))
     }
 
     /// Where a new local shell opened from the active pane starts, when the setting is on: the
@@ -10741,15 +10750,14 @@ impl Root {
                             );
                             return;
                         };
-                        if this
-                            .open_profile_at(&profile, start_dir, at, window, cx)
-                            .is_none()
-                        {
-                            this.toast(
+                        match this.open_profile_at(&profile, start_dir, at, window, cx) {
+                            Ok(Some(_)) => {}
+                            Ok(None) => this.toast(
                                 ToastLevel::Warning,
                                 "The shell could not be opened here.".into(),
                                 cx,
-                            );
+                            ),
+                            Err(e) => this.toast(ToastLevel::Warning, e, cx),
                         }
                     },
                 );
@@ -15316,13 +15324,15 @@ impl Root {
                     return;
                 }
                 if let nekoterm_store::Session::Local(l) = &bookmark.session
-                    && let Some(pane) = self.new_local_at(
+                    && let Some(pane) = self.new_local_at_with_kind(
                         Some((l.clone(), bookmark.title.clone())),
+                        crate::host_discovery_ui::bookmark_shell_kind(&bookmark),
                         Some(bookmark.id.clone()),
                         Layers::of(&bookmark),
                         bookmark.log.clone(),
                         None,
                         None,
+                        LocalOrigin::DefaultShell,
                         dest.placement(),
                         window,
                         cx,
