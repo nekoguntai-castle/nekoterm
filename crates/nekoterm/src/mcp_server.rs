@@ -2,7 +2,8 @@
 //!
 //! Security posture:
 //! * Exposes strictly non-secret metadata (`list_bookmarks`, `search_bookmarks`, `list_profiles`,
-//!   `list_quick_commands`).
+//!   `list_quick_commands`: name, description and the Enter flag, never the command text, which
+//!   the store treats as possibly holding a secret).
 //! * NEVER touches the password vault, OS keychain, private key paths, proxy commands, or
 //!   bookmark `extra`/`overrides`.
 //! * Logs diagnostics only to `stderr`; `stdout` is strictly line-delimited JSON-RPC 2.0.
@@ -128,7 +129,6 @@ impl McpDataSource for StoreDataSource {
                 id: q.id,
                 name: q.name,
                 description: q.description,
-                command: q.text,
                 press_enter: q.enter,
             })
             .collect())
