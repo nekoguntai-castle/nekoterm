@@ -294,12 +294,15 @@ impl ClientHandler {
                 if self.trusted_for_session(&fingerprint, &SessionBasis::Unknown) {
                     return Ok(true);
                 }
-                // accept-new and no add a host's first key without asking. A host that already
-                // has a key of another type recorded is not new: a different type may be a
-                // downgrade or a different server, so the user is asked, with the recorded
-                // types shown, exactly as under `ask`. (Where nobody can be asked, the
-                // prompter refuses and the connection fails, which is the strict choice.)
-                let ask = self.policy == StrictHostKeyChecking::Ask || !other_types.is_empty();
+                // accept-new adds a host's first key without asking. A host that already has a
+                // key of another type recorded under its own name (not a wildcard or negated
+                // pattern line) is not new: a different type may be a downgrade or a different
+                // server, so the user is asked, with the recorded types shown, as under `ask`.
+                // (Where nobody can be asked the prompter refuses and the connection fails: the
+                // strict choice.) `no` is OpenSSH's StrictHostKeyChecking=no and adds it silently.
+                let ask = self.policy == StrictHostKeyChecking::Ask
+                    || (self.policy == StrictHostKeyChecking::AcceptNew
+                        && other_types.iter().any(|k| k.literal));
                 let auto = !ask
                     && matches!(
                         self.policy,

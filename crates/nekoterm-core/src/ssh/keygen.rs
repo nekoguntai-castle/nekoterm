@@ -313,8 +313,20 @@ fn install_temp_file(tmp: &Path, dst: &Path, overwrite: bool) -> Result<(), Keyg
 
 /// Move an existing private key out of the way. `None`: there was nothing there.
 fn backup_private(private_path: &Path) -> Result<Option<PathBuf>, KeygenError> {
-    if private_path.symlink_metadata().is_err() {
-        return Ok(None);
+    match private_path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(KeygenError::Io(e)),
+        // Only a regular file is a key to keep: a directory or a link is not moved around.
+        Ok(md) if md.is_file() => {}
+        Ok(_) => {
+            return Err(KeygenError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "{} exists and is not a regular file; it was not touched",
+                    private_path.display()
+                ),
+            )));
+        }
     }
     let backup = temp_sibling(private_path, "old")?;
     std::fs::rename(private_path, &backup)?;

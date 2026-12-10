@@ -30,7 +30,7 @@ use super::error::SshError;
 use super::flow::{Item, Pipe};
 use super::options::ConnectOptions;
 use super::prompter::Untrusted;
-use super::shell::request_reply;
+use super::shell::request_reply_within;
 use crate::platform::{self, LocalIo};
 use bytes::Bytes;
 use russh::Channel;
@@ -991,7 +991,10 @@ impl X11Forwarder {
                 )
                 .await
                 .map_err(SshError::from)?;
-            request_reply(channel, "x11").await
+            // No answer in time counts as a refusal: the shell goes on without X11.
+            request_reply_within(channel, "x11")
+                .await
+                .map(|r| r.unwrap_or(false))
         }
         .await;
         match sent {
