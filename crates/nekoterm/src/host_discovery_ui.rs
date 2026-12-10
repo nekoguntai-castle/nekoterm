@@ -20,7 +20,7 @@ use gpui::{
 };
 use nekoterm_core::host_discovery::{
     self, DiscoveredHost, DiscoveryConfig, DiscoverySnapshot, HostConnect, HostPlatform,
-    HostSource, SourceStatus, local_spawn_spec, validate_aws_name, validate_host_or_ip,
+    HostSource, SourceStatus, local_spawn_spec, validate_aws_cli_value, validate_host_or_ip,
     validate_username,
 };
 use nekoterm_store::model::{Bookmark, LocalSession, Session, SshSession};
@@ -80,21 +80,28 @@ pub fn set_aws_text_key(s: &mut AppSettings, key: &str, raw: &str) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         s.extra.remove(key);
-    } else if validate_aws_name(trimmed) {
+    } else if validate_aws_cli_value(trimmed) {
         s.extra.insert(key.to_string(), trimmed.into());
     }
 }
 
-/// Validate an AWS CLI profile or region input for Settings inline feedback.
-pub fn aws_option_problem(raw: &str, label: &str) -> Option<String> {
+/// Validate an AWS CLI profile or region input for Settings inline feedback. The rule is the
+/// one the listing and the connect use (`validate_aws_cli_value`), so Settings accepts exactly
+/// what they accept. `in_force` is the saved value that stays in effect while this one is
+/// refused (`Some("")`: none, so the AWS default applies); `None` leaves that sentence out.
+pub fn aws_option_problem(raw: &str, label: &str, in_force: Option<&str>) -> Option<String> {
     let t = raw.trim();
-    if t.is_empty() || validate_aws_name(t) {
-        None
-    } else {
-        Some(format!(
-            "Invalid {label}: use 1–64 letters, digits, '.', '_', or '-' (no leading '-')."
-        ))
+    if t.is_empty() || validate_aws_cli_value(t) {
+        return None;
     }
+    let still = match in_force.map(str::trim) {
+        None => String::new(),
+        Some("") => " Still using the AWS default.".to_string(),
+        Some(v) => format!(" Still using {}.", display_text(v, 64)),
+    };
+    Some(format!(
+        "Not saved: a {label} is 1–128 characters with no spaces and no leading '-'.{still}"
+    ))
 }
 
 /// Build a [`DiscoveryConfig`] from machine-local `AppSettings`.
@@ -554,6 +561,7 @@ pub fn source_line(
     source: HostSource,
     status: &SourceStatus,
     count: usize,
+    cut: bool,
     aws: Option<&host_discovery::aws::AwsContext>,
 ) -> String {
     let context = match (aws, source) {
@@ -564,10 +572,19 @@ pub fn source_line(
     };
     match status {
         SourceStatus::Ok => format!(
-            "{}: {} {}{context}",
+            "{}: {} {}{}{context}",
             source.label(),
             count,
             if count == 1 { "host" } else { "hosts" },
+            cut_suffix(cut),
+        ),
+        SourceStatus::Partial(failed) => format!(
+            "{}: {} {}{}{context}; not listed: {}",
+            source.label(),
+            count,
+            if count == 1 { "host" } else { "hosts" },
+            cut_suffix(cut),
+            display_text(failed, 160),
         ),
         SourceStatus::Error(err) => {
             format!("{}: {}{context}", source.label(), display_text(err, 160))
@@ -575,6 +592,63 @@ pub fn source_line(
         SourceStatus::Unavailable(why) => format!("{}: {}", source.label(), display_text(why, 120)),
         SourceStatus::Disabled => format!("{}: disabled", source.label()),
     }
+}
+
+/// Whether a listing made with `used` (None: never listed) is for other settings than `now`.
+pub fn listing_is_stale(used: Option<&DiscoveryConfig>, now: &DiscoveryConfig) -> bool {
+    used != Some(now)
+}
+
+/// What a source line adds when its list was cut at the cap.
+fn cut_suffix(cut: bool) -> String {
+    if cut {
+        format!(" (first {} shown)", host_discovery::MAX_ITEMS)
+    } else {
+        String::new()
+    }
+}
+
+/// How often a dialog showing a listing redraws, so its age line does not stay at "just now".
+pub const AGE_TICK: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The task that redraws a dialog every [`AGE_TICK`]. The dialog keeps it in one field: dropping
+/// the dialog drops the task (the loop ends), and a field that is already set is not set again
+/// (one loop at a time).
+pub fn ensure_age_tick<V: 'static>(slot: &mut Option<gpui::Task<()>>, cx: &mut Context<V>) {
+    if slot.is_some() {
+        return;
+    }
+    *slot = Some(cx.spawn(async move |this, cx| {
+        loop {
+            cx.background_executor().timer(AGE_TICK).await;
+            if this.update(cx, |_, cx| cx.notify()).is_err() {
+                break;
+            }
+        }
+    }));
+}
+
+/// How old a listing is, for the dialogs' footers. A listing never says "now" once it is older.
+pub fn listing_age_text(age: std::time::Duration) -> String {
+    let secs = age.as_secs();
+    match secs {
+        0..=9 => "Listed just now".to_string(),
+        10..=59 => format!("Listed {secs} s ago"),
+        60..=3599 => format!("Listed {} min ago", secs / 60),
+        _ => format!("Listed {} h ago", secs / 3600),
+    }
+}
+
+/// The problem with a value that is already stored (loaded when Settings opens, not typed): it
+/// was not refused on entry, it is refused when the listing and connect read it.
+pub fn aws_stored_problem(raw: &str, label: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() || validate_aws_cli_value(t) {
+        return None;
+    }
+    Some(format!(
+        "This stored {label} is refused by the listing and connect: a {label} is 1–128 characters with no spaces and no leading '-'."
+    ))
 }
 
 /// How the dialog names the AWS context a listing ran in.
@@ -598,6 +672,13 @@ pub struct HostDiscoveryDialog {
     refresh_gen: u64,
     in_flight: crate::ui::in_flight::InFlight,
     snapshot: Option<DiscoverySnapshot>,
+    /// When the shown snapshot arrived: the footer says how old the listing is.
+    listed_at: Option<std::time::Instant>,
+    /// The configuration the latest listing was started with: a different one now (the store
+    /// became ready and loaded the real settings) means the shown list is for other settings.
+    listing_cfg: Option<DiscoveryConfig>,
+    /// Redraws the footer's age line while a listing is shown ([`ensure_age_tick`]).
+    age_tick: Option<gpui::Task<()>>,
     /// The current bookmarks' connection identities, the only input of the "Saved as" mark.
     /// Written only by [`Self::reload_saved`] (on open and on every bookmarks change), never
     /// by a discovery refresh.
@@ -636,6 +717,9 @@ impl HostDiscoveryDialog {
             refresh_gen: 0,
             in_flight: Default::default(),
             snapshot: None,
+            listed_at: None,
+            listing_cfg: None,
+            age_tick: None,
             saved: Vec::new(),
             saved_gen: 0,
             scroll: ScrollHandle::new(),
@@ -681,6 +765,7 @@ impl HostDiscoveryDialog {
         self.refresh_gen = self.refresh_gen.wrapping_add(1);
         let generation = self.refresh_gen;
         let cfg = config_from_settings(&crate::app::settings(cx));
+        self.listing_cfg = Some(cfg.clone());
         self.loading = true;
         cx.notify();
         bg(
@@ -704,7 +789,19 @@ impl HostDiscoveryDialog {
         }
         self.loading = false;
         self.snapshot = Some(snapshot);
+        self.listed_at = Some(std::time::Instant::now());
+        ensure_age_tick(&mut self.age_tick, cx);
         cx.notify();
+    }
+
+    /// List again when the settings now in force are not the ones the latest listing used. Root
+    /// calls it when the store becomes ready: a dialog opened before that listed with the
+    /// defaults, and nothing else would ask again.
+    pub fn relist_if_settings_changed(&mut self, cx: &mut Context<Self>) {
+        let now = config_from_settings(&crate::app::settings(cx));
+        if listing_is_stale(self.listing_cfg.as_ref(), &now) {
+            self.refresh(cx);
+        }
     }
 
     fn connect_host(&mut self, host: &DiscoveredHost, cx: &mut Context<Self>) {
@@ -918,10 +1015,16 @@ impl Render for HostDiscoveryDialog {
                         continue;
                     }
                     let count = snap.hosts.iter().filter(|h| h.source == *source).count();
+                    let cut = snap.cut.contains(source);
                     let (summary, color, show_settings) = match status {
                         SourceStatus::Ok => (
-                            source_line(*source, status, count, snap.aws.as_ref()),
+                            source_line(*source, status, count, cut, snap.aws.as_ref()),
                             p.text_dim,
+                            false,
+                        ),
+                        SourceStatus::Partial(_) => (
+                            source_line(*source, status, count, cut, snap.aws.as_ref()),
+                            p.warn,
                             false,
                         ),
                         SourceStatus::Disabled => {
@@ -954,7 +1057,7 @@ impl Render for HostDiscoveryDialog {
                             false,
                         ),
                         SourceStatus::Error(_) => (
-                            source_line(*source, status, count, snap.aws.as_ref()),
+                            source_line(*source, status, count, cut, snap.aws.as_ref()),
                             p.warn,
                             false,
                         ),
@@ -1141,7 +1244,19 @@ impl Render for HostDiscoveryDialog {
                     .child(list),
             );
 
-        let mut footer = div().flex().gap(px(8.0));
+        let mut footer = div().flex().items_center().gap(px(8.0));
+        if let Some(at) = self.listed_at {
+            footer = footer.child(
+                div()
+                    .id("host-discovery-age")
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(11.5))
+                    .text_color(hsla(p.text_dim))
+                    .child(listing_age_text(at.elapsed())),
+            );
+        }
         if services_ready {
             footer = footer.child(
                 Btn::secondary("host-discovery-settings", "Settings\u{2026}", &p)
@@ -1644,7 +1759,7 @@ mod tests {
             region: Some("eu-west-1".into()),
         };
         assert_eq!(
-            source_line(HostSource::AwsEc2, &SourceStatus::Ok, 2, Some(&ctx)),
+            source_line(HostSource::AwsEc2, &SourceStatus::Ok, 2, false, Some(&ctx)),
             "AWS EC2: 2 hosts (profile team-a, region eu-west-1)"
         );
         // The error is about this context, so the line must say which one.
@@ -1653,6 +1768,7 @@ mod tests {
                 HostSource::AwsSsm,
                 &SourceStatus::Error("AccessDenied".into()),
                 0,
+                false,
                 Some(&ctx)
             ),
             "AWS SSM: AccessDenied (profile team-a, region eu-west-1)"
@@ -1663,6 +1779,7 @@ mod tests {
                 HostSource::AwsSsm,
                 &SourceStatus::Error("bad".into()),
                 0,
+                false,
                 None
             ),
             "AWS SSM: bad"
@@ -1672,10 +1789,97 @@ mod tests {
                 HostSource::Tailscale,
                 &SourceStatus::Error("down".into()),
                 0,
+                false,
                 Some(&ctx)
             ),
             "Tailscale: down"
         );
+    }
+
+    #[test]
+    fn source_lines_name_what_was_cut_and_what_failed() {
+        assert_eq!(
+            source_line(HostSource::Tailscale, &SourceStatus::Ok, 512, true, None),
+            "Tailscale: 512 hosts (first 512 shown)"
+        );
+        assert_eq!(
+            source_line(HostSource::Tailscale, &SourceStatus::Ok, 3, false, None),
+            "Tailscale: 3 hosts"
+        );
+        assert_eq!(
+            source_line(
+                HostSource::LocalVm,
+                &SourceStatus::Partial("WSL: timed out".into()),
+                2,
+                false,
+                None
+            ),
+            "Local VMs: 2 hosts; not listed: WSL: timed out"
+        );
+    }
+
+    #[test]
+    fn the_listing_age_never_says_now_once_it_is_older() {
+        use std::time::Duration;
+        assert_eq!(listing_age_text(Duration::from_secs(2)), "Listed just now");
+        assert_eq!(listing_age_text(Duration::from_secs(30)), "Listed 30 s ago");
+        assert_eq!(
+            listing_age_text(Duration::from_secs(300)),
+            "Listed 5 min ago"
+        );
+        assert_eq!(
+            listing_age_text(Duration::from_secs(7300)),
+            "Listed 2 h ago"
+        );
+    }
+
+    #[test]
+    fn a_listing_made_before_the_store_was_ready_is_stale_once_settings_load() {
+        let defaults = DiscoveryConfig::default();
+        let loaded = DiscoveryConfig {
+            aws_ec2: true,
+            aws_profile: Some("team-a".into()),
+            ..DiscoveryConfig::default()
+        };
+        assert!(listing_is_stale(None, &defaults));
+        assert!(listing_is_stale(Some(&defaults), &loaded));
+        assert!(!listing_is_stale(Some(&loaded), &loaded));
+    }
+
+    /// A value already stored (loaded, not typed) that the listing refuses is not "not saved".
+    #[test]
+    fn a_stored_invalid_aws_value_is_described_as_stored() {
+        let why = aws_stored_problem("two words", "AWS profile").expect("refused");
+        assert!(
+            why.starts_with("This stored AWS profile is refused by the listing and connect"),
+            "{why}"
+        );
+        assert_eq!(aws_stored_problem("me:x", "AWS profile"), None);
+    }
+
+    /// Audit 3 M-10: Settings accepts the names the listing and connect accept, and a refused
+    /// value says which one stays in force.
+    #[test]
+    fn settings_accepts_the_aws_names_the_core_accepts_and_says_what_stays_in_force() {
+        for ok in ["me@corp:admin", "sso/prod-admin", &"a".repeat(100)] {
+            assert_eq!(aws_option_problem(ok, "AWS profile", None), None, "{ok}");
+            let mut s = AppSettings::default();
+            set_aws_text_key(&mut s, KEY_AWS_PROFILE, ok);
+            assert_eq!(aws_profile(&s), ok, "the value the check accepts is stored");
+        }
+        let why = aws_option_problem("two words", "AWS profile", Some("team-a")).expect("refused");
+        assert!(why.starts_with("Not saved"), "{why}");
+        assert!(why.contains("Still using team-a."), "{why}");
+        let why = aws_option_problem("-x", "AWS region", Some("")).expect("refused");
+        assert!(why.contains("Still using the AWS default."), "{why}");
+        assert!(
+            !aws_option_problem("-x", "AWS region", None)
+                .expect("refused")
+                .contains("Still")
+        );
+        let mut s = AppSettings::default();
+        set_aws_text_key(&mut s, KEY_AWS_PROFILE, "two words");
+        assert_eq!(aws_profile(&s), "", "a refused value is not stored");
     }
 
     #[test]
@@ -1784,6 +1988,7 @@ mod ui_tests {
                 DiscoverySnapshot {
                     statuses: vec![],
                     hosts: vec![host.clone()],
+                    cut: vec![],
                     aws: None,
                 },
                 cx,
@@ -1796,6 +2001,39 @@ mod ui_tests {
         cx.run_until_parked();
         assert_eq!(connects.get(), 1);
         assert_eq!(closes.get(), 1);
+    }
+
+    #[gpui::test]
+    fn a_shown_listing_keeps_one_age_redraw_loop(cx: &mut TestAppContext) {
+        let (dialog, cx): (_, &mut VisualTestContext) =
+            cx.add_window_view(HostDiscoveryDialog::new);
+        dialog.update(cx, |d, cx| {
+            let g = d.refresh_gen;
+            d.apply_snapshot(
+                g,
+                DiscoverySnapshot {
+                    statuses: vec![],
+                    hosts: vec![],
+                    cut: vec![],
+                    aws: None,
+                },
+                cx,
+            );
+            assert!(d.age_tick.is_some(), "a shown listing redraws its age line");
+            let first = d.age_tick.is_some();
+            let g = d.refresh_gen;
+            d.apply_snapshot(
+                g,
+                DiscoverySnapshot {
+                    statuses: vec![],
+                    hosts: vec![],
+                    cut: vec![],
+                    aws: None,
+                },
+                cx,
+            );
+            assert!(first && d.age_tick.is_some());
+        });
     }
 
     #[gpui::test]
@@ -1998,6 +2236,7 @@ mod ui_tests {
                             },
                         })
                         .collect(),
+                    cut: vec![],
                     aws: None,
                 });
                 d

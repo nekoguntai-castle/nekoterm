@@ -101,6 +101,9 @@ pub struct Snapshot {
     /// The version the installer was started for.
     version: String,
     tabs: Vec<TabRecord>,
+    /// Records the file held that a read did not bring back (never written; set by [`parse`]).
+    #[serde(skip)]
+    left_out: usize,
 }
 
 impl Snapshot {
@@ -112,11 +115,18 @@ impl Snapshot {
             created: now,
             version: version.to_string(),
             tabs: tabs.into_iter().take(MAX_TABS).collect(),
+            left_out: 0,
         }
     }
 
     pub fn tab_count(&self) -> usize {
         self.tabs.len()
+    }
+
+    /// How many of the file's records were not brought back (over the limit of [`MAX_TABS`], or
+    /// a record that did not pass the checks).
+    pub fn left_out(&self) -> usize {
+        self.left_out
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -133,6 +143,28 @@ pub enum Reject {
     Stale,
     /// For another version than the one running now (the update did not happen, or another one did).
     OtherVersion,
+}
+
+impl Reject {
+    /// Why the saved tabs were not reopened, in words for the person.
+    pub fn message(self) -> &'static str {
+        match self {
+            Reject::Malformed => "the saved tabs could not be read",
+            Reject::Stale => "the saved tabs were too old",
+            Reject::OtherVersion => "the saved tabs were for another version",
+        }
+    }
+}
+
+/// The line to show when `n` saved tabs were not reopened after an update (None for 0).
+pub fn left_out_message(n: usize) -> Option<String> {
+    (n > 0).then(|| {
+        format!(
+            "{n} {} from before the update {} not reopened (over the limit of {MAX_TABS}, or no longer valid).",
+            if n == 1 { "tab" } else { "tabs" },
+            if n == 1 { "was" } else { "were" },
+        )
+    })
 }
 
 /// Read a snapshot. `running` is this build's version.
@@ -155,12 +187,14 @@ pub fn parse(bytes: &[u8], now: u64, running: &str) -> Result<Snapshot, Reject> 
         _ => return Err(Reject::Malformed),
     }
     // Defence in depth: what was written is cleaned again, and re-checked tab by tab.
+    let held = s.tabs.len();
     s.tabs = s
         .tabs
         .into_iter()
         .take(MAX_TABS)
         .filter_map(|t| TabRecord::new(t.kind, &t.title).map(|r| r.with_name(t.name.as_deref())))
         .collect();
+    s.left_out = held - s.tabs.len();
     Ok(s)
 }
 
@@ -387,6 +421,35 @@ mod tests {
         }
         let big = vec![b' '; MAX_FILE_BYTES as usize + 1];
         assert_eq!(parse(&big, NOW, "0.1.0"), Err(Reject::Malformed));
+    }
+
+    #[test]
+    fn a_read_counts_the_records_it_did_not_bring_back() {
+        let mut s = sample("0.1.0", Vec::new());
+        s.tabs = (0..MAX_TABS + 4)
+            .map(|i| TabRecord {
+                kind: TabKind::Bookmark {
+                    id: format!("b{i}"),
+                },
+                title: "t".into(),
+                name: None,
+            })
+            .chain([TabRecord {
+                kind: TabKind::Bookmark { id: String::new() },
+                title: "empty id".into(),
+                name: None,
+            }])
+            .collect();
+        let got = parse(&s.to_bytes(), NOW, "0.1.0").unwrap();
+        assert_eq!(got.tab_count(), MAX_TABS);
+        assert_eq!(got.left_out(), 5);
+        assert!(Reject::Stale.message().contains("too old"));
+        assert_eq!(left_out_message(0), None);
+        assert!(
+            left_out_message(5)
+                .expect("a line")
+                .starts_with("5 tabs from before the update were not reopened")
+        );
     }
 
     #[test]
