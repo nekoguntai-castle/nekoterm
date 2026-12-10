@@ -31,8 +31,9 @@ use std::time::{Duration, Instant};
 const THREADS: usize = 3;
 const ROUNDS: usize = 6;
 const OPS_PER_ROUND: usize = 14;
-/// A round that takes longer than this has deadlocked (a callback waiting on the connection, say).
-const ROUND_LIMIT: Duration = Duration::from_secs(60);
+/// A sequence that takes longer than this has deadlocked (a callback waiting on the connection, say):
+/// the watchdog in the test fails it with the sequence number instead of hanging.
+const SEQUENCE_LIMIT: Duration = Duration::from_secs(300);
 
 /// xorshift64*: small, deterministic, no dependency.
 struct Rng(u64);
@@ -72,7 +73,7 @@ fn guard<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 struct LeaseRec {
-    lease: Arc<Leased<u32>>,
+    lease: Arc<Leased<SecretString>>,
     /// Set once a call answered `None`: the lease must never answer with a value again.
     answered_none: AtomicBool,
     /// Set before `release` is called.
@@ -137,6 +138,8 @@ impl World {
 
     /// The invariants about the generation that hold at every instant.
     fn check_generation(&self, last_seen: &mut u64) {
+        // Unlike the spec (where `ChangedAtNeverAhead` holds by the definition of the actions), this
+        // reads the real atomics, so it can fail if `bump_changed` is reordered: it stays.
         // `changed_at` is stored after the fetch_add, so read it first.
         let changed_at = self.a.inner.lock_state.changed_at.load(Ordering::SeqCst);
         let g = self.generation();
@@ -172,10 +175,27 @@ impl World {
         let token = self.a.lock_token();
         self.log(id, format!("take token gen {}", token.generation));
         if rng.below(2) == 0 {
-            std::thread::yield_now(); // the decryption: a lock can land here
+            std::thread::yield_now(); // a lock can land between the token and the decryption
+        }
+        // The real decryption (`Vault::get`, in a read transaction). Without a usable key the
+        // call gives up, as the spec's `Decrypt` does.
+        let value = match self
+            .a
+            .vault()
+            .with_params(weak())
+            .get(&SecretKey::new("o", "s"))
+        {
+            Ok(Some(v)) => v,
+            _ => {
+                self.log(id, "decrypt failed: no lease".into());
+                return;
+            }
+        };
+        if rng.below(2) == 0 {
+            std::thread::yield_now(); // and between the decryption and the lease
         }
         let g0 = self.generation();
-        let lease = self.a.lease(token, id as u32);
+        let lease = self.a.lease(token, value);
         let tok = lease.token.generation;
         // Born from a token that was already behind: wiped at birth (the check in `Store::lease`).
         if tok < g0 && matches!(*lease.guard(), Slot::Held(_)) {
@@ -220,11 +240,7 @@ impl World {
             }
         } else {
             rec.answered_none.store(true, Ordering::SeqCst);
-            if tok < g0
-                && !rec.released.load(Ordering::SeqCst)
-                && !rec.lease.was_wiped_by_lock()
-                && !rec.released.load(Ordering::SeqCst)
-            {
+            if tok < g0 && !rec.released.load(Ordering::SeqCst) && !rec.lease.was_wiped_by_lock() {
                 self.fail("a stale, never released lease did not report being wiped by the lock");
             }
         }
@@ -379,11 +395,16 @@ impl World {
     }
 }
 
-fn run_sequence(seq: u64, counts: &mut [u64; 10]) {
+fn run_sequence(seq: u64) -> [u64; 10] {
     let dir = tempfile::tempdir().expect("tempdir");
     let a = Store::open_in_dir(dir.path()).expect("store a");
     let b = Store::open_in_dir(dir.path()).expect("store b");
     a.vault().with_params(weak()).init("pw0").expect("init");
+    // The value every lease decrypts (the real `Vault::get`).
+    a.vault()
+        .with_params(weak())
+        .set(&SecretKey::new("o", "s"), &SecretString::new("x"))
+        .expect("set");
     let world = World {
         seq,
         a,
@@ -397,7 +418,6 @@ fn run_sequence(seq: u64, counts: &mut [u64; 10]) {
     };
     let tallies: Mutex<[u64; 10]> = Mutex::new([0; 10]);
     for round in 0..ROUNDS {
-        let started = Instant::now();
         std::thread::scope(|s| {
             for id in 0..THREADS {
                 let (world, tallies) = (&world, &tallies);
@@ -456,15 +476,10 @@ fn run_sequence(seq: u64, counts: &mut [u64; 10]) {
                 });
             }
         });
-        if started.elapsed() > ROUND_LIMIT {
-            world.fail("a round took over a minute (a deadlock that ended)");
-        }
         world.check_quiet(round);
     }
-    let t = guard(&tallies);
-    for (i, n) in t.iter().enumerate() {
-        counts[i] += n;
-    }
+    let counts = *guard(&tallies);
+    counts
 }
 
 #[test]
@@ -484,7 +499,26 @@ fn leases_match_the_spec_model_on_random_sequences() {
     let mut counts = [0u64; 10];
     let n = range.end - range.start;
     for seq in range {
-        run_sequence(seq, &mut counts);
+        // Watchdog: the sequence runs on its own thread; if it does not report within the limit
+        // it has deadlocked, and the test fails with the seed instead of hanging. (The stuck
+        // threads are left behind; the test process ends right after.)
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let r = std::panic::catch_unwind(|| run_sequence(seq));
+            let _ = tx.send(r);
+        });
+        match rx.recv_timeout(SEQUENCE_LIMIT) {
+            Ok(Ok(c)) => {
+                for (i, v) in c.iter().enumerate() {
+                    counts[i] += v;
+                }
+            }
+            Ok(Err(panic)) => std::panic::resume_unwind(panic),
+            Err(_) => panic!(
+                "lease model: sequence {seq} did not finish in {SEQUENCE_LIMIT:?}: deadlock \
+                 (replay with NEKOTERM_LEASE_MODEL_SEED={seq})"
+            ),
+        }
     }
     eprintln!(
         "lease model: {n} sequences x {ROUNDS} rounds x {THREADS} threads x {OPS_PER_ROUND} ops in {:?}",
@@ -493,5 +527,39 @@ fn leases_match_the_spec_model_on_random_sequences() {
     eprintln!(
         "lease model: operation counts lease/with/release/watch/drop_watch/store_call/lock/unlock/rekey = {:?}",
         &counts[..9]
+    );
+}
+
+/// Follow-up, not a spec property: a `Vault::lock` that lands while `unlock` derives its key does
+/// nothing (no key is held yet, `lock` sees `had == false` and does not bump the generation), and
+/// then `unlock` caches the key: the lock is lost. The KDF cost is stored in the vault row, so a
+/// vault created with a costly setting makes the derivation long enough to land the lock in it.
+/// Ignored because it fails today.
+#[test]
+#[ignore = "lock during unlock is lost (follow-up)"]
+fn a_lock_during_unlock_is_not_lost() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let a = Store::open_in_dir(dir.path()).expect("store");
+    let slow = crate::crypto::KdfParams {
+        m_kib: 64 * 1024,
+        t: 3,
+        p: 1,
+    };
+    a.vault().with_params(slow).init("pw").expect("init");
+    a.vault().lock();
+    // How long one derivation takes here.
+    let t0 = Instant::now();
+    a.vault().verify_password("pw").expect("verify");
+    let derive = t0.elapsed();
+    let a2 = a.clone();
+    let unlocker = std::thread::spawn(move || a2.vault().unlock("pw"));
+    // Land in the middle of the derivation.
+    std::thread::sleep(derive / 2);
+    a.vault().lock(); // the user's lock: no key held yet, so nothing happens
+    unlocker.join().expect("unlock thread").expect("unlock");
+    // The lock was requested after unlock began, so the vault should end up locked.
+    assert!(
+        !a.vault().is_unlocked(),
+        "the vault is unlocked although lock() was called while unlock was running (derivation took {derive:?})"
     );
 }

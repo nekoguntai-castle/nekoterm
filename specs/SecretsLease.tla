@@ -99,6 +99,10 @@ TakeTok(t) == \* Store::lock_token: one atomic load of the generation
     /\ pc' = [pc EXCEPT ![t] = "dec"] /\ tok' = [tok EXCEPT ![t] = gen]
     /\ UNCHANGED <<LS, OB, bg, snap, GH>>
 
+\* Decrypt over-approximates the code: `Vault::get_on` runs inside `with_read_tx` (connection mutex
+\* held) and `key_on` refuses a key the database no longer matches (vault.rs:148-170,
+\* store.rs:233-245). Here the step runs outside the connection mutex and accepts a stale key
+\* (`stale` is not looked at): more behaviours than the code has, so a pass still covers it.
 Decrypt(t) == \* needs the key; without it the task gives up
     /\ pc[t] = "dec"
     /\ IF keyHeld THEN /\ pc' = [pc EXCEPT ![t] = "mk"] /\ UNCHANGED tok
@@ -316,6 +320,10 @@ NoLostDelivery ==
 \* Known, harmless (SecretsLeaseSpurious.cfg): a watch registered after a lock whose `deliver` has
 \* not yet taken its snapshot is told about that earlier lock, so it can fire with a current token.
 WatchFiresOnlyAfterItsLock == \A t \in Tasks : wst[t] = "fired" => wtok[t] # gen
+
+\* Known, harmless (SecretsLeaseSpuriousCell.cfg): the same for a lease. A lease born after a lock
+\* whose `deliver` has not yet taken its snapshot is wiped by that lock with a current token.
+CellWipedOnlyAfterItsLock == \A t \in Tasks : cst[t] = "wiped" => ctok[t] # gen
 
 \* Liveness. After a lock, every live lease is wiped and every watch fires.
 LockWipesLeases == \A o \in Tasks :
