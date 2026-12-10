@@ -159,15 +159,15 @@ try {
     Check 'a tag on the same commit passes' (-not (& $threw { Assert-TagMatches 'v1' $c1 $c1 }))
     $notes = Get-ReleaseNotesText $ver 'RWTESTKEY'
     Check 'release notes name the version, the key id and the verify command' ($notes -match [regex]::Escape("NekoTerm $ver") -and $notes -match 'EA8BA53E8E3CAB99' -and $notes -match 'minisign -Vm')
-    $r = Run 'publish-github-release.ps1' (@('-Dir', $dir3, '-Version', '1.2.3', '-Minisign', $Minisign, '-Arches', 'arm64', '-DryRun'))
+    $r = Run 'publish-github-release.ps1' (@('-Dir', $dir3, '-Version', '1.2.3', '-Minisign', $Minisign, '-Arches', 'arm64', '-WindowsOnly', '-DryRun'))
     Check 'publish refuses a final version without -AllowFinal' ($r.Exit -ne 0 -and $r.Out -match 'owner')
     # dry run with a correctly signed folder: needs the throwaway public key, so verify through -PubKeyFile
     Set-Content ($dir3 + '.commit.txt') $c1
-    $r = Run 'publish-github-release.ps1' @('-Dir', $dir3, '-Version', $ver, '-Minisign', $Minisign, '-Arches', 'arm64', '-DryRun', '-ExpectedCommit', $c1, '-PubKeyFile', $u.Pub, '-KeyId', $u.Id)
+    $r = Run 'publish-github-release.ps1' @('-Dir', $dir3, '-Version', $ver, '-Minisign', $Minisign, '-Arches', 'arm64', '-WindowsOnly', '-DryRun', '-ExpectedCommit', $c1, '-PubKeyFile', $u.Pub, '-KeyId', $u.Id)
     Check "publish -DryRun runs the local checks and plans the upload (exit $($r.Exit))" ($r.Exit -eq 0 -and $r.Out -match 'DRY RUN' -and $r.Out -match 'would upload' -and $r.Out -match 'prerelease=true' -and $r.Out -match 'make_latest=false')
-    $r = Run 'publish-github-release.ps1' @('-Dir', $dir3, '-Version', $ver, '-Minisign', $Minisign, '-Arches', 'arm64', '-DryRun', '-ExpectedCommit', $c1, '-PubKeyFile', $a.Pub, '-KeyId', $u.Id)
+    $r = Run 'publish-github-release.ps1' @('-Dir', $dir3, '-Version', $ver, '-Minisign', $Minisign, '-Arches', 'arm64', '-WindowsOnly', '-DryRun', '-ExpectedCommit', $c1, '-PubKeyFile', $a.Pub, '-KeyId', $u.Id)
     Check 'publish -DryRun refuses signatures that do not match the public key' ($r.Exit -ne 0)
-    $r = Run 'publish-github-release.ps1' @('-Dir', $dir3, '-Version', $ver, '-Minisign', $Minisign, '-Arches', 'arm64', '-DryRun', '-PubKeyFile', $u.Pub, '-KeyId', $u.Id)
+    $r = Run 'publish-github-release.ps1' @('-Dir', $dir3, '-Version', $ver, '-Minisign', $Minisign, '-Arches', 'arm64', '-WindowsOnly', '-DryRun', '-PubKeyFile', $u.Pub, '-KeyId', $u.Id)
     Check 'publish refuses when the tag does not exist locally' ($r.Exit -ne 0 -and $r.Out -match 'does not exist in this repository')
     $r = Run 'release.ps1' @('-ConptyDir', $work, '-Sign', '-AllowFinal', '-Arch', 'arm64', '-Minisign', $Minisign, '-KeyStorePath', (Join-Path $work 'nostorek.dpapi'))
     Check 'release.ps1 -Sign stops before any build when there is no stored key' ($r.Exit -eq 2 -and $r.Out -match 'no stored signing key')
@@ -244,13 +244,13 @@ try {
     $rec = $dir3 + '.commit.txt'
     Check 'the commit record sits next to the folder, not inside it' (Ok { (Get-CommitRecordPath $dir3) -ceq $rec })
     Remove-Item -LiteralPath $rec -Force
-    $r = Run 'publish-github-release.ps1' @('-Dir', $dir3, '-Version', $ver, '-Minisign', $Minisign, '-Arches', 'arm64', '-DryRun', '-ExpectedCommit', $c1, '-PubKeyFile', $u.Pub, '-KeyId', $u.Id)
+    $r = Run 'publish-github-release.ps1' @('-Dir', $dir3, '-Version', $ver, '-Minisign', $Minisign, '-Arches', 'arm64', '-WindowsOnly', '-DryRun', '-ExpectedCommit', $c1, '-PubKeyFile', $u.Pub, '-KeyId', $u.Id)
     Check 'publish refuses a folder with no commit record' ($r.Exit -ne 0 -and $r.Out -match 'commit record')
     Set-Content $rec $c2
-    $r = Run 'publish-github-release.ps1' @('-Dir', $dir3, '-Version', $ver, '-Minisign', $Minisign, '-Arches', 'arm64', '-DryRun', '-ExpectedCommit', $c1, '-PubKeyFile', $u.Pub, '-KeyId', $u.Id)
+    $r = Run 'publish-github-release.ps1' @('-Dir', $dir3, '-Version', $ver, '-Minisign', $Minisign, '-Arches', 'arm64', '-WindowsOnly', '-DryRun', '-ExpectedCommit', $c1, '-PubKeyFile', $u.Pub, '-KeyId', $u.Id)
     Check 'publish refuses a folder built at another commit than the tag' ($r.Exit -ne 0 -and $r.Out -match 'were\s+built\s+at')
     Set-Content $rec $c1
-    $r = Run 'publish-github-release.ps1' @('-Dir', $dir3, '-Version', $ver, '-Minisign', $Minisign, '-Arches', 'arm64', '-DryRun', '-ExpectedCommit', $c1, '-PubKeyFile', $u.Pub, '-KeyId', $u.Id)
+    $r = Run 'publish-github-release.ps1' @('-Dir', $dir3, '-Version', $ver, '-Minisign', $Minisign, '-Arches', 'arm64', '-WindowsOnly', '-DryRun', '-ExpectedCommit', $c1, '-PubKeyFile', $u.Pub, '-KeyId', $u.Id)
     Check "publish -DryRun passes with a matching commit record (exit $($r.Exit))" ($r.Exit -eq 0 -and $r.Out -match 'DRY RUN')
 
     # ---- 10. existing releases: the list (first 100) and the tag lookup
@@ -271,7 +271,7 @@ try {
     $r = Run '..\ci\sign-release-assets.ps1' @('-Dir', $dirF, '-Version', '1.2.3', '-Minisign', $Minisign, '-Arches', 'arm64', '-KeyId', $u.Id, '-KeyFromStore', '-StorePath', $storeU)
     Check 'sign-release-assets.ps1 itself has no final-version guard (the guards are in release.ps1 and publish)' ($r.Exit -eq 0)
     Set-Content ($dirF + '.commit.txt') $c1
-    $r = Run 'publish-github-release.ps1' @('-Dir', $dirF, '-Version', '1.2.3', '-AllowFinal', '-Minisign', $Minisign, '-Arches', 'arm64', '-DryRun', '-ExpectedCommit', $c1, '-PubKeyFile', $u.Pub, '-KeyId', $u.Id)
+    $r = Run 'publish-github-release.ps1' @('-Dir', $dirF, '-Version', '1.2.3', '-AllowFinal', '-Minisign', $Minisign, '-Arches', 'arm64', '-WindowsOnly', '-DryRun', '-ExpectedCommit', $c1, '-PubKeyFile', $u.Pub, '-KeyId', $u.Id)
     Check 'a final release plans make_latest=legacy and prerelease=false' ($r.Exit -eq 0 -and $r.Out -match 'make_latest=legacy' -and $r.Out -match 'prerelease=false')
 
     # ---- 12. the key store: only a folder this run made is locked down; replacing keeps a backup until the read-back passes
@@ -502,9 +502,13 @@ try {
     } finally { Remove-Item Function:\Invoke-RestMethod -ErrorAction SilentlyContinue }
 
     # the GitHub script: -Forgejo is optional and only chains the mirror
-    $gp = @('-Dir', $dir3, '-Version', $ver, '-Minisign', $Minisign, '-Arches', 'arm64', '-DryRun', '-ExpectedCommit', $c1, '-PubKeyFile', $u.Pub, '-KeyId', $u.Id)
+    $gp = @('-Dir', $dir3, '-Version', $ver, '-Minisign', $Minisign, '-Arches', 'arm64', '-WindowsOnly', '-DryRun', '-ExpectedCommit', $c1, '-PubKeyFile', $u.Pub, '-KeyId', $u.Id)
     $r = Run 'publish-github-release.ps1' $gp
     Check 'publish-github-release.ps1 without -Forgejo does not mention the mirror' ($r.Exit -eq 0 -and $r.Out -notmatch 'Forgejo')
+    $r = Run 'publish-github-release.ps1' @('-Dir', $dir3, '-Version', $ver, '-Minisign', $Minisign, '-Arches', 'arm64', '-DryRun', '-ExpectedCommit', $c1, '-PubKeyFile', $u.Pub, '-KeyId', $u.Id)
+    Check 'publish-github-release.ps1 refuses a release without macOS or Linux files unless -WindowsOnly is given' ($r.Exit -ne 0 -and $r.Out -match 'WindowsOnly' -and $r.Out -notmatch 'DRY RUN')
+    $r = Run 'publish-github-release.ps1' @('-Dir', $dir3, '-Version', $ver, '-Minisign', $Minisign, '-Arches', 'arm64', '-WindowsOnly', '-MacOsArches', 'arm64', '-DryRun')
+    Check '-WindowsOnly together with -MacOsArches is refused' ($r.Exit -ne 0 -and $r.Out -match 'together')
 
     # ---- 15. review fixes: host rules, redirects, rebased downloads, paging, FromGitHub checks, preflight, mirror wrapper
     $env:FORGEJO_TOKEN = $fjTok
@@ -690,7 +694,7 @@ try {
         $o = & { $script:ok3 = Invoke-ForgejoMirror $good @{ Version = $ver } @() } *>&1 | Out-String
         Check 'a successful mirror returns true' ($script:ok3 -eq $true -and $o -match 'mirrored')
 
-        $gp2 = @{ Dir = $dir3; Version = $ver; Minisign = $Minisign; Arches = @('arm64'); DryRun = $true; ExpectedCommit = $c1; PubKeyFile = $u.Pub; KeyId = $u.Id; Forgejo = $true; RemoteUrl = $remoteCreds; ForgejoHost = 'forge.example.test' }
+        $gp2 = @{ Dir = $dir3; Version = $ver; Minisign = $Minisign; Arches = @('arm64'); WindowsOnly = $true; DryRun = $true; ExpectedCommit = $c1; PubKeyFile = $u.Pub; KeyId = $u.Id; Forgejo = $true; RemoteUrl = $remoteCreds; ForgejoHost = 'forge.example.test' }
         $ghs = Join-Path $here 'publish-github-release.ps1'
         $runGh = { param($P, $Http) $global:LASTEXITCODE = 0; try { $o = & $ghs @P -HttpInvoker $Http *>&1 | Out-String; $c = $LASTEXITCODE } catch { $o = $_.Exception.Message; $c = 1 }; $script:last = $o; [pscustomobject]@{ Exit = $c; Out = ($o -replace '\s*\r?\n\s*', ' ') } }
         $S = New-FakeState $c1
@@ -813,6 +817,7 @@ Write-Host 'ok: New-HttpInvoker stopped on missing InFile'
                 [void]$arts.Add([pscustomobject]@{ id = $id; name = $n; expired = $false; archive_download_url = "$ghApi/actions/artifacts/$id/zip"; workflow_run = [pscustomobject]@{ head_sha = $c1 }; file = (Join-Path $zips "$n.zip") }); $id++
             }
         }
+        if ($K["ExpiredDup"]) { foreach ($x in @($arts)) { [void]$arts.Add([pscustomobject]@{ id = $id; name = $x.name; expired = $true; archive_download_url = "$ghApi/actions/artifacts/$id/zip"; workflow_run = $x.workflow_run; file = $x.file }); $id++ } }
         $jobs = @('check tag and version', 'build macos arm64', 'build linux x64', 'build arm64') | ForEach-Object {
             $c = if ($_ -eq 'build arm64') { 'skipped' } elseif ($_ -eq $K["FailJob"]) { 'failure' } else { 'success' }
             [pscustomobject]@{ name = $_; conclusion = $c }
@@ -850,6 +855,8 @@ Write-Host 'ok: New-HttpInvoker stopped on missing InFile'
     Check 'it made only GET requests and left no staging folder' (-not @($ux.S.Calls | Where-Object { $_ -notlike 'GET *' }) -and (& $stages) -eq 0)
     $r = RunUx $ux
     Check 'running it again on the same folder is refused (the files are already there)' ($r.Exit -ne 0 -and $r.Files.Count -eq 10)
+    $r = RunUx (New-UxCase 'ux-exp' @{ ExpiredDup = $true })
+    Check 'expired artifacts of the same name (after a re-run) are left out' ($r.Exit -eq 0 -and $r.Files.Count -eq 10)
     $r = RunUx (New-UxCase 'ux-hash' @{ WrongHash = $true })
     Check 'a file that does not match the run manifest is refused and nothing is added' ($r.Exit -ne 0 -and $r.Out -match "run's\s+manifest\s+says" -and $r.Files.Count -eq 6)
     $r = RunUx (New-UxCase 'ux-job' @{ FailJob = 'build linux x64' })

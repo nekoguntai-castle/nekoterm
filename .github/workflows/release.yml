@@ -134,7 +134,7 @@ jobs:
           $m = Select-String -LiteralPath rust-toolchain.toml -Pattern '^\s*channel\s*=\s*"([^"]+)"'
           if (-not $m) { throw 'no channel in rust-toolchain.toml' }
           $channel = $m.Matches[0].Groups[1].Value
-          rustup --version
+          $env:RUSTUP_AUTO_INSTALL = '0'; rustup --version; Remove-Item Env:RUSTUP_AUTO_INSTALL   # only look; the next line installs (see check-windows-build-tools.ps1)
           rustup toolchain install $channel --profile minimal --no-self-update
           rustup target add --toolchain $channel ${{ matrix.target }}
           $v = (& rustc "+$channel" --version)
@@ -232,7 +232,7 @@ jobs:
           set -euo pipefail
           channel=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml | head -n 1)
           [ -n "$channel" ] || { echo "no channel in rust-toolchain.toml" >&2; exit 1; }
-          rustup --version
+          RUSTUP_AUTO_INSTALL=0 rustup --version   # only look; the next line installs (see check-windows-build-tools.ps1)
           rustup toolchain install "$channel" --profile minimal --no-self-update
           rustup target add --toolchain "$channel" "${{ matrix.target }}"
           v=$(rustc "+$channel" --version)
@@ -370,7 +370,7 @@ jobs:
           set -euo pipefail
           channel=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml | head -n 1)
           [ -n "$channel" ] || { echo "no channel in rust-toolchain.toml" >&2; exit 1; }
-          rustup --version
+          RUSTUP_AUTO_INSTALL=0 rustup --version   # only look; the next line installs (see check-windows-build-tools.ps1)
           rustup toolchain install "$channel" --profile minimal --no-self-update
           rustup target add --toolchain "$channel" "${{ matrix.target }}"
           v=$(rustc "+$channel" --version)
