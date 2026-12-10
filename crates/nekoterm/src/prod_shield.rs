@@ -1647,6 +1647,96 @@ mod tests {
     }
 
     #[test]
+    fn the_firewall_sees_a_destructive_command_behind_shell_syntax() {
+        let must_hit = [
+            "sleep 1 & rm -rf /",
+            "sleep 1 &rm -rf /",
+            "bash -ec \"rm -rf /\"",
+            "bash -xc 'rm -rf /'",
+            "bash -lec \"rm -rf /\"",
+            "sh -c \"rm -rf /\"",
+            "zsh -c \"rm -rf /\"",
+            "sudo bash -ec \"rm -rf /\"",
+            "if true; then rm -rf /; fi",
+            "for d in a b; do rm -rf /; done",
+            "while true; do rm -rf /; done",
+            "true || ! rm -rf /",
+            "if false; then echo a; else rm -rf /; fi",
+            "if false; then echo a; elif true; then rm -rf /; fi",
+            "time rm -rf /",
+            "$(rm -rf /)",
+            "echo $(rm -rf /)",
+            "echo \"$(rm -rf /)\"",
+            "`rm -rf /`",
+            "echo `rm -rf /`",
+            "echo \"`rm -rf /`\"",
+            "(rm -rf /)",
+            "{ rm -rf /; }",
+            "(sleep 1; rm -rf /)",
+            "bash -c \"sleep 1 & rm -rf /\"",
+            "rm -rf $HOME/",
+            "rm -rf ${HOME}/",
+            "rm -rf $HOME",
+            "rm -rf ~/",
+            "rm -rf ~",
+            "rm -rf \"$HOME/\"",
+            "rm -rf $HOME/*",
+            "rm -rf ~/*",
+        ];
+        let mut missed = Vec::new();
+        for cmd in must_hit {
+            if inspect_command(cmd, &[]).is_none() {
+                missed.push(cmd);
+            }
+        }
+        assert!(missed.is_empty(), "no firewall hit for: {missed:#?}");
+    }
+
+    #[test]
+    fn the_firewall_does_not_flag_shell_syntax_around_safe_commands() {
+        let safe = [
+            "echo \"a & b\"",
+            "echo 'rm -rf / & x'",
+            "echo \"(rm -rf /)\"",
+            "echo \"rm -rf /\"",
+            "echo 'rm -rf /; fi'",
+            "git commit -m \"fix (rm -rf /) docs\"",
+            "sleep 1 & ls",
+            "ls 2>&1",
+            "ls &> /dev/null",
+            "ls >&2",
+            "if true; then echo hi; fi",
+            "for d in a b; do echo $d; done",
+            "echo $(date)",
+            "echo \"$(date)\"",
+            "echo `date`",
+            "(cd /tmp && ls)",
+            "{ echo a; }",
+            "echo {a,b}",
+            "bash -ec \"ls -la\"",
+            "bash -c 'echo a & b'",
+            "sh -c \"sleep 1 & echo done\"",
+            "rm -rf $HOME/projects/build",
+            "rm -rf ${HOME}/.cache/x",
+            "rm -rf ~/projects/build",
+            "echo $(rm -rf ./build)",
+            "rm -rf ./build && echo done &",
+            "INSERT INTO t (a) VALUES (1);",
+            "DELETE FROM t WHERE id IN (1, 2);",
+        ];
+        let mut flagged = Vec::new();
+        for cmd in safe {
+            if let Some(h) = inspect_command(cmd, &[]) {
+                flagged.push((cmd, h.rule));
+            }
+        }
+        assert!(
+            flagged.is_empty(),
+            "unexpected firewall hit for: {flagged:#?}"
+        );
+    }
+
+    #[test]
     fn firewall_allows_safe_everyday_commands() {
         let safe = [
             "ls -la",
