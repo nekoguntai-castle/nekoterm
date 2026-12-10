@@ -1632,4 +1632,58 @@ mod tests {
             );
         }
     }
+
+    /// E-2 (Unix only: runs the real script with `/bin/sh`): a failed update puts the old version
+    /// back and starts it again; the app is not left closed.
+    #[cfg(unix)]
+    #[test]
+    fn linux_script_relaunches_the_old_version_after_a_failed_update() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let install = dir.path().join("install");
+        let staged = install.join(".nekoterm-update-1");
+        std::fs::create_dir_all(&staged).unwrap();
+        let marker = dir.path().join("relaunched");
+        let old = install.join("nekoterm");
+        std::fs::write(
+            &old,
+            format!("#!/bin/sh\necho old > '{}'\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(install.join("install-manifest.txt"), "old").unwrap();
+        // The staged directory has no binary: the update fails after the app has exited.
+        let mut gone = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let pid = gone.id();
+        gone.wait().unwrap();
+        let log = dir.path().join("update.log");
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(STATIC_LINUX_SCRIPT)
+            .arg("sh")
+            .arg(&staged)
+            .arg(&install)
+            .arg(pid.to_string())
+            .arg(dir.path().join("update.tar.gz"))
+            .arg(&log)
+            .status()
+            .unwrap();
+        assert!(!status.success());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(marker.exists(), "the old version was not started again");
+        assert_eq!(std::fs::read(install.join("install-manifest.txt")).unwrap(), b"old");
+    }
+
+    /// E-2: the macOS script starts the old app again when it fails after the app has exited.
+    #[test]
+    fn macos_script_relaunches_the_old_app_after_a_failed_update() {
+        let cleanup = STATIC_MACOS_SCRIPT.split("trap cleanup").next().unwrap();
+        assert!(cleanup.contains("open -n \"$app\""), "no relaunch in cleanup");
+    }
 }
