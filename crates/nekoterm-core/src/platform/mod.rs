@@ -713,6 +713,14 @@ pub fn is_dangerous_edit_extension(name: &str) -> bool {
     DANGEROUS.iter().any(|d| ext.eq_ignore_ascii_case(d))
 }
 
+/// Is `name` a plain text type that a desktop opener (`xdg-open`) will show in an editor? The
+/// fallback for a missing GUI editor accepts only these (and names without an extension): the
+/// deny-list of [`is_dangerous_edit_extension`] cannot know every type a desktop launches.
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+pub(crate) fn is_text_edit_name(_name: &str) -> bool {
+    true
+}
+
 /// Pure Linux `$VISUAL` / `$EDITOR` selection: accepts only a single safe GUI editor command
 /// without shell metacharacters (terminal-only editors like `vim` or `nano` cannot run without a
 /// TTY here, so the caller falls back to `xdg-open`).
@@ -1353,6 +1361,37 @@ mod tests {
         }
     }
 
+    /// E-3: the xdg-open fallback takes text types only; launchers and packages the deny-list
+    /// does not know are refused.
+    #[test]
+    fn text_edit_names_are_an_allow_list() {
+        for bad in [
+            "app.jnlp",
+            "pkg.deb",
+            "pkg.rpm",
+            "setup.run",
+            "tool.bin",
+            "x.flatpakref",
+            "x.snap",
+            "photo.png",
+            "a.out",
+        ] {
+            assert!(!is_text_edit_name(bad), "should refuse {bad}");
+        }
+        for ok in [
+            "config.toml",
+            "notes.TXT",
+            "README.md",
+            ".env",
+            ".bashrc",
+            "script.sh",
+            "main.rs",
+            "data.json",
+            "Makefile",
+        ] {
+            assert!(is_text_edit_name(ok), "should allow {ok}");
+        }
+    }
     #[test]
     fn linux_editor_command_picks_safe_gui_editors_only() {
         assert_eq!(

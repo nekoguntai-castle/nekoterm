@@ -358,35 +358,44 @@ pub(super) fn open_in_file_manager(dir: &Path) -> std::io::Result<()> {
 
 /// The command that opens `path` in a text editor (`open -t` on macOS; safe GUI `$VISUAL`/`$EDITOR`
 /// or `xdg-open` on Linux after extension filtering). The AI API key is not passed on.
-fn editor_command(path: &Path) -> std::process::Command {
+#[cfg(target_os = "macos")]
+fn editor_command(path: &Path) -> std::io::Result<std::process::Command> {
     let arg = guard_dash_arg(path);
-    #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut c = crate::platform::child_command("open");
-        c.arg("-t");
+    let mut cmd = crate::platform::child_command("open");
+    cmd.arg("-t");
+    cmd.arg(&arg);
+    Ok(cmd)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn editor_command(path: &Path) -> std::io::Result<std::process::Command> {
+    let visual = std::env::var("VISUAL").ok();
+    let editor = std::env::var("EDITOR").ok();
+    editor_command_with(path, visual.as_deref(), editor.as_deref())
+}
+
+/// [`editor_command`] for given `$VISUAL` and `$EDITOR` values.
+#[cfg(not(target_os = "macos"))]
+fn editor_command_with(
+    path: &Path,
+    visual: Option<&str>,
+    editor: Option<&str>,
+) -> std::io::Result<std::process::Command> {
+    let arg = guard_dash_arg(path);
+    let mut cmd = if let Some((prog, args)) = super::linux_editor_command(visual, editor) {
+        let mut c = crate::platform::child_command(prog);
+        c.args(args);
         c
-    };
-    #[cfg(not(target_os = "macos"))]
-    let mut cmd = {
-        let visual = std::env::var("VISUAL").ok();
-        let editor = std::env::var("EDITOR").ok();
-        if let Some((prog, args)) =
-            super::linux_editor_command(visual.as_deref(), editor.as_deref())
-        {
-            let mut c = crate::platform::child_command(prog);
-            c.args(args);
-            c
-        } else {
-            crate::platform::child_command("xdg-open")
-        }
+    } else {
+        crate::platform::child_command("xdg-open")
     };
     cmd.arg(&arg);
-    cmd
+    Ok(cmd)
 }
 
 /// Open a local file strictly in a text editor.
 pub(super) fn open_in_editor(path: &Path) -> std::io::Result<()> {
-    spawn_detached_and_reap(editor_command(path))
+    spawn_detached_and_reap(editor_command(path)?)
 }
 
 fn cstr_path(p: &Path) -> std::io::Result<std::ffi::CString> {
@@ -789,7 +798,7 @@ mod tests {
     #[test]
     fn helper_programs_do_not_inherit_the_ai_api_key() {
         let p = Path::new("/tmp/x");
-        for cmd in [file_manager_command(p), editor_command(p)] {
+        for cmd in [file_manager_command(p), editor_command(p).unwrap()] {
             assert!(
                 cmd.get_envs()
                     .any(|(k, v)| k == crate::spec::AI_API_KEY_ENV && v.is_none()),
@@ -1006,4 +1015,23 @@ pub(super) fn hostname() -> Option<String> {
     }
     let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len() - 1);
     Some(String::from_utf8_lossy(&buf[..end]).into_owned())
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+mod editor_tests {
+    use super::*;
+
+    /// E-3: with no GUI editor set, the xdg-open fallback refuses a file type that is not text.
+    #[test]
+    fn xdg_open_fallback_refuses_launcher_files() {
+        for bad in ["app.jnlp", "pkg.deb", "setup.run"] {
+            let r = editor_command_with(Path::new(bad), None, None);
+            assert!(r.is_err(), "xdg-open fallback must refuse {bad}");
+        }
+        let ok = editor_command_with(Path::new("notes.txt"), None, None).unwrap();
+        assert_eq!(ok.get_program(), "xdg-open");
+        // A GUI editor from the environment opens any file the deny-list lets through.
+        let gui = editor_command_with(Path::new("app.jnlp"), Some("gedit"), None).unwrap();
+        assert_eq!(gui.get_program(), "gedit");
+    }
 }
