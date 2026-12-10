@@ -850,9 +850,14 @@ fn remove_rel_inner(
     let Some(meta) = cur.lstat(leaf_os)? else {
         return Ok(RemoveOutcome::Gone);
     };
+    let now = match meta.kind {
+        localfs::Kind::File => NowKind::File,
+        localfs::Kind::Dir => NowKind::Dir,
+        _ => NowKind::Other,
+    };
     if let Some(scanned) = scanned
         && meta.kind == localfs::Kind::File
-        && changed_since_scan(scanned, Some(meta.size), meta.mtime.map(i64::from))
+        && changed_since_scan(scanned, now, Some(meta.size), meta.mtime.map(i64::from))
     {
         return Ok(RemoveOutcome::SkippedChanged);
     }
@@ -877,11 +882,82 @@ fn remove_rel_inner(
 /// True when what is at the path now no longer matches what the scan saw, so a delete planned
 /// from the scan must not run. Directories are never "changed" (a delete of one is non-recursive
 /// and fails by itself when it still has content).
-pub fn changed_since_scan(scanned: &EntryMeta, size: Option<u64>, mtime_secs: Option<i64>) -> bool {
+pub fn changed_since_scan(
+    scanned: &EntryMeta,
+    now: NowKind,
+    size: Option<u64>,
+    mtime_secs: Option<i64>,
+) -> bool {
+    let _ = now;
     if scanned.is_dir {
         return false;
     }
     size != Some(scanned.size) || mtime_secs != scanned.mtime_secs
+}
+
+/// What kind of thing is at a path now, for [`changed_since_scan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NowKind {
+    File,
+    Dir,
+    /// A symbolic link or anything else.
+    Other,
+}
+
+/// Remembers the paths a batch of deletes left alone, so a directory that still holds one of them
+/// is skipped quietly instead of failing as "not empty".
+#[derive(Debug, Default)]
+pub struct KeptTracker {
+    kept: Vec<Vec<u8>>,
+}
+
+impl KeptTracker {
+    pub fn note_kept(&mut self, path: &[u8]) {
+        self.kept.push(path.to_vec());
+    }
+
+    /// True when a kept path lies below `dir`.
+    pub fn blocks_dir(&self, dir: &[u8]) -> bool {
+        let _ = dir;
+        false
+    }
+}
+
+/// Result of [`local_remove_batch`].
+#[derive(Debug, Default)]
+pub struct LocalRemoveBatch {
+    pub removed: usize,
+    pub skipped_changed: usize,
+    pub errors: Vec<(String, io::Error)>,
+}
+
+/// Remove `items` (deepest first, each with what the scan saw) under `root`. An item that changed
+/// since the scan is left alone, and so is a directory that still holds one.
+pub fn local_remove_batch(
+    root: &Path,
+    items: Vec<(String, Option<EntryMeta>)>,
+    cancelled: impl Fn() -> bool,
+) -> LocalRemoveBatch {
+    let mut out = LocalRemoveBatch::default();
+    let mut kept = KeptTracker::default();
+    for (rel, scanned) in items {
+        if cancelled() {
+            break;
+        }
+        if kept.blocks_dir(rel.as_bytes()) {
+            continue;
+        }
+        match local_remove_rel_checked(root, &rel, scanned.as_ref()) {
+            Ok(RemoveOutcome::Removed) => out.removed += 1,
+            Ok(RemoveOutcome::Gone) => {}
+            Ok(RemoveOutcome::SkippedChanged) => {
+                out.skipped_changed += 1;
+                kept.note_kept(rel.as_bytes());
+            }
+            Err(e) => out.errors.push((rel, e)),
+        }
+    }
+    out
 }
 
 /// What the scan saw at each remote path the actions delete, for [`changed_since_scan`] right
@@ -1811,16 +1887,21 @@ mod tests {
     #[test]
     fn changed_since_scan_compares_size_and_mtime_of_files_only() {
         let m = scanned_file(7, 100);
-        assert!(!changed_since_scan(&m, Some(7), Some(100)));
-        assert!(changed_since_scan(&m, Some(8), Some(100)));
-        assert!(changed_since_scan(&m, Some(7), Some(101)));
-        assert!(changed_since_scan(&m, None, Some(100)));
+        assert!(!changed_since_scan(&m, NowKind::File, Some(7), Some(100)));
+        assert!(changed_since_scan(&m, NowKind::File, Some(8), Some(100)));
+        assert!(changed_since_scan(&m, NowKind::File, Some(7), Some(101)));
+        assert!(changed_since_scan(&m, NowKind::File, None, Some(100)));
         let dir = EntryMeta {
             is_dir: true,
             size: 0,
             mtime_secs: Some(100),
         };
-        assert!(!changed_since_scan(&dir, Some(4096), Some(999)));
+        assert!(!changed_since_scan(
+            &dir,
+            NowKind::Dir,
+            Some(4096),
+            Some(999)
+        ));
     }
 
     #[test]
@@ -1862,6 +1943,107 @@ mod tests {
         let out = local_remove_rel_checked(&root, "victim.txt", Some(&fresh)).unwrap();
         assert_eq!(out, RemoveOutcome::Removed);
         assert!(!f.exists());
+    }
+
+    #[test]
+    fn a_kind_change_since_the_scan_counts_as_changed() {
+        let dir = EntryMeta {
+            is_dir: true,
+            size: 0,
+            mtime_secs: Some(100),
+        };
+        let file = scanned_file(7, 100);
+        assert!(!changed_since_scan(&dir, NowKind::Dir, Some(0), Some(999)));
+        assert!(changed_since_scan(&dir, NowKind::File, Some(7), Some(100)));
+        assert!(changed_since_scan(&dir, NowKind::Other, None, None));
+        assert!(changed_since_scan(&file, NowKind::Dir, Some(7), Some(100)));
+        assert!(changed_since_scan(
+            &file,
+            NowKind::Other,
+            Some(7),
+            Some(100)
+        ));
+        assert!(!changed_since_scan(
+            &file,
+            NowKind::File,
+            Some(7),
+            Some(100)
+        ));
+    }
+
+    #[test]
+    fn a_folder_replaced_by_a_file_since_the_scan_is_not_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let f = root.join("was_a_folder");
+        std::fs::write(&f, b"precious").unwrap();
+        let md = std::fs::metadata(&f).unwrap();
+        let scanned_dir = EntryMeta {
+            is_dir: true,
+            size: 0,
+            mtime_secs: md
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|d| d.as_secs() as i64),
+        };
+        let out = local_remove_rel_checked(&root, "was_a_folder", Some(&scanned_dir)).unwrap();
+        assert_eq!(out, RemoveOutcome::SkippedChanged);
+        assert_eq!(std::fs::read(&f).unwrap(), b"precious");
+    }
+
+    #[test]
+    fn a_folder_that_keeps_a_changed_child_is_skipped_without_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        std::fs::create_dir(root.join("d")).unwrap();
+        let child = root.join("d").join("c.txt");
+        std::fs::write(&child, b"old").unwrap();
+        let md = std::fs::metadata(&child).unwrap();
+        let child_scan = EntryMeta {
+            is_dir: false,
+            size: md.len(),
+            mtime_secs: md
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|d| d.as_secs() as i64),
+        };
+        let dir_scan = EntryMeta {
+            is_dir: true,
+            size: 0,
+            mtime_secs: None,
+        };
+        std::fs::write(&child, b"changed after the scan").unwrap();
+        let batch = local_remove_batch(
+            &root,
+            vec![
+                ("d/c.txt".to_string(), Some(child_scan)),
+                ("d".to_string(), Some(dir_scan)),
+            ],
+            || false,
+        );
+        assert_eq!(batch.skipped_changed, 1);
+        assert_eq!(batch.removed, 0);
+        assert!(
+            batch.errors.is_empty(),
+            "the folder must not fail as not empty: {:?}",
+            batch.errors
+        );
+        assert!(child.exists());
+    }
+
+    #[test]
+    fn kept_tracker_blocks_only_folders_above_a_kept_path() {
+        let mut k = KeptTracker::default();
+        k.note_kept(b"a/b/c.txt");
+        assert!(k.blocks_dir(b"a/b"));
+        assert!(k.blocks_dir(b"a"));
+        assert!(!k.blocks_dir(b"a/b/c.txt"));
+        assert!(!k.blocks_dir(b"a/bc"));
+        assert!(!k.blocks_dir(b"x"));
     }
 
     #[test]
