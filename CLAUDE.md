@@ -65,6 +65,7 @@ scripts/e2e-serial.sh                      # serial tabs on a pty pair: open, ty
 scripts/e2e-logging.sh                     # session logs: text/raw, no escapes in text, typed secrets absent (telnet and a local shell), start-up tabs log, one file per tab, rotation, folder modes, stop/start; needs the telnet fixture
 scripts/e2e-deep-links.sh                  # ssh:// and telnet:// links, command line; needs both fixtures
 scripts/e2e-keychain-wait.sh               # "Waiting for the system keychain" against a fake secret service; no fixture
+scripts/e2e-tmux.sh                        # tmux control mode ("Open tmux session as tabs") against a private tmux server: attach, new window, close window, detach, attach again; needs tmux 3.2+, no fixture
 crates/nekoterm-core/tests/fixture/fixture.sh stop
 crates/nekoterm-core/tests/fixture/telnet-fixture.sh stop
 ```

@@ -160,7 +160,7 @@ group is `scripts/ci/e2e-groups.txt`:
 
 | group | needs | scripts |
 |---|---|---|
-| `gui` | nothing (own fake devices and servers) | `e2e-autolock.sh`, `e2e-shell-integration.sh`, `e2e-update.sh`, `e2e-keychain-wait.sh`, `e2e-bindings.sh`, `e2e.sh`, `e2e-serial.sh` |
+| `gui` | nothing (own fake devices and servers) | `e2e-autolock.sh`, `e2e-shell-integration.sh`, `e2e-tmux.sh`, `e2e-update.sh`, `e2e-keychain-wait.sh`, `e2e-bindings.sh`, `e2e.sh`, `e2e-serial.sh` |
 | `ssh-1` | SSH fixture | `e2e-batch.sh`, `e2e-x11.sh`, `e2e-focus.sh`, `e2e-secrets.sh` |
 | `ssh-2` | SSH fixture | `e2e-sftp-browser.sh`, `e2e-app.sh`, `e2e-panes.sh`, `e2e-paths.sh`, `e2e-ssh.sh` |
 | `mixed` | telnet fixture (`e2e-telnet.sh`, `e2e-logging.sh`), both (`e2e-deep-links.sh`) or SSH (`e2e-quick-commands.sh`, `e2e-secrets-offers.sh`) | `e2e-quick-commands.sh`, `e2e-logging.sh`, `e2e-telnet.sh`, `e2e-deep-links.sh`, `e2e-secrets-offers.sh` |
@@ -180,7 +180,8 @@ listed as `allow-skip` lines (none today: the CI image pre-bakes PowerShell 7.7.
 publishes for the release asset, so the pwsh part of `test-shell-snippets.sh` runs; the Windows runs
 stay in `pwsh_snippet.rs`). Every script of a group runs even after one failed; in CI, `E2E_JOBS=5`
 runs up to five scripts concurrently per group (staggered by 2 seconds to reduce Xvfb display-picking
-races, with non-interleaved grouped logs printed as each script finishes). To avoid redundant work in
+races, with non-interleaved grouped logs printed as each script finishes). Every Xvfb a script in
+`scripts/` starts runs with `-noreset` (`scripts/ci/test-xvfb-noreset.sh` checks it). To avoid redundant work in
 CI, `e2e-run.sh` exports `NEKOTERM_E2E_DEFER_PNG=1` (visual-review `shot` calls keep raw `.xwd` dumps
 and only batch-encode them to `.png` via `scripts/xwd2png.py --batch` if the script fails, deleting
 them on pass; pixel-asserted screenshots always use `shot_png` immediately), `NEKOTERM_XINPUT_TYPE_DELAY=0.01`,
