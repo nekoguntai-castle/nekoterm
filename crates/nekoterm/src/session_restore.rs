@@ -1172,6 +1172,23 @@ mod tests {
         assert!(read(dir.path()).is_none());
     }
 
+    #[test]
+    fn failed_write_does_not_record_the_generation_so_the_same_one_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap = SessionSnapshot::build(vec![tab("t")], 0);
+        let g = next_save_gen();
+        // A directory where the file goes makes the final rename fail.
+        std::fs::create_dir(dir.path().join(FILE)).unwrap();
+        assert!(sync_file_gen(dir.path(), Some(&snap), g).is_err());
+        std::fs::remove_dir(dir.path().join(FILE)).unwrap();
+        // The failed attempt must not have marked `g` as written.
+        sync_file_gen(dir.path(), Some(&snap), g).unwrap();
+        assert!(
+            read(dir.path()).is_some(),
+            "the retry of a failed generation must write the file"
+        );
+    }
+
     fn tab(name: &str) -> RestoredTab {
         RestoredTab {
             title: name.into(),
