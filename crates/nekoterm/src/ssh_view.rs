@@ -1752,6 +1752,11 @@ impl SshView {
         )
     }
 
+    /// The forwards this pane's start lists (from its bookmark), as the live ones are compared to.
+    pub fn configured_forwards(&self) -> Vec<nekoterm_core::ssh::ForwardSpec> {
+        self.start.opts.forwards.clone()
+    }
+
     /// Live port-forwarding backend for this running SSH pane (`None` when not connected).
     pub fn forwards_backend(&self) -> Option<Arc<dyn crate::forwards_ui::ForwardBackend>> {
         if !matches!(self.state, State::Running) {

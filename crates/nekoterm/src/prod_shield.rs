@@ -189,6 +189,25 @@ impl PaneEnv {
     }
 }
 
+/// The command firewall reads the line at the cursor when Enter is pressed. With prompt marks
+/// (OSC 133, shell integration) it knows where the command starts; without them it only has
+/// the screen, so a command typed over several lines or after a long prompt may be seen in
+/// part. A Production pane in that state is "limited": the badge says so.
+pub fn firewall_limited(is_production: bool, firewall_on: bool, marks_seen: bool) -> bool {
+    is_production && firewall_on && !marks_seen
+}
+
+/// The word added to the Production badge of a limited pane.
+pub const LIMITED_WORD: &str = "limited";
+
+/// What the tooltip says about a limited pane.
+pub const LIMITED_TIP: &str = "Prod Shield is limited here: this shell sends no prompt marks (shell integration), so a command is read from the screen and may be checked in part. Palette: Show shell integration setup.";
+
+/// The badge text of a limited pane: `PROD` becomes `PROD limited`; no badge text stays none.
+pub fn limited_badge(badge: Option<String>) -> Option<String> {
+    badge.map(|b| format!("{b} {LIMITED_WORD}"))
+}
+
 /// Classification of a broadcast target set by Production membership.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BroadcastMix {
@@ -1336,6 +1355,22 @@ fn hit(rule: &'static str, detail: &str, matched_segment: &str) -> FirewallHit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_firewall_is_limited_only_on_a_production_pane_without_prompt_marks() {
+        assert!(firewall_limited(true, true, false));
+        assert!(!firewall_limited(true, true, true), "marks seen");
+        assert!(
+            !firewall_limited(true, false, false),
+            "firewall off: nothing to limit"
+        );
+        assert!(!firewall_limited(false, true, false), "not Production");
+        assert_eq!(
+            limited_badge(Some("PROD".into())).as_deref(),
+            Some("PROD limited")
+        );
+        assert_eq!(limited_badge(None), None);
+    }
 
     #[test]
     fn settings_defaults_and_round_trips() {
