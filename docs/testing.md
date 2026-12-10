@@ -119,7 +119,9 @@ the full suite):
   XMODEM tests) suites concurrently.
 - `e2e` (`ssh-1`, `ssh-2`, `mixed`) and `e2e (gui)`: headless GUI scripts under Xvfb + lavapipe
   with `LP_NUM_THREADS=2` and event-driven `test-hooks` readiness/SSH markers (`E2E_READY`,
-  `E2E_EVENT`) replacing blind sleeps.
+  `E2E_EVENT`) replacing blind sleeps. Besides the SSH ones: `E2E_EVENT modals n=<open dialogs>` (every dialog
+  opened or closed) and `E2E_EVENT quick_list` / `quick_editor_open` / `quick_saved` (Settings, Quick commands);
+  `PERF files-row-cleaned` marks a cancelled transfer leaving its clean-up state.
 
 Caching jobs use two-level cache keys (dependency/toolchain/`third_party` hash plus a
 second-level hash of `crates/nekoterm-core` and `crates/nekoterm-store`, or `crates/nekoterm-core`

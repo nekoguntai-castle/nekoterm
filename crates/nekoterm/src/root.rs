@@ -9359,6 +9359,8 @@ impl Root {
         }
         self.sync_focus(window, cx);
         cx.notify();
+        #[cfg(feature = "test-hooks")]
+        eprintln!("E2E_EVENT modals n={}", self.modals.len());
         // Whatever dialog just went, the next waiting X11 or agent-forwarding question may now be asked.
         if self.modals.is_empty() {
             self.pump_x11_asks(window, cx);
@@ -9807,6 +9809,8 @@ impl Root {
             dismiss: None,
             _sub: Some(sub),
         });
+        #[cfg(feature = "test-hooks")]
+        eprintln!("E2E_EVENT modals n={}", self.modals.len());
         id
     }
 
@@ -9878,6 +9882,8 @@ impl Root {
             dismiss: None,
             _sub: None,
         });
+        #[cfg(feature = "test-hooks")]
+        eprintln!("E2E_EVENT modals n={}", self.modals.len());
         id
     }
 
