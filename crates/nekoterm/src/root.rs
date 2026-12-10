@@ -74,7 +74,7 @@ use opened_from::OpenedFrom;
 mod quick;
 mod strip;
 mod tab_menu;
-pub(crate) use tab_menu::quit_message;
+pub(crate) use tab_menu::{quit_message, running_detail_lines};
 #[cfg(all(test, not(windows)))]
 mod tab_move_tests;
 mod tmux;
@@ -6928,17 +6928,8 @@ impl Root {
         // Titles of the panes whose session is still running (already sanitised at the boundary).
         // An attached tmux gateway is not one of them: closing it detaches tmux, whose session
         // keeps running on the server.
-        let tmux = panes
-            .iter()
-            .filter(|&&p| self.tmux_detaches_on_close(p))
-            .count();
-        let live: Vec<String> = self
-            .ws
-            .panes_of(idx)
-            .iter()
-            .filter(|(id, p)| !self.tmux_detaches_on_close(*id) && p.view.needs_close_question(cx))
-            .map(|(_, p)| p.title.clone())
-            .collect();
+        let tmux = self.tmux_detached_tabs(&[tab_id]);
+        let live: Vec<String> = self.live_session_titles(Some(&[idx]), cx);
         let mut panes_for_transfers = panes.clone();
         if self.is_last_main_row_tab(tab_id) {
             panes_for_transfers.extend(self.docks.iter().map(|d| d.id));
@@ -6948,34 +6939,8 @@ impl Root {
         {
             let this = cx.entity();
             let n = panes.len();
-            let (mut message, details) = if live.is_empty() && tmux > 0 {
-                (
-                    format!(
-                        "Closing \"{title}\" detaches tmux; its session keeps running on the server."
-                    ),
-                    Vec::new(),
-                )
-            } else if n == 1 {
-                (
-                    format!("\"{title}\" still has a running session. Closing the tab ends it."),
-                    Vec::new(),
-                )
-            } else if live.len() == 1 {
-                (
-                    format!(
-                        "\"{title}\" has {n} panes; 1 session is still running. Closing the tab ends it."
-                    ),
-                    live.clone(),
-                )
-            } else {
-                (
-                    format!(
-                        "\"{title}\" has {n} panes; {} sessions are still running. Closing the tab ends them.",
-                        live.len()
-                    ),
-                    live.clone(),
-                )
-            };
+            let tmux_window = self.tmux_virtual_tab(tab_id).is_some();
+            let mut message = tab_menu::tab_close_message(&title, n, live.len(), tmux, tmux_window);
             if !live.is_empty()
                 && let Some(s) = tab_menu::tmux_close_sentence(tmux)
             {
@@ -6996,15 +6961,11 @@ impl Root {
                 unattended: false,
                 quiet_period: false,
                 alt: None,
-                details: details
-                    .into_iter()
-                    .take(8)
-                    .map(|t| crate::binding_trust::DetailLine {
-                        label: "Running".into(),
-                        text: t,
-                        danger: false,
-                    })
-                    .collect(),
+                details: if n > 1 {
+                    tab_menu::running_detail_lines(&live)
+                } else {
+                    Vec::new()
+                },
                 require_phrase: None,
                 then: std::rc::Rc::new(move |window, cx| {
                     this.update(cx, |r, cx| {
@@ -7187,28 +7148,66 @@ impl Root {
         cx.notify();
     }
 
-    /// Sessions that closing this window ends. An attached tmux gateway is not one: closing it
-    /// detaches tmux ([`Self::tmux_detached_count`]).
-    pub(crate) fn live_session_count(&self, cx: &gpui::App) -> usize {
-        self.ws
-            .panes()
-            // An attached gateway and the panes mirrored from its tmux windows are detached by a
-            // close, not ended: they are counted by `tmux_detached_count` instead.
-            .filter(|(id, p)| {
-                !self.tmux_detaches_on_close(*id)
-                    && !self.is_tmux_pane(*id)
+    /// The titles of the live sessions a close ends: the one list behind the count and the
+    /// detail lines of every close and quit question. `tabs` are workspace places: the sessions
+    /// of those tabs (a tab close or a batch close); None is the whole window (a window close or
+    /// a quit). An attached gateway is not one: closing it detaches tmux
+    /// ([`Self::tmux_detached_count`]). The panes mirrored from a session's tmux windows are not
+    /// ended by closing the window or quitting (they detach with the session), but closing the tab
+    /// of a window kills the window, so there they count.
+    pub(crate) fn live_session_titles(
+        &self,
+        tabs: Option<&[usize]>,
+        cx: &gpui::App,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut add = |panes: Vec<(PaneId, &PaneState)>, mirrored_end: bool| {
+            for (id, p) in panes {
+                if !self.tmux_detaches_on_close(id)
+                    && (mirrored_end || !self.is_tmux_pane(id))
                     && p.view.needs_close_question(cx)
-            })
-            .count()
+                {
+                    out.push(p.title.clone());
+                }
+            }
+        };
+        match tabs {
+            Some(places) => {
+                for &i in places {
+                    add(self.ws.panes_of(i), true);
+                }
+            }
+            None => add(self.ws.panes().collect(), false),
+        }
+        out
     }
 
-    /// Attached tmux gateways in this window: closing it detaches them, their tmux sessions keep
-    /// running on the server.
+    /// The tabs of this window that hold an attached tmux gateway: closing the window detaches
+    /// them, their tmux sessions keep running on the server. Counted in tabs, as the question
+    /// says "in N tabs".
     pub(crate) fn tmux_detached_count(&self) -> usize {
-        self.ws
-            .panes()
-            .filter(|(id, _)| self.tmux_detaches_on_close(*id))
-            .count()
+        self.tmux_detached_tabs(
+            self.ws
+                .tabs
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>()
+                .as_slice(),
+        )
+    }
+
+    /// How many of the tabs `ids` hold an attached tmux gateway.
+    pub(crate) fn tmux_detached_tabs(&self, ids: &[u64]) -> usize {
+        tab_menu::tabs_with_any(ids.iter().filter_map(|&id| {
+            let idx = self.ws.tab_index_by_id(id)?;
+            Some(
+                self.ws
+                    .panes_of(idx)
+                    .into_iter()
+                    .map(|(p, _)| self.tmux_detaches_on_close(p))
+                    .collect::<Vec<_>>(),
+            )
+        }))
     }
 
     pub(crate) fn transfer_close_decisions(&self, cx: &gpui::App) -> Vec<board::CloseDecision> {
@@ -7245,6 +7244,7 @@ impl Root {
         confirm_label: String,
         install: bool,
         starts_on_confirm: bool,
+        details: Vec<crate::binding_trust::DetailLine>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -7257,7 +7257,7 @@ impl Root {
             unattended: false,
             quiet_period: false,
             alt: None,
-            details: Vec::new(),
+            details,
             require_phrase: None,
             then: std::rc::Rc::new(move |_window, cx| {
                 cx.defer(move |cx| {
@@ -7282,7 +7282,8 @@ impl Root {
             });
             return;
         }
-        let live = self.live_session_count(cx);
+        let live_titles = self.live_session_titles(None, cx);
+        let live = live_titles.len();
         let tmux = self.tmux_detached_count();
         let transfers = self.unfinished_transfers(cx).note();
         if (self.settings.confirm_on_close && live + tmux > 0) || transfers.is_some() {
@@ -7300,7 +7301,7 @@ impl Root {
                 unattended: false,
                 quiet_period: false,
                 alt: None,
-                details: Vec::new(),
+                details: tab_menu::running_detail_lines(&live_titles),
                 require_phrase: None,
                 then: std::rc::Rc::new(move |window, cx| {
                     this.update(cx, |r, cx| r.close_window_preserving_app(window, cx));

@@ -2276,6 +2276,8 @@ fn on_update_event(ev: &crate::update::UpdateEvent, cx: &mut App) {
 pub(crate) struct QuitQuestion {
     pub(crate) message: String,
     pub(crate) has_transfers: bool,
+    /// The sessions quitting ends, by title (the first few, then how many more).
+    pub(crate) details: Vec<crate::binding_trust::DetailLine>,
 }
 
 /// The one decision of whether quitting asks, from everything the windows add up to. Any
@@ -2284,23 +2286,24 @@ pub(crate) struct QuitQuestion {
 pub(crate) fn quit_question(
     install: bool,
     confirm_on_close: bool,
-    live: usize,
+    live: &[String],
     tmux: usize,
     unfinished: &crate::root::UnfinishedTransfers,
 ) -> Option<QuitQuestion> {
     let transfers = unfinished.note();
     let ask_for_sessions =
-        crate::update::state::ask_about_sessions(install, confirm_on_close, live + tmux);
+        crate::update::state::ask_about_sessions(install, confirm_on_close, live.len() + tmux);
     if !ask_for_sessions && transfers.is_none() {
         return None;
     }
-    let mut message = crate::root::quit_message(live, tmux);
+    let mut message = crate::root::quit_message(live.len(), tmux);
     if let Some(note) = &transfers {
         message = format!("{message} {note}").trim().to_string();
     }
     Some(QuitQuestion {
         message,
         has_transfers: transfers.is_some(),
+        details: crate::root::running_detail_lines(live),
     })
 }
 
@@ -2316,30 +2319,50 @@ mod quit_question_tests {
         }
     }
 
+    fn titles(n: usize) -> Vec<String> {
+        (1..=n).map(|i| format!("session {i}")).collect()
+    }
+
+    /// Audit 3 N1: the quit question lists what it counts: as many lines as sessions in the text.
+    #[test]
+    fn the_quit_question_lists_the_sessions_it_counts() {
+        let q = quit_question(false, true, &titles(3), 0, &unfinished(0, 0)).expect("asks");
+        assert!(q.message.contains("3 sessions"), "{}", q.message);
+        let texts: Vec<_> = q.details.iter().map(|d| d.text.as_str()).collect();
+        assert_eq!(texts, ["session 1", "session 2", "session 3"]);
+        let many = quit_question(false, true, &titles(10), 0, &unfinished(0, 0)).expect("asks");
+        assert!(many.message.contains("10 sessions"), "{}", many.message);
+        assert_eq!(many.details.len(), 9);
+        assert_eq!(many.details[8].text, "and 2 more");
+    }
+
     /// Audit 3 N2: in-band only, "confirm on close" off: quit still asks and names it.
     #[test]
     fn inband_only_with_confirm_off_asks_and_mentions_it() {
-        let q = quit_question(false, false, 0, 0, &unfinished(0, 1)).expect("asks");
+        let q = quit_question(false, false, &[], 0, &unfinished(0, 1)).expect("asks");
         assert!(q.message.contains("in-band"), "{}", q.message);
         assert!(q.has_transfers);
     }
 
     #[test]
     fn nothing_with_confirm_off_does_not_ask() {
-        assert_eq!(quit_question(false, false, 0, 0, &unfinished(0, 0)), None);
-        assert_eq!(quit_question(false, false, 3, 0, &unfinished(0, 0)), None);
+        assert_eq!(quit_question(false, false, &[], 0, &unfinished(0, 0)), None);
+        assert_eq!(
+            quit_question(false, false, &titles(3), 0, &unfinished(0, 0)),
+            None
+        );
     }
 
     #[test]
     fn sftp_and_inband_are_both_in_the_text() {
-        let q = quit_question(false, false, 0, 0, &unfinished(2, 1)).expect("asks");
+        let q = quit_question(false, false, &[], 0, &unfinished(2, 1)).expect("asks");
         assert!(q.message.contains("2 waiting"), "{}", q.message);
         assert!(q.message.contains("in-band"), "{}", q.message);
     }
 
     #[test]
     fn sessions_alone_ask_only_with_confirm_on() {
-        let q = quit_question(false, true, 1, 0, &unfinished(0, 0)).expect("asks");
+        let q = quit_question(false, true, &titles(1), 0, &unfinished(0, 0)).expect("asks");
         assert!(!q.has_transfers);
         assert!(q.message.contains("One session"), "{}", q.message);
     }
@@ -2354,14 +2377,14 @@ pub fn request_app_quit(install: bool, anchor_window: WindowId, cx: &mut App) {
         cx.quit();
         return;
     }
-    let mut live_count = 0usize;
+    let mut live_titles: Vec<String> = Vec::new();
     let mut tmux_count = 0usize;
     let mut unfinished = crate::root::UnfinishedTransfers::default();
     for (_, handle, _) in &windows {
         let _ = handle.update(cx, |view, _, cx| {
             if let Ok(root) = view.downcast::<Root>() {
                 let r = root.read(cx);
-                live_count += r.live_session_count(cx);
+                live_titles.extend(r.live_session_titles(None, cx));
                 tmux_count += r.tmux_detached_count();
                 unfinished.add(r.unfinished_transfers(cx));
             }
@@ -2373,11 +2396,12 @@ pub fn request_app_quit(install: bool, anchor_window: WindowId, cx: &mut App) {
     if let Some(question) = quit_question(
         install,
         confirm_on_close,
-        live_count,
+        &live_titles,
         tmux_count,
         &unfinished,
     ) {
         let message = question.message;
+        let details = question.details;
         let transfers_unfinished = question.has_transfers;
         let (title, confirm_label) = if install {
             (
@@ -2402,6 +2426,7 @@ pub fn request_app_quit(install: bool, anchor_window: WindowId, cx: &mut App) {
                             install,
                             // The user asked to quit: Enter quits, unless transfers would be cut.
                             !transfers_unfinished,
+                            details,
                             window,
                             cx,
                         );

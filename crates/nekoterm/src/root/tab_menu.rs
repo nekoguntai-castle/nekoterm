@@ -229,6 +229,77 @@ pub(super) fn close_tabs_message(tabs: usize, live: usize, tmux: usize) -> Strin
     message
 }
 
+/// How many session titles a close or quit question lists before it says "and N more".
+pub(crate) const DETAIL_LINES_MAX: usize = 8;
+
+/// The detail lines of a close or quit question: the titles of the live sessions it ends (the
+/// first `DETAIL_LINES_MAX`), then one line saying how many more there are.
+pub(crate) fn running_detail_lines(titles: &[String]) -> Vec<crate::binding_trust::DetailLine> {
+    let line = |text: String| crate::binding_trust::DetailLine {
+        label: "Running".into(),
+        text,
+        danger: false,
+    };
+    let mut out: Vec<_> = titles
+        .iter()
+        .take(DETAIL_LINES_MAX)
+        .map(|t| line(t.clone()))
+        .collect();
+    if titles.len() > DETAIL_LINES_MAX {
+        out.push(line(format!(
+            "and {} more",
+            titles.len() - DETAIL_LINES_MAX
+        )));
+    }
+    out
+}
+
+/// How many tabs have at least one pane the answer is true for (`tabs`: per tab, one flag per
+/// pane). "tmux is detached in N tabs" counts tabs, not their panes.
+pub(crate) fn tabs_with_any<I: IntoIterator<Item = bool>>(
+    tabs: impl IntoIterator<Item = I>,
+) -> usize {
+    tabs.into_iter()
+        .map(|t| t.into_iter().any(|b| b))
+        .filter(|&b| b)
+        .count()
+}
+
+/// The message of the question before closing one tab of `title` with `panes` panes, `live` of
+/// them with a running session. A tab that holds a tmux window is worded as that: closing it
+/// ends the window and what runs in it.
+pub(super) fn tab_close_message(
+    title: &str,
+    panes: usize,
+    live: usize,
+    tmux_gateways: usize,
+    tmux_window: bool,
+) -> String {
+    if tmux_window && live > 0 {
+        if panes == 1 {
+            format!(
+                "\"{title}\" is a tmux window with a running program. Closing the tab ends the window."
+            )
+        } else {
+            format!(
+                "\"{title}\" is a tmux window with {panes} panes; {live} still have a running program. Closing the tab ends the window and them."
+            )
+        }
+    } else if live == 0 && tmux_gateways > 0 {
+        format!("Closing \"{title}\" detaches tmux; its session keeps running on the server.")
+    } else if panes == 1 {
+        format!("\"{title}\" still has a running session. Closing the tab ends it.")
+    } else if live == 1 {
+        format!(
+            "\"{title}\" has {panes} panes; 1 session is still running. Closing the tab ends it."
+        )
+    } else {
+        format!(
+            "\"{title}\" has {panes} panes; {live} sessions are still running. Closing the tab ends them."
+        )
+    }
+}
+
 pub(super) fn other_tab_ids(tab_ids: &[u64], keep_tab_id: u64) -> Vec<u64> {
     tab_ids
         .iter()
@@ -1604,8 +1675,8 @@ impl Root {
         }
         let mut existing = 0usize;
         let mut all_panes = Vec::new();
-        let mut live = Vec::new();
-        let mut tmux = 0usize;
+        let mut places = Vec::new();
+        let mut closing = Vec::new();
         for &tid in &tab_ids {
             if tid == keep_tab_id {
                 continue;
@@ -1615,14 +1686,11 @@ impl Root {
             };
             existing += 1;
             all_panes.extend(self.ws.tabs[idx].all_panes());
-            for (pid, p) in self.ws.panes_of(idx) {
-                if self.tmux_detaches_on_close(pid) {
-                    tmux += 1;
-                } else if p.view.needs_close_question(cx) {
-                    live.push(p.title.clone());
-                }
-            }
+            places.push(idx);
+            closing.push(tid);
         }
+        let live = self.live_session_titles(Some(&places), cx);
+        let tmux = self.tmux_detached_tabs(&closing);
         if existing == 0 {
             return;
         }
@@ -1644,15 +1712,7 @@ impl Root {
                 unattended: false,
                 quiet_period: false,
                 alt: None,
-                details: live
-                    .into_iter()
-                    .take(8)
-                    .map(|t| crate::binding_trust::DetailLine {
-                        label: "Running".into(),
-                        text: t,
-                        danger: false,
-                    })
-                    .collect(),
+                details: running_detail_lines(&live),
                 require_phrase: None,
                 then: std::rc::Rc::new(move |window, cx| {
                     this.update(cx, |r, cx| {
@@ -1748,6 +1808,49 @@ pub(super) fn can_batch_close(current_tab_ids: &[u64], keep_tab_id: u64, targets
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit 3 N1: the detail lines of a question are the titles it counts, capped, with the rest
+    /// said in one line.
+    #[test]
+    fn the_detail_lines_list_the_titles_and_say_how_many_more() {
+        let t = |n: usize| (1..=n).map(|i| format!("s{i}")).collect::<Vec<_>>();
+        let three = running_detail_lines(&t(3));
+        assert_eq!(three.len(), 3);
+        assert_eq!(three[0].text, "s1");
+        let ten = running_detail_lines(&t(10));
+        assert_eq!(ten.len(), 9, "8 titles and the rest in one line");
+        assert_eq!(ten[7].text, "s8");
+        assert_eq!(ten[8].text, "and 2 more");
+        assert!(running_detail_lines(&[]).is_empty());
+    }
+
+    /// Audit 3 N8: "detached in N tabs" counts tabs; a tab with two gateway panes is one.
+    #[test]
+    fn the_detach_count_counts_tabs_not_panes() {
+        assert_eq!(
+            tabs_with_any([vec![true, true], vec![false], vec![true]]),
+            2
+        );
+        assert_eq!(tabs_with_any([vec![false, false]]), 0);
+        assert_eq!(tabs_with_any(Vec::<Vec<bool>>::new()), 0);
+    }
+
+    /// Audit 3 U10: closing the tab of a tmux window says it ends the tmux window, not "sessions".
+    #[test]
+    fn a_tmux_window_tab_is_worded_as_a_tmux_window() {
+        let m = tab_close_message("1 editor", 3, 3, 0, true);
+        assert!(m.contains("tmux window"), "{m}");
+        assert!(m.contains("3 panes"), "{m}");
+        assert!(!m.contains("sessions are still running"), "{m}");
+        let one = tab_close_message("1 editor", 1, 1, 0, true);
+        assert!(one.contains("tmux window"), "{one}");
+        // Other tabs keep their wording.
+        let plain = tab_close_message("web", 3, 2, 0, false);
+        assert_eq!(
+            plain,
+            "\"web\" has 3 panes; 2 sessions are still running. Closing the tab ends them."
+        );
+    }
 
     #[test]
     fn closing_a_window_or_quitting_with_tmux_attached_is_said_to_detach_not_end() {
