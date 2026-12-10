@@ -18,7 +18,8 @@ pub const SFTP_LOCK_KEY: &str = "ui.prod_shield_sftp_lock";
 pub const MAX_CUSTOM_RULES: usize = 64;
 pub const MAX_CUSTOM_RULE_CHARS: usize = 200;
 
-/// Maximum recursion depth when inspecting `sh -c "..."` / `bash -c "..."` payloads.
+/// Maximum recursion depth when inspecting `sh -c "..."` / `bash -c "..."` payloads. Deeper text is
+/// refused when it still names a guarded command (`inspect_nested`).
 const MAX_SUBSHELL_DEPTH: usize = 3;
 
 /// What happens when starting a broadcast that mixes Production and non-Production panes.
@@ -534,6 +535,84 @@ fn inspect_command_depth(raw: &str, custom_rules: &[String], depth: usize) -> Op
     if stripped.is_empty() {
         return None;
     }
+    if let Some(hit) = inspect_text(stripped, custom_rules, depth) {
+        return Some(hit);
+    }
+    // A leading `>` or `$` can be a redirection, not a prompt (`> /tmp/x rm -rf /`): look at the
+    // whole text too.
+    let whole = raw.trim();
+    if whole != stripped {
+        return inspect_text(whole, &[], depth);
+    }
+    None
+}
+
+/// Inspect a command line that may be nested inside another one (`sh -c`, `$( )`, `env -S`).
+/// Past `MAX_SUBSHELL_DEPTH` the text is not parsed any more: it is refused when it still names a
+/// guarded command (see `names_guarded_command`) and let through otherwise, so plain nested
+/// quoting of safe commands is not flagged.
+fn inspect_nested(
+    inner: &str,
+    custom_rules: &[String],
+    depth: usize,
+    raw_seg: &str,
+) -> Option<FirewallHit> {
+    if depth < MAX_SUBSHELL_DEPTH {
+        return inspect_command_depth(inner, custom_rules, depth + 1);
+    }
+    names_guarded_command(inner).then(|| {
+        hit(
+            "nested_too_deep",
+            "Nested too deeply to check, and it names a command the firewall guards",
+            raw_seg,
+        )
+    })
+}
+
+/// Whether any word of `text` is a command (or SQL verb) that one of the firewall rules guards.
+fn names_guarded_command(text: &str) -> bool {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+        .map(|w| w.to_ascii_lowercase())
+        .any(|w| {
+            w.starts_with("mkfs.")
+                || w == "--no-preserve-root"
+                || matches!(
+                    w.as_str(),
+                    "rm" | "mkfs"
+                        | "mke2fs"
+                        | "dd"
+                        | "wipefs"
+                        | "fdisk"
+                        | "parted"
+                        | "gdisk"
+                        | "sgdisk"
+                        | "shred"
+                        | "blkdiscard"
+                        | "shutdown"
+                        | "reboot"
+                        | "poweroff"
+                        | "halt"
+                        | "init"
+                        | "telinit"
+                        | "systemctl"
+                        | "kubectl"
+                        | "terraform"
+                        | "tofu"
+                        | "docker"
+                        | "helm"
+                        | "iptables"
+                        | "ip6tables"
+                        | "ufw"
+                        | "chmod"
+                        | "chown"
+                        | "drop"
+                        | "truncate"
+                        | "delete"
+                )
+        })
+}
+
+fn inspect_text(stripped: &str, custom_rules: &[String], depth: usize) -> Option<FirewallHit> {
     if let Some(hit) = check_fork_bomb(stripped) {
         return Some(hit);
     }
@@ -546,11 +625,9 @@ fn inspect_command_depth(raw: &str, custom_rules: &[String], depth: usize) -> Op
         }
     }
     // `$(...)` and backticks inside double quotes still run.
-    if depth < MAX_SUBSHELL_DEPTH {
-        for inner in quoted_substitutions(stripped) {
-            if let Some(hit) = inspect_command_depth(&inner, custom_rules, depth + 1) {
-                return Some(hit);
-            }
+    for inner in quoted_substitutions(stripped) {
+        if let Some(hit) = inspect_nested(&inner, custom_rules, depth, stripped) {
+            return Some(hit);
         }
     }
     for seg in split_commands(stripped) {
@@ -562,7 +639,13 @@ fn inspect_command_depth(raw: &str, custom_rules: &[String], depth: usize) -> Op
         if tokens.is_empty() {
             continue;
         }
-        let cmd_tokens = strip_wrappers(strip_keywords(&tokens));
+        let mut payloads = Vec::new();
+        let cmd_tokens = strip_leading(&tokens, &mut payloads);
+        for payload in &payloads {
+            if let Some(hit) = inspect_nested(payload, custom_rules, depth, seg_trimmed) {
+                return Some(hit);
+            }
+        }
         if cmd_tokens.is_empty() {
             continue;
         }
@@ -591,7 +674,23 @@ fn split_segments_with(line: &str, shell: bool) -> Vec<String> {
     let mut chars = line.chars().peekable();
     let mut in_single = false;
     let mut in_double = false;
+    // Inside `$'...'`: a backslash escapes any character, including the closing quote.
+    let mut in_ansi = false;
+    // The previous character was an unescaped, unquoted `<` or `>`: a following `&` belongs to
+    // the redirection (`2>&1`) and does not end the command.
+    let mut after_redir = false;
     while let Some(c) = chars.next() {
+        if in_ansi {
+            cur.push(c);
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            } else if c == '\'' {
+                in_ansi = false;
+            }
+            continue;
+        }
         if in_single {
             if c == '\'' {
                 in_single = false;
@@ -613,6 +712,7 @@ fn split_segments_with(line: &str, shell: bool) -> Vec<String> {
             cur.push(c);
             continue;
         }
+        let was_redir = std::mem::replace(&mut after_redir, false);
         match c {
             '\\' => {
                 cur.push(c);
@@ -628,6 +728,15 @@ fn split_segments_with(line: &str, shell: bool) -> Vec<String> {
                 in_double = true;
                 cur.push(c);
             }
+            '$' if chars.peek() == Some(&'\'') => {
+                chars.next();
+                in_ansi = true;
+                cur.push_str("$'");
+            }
+            '>' | '<' => {
+                cur.push(c);
+                after_redir = true;
+            }
             ';' | '\n' => {
                 out.push(std::mem::take(&mut cur));
             }
@@ -641,7 +750,7 @@ fn split_segments_with(line: &str, shell: bool) -> Vec<String> {
                 chars.next();
                 out.push(std::mem::take(&mut cur));
             }
-            '&' if shell && chars.peek() != Some(&'>') && !cur.ends_with(['>', '<']) => {
+            '&' if shell && !was_redir && chars.peek() != Some(&'>') => {
                 out.push(std::mem::take(&mut cur));
             }
             '(' | ')' | '`' if shell => {
@@ -656,20 +765,73 @@ fn split_segments_with(line: &str, shell: bool) -> Vec<String> {
     out
 }
 
+/// Index of the `)` that closes a `$(` whose contents start at `start`, or `chars.len()` when it
+/// never closes. Quotes, `$'...'` strings, escapes and nested `$(` inside double quotes are
+/// respected, so a `)` in a string does not end the substitution early.
+fn substitution_end(chars: &[char], start: usize) -> usize {
+    let (mut j, mut nest) = (start, 1usize);
+    let (mut in_single, mut in_double, mut in_ansi) = (false, false, false);
+    while j < chars.len() {
+        let c = chars[j];
+        if in_ansi {
+            if c == '\\' {
+                j += 1;
+            } else if c == '\'' {
+                in_ansi = false;
+            }
+        } else if in_single {
+            in_single = c != '\'';
+        } else if c == '\\' {
+            j += 1;
+        } else if in_double {
+            if c == '"' {
+                in_double = false;
+            } else if c == '$' && chars.get(j + 1) == Some(&'(') {
+                j = substitution_end(chars, j + 2);
+            }
+        } else if c == '\'' {
+            in_single = true;
+        } else if c == '"' {
+            in_double = true;
+        } else if c == '$' && chars.get(j + 1) == Some(&'\'') {
+            in_ansi = true;
+            j += 1;
+        } else if c == '(' {
+            nest += 1;
+        } else if c == ')' {
+            nest -= 1;
+            if nest == 0 {
+                return j;
+            }
+        }
+        j += 1;
+    }
+    chars.len()
+}
+
 /// The texts of `$(...)` and backtick substitutions that sit inside double quotes (outside
 /// quotes the segment split already separates them; inside single quotes they are plain text).
 fn quoted_substitutions(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let chars: Vec<char> = line.chars().collect();
-    let (mut i, mut in_single, mut in_double) = (0, false, false);
+    let (mut i, mut in_single, mut in_double, mut in_ansi) = (0, false, false, false);
     while i < chars.len() {
         let c = chars[i];
-        if in_single {
+        if in_ansi {
+            if c == '\\' {
+                i += 1;
+            } else if c == '\'' {
+                in_ansi = false;
+            }
+        } else if in_single {
             in_single = c != '\'';
         } else if c == '\\' {
             i += 1;
         } else if c == '\'' && !in_double {
             in_single = true;
+        } else if c == '$' && !in_double && chars.get(i + 1) == Some(&'\'') {
+            in_ansi = true;
+            i += 1;
         } else if c == '"' {
             in_double = !in_double;
         } else if in_double && c == '`' {
@@ -685,22 +847,9 @@ fn quoted_substitutions(line: &str) -> Vec<String> {
             i = j;
         } else if in_double && c == '$' && chars.get(i + 1) == Some(&'(') {
             let start = i + 2;
-            let (mut j, mut nest) = (start, 1);
-            while j < chars.len() {
-                match chars[j] {
-                    '(' => nest += 1,
-                    ')' => {
-                        nest -= 1;
-                        if nest == 0 {
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                j += 1;
-            }
-            out.push(chars[start..j.min(chars.len())].iter().collect());
-            i = j;
+            let end = substitution_end(&chars, start);
+            out.push(chars[start..end.min(chars.len())].iter().collect());
+            i = end;
         }
         i += 1;
     }
@@ -708,19 +857,68 @@ fn quoted_substitutions(line: &str) -> Vec<String> {
 }
 
 /// Drop leading shell keywords and grouping words, so the command after `then`, `do`, `else`,
-/// `!`, `{` and the like is the one that gets checked.
+/// `!`, `{` and the like is the one that gets checked. `function NAME` and `coproc [NAME]` only
+/// introduce a command and are dropped too.
 fn strip_keywords(mut tokens: &[String]) -> &[String] {
     while let Some(first) = tokens.first() {
-        if matches!(
-            first.as_str(),
-            "if" | "then" | "else" | "elif" | "do" | "while" | "until" | "!" | "{" | "}"
-        ) {
-            tokens = &tokens[1..];
-        } else {
-            break;
+        match first.as_str() {
+            "if" | "then" | "else" | "elif" | "do" | "while" | "until" | "!" | "{" | "}" => {
+                tokens = &tokens[1..];
+            }
+            "function" => {
+                // `function NAME { ... }`
+                tokens = tokens.get(2..).unwrap_or(&[]);
+            }
+            "coproc" => {
+                // `coproc NAME { ... }` or `coproc command args`
+                tokens = if tokens.get(2).is_some_and(|t| t == "{") {
+                    &tokens[2..]
+                } else {
+                    &tokens[1..]
+                };
+            }
+            _ => break,
         }
     }
     tokens
+}
+
+/// How many words a leading redirection takes (`>file`, `2>&1`: one; `>`, `2>>`, `<<<`, then the
+/// target: two), or `None` when the word is not a redirection.
+fn redirection_words(tok: &str) -> Option<usize> {
+    let t = tok.trim_start_matches(|c: char| c.is_ascii_digit());
+    let t = t
+        .strip_prefix('&')
+        .filter(|r| r.starts_with('>'))
+        .unwrap_or(t);
+    if !t.starts_with(['<', '>']) {
+        return None;
+    }
+    let rest = t.trim_start_matches(['<', '>', '&', '|']);
+    Some(if rest.is_empty() { 2 } else { 1 })
+}
+
+/// Drop redirections that come before the command (`>/tmp/x rm -rf /`).
+fn strip_redirections(mut tokens: &[String]) -> &[String] {
+    while let Some(n) = tokens.first().and_then(|t| redirection_words(t)) {
+        tokens = tokens.get(n..).unwrap_or(&[]);
+    }
+    tokens
+}
+
+/// Everything that can stand in front of the command word: redirections, keywords, `VAR=val` and
+/// wrapper commands, in any order. Texts that a wrapper runs as a command line (`env -S`) go to
+/// `payloads`.
+fn strip_leading<'a>(mut tokens: &'a [String], payloads: &mut Vec<String>) -> &'a [String] {
+    loop {
+        let before = tokens.len();
+        tokens = strip_redirections(tokens);
+        tokens = strip_keywords(tokens);
+        tokens = strip_wrappers(tokens, payloads);
+        if tokens.len() == before {
+            return tokens;
+        }
+    }
 }
 
 /// Whether a shell argument is a short-option cluster that includes `c` (`-c`, `-lc`, `-ec`).
@@ -730,15 +928,97 @@ fn is_shell_command_flag(arg: &str) -> bool {
     })
 }
 
-/// Tokenize one command segment, unquoting single/double quotes and backslash escapes.
+/// Read up to `max` digits of `radix` from the front of `chars`.
+fn take_digits(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    radix: u32,
+    max: usize,
+) -> Option<u32> {
+    let mut value = None;
+    for _ in 0..max {
+        let Some(d) = chars.peek().and_then(|c| c.to_digit(radix)) else {
+            break;
+        };
+        chars.next();
+        value = Some(value.unwrap_or(0) * radix + d);
+    }
+    value
+}
+
+/// Decode one backslash escape of a `$'...'` string (the backslash is already consumed).
+fn push_ansi_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, cur: &mut String) {
+    let Some(&c) = chars.peek() else {
+        cur.push('\\');
+        return;
+    };
+    let simple = match c {
+        'n' => Some('\n'),
+        't' => Some('\t'),
+        'r' => Some('\r'),
+        'a' => Some('\u{7}'),
+        'b' => Some('\u{8}'),
+        'e' | 'E' => Some('\u{1b}'),
+        'f' => Some('\u{c}'),
+        'v' => Some('\u{b}'),
+        '\\' | '\'' | '"' | '?' => Some(c),
+        _ => None,
+    };
+    if let Some(s) = simple {
+        chars.next();
+        cur.push(s);
+        return;
+    }
+    let decoded = match c {
+        'x' => {
+            chars.next();
+            take_digits(chars, 16, 2)
+        }
+        'u' => {
+            chars.next();
+            take_digits(chars, 16, 4)
+        }
+        'U' => {
+            chars.next();
+            take_digits(chars, 16, 8)
+        }
+        '0'..='7' => take_digits(chars, 8, 3),
+        'c' => {
+            chars.next();
+            chars.next();
+            return;
+        }
+        _ => {
+            cur.push('\\');
+            return;
+        }
+    };
+    if let Some(ch) = decoded.and_then(char::from_u32) {
+        cur.push(ch);
+    }
+}
+
+/// Tokenize one command segment, unquoting single/double quotes, `$'...'` strings and backslash
+/// escapes.
 fn tokenize(seg: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
     let mut have = false;
     let mut in_single = false;
     let mut in_double = false;
+    let mut in_ansi = false;
     let mut chars = seg.chars().peekable();
     while let Some(c) = chars.next() {
+        if in_ansi {
+            if c == '\'' {
+                in_ansi = false;
+            } else if c == '\\' {
+                push_ansi_escape(&mut chars, &mut cur);
+            } else {
+                cur.push(c);
+            }
+            have = true;
+            continue;
+        }
         if in_single {
             if c == '\'' {
                 in_single = false;
@@ -770,6 +1050,17 @@ fn tokenize(seg: &str) -> Vec<String> {
                 have = true;
             }
             '"' => {
+                in_double = true;
+                have = true;
+            }
+            // `$'...'` and `$"..."`: the dollar sign is part of the quote, not of the word.
+            '$' if chars.peek() == Some(&'\'') => {
+                chars.next();
+                in_ansi = true;
+                have = true;
+            }
+            '$' if chars.peek() == Some(&'"') => {
+                chars.next();
                 in_double = true;
                 have = true;
             }
@@ -817,7 +1108,7 @@ fn is_env_assignment(tok: &str) -> bool {
 
 /// Strip leading `VAR=val`, `sudo`, `doas`, `env`, `nohup`, `time`, `command`, `exec`, `nice`,
 /// `ionice`, and `timeout` wrappers so destructive commands underneath are still caught.
-fn strip_wrappers(mut tokens: &[String]) -> &[String] {
+fn strip_wrappers<'a>(mut tokens: &'a [String], payloads: &mut Vec<String>) -> &'a [String] {
     loop {
         while let Some(first) = tokens.first() {
             if is_env_assignment(first) {
@@ -873,7 +1164,17 @@ fn strip_wrappers(mut tokens: &[String]) -> &[String] {
                         tokens = &tokens[1..];
                         break;
                     }
-                    if matches!(arg.as_str(), "-u" | "-C" | "-S") {
+                    if matches!(arg.as_str(), "-S" | "--split-string") {
+                        // The argument is split into a command line and run.
+                        payloads.extend(tokens.get(1).cloned());
+                        tokens = tokens.get(2..).unwrap_or(&[]);
+                    } else if let Some(p) = arg
+                        .strip_prefix("--split-string=")
+                        .or_else(|| arg.strip_prefix("-S"))
+                    {
+                        payloads.push(p.to_string());
+                        tokens = &tokens[1..];
+                    } else if matches!(arg.as_str(), "-u" | "-C") {
                         tokens = tokens.get(2..).unwrap_or(&[]);
                     } else if arg.starts_with('-') || is_env_assignment(arg) {
                         tokens = &tokens[1..];
@@ -882,7 +1183,61 @@ fn strip_wrappers(mut tokens: &[String]) -> &[String] {
                     }
                 }
             }
-            "nohup" | "time" | "exec" => {
+            // `busybox APPLET args`: the applet is the command.
+            "busybox" => tokens = &tokens[1..],
+            "xargs" | "stdbuf" => {
+                let value_flags: &[&str] = if cmd == "xargs" {
+                    &["-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s"]
+                } else {
+                    &["-i", "-o", "-e"]
+                };
+                tokens = &tokens[1..];
+                while let Some(arg) = tokens.first() {
+                    if arg == "--" {
+                        tokens = &tokens[1..];
+                        break;
+                    }
+                    if value_flags.contains(&arg.as_str()) {
+                        tokens = tokens.get(2..).unwrap_or(&[]);
+                    } else if arg.starts_with('-') {
+                        tokens = &tokens[1..];
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "flock" => {
+                tokens = &tokens[1..];
+                while let Some(arg) = tokens.first() {
+                    if arg == "--" {
+                        tokens = &tokens[1..];
+                        break;
+                    }
+                    if matches!(arg.as_str(), "-c" | "--command") {
+                        payloads.extend(tokens.get(1).cloned());
+                        tokens = tokens.get(2..).unwrap_or(&[]);
+                    } else if matches!(
+                        arg.as_str(),
+                        "-w" | "-E" | "--timeout" | "--conflict-exit-code"
+                    ) {
+                        tokens = tokens.get(2..).unwrap_or(&[]);
+                    } else if arg.starts_with('-') && arg.len() > 1 {
+                        tokens = &tokens[1..];
+                    } else {
+                        break;
+                    }
+                }
+                // The lock file (or descriptor), then the command or `-c "command line"`.
+                tokens = tokens.get(1..).unwrap_or(&[]);
+                if tokens
+                    .first()
+                    .is_some_and(|a| matches!(a.as_str(), "-c" | "--command"))
+                {
+                    payloads.extend(tokens.get(1).cloned());
+                    tokens = &[];
+                }
+            }
+            "nohup" | "time" | "exec" | "setsid" => {
                 tokens = &tokens[1..];
                 while let Some(arg) = tokens.first() {
                     if arg == "--" {
@@ -978,16 +1333,22 @@ fn check_command_tokens(
     let args = &tokens[1..];
 
     // Inspect inline shell invocations (`sh -c "..."`, `bash -c "..."`, `zsh -c "..."`).
-    if depth < MAX_SUBSHELL_DEPTH
-        && matches!(
-            cmd_lower.as_str(),
-            "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash"
-        )
-        && let Some(pos) = args.iter().position(|a| is_shell_command_flag(a))
-        && let Some(inner) = args.get(pos + 1)
-        && let Some(hit) = inspect_command_depth(inner, custom_rules, depth + 1)
-    {
-        return Some(hit);
+    if matches!(
+        cmd_lower.as_str(),
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" | "mksh" | "fish" | "csh" | "tcsh" | "su"
+    ) {
+        let inner = args.iter().enumerate().find_map(|(i, a)| {
+            if is_shell_command_flag(a) {
+                args.get(i + 1).map(String::as_str)
+            } else {
+                a.strip_prefix("--command=")
+            }
+        });
+        if let Some(inner) = inner
+            && let Some(hit) = inspect_nested(inner, custom_rules, depth, raw_seg)
+        {
+            return Some(hit);
+        }
     }
 
     // Inspect SQL passed to CLI DB clients (`psql -c "..."`, `mysql -e "..."`, `sqlite3 db "..."`).
