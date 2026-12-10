@@ -160,8 +160,8 @@ A paste of two or more lines into one pane asks first, so a block copied from a 
 
 A program in a pane (tmux, Neovim over SSH) can put text on your clipboard with the OSC 52 escape sequence. This is on by default, in write-only form: Settings, Terminal, "Clipboard access (OSC 52)", "Write only" (or "Off").
 
-* A write is accepted only from the pane that has the keyboard focus, in the window that has focus. A write from a pane in another tab, a pane that is not the active one, a pane hidden behind a zoom, or while the window is in the background is refused and the clipboard stays as it was. A background pane cannot replace what you copied.
-* Each accepted write shows the toast "Clipboard set by the remote". A burst of writes shows one toast. The toast never shows the text.
+* A write is accepted only from the pane that has the keyboard focus, in the window that has focus. A write from a pane in another tab, a pane that is not the active one, a pane hidden behind a zoom, or while the window is in the background is refused and the clipboard stays as it was. A background pane cannot replace what you copied. The first refusal from a pane shows the toast "Clipboard write from a background tab was blocked" (again at most every 2 minutes for that pane).
+* Each accepted write shows the toast "Clipboard set by the remote". A pane that writes again within 5 seconds does not show another toast. The toast never shows the text.
 * Reading the clipboard (the `?` query) is always refused, whatever the setting. Writes over 1 MiB are dropped, and a flood is rate limited: when writes come faster than four in a burst, then one every 250 ms, the newest text replaces an older one that is still waiting.
 * A terminal control string (OSC) that grows past 2 MiB without ever ending is cancelled, so a peer cannot make the app hold unlimited memory; text after its end prints as usual.
 

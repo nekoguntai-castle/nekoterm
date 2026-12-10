@@ -22,6 +22,8 @@ Fixes from the bug scrub, each with its regression test written first:
 - D-6: when the OSC 52 token bucket is empty the newest write replaces the older pending one
   (as the module doc said), instead of being dropped.
 
+- Review follow-ups: the scanner also ends a skipped OSC at CAN and SUB; the "set" toast is limited to one per pane per 5 s and a refused background write shows one "blocked" toast per pane per 2 minutes (`osc52::PaneGate`, tested).
+
 Not covered: the root's `pane_clipboard_write` (focus rule and toast) has no automated test on
 Windows (the root toast tests are `not(windows)`); the decision itself is tested.
 
