@@ -143,6 +143,25 @@ mod tests {
     }
 
     #[test]
+    fn urls_without_credentials_are_not_mangled_and_other_schemes_use_the_authority() {
+        for (input, want) in [
+            (
+                "https://example.com:8443/search?mail=a@b",
+                "https://example.com:8443/search?mail=a@b",
+            ),
+            ("rdp://host:3389/x@y", "rdp://host:3389/x@y"),
+            ("ssh://[::1]:22/p@x", "ssh://[::1]:22/p@x"),
+            ("ssh://host:22/p@x", "ssh://host:22/p@x"),
+            ("https://u:pw@example.com/x@y", "https://u@example.com/x@y"),
+            ("ssh://bob:pw@[::1]:22", "ssh://bob@[::1]:22"),
+            ("sftp://bob:pa/ss@host", "sftp://bob@host"),
+            ("rdp://bob:pw@host:3389/x@y", "rdp://bob@host:3389/x@y"),
+        ] {
+            assert_eq!(strip_password_from_userinfo(input), want, "input {input}");
+        }
+    }
+
+    #[test]
     fn control_characters_are_found() {
         for bad in [
             "a\nb",
