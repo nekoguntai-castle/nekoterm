@@ -82,6 +82,14 @@ pub fn encode_capture_pane(pane: TmuxPaneId, history_lines: u32) -> String {
     }
 }
 
+/// Encodes a `display-message` query for a pane's cursor column and row (0-based, within the
+/// visible screen) and its height, answered as one line: `<x> <y> <height>`. `capture-pane`
+/// drops trailing blanks, so a prompt's last space is not in it: a copy made from the capture
+/// needs the cursor from tmux, not from where the captured text ends.
+pub fn encode_pane_cursor(pane: TmuxPaneId) -> String {
+    format!(r##"display-message -p -t {pane} "#{{cursor_x}} #{{cursor_y}} #{{pane_height}}""##)
+}
+
 /// Encodes `new-window`.
 pub fn encode_new_window() -> String {
     String::from("new-window")
@@ -296,6 +304,10 @@ mod tests {
         assert_eq!(
             encode_capture_pane(TmuxPaneId(4), u32::MAX),
             format!("capture-pane -p -e -C -t %4 -S -{}", i32::MAX)
+        );
+        assert_eq!(
+            encode_pane_cursor(TmuxPaneId(4)),
+            r##"display-message -p -t %4 "#{cursor_x} #{cursor_y} #{pane_height}""##
         );
         assert_eq!(encode_new_window(), "new-window");
         assert_eq!(

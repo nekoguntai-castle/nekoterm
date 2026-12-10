@@ -904,13 +904,72 @@ enum Listing {
     Owed,
 }
 
+/// A pane's cursor (0-based, within its visible screen) and height, as tmux reports them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaneCursor {
+    pub x: u16,
+    pub y: u16,
+    pub height: u16,
+}
+
+impl PaneCursor {
+    /// Parse the one-line answer to the cursor query (`TmuxClient::pane_cursor`).
+    pub fn parse(lines: &[String]) -> Option<Self> {
+        let mut it = lines.first()?.split_ascii_whitespace();
+        let x = it.next()?.parse().ok()?;
+        let y = it.next()?.parse().ok()?;
+        let height = it.next()?.parse().ok()?;
+        if it.next().is_some() || y >= height {
+            return None;
+        }
+        Some(Self { x, y, height })
+    }
+}
+
+/// The bytes that put the cursor where tmux has it, written after the hydrated copy of
+/// `capture-pane`'s `lines` (see [`unescape_capture_lines`]). Without them the cursor stays where
+/// the captured text ends: `capture-pane` drops trailing blanks, so after a `$ ` prompt it sat one
+/// column left of tmux's and typed text showed as `$echo`.
+pub fn capture_cursor_fix(lines: &[String], cursor: PaneCursor) -> Vec<u8> {
+    let col = u32::from(cursor.x) + 1;
+    let y = usize::from(cursor.y);
+    let Some(end) = lines.iter().rposition(|l| !l.is_empty()) else {
+        // Nothing was written: the copy starts on a blank screen, as tmux's does.
+        return format!("\x1b[{};{col}H", y + 1).into_bytes();
+    };
+    // The capture ends with the visible screen; the copy's last line is the last non-blank one.
+    let row = lines.len().saturating_sub(usize::from(cursor.height)) + y;
+    let mut out = Vec::new();
+    if row > end {
+        // A newline, not a cursor-down, so a copy that is already at its bottom row scrolls.
+        for _ in end..row {
+            out.extend_from_slice(b"\r\n");
+        }
+    } else if row < end {
+        out.extend_from_slice(format!("\x1b[{}A", end - row).as_bytes());
+    }
+    out.extend_from_slice(format!("\x1b[{col}G").as_bytes());
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InflightKind {
     FlowControl,
     ListWindows,
     /// `kill-pane` for a pane the user closed here; `%error` shows it again with a notice.
     UserKill(TmuxPaneId),
-    CapturePane(TmuxPaneId),
+    /// `capture-pane` for a pane being shown here; `cursor` is filled by the answer to the
+    /// [`InflightKind::PaneCursor`] query sent just before it.
+    CapturePane {
+        pane: TmuxPaneId,
+        cursor: Option<PaneCursor>,
+    },
+    /// The cursor query sent ahead of the `capture-pane` with id `capture`.
+    PaneCursor {
+        capture: CommandId,
+    },
+    /// A query whose answer is no longer wanted (its capture could not be sent).
+    Unused,
     /// A command the user started (split, kill, new/select window, resize); a `%error` reply is
     /// reported as [`TmuxUiAction::CommandFailed`].
     User {
@@ -1472,7 +1531,7 @@ impl TmuxController {
                         && let Some(kind) = self.inflight.remove(&cmd_id)
                     {
                         match kind {
-                            InflightKind::FlowControl => {}
+                            InflightKind::FlowControl | InflightKind::Unused => {}
                             InflightKind::Input(pane) => {
                                 if !ok {
                                     // Later chunks of this pane's input would be out of order
@@ -1589,20 +1648,38 @@ impl TmuxController {
                                     actions.push(TmuxUiAction::ActiveWindowChanged);
                                 }
                             }
-                            InflightKind::CapturePane(pane) => {
+                            InflightKind::PaneCursor { capture } => {
+                                let found = if ok { PaneCursor::parse(&lines) } else { None };
+                                if let Some(InflightKind::CapturePane { cursor, .. }) =
+                                    self.inflight.get_mut(&capture)
+                                {
+                                    *cursor = found;
+                                }
+                            }
+                            InflightKind::CapturePane { pane, cursor } => {
                                 let tail = self.hydrating_tails.remove(&pane);
                                 let pre_fallback = self.hydrating_pre_fallback.remove(&pane);
                                 if let Some(ch) = self.channels.get(&pane) {
                                     let tail_bytes = tail.map(deque_to_vec).unwrap_or_default();
                                     if ok {
+                                        let fix = cursor
+                                            .map(|c| capture_cursor_fix(&lines, c))
+                                            .unwrap_or_default();
                                         // Cap captured scrollback so capture + live tail always fit
                                         // inside the pane channel's byte budget without drops.
-                                        let capture_budget =
-                                            MAX_CAPTURE_BYTES.saturating_sub(tail_bytes.len());
+                                        let capture_budget = MAX_CAPTURE_BYTES
+                                            .saturating_sub(tail_bytes.len())
+                                            .saturating_sub(fix.len());
                                         let capture_bytes =
                                             unescape_capture_lines(&lines, capture_budget);
                                         if !capture_bytes.is_empty() {
                                             push_chunked(ch, &capture_bytes);
+                                        }
+                                        // The fix is relative to the last captured line written;
+                                        // with nothing of a non-blank capture written it is not.
+                                        let blank = lines.iter().all(String::is_empty);
+                                        if !fix.is_empty() && (blank || !capture_bytes.is_empty()) {
+                                            push_chunked(ch, &fix);
                                         }
                                     } else if let Some(pre) = pre_fallback {
                                         push_chunked(ch, &pre);
@@ -2251,14 +2328,45 @@ impl TmuxController {
                 let mut started_capture = false;
                 if (hydrate_new_panes || moved_from_other_window || rehydrate)
                     && self.hydrated_panes.insert(tp)
-                    && let Ok(cmd_id) = self.client.capture_pane(tp, CAPTURE_HISTORY_LINES)
                 {
-                    self.inflight.insert(cmd_id, InflightKind::CapturePane(tp));
+                    // The cursor query goes first, so its answer is in when the capture's comes.
+                    // Without it (no slot) the copy is shown with the cursor where its text ends.
+                    // It never takes the last free slot: the capture matters more.
+                    let room = MAX_INFLIGHT_COMMANDS
+                        .saturating_sub(self.client.pending_command_count())
+                        >= 2;
+                    let cursor_id = if room {
+                        self.client.pane_cursor(tp).ok()
+                    } else {
+                        None
+                    };
+                    match self.client.capture_pane(tp, CAPTURE_HISTORY_LINES) {
+                        Ok(cmd_id) => {
+                            self.inflight.insert(
+                                cmd_id,
+                                InflightKind::CapturePane {
+                                    pane: tp,
+                                    cursor: None,
+                                },
+                            );
+                            if let Some(id) = cursor_id {
+                                self.inflight
+                                    .insert(id, InflightKind::PaneCursor { capture: cmd_id });
+                            }
+                            started_capture = true;
+                        }
+                        Err(_) => {
+                            if let Some(id) = cursor_id {
+                                self.inflight.insert(id, InflightKind::Unused);
+                            }
+                        }
+                    }
+                }
+                if started_capture {
                     self.hydrating_tails.insert(tp, VecDeque::new());
                     if let Some(pre_bytes) = pre.clone() {
                         self.hydrating_pre_fallback.insert(tp, pre_bytes);
                     }
-                    started_capture = true;
                 }
                 if !started_capture && let Some(pre_bytes) = pre {
                     push_chunked(&ch, &pre_bytes);
@@ -2943,8 +3051,11 @@ mod tests {
         assert!(capture_sent, "must request bounded capture-pane for %5");
         let mut pane5 = pane5.expect("pane %5 created");
 
-        // Step 3: capture-pane reply with octal-escaped ANSI SGR color.
-        let cap = "%begin 4 4 1\n\\033[32mhello\\033[0m\nworld\n\n%end 4 4 1\n";
+        // Step 3: the cursor query's reply, then the capture-pane reply with octal-escaped ANSI
+        // SGR colour. The cursor is on the second line, past its end: tmux's capture drops the
+        // trailing blank a prompt ends with.
+        let cap = "%begin 4 4 1\n6 1 3\n%end 4 4 1\n\
+                   %begin 5 5 1\n\\033[32mhello\\033[0m\nworld\n\n%end 5 5 1\n";
         let _ = ctl.feed_wire_bytes(cap.as_bytes());
         assert_eq!(
             pane5.connected.events.try_recv(),
@@ -2952,6 +3063,41 @@ mod tests {
                 b"\x1b[32mhello\x1b[0m\r\nworld"
             )))
         );
+        assert_eq!(
+            pane5.connected.events.try_recv(),
+            Some(SessionEvent::Output(Bytes::from_static(b"\x1b[7G"))),
+            "the cursor goes to tmux's column, one past the captured text"
+        );
+    }
+
+    #[test]
+    fn the_hydrated_cursor_follows_tmux_and_not_the_end_of_the_captured_text() {
+        let lines = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let at = |x, y, height| PaneCursor { x, y, height };
+        // `~$ ` captured as `~$`, cursor at column 3 of row 0 of a 3-row pane.
+        assert_eq!(
+            capture_cursor_fix(&lines(&["~$", "", ""]), at(3, 0, 3)),
+            b"\x1b[4G"
+        );
+        // Two history lines above a 2-row screen; the cursor on the blank row under the text.
+        assert_eq!(
+            capture_cursor_fix(&lines(&["h1", "h2", "out", ""]), at(0, 1, 2)),
+            b"\r\n\x1b[1G"
+        );
+        // The cursor above the last written line (a full-screen program's status line).
+        assert_eq!(
+            capture_cursor_fix(&lines(&["a", "b", "status"]), at(2, 0, 3)),
+            b"\x1b[2A\x1b[3G"
+        );
+        // A blank screen: nothing was written, so the position is absolute.
+        assert_eq!(
+            capture_cursor_fix(&lines(&["", ""]), at(4, 1, 2)),
+            b"\x1b[2;5H"
+        );
+        assert_eq!(PaneCursor::parse(&lines(&["3 0 24"])), Some(at(3, 0, 24)));
+        assert_eq!(PaneCursor::parse(&lines(&["3 24 24"])), None);
+        assert_eq!(PaneCursor::parse(&lines(&["x 0 24"])), None);
+        assert_eq!(PaneCursor::parse(&[]), None);
     }
 
     #[test]
@@ -3060,13 +3206,14 @@ mod tests {
         );
 
         // Send a > 300 KiB capture-pane response (exceeding PANE_CHANNEL_MAX_BYTES = 256 KiB).
-        let mut cap = String::from("%begin 4 4 1\n");
+        // The cursor query's reply comes first.
+        let mut cap = String::from("%begin 4 4 1\n0 0 24\n%end 4 4 1\n%begin 5 5 1\n");
         for i in 0..3500 {
             cap.push_str(&format!("line-{i:04}-"));
             cap.push_str(&"a".repeat(90));
             cap.push('\n');
         }
-        cap.push_str("BOTTOM_PROMPT$\n%end 4 4 1\n");
+        cap.push_str("BOTTOM_PROMPT$\n%end 5 5 1\n");
         let _ = ctl.feed_wire_bytes(cap.as_bytes());
 
         // Drain all chunks from pane5 and verify:
@@ -3123,7 +3270,9 @@ mod tests {
             .expect("pane %5");
 
         let _ = ctl.feed_wire_bytes(b"%output %5 -live-tail\n");
-        let _ = ctl.feed_wire_bytes(b"%begin 4 4 1\ncapture failed\n%error 4 4 1\n");
+        let _ = ctl.feed_wire_bytes(
+            b"%begin 4 4 1\n3 0 24\n%end 4 4 1\n%begin 5 5 1\ncapture failed\n%error 5 5 1\n",
+        );
 
         let mut received = Vec::new();
         while let Some(SessionEvent::Output(b)) = pane5.connected.events.try_recv() {
@@ -3978,6 +4127,10 @@ mod tests {
         let both = format!("%begin 70 70 1\n@1 1 0 {lay1} one\n@2 0 1 {lay2} two\n%end 70 70 1\n");
         ctl.feed_wire_bytes(both.as_bytes());
         assert_eq!(ctl.tab_count(), 2);
+        // Its pane's cursor query and capture are answered.
+        ctl.feed_wire_bytes(
+            b"%begin 80 80 1\n0 0 24\n%end 80 80 1\n%begin 81 81 1\n%end 81 81 1\n",
+        );
         // It is moved to another session: closed here.
         ctl.feed_wire_bytes(b"%window-close @2\n");
         let one = format!("%begin 71 71 1\n@1 1 0 {lay1} one\n%end 71 71 1\n");
