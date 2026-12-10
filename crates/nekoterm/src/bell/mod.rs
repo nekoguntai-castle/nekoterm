@@ -21,7 +21,7 @@ pub fn ring() {
 }
 
 /// Whether this build can play a sound for the audible bell (`os::ring` does something).
-pub const HAS_SOUND: bool = cfg!(any(target_os = "macos", target_os = "windows"));
+pub const HAS_SOUND: bool = os::HAS_SOUND;
 
 /// What a bell does on screen or to the ear, from the chosen mode and whether there is a sound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

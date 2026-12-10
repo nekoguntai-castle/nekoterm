@@ -109,6 +109,9 @@ fn prune_orphaned_hosts<K: Eq + std::hash::Hash + Clone, V>(
     dropped
 }
 
+/// Said when a Server view is closed because it is for another place than the bookmark's now.
+const STALE_DOCK_WHY: &str = "This Server view is for another place than the bookmark now says: the bookmark was edited after it was opened.";
+
 const DRAG_LEFT: u64 = 7001;
 const DRAG_FILES: u64 = 7002;
 const DRAG_RIGHT: u64 = 7003;
@@ -196,8 +199,24 @@ impl Root {
                         .dock_at(&host)
                         .and_then(|i| root.dock_destination(i, cx))
                         .is_some_and(|now| now == dock);
-                    if same && files_toggle::dock_outdated(&dock, &stored) {
-                        root.request_close_dock(host, window, cx);
+                    let outdated = same && files_toggle::dock_outdated(&dock, &stored);
+                    // At most one question per dock, however often the bookmarks are read.
+                    let asked = root.stale_dock_asked.contains(&host);
+                    match files_toggle::stale_dock_step(outdated, asked) {
+                        files_toggle::StaleDock::Ask => {
+                            root.stale_dock_asked.insert(host.clone());
+                            root.request_close_dock_for(
+                                host,
+                                Some(STALE_DOCK_WHY),
+                                None,
+                                window,
+                                cx,
+                            );
+                        }
+                        files_toggle::StaleDock::Wait => {}
+                        files_toggle::StaleDock::Forget => {
+                            root.stale_dock_asked.remove(&host);
+                        }
                     }
                 }
             },
@@ -780,8 +799,12 @@ impl Root {
             self.apply_sidebar_shown(window, cx);
         }
         self.show_sides(next.sides, saved, true, window, cx);
-        // What `quick_toggle` decided the drawer replaces stands.
-        self.quick_drawer_prev_mode = prev;
+        // What `quick_toggle` decided the drawer replaces stands; saved again when `show_sides`
+        // had put another value in the app's memory.
+        let stored = std::mem::replace(&mut self.quick_drawer_prev_mode, prev);
+        if stored != prev {
+            self.send_panel([None, None], cx);
+        }
         self.intent = Some(Intent::Sidebar);
         self.sync_focus(window, cx);
         cx.notify();
@@ -836,8 +859,10 @@ impl Root {
         // (`left_panel::quick_toggle`).
         let qc = View::QuickCommands;
         if !sides.shows(qc) {
+            // From the saved layout, never from the sides on screen: a view shown for now is not
+            // what the drawer replaced, and the value goes to the app's memory.
             self.quick_drawer_prev_mode =
-                left_panel::QuickBack::of(sides.get(self.view_last.get(qc)));
+                left_panel::QuickBack::hidden_from(saved, self.view_last.get(qc));
         } else if !self.panel_saved.shows(qc) {
             // The saved choice, not a transient reveal that happens to be showing; a saved layout
             // that already holds the drawer is not what it replaces, so the value stays. Collapsed
@@ -1017,10 +1042,8 @@ impl Root {
             && let Some(dock_dest) = self.dock_destination(i, cx)
             && !files_toggle::dock_serves(&dock_dest, &pane_dest)
         {
-            self.request_close_dock(host.clone(), window, cx);
-            if self.dock_at(&host).is_some() {
-                return;
-            }
+            self.request_close_dock_for(host, Some(STALE_DOCK_WHY), Some(pane_id), window, cx);
+            return;
         }
         let opening_for = self.dock_opening.get(&host).map(|t| t.elapsed());
         let Some(ps) = self.ws.pane(pane_id) else {
@@ -1675,6 +1698,19 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.request_close_dock_for(host, None, None, window, cx);
+    }
+
+    /// [`Root::request_close_dock`] that says why when it asks (`why`), and opens the Server view
+    /// again for `reopen` once the old one is closed, so the press that found it stale is not lost.
+    fn request_close_dock_for(
+        &mut self,
+        host: files_toggle::HostKey,
+        why: Option<&'static str>,
+        reopen: Option<PaneId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(i) = self.dock_at(&host) else {
             return;
         };
@@ -1684,7 +1720,10 @@ impl Root {
                 let this = cx.entity();
                 let spec = app::ConfirmSpec {
                     title: "Close these files?".into(),
-                    message: format!("\"{title}\": {note}"),
+                    message: match why {
+                        Some(why) => format!("\"{title}\": {note}\n\n{why}"),
+                        None => format!("\"{title}\": {note}"),
+                    },
                     confirm_label: "Close files".into(),
                     danger: true,
                     starts_on_confirm: false,
@@ -1694,12 +1733,22 @@ impl Root {
                     details: Vec::new(),
                     require_phrase: None,
                     then: std::rc::Rc::new(move |window, cx| {
-                        this.update(cx, |r, cx| r.close_dock(host.clone(), window, cx))
+                        this.update(cx, |r, cx| {
+                            r.close_dock(host.clone(), window, cx);
+                            if let Some(p) = reopen {
+                                r.open_dock_for_pane(p, window, cx);
+                            }
+                        })
                     }),
                 };
                 self.open_dialog(DialogKind::Confirm(spec), window, cx);
             }
-            None => self.close_dock(host, window, cx),
+            None => {
+                self.close_dock(host, window, cx);
+                if let Some(p) = reopen {
+                    self.open_dock_for_pane(p, window, cx);
+                }
+            }
         }
     }
 
@@ -1709,6 +1758,7 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.stale_dock_asked.remove(&host);
         if let Some(i) = self.dock_at(&host) {
             let had_focus = Self::dock_entry_has_focus(&self.docks[i], window, cx);
             let d = self.docks.remove(i);

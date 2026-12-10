@@ -3636,7 +3636,11 @@ impl PanelMemory {
         let quick = match parts.next() {
             None => QuickBack::Unknown,
             Some(q) => {
-                let quick = QuickBack::parse_word(q.strip_prefix("q=")?)?;
+                // A value this version does not know is "unknown", not a damaged word.
+                let quick = q
+                    .strip_prefix("q=")
+                    .and_then(QuickBack::parse_word)
+                    .unwrap_or(QuickBack::Unknown);
                 if parts.next().is_some() {
                     return None;
                 }
@@ -4281,6 +4285,13 @@ impl QuickBack {
     /// of the settings file) is not the one it was remembered for.
     pub fn after_load(self, old: Sides, new: Sides) -> QuickBack {
         if old == new { self } else { QuickBack::Unknown }
+    }
+
+    /// What the side a hidden drawer was on showed in the saved layout `saved`, as a way back. It
+    /// is read from the saved choice, never from the sides on screen: a view shown for now (a
+    /// reveal for a drop) is not what the drawer replaced and must not reach the app's memory.
+    pub fn hidden_from(saved: Sides, side: Side) -> QuickBack {
+        QuickBack::of(saved.get(side))
     }
 
     /// The stored word (`PanelMemory`'s `q=` field): `e` for an empty side, the list of the
@@ -9496,9 +9507,10 @@ mod tests {
         assert!(!word.contains(";q="), "{word}");
         let got = PanelMemory::parse(&word, saved).expect("reads");
         assert_eq!(got.quick, QuickBack::Unknown);
-        // A damaged value never reads.
+        // A value this version does not know reads as unknown; the rest of the word is kept.
         let bad = format!("{word};q=zz!");
-        assert_eq!(PanelMemory::parse(&bad, saved), None);
+        let got = PanelMemory::parse(&bad, saved).expect("the rest of the word reads");
+        assert_eq!(got.quick, QuickBack::Unknown);
     }
 
     #[test]
@@ -9522,6 +9534,16 @@ mod tests {
         let both = held.rebase(base, other);
         assert_eq!(both.memory.quick, QuickBack::Was(PanelMode::RECENT));
         assert_eq!(both.layout.split, 0.4);
+    }
+
+    #[test]
+    fn the_way_back_comes_from_the_saved_layout_not_a_view_shown_for_now() {
+        let saved = Sides::left_only(PanelMode::RECENT);
+        assert_eq!(
+            QuickBack::hidden_from(saved, Side::Left),
+            QuickBack::Was(PanelMode::RECENT)
+        );
+        assert_eq!(QuickBack::hidden_from(saved, Side::Right), QuickBack::Empty);
     }
 
     #[test]

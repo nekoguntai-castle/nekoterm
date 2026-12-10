@@ -1586,7 +1586,7 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Absent(&DefaultValue::Text("background")),
         Some(Page::Terminal),
         "Terminal notifications",
-        "Show a toast when a program sends an escape notification (OSC 9, 777 or 99). Background tabs notifies only when the pane is not focused or the window is inactive. Absent means background tabs",
+        "Show a toast when a program sends an escape notification (OSC 9, 777 or 99), and for a trigger rule with Notify. Background tabs notifies only when the pane is not focused or the window is inactive. Absent means background tabs",
     )
     .keywords(&[
         "notification",
