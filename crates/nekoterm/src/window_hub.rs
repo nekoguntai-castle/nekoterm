@@ -2415,6 +2415,9 @@ pub fn quit_now_all(install: bool, cx: &mut App) {
     });
     // Flush the session-restore snapshot (all windows) before SFTP shutdown waits while tabs are intact.
     write_session_snapshot_now(cx);
+    // The tabs for an update restart, read now: once a window shuts down its tmux gateways are
+    // gone from it, and its tmux panes would be written as plain shells.
+    let restart_tabs = install.then(|| collect_restart_records(cx));
     // Where the view windows are, saved now (a move less than the save delay ago is in no
     // write yet, and a background write could be cut off by the exit).
     crate::view_window::save_all_bounds_now(cx);
@@ -2437,7 +2440,7 @@ pub fn quit_now_all(install: bool, cx: &mut App) {
         });
     }
     if waits.is_empty() {
-        finish_app_quit(install, cx);
+        finish_app_quit(restart_tabs, cx);
         return;
     }
     let bound = crate::files::SHUTDOWN_BOUND + Duration::from_secs(1);
@@ -2445,14 +2448,15 @@ pub fn quit_now_all(install: bool, cx: &mut App) {
         let all = Box::pin(futures::future::join_all(waits));
         let timer = Box::pin(cx.background_executor().timer(bound));
         futures::future::select(all, timer).await;
-        let _ = cx.update(|cx| finish_app_quit(install, cx));
+        let _ = cx.update(|cx| finish_app_quit(restart_tabs, cx));
     })
     .detach();
 }
 
-fn finish_app_quit(install: bool, cx: &mut App) {
-    if install {
-        write_all_windows_restore_snapshot(cx);
+/// `restart_tabs` is `Some` for an update install: the tabs taken before any window shut down.
+fn finish_app_quit(restart_tabs: Option<Vec<crate::update::restore::TabRecord>>, cx: &mut App) {
+    if let Some(tabs) = restart_tabs {
+        write_all_windows_restore_snapshot(tabs, cx);
         if let Some(u) = cx
             .try_global::<AppRuntime>()
             .and_then(|rt| rt.update.clone())
@@ -2482,7 +2486,22 @@ fn finish_app_quit(install: bool, cx: &mut App) {
     cx.quit();
 }
 
-fn write_all_windows_restore_snapshot(cx: &App) {
+/// The tabs of every window, in window order, as the update restart file records them.
+fn collect_restart_records(cx: &App) -> Vec<crate::update::restore::TabRecord> {
+    let mut tabs = Vec::new();
+    if let Some(rt) = cx.try_global::<AppRuntime>() {
+        for id in rt.registry.ordered_ids() {
+            if let Some(w) = rt.windows.get(&id)
+                && let Some(root) = w.root.upgrade()
+            {
+                tabs.extend(root.read(cx).restore_records_public(cx));
+            }
+        }
+    }
+    tabs
+}
+
+fn write_all_windows_restore_snapshot(tabs: Vec<crate::update::restore::TabRecord>, cx: &App) {
     use crate::update::restore::{self, Snapshot};
     let Some(rt) = cx.try_global::<AppRuntime>() else {
         return;
@@ -2504,14 +2523,6 @@ fn write_all_windows_restore_snapshot(cx: &App) {
             return;
         }
     };
-    let mut tabs = Vec::new();
-    for id in rt.registry.ordered_ids() {
-        if let Some(w) = rt.windows.get(&id)
-            && let Some(root) = w.root.upgrade()
-        {
-            tabs.extend(root.read(cx).restore_records_public(cx));
-        }
-    }
     let install_version = rt
         .update
         .as_ref()
