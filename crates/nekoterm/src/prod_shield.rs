@@ -189,6 +189,25 @@ impl PaneEnv {
     }
 }
 
+/// The command firewall reads the line at the cursor when Enter is pressed. With prompt marks
+/// (OSC 133, shell integration) it knows where the command starts; without them it only has
+/// the screen, so a command typed over several lines or after a long prompt may be seen in
+/// part. A Production pane in that state is "limited": the badge says so.
+pub fn firewall_limited(is_production: bool, firewall_on: bool, marks_seen: bool) -> bool {
+    is_production && firewall_on && !marks_seen
+}
+
+/// The word added to the Production badge of a limited pane.
+pub const LIMITED_WORD: &str = "limited";
+
+/// What the tooltip says about a limited pane.
+pub const LIMITED_TIP: &str = "Prod Shield is limited here: this shell sends no prompt marks (shell integration), so a command is read from the screen and may be checked in part. Palette: Show shell integration setup.";
+
+/// The badge text of a limited pane: `PROD` becomes `PROD limited`; no badge text stays none.
+pub fn limited_badge(badge: Option<String>) -> Option<String> {
+    badge.map(|b| format!("{b} {LIMITED_WORD}"))
+}
+
 /// Classification of a broadcast target set by Production membership.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BroadcastMix {
@@ -435,10 +454,53 @@ pub fn inspect_command(raw: &str, custom_rules: &[String]) -> Option<FirewallHit
     inspect_command_depth(raw, custom_rules, 0)
 }
 
+/// Inspect every text of one screen read (`InputRead::candidates`): a hit in any of them blocks,
+/// so a line that was joined to the rows above it (output ending in a backslash) can never make
+/// the check look at LESS than the cursor's own line. Returns the text that hit.
+pub fn inspect_candidates(
+    candidates: &[String],
+    custom_rules: &[String],
+) -> Option<(String, FirewallHit)> {
+    for c in candidates {
+        if let Some(h) = inspect_command(c, custom_rules) {
+            return Some((c.clone(), h));
+        }
+        // A prompt prefix on a joined row ("> " of a continuation line) is not part of the
+        // command: the same text with every row's prefix stripped.
+        if c.contains('\n') {
+            let bare = c
+                .split('\n')
+                .map(strip_prompt_prefix)
+                .collect::<Vec<_>>()
+                .join("\n");
+            if let Some(h) = inspect_command(&bare, custom_rules) {
+                return Some((c.clone(), h));
+            }
+        }
+    }
+    None
+}
+
+/// What the firewall says to one screen read of the command being typed (`None` when nothing
+/// could be read): the text that hit and the hit.
+pub fn firewall_check(
+    read: Option<&crate::shell_state::InputRead>,
+    custom_rules: &[String],
+) -> Option<(String, FirewallHit)> {
+    inspect_candidates(&read?.candidates, custom_rules)
+}
+
 /// Inspect multi-line text (paste, quick command, toolbar `SendText`, AI Run).
 pub fn inspect_multiline(text: &str, custom_rules: &[String]) -> Option<FirewallHit> {
     // Check full text first for fork bombs or multi-line SQL statements.
     if let Some(hit) = check_fork_bomb(text) {
+        return Some(hit);
+    }
+    // A backslash before a line break continues the command: `rm \<nl>-rf /` is one command.
+    let joined = text.replace("\\\r\n", "").replace("\\\n", "");
+    if joined != text
+        && let Some(hit) = inspect_command(joined.trim(), custom_rules)
+    {
         return Some(hit);
     }
     for line in text.split(['\n', '\r']) {
@@ -586,7 +648,10 @@ fn tokenize(seg: &str) -> Vec<String> {
             if c == '"' {
                 in_double = false;
             } else if c == '\\' {
-                if let Some(next) = chars.next() {
+                // A backslash before a newline is a line continuation: it vanishes.
+                if let Some(next) = chars.next()
+                    && next != '\n'
+                {
                     cur.push(next);
                 }
             } else {
@@ -605,9 +670,13 @@ fn tokenize(seg: &str) -> Vec<String> {
                 have = true;
             }
             '\\' => {
-                if let Some(next) = chars.next() {
-                    cur.push(next);
-                    have = true;
+                match chars.next() {
+                    // A line continuation vanishes: the word goes on after it.
+                    Some('\n') | None => {}
+                    Some(next) => {
+                        cur.push(next);
+                        have = true;
+                    }
                 }
             }
             c if c.is_whitespace() => {
@@ -1336,6 +1405,89 @@ fn hit(rule: &'static str, detail: &str, matched_segment: &str) -> FirewallHit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_joined_read_never_hides_the_cursor_line_from_the_firewall() {
+        // Output "echo \" above the prompt: the joined text runs echo, the cursor line is rm.
+        let joined = "echo \\\n$ rm -rf /".to_string();
+        assert!(
+            inspect_command(&joined, &[]).is_none(),
+            "the joined text alone misses it"
+        );
+        let candidates = vec![joined, "$ rm -rf /".to_string()];
+        let (text, _hit) = inspect_candidates(&candidates, &[]).expect("blocked");
+        assert_eq!(text, "$ rm -rf /");
+    }
+
+    /// A real screen through the same read the pre-Enter check makes.
+    fn screen_verdict(bytes: &[u8]) -> Option<(String, FirewallHit)> {
+        use alacritty_terminal::event::VoidListener;
+        use alacritty_terminal::grid::Dimensions;
+        use alacritty_terminal::term::{Config, Term};
+        use alacritty_terminal::vte::ansi::Processor;
+        struct Dims;
+        impl Dimensions for Dims {
+            fn total_lines(&self) -> usize {
+                10
+            }
+            fn screen_lines(&self) -> usize {
+                10
+            }
+            fn columns(&self) -> usize {
+                40
+            }
+        }
+        let mut term = Term::new(Config::default(), &Dims, VoidListener);
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut term, bytes);
+        let read = crate::shell_state::ShellState::default().current_input(&term, 4096);
+        firewall_check(read.as_ref(), &[])
+    }
+
+    #[test]
+    fn a_screen_with_output_ending_in_a_backslash_above_rm_is_blocked() {
+        let (text, _) = screen_verdict(b"echo \\\r\n$ rm -rf /").expect("blocked");
+        assert_eq!(text, "$ rm -rf /");
+    }
+
+    #[test]
+    fn a_screen_with_a_continued_command_and_a_blank_row_is_blocked() {
+        assert!(screen_verdict(b"rm -rf / \\\r\n").is_some());
+    }
+
+    #[test]
+    fn a_prompt_prefix_on_a_continued_row_does_not_hide_the_command() {
+        assert!(screen_verdict(b"$ rm \\\r\n> -rf /").is_some());
+    }
+
+    #[test]
+    fn a_pasted_line_continuation_is_one_command() {
+        assert!(inspect_multiline("rm \\\n-rf /", &[]).is_some());
+        assert!(inspect_multiline("rm \\\r\n-rf /", &[]).is_some());
+        assert!(inspect_multiline("ls \\\n-la", &[]).is_none());
+    }
+
+    #[test]
+    fn a_line_continuation_does_not_hide_a_flag_from_the_rule() {
+        assert!(inspect_command("rm \\\n-rf /", &[]).is_some());
+        assert!(inspect_command("$ rm \\\n  -rf /", &[]).is_some());
+    }
+
+    #[test]
+    fn the_firewall_is_limited_only_on_a_production_pane_without_prompt_marks() {
+        assert!(firewall_limited(true, true, false));
+        assert!(!firewall_limited(true, true, true), "marks seen");
+        assert!(
+            !firewall_limited(true, false, false),
+            "firewall off: nothing to limit"
+        );
+        assert!(!firewall_limited(false, true, false), "not Production");
+        assert_eq!(
+            limited_badge(Some("PROD".into())).as_deref(),
+            Some("PROD limited")
+        );
+        assert_eq!(limited_badge(None), None);
+    }
 
     #[test]
     fn settings_defaults_and_round_trips() {

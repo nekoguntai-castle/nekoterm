@@ -146,7 +146,6 @@ pub fn parse(text: &str) -> Result<ParsedImport> {
             }
             if let Some(scripts) = o.get("scripts").and_then(YamlValue::as_seq) {
                 if !scripts.is_empty() {
-                    dropped_secrets += scripts.len();
                     dropped_scripts += scripts.len();
                 }
             }
@@ -275,8 +274,11 @@ pub fn parse(text: &str) -> Result<ParsedImport> {
 
                 if let Some(fwds) = o.get("forwardedPorts").and_then(YamlValue::as_seq) {
                     for f in fwds {
-                        if let Some(pf) = map_tabby_forward(&title, f, &mut warnings) {
-                            ssh.forwards.push(pf);
+                        match map_tabby_forward(&title, f, &mut warnings) {
+                            Ok(pf) => ssh.forwards.push(pf),
+                            Err(why) => warnings.push(format!(
+                                "Tabby profile {title:?}: a port forward was skipped: {why}"
+                            )),
                         }
                     }
                 }
@@ -636,32 +638,44 @@ fn parse_tabby_scheme(v: &YamlValue, id_mint: &mut IdMint) -> Option<Theme> {
     ))
 }
 
+/// Map one Tabby port forward; `Err` is the reason it was left out (the caller warns).
 fn map_tabby_forward(
     title: &str,
     v: &YamlValue,
     warnings: &mut Vec<String>,
-) -> Option<PortForward> {
-    let kind = v.get_str("type")?.trim().to_ascii_lowercase();
+) -> std::result::Result<PortForward, &'static str> {
+    let kind = v
+        .get_str("type")
+        .ok_or("it has no type")?
+        .trim()
+        .to_ascii_lowercase();
     let bind_host = v
         .get_str("host")
         .and_then(|s| common::sanitize_optional_line(s, 256));
     let bind_port = v
         .get("port")
         .and_then(YamlValue::as_u16)
-        .filter(|&p| p > 0)?;
+        .filter(|&p| p > 0)
+        .ok_or("its listening port is missing or not 1 to 65535")?;
     let name = v
         .get_str("description")
         .and_then(|s| common::sanitize_optional_line(s, 128))
         .unwrap_or_default();
+    let dest = |v: &YamlValue| -> std::result::Result<(String, u16), &'static str> {
+        let host = v
+            .get_str("targetAddress")
+            .and_then(|s| common::sanitize_optional_line(s, 256))
+            .ok_or("its target address is missing")?;
+        let port = v
+            .get("targetPort")
+            .and_then(YamlValue::as_u16)
+            .filter(|&p| p > 0)
+            .ok_or("its target port is missing or not 1 to 65535")?;
+        Ok((host, port))
+    };
     let fwd = match kind.as_str() {
         "local" => {
-            let dest_host = v
-                .get_str("targetAddress")
-                .and_then(|s| common::sanitize_optional_line(s, 256))?;
-            let dest_port = v
-                .get("targetPort")
-                .and_then(YamlValue::as_u16)
-                .filter(|&p| p > 0)?;
+            let (dest_host, dest_port) = dest(v)?;
             PortForward::Local {
                 name,
                 bind_host,
@@ -671,13 +685,7 @@ fn map_tabby_forward(
             }
         }
         "remote" => {
-            let dest_host = v
-                .get_str("targetAddress")
-                .and_then(|s| common::sanitize_optional_line(s, 256))?;
-            let dest_port = v
-                .get("targetPort")
-                .and_then(YamlValue::as_u16)
-                .filter(|&p| p > 0)?;
+            let (dest_host, dest_port) = dest(v)?;
             PortForward::Remote {
                 name,
                 bind_host,
@@ -691,10 +699,10 @@ fn map_tabby_forward(
             bind_host,
             bind_port,
         },
-        _ => return None,
+        _ => return Err("its type is not local, remote or dynamic"),
     };
     if fwd.problem().is_some() {
-        return None;
+        return Err("NekoTerm does not accept its addresses or ports");
     }
     if let Some(bh) = fwd.bind_host() {
         if common::is_non_loopback_bind(bh) {
@@ -703,5 +711,5 @@ fn map_tabby_forward(
             ));
         }
     }
-    Some(fwd)
+    Ok(fwd)
 }

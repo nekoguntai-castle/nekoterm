@@ -431,7 +431,24 @@ terminal:
         DetectedImport::Competitor(CompetitorFormat::Tabby)
     );
     let parsed = parse_competitor_bytes(CompetitorFormat::Tabby, yaml_text.as_bytes()).unwrap();
-    assert_eq!(parsed.dropped_secrets, 2);
+    // The password only: the login script is counted apart, not as a saved password.
+    assert_eq!(parsed.dropped_secrets, 1);
+    assert!(
+        parsed
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("1 Tabby login script(s)")),
+        "{:?}",
+        parsed.warnings
+    );
+    assert!(
+        parsed
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("1 saved password(s)")),
+        "{:?}",
+        parsed.warnings
+    );
     assert_no_secret_leak(&format!("{parsed:?}"), &[pw, script_secret]);
 
     assert_eq!(parsed.doc.groups.len(), 1);
@@ -1145,4 +1162,44 @@ fn create_themes_is_atomic_on_error() {
     let created = store.create_themes(vec![t1, t2]).unwrap();
     assert_eq!(created.len(), 2);
     assert_eq!(store.list_user_themes().unwrap().len(), 2);
+}
+
+#[test]
+fn tabby_warns_for_each_port_forward_it_skips() {
+    let yaml = "profiles:
+  - id: f1
+    type: ssh
+    name: Fwd
+    options:
+      host: srv.example
+      forwardedPorts:
+        - type: local
+          host: 127.0.0.1
+          port: 8080
+          targetAddress: db.internal
+          targetPort: 5432
+        - type: local
+          host: 127.0.0.1
+          port: 9090
+        - type: sideways
+          port: 7000
+        - type: dynamic
+          port: 0
+";
+    let p = parse_competitor_bytes(CompetitorFormat::Tabby, yaml.as_bytes()).unwrap();
+    let Session::Ssh(s) = &p.doc.bookmarks[0].session else {
+        panic!("ssh");
+    };
+    assert_eq!(s.forwards.len(), 1, "only the complete one is imported");
+    let skipped: Vec<&String> = p
+        .warnings
+        .iter()
+        .filter(|w| w.contains("port forward was skipped"))
+        .collect();
+    assert_eq!(skipped.len(), 3, "{:?}", p.warnings);
+    assert!(skipped.iter().any(|w| w.contains("target address")));
+    assert!(skipped
+        .iter()
+        .any(|w| w.contains("local, remote or dynamic")));
+    assert!(skipped.iter().any(|w| w.contains("listening port")));
 }

@@ -361,11 +361,10 @@ impl Root {
 
     pub(super) fn toolbar_live_state(&self, cx: &gpui::App) -> ToolbarLiveState {
         let broadcast_scope = self.effective_broadcast(cx).scope();
-        let broadcast_panes = if self.effective_broadcast(cx).is_on() {
-            self.broadcast_targets(cx).len()
-        } else {
-            0
-        };
+        // The same count the broadcast bar shows (`broadcast_summary`), not a second one.
+        let broadcast_panes = self
+            .broadcast_summary(cx)
+            .map_or(0, |(_, summary)| summary.receiving);
         let (session_label, session_connected) = match self.ws.active_pane() {
             Some((_, p)) => match &p.view {
                 Pane::Local(_) => (Some("Local".into()), p.view.is_live(cx)),

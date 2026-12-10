@@ -4,7 +4,7 @@
 //! This dialog polls `backend.forwards()` every second only while it is open and the
 //! session remains connected, and cancels its timer as soon as it closes or disconnects.
 
-use crate::app::{AppRequest, ForwardChangeCb, PortForwardsSpec};
+use crate::app::{AppRequest, ForwardChangeCb, PortForwardsSpec, SaveForwardCb};
 use crate::forwards_ui::{
     self, AddForwardForm, DEFAULT_BIND_HOST, DisplayState, ForwardBackend, ForwardKind,
     ForwardSummary,
@@ -22,7 +22,7 @@ use gpui::{
     IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, SharedString, Styled,
     Subscription, Task, Window, div, px,
 };
-use nekoterm_core::ssh::{ForwardId, ForwardInfo};
+use nekoterm_core::ssh::{ForwardId, ForwardInfo, ForwardSpec};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -46,6 +46,9 @@ pub struct PortForwardsDialog {
     removing: HashSet<ForwardId>,
     form_error: Option<String>,
     remove_error: Option<String>,
+    saved: Vec<ForwardSpec>,
+    save: Option<SaveForwardCb>,
+    save_error: Option<String>,
     poll_task: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
@@ -124,6 +127,9 @@ impl PortForwardsDialog {
             removing: HashSet::new(),
             form_error: None,
             remove_error: None,
+            saved: spec.saved,
+            save: spec.save,
+            save_error: None,
             poll_task: None,
             _subs: subs,
         };
@@ -332,6 +338,23 @@ impl PortForwardsDialog {
         .detach();
     }
 
+    /// "Save to bookmark": write a live forward that is "this session only" into the bookmark.
+    fn save_forward(&mut self, spec: ForwardSpec, cx: &mut Context<Self>) {
+        let Some(save) = self.save.clone() else {
+            return;
+        };
+        match save(&spec, cx) {
+            Ok(()) => {
+                self.save_error = None;
+                if !self.saved.contains(&spec) {
+                    self.saved.push(spec);
+                }
+            }
+            Err(e) => self.save_error = Some(forwards_ui::sanitize_error(&e)),
+        }
+        cx.notify();
+    }
+
     fn close(&mut self, cx: &mut Context<Self>) {
         self.poll_task = None;
         cx.emit(AppRequest::CloseDialog);
@@ -347,6 +370,7 @@ impl PortForwardsDialog {
     fn render_row(
         &self,
         s: &ForwardSummary,
+        spec: &ForwardSpec,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
@@ -406,6 +430,28 @@ impl PortForwardsDialog {
                     .child(s.connections_text.clone())
                     .child(s.traffic_text.clone()),
             );
+        let origin = forwards_ui::origin_of(spec, &self.saved);
+        let mut origin_line = div()
+            .id(("fwd-origin", id))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .text_size(px(11.0))
+            .text_color(hsla(p.text_dim))
+            .child(origin.label());
+        if origin == forwards_ui::ForwardOrigin::SessionOnly && self.save.is_some() {
+            let to_save = spec.clone();
+            origin_line = origin_line.child(button(
+                ("fwd-save", id),
+                "Save to bookmark",
+                ButtonKind::Secondary,
+                !self.disconnected,
+                p,
+                cx.listener(move |this, _e, _w, cx| this.save_forward(to_save.clone(), cx)),
+            ));
+        }
+        row = row.child(origin_line);
         if let Some(err) = &s.last_error {
             row = row.child(
                 div()
@@ -468,7 +514,7 @@ impl Render for PortForwardsDialog {
         } else {
             for info in &self.forwards {
                 let summary = forwards_ui::summarize(info);
-                list = list.child(self.render_row(&summary, &p, cx));
+                list = list.child(self.render_row(&summary, &info.spec, &p, cx));
             }
             if self.adding {
                 list = list.child(
@@ -627,6 +673,9 @@ impl Render for PortForwardsDialog {
                 )
                 .flex_none(),
             );
+        }
+        if let Some(err) = &self.save_error {
+            body = body.child(message(err.clone(), p.danger).flex_none());
         }
         if let Some(err) = &self.remove_error {
             body = body.child(message(err.clone(), p.danger).flex_none());
@@ -804,6 +853,8 @@ mod tests {
             on_change: Some(std::rc::Rc::new(move |_| {
                 changed_cb.fetch_add(1, Ordering::SeqCst);
             })),
+            saved: Vec::new(),
+            save: None,
         };
         let (host, cx) = cx.add_window_view(|window, cx| {
             let d = cx.new(|cx| PortForwardsDialog::new(spec, window, cx));

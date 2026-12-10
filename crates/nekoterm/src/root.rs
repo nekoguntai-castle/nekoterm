@@ -3153,7 +3153,9 @@ impl Root {
                         this.apply_sizes(window, cx);
                     }
                     ViewEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
-                    ViewEvent::TriggerAlert(n) => this.trigger_alert(id, n.clone(), window, cx),
+                    ViewEvent::TriggerAlert(n, more) => {
+                        this.trigger_alert(id, n.clone(), *more, window, cx)
+                    }
                     ViewEvent::Notification { title, body } => {
                         this.pane_notification(id, title, body, window, cx)
                     }
@@ -3306,7 +3308,9 @@ impl Root {
                     // The file browser inside asks for a dialog or a toast.
                     SshEvent::App(r) => this.handle_request(r.clone(), None, window, cx),
                     SshEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
-                    SshEvent::TriggerAlert(n) => this.trigger_alert(id, n.clone(), window, cx),
+                    SshEvent::TriggerAlert(n, more) => {
+                        this.trigger_alert(id, n.clone(), *more, window, cx)
+                    }
                     SshEvent::Notification { title, body } => {
                         this.pane_notification(id, title, body, window, cx)
                     }
@@ -3427,7 +3431,9 @@ impl Root {
                         this.connect_pane_again(id, *auto, window, cx)
                     }
                     StreamEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
-                    StreamEvent::TriggerAlert(n) => this.trigger_alert(id, n.clone(), window, cx),
+                    StreamEvent::TriggerAlert(n, more) => {
+                        this.trigger_alert(id, n.clone(), *more, window, cx)
+                    }
                     StreamEvent::Notification { title, body } => {
                         this.pane_notification(id, title, body, window, cx)
                     }
@@ -4369,6 +4375,7 @@ impl Root {
         &mut self,
         pane: PaneId,
         rule_name: String,
+        more: usize,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
@@ -4390,6 +4397,7 @@ impl Root {
             window.is_window_active(),
             tab_label,
             &rule_name,
+            more,
         ) {
             self.toast(ToastLevel::Info, text, cx);
         }
@@ -4660,7 +4668,7 @@ impl Root {
                 logging_stopped,
                 casting,
                 broadcast: self.effective_broadcast(cx).scope(),
-                active_transfers,
+                transfers: active_transfers,
                 sync_indicator,
             },
         ))
@@ -10878,15 +10886,12 @@ impl Root {
             return;
         };
         let (text, level) = match v.update(cx, |v, cx| v.copy_last_output(cx)) {
-            Some(false) => ("Copied the output of the last command.", ToastLevel::Info),
-            Some(true) => (
+            Ok(false) => ("Copied the output of the last command.", ToastLevel::Info),
+            Ok(true) => (
                 "Copied the output of the last command, cut at 1 MiB.",
                 ToastLevel::Info,
             ),
-            None => (
-                "No finished command output to copy. It needs shell integration (palette: Show shell integration setup).",
-                ToastLevel::Info,
-            ),
+            Err(miss) => (miss.message(), ToastLevel::Info),
         };
         self.toast(level, text.into(), cx);
     }
@@ -11321,7 +11326,7 @@ impl Root {
                 Pane::Notice(_) => {}
             }
         }
-        out.active_transfers = crate::window_hub::active_transfers_across_windows_with_local(
+        out.transfers = crate::window_hub::active_transfers_across_windows_with_local(
             Some((self.window_id, self.unified_active_transfers(cx))),
             cx,
         );
@@ -11356,28 +11361,37 @@ impl Root {
         });
     }
 
-    pub(crate) fn unified_active_transfers_public(&self, cx: &gpui::App) -> usize {
+    pub(crate) fn unified_active_transfers_public(
+        &self,
+        cx: &gpui::App,
+    ) -> crate::transfers_view::TransferCounts {
         self.unified_active_transfers(cx)
     }
 
-    fn unified_active_transfers(&self, cx: &gpui::App) -> usize {
-        let mut active = 0usize;
+    fn unified_active_transfers(&self, cx: &gpui::App) -> crate::transfers_view::TransferCounts {
+        let mut counts = crate::transfers_view::TransferCounts::default();
+        let add_files = |counts: &mut crate::transfers_view::TransferCounts,
+                         f: &gpui::Entity<crate::files::FilesView>| {
+            let f = f.read(cx);
+            counts.unfinished += f.unfinished_transfers();
+            counts.paused += f.paused_transfers();
+        };
         for (id, ps) in self.ws.panes() {
             if let Some(f) = self.files_of_id(id, cx) {
-                active += f.read(cx).unfinished_transfers();
+                add_files(&mut counts, &f);
             }
             if let Some(tv) = ps.view.terminal(cx)
                 && tv.read(cx).has_active_inband_transfer()
             {
-                active += 1;
+                counts.unfinished += 1;
             }
         }
         for d in &self.docks {
             if let Some(f) = self.files_of_id(d.id, cx) {
-                active += f.read(cx).unfinished_transfers();
+                add_files(&mut counts, &f);
             }
         }
-        active
+        counts
     }
 
     pub(crate) fn collect_live_transfers(
@@ -11808,13 +11822,85 @@ impl Root {
             return;
         };
         let weak = view.downgrade();
-        let spec = app::PortForwardsSpec {
-            backend,
-            on_change: Some(std::rc::Rc::new(move |cx| {
-                let _ = weak.update(cx, |_, cx| cx.notify());
-            })),
+        // The bookmark this pane was opened from, if any: what "from bookmark" and "Save to
+        // bookmark" are about. A quick connect has none, so every forward is this session's.
+        let bookmark_id = self
+            .ws
+            .panes()
+            .find(|(_, ps)| matches!(&ps.view, Pane::Ssh(v) if v == view))
+            .and_then(|(_, ps)| ps.live_bookmark_id(cx).map(str::to_string));
+        let store = cx.try_global::<Services>().map(|s| s.store().clone());
+        let save: Option<app::SaveForwardCb> = bookmark_id.clone().map(|id| {
+            let store = store.clone();
+            let cb: app::SaveForwardCb = std::rc::Rc::new(move |spec, _cx| {
+                let store = store
+                    .as_ref()
+                    .ok_or_else(|| "The bookmark store is not available.".to_string())?;
+                store
+                    .update_bookmark_merged(&id, |old, _| {
+                        crate::forwards_ui::with_forward_saved(old, spec)
+                    })
+                    .map_err(|e| app::describe_store_error(&e))?
+                    .map(|_| ())
+            });
+            cb
+        });
+        let connect_time = view.read(cx).configured_forwards();
+        let make =
+            move |backend, saved: Vec<nekoterm_core::ssh::ForwardSpec>| app::PortForwardsSpec {
+                backend,
+                on_change: Some(std::rc::Rc::new(move |cx| {
+                    let _ = weak.update(cx, |_, cx| cx.notify());
+                })),
+                saved,
+                save,
+            };
+        // The bookmark's forwards are read when the dialog opens, off the UI thread: a forward
+        // saved earlier (or removed in the editor) shows as it is now, not as it was at connect
+        // time. The connect-time list stands in when the store cannot be read.
+        let (Some(id), Some(store)) = (bookmark_id, store) else {
+            self.open_dialog(
+                DialogKind::PortForwards(make(backend, connect_time)),
+                window,
+                cx,
+            );
+            return;
         };
-        self.open_dialog(DialogKind::PortForwards(spec), window, cx);
+        let read = cx.background_spawn(async move {
+            store
+                .get_bookmark(&id)
+                .ok()
+                .map(|b| crate::forwards_ui::saved_specs(&b))
+        });
+        let view = view.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let saved = read.await.unwrap_or(connect_time);
+            let _ = this.update_in(cx, |root, window, cx| {
+                if root.has_port_forwards_modal() {
+                    return;
+                }
+                // The session may have ended while the store was read: say so, do not drop it.
+                let Some(backend) = view.read(cx).forwards_backend() else {
+                    root.toast(
+                        ToastLevel::Info,
+                        "Port forwards could not open: the SSH session is no longer connected."
+                            .into(),
+                        cx,
+                    );
+                    return;
+                };
+                if root.focus_state(window, cx).blocks_content() {
+                    root.toast(
+                        ToastLevel::Info,
+                        "Port forwards could not open: close the dialog in the way first.".into(),
+                        cx,
+                    );
+                    return;
+                }
+                root.open_dialog(DialogKind::PortForwards(make(backend, saved)), window, cx);
+            });
+        })
+        .detach();
     }
 
     /// Open the file browser (a Files pane). With a bookmark (from the sidebar's menu) it goes
@@ -13257,9 +13343,7 @@ impl Root {
             let Some(tv) = self.ws.pane(p).and_then(|ps| ps.view.terminal(cx)) else {
                 continue;
             };
-            if let Some(line) = tv.read(cx).current_input_line()
-                && let Some(hit) = crate::prod_shield::inspect_command(&line, custom_rules)
-            {
+            if let Some((line, hit)) = tv.read(cx).firewall_hit(custom_rules) {
                 return Some((p, line, hit));
             }
         }
@@ -15867,7 +15951,7 @@ impl Root {
         for (id, r) in panes {
             let Some(ps) = self.ws.pane(id) else { continue };
             let chip = if several {
-                crate::ui::mark_bar::chip(&self.pane_marking(id, cx).0, &p)
+                crate::ui::mark_bar::chip(&self.pane_marking_shown(id, cx).0, &p)
             } else {
                 None
             };
@@ -16429,7 +16513,7 @@ impl Root {
             let Some(ps) = self.ws.pane(id) else { continue };
             let r = fp.rect.to_pixels(boxed);
             let header = crate::ui::floating::FLOATING_HEADER_HEIGHT;
-            let chip = crate::ui::mark_bar::chip(&self.pane_marking(id, cx).0, &p);
+            let chip = crate::ui::mark_bar::chip(&self.pane_marking_shown(id, cx).0, &p);
             let needs_you = id != active && ps.view.needs_you(cx);
             let mark = match pane_mark(
                 several,
@@ -17085,16 +17169,15 @@ impl Root {
 }
 
 impl Root {
-    /// The strip that says typing goes to several panes, with the way to stop it. None when
-    /// broadcast is off or when this window has no participating panes in an `All` broadcast.
-    fn broadcast_bar(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    /// What the broadcast bar and the toolbar chip both say: the scope and the one summary of who
+    /// receives typing. None when broadcast is off or this window has no participating panes.
+    fn broadcast_summary(&self, cx: &gpui::App) -> Option<(broadcast::Scope, broadcast::Summary)> {
         let bc_state = self.effective_broadcast(cx);
         let scope = bc_state.scope()?;
         let local_all = self.all_panes();
         if !bc_state.participates(&local_all) {
             return None;
         }
-        let p = self.palette;
         let (_, shown) = self.shown_tab_panes();
         let zoomed = self.ws.tabs.get(self.ws.active).and_then(|t| t.zoomed);
         let local_eligible = self.eligible_panes(cx);
@@ -17114,6 +17197,15 @@ impl Root {
             &eligible,
             self.ws.active_pane_id(),
         );
+        Some((scope, sum))
+    }
+
+    /// The strip that says typing goes to several panes, with the way to stop it. None when
+    /// broadcast is off or when this window has no participating panes in an `All` broadcast.
+    fn broadcast_bar(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let (scope, sum) = self.broadcast_summary(cx)?;
+        let bc_state = self.effective_broadcast(cx);
+        let p = self.palette;
         let bc = nekoterm_store::Color::new(
             broadcast::COLOUR.0,
             broadcast::COLOUR.1,
@@ -17501,7 +17593,7 @@ impl Root {
             .enumerate()
             // A prompt in a tab that is not shown cannot take the keyboard: the tab gets a marker.
             .map(|(i, t)| {
-                let marking = self.pane_marking(t.active, cx);
+                let marking = self.pane_marking_shown(t.active, cx);
                 TabSpec {
                     id: t.id,
                     title: t.title.clone(),
@@ -17517,12 +17609,17 @@ impl Root {
                             }
                             _ => None,
                         });
-                        match shared {
+                        let text = match shared {
                             Some(n) => format!(
                                 "{base}\n{}",
                                 crate::share_chip::tab_tooltip_line(n).unwrap_or_default()
                             ),
                             None => base,
+                        };
+                        if self.shield_limited(t.active, cx) {
+                            format!("{text}\n{}", crate::prod_shield::LIMITED_TIP)
+                        } else {
+                            text
                         }
                     },
                     // Only a tab that is a local shell (its origin pane is one): the program running in the

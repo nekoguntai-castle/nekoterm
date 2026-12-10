@@ -734,7 +734,7 @@ pub enum SshEvent {
         bell: bool,
     },
     /// A rate-limited trigger alert matched terminal output.
-    TriggerAlert(String),
+    TriggerAlert(String, usize),
     /// A sanitized terminal notification (`OSC 9`, `OSC 777`, `OSC 99`).
     Notification {
         title: String,
@@ -1750,6 +1750,11 @@ impl SshView {
                 .children(shared)
                 .into_any_element(),
         )
+    }
+
+    /// The forwards this pane's start lists (from its bookmark), as the live ones are compared to.
+    pub fn configured_forwards(&self) -> Vec<nekoterm_core::ssh::ForwardSpec> {
+        self.start.opts.forwards.clone()
     }
 
     /// Live port-forwarding backend for this running SSH pane (`None` when not connected).
@@ -4147,7 +4152,9 @@ impl SshView {
             }
             ViewEvent::Ended(end) => this.on_end(end.clone(), cx),
             ViewEvent::Activity { bell } => cx.emit(SshEvent::Activity { bell: *bell }),
-            ViewEvent::TriggerAlert(name) => cx.emit(SshEvent::TriggerAlert(name.clone())),
+            ViewEvent::TriggerAlert(name, more) => {
+                cx.emit(SshEvent::TriggerAlert(name.clone(), *more))
+            }
             ViewEvent::Notification { title, body } => cx.emit(SshEvent::Notification {
                 title: title.clone(),
                 body: body.clone(),
