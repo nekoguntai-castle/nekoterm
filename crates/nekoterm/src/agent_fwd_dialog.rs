@@ -8,6 +8,7 @@
 use crate::agent_fwd::{Answer, allow_writes};
 use crate::app::{AgentFwdTrustSpec, AppRequest};
 use crate::confirm::{DANGER_GRACE, key_in_grace};
+use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::widgets::{ButtonKind, button};
@@ -170,8 +171,7 @@ impl Render for AgentFwdTrustDialog {
         let key = crate::ui::display::display_text(&self.spec.ask.key, 80);
         let endpoint = crate::ui::display::display_text(&self.spec.ask.endpoint, 120);
         let body = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(8.0))
             .text_color(hsla(p.text))
             .child(div().child(format!(

@@ -3,6 +3,7 @@
 //! `shell_state.rs` and `nekoterm_core::shell_integration`; nothing here touches a shell.
 
 use crate::app::AppRequest;
+use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
@@ -183,8 +184,7 @@ impl Render for ShellSetupDialog {
             .flex_1()
             .min_h_0()
             .max_h(px(320.0))
-            .flex()
-            .flex_col()
+            .vbox()
             .p(px(8.0))
             .border_1()
             .border_color(hsla(p.border))
@@ -201,8 +201,7 @@ impl Render for ShellSetupDialog {
             );
         }
         let body = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .flex_1()
             .min_h_0()
             .gap(px(8.0))

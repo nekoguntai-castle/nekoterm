@@ -15,6 +15,7 @@ use crate::files::{BarAction, BarState};
 use crate::left_panel::{
     self, Arrange, Docking, FilesKey, Icon, Part, Remote, Side, Sides, Slot, View, Which, Zone,
 };
+use crate::ui::flex::LayoutExt;
 use crate::ui::menu::{ContextMenu, MenuEvent, MenuItem};
 use crate::ui::widgets::SegPick;
 use gpui::{ClickEvent, Div};
@@ -2753,9 +2754,7 @@ impl Root {
             .w(px(24.0))
             .h(px(22.0))
             .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
+            .flex_center()
             .rounded(px(3.0))
             .child(crate::ui::icons::icon(icon, hsla(colour)))
             .tooltip(crate::ui::tooltip::tooltip(tip.to_string(), p));
@@ -2827,9 +2826,7 @@ impl Root {
             .w(px(24.0))
             .h(px(22.0))
             .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
+            .flex_center()
             .rounded(px(3.0))
             .cursor_pointer()
             .hover(move |st| st.bg(hsla(hover)))
@@ -2865,9 +2862,7 @@ impl Root {
             .debug_selector(|| "files-toolbar".to_string())
             .h(px(left_panel::metrics::TOOLBAR))
             .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
+            .hbox_center()
             .gap(px(1.0))
             .pr(px(4.0))
             .overflow_hidden()
@@ -3243,8 +3238,7 @@ impl Root {
             .debug_selector(move || id.to_string())
             .px(px(8.0))
             .h(px(22.0))
-            .flex()
-            .items_center()
+            .flex_items_center()
             .rounded(px(3.0))
             .border_1()
             .border_color(hsla(p.border))
@@ -3308,9 +3302,7 @@ impl Root {
         )
         .debug_selector(move || format!("{id}-grip"))
         .bg(p.chrome_inner(p.panel))
-        .flex()
-        .items_center()
-        .justify_center();
+        .flex_center();
         let h = if across {
             h.h(px(g))
                 .w_full()
@@ -3344,9 +3336,7 @@ impl Root {
             .debug_selector(move || id.to_string())
             .h(px(left_panel::metrics::BAR))
             .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
+            .hbox_center()
             .gap(px(6.0))
             .px(px(8.0))
             .border_b_1()
@@ -4216,9 +4206,7 @@ impl Root {
         let band = div()
             .debug_selector(move || format!("rail-snap-{}", edge.key()))
             .absolute()
-            .flex()
-            .items_center()
-            .justify_center()
+            .flex_center()
             .overflow_hidden()
             .border_1()
             .border_color(hsla(p.accent))
@@ -4283,8 +4271,7 @@ impl Root {
             .id("left-rail")
             .debug_selector(|| "left-rail".to_string())
             .flex_none()
-            .flex()
-            .items_center()
+            .flex_items_center()
             .gap(px(m::GAP))
             .bg(hsla(p.panel))
             .border_color(hsla(p.border))
@@ -4342,8 +4329,7 @@ impl Root {
                 .debug_selector(move || format!("rail-{}", v.key()))
                 .relative()
                 .flex_none()
-                .flex()
-                .items_center()
+                .flex_items_center()
                 .cursor_pointer()
                 .hover(move |s| s.bg(hsla(hover)))
                 .tooltip(crate::ui::tooltip::chrome_tooltip(tip, p))
@@ -4475,9 +4461,7 @@ impl Root {
             .child(dot());
         let grip = grip_drag("rail-grip")
             .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
+            .flex_center()
             .cursor(gpui::CursorStyle::OpenHand)
             .tooltip(crate::ui::tooltip::chrome_tooltip(
                 "Toolbar: drag to move it. Near an edge of the window it attaches there, anywhere else it floats in a window of its own. Right-click: where to put it."
@@ -4753,8 +4737,7 @@ impl Root {
         let mut body = div()
             .relative()
             .size_full()
-            .flex()
-            .flex_col()
+            .vbox()
             .overflow_hidden()
             .child(Self::measure(stack_cell.clone(), me.clone()));
         let (stack_id, stack_drag) = match side {
@@ -4795,8 +4778,7 @@ impl Root {
                     .debug_selector(move || format!("{beside_id}-{k}"))
                     .h_full()
                     .min_w(px(0.0))
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .overflow_hidden()
                     .children(rows)
                     .child(
@@ -4818,8 +4800,7 @@ impl Root {
             let row = div()
                 .flex_1()
                 .min_h(px(0.0))
-                .flex()
-                .flex_row()
+                .hbox()
                 .children(cells.next())
                 .child(self.divider(
                     beside_id,
@@ -5035,32 +5016,20 @@ impl Root {
         cols: Vec<left_panel::BandColumn>,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let mut out = div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .flex_row();
+        let mut out = div().absolute().top_0().left_0().size_full().hbox();
         let dragged = self.rail_drag;
         let q = left_panel::BESIDE_SHARE;
         let state = self.rail_state();
         let files_drag = dragged == Some(Icon::Files);
         for (width, bands) in cols {
             let total: f32 = bands.iter().map(|b| b.1).sum::<f32>().max(1.0);
-            let mut column = div()
-                .flex_none()
-                .h_full()
-                .w(gpui::relative(width))
-                .flex()
-                .flex_row();
+            let mut column = div().flex_none().h_full().w(gpui::relative(width)).hbox();
             for (k, strip) in left_panel::column_strips(&bands).into_iter().enumerate() {
                 let mut part = div()
                     .flex_none()
                     .h_full()
                     .w(gpui::relative(if k == 1 { 1.0 - 2.0 * q } else { q }))
-                    .flex()
-                    .flex_col();
+                    .vbox();
                 for (z, len) in strip {
                     let share = len / total;
                     let Some(z) = z else {
@@ -5128,9 +5097,7 @@ impl Root {
         );
         div()
             .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
+            .flex_center()
             .overflow_hidden()
             .border_1()
             .border_color(hsla(p.accent))
@@ -5160,8 +5127,7 @@ impl Root {
             .h(px(left_panel::metrics::TAB_ROW))
             .w_full()
             .flex_none()
-            .flex()
-            .flex_row()
+            .hbox()
             .border_b_1()
             .border_color(hsla(p.border))
             .overflow_hidden()
@@ -5199,9 +5165,7 @@ impl Root {
                 .relative()
                 .h_full()
                 .min_w(px(0.0))
-                .flex()
-                .flex_row()
-                .items_center()
+                .hbox_center()
                 .gap(px(4.0))
                 .pl(px(8.0))
                 .pr(px(4.0))
@@ -5378,8 +5342,7 @@ impl Root {
             .relative()
             .flex_none()
             .w_full()
-            .flex()
-            .flex_col()
+            .vbox()
             .child(Self::measure(self.local_strip.clone(), cx.entity()))
             .child(both)
             .into_any_element()
@@ -5416,8 +5379,7 @@ impl Root {
         // computer's is measured: its height goes in the plan (`local_extra`).
         if !own_strip {
             return el
-                .flex()
-                .flex_col()
+                .vbox()
                 .child(div().flex_1().min_h(px(0.0)).w_full().child(inner))
                 .into_any_element();
         }
@@ -5431,8 +5393,7 @@ impl Root {
                 .child(strip)
                 .into_any_element();
         }
-        el.flex()
-            .flex_col()
+        el.vbox()
             .child(div().flex_1().min_h(px(0.0)).w_full().child(inner))
             .child(strip)
             .into_any_element()
@@ -5473,9 +5434,7 @@ impl Root {
                 .debug_selector(|| "files-sbs-refused-line".to_string())
                 .h(px(left_panel::metrics::NOTE_BAR))
                 .flex_none()
-                .flex()
-                .flex_row()
-                .items_center()
+                .hbox_center()
                 .px(px(6.0))
                 .overflow_hidden()
                 .border_b_1()
@@ -5534,9 +5493,7 @@ impl Root {
                     .debug_selector(|| "files-short-switch".to_string())
                     .h(px(left_panel::metrics::BAR))
                     .flex_none()
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .hbox_center()
                     .gap(px(6.0))
                     .px(px(6.0))
                     .overflow_hidden()
@@ -5566,8 +5523,7 @@ impl Root {
         let with_row = |row: Option<gpui::AnyElement>, el: gpui::AnyElement| {
             div()
                 .size_full()
-                .flex()
-                .flex_col()
+                .vbox()
                 .children(row)
                 .child(div().flex_1().min_h(px(0.0)).overflow_hidden().child(el))
         };
@@ -5659,8 +5615,7 @@ impl Root {
         }
         div()
             .size_full()
-            .flex()
-            .flex_col()
+            .vbox()
             .child(toolbar)
             .children(note)
             .child(area)
@@ -5718,9 +5673,7 @@ impl Root {
             .debug_selector(|| "view-window-header".to_string())
             .h(px(28.0))
             .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
+            .hbox_center()
             .gap(px(6.0))
             .pl(px(8.0))
             .pr(px(4.0))
@@ -5742,9 +5695,7 @@ impl Root {
                     .w(px(22.0))
                     .h(px(22.0))
                     .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
+                    .flex_center()
                     .rounded(px(3.0))
                     .cursor_pointer()
                     .hover(move |s| s.bg(hsla(hover)))
@@ -5784,7 +5735,7 @@ impl Root {
                 let toolbar = self.files_toolbar(Which::Local, width, None, cx);
                 // The browser with its transfer strip, as on a side.
                 let el = self.side_el(Which::Local, true, cx);
-                fill(div().flex().flex_col())
+                fill(div().vbox())
                     .child(toolbar)
                     .child(fill(div()).child(el))
                     .into_any_element()
@@ -5794,7 +5745,7 @@ impl Root {
                 self.mark_docked_remote(shown_remote.as_ref(), false, cx);
                 let toolbar = self.files_toolbar(Which::Remote, width, shown_remote.as_ref(), cx);
                 let el = self.side_el(Which::Remote, true, cx);
-                fill(div().flex().flex_col())
+                fill(div().vbox())
                     .child(toolbar)
                     .child(fill(div()).child(el))
                     .into_any_element()
@@ -5803,8 +5754,7 @@ impl Root {
         let mut el = div()
             .relative()
             .size_full()
-            .flex()
-            .flex_col()
+            .vbox()
             .child(header)
             .child(body);
         // A question is open in the terminal window: the view waits for it, as the docked side
@@ -5819,9 +5769,7 @@ impl Root {
                     .left_0()
                     .size_full()
                     .occlude()
-                    .flex()
-                    .items_center()
-                    .justify_center()
+                    .flex_center()
                     .bg(hsla(p.panel).opacity(0.85))
                     .text_size(px(12.0))
                     .text_color(hsla(p.text))
@@ -5854,9 +5802,7 @@ impl Root {
             let head = div()
                 .h(px(left_panel::metrics::CRUMB))
                 .flex_none()
-                .flex()
-                .flex_row()
-                .items_center()
+                .hbox_center()
                 .pl(px(4.0))
                 .border_l(px(3.0))
                 .text_size(px(12.0))
@@ -5870,8 +5816,7 @@ impl Root {
             };
             div()
                 .size_full()
-                .flex()
-                .flex_col()
+                .vbox()
                 .overflow_hidden()
                 .bg(hsla(p.remote_tint))
                 .child(head)
@@ -5886,8 +5831,7 @@ impl Root {
         };
         let buttons = || {
             div()
-                .flex()
-                .flex_row()
+                .hbox()
                 .flex_wrap()
                 .gap(px(6.0))
                 .px(px(10.0))
@@ -5944,8 +5888,7 @@ impl Root {
         match row {
             Some(row) => div()
                 .size_full()
-                .flex()
-                .flex_col()
+                .vbox()
                 .child(row)
                 .child(div().flex_1().min_h(px(0.0)).child(inner))
                 .into_any_element(),
@@ -6602,8 +6545,7 @@ impl Root {
             return None;
         }
         let mut row = div()
-            .flex()
-            .flex_row()
+            .hbox()
             .flex_wrap()
             .items_center()
             .gap(px(4.0))
@@ -6644,8 +6586,7 @@ impl Root {
                     .id(("dock-chip", ix))
                     .px(px(6.0))
                     .h(px(20.0))
-                    .flex()
-                    .items_center()
+                    .flex_items_center()
                     .rounded(px(3.0))
                     .border_1()
                     .border_color(hsla(p.border))

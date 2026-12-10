@@ -4,6 +4,7 @@
 use crate::app::{AppRequest, describe_store_error};
 use crate::binding_trust::DetailLine;
 use crate::ui::display::display_text;
+use crate::ui::flex::LayoutExt;
 use crate::ui::in_flight::InFlight;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
@@ -650,8 +651,7 @@ impl Render for SaveLayoutDialog {
         }
 
         let body = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(8.0))
             .child(div().text_color(hsla(p.text)).child("Layout name"))
             .child(self.field.clone())
@@ -882,16 +882,14 @@ impl Render for LayoutParamsDialog {
             .flex_1()
             .min_h_0()
             .max_h(px(340.0))
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(8.0));
 
         for (i, (param, field)) in self.params.iter().zip(&self.fields).enumerate() {
             let mut row = div()
                 .relative()
                 .flex_none()
-                .flex()
-                .flex_col()
+                .vbox()
                 .gap(px(4.0))
                 .child(
                     div()
@@ -922,8 +920,7 @@ impl Render for LayoutParamsDialog {
         }
 
         let mut body = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .flex_1()
             .min_h_0()
             .gap(px(8.0))

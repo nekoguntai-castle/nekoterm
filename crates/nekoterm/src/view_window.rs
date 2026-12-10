@@ -34,6 +34,7 @@
 //!   and, at once, when the app quits ([`save_all_bounds_now`]).
 
 use crate::left_panel::{Floats, View, keys};
+use crate::ui::flex::LayoutExt;
 use crate::window_hub;
 use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, Context, FocusHandle, Global, InteractiveElement,
@@ -1174,8 +1175,7 @@ impl Render for ViewWindow {
             .key_context("ViewWindow")
             .track_focus(&self.focus)
             .size_full()
-            .flex()
-            .flex_col()
+            .vbox()
             // Esc that nothing inside used: a key binding that took it (gpui runs bindings before
             // key-down listeners) or a view that handled it (an edit cancelled, a field cleared:
             // they stop it) never gets here. A browser's own Esc gives the keyboard back through

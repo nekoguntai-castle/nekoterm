@@ -7,6 +7,7 @@
 
 use crate::app::{AppRequest, DialogKind, EditTarget, SettingsSection, bg};
 use crate::ui::display::display_text;
+use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
@@ -659,8 +660,7 @@ impl Render for HostDiscoveryDialog {
         ];
 
         let controls = div()
-            .flex()
-            .flex_row()
+            .hbox()
             .flex_wrap()
             .items_center()
             .justify_between()
@@ -679,8 +679,7 @@ impl Render for HostDiscoveryDialog {
             ));
 
         let mut list = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(8.0))
             .pr(px(crate::ui::list::SCROLLBAR_GUTTER));
 
@@ -694,7 +693,7 @@ impl Render for HostDiscoveryDialog {
             }
             Some(snap) => {
                 list = list.child(section_title("Sources", &p));
-                let mut status_box = div().flex().flex_col().gap(px(4.0));
+                let mut status_box = div().vbox().gap(px(4.0));
                 let aws_both_disabled = matches!(
                     snap.status_of(HostSource::AwsEc2),
                     Some(SourceStatus::Disabled)
@@ -751,9 +750,7 @@ impl Render for HostDiscoveryDialog {
                     };
 
                     let mut row = div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
+                        .hbox_center()
                         .justify_between()
                         .gap(px(8.0))
                         .child(div().flex_1().min_w_0().child(message(summary, color)));
@@ -816,14 +813,11 @@ impl Render for HostDiscoveryDialog {
                     let mut info_col = div()
                         .flex_1()
                         .min_w_0()
-                        .flex()
-                        .flex_col()
+                        .vbox()
                         .gap(px(2.0))
                         .child(
                             div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
+                                .hbox_center()
                                 .gap(px(6.0))
                                 .child(
                                     div()
@@ -864,7 +858,7 @@ impl Render for HostDiscoveryDialog {
                         );
                     }
 
-                    let mut actions = div().flex().flex_row().items_center().gap(px(6.0));
+                    let mut actions = div().hbox_center().gap(px(6.0));
                     if services_ready && saved_as.is_none() {
                         actions = actions.child(button(
                             ElementId::Name(format!("hd-save-{i}").into()),
@@ -891,9 +885,7 @@ impl Render for HostDiscoveryDialog {
                     list = list.child(
                         div()
                             .id(("hd-host-row", i))
-                            .flex()
-                            .flex_row()
-                            .items_center()
+                            .hbox_center()
                             .gap(px(8.0))
                             .px(px(8.0))
                             .py(px(6.0))
@@ -908,8 +900,7 @@ impl Render for HostDiscoveryDialog {
         }
 
         let body = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .flex_1()
             .min_h_0()
             .gap(px(8.0))

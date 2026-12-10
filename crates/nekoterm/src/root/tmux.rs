@@ -9,6 +9,7 @@ use crate::tmux_ui::{
     TmuxTeardownWindow, TmuxUiAction,
 };
 use crate::ui::display::tab_title_text;
+use crate::ui::flex::LayoutExt;
 use crate::ui::tmux_rows;
 use crate::ui::widgets::{ButtonKind, button};
 use futures::StreamExt as _;
@@ -1767,9 +1768,7 @@ impl Root {
                         .bg(hsla(p.panel))
                         .border_b_1()
                         .border_color(hsla(p.accent))
-                        .flex()
-                        .flex_row()
-                        .items_center()
+                        .hbox_center()
                         .justify_between()
                         .gap(px(10.0))
                         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
@@ -1779,8 +1778,7 @@ impl Root {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .flex()
-                                .flex_col()
+                                .vbox()
                                 .gap(px(2.0))
                                 .child(
                                     div()
@@ -1799,9 +1797,7 @@ impl Root {
                         .child(
                             div()
                                 .flex_none()
-                                .flex()
-                                .flex_row()
-                                .items_center()
+                                .hbox_center()
                                 .gap(px(6.0))
                                 .child(button(
                                     ("tmux-ask-attach", pane_id.raw()),
@@ -1845,7 +1841,7 @@ impl Root {
                     health.push_str(&format!(" \u{00b7} {} paused", summary.paused_panes));
                 }
                 let (t_new, t_detach) = (this.clone(), this.clone());
-                let mut win_list = div().flex().flex_col().gap(px(4.0)).w_full();
+                let mut win_list = div().vbox().gap(px(4.0)).w_full();
                 if summary.windows.is_empty() {
                     win_list = win_list.child(
                         div()
@@ -1879,16 +1875,12 @@ impl Root {
                                         r.select_tmux_tab(tab_id, window, cx);
                                     });
                                 })
-                                .flex()
-                                .flex_row()
-                                .items_center()
+                                .hbox_center()
                                 .justify_between()
                                 .gap(px(8.0))
                                 .child(
                                     div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
+                                        .hbox_center()
                                         .gap(px(6.0))
                                         .child(crate::ui::widgets::badge(
                                             w.window.to_string(),
@@ -1920,14 +1912,11 @@ impl Root {
                     .bg(hsla(p.raised))
                     .border_1()
                     .border_color(hsla(p.border))
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .gap(px(12.0))
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
+                            .hbox_center()
                             .justify_between()
                             .gap(px(8.0))
                             .child(
@@ -1950,9 +1939,7 @@ impl Root {
                     .child(win_list)
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
+                            .hbox_center()
                             .justify_end()
                             .gap(px(8.0))
                             .child(button(
@@ -2000,15 +1987,7 @@ impl Root {
                         .bottom_0()
                         .bg(hsla(p.bg))
                         .overflow_y_scroll()
-                        .child(
-                            div()
-                                .min_h_full()
-                                .p(px(24.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(card),
-                        )
+                        .child(div().min_h_full().p(px(24.0)).flex_center().child(card))
                         .into_any_element(),
                 )
             }

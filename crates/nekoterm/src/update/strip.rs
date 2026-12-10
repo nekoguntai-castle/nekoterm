@@ -2,6 +2,7 @@
 //! "NekoTerm X.Y.Z is available" (or "... is downloaded and ready to install"), Details, and a close button that means Later.
 
 use super::{UpdateController, UpdateEvent};
+use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{Palette, hsla};
 use crate::ui::widgets::{ButtonKind, button};
 use gpui::{Context, InteractiveElement, ParentElement, Stateful, Styled, div, px};
@@ -17,9 +18,7 @@ pub fn strip(
         .id("update-notice")
         .w_full()
         .flex_none()
-        .flex()
-        .flex_row()
-        .items_center()
+        .hbox_center()
         .gap_2()
         .px_3()
         .py_1()

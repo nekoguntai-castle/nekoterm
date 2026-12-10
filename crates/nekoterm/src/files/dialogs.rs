@@ -5,6 +5,7 @@
 use super::board::describe_sizes;
 use super::model::format_mtime;
 use crate::confirm::in_grace;
+use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::widgets::{ButtonKind, button, checkbox};
@@ -114,11 +115,7 @@ impl Render for ConflictDialog {
         }
         let p = palette::current(cx);
         let c = &self.conflict;
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .text_color(hsla(p.text));
+        let mut body = div().vbox().gap(px(8.0)).text_color(hsla(p.text));
         if self.prod_lock {
             body = body.child(
                 div()

@@ -10,6 +10,7 @@ use crate::forwards_ui::{
     ForwardSummary,
 };
 use crate::ui::display::display_text;
+use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::scroll::scroll_container;
@@ -364,8 +365,7 @@ impl PortForwardsDialog {
         };
         let mut row = div()
             .id(("fwd-row", id))
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(4.0))
             .p(px(8.0))
             .rounded(px(4.0))
@@ -374,9 +374,7 @@ impl PortForwardsDialog {
             .bg(hsla(p.panel))
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .hbox_center()
                     .gap(px(8.0))
                     .child(badge(s.kind_badge, p.badge_blue, p.badge_blue_text))
                     .child(
@@ -399,8 +397,7 @@ impl PortForwardsDialog {
             )
             .child(
                 div()
-                    .flex()
-                    .flex_row()
+                    .hbox()
                     .justify_between()
                     .gap(px(12.0))
                     .text_size(px(11.0))
@@ -457,8 +454,7 @@ impl Render for PortForwardsDialog {
         };
 
         let mut list = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(6.0))
             .pr(px(crate::ui::list::SCROLLBAR_GUTTER));
         if self.forwards.is_empty() && !self.adding {
@@ -477,9 +473,7 @@ impl Render for PortForwardsDialog {
                 list = list.child(
                     div()
                         .id("fwd-row-starting")
-                        .flex()
-                        .flex_row()
-                        .items_center()
+                        .hbox_center()
                         .justify_between()
                         .p(px(8.0))
                         .rounded(px(4.0))
@@ -538,16 +532,14 @@ impl Render for PortForwardsDialog {
             .debug_selector(|| "fwd-bind-host-wrap".to_string())
             .flex_1()
             .min_w(px(140.0))
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(2.0))
             .child(dim("Bind address"))
             .child(self.bind_host.clone());
         let bind_port_box = div()
             .debug_selector(|| "fwd-bind-port-wrap".to_string())
             .w(px(124.0))
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(2.0))
             .child(dim("Bind port"))
             .child(self.bind_port.clone());
@@ -555,8 +547,7 @@ impl Render for PortForwardsDialog {
         let mut add_box = div()
             .debug_selector(|| "fwd-add-box".to_string())
             .flex_none()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(8.0))
             .p(px(10.0))
             .rounded(px(4.0))
@@ -565,9 +556,7 @@ impl Render for PortForwardsDialog {
             .bg(hsla(p.panel))
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .hbox_center()
                     .justify_between()
                     .gap(px(8.0))
                     .child(
@@ -580,15 +569,13 @@ impl Render for PortForwardsDialog {
 
         if self.kind.uses_target() {
             let bind_row = div()
-                .flex()
-                .flex_row()
+                .hbox()
                 .items_end()
                 .gap(px(8.0))
                 .child(bind_host_box)
                 .child(bind_port_box);
             let target_row = div()
-                .flex()
-                .flex_row()
+                .hbox()
                 .items_end()
                 .gap(px(8.0))
                 .child(
@@ -596,8 +583,7 @@ impl Render for PortForwardsDialog {
                         .debug_selector(|| "fwd-dest-host-wrap".to_string())
                         .flex_1()
                         .min_w(px(140.0))
-                        .flex()
-                        .flex_col()
+                        .vbox()
                         .gap(px(2.0))
                         .child(dim("Target host"))
                         .child(self.dest_host.clone()),
@@ -606,8 +592,7 @@ impl Render for PortForwardsDialog {
                     div()
                         .debug_selector(|| "fwd-dest-port-wrap".to_string())
                         .w(px(124.0))
-                        .flex()
-                        .flex_col()
+                        .vbox()
                         .gap(px(2.0))
                         .child(dim("Target port"))
                         .child(self.dest_port.clone()),
@@ -616,8 +601,7 @@ impl Render for PortForwardsDialog {
             add_box = add_box.child(bind_row).child(target_row);
         } else {
             let dynamic_row = div()
-                .flex()
-                .flex_row()
+                .hbox()
                 .items_end()
                 .gap(px(8.0))
                 .child(bind_host_box)
@@ -638,7 +622,7 @@ impl Render for PortForwardsDialog {
             add_box = add_box.child(message(err.clone(), p.danger).flex_none());
         }
 
-        let mut body = div().flex().flex_col().flex_1().min_h_0().gap(px(10.0));
+        let mut body = div().vbox().flex_1().min_h_0().gap(px(10.0));
         if self.disconnected {
             body = body.child(
                 message(

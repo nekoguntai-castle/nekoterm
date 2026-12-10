@@ -12,6 +12,7 @@
 use crate::app::AppRequest;
 use crate::confirm::{confirm_click_in_grace, in_grace, key_in_grace};
 use crate::paste_confirm::{PASSWORD_HINT, Preview, preview};
+use crate::ui::flex::LayoutExt;
 use crate::ui::list::virtual_list;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, Palette, hsla};
@@ -151,8 +152,7 @@ fn row_element(pv: &Preview, i: usize, p: &Palette, mono: &gpui::SharedString) -
     };
     let mut line = div()
         .h(px(ROW_H))
-        .flex()
-        .items_center()
+        .flex_items_center()
         .whitespace_nowrap()
         .font_family(mono.clone())
         .text_size(px(12.0))
@@ -287,8 +287,7 @@ impl Render for PasteDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
         let mut body = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .flex_1()
             .min_h_0()
             .gap(px(8.0))

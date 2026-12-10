@@ -33,6 +33,7 @@ use crate::app::{ConfirmSpec, DialogKind, SettingsSection, bg, services};
 use crate::binding_trust::DetailLine;
 use crate::mcp_modal::load_servers;
 use crate::ui::display::display_text;
+use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
@@ -992,9 +993,7 @@ impl Render for AiPanel {
 
         let header = div()
             .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
+            .hbox_center()
             .justify_between()
             .gap(px(6.0))
             .px(px(10.0))
@@ -1003,8 +1002,7 @@ impl Render for AiPanel {
             .border_color(hsla(p.border))
             .child(
                 div()
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .min_w_0()
                     .child(
                         div()
@@ -1028,8 +1026,7 @@ impl Render for AiPanel {
             )
             .child(
                 div()
-                    .flex()
-                    .flex_row()
+                    .hbox()
                     .gap(px(4.0))
                     .child(button(
                         "ai-clear",
@@ -1054,16 +1051,14 @@ impl Render for AiPanel {
         let mut history = scroll_container("ai-history", &self.scroll, &p)
             .flex_1()
             .min_h_0()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(8.0))
             .p(px(10.0));
 
         if provider == AiProvider::Disabled {
             history = history.child(
                 div()
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .gap(px(6.0))
                     .p(px(8.0))
                     .rounded(px(4.0))
@@ -1118,8 +1113,7 @@ impl Render for AiPanel {
             prev_fp = Some(&msg.fingerprint);
             let is_user = msg.role == "user";
             let mut card = div()
-                .flex()
-                .flex_col()
+                .vbox()
                 .gap(px(6.0))
                 .p(px(8.0))
                 .rounded(px(4.0))
@@ -1144,8 +1138,7 @@ impl Render for AiPanel {
                 let cmd_run = cmd.command.clone();
                 card = card.child(
                     div()
-                        .flex()
-                        .flex_col()
+                        .vbox()
                         .gap(px(4.0))
                         .p(px(6.0))
                         .rounded(px(4.0))
@@ -1166,8 +1159,7 @@ impl Render for AiPanel {
                         )
                         .child(
                             div()
-                                .flex()
-                                .flex_row()
+                                .hbox()
                                 .gap(px(6.0))
                                 .child(button(
                                     gpui::ElementId::Name(format!("ai-ins-{mi}-{ci}").into()),
@@ -1205,8 +1197,7 @@ impl Render for AiPanel {
         let mut mcp_strip = scroll_container("ai-mcp-strip", &self.mcp_scroll, &p)
             .max_h(px(96.0))
             .flex_none()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(6.0))
             .px(px(10.0))
             .py(px(8.0))
@@ -1214,9 +1205,7 @@ impl Render for AiPanel {
             .border_color(hsla(p.border))
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .hbox_center()
                     .justify_between()
                     .child(
                         div()
@@ -1247,9 +1236,7 @@ impl Render for AiPanel {
                 let srv_load = srv.clone();
                 let loading = self.mcp_loading.contains(&srv.id);
                 let srv_row = div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .hbox_center()
                     .justify_between()
                     .gap(px(6.0))
                     .child(
@@ -1271,7 +1258,7 @@ impl Render for AiPanel {
                     ));
                 mcp_strip = mcp_strip.child(srv_row);
                 if let Some(tools) = self.mcp_tools.get(&srv.id) {
-                    let mut tools_wrap = div().flex().flex_row().flex_wrap().gap(px(4.0));
+                    let mut tools_wrap = div().hbox().flex_wrap().gap(px(4.0));
                     for (ti, tool) in tools.iter().enumerate() {
                         let srv_call = srv.clone();
                         let tool_call = tool.clone();
@@ -1301,8 +1288,7 @@ impl Render for AiPanel {
             let copy_text = out.clone();
             mcp_strip = mcp_strip.child(
                 div()
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .gap(px(4.0))
                     .p(px(6.0))
                     .rounded(px(4.0))
@@ -1311,8 +1297,7 @@ impl Render for AiPanel {
                     .bg(hsla(p.input_bg))
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
+                            .hbox()
                             .justify_between()
                             .items_center()
                             .child(
@@ -1361,8 +1346,7 @@ impl Render for AiPanel {
 
         let mut composer = div()
             .flex_none()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(6.0))
             .p(px(10.0))
             .border_t_1()
@@ -1392,7 +1376,7 @@ impl Render for AiPanel {
         }
 
         let sending = self.in_flight.is_some();
-        let mut actions_row = div().flex().flex_row().justify_end().gap(px(6.0));
+        let mut actions_row = div().hbox().justify_end().gap(px(6.0));
         if sending {
             actions_row = actions_row.child(button(
                 "ai-cancel",
@@ -1418,8 +1402,7 @@ impl Render for AiPanel {
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::on_capture_key))
             .on_key_down(cx.listener(Self::on_key))
-            .flex()
-            .flex_col()
+            .vbox()
             .size_full()
             .bg(hsla(p.panel))
             .border_l_1()

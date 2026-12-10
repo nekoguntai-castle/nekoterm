@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::find::{self, FindOptions, Finder, Step};
+use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{self, hsla as ui_hsla};
 use crate::ui::text_field::{FieldEvent, TextField};
 use gpui::{AnyElement, AppContext as _};
@@ -522,8 +523,7 @@ impl TerminalView {
                     .id(id)
                     .px(px(6.0))
                     .h(px(22.0))
-                    .flex()
-                    .items_center()
+                    .flex_items_center()
                     .rounded(px(4.0))
                     .border_1()
                     .border_color(ui_hsla(if on { p.accent } else { p.raised }))
@@ -647,8 +647,7 @@ impl TerminalView {
         } else {
             bar.flex_col().gap(px(layout.row_gap)).child(
                 div()
-                    .flex()
-                    .flex_row()
+                    .hbox()
                     .flex_wrap()
                     .items_center()
                     .gap_1()

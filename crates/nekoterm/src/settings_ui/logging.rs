@@ -6,6 +6,7 @@
 
 use super::SettingsDialog;
 use crate::streams::logging::default_directory;
+use crate::ui::flex::LayoutExt;
 use crate::ui::number::{NumberEvent, NumberField};
 use crate::ui::palette::{Palette, hsla};
 use crate::ui::text_field::{FieldEvent, TextField};
@@ -236,8 +237,7 @@ impl SettingsDialog {
         ];
         let (ts, inp) = (l.timestamps, l.log_input);
         let mut dir_col = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(2.0))
             .child(self.log_ui.directory.clone());
         dir_col = dir_col.child(
@@ -259,17 +259,12 @@ impl SettingsDialog {
                 p.danger,
             ));
         }
-        let mut pat_col = div()
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .child(self.log_ui.pattern.clone());
+        let mut pat_col = div().vbox().gap(px(2.0)).child(self.log_ui.pattern.clone());
         if let Some(e) = &self.log_ui.pattern_err {
             pat_col = pat_col.child(message(e.clone(), p.danger));
         }
         let mut c = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .child(section_title("Session logs", p))
             .child(self.setting_row_stacked("session_log.mode", form_row_stacked("New sessions", Some("A bookmark can override this. \"Start / stop logging this tab\" in the command palette logs one tab.".into()), segmented("log-mode", p, modes), p), p, cx))
             .child(div().text_size(px(11.0)).text_color(hsla(p.text_dim)).child("Text: what the terminal showed, without escape sequences. Raw: the bytes as received."))

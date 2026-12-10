@@ -22,6 +22,7 @@ use crate::app::{AppRequest, ConfirmSpec, DialogKind, bg, with_store};
 use crate::binding_trust::DetailLine;
 use crate::settings_ui::split_shell_args;
 use crate::ui::display::display_text;
+use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
@@ -549,7 +550,7 @@ impl Render for McpServersDialog {
         self.command.update(cx, |f, _| f.set_palette(p));
         self.args.update(cx, |f, _| f.set_palette(p));
 
-        let mut list = div().flex().flex_col().gap(px(6.0));
+        let mut list = div().vbox().gap(px(6.0));
         if self.servers.is_empty() {
             list = list.child(message(
                 "No MCP servers configured. Added servers remain disabled until confirmed.",
@@ -571,8 +572,7 @@ impl Render for McpServersDialog {
                     (true, true) => "Enabled",
                 };
                 let mut card = div()
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .gap(px(4.0))
                     .p(px(8.0))
                     .rounded(px(4.0))
@@ -581,9 +581,7 @@ impl Render for McpServersDialog {
                     .bg(hsla(p.input_bg))
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
+                            .hbox_center()
                             .justify_between()
                             .gap(px(8.0))
                             .child(
@@ -615,8 +613,7 @@ impl Render for McpServersDialog {
                     )
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
+                            .hbox()
                             .gap(px(6.0))
                             .child(button(
                                 gpui::ElementId::Name(format!("mcp-toggle-{}", s.id).into()),
@@ -686,8 +683,7 @@ impl Render for McpServersDialog {
             .flex_1()
             .min_h_0()
             .w_full()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(8.0))
             .child(list)
             .child(
@@ -695,8 +691,7 @@ impl Render for McpServersDialog {
                     .pt(px(6.0))
                     .border_t_1()
                     .border_color(hsla(p.border))
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .gap(px(6.0))
                     .child(
                         div()

@@ -16,6 +16,7 @@
 use crate::app::{AppRequest, DialogKind, Services, describe_store_error, services};
 use crate::import_export::keybinding_notes;
 use crate::ui::display::{display_text, message_text};
+use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::scroll::scroll_container;
@@ -1216,7 +1217,7 @@ impl SyncDialog {
         let busy = matches!(self.stage, SyncStage::Checking);
         let disabled = self.temporary || busy;
         let is_new = matches!(self.target, TargetKind::NewFile);
-        let mut col = div().flex().flex_col().w_full().gap(px(8.0));
+        let mut col = div().vbox().w_full().gap(px(8.0));
 
         col = col
             .child(div().text_color(hsla(p.text_dim)).child(
@@ -1229,9 +1230,7 @@ impl SyncDialog {
             .child(div().text_size(px(12.0)).child("Sync file"))
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .hbox_center()
                     .gap(px(8.0))
                     .w_full()
                     .child(div().flex_1().min_w(px(0.0)).child(self.path_field.clone()))
@@ -1379,7 +1378,7 @@ impl SyncDialog {
             return div().into_any_element();
         };
         let applying = matches!(self.stage, SyncStage::Applying);
-        let mut col = div().flex().flex_col().w_full().gap(px(8.0));
+        let mut col = div().vbox().w_full().gap(px(8.0));
 
         let summary = format!(
             "Push: {}  ·  Pull: {}  ·  Delete local: {}  ·  Delete remote: {}  ·  Conflicts: {}",
@@ -1410,8 +1409,7 @@ impl SyncDialog {
 
         if !plan.risk_warnings.is_empty() {
             let mut risk_box = div()
-                .flex()
-                .flex_col()
+                .vbox()
                 .gap(px(4.0))
                 .p(px(8.0))
                 .rounded(px(4.0))
@@ -1438,9 +1436,7 @@ impl SyncDialog {
 
         if !plan.conflicts.is_empty() {
             let header = div()
-                .flex()
-                .flex_row()
-                .items_center()
+                .hbox_center()
                 .justify_between()
                 .child(
                     div()
@@ -1475,7 +1471,7 @@ impl SyncDialog {
                 );
             col = col.child(header);
 
-            let mut clist = div().flex().flex_col().gap(px(6.0));
+            let mut clist = div().vbox().gap(px(6.0));
             for (idx, c) in plan.conflicts.iter().enumerate() {
                 let mut segs = vec![
                     segment(
@@ -1514,13 +1510,11 @@ impl SyncDialog {
                     .border_1()
                     .border_color(hsla(p.border))
                     .bg(hsla(p.panel))
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .gap(px(4.0))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
+                            .flex_items_center()
                             .justify_between()
                             .gap(px(8.0))
                             .child(
@@ -1563,8 +1557,7 @@ impl SyncDialog {
                     .child(format!("Changes ({})", plan.actions.len())),
             );
             let mut alist = div()
-                .flex()
-                .flex_col()
+                .vbox()
                 .gap(px(3.0))
                 .p(px(6.0))
                 .rounded(px(4.0))
@@ -1588,8 +1581,7 @@ impl SyncDialog {
                 };
                 alist = alist.child(
                     div()
-                        .flex()
-                        .items_center()
+                        .flex_items_center()
                         .gap(px(8.0))
                         .text_size(px(12.0))
                         .child(
@@ -1636,7 +1628,7 @@ impl SyncDialog {
         }
 
         if !self.key_notes.is_empty() {
-            let mut notes = div().flex().flex_col().gap(px(2.0));
+            let mut notes = div().vbox().gap(px(2.0));
             for n in &self.key_notes {
                 notes = notes.child(
                     div()
@@ -1666,7 +1658,7 @@ impl SyncDialog {
         p: &Palette,
         _cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut col = div().flex().flex_col().w_full().gap(px(6.0));
+        let mut col = div().vbox().w_full().gap(px(6.0));
         col = col.child(message(sync_toast_text(outcome), p.ok));
         if outcome.secrets_imported > 0 || outcome.secrets_exported > 0 {
             col = col.child(
@@ -1705,7 +1697,7 @@ impl SyncDialog {
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut col = div().flex().flex_col().w_full().gap(px(8.0));
+        let mut col = div().vbox().w_full().gap(px(8.0));
         col = col.child(message(message_text(msg), p.danger));
         if locked {
             col = col.child(div().flex().child(button(

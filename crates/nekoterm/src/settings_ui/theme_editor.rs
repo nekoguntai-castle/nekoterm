@@ -5,6 +5,7 @@
 use super::SettingsDialog;
 use crate::app::{AppRequest, with_store};
 use crate::theme_edit::{self, Draft, Slot};
+use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{Palette, hsla};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toast::ToastLevel;
@@ -233,20 +234,13 @@ impl SettingsDialog {
     ) -> Option<Div> {
         let d = self.te.draft.as_ref()?;
         let dirty = d.is_dirty();
-        let mut grid = div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .gap_x(px(16.0))
-            .gap_y(px(4.0));
+        let mut grid = div().hbox().flex_wrap().gap_x(px(16.0)).gap_y(px(4.0));
         for (slot, f) in &self.te.fields {
             let c = d.color(*slot);
             let changed = d.slot_changed(*slot);
             grid = grid.child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .hbox_center()
                     .gap(px(6.0))
                     .w(px(250.0))
                     .child(
@@ -270,8 +264,7 @@ impl SettingsDialog {
             );
         }
         let mut col = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(6.0))
             .child(section_title("Colours", p))
             .child(

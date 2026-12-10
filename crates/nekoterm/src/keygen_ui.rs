@@ -2,6 +2,7 @@
 
 use crate::app::{AppRequest, ConfirmSpec, DialogKind, bg};
 use crate::ui::display::display_text;
+use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
@@ -388,8 +389,7 @@ impl Render for KeygenDialog {
         ];
 
         let mut inner = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(8.0))
             .pr(px(crate::ui::list::SCROLLBAR_GUTTER))
             .child(form_row(
@@ -450,8 +450,7 @@ impl Render for KeygenDialog {
             };
             inner = inner.child(
                 div()
-                    .flex()
-                    .flex_col()
+                    .vbox()
                     .gap(px(6.0))
                     .p(px(10.0))
                     .rounded(px(6.0))

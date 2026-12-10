@@ -5,6 +5,7 @@
 use super::{BookmarkEditor, eid};
 use crate::app::bg_in;
 use crate::streams::form::{StreamForm, Tri};
+use crate::ui::flex::LayoutExt;
 use crate::ui::select::{Select, SelectEvent, SelectOption};
 use crate::ui::widgets::{
     ButtonKind, button, checkbox, form_row, message, section_title, segment, segmented,
@@ -219,7 +220,7 @@ impl BookmarkEditor {
     pub(super) fn telnet_section(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = self.palette;
         let st = self.m.st.clone();
-        let mut c = div().flex().flex_col();
+        let mut c = div().vbox();
         c = c.child(section_title("Connection", &p));
         c = c.child(self.row("Host", "host", None));
         c = c.child(form_row(
@@ -305,8 +306,7 @@ impl BookmarkEditor {
             c = c.child(self.row("User name", "user", Some("Plain text, one line.")));
             if let Some(pr) = &self.status.problem {
                 let mut warn = div()
-                    .flex()
-                    .items_center()
+                    .flex_items_center()
                     .gap(px(8.0))
                     .child(message(pr.clone(), p.warn));
                 if self.status.unlock {
@@ -351,12 +351,11 @@ impl BookmarkEditor {
         if self.st_ui.scan.should_auto_scan() {
             self.refresh_ports(window, cx);
         }
-        let mut c = div().flex().flex_col();
+        let mut c = div().vbox();
         c = c.child(section_title("Port", &p));
         let loading = self.st_ui.scan.is_loading();
         let combo = div()
-            .flex()
-            .flex_col()
+            .vbox()
             .gap(px(4.0))
             .child(
                 div()
@@ -523,7 +522,7 @@ impl BookmarkEditor {
     pub(super) fn logging_section(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = self.palette;
         let st = self.m.st.clone();
-        let mut c = div().flex().flex_col();
+        let mut c = div().vbox();
         c = c.child(section_title("Session log for this bookmark", &p));
         let modes = [
             ("Global", None),
