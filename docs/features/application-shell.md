@@ -262,11 +262,11 @@ single keyboard owner from state.
   tried without a window). An empty name gives the automatic label back. The name belongs to the tab for its life, survives
   moving the tab and closing the origin pane, and is written to the update-restore snapshot (`update/restore.rs`, field `name`
   of the record of the tab's origin pane) and put back on the reconnected tab.
-* **Split a remote pane**: plain Split right / down on an SSH, telnet or serial pane opens another session to the same host:
+* **Split a pane**: plain Split right / down on an SSH, telnet or serial pane opens another session to the same host:
   the bookmark it came from, else the quick-connect address (both through the ordinary connect flow, so host-key, unlock and
   password questions are asked as for any new connection). The pane's right-click menu says "Split right (same host)". A
   **Private** pane saved nothing, so there is no address to open again, and a second private connection is the person's to ask
-  for: its split opens a local shell and a toast says so. Local panes and Files panes keep opening a local shell. The palette
+  for: its split opens a local shell and a toast says so. A local pane splits to the same target too: a pane opened from a bookmark opens that bookmark again (menu text "Split right (same host)"), and a shell from the shell list, a container shell or a discovered host (WSL, SSM, Multipass, Lima) opens again from its saved structured target, through the same checks and builders as Reconnect on a restored pane ("Split right (same shell)", "(same container)", "(same host)"). If that target fails its checks, is no longer in the shell list or cannot be opened, the split opens nothing and a toast says why; it never falls back to a shell on this machine. A pane that is a default shell, and Files panes, keep opening a local shell. The palette
   keeps one explicit variant: "Split pane ... with a local shell" (any pane). The "Split pane ... with the same bookmark"
   actions were dropped after rc.4 as redundant: a stored or imported binding that names one binds the plain split in the same
   direction, with no problem reported, and is written back as stored until the plain split's key is changed in Settings.
