@@ -1471,13 +1471,13 @@ fn closing_the_window_counts_an_attached_gateway_as_detached(cx: &mut TestAppCon
     let (root, cx) = test_root(cx);
     root.update_in(cx, |r, window, cx| {
         let g = add_gateway_tab(r, "g", window, cx);
-        let before = r.live_session_count(cx);
+        let before = r.live_session_titles(None, cx).len();
         attach(r, &g, window, cx);
         assert_eq!(r.tmux_detached_count(), 1);
         let mirrored = r.ws.panes().filter(|(id, _)| r.is_tmux_pane(*id)).count();
         assert!(mirrored >= 1, "the attach shows tmux window @1 as a tab");
         assert_eq!(
-            r.live_session_count(cx),
+            r.live_session_titles(None, cx).len(),
             before.saturating_sub(1),
             "the gateway is no longer a session the close ends"
         );
