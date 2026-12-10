@@ -131,6 +131,35 @@ pub(super) fn tmux_close_sentence(tmux: usize) -> Option<String> {
     }
 }
 
+/// The message of the question before closing a window: `live` sessions closing ends, and `tmux`
+/// attached tmux gateways closing only detaches.
+pub(super) fn window_close_message(live: usize, tmux: usize) -> String {
+    let message = match live {
+        0 => String::new(),
+        1 => "One session is still running in this window. Closing it ends it.".to_string(),
+        n => format!("{n} sessions are still running in this window. Closing it ends them."),
+    };
+    with_tmux_sentence(message, tmux)
+}
+
+fn with_tmux_sentence(message: String, tmux: usize) -> String {
+    match tmux_close_sentence(tmux) {
+        Some(s) => format!("{message} {s}").trim().to_string(),
+        None => message,
+    }
+}
+
+/// The message of the question before quitting: `live` sessions quitting ends, and `tmux`
+/// attached tmux gateways quitting only detaches.
+pub(crate) fn quit_message(live: usize, tmux: usize) -> String {
+    let message = match live {
+        0 => String::new(),
+        1 => "One session is still running. Quitting ends it.".to_string(),
+        n => format!("{n} sessions are still running. Quitting ends them."),
+    };
+    with_tmux_sentence(message, tmux)
+}
+
 /// The message of the question before closing `tabs` tabs: `live` sessions closing ends, and
 /// `tmux` attached tmux gateways closing only detaches ([`tmux_close_sentence`]).
 pub(super) fn close_tabs_message(tabs: usize, live: usize, tmux: usize) -> String {
@@ -1604,6 +1633,36 @@ pub(super) fn can_batch_close(current_tab_ids: &[u64], keep_tab_id: u64, targets
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_a_window_or_quitting_with_tmux_attached_is_said_to_detach_not_end() {
+        // After PR 297 the window-close and quit questions still counted an attached tmux
+        // gateway among the sessions they end.
+        for msg in [window_close_message(0, 1), quit_message(0, 1)] {
+            assert!(!msg.contains("ends"), "{msg}");
+            assert!(msg.contains("keeps running on the server"), "{msg}");
+        }
+        let mixed = window_close_message(1, 2);
+        assert!(
+            mixed.starts_with("One session is still running in this window. Closing it ends it."),
+            "{mixed}"
+        );
+        assert!(
+            mixed.contains("their sessions keep running on the server"),
+            "{mixed}"
+        );
+        let mixed = quit_message(2, 1);
+        assert!(
+            mixed.starts_with("2 sessions are still running. Quitting ends them."),
+            "{mixed}"
+        );
+        assert!(mixed.contains("keeps running on the server"), "{mixed}");
+        assert_eq!(window_close_message(0, 0), "");
+        assert_eq!(
+            quit_message(1, 0),
+            "One session is still running. Quitting ends it."
+        );
+    }
 
     #[test]
     fn closing_an_attached_tmux_gateway_is_said_to_detach_not_end() {

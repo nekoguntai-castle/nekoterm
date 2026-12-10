@@ -1316,3 +1316,23 @@ fn an_attached_gateway_is_counted_as_detached_by_a_close(cx: &mut TestAppContext
         assert!(!r.tmux_detaches_on_close(plain));
     });
 }
+
+#[gpui::test]
+fn closing_the_window_counts_an_attached_gateway_as_detached(cx: &mut TestAppContext) {
+    // After PR 297 the window-close and quit questions counted an attached gateway among the
+    // sessions they end; the wording is tested in `tab_menu::tests`.
+    let (root, cx) = test_root(cx);
+    root.update_in(cx, |r, window, cx| {
+        let g = add_gateway_tab(r, "g", window, cx);
+        let before = r.live_session_count(cx);
+        attach(r, &g, window, cx);
+        assert_eq!(r.tmux_detached_count(), 1);
+        let mirrored = r.ws.panes().filter(|(id, _)| r.is_tmux_pane(*id)).count();
+        assert!(mirrored >= 1, "the attach shows tmux window @1 as a tab");
+        assert_eq!(
+            r.live_session_count(cx),
+            before.saturating_sub(1),
+            "the gateway is no longer a session the close ends"
+        );
+    });
+}

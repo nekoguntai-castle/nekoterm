@@ -2244,12 +2244,14 @@ pub fn request_app_quit(install: bool, anchor_window: WindowId, cx: &mut App) {
         return;
     }
     let mut live_count = 0usize;
+    let mut tmux_count = 0usize;
     let mut decisions = Vec::new();
     for (_, handle, _) in &windows {
         let _ = handle.update(cx, |view, _, cx| {
             if let Ok(root) = view.downcast::<Root>() {
                 let r = root.read(cx);
                 live_count += r.live_session_count(cx);
+                tmux_count += r.tmux_detached_count();
                 decisions.extend(r.transfer_close_decisions(cx));
             }
         });
@@ -2261,14 +2263,14 @@ pub fn request_app_quit(install: bool, anchor_window: WindowId, cx: &mut App) {
     let confirm_on_close = cx
         .try_global::<AppRuntime>()
         .is_none_or(|rt| rt.settings.confirm_on_close);
-    let ask_for_sessions =
-        crate::update::state::ask_about_sessions(install, confirm_on_close, live_count);
+    // An attached tmux gateway still asks: quitting detaches tmux (its session lives on).
+    let ask_for_sessions = crate::update::state::ask_about_sessions(
+        install,
+        confirm_on_close,
+        live_count + tmux_count,
+    );
     if ask_for_sessions || transfers.is_some() {
-        let mut message = match live_count {
-            0 => String::new(),
-            1 => "One session is still running. Quitting ends it.".to_string(),
-            n => format!("{n} sessions are still running. Quitting ends them."),
-        };
+        let mut message = crate::root::quit_message(live_count, tmux_count);
         if let Some(note) = &transfers {
             message = format!("{message} {note}").trim().to_string();
         }
