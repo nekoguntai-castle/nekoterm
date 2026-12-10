@@ -871,4 +871,80 @@ mod tests {
         }
         assert_eq!((statuses, eofs), (1, 1));
     }
+
+    /// Reads from an unbounded channel and counts how many messages the drain task has taken.
+    struct CountingRead {
+        rx: mpsc::UnboundedReceiver<ChannelMsg>,
+        reads: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl PipeRead for CountingRead {
+        async fn wait_msg(&mut self) -> Option<ChannelMsg> {
+            let m = self.rx.recv().await;
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            m
+        }
+    }
+
+    /// A window sink whose `window_consumed` does not return until the test opens the gate (as
+    /// when russh's connection command queue is full).
+    struct GatedWindow {
+        gate: tokio::sync::Semaphore,
+        calls: AtomicU32,
+    }
+
+    impl WindowSink for GatedWindow {
+        async fn window_consumed(&self, _bytes: u32) {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Ok(p) = self.gate.acquire().await {
+                p.forget();
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_drain_keeps_reading_while_a_window_credit_cannot_be_sent() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sink = Arc::new(GatedWindow {
+            gate: tokio::sync::Semaphore::new(0),
+            calls: AtomicU32::new(0),
+        });
+        let pipe = Pipe::start_inner(
+            CountingRead {
+                rx,
+                reads: reads.clone(),
+            },
+            sink.clone(),
+        );
+        // The credit send is now stuck inside `window_consumed`.
+        pipe.consumed(CREDIT_STEP as usize);
+        for _ in 0..100 {
+            if sink.calls.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(sink.calls.load(Ordering::SeqCst), 1);
+        // Data keeps arriving: russh's 100-slot channel queue must keep being emptied, otherwise
+        // the connection task blocks on it while we wait on the connection task.
+        for _ in 0..5 {
+            tx.send(ChannelMsg::Data {
+                data: Bytes::from_static(b"x"),
+            })
+            .unwrap();
+        }
+        for _ in 0..100 {
+            if reads.load(Ordering::SeqCst) >= 5 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            5,
+            "the drain stopped reading while its window credit was pending"
+        );
+        sink.gate.add_permits(1);
+    }
 }
