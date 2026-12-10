@@ -447,32 +447,8 @@ impl Run {
                 ));
             }
         }
-        let len = self.pool.len();
-        if len > 1 {
-            return Err(format!("Index: pool.len() = {len}"));
-        }
-        if len != usize::from(self.active.is_some()) {
-            return Err(format!(
-                "Index: pool.len() = {len}, model index entry = {:?}",
-                self.active
-            ));
-        }
-        let total = self.pool.total_leases();
-        if total != self.held.len() {
-            return Err(format!(
-                "total_leases() = {total}, {} pooled leases held",
-                self.held.len()
-            ));
-        }
-        for (i, c) in self.conns.iter().enumerate() {
-            if self.held_on(i) == 0 && !c.is_closed() {
-                return Err(format!("NoLeak: conn {i} has no lease and is still open"));
-            }
-        }
-        if self.pool.in_flight_len() != 0 {
-            return Err("in_flight_len() != 0 between operations".into());
-        }
-        // `get` last: it may evict a closed index entry, which the model follows.
+        // `get` before the index checks: it evicts a closed index entry (also one whose loss the
+        // watcher has not seen yet), and the model follows it.
         match (self.pool.get(&self.key), self.open_active()) {
             (Some(l), Some(i)) => {
                 let same = self.index_of(l.conn()) == Some(i);
@@ -501,6 +477,31 @@ impl Run {
             (None, Some(i)) => {
                 return Err(format!("Index: get() found nothing, model says conn {i}"));
             }
+        }
+        let len = self.pool.len();
+        if len > 1 {
+            return Err(format!("Index: pool.len() = {len}"));
+        }
+        if len != usize::from(self.active.is_some()) {
+            return Err(format!(
+                "Index: pool.len() = {len}, model index entry = {:?}",
+                self.active
+            ));
+        }
+        let total = self.pool.total_leases();
+        if total != self.held.len() {
+            return Err(format!(
+                "total_leases() = {total}, {} pooled leases held",
+                self.held.len()
+            ));
+        }
+        for (i, c) in self.conns.iter().enumerate() {
+            if self.held_on(i) == 0 && !c.is_closed() {
+                return Err(format!("NoLeak: conn {i} has no lease and is still open"));
+            }
+        }
+        if self.pool.in_flight_len() != 0 {
+            return Err("in_flight_len() != 0 between operations".into());
         }
         Ok(())
     }

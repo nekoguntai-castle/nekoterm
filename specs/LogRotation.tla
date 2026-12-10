@@ -65,6 +65,4 @@ Spec == Init /\ [][Next]_vars
 RotationNeverStops == a # "stopped"
 \* Every rotated file belongs to the session whose log it was.
 RotatedFileIsOwn == Exists("P1") => owner["P1"] = "A"
-\* Two sessions never write to one file: B's file is never A's.
-OneWriterPerFile == b = "open" => \E f \in Files : owner[f] = "B"
 =============================================================================

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Model-check the TLA+ specs in specs/ with TLC. Each line of specs/models.txt names a spec, a
-# config and whether TLC is expected to find no violation ("pass") or a violation ("fail": a
-# known, documented problem; the line flips to "pass" in the PR that fixes it).
+# config and whether TLC is expected to find no violation ("pass") or exactly one known,
+# documented violation ("fail:<property>"; the line flips to "pass" in the PR that fixes it).
 #
 # The fourth column says when a model runs: "pr" models run every time, "nightly" ones only with
 # TLC_TIER=nightly (the scheduled run), because they take minutes.
@@ -13,6 +13,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 tools="${TLC_TOOLS_DIR:-target/tlc-tools}"
 mkdir -p "$tools"
+tools="$(cd "$tools" && pwd)"
 
 jre_url='https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jre_x64_linux_hotspot_21.0.13.1_2.tar.gz'
 jre_sha='18f44fab9065217f3ba61d0eef8a7b5f3c3713aa7293001b0d4ac10ede3850f0'
@@ -34,10 +35,10 @@ else
     rm -rf "$tools/jre" && mkdir -p "$tools/jre"
     tar -xzf "$tools/jre.tar.gz" -C "$tools/jre" --strip-components=1
   fi
-  java="$(cd "$tools" && pwd)/jre/bin/java"
+  java="$tools/jre/bin/java"
 fi
 fetch "$tla_url" "$tla_sha" "$tools/tla2tools.jar"
-jar="$(cd "$tools" && pwd)/tla2tools.jar"
+jar="$tools/tla2tools.jar"
 
 filter="${1:-}"
 failures=0
@@ -46,13 +47,13 @@ while read -r spec cfg expected when; do
   case "$spec" in ''|'#'*) continue ;; esac
   if [ "$when" = nightly ] && [ "$tier" != nightly ]; then echo "not run: $cfg (nightly only)"; continue; fi
   if [ -n "$filter" ] && [[ "$spec $cfg" != *"$filter"* ]]; then continue; fi
-  meta="$(pwd)/$tools/states/${cfg%.cfg}"
+  meta="$tools/states/${cfg%.cfg}"
   rm -rf "$meta"
   echo "== $spec with $cfg (expected: $expected)"
   t0=$(date +%s)
   set +e
   (cd specs && "$java" -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers auto -metadir "$meta" \
-      -config "$cfg" "$spec") 2>&1 | tee "$tools/${cfg%.cfg}.log" \
+      -config "$cfg" "$spec" </dev/null) 2>&1 | tee "$tools/${cfg%.cfg}.log" \
       | grep --line-buffered -E '^Progress|^Finished computing'
   code=${PIPESTATUS[0]}
   set -e
@@ -63,8 +64,10 @@ while read -r spec cfg expected when; do
   # broken spec, config or tool.
   if [ "$expected" = pass ] && [ "$code" -eq 0 ]; then
     echo "ok: $cfg (${secs}s)"
-  elif [ "$expected" = fail ] && { [ "$code" -eq 12 ] || [ "$code" -eq 13 ]; }; then
-    echo "ok: $cfg found the known violation (${secs}s)"
+  elif [[ "$expected" == fail:* ]] && { [ "$code" -eq 12 ] || [ "$code" -eq 13 ]; } \
+      && grep -qE "(Invariant|Temporal properties?) ${expected#fail:} (is|were) violated" \
+          "$tools/${cfg%.cfg}.log"; then
+    echo "ok: $cfg found the known violation of ${expected#fail:} (${secs}s)"
   else
     echo "FAIL: $cfg exit $code, expected $expected (${secs}s); full output:"
     cat "$tools/${cfg%.cfg}.log"
