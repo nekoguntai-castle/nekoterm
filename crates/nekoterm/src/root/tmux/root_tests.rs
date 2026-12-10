@@ -990,8 +990,22 @@ pub(super) fn add_tmux_window_listed(
     }
     let lay = layout(&format!("80x24,0,0,{n}"));
     let first_lay = layout("80x24,0,0,1");
+    // A good listing names every window the session has (a window it leaves out is closed), so
+    // the windows this helper added before are listed again.
+    let mut others: Vec<u64> = r
+        .tmux_window_tabs()
+        .into_iter()
+        .filter(|(_, g, w)| *g == gw.id && w.0 != 1 && w.0 != n)
+        .map(|(_, _, w)| w.0)
+        .collect();
+    others.sort_unstable();
+    let mut earlier = String::new();
+    for k in others {
+        let l = layout(&format!("80x24,0,0,{k}"));
+        earlier.push_str(&format!("@{k} 0 {} {l} new\n", k - 1));
+    }
     reply.push_str(&format!(
-        "%begin 9 99 1\n@1 {} 0 {first_lay} one\n@{n} {} {} {lay} new\n%end 9 99 1\n",
+        "%begin 9 99 1\n@1 {} 0 {first_lay} one\n{earlier}@{n} {} {} {lay} new\n%end 9 99 1\n",
         u8::from(!active),
         u8::from(active),
         n - 1
