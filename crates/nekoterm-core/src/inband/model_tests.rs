@@ -116,7 +116,9 @@ pub(super) fn run_cases(test: &str, default: u64, f: impl Fn(u64, &mut Rng, &Tra
         "{test}: {n} cases in {:?}; liveness skipped as a known issue in {skipped}: {skips:?}",
         started.elapsed()
     );
-    // A single replayed case proves nothing about the rate.
+    // A single replayed case proves nothing about the rate. One excused case is allowed whatever
+    // the run size: at the default 40 cases one known-issue case (the YMODEM rate is 0.8%) is 2.5%,
+    // above the cap, and the default run failed on it for some seeds without this.
     if env_seed().is_none() && n >= 20 {
         assert!(
             skipped <= 1 || u64::from(skipped) * 100 <= n * SKIP_CAP_PERCENT,
