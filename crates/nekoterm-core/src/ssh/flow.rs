@@ -59,9 +59,86 @@ impl Chunk {
     }
 }
 
+impl Chunk {
+    fn len(&self) -> usize {
+        match self {
+            Chunk::Whole(b) => b.len(),
+            Chunk::Acc(b) => b.len(),
+        }
+    }
+
+    /// Append `data` in place if the result stays within `MERGE_LIMIT`.
+    fn try_append(&mut self, data: &[u8]) -> bool {
+        if self.len() + data.len() > MERGE_LIMIT {
+            return false;
+        }
+        match self {
+            Chunk::Acc(acc) => acc.extend_from_slice(data),
+            Chunk::Whole(b) => {
+                let mut acc =
+                    BytesMut::with_capacity((b.len() + data.len()).clamp(2048, MERGE_LIMIT));
+                acc.extend_from_slice(b);
+                acc.extend_from_slice(data);
+                *self = Chunk::Acc(acc);
+            }
+        }
+        true
+    }
+}
+
+/// Once the queue holds this many items, small further items are packed into [`Mixed`] items.
+const MAX_QUEUE_ITEMS: usize = 2048;
+/// Top bit of a [`Mixed`] run length: the run is stderr.
+const EXT_BIT: u32 = 1 << 31;
+
+#[derive(Default)]
+struct Mixed {
+    buf: BytesMut,
+    runs: VecDeque<u32>,
+}
+
+impl Mixed {
+    fn append(&mut self, data: &[u8], ext: bool) {
+        // Callers only pass items below MERGE_LIMIT, so lengths fit below the flag bit.
+        let len = data.len() as u32;
+        self.buf.extend_from_slice(data);
+        let flag = if ext { EXT_BIT } else { 0 };
+        if let Some(last) = self.runs.back_mut()
+            && *last & EXT_BIT == flag
+            && (*last & !EXT_BIT) + len < EXT_BIT
+        {
+            *last += len;
+            return;
+        }
+        self.runs.push_back(flag | len);
+    }
+}
+
+/// Closes the pipe state if the drain task ends in any way, a panic included, and wakes the credit
+/// task so it can exit.
+struct EndGuard {
+    shared: Arc<Shared>,
+    credit: Arc<Notify>,
+}
+
+impl Drop for EndGuard {
+    fn drop(&mut self) {
+        {
+            let mut st = self.shared.lock();
+            st.ended = true;
+            self.shared.wake(&mut st);
+        }
+        self.credit.notify_one();
+    }
+}
+
 enum Queued {
     Data(Chunk),
-    Ext(Bytes),
+    Ext(Chunk),
+    /// Small data and stderr items that arrived once the queue was already long, packed into one
+    /// buffer so a server alternating one-byte data and stderr messages cannot cost one queue item
+    /// per message. Order is kept: `runs` says which bytes of `buf` belong to which stream.
+    Mixed(Mixed),
     ExitStatus(u32),
     ExitSignal(String),
     Eof,
@@ -196,8 +273,12 @@ impl Pipe {
                 }
             }
         });
-        let credit_exit = credit_notify.clone();
+        let end_guard = EndGuard {
+            shared: shared.clone(),
+            credit: credit_notify.clone(),
+        };
         tokio::spawn(async move {
+            let _end_guard = end_guard;
             async move {
             loop {
                 if stopped_task.load(Ordering::Acquire) {
@@ -262,8 +343,6 @@ impl Pipe {
             }
             }
             .await;
-            // Let the credit task see `ended` and exit.
-            credit_exit.notify_one();
         });
         Pipe {
             shared,
@@ -281,21 +360,8 @@ impl Pipe {
             let notified = self.shared.notify.notified();
             {
                 let mut st = self.shared.lock();
-                if let Some(q) = st.queue.pop_front() {
-                    return match q {
-                        Queued::Data(c) => {
-                            let b = c.into_bytes();
-                            st.queued_bytes -= b.len();
-                            Item::Data(b)
-                        }
-                        Queued::Ext(b) => {
-                            st.queued_bytes -= b.len();
-                            Item::Ext(b)
-                        }
-                        Queued::ExitStatus(s) => Item::ExitStatus(s),
-                        Queued::ExitSignal(s) => Item::ExitSignal(s),
-                        Queued::Eof => Item::Eof,
-                    };
+                if let Some(item) = pop(&mut st) {
+                    return item;
                 }
                 if st.ended {
                     return Item::End;
@@ -361,48 +427,85 @@ fn sig_name(s: &russh::Sig) -> String {
     }
 }
 
+/// Take the next item off the queue (and its bytes off `queued_bytes`).
+fn pop(st: &mut State) -> Option<Item> {
+    loop {
+        if let Some(Queued::Mixed(m)) = st.queue.front_mut() {
+            let Some(run) = m.runs.pop_front() else {
+                st.queue.pop_front();
+                continue;
+            };
+            let len = (run & !EXT_BIT) as usize;
+            let b = m.buf.split_to(len).freeze();
+            if m.runs.is_empty() {
+                st.queue.pop_front();
+            }
+            st.queued_bytes -= len;
+            return Some(if run & EXT_BIT != 0 {
+                Item::Ext(b)
+            } else {
+                Item::Data(b)
+            });
+        }
+        return Some(match st.queue.pop_front()? {
+            Queued::Data(c) => {
+                let b = c.into_bytes();
+                st.queued_bytes -= b.len();
+                Item::Data(b)
+            }
+            Queued::Ext(c) => {
+                let b = c.into_bytes();
+                st.queued_bytes -= b.len();
+                Item::Ext(b)
+            }
+            Queued::Mixed(_) => continue,
+            Queued::ExitStatus(s) => Item::ExitStatus(s),
+            Queued::ExitSignal(s) => Item::ExitSignal(s),
+            Queued::Eof => Item::Eof,
+        });
+    }
+}
+
 fn push(st: &mut State, data: Bytes, ext: bool) {
     // Empty items cost the peer no window, so a hostile server could queue them without limit.
     if data.is_empty() {
         return;
     }
     st.queued_bytes += data.len();
-    if ext {
-        // Merge small stderr chunks like data, otherwise one-byte messages are one item each.
-        if data.len() < MERGE_LIMIT / 4
-            && let Some(Queued::Ext(prev)) = st.queue.back_mut()
-            && prev.len() + data.len() <= MERGE_LIMIT
-        {
-            let mut acc =
-                BytesMut::with_capacity((prev.len() + data.len()).clamp(2048, MERGE_LIMIT));
-            acc.extend_from_slice(prev);
-            acc.extend_from_slice(&data);
-            *prev = acc.freeze();
-            return;
-        }
-        st.queue.push_back(Queued::Ext(data));
-        return;
-    }
-    if data.len() < MERGE_LIMIT / 4
-        && let Some(Queued::Data(chunk)) = st.queue.back_mut()
-    {
-        match chunk {
-            Chunk::Acc(acc) if acc.len() + data.len() <= MERGE_LIMIT => {
-                acc.extend_from_slice(&data);
-                return;
+    if data.len() < MERGE_LIMIT / 4 {
+        // Small items are appended to the tail item of the same kind, in place.
+        match st.queue.back_mut() {
+            Some(Queued::Data(c)) if !ext => {
+                if c.try_append(&data) {
+                    return;
+                }
             }
-            Chunk::Whole(b) if b.len() + data.len() <= MERGE_LIMIT => {
-                let mut acc =
-                    BytesMut::with_capacity((b.len() + data.len()).clamp(2048, MERGE_LIMIT));
-                acc.extend_from_slice(b);
-                acc.extend_from_slice(&data);
-                *chunk = Chunk::Acc(acc);
+            Some(Queued::Ext(c)) if ext => {
+                if c.try_append(&data) {
+                    return;
+                }
+            }
+            Some(Queued::Mixed(m)) => {
+                m.append(&data, ext);
                 return;
             }
             _ => {}
         }
+        // Alternating kinds never merge, so a long queue packs small items of both kinds into one
+        // buffer instead of one queue item per message.
+        if st.queue.len() >= MAX_QUEUE_ITEMS {
+            let mut m = Mixed::default();
+            m.append(&data, ext);
+            st.queue.push_back(Queued::Mixed(m));
+            return;
+        }
     }
-    st.queue.push_back(Queued::Data(Chunk::Whole(data)));
+    let chunk = Chunk::Whole(data);
+    st.queue.push_back(if ext {
+        Queued::Ext(chunk)
+    } else {
+        Queued::Data(chunk)
+    });
 }
 
 type WriteFuture = Pin<Box<dyn std::future::Future<Output = Result<usize, russh::Error>> + Send>>;
@@ -530,16 +633,13 @@ impl AsyncRead for ChannelRead {
         if this.rest.is_empty() {
             let mut st = this.shared.pipe.shared.lock();
             loop {
-                match st.queue.pop_front() {
-                    Some(Queued::Data(c)) => {
-                        let b = c.into_bytes();
-                        st.queued_bytes -= b.len();
+                match pop(&mut st) {
+                    Some(Item::Data(b)) => {
                         this.rest = b;
                         break;
                     }
-                    Some(Queued::Ext(b)) => {
+                    Some(Item::Ext(b)) => {
                         // Stderr of a stream channel is not part of the stream; still return its window.
-                        st.queued_bytes -= b.len();
                         this.shared.pipe.consumed(b.len());
                     }
                     Some(_) => {}
@@ -1140,5 +1240,31 @@ mod tests {
         assert_eq!(pipe.shared.lock().queued_bytes, 0);
         // Below CREDIT_STEP nothing was sent yet, so every consumed byte is still owed.
         assert_eq!(pipe.owed.load(Ordering::Acquire), 200_000);
+    }
+
+    #[test]
+    fn small_stderr_chunks_are_appended_in_place() {
+        let mut st = State::default();
+        push(&mut st, Bytes::from_static(b"a"), true);
+        push(&mut st, Bytes::from_static(b"b"), true);
+        let ptr = match st.queue.back() {
+            Some(Queued::Ext(Chunk::Acc(acc))) => acc.as_ptr(),
+            _ => panic!("stderr should accumulate in a growable chunk"),
+        };
+        for _ in 0..1000 {
+            push(&mut st, Bytes::from_static(b"c"), true);
+        }
+        match st.queue.back() {
+            Some(Queued::Ext(Chunk::Acc(acc))) => {
+                assert_eq!(
+                    acc.as_ptr(),
+                    ptr,
+                    "the buffer was copied instead of appended to"
+                );
+                assert_eq!(acc.len(), 1002);
+            }
+            _ => panic!("stderr should stay in one chunk"),
+        }
+        assert_eq!(st.queue.len(), 1);
     }
 }
