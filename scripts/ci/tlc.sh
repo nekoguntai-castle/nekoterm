@@ -18,7 +18,10 @@ tools="$(cd "$tools" && pwd)"
 jre_url='https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jre_x64_linux_hotspot_21.0.13.1_2.tar.gz'
 jre_sha='18f44fab9065217f3ba61d0eef8a7b5f3c3713aa7293001b0d4ac10ede3850f0'
 tla_url='https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar'
-tla_sha='28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b'
+# Upstream republished the v1.8.0 release on 2026-12-11 (build 6926ea7) with a new jar under the
+# same tag; the first build (ee917f6) had 28db9aef... The pin caught it: re-check the digest GitHub
+# shows for the asset before changing this.
+tla_sha='774754af3f523cc7c33185fe54af8db09323031c838aa04f27722340254a9017'
 
 fetch() { # url sha256 out
   if [ -f "$3" ] && echo "$2  $3" | sha256sum -c --status; then return 0; fi
