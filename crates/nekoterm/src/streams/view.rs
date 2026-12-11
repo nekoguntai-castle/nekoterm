@@ -1415,6 +1415,7 @@ impl StreamView {
             Click::CancelAutoReconnect => self.cancel_auto_reconnect(cx),
             Click::Submit => self.submit_edit(window, cx),
             Click::Back => self.close_edit(cx),
+            Click::TrustCertificate => {}
         }
     }
 
@@ -1646,6 +1647,7 @@ impl StreamView {
             auto_reconnect: self.auto_reconnect.countdown(Instant::now()),
             form,
             hint,
+            offer_trust: false,
         })
     }
 
