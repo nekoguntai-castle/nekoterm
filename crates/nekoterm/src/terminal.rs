@@ -3770,10 +3770,14 @@ mod tests {
         assert_eq!(row[Column(0)..Column(80)][1].c, 'b');
         assert!(row[Column(79)..].is_empty());
         // Writes make the cells exist.
-        assert_eq!(row[Column(10)..Column(20)].iter_mut().count(), 10);
-        assert_eq!(row[..Column(30)].iter_mut().count(), 30);
-        assert_eq!(row[..=Column(39)].iter_mut().count(), 40);
-        assert_eq!(row[Column(45)..].iter_mut().count(), 0);
+        let w: &mut [_] = &mut row[Column(10)..Column(20)];
+        assert_eq!(w.len(), 10);
+        let w: &mut [_] = &mut row[..Column(30)];
+        assert_eq!(w.len(), 30);
+        let w: &mut [_] = &mut row[..=Column(39)];
+        assert_eq!(w.len(), 40);
+        let w: &mut [_] = &mut row[Column(45)..];
+        assert_eq!(w.len(), 0);
         assert_eq!(row.len(), 45);
         assert_eq!(row[Column(1)].c, 'b');
     }
