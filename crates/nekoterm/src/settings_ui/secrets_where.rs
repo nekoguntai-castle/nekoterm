@@ -2,6 +2,7 @@
 //! text, whether to offer a move, and whether the auto-lock setting means anything. All pure; the
 //! reads and the move itself are the store's (`Store::secret_locations`, `move_secrets_to`).
 
+use nekoterm_core::platform::KeychainNames;
 use nekoterm_store::secrets::{BackendKind, SecretLocations};
 use nekoterm_store::settings::SecretBackendChoice;
 
@@ -174,6 +175,79 @@ pub fn auto_lock_applies(
         None => true,
         Some(BackendKind::Keychain) => vault_exists.unwrap_or(true),
     }
+}
+
+/// The words about portability that follow every description of where passwords are kept.
+const KEYCHAIN_PORTABILITY: &str =
+    "They are not part of a copy of NekoTerm's data; use Import / export to carry them over.";
+
+/// The Saved passwords window's sentence when passwords are in the OS keychain.
+pub fn keychain_window_text(n: KeychainNames) -> String {
+    format!(
+        "Stored in {}, protected by {}. No master password is needed. {KEYCHAIN_PORTABILITY}",
+        n.store, n.protection
+    )
+}
+
+/// The Saved passwords window's sentence when passwords are in the encrypted vault, about
+/// where it lives (the state, locked or not, comes before it).
+pub const VAULT_PORTABILITY: &str = "It lives in NekoTerm's own data under a master password, so it moves with a copy of the data folder; Import / export also carries saved passwords.";
+
+/// The one line under the storage choice in Settings, for the selected option. `resolved` is
+/// what Automatic settled on (`None` while it has not).
+pub fn storage_explanation(
+    choice: SecretBackendChoice,
+    resolved: Option<BackendKind>,
+    n: KeychainNames,
+) -> String {
+    let keychain = || {
+        format!(
+            "Kept in {} for this account on this computer, protected by {}. Not part of a copy of NekoTerm's data; use Import / export to carry them over.",
+            n.store, n.protection
+        )
+    };
+    let vault = || {
+        "Kept encrypted in NekoTerm's own data under a master password, so it moves with a copy of the data folder.".to_string()
+    };
+    match (choice, resolved) {
+        (SecretBackendChoice::Keychain, _) => keychain(),
+        (SecretBackendChoice::Vault, _) => vault(),
+        (SecretBackendChoice::Auto, Some(BackendKind::Keychain)) => {
+            format!("Automatic chose {}. {}", n.store, keychain())
+        }
+        (SecretBackendChoice::Auto, Some(BackendKind::Vault)) => {
+            format!("Automatic chose the encrypted vault. {}", vault())
+        }
+        (SecretBackendChoice::Auto, None) => format!(
+            "Uses {} (no master password) when it works, otherwise the encrypted vault.",
+            n.store
+        ),
+    }
+}
+
+/// What "Lock the password vault" says when nothing was unlocked to lock. With the system keychain
+/// chosen there is no vault at all, which is a different thing to say than "it is locked already".
+pub fn nothing_to_lock_text(
+    choice: SecretBackendChoice,
+    resolved: Option<BackendKind>,
+    n: KeychainNames,
+) -> String {
+    if chosen_backend(choice, resolved) == Some(BackendKind::Keychain) {
+        format!(
+            "There is no vault to lock: saved passwords are in {}.",
+            n.store
+        )
+    } else {
+        "Nothing to lock: the password vault is not unlocked.".to_string()
+    }
+}
+
+/// The note shown in place of the auto-lock control when it does nothing.
+pub const AUTO_LOCK_NOTE: &str = "Only applies to the encrypted vault";
+
+/// The note for the auto-lock row: `Some` when the control is shown disabled.
+pub fn auto_lock_note(applies: bool) -> Option<&'static str> {
+    (!applies).then_some(AUTO_LOCK_NOTE)
 }
 
 /// Whether a look at the system keychain made earlier still stands, so a plain reload (page
@@ -359,5 +433,94 @@ mod tests {
             BackendKind::Vault,
         );
         assert!(!t.contains("belong to this profile"), "{t}");
+    }
+
+    const WIN: KeychainNames = KeychainNames {
+        store: "Windows Credential Manager",
+        protection: "your Windows sign-in",
+    };
+    const MAC: KeychainNames = KeychainNames {
+        store: "the macOS Keychain",
+        protection: "your Mac login",
+    };
+    const LIN: KeychainNames = KeychainNames {
+        store: "the system secret service (keyring)",
+        protection: "your desktop login",
+    };
+
+    #[test]
+    fn the_window_text_names_the_store_and_what_protects_it() {
+        let t = keychain_window_text(WIN);
+        assert!(t.starts_with(
+            "Stored in Windows Credential Manager, protected by your Windows sign-in."
+        ));
+        assert!(t.contains("No master password is needed."), "{t}");
+        assert!(t.contains("Import / export"), "{t}");
+        assert!(
+            keychain_window_text(MAC).contains("the macOS Keychain, protected by your Mac login")
+        );
+        assert!(
+            keychain_window_text(LIN)
+                .contains("secret service (keyring), protected by your desktop login")
+        );
+        assert!(!keychain_window_text(WIN).contains("kept in the system keychain"));
+    }
+
+    #[test]
+    fn the_settings_line_follows_the_selected_option() {
+        use SecretBackendChoice::*;
+        let kc = storage_explanation(Keychain, None, WIN);
+        assert!(
+            kc.contains("Windows Credential Manager") && kc.contains("Import / export"),
+            "{kc}"
+        );
+        let v = storage_explanation(Vault, Some(BackendKind::Keychain), WIN);
+        assert!(
+            v.contains("master password") && v.contains("copy of the data folder"),
+            "{v}"
+        );
+        assert!(!v.contains("Credential Manager"), "{v}");
+        let a = storage_explanation(Auto, None, MAC);
+        assert!(
+            a.contains("the macOS Keychain") && a.contains("otherwise the encrypted vault"),
+            "{a}"
+        );
+        let ak = storage_explanation(Auto, Some(BackendKind::Keychain), LIN);
+        assert!(
+            ak.starts_with("Automatic chose the system secret service"),
+            "{ak}"
+        );
+        let av = storage_explanation(Auto, Some(BackendKind::Vault), WIN);
+        assert!(
+            av.starts_with("Automatic chose the encrypted vault."),
+            "{av}"
+        );
+    }
+
+    #[test]
+    fn the_auto_lock_note_shows_only_when_it_does_nothing() {
+        assert_eq!(auto_lock_note(true), None);
+        assert_eq!(
+            auto_lock_note(false),
+            Some("Only applies to the encrypted vault")
+        );
+    }
+
+    #[test]
+    fn locking_with_no_vault_says_where_the_passwords_are() {
+        use SecretBackendChoice::*;
+        let k = Some(BackendKind::Keychain);
+        assert_eq!(
+            nothing_to_lock_text(Keychain, None, WIN),
+            "There is no vault to lock: saved passwords are in Windows Credential Manager."
+        );
+        assert!(nothing_to_lock_text(Auto, k, MAC).contains("the macOS Keychain"));
+        let locked = "Nothing to lock: the password vault is not unlocked.";
+        assert_eq!(nothing_to_lock_text(Vault, k, WIN), locked);
+        assert_eq!(nothing_to_lock_text(Auto, None, WIN), locked);
+        assert_eq!(
+            nothing_to_lock_text(Auto, Some(BackendKind::Vault), WIN),
+            locked
+        );
     }
 }

@@ -40,6 +40,20 @@ pub(crate) use windows::test_support;
 #[cfg(all(windows, test))]
 pub(crate) use windows::{directory_of_pid, foreground_now, group_now};
 
+/// How this OS names the place it keeps saved passwords for apps, for text shown to the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeychainNames {
+    /// The store, as a noun phrase that follows "in": "Windows Credential Manager".
+    pub store: &'static str,
+    /// What protects it, as a noun phrase that follows "by": "your Windows sign-in".
+    pub protection: &'static str,
+}
+
+/// The names of this OS's password store (the one seam for them; the app never matches on the OS).
+pub fn keychain_names() -> KeychainNames {
+    os::keychain_names()
+}
+
 /// The user's home directory, as the OS names it in the environment: `$HOME` on Unix,
 /// `%USERPROFILE%` on Windows (then, only there, the profile directory the OS reports).
 /// Non-empty or `None`. This is the one home rule: ssh paths, `~`, `%d`, the working

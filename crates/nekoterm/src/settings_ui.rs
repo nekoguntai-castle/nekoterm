@@ -13,7 +13,7 @@ mod profiles;
 mod quick_commands;
 mod resync;
 mod search;
-mod secrets_where;
+pub(crate) mod secrets_where;
 mod theme_editor;
 mod theme_pick;
 
@@ -6022,8 +6022,14 @@ impl SettingsDialog {
             .child(agent_hosts)
             .child(section_title("Saved passwords", p))
             .child(self.setting_row_stacked("secret_backend", form_row_stacked("Storage", Some("Automatic prefers the system keychain and falls back to the vault".into()), segmented("secret-backend", p, segs), p), p, cx))
+            .child(message(secrets_where::storage_explanation(self.s.secret_backend, self.s.secret_backend_resolved, nekoterm_core::platform::keychain_names()), p.text_dim))
             .child(self.render_secrets_where(p, cx))
-            .children(secrets_where::auto_lock_applies(self.s.secret_backend, self.s.secret_backend_resolved, self.secrets_where.as_ref().and_then(|w| w.vault_exists)).then(|| self.setting_row("auto_lock_minutes", form_row("Auto-lock the vault after", Some("minutes idle; 0 = never".into()), self.auto_lock.clone(), p), p, cx)))
+            .child(if secrets_where::auto_lock_applies(self.s.secret_backend, self.s.secret_backend_resolved, self.secrets_where.as_ref().and_then(|w| w.vault_exists)) {
+                self.setting_row("auto_lock_minutes", form_row("Auto-lock the vault after", Some("minutes idle; 0 = never".into()), self.auto_lock.clone(), p), p, cx).into_any_element()
+            } else {
+                // Kept in view but inert, so the setting does not seem to be missing.
+                form_row("Auto-lock the vault after", secrets_where::auto_lock_note(false).map(Into::into), div(), p).into_any_element()
+            })
             .child(
                 compact_button(
                     "open-secrets",

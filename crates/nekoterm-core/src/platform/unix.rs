@@ -1067,3 +1067,19 @@ mod editor_tests {
         assert!(editor_command_with(&f, None, None).is_err());
     }
 }
+
+#[cfg(target_os = "macos")]
+pub(super) fn keychain_names() -> super::KeychainNames {
+    super::KeychainNames {
+        store: "the macOS Keychain",
+        protection: "your Mac login",
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn keychain_names() -> super::KeychainNames {
+    super::KeychainNames {
+        store: "the system secret service (keyring)",
+        protection: "your desktop login",
+    }
+}

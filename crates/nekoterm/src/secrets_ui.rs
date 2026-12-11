@@ -242,6 +242,15 @@ pub fn probe_vault(services: &Services) -> Result<VaultInfo, StoreError> {
     }
 }
 
+/// What the window says after the switch to the vault: where the old passwords are and how to
+/// bring them over. The label is the real one in Settings > Security.
+pub fn switched_to_vault_note(n: nekoterm_core::platform::KeychainNames) -> String {
+    format!(
+        "Now using the encrypted vault. Passwords already in {} stay there; move them with Settings > Security > \"Move N saved passwords to the encrypted vault\" once the vault exists.",
+        n.store
+    )
+}
+
 /// Human name of a secret slot.
 pub fn slot_kind(slot: &str) -> &'static str {
     match slot {
@@ -582,7 +591,10 @@ impl UnlockDialog {
             |this, r, window, cx| {
                 match r {
                     Ok(info) if info.backend == BackendKind::Keychain => {
-                        this.phase = UnlockPhase::NotNeeded("Your passwords are kept in the system keychain; no master password is needed.".into());
+                        this.phase = UnlockPhase::NotNeeded(format!(
+                            "Your passwords are in {}; no master password is needed.",
+                            nekoterm_core::platform::keychain_names().store
+                        ));
                     }
                     Ok(info) if info.unlocked => {
                         this.phase =
@@ -1208,6 +1220,51 @@ impl SecretsManagerDialog {
         self.refresh(cx);
     }
 
+    /// "Use a master password instead...": the storage choice becomes the encrypted vault (the
+    /// same write as Settings > Security > "Encrypted vault"), then the create-master-password
+    /// step opens. Passwords already in the system keychain are not moved.
+    fn use_master_password(&mut self, cx: &mut Context<Self>) {
+        if crate::app::is_temporary(cx) {
+            self.status = Some((
+                false,
+                "The temporary profile always uses the in-memory vault; the storage cannot be changed.".into(),
+            ));
+            cx.notify();
+            return;
+        }
+        let Ok(svc) = services_or_error(cx) else {
+            return;
+        };
+        self.status = Some((true, "Switching to the encrypted vault...".into()));
+        bg(
+            cx,
+            move || {
+                svc.store()
+                    .update_settings(|s| {
+                        s.secret_backend = nekoterm_store::settings::SecretBackendChoice::Vault
+                    })
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            },
+            move |this, r, cx| match r {
+                Ok(()) => {
+                    this.status = Some((
+                        true,
+                        switched_to_vault_note(nekoterm_core::platform::keychain_names()),
+                    ));
+                    // `refresh` probes again: the stale keychain handle is detected there.
+                    this.refresh(cx);
+                    this.open_unlock(cx);
+                }
+                Err(e) => {
+                    this.status = Some((false, format!("Could not change the storage: {e}")));
+                    cx.notify();
+                }
+            },
+        );
+        cx.notify();
+    }
+
     fn open_unlock(&mut self, cx: &mut Context<Self>) {
         cx.emit(AppRequest::Open(DialogKind::Unlock {
             reason: String::new(),
@@ -1642,7 +1699,9 @@ impl Render for SecretsManagerDialog {
         let backend_text = match info {
             None => "Checking the password store...".to_string(),
             Some(i) if i.backend == BackendKind::Keychain => {
-                "Saved passwords are kept in the system keychain.".to_string()
+                crate::settings_ui::secrets_where::keychain_window_text(
+                    nekoterm_core::platform::keychain_names(),
+                )
             }
             Some(i) if !i.initialised => {
                 "Saved passwords use the encrypted vault. No master password has been created yet."
@@ -1659,7 +1718,26 @@ impl Render for SecretsManagerDialog {
             .h(px(BODY_H))
             .child(div().text_color(hsla(p.text)).child(backend_text));
 
+        if matches!(info, Some(i) if i.backend == BackendKind::Keychain)
+            && !crate::app::is_temporary(cx)
+        {
+            body = body.child(
+                div().flex().gap(px(8.0)).child(
+                    Btn::secondary(
+                        "use-master-password",
+                        "Use a master password instead...",
+                        &p,
+                    )
+                    .on(cx.listener(|this, _e, _w, cx| this.use_master_password(cx))),
+                ),
+            );
+        }
+
         if matches!(info, Some(i) if i.backend == BackendKind::Vault) {
+            body = body.child(message(
+                crate::settings_ui::secrets_where::VAULT_PORTABILITY,
+                p.text_dim,
+            ));
             let i = info.unwrap_or(VaultInfo {
                 backend: BackendKind::Vault,
                 initialised: false,
