@@ -1443,7 +1443,11 @@ impl RemoteDesktopView {
             return None;
         }
         let svc = app::services(cx)?;
-        Some(Arc::new(crate::rdp_pins::StorePins(svc.store().clone())))
+        Some(Arc::new(crate::rdp_pins::SnapshotPins::load(
+            svc.store(),
+            &self.plan.host,
+            self.plan.port,
+        )))
     }
 
     /// The user trusts the certificate the server showed instead of the pinned one: pin it, then
@@ -1457,10 +1461,11 @@ impl RemoteDesktopView {
             return;
         };
         let (host, port) = (self.plan.host.clone(), self.plan.port);
+        let mut outcome = Err("not run".to_string());
         let res = svc.store().update_settings(|s| {
-            crate::rdp_pins::set(s, &host, port, &new);
+            outcome = crate::rdp_pins::replace(s, &host, port, &new);
         });
-        if let Err(e) = res {
+        if let Some(e) = res.err().map(|e| e.to_string()).or(outcome.err()) {
             cx.emit(RemoteDesktopViewEvent::Notice(format!(
                 "Could not save the certificate pin: {e}"
             )));
@@ -2994,6 +2999,9 @@ mod tests {
             "{head}"
         );
         assert!(!crate::reconnect::is_retryable_reason(&r));
+        // The username goes out in the X.224 request before TLS: only the password is held back.
+        assert!(head.contains("no password was sent"), "{head}");
+        assert!(!head.contains("no credentials"), "{head}");
     }
 
     fn rdp_plan(host: &str, port: u16, user: &str, domain: Option<&str>) -> RemoteDesktopPlan {
