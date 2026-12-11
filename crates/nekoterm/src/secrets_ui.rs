@@ -431,6 +431,16 @@ fn phase_after_submit_error(creating: bool, e: &StoreError) -> (UnlockPhase, Opt
             Some(describe_store_error(e)),
             can_reset,
         ),
+        // A lock (the idle timer, "Lock now") landed while the key was being derived: the vault
+        // stays locked, so ask again instead of showing a dead end.
+        StoreError::VaultLocked if !creating => (
+            UnlockPhase::Unlock,
+            Some(
+                "The vault was locked while it was unlocking. Enter the master password again."
+                    .to_string(),
+            ),
+            can_reset,
+        ),
         StoreError::VaultNotInitialised => (
             UnlockPhase::Create,
             Some(describe_store_error(e)),
@@ -2114,6 +2124,11 @@ mod tests {
         let (phase, err, can_reset) = phase_after_submit_error(false, &StoreError::WrongPassword);
         assert_eq!(phase, UnlockPhase::Unlock);
         assert_eq!(err.as_deref(), Some("Wrong master password."));
+        assert!(!can_reset);
+
+        let (phase, err, can_reset) = phase_after_submit_error(false, &StoreError::VaultLocked);
+        assert_eq!(phase, UnlockPhase::Unlock);
+        assert!(err.is_some());
         assert!(!can_reset);
 
         let (phase, err, can_reset) = phase_after_submit_error(false, &StoreError::Tampered);

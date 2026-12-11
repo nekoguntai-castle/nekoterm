@@ -76,7 +76,8 @@ Two tasks, one vault key, one connection mutex, and per task one lease cell and 
 A task takes a token, decrypts (needs the key), leases the value (the cell is registered, then
 checked once more), reads a lease with `with` (any task may read any lease), releases it, registers
 a watch (register, then call it at once if the token is already stale) and drops it. A task runs
-`Vault::lock` (take the key, `generation.fetch_add`, `pending.store`, then `deliver`), or a
+`Vault::lock` (count the lock request and take the key, `generation.fetch_add`, `pending.store`, then `deliver_all`, which takes the snapshot without looking at `pending`), `Vault::unlock` (a lock requested
+between its start and the moment it would store the key makes it store nothing), or a
 connection call (`with_conn` and friends) in which it can notice that another handle re-keyed
 the vault (`clear_if`, then `bump_changed`: `fetch_add`, `changed_at.store`, `pending.store`) or
 unlock; when the connection is released the task calls `deliver` (`pending.swap`, then the
@@ -96,6 +97,8 @@ Must never happen (invariants):
 | `WatchFiresAtMostOnce` | A watch callback runs at most once. |
 | `ChangedAtNeverAhead` | `changed_at` is never ahead of the generation, so `lost_to_another_handle` is never true of a current token. |
 | `NoLostDelivery` | When no task is in the middle of anything, no registered lease still holds a value of an old generation and no registered watch is still armed on an old generation: every lock reached every observer. |
+| `LockReturnsAfterObservers` | When `Vault::lock` returns, every lease registered before its bump holds no value and every such watch has fired (it does not depend on another thread's `deliver`). |
+| `LockDuringUnlockNotLost` | An unlock never stores its key if a lock was requested after it began (a lock during the key derivation is not lost). |
 | `ConnIsExclusive` | Model sanity: one task at a time holds the connection mutex. |
 
 What these checks can and cannot catch. Five invariants are definitional: they cannot fail unless
@@ -123,6 +126,10 @@ author's scratch folder, not in the repository) and TLC run on each:
 | lease or watch without the final check after registering | `NoLostDelivery`; `LockWipesLeases` / `WatchesFire` in the liveness configs |
 | `Vault::lock` does not call `deliver` | `NoLostDelivery` |
 | `deliver` never runs the observers | `LockWipesLeases` (liveness config) |
+| `unlock` stores its key although a lock was requested meanwhile | `LockDuringUnlockNotLost` |
+| `lock` counts no request when it finds no key | `LockDuringUnlockNotLost` |
+| `Vault::lock` goes through the shared `pending` swap again | `LockReturnsAfterObservers` |
+| `Leased::locked` / `LockWatch::locked` act on a current token | `CellWipedOnlyAfterItsLock` / `WatchFiresOnlyAfterItsLock` |
 
 Must eventually happen (liveness; `SecretsLeaseLive.cfg` checks the first, `SecretsLeaseLiveWatches.cfg` the second, each with one lock, tasks that only lease or only watch, no release or drop and no symmetry, because TLC needs over twelve minutes for the temporal check of the whole model):
 
@@ -131,14 +138,7 @@ Must eventually happen (liveness; `SecretsLeaseLive.cfg` checks the first, `Secr
 | `LockWipesLeases` | After a lock, a registered lease that still holds a value of an old generation is wiped. |
 | `WatchesFire` | After a lock, a registered watch armed on an old generation fires. |
 
-Known and harmless, expected to fail in `SecretsLeaseSpurious.cfg` (its line in `models.txt` says
-`fail:WatchFiresOnlyAfterItsLock`): `WatchFiresOnlyAfterItsLock` says that a watch fires only for a
-lock after its token was taken. It does not hold: `bump` sets `pending` before `deliver` takes its
-snapshot, so a watch registered in between (on an already locked vault, with the new generation as
-its token) is told about the lock that came before it. The same holds for a lease, which is then
-wiped although its token is current (`Leased::locked` ignores the token, like `LockWatch::locked`),
-pinned by `SecretsLeaseSpuriousCell.cfg` (`fail:CellWipedOnlyAfterItsLock`). Both errors are on the safe side (a spurious cancel or wipe,
-never a missed one).
+`SecretsLeaseSpurious.cfg` (`WatchFiresOnlyAfterItsLock`) and `SecretsLeaseSpuriousCell.cfg` (`CellWipedOnlyAfterItsLock`) pass: a watch or lease registered after a `bump` but before the delivery snapshot has a current token, and `LockWatch::locked` / `Leased::locked` now act only when the token is stale, so that earlier lock's delivery leaves it alone (before, it fired or wiped it: on the safe side, but not what the module doc says). A stale one is still told (the liveness configs). The two invariants are checked in their own configs because the main ones do not name them.
 
 Assumptions and what is left out: a thread in the middle of an operation finishes it (fairness);
 starting an operation, re-keying and dropping a watch or lease are free choices; the value in a
@@ -155,20 +155,12 @@ only on its own thread's guard). Between `Vault::lock` taking the key and its `f
 `with` on a lease of the old generation still answers (the key is already gone, the generation has
 not moved yet): the guarantee is about the generation, not the key.
 
+Fixed since the pilot (`fix/vault-lock-during-unlock`): a `Vault::lock` that returned before any observer ran (it now calls `deliver_all`, which does not depend on the `pending` flag another thread may have swapped; the spec shows it as `LockReturnsAfterObservers`), and a `lock` that landed while `unlock` derived its key being lost (`lock` counts every request under the key slot's mutex, `unlock` compares the count before it stores the key and otherwise fails with `Error::VaultLocked`; the spec shows it as `LockDuringUnlockNotLost`; the key derivation itself is not a step, `ulk` stands for "a lock was requested since the unlock began").
+
 Not modelled / known gaps:
 
-* A single `pending` flag. If another thread's `deliver` already swapped it to false, a
-  `Vault::lock` (vault.rs:317-322) can return before any observer ran: the other thread is still
-  between its swap and its snapshot. Safety still holds, because `Leased::with` compares the token
-  with the generation itself, but the module doc's "the lock itself calls the observers" is not
-  strictly true. The spec has the same flag, so it shows this behaviour (a lease stays held for a
-  while after a lock) but does not call it out.
-* A `Vault::lock` that lands while `unlock` derives its key (vault.rs:292-313) does nothing: no key
-  is held yet, so `had` is false and the generation does not move. Then `unlock` caches the key and
-  the vault is unlocked, so the lock is lost. The model cannot express it: `VLock` needs a held key
-  and `ConnUnlock` is one atomic step (the derivation is not a step). The test
-  `a_lock_during_unlock_is_not_lost` in `lease_model_tests.rs` fails against the real code (a costly KDF stored in the vault row makes the derivation long, and the lock lands in its middle); it is
-  `#[ignore]`d until a follow-up decides what the behaviour should be.
+* A once-only callback (a watch) that another thread has already taken may still be running on that thread when `Vault::lock` returns: `lock` guarantees every observer was *called*, not that every callback finished.
+* `Vault::lock` that finds no key (another thread already dropped it) does not call the observers itself: that thread delivers after its transaction. `Vault::init` and `change_master_password` are not covered by the unlock counter (`change_master_password` has its own `was_unlocked` guard).
 
 The model-based test `crates/nekoterm-store/src/lease_model_tests.rs` is the link to the code. It
 drives the real store (two handles on one database file, the weak key-derivation settings, no
@@ -195,9 +187,8 @@ use; a stale lease is wiped and a stale watch fires exactly once after `bump` + 
 watch registered while the lock lands; with two threads locking at once, every observer registered
 before has run once both returned (the guaranteed part of `NoLostDelivery`); a watch never fires
 twice (two `deliver`s and the immediate fire of `watch_lock` race for it); `lost_to_another_handle`
-is never true of a current token. Known gap (a) is the `#[ignore]`d test
-`lease_loom_lock_returns_only_after_the_observers_ran`: `--ignored` shows loom finding the
-interleaving where `lock` returns before any observer ran.
+is never true of a current token. The former gap (a) is the test
+`lease_loom_lock_returns_only_after_the_observers_ran` (a `lock` returns only after an observer ran, with another thread locking at once), and `lease_loom_current_token_is_not_told_stale_one_is` checks that a current token is left alone and a stale one told. Both failed before the fix (reverting `deliver_all` to `deliver`, and the token checks, makes loom report them).
 
 Run (own target directory recommended):
 
@@ -205,6 +196,6 @@ Run (own target directory recommended):
 RUSTFLAGS="--cfg nekoterm_loom" cargo test -p nekoterm-store --lib --release lease_loom -- --nocapture
 ```
 
-The preemption bound is 6 (`LOOM_MAX_PREEMPTIONS` overrides it); the six tests explore 26 to 2,994
+The preemption bound is 6 (`LOOM_MAX_PREEMPTIONS` overrides it); the eight tests explore up to about 7,400
 interleavings each and finish in about a second after the build. Only `--lib` works under `--cfg nekoterm_loom` (the cfg is `nekoterm_loom`, not `loom`, so other crates that react to `cfg(loom)` build normally; loom is a dev-dependency, so the plain library build and `--all-targets` do not compile with the flag). CI runs them in the `loom` job of
 `.forgejo/workflows/formal.yml`.
