@@ -78,24 +78,6 @@ pub fn set(s: &mut AppSettings, host: &str, port: u16, fingerprint: &str) -> boo
     changed
 }
 
-/// Forget the pin for `host:port`. Returns whether one was removed.
-pub fn forget(s: &mut AppSettings, host: &str, port: u16) -> bool {
-    let t = target(host, port);
-    let before = stored(s);
-    let all: Vec<String> = before
-        .iter()
-        .filter(|r| parts(r).is_none_or(|(rt, _)| rt != t))
-        .cloned()
-        .collect();
-    let changed = all.len() != before.len();
-    if all.is_empty() {
-        s.extra.remove(SETTING_KEY);
-    } else {
-        s.extra.insert(SETTING_KEY.into(), serde_json::json!(all));
-    }
-    changed
-}
-
 /// The engine's view of the pins, backed by the store (short blocking SQLite calls, made on the
 /// connection's task).
 pub struct StorePins(pub Store);
@@ -133,15 +115,12 @@ mod tests {
     }
 
     #[test]
-    fn setting_again_replaces_and_forget_removes() {
+    fn setting_again_replaces() {
         let mut s = AppSettings::default();
         set(&mut s, "h", 1, A);
         set(&mut s, "h", 1, B);
         assert_eq!(lookup(&s, "h", 1).as_deref(), Some(B));
         assert_eq!(stored(&s).len(), 1);
-        assert!(forget(&mut s, "h", 1));
-        assert!(!s.extra.contains_key(SETTING_KEY));
-        assert!(!forget(&mut s, "h", 1));
     }
 
     #[test]
