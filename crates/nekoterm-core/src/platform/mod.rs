@@ -714,7 +714,9 @@ pub fn is_dangerous_edit_extension(name: &str) -> bool {
 }
 
 /// Is `name` a plain text type that a desktop opener (`xdg-open`) will show in an editor? The
-/// fallback for a missing GUI editor accepts only these (and names without an extension): the
+/// fallback for a missing GUI editor accepts only these (and names without an extension; scripts
+/// and HTML are left out, a desktop may run or prompt for them; the caller also refuses files with
+/// an executable bit): the
 /// deny-list of [`is_dangerous_edit_extension`] cannot know every type a desktop launches.
 #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
 pub(crate) fn is_text_edit_name(name: &str) -> bool {
@@ -750,8 +752,6 @@ pub(crate) fn is_text_edit_name(name: &str) -> bool {
         "properties",
         "env",
         "xml",
-        "html",
-        "htm",
         "css",
         "scss",
         "sql",
@@ -773,20 +773,9 @@ pub(crate) fn is_text_edit_name(name: &str) -> bool {
         "go",
         "java",
         "kt",
-        "py",
-        "rb",
-        "pl",
-        "php",
-        "lua",
         "ts",
         "tsx",
-        "js",
         "jsx",
-        "mjs",
-        "sh",
-        "bash",
-        "zsh",
-        "fish",
         "vim",
         "bashrc",
         "zshrc",
