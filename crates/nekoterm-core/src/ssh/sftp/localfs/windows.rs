@@ -356,12 +356,15 @@ pub(super) fn is_plain_own_file(f: &File) -> bool {
 fn wide(p: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     let units: Vec<u16> = p.as_os_str().encode_wide().collect();
-    extended_length(units).into_iter().chain(Some(0)).collect()
+    extended_length(units, |p: &Path| std::path::absolute(p))
+        .into_iter()
+        .chain(Some(0))
+        .collect()
 }
 
 /// `units` made absolute and prefixed with `\\?\` (`\\?\UNC\` for a share) when it is long enough
 /// to need it. Short paths and paths already in a `\\?\` or `\\.\` form are left as they are.
-fn extended_length(units: Vec<u16>) -> Vec<u16> {
+fn extended_length(units: Vec<u16>, absolute: impl Fn(&Path) -> io::Result<PathBuf>) -> Vec<u16> {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     // Directories are limited to MAX_PATH - 12, files to MAX_PATH including the NUL.
     const NEEDS_PREFIX_AT: usize = 248;
@@ -372,7 +375,7 @@ fn extended_length(units: Vec<u16>) -> Vec<u16> {
     {
         return units;
     }
-    let abs = match std::path::absolute(PathBuf::from(std::ffi::OsString::from_wide(&units))) {
+    let abs = match absolute(&PathBuf::from(std::ffi::OsString::from_wide(&units))) {
         Ok(a) => a.as_os_str().encode_wide().collect::<Vec<u16>>(),
         Err(_) => return units,
     };
@@ -472,5 +475,51 @@ mod long_path_tests {
         std::fs::write(&again, b"newer").expect("part 2");
         replace_file(&to, &again).expect("replace_file on a long path");
         assert_eq!(std::fs::read(&to).expect("read"), b"newer");
+    }
+}
+
+#[cfg(test)]
+mod extended_length_tests {
+    use super::*;
+
+    fn units(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    fn long(prefix: &str) -> String {
+        format!("{prefix}{}", "d\\".repeat(150))
+    }
+
+    #[test]
+    fn a_forward_slash_verbatim_path_is_not_taken_for_a_share() {
+        let p = long("//?/C:/");
+        let got = extended_length(units(&p), |p: &Path| std::path::absolute(p));
+        let got = String::from_utf16(&got).expect("utf16");
+        assert!(got.starts_with(r"\\?\C:\d\"), "{got}");
+        assert!(!got.contains("UNC"), "{got}");
+    }
+
+    #[test]
+    fn a_short_relative_path_is_measured_after_it_is_made_absolute() {
+        let abs = long(r"C:\base\");
+        let got = extended_length(units("sub\\file"), |_| Ok(PathBuf::from(&abs)));
+        assert_eq!(
+            String::from_utf16(&got).expect("utf16"),
+            format!(r"\\?\{abs}")
+        );
+    }
+
+    #[test]
+    fn short_and_verbatim_paths_are_left_alone() {
+        let short = units(r"C:\a\b");
+        assert_eq!(
+            extended_length(short.clone(), |p: &Path| std::path::absolute(p)),
+            short
+        );
+        let v = units(&long(r"\\?\C:\"));
+        assert_eq!(
+            extended_length(v.clone(), |p: &Path| std::path::absolute(p)),
+            v
+        );
     }
 }

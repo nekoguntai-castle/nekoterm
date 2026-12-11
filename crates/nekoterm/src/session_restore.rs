@@ -695,17 +695,17 @@ fn clean_tabs(raw: Vec<RestoredTab>) -> (Vec<RestoredTab>, usize, usize) {
 /// How long a folder gets to answer "is this a directory?" on the UI thread.
 pub(crate) const DIR_PROBE_WAIT: std::time::Duration = std::time::Duration::from_millis(400);
 
-/// Whether `path` is a directory, asked on a helper thread and given up on after `wait`: a dead
+/// Whether `path` is a directory (see [`nekoterm_core::DirCheck`]), asked on a helper thread and given up on after `wait`: a dead
 /// network path (a gone UNC share, a mapped drive that went away) can block a plain `is_dir` for
 /// minutes, and this is called while a window is starting or a tab opens. A path that does not
 /// answer in time, or sits under one that did not, is treated as not a directory.
-pub(crate) fn bounded_is_dir(
+pub(crate) fn bounded_dir_check(
     path: &Path,
     wait: std::time::Duration,
     probe: impl FnOnce(PathBuf) -> bool + Send + 'static,
-) -> bool {
+) -> nekoterm_core::DirCheck {
     let owned = path.to_path_buf();
-    nekoterm_core::answer_within(path, wait, move || probe(owned)).keep()
+    nekoterm_core::answer_within(path, wait, move || probe(owned))
 }
 
 /// Validate a saved CWD on restore: must satisfy [`is_safe_local_cwd`], be native-absolute for
@@ -734,7 +734,7 @@ pub fn validated_cwd_with(
         return None;
     }
     let p = PathBuf::from(s);
-    bounded_is_dir(&p, wait, probe).then_some(p)
+    bounded_dir_check(&p, wait, probe).keep().then_some(p)
 }
 
 /// Instantiate a `RestoredNode` into a `ui::panes::Layout` and `(PaneId, RestoredPaneKind)` leaves.
@@ -1157,7 +1157,7 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_folder_on_a_dead_mount_does_not_hold_up_the_restore() {
+    fn a_saved_folder_on_a_dead_mount_does_not_hold_up_the_restore_and_is_not_forgotten() {
         let dir = tempfile::tempdir().unwrap();
         let s = dir.path().to_string_lossy().into_owned();
         let t = std::time::Instant::now();
