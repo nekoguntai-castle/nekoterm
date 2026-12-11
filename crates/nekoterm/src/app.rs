@@ -113,13 +113,20 @@ impl Services {
         // The keychain breaker closing (a retry, or a call that answered after all) makes the
         // cached handle stale: the manager and the writes must see the same keychain.
         let epoch = nekoterm_store::keychain::breaker_epoch();
-        {
+        let cached = {
             let g = self.secret.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(c) = g.as_ref()
-                && c.breaker_epoch == epoch
-            {
-                return Ok(c.handle.clone());
+            g.as_ref()
+                .filter(|c| c.breaker_epoch == epoch)
+                .map(|c| c.handle.clone())
+        };
+        if let Some(handle) = cached {
+            // A storage switch in Settings makes the cached handle stale. Callers that branch on
+            // `kind()` (the connect flows, the Saved passwords window) would otherwise act on the
+            // old storage until a restart. Checked outside the cache lock: it reads the database.
+            if self.store.secret_handle_current(handle.kind()) {
+                return Ok(handle);
             }
+            self.forget_secret_store();
         }
         // Resolve WITHOUT holding the lock: the probe can wait minutes for an unlock dialog, and
         // everything else that wants the handle (or forgets it) must not queue behind it.
@@ -721,6 +728,19 @@ mod tests {
             "still the cached keychain handle"
         );
         assert!(!info.initialised, "a new vault has no master password yet");
+        // Every caller, not only the window: the connect flows branch on `kind()` too.
+        let now = svc.secret_store_with_probe(&|| Ok(())).unwrap();
+        assert_eq!(now.kind(), BackendKind::Vault);
+        // And back: a cached vault handle is not used once the keychain is chosen.
+        svc.store()
+            .update_settings(|s| s.secret_backend = SecretBackendChoice::Keychain)
+            .unwrap();
+        let back = svc.secret_store_with_probe(&|| Ok(())).unwrap();
+        assert_eq!(
+            back.kind(),
+            BackendKind::Keychain,
+            "still the cached vault handle"
+        );
     }
 
     #[test]

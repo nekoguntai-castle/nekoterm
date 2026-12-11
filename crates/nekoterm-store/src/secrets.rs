@@ -812,6 +812,22 @@ impl Store {
         )
     }
 
+    /// Whether a handle resolved for `own` is still for the storage chosen in Settings. For a
+    /// caller that caches the handle: `kind()` does not check this, every other call does. When
+    /// the answer cannot be read (or the connection is held by this thread) it says "still
+    /// current" and leaves the decision to the handle's own check on its next call.
+    pub fn secret_handle_current(&self, own: BackendKind) -> bool {
+        if store_lock_held() {
+            return true;
+        }
+        match self.backend_pointers() {
+            Ok((SecretBackendChoice::Vault, _)) => own == BackendKind::Vault,
+            Ok((SecretBackendChoice::Keychain, _)) => own == BackendKind::Keychain,
+            Ok((SecretBackendChoice::Auto, resolved)) => resolved.is_none_or(|r| r == own),
+            Err(_) => true,
+        }
+    }
+
     /// The configured choice and the persisted resolution, read cheaply.
     pub(crate) fn backend_pointers(&self) -> Result<(SecretBackendChoice, Option<BackendKind>)> {
         self.with_conn(|c| {

@@ -12,3 +12,8 @@ Found during the owner's on-screen check of the vault fixes.
   (fails before).
 - The weak-password hint said "use at least 12 characters" while the rule is 8; it now names 8 as
   the minimum and 12 as safer.
+- Review found the same stale handle in the connect flows (SSH, RDP/VNC, streams), which branch on
+  `kind()`: after a switch they skipped a saved password silently or said "could not be read" once.
+  Fixed in one place: `Services::secret_store` checks a cached handle against the setting
+  (`Store::secret_handle_current`) and resolves again when it is stale. The test covers both
+  directions.
