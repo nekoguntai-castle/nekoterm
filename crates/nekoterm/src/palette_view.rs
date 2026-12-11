@@ -909,6 +909,8 @@ mod tests {
         );
         // Word starts count for later words too ("lock" finds "Lock the password vault" first).
         assert_eq!(filter_actions("lock").first(), Some(&Action::LockVault));
+        // "vault" finds the saved passwords manager too, not only the lock action.
+        assert!(filter_actions("vault").contains(&Action::Secrets));
         // "import" still selects Import / export first even with Import from ~/.ssh/config... present.
         assert_eq!(
             filter_actions("import").first(),
