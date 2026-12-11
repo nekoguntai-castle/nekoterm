@@ -8,7 +8,7 @@
 - Follows: none
 - PR: not opened yet
 
-A-6: the flow queue now drops empty data and extended-data items, merges small extended data
+A-6: the flow queue now (review round 2: alternating data and stderr items are packed into one buffer once the queue holds 2048 items, stderr merges in place, and a drop guard ends the pipe if the drain task panics) drops empty data and extended-data items, merges small extended data
 like data, and queues exit status, exit signal and EOF once each, so a server cannot make the
 queue much larger than its window. A-7: window credit is sent from its own task, so the drain
 task keeps emptying russh's channel queue while a credit send waits on the connection's command
