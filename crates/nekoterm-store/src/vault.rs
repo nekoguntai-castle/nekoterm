@@ -105,6 +105,15 @@ impl Store {
     }
 }
 
+/// What a master password change could not carry over.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RekeyReport {
+    /// Saved secrets that did not open under the old key; left as they were, still unreadable.
+    pub unreadable: Vec<SecretKey>,
+    /// Rows of the store's own bookkeeping (not a user secret) that did not open; same treatment.
+    pub internal_unreadable: usize,
+}
+
 impl Vault {
     /// Use cheaper KDF settings when creating or re-keying the vault. Only for tests.
     #[doc(hidden)]
@@ -339,7 +348,7 @@ impl Vault {
     /// change fail, and the only way out was to reset the vault. It is now left exactly as it is:
     /// it stays unreadable (it was before), nothing of it is deleted, and its key is returned so
     /// the caller can tell the person. Every other row moves to the new password.
-    pub fn change_master_password_report(&self, old: &str, new: &str) -> Result<Vec<SecretKey>> {
+    pub fn change_master_password_report(&self, old: &str, new: &str) -> Result<RekeyReport> {
         if new.is_empty() {
             return Err(Error::Invalid("master password must not be empty".into()));
         }
@@ -411,7 +420,10 @@ impl Vault {
             },
         )?;
         self.store.checkpoint();
-        Ok(unreadable)
+        Ok(RekeyReport {
+            unreadable,
+            internal_unreadable: 0,
+        })
     }
 
     /// Destroy the vault and every secret in it (the "forgot master password"
@@ -827,18 +839,33 @@ mod tests {
         v.set(&SecretKey::password("a"), &"A".into()).unwrap();
         v.set(&SecretKey::password("b"), &"B".into()).unwrap();
         corrupt_vault_ct(&s, "vault_secrets", "WHERE owner = 'b'");
-        let left = v.change_master_password_report("old", "new").unwrap();
+        let left = v.change_master_password_report("old", "new").unwrap().unreadable;
         assert_eq!(left, vec![SecretKey::password("b")]);
         // The row is kept (not deleted) and still unreadable.
         assert!(v.list_keys().unwrap().contains(&SecretKey::password("b")));
         assert!(v.get(&SecretKey::password("b")).is_err());
         // A later change names the same row again.
-        let again = v.change_master_password_report("new", "newer").unwrap();
+        let again = v.change_master_password_report("new", "newer").unwrap().unreadable;
         assert_eq!(again, vec![SecretKey::password("b")]);
         assert_eq!(
             v.get(&SecretKey::password("a")).unwrap().unwrap().expose(),
             "A"
         );
+    }
+
+    #[test]
+    fn a_damaged_bookkeeping_row_is_counted_not_skipped_silently() {
+        let (s, v) = vault();
+        v.init("old").unwrap();
+        v.set(&SecretKey::password("a"), &"A".into()).unwrap();
+        v.set(&SecretKey::password("b"), &"B".into()).unwrap();
+        v.set(&SecretKey::new("meta:ai", "k"), &"M".into()).unwrap();
+        corrupt_vault_ct(&s, "vault_secrets", "WHERE owner = 'b' OR owner = 'meta:ai'");
+        let r = v.change_master_password_report("old", "new").unwrap();
+        // A user secret is named; the store's own row is only counted (its name is no use to a
+        // person), but it is not silently skipped.
+        assert_eq!(r.unreadable, vec![SecretKey::password("b")]);
+        assert_eq!(r.internal_unreadable, 1);
     }
 
     #[test]

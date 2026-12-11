@@ -121,7 +121,7 @@ pub fn password_strength(pw: &str) -> Strength {
 
 /// What to add to the "master password changed" message when some saved passwords could not be
 /// re-encrypted (they did not open before the change either, and stay unreadable).
-fn unreadable_note(left: &[SecretKey]) -> String {
+fn unreadable_note(left: &[SecretKey], _titles: &[String], _internal: usize) -> String {
     match left.len() {
         0 => String::new(),
         1 => " One saved password could not be re-encrypted (it was damaged) and stays unreadable: enter it again.".into(),
@@ -1246,7 +1246,7 @@ impl SecretsManagerDialog {
                                 ToastLevel::Info,
                                 format!(
                                     "Master password changed. The vault was locked in the meantime: unlock it with the new password.{}",
-                                    unreadable_note(&left)
+                                    unreadable_note(&left.unreadable, &[], left.internal_unreadable)
                                 ),
                             ));
                             if same_op {
@@ -1255,14 +1255,14 @@ impl SecretsManagerDialog {
                             this.refresh(cx);
                         }
                         Ok(left) => {
-                            let level = if left.is_empty() {
+                            let level = if left.unreadable.is_empty() {
                                 ToastLevel::Success
                             } else {
                                 ToastLevel::Warning
                             };
                             cx.emit(AppRequest::Toast(
                                 level,
-                                format!("Master password changed.{}", unreadable_note(&left)),
+                                format!("Master password changed.{}", unreadable_note(&left.unreadable, &[], left.internal_unreadable)),
                             ));
                             if same_op {
                                 this.return_to_main(window, cx);
@@ -1888,6 +1888,20 @@ impl Render for SecretsManagerDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_unreadable_note_names_the_bookmarks_and_counts_the_internal_rows() {
+        let keys = vec![SecretKey::password("id-1"), SecretKey::password("id-2")];
+        let titles = vec!["Build box".to_string(), "Router".to_string()];
+        let n = unreadable_note(&keys, &titles, 1);
+        assert!(n.contains("Build box") && n.contains("Router"), "{n}");
+        assert!(n.contains("2 saved passwords"), "{n}");
+        assert!(!n.contains("id-1"), "an id is not shown: {n}");
+        // Internal rows only: the note still says something.
+        let n = unreadable_note(&[], &[], 2);
+        assert!(n.contains("2 internal"), "{n}");
+        assert_eq!(unreadable_note(&[], &[], 0), "");
+    }
 
     #[test]
     fn the_list_frame_is_as_tall_as_its_rows() {
