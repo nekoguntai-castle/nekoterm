@@ -47,6 +47,8 @@ pub struct KeychainNames {
     pub store: &'static str,
     /// What protects it, as a noun phrase that follows "by": "your Windows sign-in".
     pub protection: &'static str,
+    /// Whether the store may ask the user to unlock it (a desktop keyring can; the Windows and macOS stores open with the login).
+    pub may_ask_unlock: bool,
 }
 
 /// The names of this OS's password store (the one seam for them; the app never matches on the OS).

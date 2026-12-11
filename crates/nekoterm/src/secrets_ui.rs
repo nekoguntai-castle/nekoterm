@@ -938,6 +938,8 @@ pub struct SecretsManagerDialog {
     /// Automatic choice not made yet and the keychain is silent: the built-in vault is in use for
     /// now. Shown as a notice with "Try again".
     auto_silent: bool,
+    /// "Use a master password instead..." is writing the storage choice.
+    switching: bool,
     revealed: Option<Revealed>,
     /// Keychain backend: the user has acknowledged that the OS session is the only protection.
     reveal_confirmed: bool,
@@ -983,6 +985,7 @@ impl SecretsManagerDialog {
             delete_checks: Default::default(),
             keychain_silent: false,
             auto_silent: false,
+            switching: false,
             revealed: None,
             reveal_confirmed: false,
             reveal_pw,
@@ -1232,9 +1235,18 @@ impl SecretsManagerDialog {
             cx.notify();
             return;
         }
-        let Ok(svc) = services_or_error(cx) else {
+        if !crate::settings_ui::secrets_where::may_start_switch(self.switching) {
             return;
+        }
+        let svc = match services_or_error(cx) {
+            Ok(s) => s,
+            Err(e) => {
+                self.status = Some((false, e));
+                cx.notify();
+                return;
+            }
         };
+        self.switching = true;
         self.status = Some((true, "Switching to the encrypted vault...".into()));
         bg(
             cx,
@@ -1246,19 +1258,22 @@ impl SecretsManagerDialog {
                     .map(|_| ())
                     .map_err(|e| e.to_string())
             },
-            move |this, r, cx| match r {
-                Ok(()) => {
-                    this.status = Some((
-                        true,
-                        switched_to_vault_note(nekoterm_core::platform::keychain_names()),
-                    ));
-                    // `refresh` probes again: the stale keychain handle is detected there.
-                    this.refresh(cx);
-                    this.open_unlock(cx);
-                }
-                Err(e) => {
-                    this.status = Some((false, format!("Could not change the storage: {e}")));
-                    cx.notify();
+            move |this, r, cx| {
+                this.switching = false;
+                match r {
+                    Ok(()) => {
+                        this.status = Some((
+                            true,
+                            switched_to_vault_note(nekoterm_core::platform::keychain_names()),
+                        ));
+                        // `refresh` probes again: the stale keychain handle is detected there.
+                        this.refresh(cx);
+                        this.open_unlock(cx);
+                    }
+                    Err(e) => {
+                        this.status = Some((false, format!("Could not change the storage: {e}")));
+                        cx.notify();
+                    }
                 }
             },
         );
@@ -1728,6 +1743,9 @@ impl Render for SecretsManagerDialog {
                         "Use a master password instead...",
                         &p,
                     )
+                    .enabled(crate::settings_ui::secrets_where::may_start_switch(
+                        self.switching,
+                    ))
                     .on(cx.listener(|this, _e, _w, cx| this.use_master_password(cx))),
                 ),
             );
@@ -1743,6 +1761,14 @@ impl Render for SecretsManagerDialog {
                 initialised: false,
                 unlocked: false,
             });
+            if !i.initialised && !crate::app::is_temporary(cx) {
+                body = body.child(message(
+                    crate::settings_ui::secrets_where::earlier_passwords_note(
+                        nekoterm_core::platform::keychain_names(),
+                    ),
+                    p.text_dim,
+                ));
+            }
             let mut actions = div().flex().gap(px(8.0));
             if i.unlocked {
                 actions = actions.child(
