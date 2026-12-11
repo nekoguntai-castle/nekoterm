@@ -1664,10 +1664,15 @@ fn parse_batch(
     // again for a grid that stayed as it was.
     let mut mutated = false;
     for (seg, ev) in segments {
+        // The rest of an OSC that was cancelled: the emulator never sees it.
+        if matches!(ev, Some(StreamEvent::Discard)) {
+            continue;
+        }
+        let abort_osc = matches!(ev, Some(StreamEvent::AbortOsc));
         let (mut shell_ev, gfx_ev) = match ev {
             Some(StreamEvent::Shell(sev)) => (Some(sev), None),
             Some(StreamEvent::Graphics(gev)) => (None, Some(gev)),
-            None => (None, None),
+            _ => (None, None),
         };
         if seg.is_empty() {
             if let Some(sev) = shell_ev {
@@ -1715,6 +1720,16 @@ fn parse_batch(
                     held_since = Instant::now();
                 }
             }
+        }
+        if abort_osc {
+            // The VT parser holds the OSC whole; a CAN or ESC would make it act on that. A new
+            // parser drops it unread (see `StreamEvent::AbortOsc`). Held synchronized-update
+            // bytes are applied first so none are lost with the old one.
+            mutated = true;
+            if parser.processor.sync_bytes_count() > 0 {
+                parser.processor.stop_sync(&mut *guard);
+            }
+            parser.processor = Processor::new();
         }
         if let Some(gev) = gfx_ev
             && shared.terminal_graphics.load(Ordering::Acquire)
@@ -3131,6 +3146,26 @@ mod tests {
     }
 
     #[test]
+    fn an_unterminated_osc_from_the_peer_is_cancelled_and_text_after_it_prints() {
+        let mut r = rig();
+        let mut payload = String::from("\x1b]0;");
+        payload.push_str(&"A".repeat(64 * 1024 * 1024));
+        payload.push_str("\x07tail-ok");
+        r.send(&payload);
+        settle(&mut r);
+        assert_eq!(
+            lock(&r.term.shared.title).as_ref().map(String::len),
+            None,
+            "the 64 MiB title must never reach the emulator as one OSC"
+        );
+        assert!(
+            grid_lines(&r.term).iter().any(|l| l.contains("tail-ok")),
+            "text after the terminator must print: {:?}",
+            grid_lines(&r.term)
+        );
+    }
+
+    #[test]
     fn kitty_keyboard_mode_sequences_update_term_mode() {
         let mut r = rig();
         assert!(
@@ -3699,5 +3734,61 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// D-7: a compacted history row is shorter than the grid is wide (the vendored alacritty
+    /// shortens it); writing through `IndexMut` or reading a range past its end must not panic.
+    fn compacted_row() -> alacritty_terminal::grid::Row<alacritty_terminal::term::cell::Cell> {
+        use alacritty_terminal::index::Column;
+        let mut row =
+            alacritty_terminal::grid::Row::<alacritty_terminal::term::cell::Cell>::new(80);
+        row[Column(0)].c = 'a';
+        row[Column(1)].c = 'b';
+        assert!(row.compact() > 0);
+        assert!(row.len() < 80);
+        row
+    }
+
+    #[test]
+    fn compacted_row_index_mut_column_past_the_end_grows_the_row() {
+        use alacritty_terminal::index::Column;
+        let mut row = compacted_row();
+        row[Column(40)].c = 'x';
+        assert_eq!(row[Column(40)].c, 'x');
+        assert_eq!(row[Column(1)].c, 'b');
+        assert_eq!(row[Column(41)].c, ' ');
+    }
+
+    #[test]
+    fn compacted_row_ranges_past_the_end_do_not_panic() {
+        use alacritty_terminal::index::Column;
+        let mut row = compacted_row();
+        let len = row.len();
+        // Reads see the stored cells only (the rest are default cells).
+        assert_eq!(row[Column(0)..Column(80)].len(), len);
+        assert_eq!(row[..Column(80)].len(), len);
+        assert_eq!(row[Column(0)..Column(80)][1].c, 'b');
+        assert!(row[Column(79)..].is_empty());
+        // Writes make the cells exist.
+        let w: &mut [_] = &mut row[Column(10)..Column(20)];
+        assert_eq!(w.len(), 10);
+        let w: &mut [_] = &mut row[..Column(30)];
+        assert_eq!(w.len(), 30);
+        let w: &mut [_] = &mut row[..=Column(39)];
+        assert_eq!(w.len(), 40);
+        let w: &mut [_] = &mut row[Column(45)..];
+        assert_eq!(w.len(), 0);
+        assert_eq!(row.len(), 45);
+        assert_eq!(row[Column(1)].c, 'b');
+    }
+
+    /// D-7 follow-up: an absurd column index (a caller bug) is a clear panic, not an
+    /// allocation failure or an overflow.
+    #[test]
+    #[should_panic(expected = "largest supported row")]
+    fn compacted_row_index_mut_absurd_column_panics_clearly() {
+        use alacritty_terminal::index::Column;
+        let mut row = compacted_row();
+        row[Column(usize::MAX / 2)].c = 'x';
     }
 }

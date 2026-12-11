@@ -327,6 +327,9 @@ pub struct RoundSummary {
     pub completed_count: usize,
     pub partial_count: usize,
     pub comparable_count: usize,
+    /// Panes left out of the comparison: no shell integration, redacted, private cleared,
+    /// left the broadcast, or disconnected (not those still running or unfinished).
+    pub not_compared_count: usize,
     pub in_progress_count: usize,
     /// Entries that ended as [`PaneOutcome::Unfinished`] (round closed before they reported).
     pub unfinished_count: usize,
@@ -1519,6 +1522,7 @@ pub fn analyze_round(round: &FleetRound, opts: &NormOptions) -> RoundAnalysis {
     let mut no_integration_count = 0usize;
     let mut redacted_count = 0usize;
     let mut private_cleared_count = 0usize;
+    let mut left_or_gone_count = 0usize;
 
     for (idx, entry) in round.panes.iter().enumerate() {
         match &entry.outcome {
@@ -1564,7 +1568,9 @@ pub fn analyze_round(round: &FleetRound, opts: &NormOptions) -> RoundAnalysis {
             PaneOutcome::Unfinished { .. } => {
                 unfinished_count += 1;
             }
-            PaneOutcome::LeftBroadcast | PaneOutcome::Disconnected => {}
+            PaneOutcome::LeftBroadcast | PaneOutcome::Disconnected => {
+                left_or_gone_count += 1;
+            }
         }
     }
 
@@ -1671,6 +1677,14 @@ pub fn analyze_round(round: &FleetRound, opts: &NormOptions) -> RoundAnalysis {
     }
 
     let comparable_count = completed_count + partial_count;
+    let not_compared_count =
+        no_integration_count + redacted_count + private_cleared_count + left_or_gone_count;
+    // A pane that only gave an exit code matches on that and nothing else: say so.
+    let match_word = if partial_count == comparable_count {
+        "exit codes match"
+    } else {
+        "match"
+    };
     let outlier_count = outliers.len();
     let no_integration_only =
         comparable_count == 0 && in_progress_count == 0 && no_integration_count > 0;
@@ -1691,7 +1705,7 @@ pub fn analyze_round(round: &FleetRound, opts: &NormOptions) -> RoundAnalysis {
             "Fleet Diff · no output".to_string()
         }
     } else if outlier_count == 0 {
-        format!("Fleet Diff · {comparable_count}/{comparable_count} match")
+        format!("Fleet Diff · {comparable_count}/{comparable_count} {match_word}")
     } else if is_split {
         if clusters.len() >= 2 {
             let mut sizes: Vec<usize> = clusters.iter().map(|c| c.panes.len()).collect();
@@ -1707,9 +1721,17 @@ pub fn analyze_round(round: &FleetRound, opts: &NormOptions) -> RoundAnalysis {
         } else {
             "outliers"
         };
-        format!("Fleet Diff · {baseline_count}/{comparable_count} match · {outlier_count} {word}")
+        format!(
+            "Fleet Diff · {baseline_count}/{comparable_count} {match_word} · {outlier_count} {word}"
+        )
     };
 
+    if in_progress_count == 0 && partial_count > 0 && partial_count < comparable_count {
+        badge_text.push_str(&format!(" · {partial_count} by exit code only"));
+    }
+    if comparable_count > 0 && not_compared_count > 0 {
+        badge_text.push_str(&format!(" · {not_compared_count} not compared"));
+    }
     if unfinished_count > 0 && !badge_text.contains("not finished") {
         badge_text.push_str(&format!(" · {unfinished_count} not finished"));
     }
@@ -1727,6 +1749,7 @@ pub fn analyze_round(round: &FleetRound, opts: &NormOptions) -> RoundAnalysis {
             completed_count,
             partial_count,
             comparable_count,
+            not_compared_count,
             in_progress_count,
             unfinished_count,
             baseline_count,
@@ -2802,6 +2825,91 @@ mod tests {
     }
 
     #[test]
+    fn badge_names_panes_not_compared_and_exit_code_only_matches() {
+        let p = [PaneId::alloc(), PaneId::alloc(), PaneId::alloc()];
+        let mut store = FleetDiffStore::new();
+        store.open_round(
+            p[0],
+            Scope::Tab,
+            "true",
+            1,
+            vec![
+                mk_pane(p[0], "a", None, 1, 1),
+                mk_pane(p[1], "b", None, 1, 2),
+                mk_pane(p[2], "c", None, 1, 3),
+            ],
+        );
+        assert!(store.apply_mark(p[0], 1, finished(1)));
+        assert!(store.apply_mark(p[1], 2, finished(1)));
+        assert!(store.mark_panes_left(&[p[2]]));
+        let a = store.latest_analysis().expect("analysis");
+        assert_eq!(a.summary.not_compared_count, 1);
+        assert_eq!(
+            a.summary.badge_text,
+            "Fleet Diff \u{b7} 2/2 match \u{b7} 1 not compared"
+        );
+
+        // Exit codes only: no pane gave output to compare.
+        let q = [PaneId::alloc(), PaneId::alloc()];
+        let mut store = FleetDiffStore::new();
+        store.open_round(
+            q[0],
+            Scope::Tab,
+            "true",
+            1,
+            vec![
+                mk_pane(q[0], "a", None, 1, 1),
+                mk_pane(q[1], "b", None, 1, 2),
+            ],
+        );
+        for (i, &pid) in q.iter().enumerate() {
+            assert!(store.apply_mark(
+                pid,
+                i as u64 + 1,
+                FleetMarkEvent::OrphanCommandEnd {
+                    orphan_seq: 1,
+                    exit_code: Some(0),
+                    hidden: false,
+                }
+            ));
+        }
+        let a = store.latest_analysis().expect("analysis");
+        assert_eq!(
+            a.summary.badge_text,
+            "Fleet Diff \u{b7} 2/2 exit codes match"
+        );
+
+        // Mixed: one pane compared output, one only exit code.
+        let r = [PaneId::alloc(), PaneId::alloc()];
+        let mut store = FleetDiffStore::new();
+        store.open_round(
+            r[0],
+            Scope::Tab,
+            "true",
+            1,
+            vec![
+                mk_pane(r[0], "a", None, 1, 1),
+                mk_pane(r[1], "b", None, 1, 2),
+            ],
+        );
+        assert!(store.apply_mark(r[0], 1, finished(1)));
+        assert!(store.apply_mark(
+            r[1],
+            2,
+            FleetMarkEvent::OrphanCommandEnd {
+                orphan_seq: 1,
+                exit_code: Some(0),
+                hidden: false,
+            }
+        ));
+        let a = store.latest_analysis().expect("analysis");
+        assert_eq!(
+            a.summary.badge_text,
+            "Fleet Diff \u{b7} 2/2 match \u{b7} 1 by exit code only"
+        );
+    }
+
+    #[test]
     fn multiline_mode_left_broadcast_and_disconnected_handling() {
         let p = [PaneId::alloc(), PaneId::alloc(), PaneId::alloc()];
         let mut store = FleetDiffStore::new();
@@ -2859,7 +2967,10 @@ mod tests {
         assert_eq!(r.pane(p[2]).unwrap().outcome, PaneOutcome::Disconnected);
         let a = store.latest_analysis().expect("analysis");
         assert_eq!(a.summary.comparable_count, 1);
-        assert_eq!(a.summary.badge_text, "Fleet Diff · 1/1 match");
+        assert_eq!(
+            a.summary.badge_text,
+            "Fleet Diff · 1/1 match · 2 not compared"
+        );
     }
 
     #[test]

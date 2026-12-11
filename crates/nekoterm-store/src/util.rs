@@ -38,23 +38,75 @@ pub(crate) fn is_false(b: &bool) -> bool {
     !*b
 }
 
+/// Is `head` (the text before the first `/`, `?` or `#`) a host with an optional numeric port,
+/// the way an address starts (`host:22`, `[::1]:22`, `host`)? A password with a colon
+/// (`bob:pa`) is not.
+fn looks_like_host_port(head: &str) -> bool {
+    if head.is_empty() {
+        return false;
+    }
+    if let Some(rest) = head.strip_prefix('[') {
+        return match rest.split_once(']') {
+            Some((_, "")) => true,
+            Some((_, after)) => after
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())),
+            None => false,
+        };
+    }
+    match head.rsplit_once(':') {
+        None => true,
+        Some((host, port)) => {
+            !host.is_empty()
+                && !host.contains(':')
+                && !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+        }
+    }
+}
+
+/// Byte offset of the `@` that ends the userinfo of `token`, and the offset where the userinfo
+/// starts; `None` when the token has none.
+///
+/// * `ssh://` and `sftp://` (and a bare `user:pw@host`): the quick-connect parser takes everything
+///   before the last `@` as the user part, so that is the userinfo, even when a password holds an
+///   unencoded `/`. The exception is text that starts like an address (`host:22/p@x`,
+///   `[::1]:22/p@x`): the `@` is then in a path, and nothing is stripped. A password that looks
+///   like a port (`bob:12345/x@host`) is read the same way: the parser would not accept either.
+/// * Any other scheme: RFC 3986. The authority ends at the first `/`, `?` or `#`; the userinfo
+///   is what precedes the last `@` inside it.
+/// * A bare token (no `://`) keeps the old rule: `host:22/path@x` is not userinfo.
+fn userinfo_span(token: &str) -> Option<(usize, usize)> {
+    let delim = |c: char| matches!(c, '/' | '?' | '#');
+    let Some(i) = token.find("://") else {
+        let at = token.rfind('@')?;
+        return (!token[..at].contains('/')).then_some((0, at));
+    };
+    let start = i + 3;
+    let scheme = token[..i].to_ascii_lowercase();
+    let rest = &token[start..];
+    if matches!(scheme.as_str(), "ssh" | "sftp") {
+        let at = rest.rfind('@')?;
+        let userinfo = &rest[..at];
+        let head = userinfo.split(delim).next().unwrap_or("");
+        if userinfo.contains(delim) && looks_like_host_port(head) {
+            return None;
+        }
+        return Some((start, start + at));
+    }
+    let auth_end = rest.find(delim).unwrap_or(rest.len());
+    let at = rest[..auth_end].rfind('@')?;
+    Some((start, start + at))
+}
+
 fn map_userinfo(text: &str, f: impl Fn(&str) -> Option<String>) -> String {
     text.split_whitespace()
         .map(|token| {
-            let Some(at) = token.rfind('@') else {
+            let Some((start, at)) = userinfo_span(token) else {
                 return token.to_string();
             };
-            let (left, right) = token.split_at(at);
-            let (prefix, userinfo) = match left.find("://") {
-                Some(i) => (&left[..i + 3], &left[i + 3..]),
-                None => ("", left),
-            };
-            // `host:22/path@x` is not userinfo.
-            if userinfo.contains('/') {
-                return token.to_string();
-            }
-            match f(userinfo) {
-                Some(new) => format!("{prefix}{new}{right}"),
+            match f(&token[start..at]) {
+                Some(new) => format!("{}{new}{}", &token[..start], &token[at..]),
                 None => token.to_string(),
             }
         })
@@ -123,6 +175,40 @@ mod tests {
             strip_password_from_userinfo("ssh a:b@c d:e@f"),
             "ssh a@c d@f"
         );
+    }
+
+    #[test]
+    fn a_url_password_with_a_slash_or_an_at_sign_is_still_removed() {
+        for (input, want) in [
+            ("ssh://bob:pa/ss@host", "ssh://bob@host"),
+            ("ssh://bob:pa/ss@host:22", "ssh://bob@host:22"),
+            ("ssh://bob:p@ss@host:22", "ssh://bob@host:22"),
+            ("ssh://bob:p/a@s/s@host", "ssh://bob@host"),
+            ("ssh://bob@host:22", "ssh://bob@host:22"),
+            ("ssh://host:22", "ssh://host:22"),
+            ("ssh://host/path", "ssh://host/path"),
+        ] {
+            assert_eq!(strip_password_from_userinfo(input), want, "input {input}");
+        }
+    }
+
+    #[test]
+    fn urls_without_credentials_are_not_mangled_and_other_schemes_use_the_authority() {
+        for (input, want) in [
+            (
+                "https://example.com:8443/search?mail=a@b",
+                "https://example.com:8443/search?mail=a@b",
+            ),
+            ("rdp://host:3389/x@y", "rdp://host:3389/x@y"),
+            ("ssh://[::1]:22/p@x", "ssh://[::1]:22/p@x"),
+            ("ssh://host:22/p@x", "ssh://host:22/p@x"),
+            ("https://u:pw@example.com/x@y", "https://u@example.com/x@y"),
+            ("ssh://bob:pw@[::1]:22", "ssh://bob@[::1]:22"),
+            ("sftp://bob:pa/ss@host", "sftp://bob@host"),
+            ("rdp://bob:pw@host:3389/x@y", "rdp://bob@host:3389/x@y"),
+        ] {
+            assert_eq!(strip_password_from_userinfo(input), want, "input {input}");
+        }
     }
 
     #[test]

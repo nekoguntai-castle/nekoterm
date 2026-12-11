@@ -416,6 +416,35 @@ impl Root {
         Some(self.pane_state_env_label(pane, ps, cx))
     }
 
+    /// Does Prod Shield's command firewall have only the screen to go on in this pane? True on a
+    /// Production pane whose shell has sent no prompt marks (`prod_shield::firewall_limited`).
+    pub(super) fn shield_limited(&self, pane: PaneId, cx: &gpui::App) -> bool {
+        let Some(ps) = self.ws.pane(pane) else {
+            return false;
+        };
+        let Some(tv) = ps.view.terminal(cx) else {
+            return false;
+        };
+        crate::prod_shield::firewall_limited(
+            self.pane_env_label(pane, cx).is_production,
+            crate::prod_shield::firewall_enabled(&self.settings),
+            tv.read(cx).input_marked(),
+        )
+    }
+
+    /// [`Self::pane_marking`] as shown: a Production badge of a limited pane says "limited".
+    pub(super) fn pane_marking_shown(
+        &self,
+        pane: PaneId,
+        cx: &gpui::App,
+    ) -> (crate::tab_mark::Mark, Option<nekoterm_store::Color>) {
+        let (mut mark, wash) = self.pane_marking(pane, cx);
+        if self.shield_limited(pane, cx) {
+            mark.badge = crate::prod_shield::limited_badge(mark.badge.take());
+        }
+        (mark, wash)
+    }
+
     /// What a pane's mark is (`tab_mark`) and the colour that washes its tab: where the session came
     /// from, the environment label that applies (the bookmark's own, then its folders', then the
     /// profile's), the user's own colour for the bookmark and whether the tab is private. The
