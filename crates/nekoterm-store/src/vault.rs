@@ -33,6 +33,30 @@ use crate::util::now_ms;
 const VERIFIER_PLAINTEXT: &[u8] = b"nekoterm-vault-verifier-v1";
 const VERIFIER_AAD: &[u8] = b"nekoterm-vault-verifier";
 
+/// Test-only hook on the thread that runs `unlock`: runs once, after the key was derived and
+/// before it is stored, so a test can land a `lock` in that window without timing.
+#[cfg(test)]
+pub(crate) mod test_hook {
+    use std::cell::RefCell;
+
+    type Hook = Box<dyn FnOnce()>;
+
+    thread_local! {
+        static AFTER_DERIVE: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn set_after_derive(f: impl FnOnce() + 'static) {
+        AFTER_DERIVE.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+    }
+
+    pub(super) fn after_derive() {
+        let f = AFTER_DERIVE.with(|h| h.borrow_mut().take());
+        if let Some(f) = f {
+            f();
+        }
+    }
+}
+
 /// The unlocked key plus the identity of the vault it belongs to.
 #[derive(Clone)]
 pub(crate) struct CachedKey {
@@ -294,7 +318,12 @@ impl Vault {
             .store
             .with_conn(read_meta_on)?
             .ok_or(Error::VaultNotInitialised)?;
+        // Count lock requests from before the derivation: a `lock` that lands while the key is
+        // being derived finds no key to drop and moves nothing, and must not be undone below.
+        let requests = self.store.inner.lock_state.lock_requests();
         let key = Self::verified_key(&meta, master_password)?;
+        #[cfg(test)]
+        test_hook::after_derive();
         let expected_ident = meta.ident();
         self.store.with_conn(|c| {
             let Some(current) = read_meta_on(c)? else {
@@ -305,7 +334,15 @@ impl Vault {
                 self.clear_if(&expected_ident);
                 return Err(Error::VaultChanged);
             }
-            self.set_cached(key, expected_ident);
+            // Checked under the slot mutex, which `lock` also holds when it counts its request.
+            let mut slot = self.slot();
+            if self.store.inner.lock_state.lock_requests() != requests {
+                return Err(Error::VaultLocked);
+            }
+            *slot = Some(CachedKey {
+                key,
+                ident: expected_ident,
+            });
             Ok(())
         })
     }
@@ -314,11 +351,21 @@ impl Vault {
     ///
     /// Advances the lock generation and wipes every lease on decrypted secrets (`lease.rs`)
     /// when a key was held; locking an already locked vault changes nothing.
+    ///
+    /// A lock requested while [`Vault::unlock`] is deriving its key finds no key to drop, but it is
+    /// counted: that unlock then fails with [`Error::VaultLocked`] and the vault stays locked.
+    ///
+    /// When this call dropped the key, it returns only after it has called every observer
+    /// registered before it (`LockState::deliver_all`), whatever other threads are delivering.
     pub fn lock(&self) {
-        let had = self.slot().take().is_some();
+        let had = {
+            let mut slot = self.slot();
+            self.store.inner.lock_state.count_lock_request();
+            slot.take().is_some()
+        };
         if had {
             self.store.inner.lock_state.bump();
-            self.store.inner.lock_state.deliver();
+            self.store.inner.lock_state.deliver_all();
         }
     }
 

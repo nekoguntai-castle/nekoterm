@@ -530,36 +530,41 @@ fn leases_match_the_spec_model_on_random_sequences() {
     );
 }
 
-/// Follow-up, not a spec property: a `Vault::lock` that lands while `unlock` derives its key does
-/// nothing (no key is held yet, `lock` sees `had == false` and does not bump the generation), and
-/// then `unlock` caches the key: the lock is lost. The KDF cost is stored in the vault row, so a
-/// vault created with a costly setting makes the derivation long enough to land the lock in it.
-/// Ignored because it fails today.
+/// A `Vault::lock` that lands while `unlock` derives its key finds no key to drop. It used to do
+/// nothing, and then `unlock` cached the key: the lock was lost. Now the lock is counted and the
+/// unlock fails with `VaultLocked`, leaving the vault locked. The test-only hook in `unlock`
+/// (after the derivation, before the key is stored) lands the lock exactly in that window.
 #[test]
-#[ignore = "lock during unlock is lost (follow-up)"]
 fn a_lock_during_unlock_is_not_lost() {
     let dir = tempfile::tempdir().expect("tempdir");
     let a = Store::open_in_dir(dir.path()).expect("store");
-    let slow = crate::crypto::KdfParams {
-        m_kib: 64 * 1024,
-        t: 3,
-        p: 1,
-    };
-    a.vault().with_params(slow).init("pw").expect("init");
+    a.vault().with_params(weak()).init("pw").expect("init");
     a.vault().lock();
-    // How long one derivation takes here.
-    let t0 = Instant::now();
-    a.vault().verify_password("pw").expect("verify");
-    let derive = t0.elapsed();
+    let (derived_tx, derived_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
     let a2 = a.clone();
-    let unlocker = std::thread::spawn(move || a2.vault().unlock("pw"));
-    // Land in the middle of the derivation.
-    std::thread::sleep(derive / 2);
-    a.vault().lock(); // the user's lock: no key held yet, so nothing happens
-    unlocker.join().expect("unlock thread").expect("unlock");
-    // The lock was requested after unlock began, so the vault should end up locked.
+    let unlocker = std::thread::spawn(move || {
+        crate::vault::test_hook::set_after_derive(move || {
+            let _ = derived_tx.send(());
+            let _ = go_rx.recv();
+        });
+        a2.vault().unlock("pw")
+    });
+    derived_rx
+        .recv()
+        .expect("unlock reached the end of its derivation");
+    a.vault().lock(); // the user's lock: no key held yet
+    go_tx.send(()).expect("let unlock go on");
+    let r = unlocker.join().expect("unlock thread");
+    assert!(
+        matches!(r, Err(crate::Error::VaultLocked)),
+        "unlock must report that it was locked meanwhile, got {r:?}"
+    );
     assert!(
         !a.vault().is_unlocked(),
-        "the vault is unlocked although lock() was called while unlock was running (derivation took {derive:?})"
+        "the vault is unlocked although lock() was called while unlock was running"
     );
+    // The refusal is only for that unlock: the next one succeeds.
+    a.vault().unlock("pw").expect("unlock again");
+    assert!(a.vault().is_unlocked());
 }
