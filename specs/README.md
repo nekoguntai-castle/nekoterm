@@ -97,8 +97,8 @@ Must never happen (invariants):
 | `WatchFiresAtMostOnce` | A watch callback runs at most once. |
 | `ChangedAtNeverAhead` | `changed_at` is never ahead of the generation, so `lost_to_another_handle` is never true of a current token. |
 | `NoLostDelivery` | When no task is in the middle of anything, no registered lease still holds a value of an old generation and no registered watch is still armed on an old generation: every lock reached every observer. |
-| `LockReturnsAfterObservers` | When `Vault::lock` returns, every lease registered before its bump holds no value and every such watch has fired (it does not depend on another thread's `deliver`). |
-| `LockDuringUnlockNotLost` | An unlock never stores its key if a lock was requested after it began (a lock during the key derivation is not lost). |
+| `LockReturnsAfterObservers` | When a `Vault::lock` that took the key returns, every lease registered before its bump holds no value and every such watch has fired (it does not depend on another thread's `deliver`). A concurrent second `lock` finds no key, bumps nothing and returns at once; that call is outside the guarantee. |
+| `LockDuringUnlockNotLost` | An unlock never stores its key if a `Vault::lock` was called (key held or not) after its first statement. The check is on a ghost (`lkd`, set by every lock step) that is independent of the mechanism (the counter `lockReq`, the snapshot `usnap`, compared in `ConnUnlock`), so a wrong snapshot point or compare shows up. |
 | `ConnIsExclusive` | Model sanity: one task at a time holds the connection mutex. |
 
 What these checks can and cannot catch. Five invariants are definitional: they cannot fail unless
@@ -128,6 +128,9 @@ author's scratch folder, not in the repository) and TLC run on each:
 | `deliver` never runs the observers | `LockWipesLeases` (liveness config) |
 | `unlock` stores its key although a lock was requested meanwhile | `LockDuringUnlockNotLost` |
 | `lock` counts no request when it finds no key | `LockDuringUnlockNotLost` |
+| `unlock` takes its snapshot after the first `with_conn` (which can wait) | `LockDuringUnlockNotLost` |
+| `unlock` takes its snapshot after the key derivation | `LockDuringUnlockNotLost` |
+| `unlock` compares the count and stores the key as two steps (outside the slot mutex) | `LockDuringUnlockNotLost` |
 | `Vault::lock` goes through the shared `pending` swap again | `LockReturnsAfterObservers` |
 | `Leased::locked` / `LockWatch::locked` act on a current token | `CellWipedOnlyAfterItsLock` / `WatchFiresOnlyAfterItsLock` |
 
@@ -155,11 +158,12 @@ only on its own thread's guard). Between `Vault::lock` taking the key and its `f
 `with` on a lease of the old generation still answers (the key is already gone, the generation has
 not moved yet): the guarantee is about the generation, not the key.
 
-Fixed since the pilot (`fix/vault-lock-during-unlock`): a `Vault::lock` that returned before any observer ran (it now calls `deliver_all`, which does not depend on the `pending` flag another thread may have swapped; the spec shows it as `LockReturnsAfterObservers`), and a `lock` that landed while `unlock` derived its key being lost (`lock` counts every request under the key slot's mutex, `unlock` compares the count before it stores the key and otherwise fails with `Error::VaultLocked`; the spec shows it as `LockDuringUnlockNotLost`; the key derivation itself is not a step, `ulk` stands for "a lock was requested since the unlock began").
+Fixed since the pilot (`fix/vault-lock-during-unlock`): a `Vault::lock` that returned before any observer ran (it now calls `deliver_all`, which does not depend on the `pending` flag another thread may have swapped; the spec shows it as `LockReturnsAfterObservers`), and a `lock` that landed while `unlock` derived its key being lost (`lock` counts every request under the key slot's mutex, `unlock` compares the count before it stores the key and otherwise fails with `Error::VaultLocked`; the spec shows it as `LockDuringUnlockNotLost`; the snapshot is read as the first statement of `unlock`, before the first `with_conn`, which can wait; the key derivation itself is not a step: a lock may land anywhere after the snapshot. `init` and `change_master_password` use the same rule: a lock requested meanwhile leaves the vault locked, and a password change on a vault that was locked at its start also leaves it locked; `Vault::change_master_password_unlocked` tells the caller which).
 
 Not modelled / known gaps:
 
 * A once-only callback (a watch) that another thread has already taken may still be running on that thread when `Vault::lock` returns: `lock` guarantees every observer was *called*, not that every callback finished.
+* The guarantee in `LockReturnsAfterObservers` is for the `lock` call that took the key. A second `lock` that runs at the same time finds no key, bumps nothing and returns at once, possibly before the first has finished delivering.
 * `Vault::lock` that finds no key (another thread already dropped it) does not call the observers itself: that thread delivers after its transaction. `Vault::init` and `change_master_password` are not covered by the unlock counter (`change_master_password` has its own `was_unlocked` guard).
 
 The model-based test `crates/nekoterm-store/src/lease_model_tests.rs` is the link to the code. It
@@ -188,7 +192,7 @@ watch registered while the lock lands; with two threads locking at once, every o
 before has run once both returned (the guaranteed part of `NoLostDelivery`); a watch never fires
 twice (two `deliver`s and the immediate fire of `watch_lock` race for it); `lost_to_another_handle`
 is never true of a current token. The former gap (a) is the test
-`lease_loom_lock_returns_only_after_the_observers_ran` (a `lock` returns only after an observer ran, with another thread locking at once), and `lease_loom_current_token_is_not_told_stale_one_is` checks that a current token is left alone and a stale one told. Both failed before the fix (reverting `deliver_all` to `deliver`, and the token checks, makes loom report them).
+`lease_loom_lock_returns_only_after_the_observers_ran` (another thread drops the key through a transaction and delivers through the flag; the `lock` that took the key later returns only after the observer ran), and `lease_loom_current_token_is_not_told_stale_one_is` checks that a current token is left alone and a stale one told. Both failed before the fix (reverting `deliver_all` to `deliver`, and the token checks, makes loom report them).
 
 Run (own target directory recommended):
 

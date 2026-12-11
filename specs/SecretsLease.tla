@@ -27,6 +27,7 @@ CONSTANTS Tasks,     \* threads that decrypt, lease, watch, lock and unlock
           Leases,    \* TRUE: tasks lease values (FALSE in a liveness config that looks only at watches)
           Watches,   \* TRUE: tasks register lock watches (FALSE in a liveness config that looks only at leases)
           Unlocks,   \* TRUE: tasks also run `Vault::unlock` (its key derivation is a window a lock can land in)
+          MaxReq,    \* how many times `Vault::lock` may be called in one behaviour (bounds lockReq)
           Churn      \* TRUE: tasks also release, drop and cross-read leases;
                      \* FALSE (liveness config): those steps are off, to keep the graph small
 
@@ -54,15 +55,16 @@ VARIABLES
     badWith,    \* ghost: `Leased::with` returned a value after the generation moved past the token
     badRevive,  \* ghost: a cell that answered "no value" later answered with a value
     uact,       \* task -> it is inside `Vault::unlock` (from before the derivation until the connection is released)
-    ulk,        \* task -> its unlock's count of lock requests moved (the mechanism: `lock_requests` compared in unlock)
-    lkd,        \* ghost: a `Vault::lock` was called, key held or not, since the task's unlock began (the fact)
+    lockReq,    \* LockState.lock_requests: how many times `Vault::lock` was called, key held or not
+    usnap,      \* task -> the value of lockReq its unlock read as its first statement
+    lkd,        \* ghost: a `Vault::lock` was called, key held or not, since the task's unlock read its snapshot
     viaLock,    \* task -> its delivery is the one `Vault::lock` runs after its own bump (`deliver_all`)
     badLockRet, \* ghost: a `Vault::lock` returned while an observer from before its bump still held a value / was armed
     badUnlock   \* ghost: an unlock stored its key although a lock was requested while it ran
 
 LS == <<gen, hi, changedAt, pending, keyHeld, stale, conn, taken>>
 OB == <<reg, cst, ctok, wst, wtok, wfires>>
-UL == <<uact, ulk, viaLock, lkd>>
+UL == <<uact, usnap, viaLock, lkd, lockReq>>
 TV == <<pc, tok, bg, snap, UL>>
 GH2 == <<badLockRet, badUnlock>>
 GH == <<noneSeen, badWith, badRevive, GH2>>
@@ -78,7 +80,7 @@ Init ==
     /\ pc = [t \in Tasks |-> "idle"] /\ tok = [t \in Tasks |-> 0] /\ bg = [t \in Tasks |-> 0]
     /\ snap = [t \in Tasks |-> {}]
     /\ noneSeen = [t \in Tasks |-> FALSE] /\ badWith = FALSE /\ badRevive = FALSE
-    /\ uact = [t \in Tasks |-> FALSE] /\ ulk = [t \in Tasks |-> FALSE] /\ lkd = [t \in Tasks |-> FALSE] /\ viaLock = [t \in Tasks |-> FALSE]
+    /\ uact = [t \in Tasks |-> FALSE] /\ lockReq = 0 /\ usnap = [t \in Tasks |-> 0] /\ lkd = [t \in Tasks |-> FALSE] /\ viaLock = [t \in Tasks |-> FALSE]
     /\ badLockRet = FALSE /\ badUnlock = FALSE
 
 ---------------------------------------------------------------------------
@@ -215,24 +217,30 @@ Nb3(t) == \* `pending.store(true)`; back in the closure
     /\ pending' = TRUE /\ pc' = [pc EXCEPT ![t] = "conn"] /\ bg' = [bg EXCEPT ![t] = 0]
     /\ UNCHANGED <<gen, hi, changedAt, keyHeld, stale, conn, taken, OB, tok, snap, GH, UL>>
 
-\* Vault::unlock. The count of lock requests is taken before the key is derived (UBegin; the
-\* derivation itself is not a step: a lock can land anywhere between UBegin and ConnUnlock, which
-\* the single flag `ulk` stands for). Then `with_conn(|c| ...)`: under the slot mutex, if a lock was
-\* requested meanwhile the unlock fails with VaultLocked and stores nothing; else set_cached.
-\* Does not touch the generation.
+\* Vault::unlock. Its first statement reads the count of lock requests (UBegin), before anything that
+\* can wait; then `with_conn(read_meta_on)` (UConn1: waits for the connection mutex, reads, releases),
+\* then the key derivation (not a step: a lock can land anywhere in it), then `with_conn` with the
+\* compare and the store under the slot mutex, which `lock` also holds when it counts: if the count
+\* moved, the unlock fails with VaultLocked and stores nothing. Does not touch the generation.
 UBegin(t) ==
     /\ Unlocks /\ pc[t] = "idle" /\ ~uact[t]
-    /\ pc' = [pc EXCEPT ![t] = "uder"]
-    /\ uact' = [uact EXCEPT ![t] = TRUE] /\ ulk' = [ulk EXCEPT ![t] = FALSE] /\ lkd' = [lkd EXCEPT ![t] = FALSE]
-    /\ UNCHANGED <<LS, OB, tok, bg, snap, viaLock, GH>>
+    /\ pc' = [pc EXCEPT ![t] = "uconn1"]
+    /\ uact' = [uact EXCEPT ![t] = TRUE] /\ usnap' = [usnap EXCEPT ![t] = lockReq]
+    /\ lkd' = [lkd EXCEPT ![t] = FALSE]
+    /\ UNCHANGED <<LS, OB, tok, bg, snap, viaLock, lockReq, GH>>
 
-UEnter(t) == \* the closure of with_conn starts: the connection mutex is taken
+UConn1(t) == \* with_conn(read_meta_on)
+    /\ pc[t] = "uconn1" /\ conn = None
+    /\ pc' = [pc EXCEPT ![t] = "uder"]
+    /\ UNCHANGED <<LS, OB, tok, bg, snap, UL, GH>>
+
+UEnter(t) == \* the closure of the second with_conn starts: the connection mutex is taken
     /\ pc[t] = "uder" /\ conn = None
     /\ conn' = t /\ pc' = [pc EXCEPT ![t] = "conn"]
     /\ UNCHANGED <<gen, hi, changedAt, pending, keyHeld, stale, taken, OB, tok, bg, snap, GH, UL>>
 
-ConnUnlock(t) ==
-    /\ pc[t] = "conn" /\ uact[t] /\ ~ulk[t]
+ConnUnlock(t) == \* under the slot mutex: compare the count, then set_cached
+    /\ pc[t] = "conn" /\ uact[t] /\ lockReq = usnap[t]
     /\ keyHeld' = TRUE /\ stale' = FALSE
     /\ badUnlock' = (badUnlock \/ lkd[t])
     /\ UNCHANGED <<gen, hi, changedAt, pending, conn, taken, OB, TV, noneSeen, badWith, badRevive, badLockRet>>
@@ -240,8 +248,8 @@ ConnUnlock(t) ==
 ConnRelease(t) == \* the ConnGuard drops
     /\ pc[t] = "conn"
     /\ conn' = None /\ pc' = [pc EXCEPT ![t] = "d1"]
-    /\ uact' = [uact EXCEPT ![t] = FALSE] /\ ulk' = [ulk EXCEPT ![t] = FALSE] /\ lkd' = [lkd EXCEPT ![t] = FALSE]
-    /\ UNCHANGED <<gen, hi, changedAt, pending, keyHeld, stale, taken, OB, tok, bg, snap, GH, viaLock>>
+    /\ uact' = [uact EXCEPT ![t] = FALSE] /\ lkd' = [lkd EXCEPT ![t] = FALSE]
+    /\ UNCHANGED <<gen, hi, changedAt, pending, keyHeld, stale, taken, OB, tok, bg, snap, GH, viaLock, usnap, lockReq>>
 
 ---------------------------------------------------------------------------
 \* Vault::lock: under the slot mutex, count the lock request (every unlock that is running will
@@ -249,20 +257,19 @@ ConnRelease(t) == \* the ConnGuard drops
 \* `deliver_all`, which skips the `pending` swap and goes straight to the snapshot, so it does not
 \* depend on what other threads' `deliver` did. Takes no connection mutex.
 
-Requested == [u \in Tasks |-> IF uact[u] THEN TRUE ELSE ulk[u]]
 Seen == [u \in Tasks |-> IF uact[u] THEN TRUE ELSE lkd[u]]
 
 VLock(t) == \* a key was held
-    /\ pc[t] = "idle" /\ keyHeld /\ taken < MaxGen
+    /\ pc[t] = "idle" /\ keyHeld /\ taken < MaxGen /\ lockReq < MaxReq
     /\ keyHeld' = FALSE /\ stale' = FALSE /\ taken' = taken + 1
-    /\ ulk' = Requested /\ lkd' = Seen /\ viaLock' = [viaLock EXCEPT ![t] = TRUE]
+    /\ lockReq' = lockReq + 1 /\ lkd' = Seen /\ viaLock' = [viaLock EXCEPT ![t] = TRUE]
     /\ pc' = [pc EXCEPT ![t] = "vl1"]
-    /\ UNCHANGED <<gen, hi, changedAt, pending, conn, OB, tok, bg, snap, GH, uact>>
+    /\ UNCHANGED <<gen, hi, changedAt, pending, conn, OB, tok, bg, snap, GH, uact, usnap>>
 
 VLockNoKey(t) == \* no key held (maybe one is being derived): only the request is counted
-    /\ pc[t] = "idle" /\ ~keyHeld
-    /\ ulk' = Requested /\ lkd' = Seen
-    /\ UNCHANGED <<LS, OB, pc, tok, bg, snap, GH, uact, viaLock>>
+    /\ pc[t] = "idle" /\ ~keyHeld /\ lockReq < MaxReq
+    /\ lockReq' = lockReq + 1 /\ lkd' = Seen
+    /\ UNCHANGED <<LS, OB, pc, tok, bg, snap, GH, uact, usnap, viaLock>>
 
 Vl1(t) == \* bump: `generation.fetch_add(1)`
     /\ pc[t] = "vl1"
@@ -300,7 +307,7 @@ D1(t) == \* `if !self.pending.swap(false) { return; }` (`Vault::lock` does not c
             /\ badLockRet' = (badLockRet \/ (viaLock[t] /\ StaleBefore(bg[t])))
             /\ viaLock' = [viaLock EXCEPT ![t] = FALSE]
             /\ bg' = [bg EXCEPT ![t] = IF viaLock[t] THEN 0 ELSE @]
-    /\ UNCHANGED <<gen, hi, changedAt, keyHeld, stale, conn, taken, OB, tok, snap, noneSeen, badWith, badRevive, badUnlock, uact, ulk, lkd>>
+    /\ UNCHANGED <<gen, hi, changedAt, keyHeld, stale, conn, taken, OB, tok, snap, noneSeen, badWith, badRevive, badUnlock, uact, usnap, lkd, lockReq>>
 
 D2(t) == \* the observers mutex: drop dead Weaks, upgrade the rest into `live`
     /\ pc[t] = "d2"
@@ -320,12 +327,12 @@ RunEnd(t) ==
     /\ badLockRet' = (badLockRet \/ (viaLock[t] /\ StaleBefore(bg[t])))
     /\ viaLock' = [viaLock EXCEPT ![t] = FALSE]
     /\ bg' = [bg EXCEPT ![t] = IF viaLock[t] THEN 0 ELSE @]
-    /\ UNCHANGED <<LS, OB, tok, snap, noneSeen, badWith, badRevive, badUnlock, uact, ulk, lkd>>
+    /\ UNCHANGED <<LS, OB, tok, snap, noneSeen, badWith, badRevive, badUnlock, uact, usnap, lkd, lockReq>>
 
 ---------------------------------------------------------------------------
 Forced(t) == \* steps a thread takes on its own once it is in the middle of something
     \/ Decrypt(t) \/ Mk(t) \/ Chk(t) \/ WReg(t) \/ WChk(t)
-    \/ Nb1(t) \/ Nb2(t) \/ Nb3(t) \/ ConnRelease(t) \/ UEnter(t) \/ Vl1(t) \/ Vl2(t)
+    \/ Nb1(t) \/ Nb2(t) \/ Nb3(t) \/ ConnRelease(t) \/ UConn1(t) \/ UEnter(t) \/ Vl1(t) \/ Vl2(t)
     \/ D1(t) \/ D2(t) \/ Run(t) \/ RunEnd(t)
 
 TaskNext(t) ==

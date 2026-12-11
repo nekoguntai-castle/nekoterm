@@ -263,8 +263,15 @@ fn lease_loom_lock_returns_only_after_the_observers_ran() {
         let dropped = Arc::new(AtomicUsize::new(0));
         let l = lease(&st, t, Probe(dropped.clone()));
 
+        // Thread `a` is another thread that dropped the key (noticed inside a transaction) and
+        // delivers through the shared flag; thread `b` is `Vault::lock` that took the key later (an
+        // unlock came between), the call the guarantee is about. A second `lock` that finds no key
+        // does not bump and is not covered; the real `lock` cannot bump twice for one key.
         let s1 = st.clone();
-        let a = thread::spawn(move || lock(&s1));
+        let a = thread::spawn(move || {
+            s1.bump_changed();
+            s1.deliver();
+        });
         let s2 = st.clone();
         let d2 = dropped.clone();
         let b = thread::spawn(move || {
@@ -281,26 +288,35 @@ fn lease_loom_lock_returns_only_after_the_observers_ran() {
     });
 }
 
-/// A watch or lease registered after a bump but before the snapshot has a current token and is
-/// left alone by that bump's delivery (the former "spurious" wipe or fire); one with a stale token
-/// is still told.
+/// A watch registered after a bump but before the delivery snapshot has a current token and is left
+/// alone by that bump's delivery (the former "spurious" fire); one with a stale token is told once.
+/// Nothing bumps after the registration, so a current token stays current.
 #[test]
 fn lease_loom_current_token_is_not_told_stale_one_is() {
     model("current_token_not_told", || {
         let st = Arc::new(LockState::default());
         let stale = token(&st);
+        st.bump();
+        let cur = token(&st);
         let hits_stale = Arc::new(AtomicUsize::new(0));
         let hits_cur = Arc::new(AtomicUsize::new(0));
         let s1 = st.clone();
-        let locker = thread::spawn(move || lock(&s1));
-        let cur = token(&st); // maybe before the bump, maybe after
-        let w_stale = watch(&st, &stale, &hits_stale);
+        let deliverer = thread::spawn(move || s1.deliver_all());
         let w_cur = watch(&st, &cur, &hits_cur);
-        locker.join().unwrap();
-        st.deliver_all();
+        let w_stale = watch(&st, &stale, &hits_stale);
+        deliverer.join().unwrap();
+        assert_eq!(
+            hits_cur.load(Ordering::SeqCst),
+            0,
+            "a current token was told"
+        );
+        assert!(
+            hits_stale.load(Ordering::SeqCst) <= 1,
+            "a stale watch fired twice"
+        );
+        // A stale watch registered after the delivery fired at registration; one registered
+        // before is told by the delivery: either way it has fired by now.
         assert_eq!(hits_stale.load(Ordering::SeqCst), 1);
-        let expect_cur = usize::from(!cur.is_current());
-        assert_eq!(hits_cur.load(Ordering::SeqCst), expect_cur);
         drop((w_stale, w_cur));
     });
 }

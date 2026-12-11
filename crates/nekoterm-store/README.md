@@ -299,7 +299,7 @@ The store keeps one lock generation, advanced whenever the vault drops its key (
 no longer matches the database). `Store::lock_token()` snapshots it **before** anything is decrypted; `Store::lease(token, value)`
 holds the decrypted value in a `Leased<T>` that can only be read through `with()`, which compares the token with the current
 generation at the moment of use and drops the value (zeroising it) when it is stale. Locking also wipes every live lease at once and
-fires `Store::watch_lock` callbacks (the editor's connection test is cancelled that way). A new unlock never revives an old lease. A `lock()` that lands while `unlock` is deriving its key is not lost: that unlock fails with `Error::VaultLocked` and the vault stays locked (the unlock dialog asks again).
+fires `Store::watch_lock` callbacks (the editor's connection test is cancelled that way). A new unlock never revives an old lease. A `lock()` that lands while `unlock` is deriving its key is not lost: that unlock fails with `Error::VaultLocked` and the vault stays locked (the unlock dialog asks again). `init` and `change_master_password` follow the same rule: a lock requested while they run leaves the vault locked, and a password change on a vault that was locked when it started leaves it locked (`change_master_password_unlocked` says which).
 `LockToken::lost_to_another_handle()` tells a lock the user did not ask for (another handle or process re-keyed or reset the vault)
 from an ordinary one. **A lock can be noticed inside a database transaction** (the vault checks its key in the transaction that uses
 it), so the generation moves at once but the callbacks are only queued: `Store::with_conn` / `with_tx` run them after the connection

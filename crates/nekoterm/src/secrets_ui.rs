@@ -441,6 +441,15 @@ fn phase_after_submit_error(creating: bool, e: &StoreError) -> (UnlockPhase, Opt
             ),
             can_reset,
         ),
+        // The vault was created, then locked before it could stay unlocked.
+        StoreError::VaultLocked => (
+            UnlockPhase::Unlock,
+            Some(
+                "The vault was created, then locked. Enter the master password to unlock it."
+                    .to_string(),
+            ),
+            can_reset,
+        ),
         StoreError::VaultNotInitialised => (
             UnlockPhase::Create,
             Some(describe_store_error(e)),
@@ -1226,7 +1235,10 @@ impl SecretsManagerDialog {
                 window,
                 cx,
                 move || {
-                    let r = svc.store().vault().change_master_password(&old, &new);
+                    let r = svc
+                        .store()
+                        .vault()
+                        .change_master_password_unlocked(&old, &new);
                     crate::alloc_tuning::trim();
                     r
                 },
@@ -1237,15 +1249,16 @@ impl SecretsManagerDialog {
                     }
                     let same_op = this.op_checks.is_current(op_tok);
                     match r {
-                        Ok(()) if !token.is_current() => {
-                            // The data is under the new password but the vault was locked meanwhile.
-                            cx.emit(AppRequest::Toast(ToastLevel::Info, "Master password changed. The vault was locked in the meantime: unlock it with the new password.".into()));
+                        Ok(unlocked) if !unlocked || !token.is_current() => {
+                            // The data is under the new password but the vault is locked: it was
+                            // locked before the change was submitted, or meanwhile.
+                            cx.emit(AppRequest::Toast(ToastLevel::Info, "Master password changed. The vault is locked: unlock it with the new password.".into()));
                             if same_op {
                                 this.return_to_main(window, cx);
                             }
                             this.refresh(cx);
                         }
-                        Ok(()) => {
+                        Ok(_) => {
                             cx.emit(AppRequest::Toast(
                                 ToastLevel::Success,
                                 "Master password changed.".into(),

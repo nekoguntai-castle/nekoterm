@@ -15,8 +15,9 @@
 //!   generation has moved on.
 //!
 //! On top of the check at use, every live lease is **wiped the moment the vault locks**
-//! (the lock itself calls the observers: `Vault::lock` returns only after it has called every
-//! observer registered before it, whatever other threads deliver; a once-only watch callback that
+//! (the lock itself calls the observers: the `Vault::lock` call that took the key returns only after
+//! it has called every observer registered before it, whatever other threads deliver; a second `lock`
+//! at the same time finds no key and returns at once; a once-only watch callback that
 //! another thread already took may still be running on that thread), and anything that must stop, such as a running
 //! connection test, can register a [`LockWatch`]. The check is the guarantee (it also covers
 //! a value that was decrypted before the lock and delivered after it); the immediate wipe and
@@ -67,6 +68,8 @@ pub(crate) struct LockState {
     /// before a key derivation and compared before the key is stored, so that a lock requested
     /// during an unlock is not lost (see `Vault::unlock`).
     lock_requests: AtomicU64,
+    /// How many key operations (`unlock`, `init`, `change_master_password`) are running now.
+    key_ops: AtomicU64,
     observers: Mutex<Vec<Weak<dyn LockObserver>>>,
 }
 
@@ -102,6 +105,16 @@ impl LockState {
         self.lock_requests.load(Ordering::SeqCst)
     }
 
+    /// Mark a key operation as running until the returned guard drops.
+    pub(crate) fn key_op(&self) -> KeyOp<'_> {
+        self.key_ops.fetch_add(1, Ordering::SeqCst);
+        KeyOp(self)
+    }
+
+    pub(crate) fn key_ops_running(&self) -> bool {
+        self.key_ops.load(Ordering::SeqCst) > 0
+    }
+
     /// Tell every live holder to let go, if a lock happened since the last delivery. Must not be
     /// called while the connection mutex is held. Another thread's `deliver` may have taken the
     /// flag and still be running; the caller does not wait for it (see [`LockState::deliver_all`]).
@@ -121,6 +134,10 @@ impl LockState {
     /// thread has already taken may still be running on that thread. Must not be called while the
     /// connection mutex is held.
     pub(crate) fn deliver_all(&self) {
+        debug_assert!(
+            !crate::secrets::store_lock_held(),
+            "observers must not be called while this thread holds the connection mutex"
+        );
         self.run_observers();
     }
 
@@ -139,6 +156,15 @@ impl LockState {
         let mut g = self.observers.lock().unwrap_or_else(|e| e.into_inner());
         g.retain(|w| w.strong_count() > 0);
         g.push(o);
+    }
+}
+
+/// Marks a key operation as running (see `LockState::key_op`).
+pub(crate) struct KeyOp<'a>(&'a LockState);
+
+impl Drop for KeyOp<'_> {
+    fn drop(&mut self) {
+        self.0.key_ops.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
