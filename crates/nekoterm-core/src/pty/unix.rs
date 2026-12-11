@@ -1128,7 +1128,7 @@ mod tests {
             let fl = libc::fcntl(write_end.as_raw_fd(), libc::F_GETFL);
             libc::fcntl(write_end.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK);
         }
-        let child = std::process::Command::new("/bin/sh")
+        let mut child = std::process::Command::new("/bin/sh")
             .args(["-c", "exit 0"])
             .spawn()
             .expect("spawn child");
@@ -1152,6 +1152,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         within(h);
+        // Already reaped above; this only tells clippy the child was waited for.
+        let _ = child.wait();
         drop(read_end);
     }
 }
