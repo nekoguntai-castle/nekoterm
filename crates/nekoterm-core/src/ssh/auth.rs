@@ -71,6 +71,15 @@ enum Step {
 }
 
 impl State {
+    /// Record why the remaining keys were not offered once the cap is reached (once).
+    fn note_key_cap(&mut self) {
+        let note = format!(
+            "publickey (key limit of {MAX_KEY_ATTEMPTS} reached; the remaining keys were not tried)"
+        );
+        if self.key_attempts >= MAX_KEY_ATTEMPTS && !self.tried.contains(&note) {
+            self.tried.push(note);
+        }
+    }
     fn offers(&self, m: MethodKind) -> bool {
         self.remaining.contains(&m)
     }
@@ -622,6 +631,7 @@ async fn try_agent(
     let mut partial_any = false;
     for id in ids {
         if st.key_attempts >= MAX_KEY_ATTEMPTS || !st.offers(MethodKind::PublicKey) {
+            st.note_key_cap();
             break;
         }
         let pk = id.public_key().into_owned();
@@ -904,6 +914,7 @@ async fn try_keys(
     let mut partial_any = false;
     for path in files {
         if st.key_attempts >= MAX_KEY_ATTEMPTS || !st.offers(MethodKind::PublicKey) {
+            st.note_key_cap();
             break;
         }
         let key = match load_key(ctx, &path).await? {
@@ -1140,6 +1151,24 @@ mod tests {
         );
         // Legacy mode may fall back to SHA-1 last.
         assert_eq!(rsa_hash_candidates(None, true).last(), Some(&None));
+    }
+
+    #[test]
+    fn reaching_the_key_cap_is_named_in_the_tried_list() {
+        let mut st = State {
+            remaining: Vec::new(),
+            tried: Vec::new(),
+            key_attempts: MAX_KEY_ATTEMPTS,
+        };
+        st.note_key_cap();
+        st.note_key_cap();
+        assert_eq!(st.tried.len(), 1, "{:?}", st.tried);
+        assert!(st.tried[0].contains("key limit"), "{:?}", st.tried);
+        assert!(
+            st.tried[0].contains(&MAX_KEY_ATTEMPTS.to_string()),
+            "{:?}",
+            st.tried
+        );
     }
 
     #[tokio::test]
