@@ -80,6 +80,10 @@ pub enum McpEdit {
     Remove {
         id: String,
     },
+    /// Delete an entry that cannot be used, named by its text as stored.
+    RemoveInvalid {
+        raw: String,
+    },
 }
 
 /// The notice for an Add whose id is already in the stored list.
@@ -131,6 +135,7 @@ pub fn apply_edit(
             s.confirmed = true;
             s.enabled = true;
         }
+        McpEdit::RemoveInvalid { .. } => {}
         McpEdit::Remove { id } => {
             let before = next.len();
             next.retain(|s| s.id != *id);
@@ -896,6 +901,42 @@ mod tests {
         let problems = mcp_problems(&s);
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(problems[0].contains("s2"), "{problems:?}");
+    }
+
+    #[test]
+    fn kept_invalid_entries_count_against_the_server_limit() {
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        // 15 usable entries and one unusable: the list is full.
+        let mut list: Vec<serde_json::Value> = (0..MAX_MCP_SERVERS - 1)
+            .map(|i| serde_json::to_value(srv(&format!("v{i}"), false, false)).unwrap())
+            .collect();
+        let mut bad = serde_json::to_value(srv("bad", true, true)).unwrap();
+        bad["command"] = "".into();
+        list.push(bad);
+        put_raw(&store, &serde_json::Value::Array(list).to_string());
+        assert!(store_edit(&store, &McpEdit::Add(srv("extra", false, false))).is_err());
+        // The stored list is still readable: nothing went over the limit.
+        assert_eq!(load_servers(&store.settings().unwrap()).len(), MAX_MCP_SERVERS - 1);
+    }
+
+    #[test]
+    fn an_unusable_entry_can_be_removed() {
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        put_raw(&store, &raw_list());
+        let s = store.settings().unwrap();
+        let raw = {
+            let v: serde_json::Value = serde_json::from_str(raw_servers(&s)).unwrap();
+            v[1].to_string()
+        };
+        store_edit(&store, &McpEdit::RemoveInvalid { raw: raw.clone() }).unwrap();
+        let s = store.settings().unwrap();
+        assert!(mcp_problems(&s).is_empty(), "{:?}", mcp_problems(&s));
+        assert_eq!(load_servers(&s), vec![srv("s1", true, true)]);
+        // Removing it twice is refused like any edit of something that is gone.
+        assert_eq!(
+            store_edit(&store, &McpEdit::RemoveInvalid { raw }),
+            Err(MCP_GONE.to_string())
+        );
     }
 
     #[test]
