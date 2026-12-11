@@ -58,6 +58,12 @@ pub enum Reason {
     SerialNotFound,
     SerialBusy,
     RdpNlaRequired,
+    /// The RDP server shows another certificate than the one pinned for it; nothing was sent.
+    /// Both are NekoTerm-made fingerprints (`SHA256:...`).
+    RdpCertChanged {
+        old: String,
+        new: String,
+    },
     /// The remote program ended; the text says how (exit status, signal), made by NekoTerm.
     ProgramEnded(String),
     /// The user cancelled the attempt.
@@ -120,6 +126,9 @@ impl Reason {
                 "The host requires CredSSP/NLA authentication (switch RDP Security from TLS-only to Auto or NLA-only)"
                     .into()
             }
+            Reason::RdpCertChanged { old, new } => format!(
+                "The RDP server's certificate changed since you trusted it. NekoTerm did not connect and no password was sent (the user name goes out in the connection request, before TLS). Pinned: {old}. Now presented: {new}. Trust it only if you know the server was reinstalled or its certificate renewed"
+            ),
             // The text can carry a signal name the server chose: sanitised, and said to be its word.
             Reason::ProgramEnded(how) => format!(
                 "The remote program ended ({}, as reported by the server)",
