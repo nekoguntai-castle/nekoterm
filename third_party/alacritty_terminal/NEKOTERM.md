@@ -30,6 +30,10 @@ Each addition is marked "NekoTerm patch":
      default cells as equal, and guards in `LineLength::line_length`, `Row::reset`,
      `Row::reset_to_len` (used in `Grid::scroll_up` and `Grid::scroll_down`), `Grid::grow_lines`,
      `Grid::grow_columns`, and `Term::write_at_cursor`.
+   - The other `Row` accessors cope with a compacted row too: `IndexMut<Column>` and the `IndexMut`
+     range forms grow the row with default cells (so they, `IndexMut<Point> for Grid<T>` and
+     `Grid::cursor_cell` need `T: Default`), and the
+     read-only range forms stop at the stored cells instead of panicking.
    - Never relies on `Row::occ` or `Cell::is_empty()` for trimming, so BCE colored backgrounds,
      tabs, SGR flags, `WRAPLINE`, `LEADING_WIDE_CHAR_SPACER`, and `CellExtra` (hyperlinks,
      underline color, zerowidth) are preserved losslessly.
