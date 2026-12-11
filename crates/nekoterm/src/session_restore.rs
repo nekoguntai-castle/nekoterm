@@ -692,10 +692,35 @@ fn clean_tabs(raw: Vec<RestoredTab>) -> (Vec<RestoredTab>, usize, usize) {
     (tabs, unreadable, over)
 }
 
+/// How long a folder gets to answer "is this a directory?" on the UI thread.
+pub(crate) const DIR_PROBE_WAIT: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Whether `path` is a directory (see [`nekoterm_core::DirCheck`]), asked on a helper thread and given up on after `wait`: a dead
+/// network path (a gone UNC share, a mapped drive that went away) can block a plain `is_dir` for
+/// minutes, and this is called while a window is starting or a tab opens. The answer says
+/// whether the path is a directory, is not, or did not answer in time.
+pub(crate) fn bounded_dir_check(
+    path: &Path,
+    wait: std::time::Duration,
+    probe: impl FnOnce(PathBuf) -> bool + Send + 'static,
+) -> nekoterm_core::DirCheck {
+    let owned = path.to_path_buf();
+    nekoterm_core::answer_within(path, wait, move || probe(owned))
+}
+
 /// Validate a saved CWD on restore: must satisfy [`is_safe_local_cwd`], be native-absolute for
 /// the current OS, and exist as a directory on disk. Falls back to `None` otherwise without
 /// touching the filesystem for unsafe paths.
 pub fn validated_cwd(raw: Option<&str>) -> Option<PathBuf> {
+    validated_cwd_with(raw, DIR_PROBE_WAIT, |p| p.is_dir())
+}
+
+/// [`validated_cwd`] with the directory probe and the time it is given supplied.
+pub fn validated_cwd_with(
+    raw: Option<&str>,
+    wait: std::time::Duration,
+    probe: impl FnOnce(PathBuf) -> bool + Send + 'static,
+) -> Option<PathBuf> {
     let s = raw?.trim();
     if !is_safe_local_cwd(s) {
         return None;
@@ -708,8 +733,14 @@ pub fn validated_cwd(raw: Option<&str>) -> Option<PathBuf> {
     if !nekoterm_store::layouts::is_windows_drive_abs(s) {
         return None;
     }
-    let p = Path::new(s);
-    p.is_dir().then(|| p.to_path_buf())
+    let p = PathBuf::from(s);
+    // Only a definite "not a directory" drops the folder. One that did not answer in time is kept
+    // (the spawn layer asks again, bounded, and starts the shell elsewhere if it still hangs), so
+    // the next saved session does not forget a folder on a share that was merely slow.
+    match bounded_dir_check(&p, wait, probe) {
+        nekoterm_core::DirCheck::NotDir => None,
+        _ => Some(p),
+    }
 }
 
 /// Instantiate a `RestoredNode` into a `ui::panes::Layout` and `(PaneId, RestoredPaneKind)` leaves.
@@ -1129,6 +1160,27 @@ mod tests {
         ] {
             assert_eq!(validated_cwd(Some(bad)), None, "must reject {bad:?}");
         }
+    }
+
+    #[test]
+    fn a_saved_folder_on_a_dead_mount_does_not_hold_up_the_restore_and_is_not_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = dir.path().to_string_lossy().into_owned();
+        let t = std::time::Instant::now();
+        let got = validated_cwd_with(Some(&s), std::time::Duration::from_millis(100), |_| {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            true
+        });
+        assert_eq!(
+            got,
+            Some(dir.path().to_path_buf()),
+            "a folder that does not answer in time is kept, not dropped from the saved session"
+        );
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(1),
+            "{:?}",
+            t.elapsed()
+        );
     }
 
     #[test]

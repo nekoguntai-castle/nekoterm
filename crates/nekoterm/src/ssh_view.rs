@@ -5536,6 +5536,8 @@ impl SshView {
             Click::CancelAutoReconnect => self.cancel_auto_reconnect(cx),
             Click::Submit => self.submit_edit(window, cx),
             Click::Back => self.close_edit(cx),
+            // Only an RDP pane offers it.
+            Click::TrustCertificate => {}
         }
     }
 
@@ -5588,6 +5590,7 @@ impl SshView {
             auto_reconnect: self.auto_reconnect.countdown(std::time::Instant::now()),
             form,
             hint,
+            offer_trust: false,
         }))
     }
 
@@ -7611,6 +7614,7 @@ mod question_shape_tests {
             auto_reconnect: None,
             form: None,
             hint: disconnect::form_hint(true, false),
+            offer_trust: false,
         })
     }
 
