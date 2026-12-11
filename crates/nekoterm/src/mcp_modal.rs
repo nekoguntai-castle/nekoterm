@@ -204,7 +204,10 @@ pub fn store_edit(
             let mut invalid = invalid;
             if let McpEdit::RemoveInvalid { raw } = edit {
                 let before = invalid.len();
-                invalid.retain(|(v, _)| v.to_string() != *raw);
+                invalid.retain(|(v, _)| {
+                    let text = v.to_string();
+                    text != *raw
+                });
                 if invalid.len() == before {
                     out = Err(MCP_GONE.to_string());
                     return;
