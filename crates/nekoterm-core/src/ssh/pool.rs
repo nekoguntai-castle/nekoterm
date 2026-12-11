@@ -3644,6 +3644,5 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
         .expect("timed out");
     }
 
-    #[path = "../../pool_model_tests.rs"]
     mod model;
 }

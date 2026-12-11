@@ -26,7 +26,7 @@ tasks) runs on pull requests, `SshPoolBig.cfg` (three tasks) nightly.
 Assumptions: a leader's connect eventually ends, with a connection or an error (a password prompt
 nobody answers keeps followers waiting, which is the intended behaviour); spawned disconnects run.
 
-The model-based test `crates/nekoterm-core/src/ssh/pool_model_tests.rs` is the link to the code. It
+The model-based test `crates/nekoterm-core/src/ssh/pool/tests/model.rs` is the link to the code. It
 drives the real pool (against an in-process SSH server) through random sequences of the same
 actions and checks the same invariants through the public API after each one. It runs each
 action to completion, plus one leader and follower pair at a time, so it covers far fewer
@@ -169,7 +169,7 @@ Not modelled / known gaps:
 * The guarantee in `LockReturnsAfterObservers` is for the `lock` call that took the key. A second `lock` that runs at the same time finds no key, bumps nothing and returns at once, possibly before the first has finished delivering.
 * `Vault::lock` that finds no key (another thread already dropped it) does not call the observers itself: that thread delivers after its transaction. `Vault::init` and `change_master_password` are not covered by the unlock counter (`change_master_password` has its own `was_unlocked` guard).
 
-The model-based test `crates/nekoterm-store/src/lease_model_tests.rs` is the link to the code. It
+The model-based test `crates/nekoterm-store/src/lease/tests/model.rs` is the link to the code. It
 drives the real store (two handles on one database file, the weak key-derivation settings, no
 keychain) with three threads that run random actions in rounds (lease, use, release, watch,
 drop a watch, store calls, lock, unlock, re-key from the other handle), checks the first six

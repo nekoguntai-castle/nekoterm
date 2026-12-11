@@ -9,7 +9,7 @@
 
 TLA+ model `specs/SecretsLease.tla` (TLC: safety on pull requests, a bigger model nightly, two
 liveness configs), a randomized multi-threaded model test of the real store and vault
-(`crates/nekoterm-store/src/lease_model_tests.rs`) and loom tests of the lock generation, leases and
+(`crates/nekoterm-store/src/lease/tests/model.rs`) and loom tests of the lock generation, leases and
 watches (`lease_loom_tests.rs`, a `formal` workflow job). The only product change is a cfg(loom)
 import shim in `lease.rs`; the normal build uses the same std types as before.
 

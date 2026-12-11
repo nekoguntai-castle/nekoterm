@@ -11,7 +11,7 @@ on:
       - 'crates/nekoterm-core/src/ssh/pool.rs'
       - 'crates/nekoterm-core/src/log/mod.rs'
       - 'crates/nekoterm-store/src/lease.rs'
-      - 'crates/nekoterm-store/src/lease_model_tests.rs'
+      - 'crates/nekoterm-store/src/lease/tests/model.rs'
       - 'crates/nekoterm-store/src/lease_loom_tests.rs'
       - 'crates/nekoterm-store/Cargo.toml'
       - 'crates/nekoterm-store/src/store.rs'
