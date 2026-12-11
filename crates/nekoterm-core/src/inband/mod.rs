@@ -31,6 +31,10 @@ pub mod zmodem;
 pub use crc::{crc16_xmodem, crc32_zmodem};
 
 #[cfg(test)]
+mod decode_props;
+#[cfg(test)]
+mod model_tests;
+#[cfg(test)]
 mod props_tests;
 pub use detect::{Detector, DetectorConfig, Scan, Trigger, TriggerKind};
 pub use driver::{
