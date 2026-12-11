@@ -63,8 +63,10 @@ enum Remote {
 enum Outcome {
     Ok,
     Fail,
-    /// An error after the write landed (the final lstat of `upload_from_edit`): the server has
-    /// our file, the session's baseline was not updated.
+    /// An error after the write landed (the final lstat of `upload_from_edit`) and the read of the
+    /// server copy back failed too (`landed_copy`): the server has our file, the session's
+    /// baseline was not updated. When the read back works the real code reports Uploaded
+    /// (`landed_baseline`) and the model ends it as `Ok`.
     FailAfterWrite,
     Conflict,
     NotFile,
@@ -105,8 +107,9 @@ struct File {
     /// What the server has of ours.
     server: Vec<u8>,
     remote_state: Remote,
-    /// The server has our own write that the session's baseline does not know (FailAfterWrite):
-    /// the next upload reports "changed on the server" (spec: `own`).
+    /// The server has our own write that the session's baseline does not know (FailAfterWrite,
+    /// not recovered): the next upload reports "changed on the server" (spec: `own`; a known
+    /// follow-up, RemoteEditBaseline.cfg).
     own: bool,
     /// Reading the file fails for good (spec: `rbad`); only the ignored test sets it.
     read_broken: bool,
@@ -132,6 +135,9 @@ struct Sim {
     kept_seen: HashMap<PathBuf, Vec<u8>>,
     /// Bugs to inject so the checks can be shown to fire (test-only knob, see the tests).
     bug: Option<Bug>,
+    /// Conflicts reported for our own earlier write (FailAfterWrite whose read back failed): the
+    /// known follow-up of RemoteEditBaseline.cfg, counted so it is not hidden.
+    known_false_conflicts: u32,
 }
 
 /// Deliberate mistakes in the driver, to show the invariants fire.
@@ -198,6 +204,7 @@ impl Sim {
             ask: None,
             kept_seen: HashMap::new(),
             bug: None,
+            known_false_conflicts: 0,
         }
     }
 
@@ -316,7 +323,11 @@ impl Sim {
         };
         let now = stamp_of(&s.local_path);
         s.local_now = now;
-        if s.in_flight || s.conflict.is_some() || dlg || !link_up {
+        if s.in_flight || s.conflict.is_some() || dlg {
+            return;
+        }
+        s.forget_stale_reason(now);
+        if !link_up {
             return;
         }
         let (step, seen) = poll_step(s.local_handled, s.local_seen, now);
@@ -354,8 +365,18 @@ impl Sim {
             read_edit_snapshot(&local, stamp, &snap)
         };
         let s = self.mgr.find_by_id_mut(id).expect("session");
+        if res.is_ok() {
+            s.read_succeeded();
+        }
         match res {
             Err(EditReadError::TooLarge) => unreachable!("small files"),
+            Err(EditReadError::Io(_) | EditReadError::Snapshot(_)) => {
+                let _ = std::fs::remove_file(&snap);
+                // Quiet retries first (EditSession::read_error), then shown.
+                let lasting = s.read_error(stamp, UnsentReason::ReadFailed);
+                self.trace
+                    .push(format!("read_done {i}: read error (lasting {lasting})"));
+            }
             Err(_) => {
                 let _ = std::fs::remove_file(&snap);
                 s.in_flight = false;
@@ -411,20 +432,29 @@ impl Sim {
             }
         } else {
             match remote {
-                Remote::Same if own && !force => Outcome::Conflict,
+                Remote::Same if own && !force => {
+                    self.known_false_conflicts += 1;
+                    Outcome::Conflict
+                }
                 Remote::Same => Outcome::Ok,
                 Remote::Changed if force => Outcome::Ok,
                 Remote::Changed => Outcome::Conflict,
                 Remote::NotFile => Outcome::NotFile,
             }
         };
+        // After an error that came after the write, `upload_from_edit` reads the server copy
+        // back: when it is our snapshot the upload is reported as done (recovered); when that
+        // read fails too the error stands and the baseline stays old.
+        let recovered = outcome == Outcome::FailAfterWrite && self.rng.below(2) == 0;
         if matches!(outcome, Outcome::Ok | Outcome::FailAfterWrite) {
-            self.files[i].own = outcome == Outcome::FailAfterWrite;
+            self.files[i].own = outcome == Outcome::FailAfterWrite && !recovered;
             self.files[i].server = std::fs::read(&snap).expect("snapshot");
             self.files[i].remote_state = Remote::Same;
         }
-        self.trace
-            .push(format!("upload_step {i}: {outcome:?} (force {force})"));
+        self.trace.push(format!(
+            "upload_step {i}: {outcome:?} (force {force}, recovered {recovered})"
+        ));
+        let outcome = if recovered { Outcome::Ok } else { outcome };
         self.files[i].task = Some(Task::Ack {
             stamp,
             hash,
@@ -555,9 +585,18 @@ impl Sim {
         assert_eq!(step, LinkStep::Nothing);
         self.trace.push("link Connecting".into());
         self.link = Link::Connecting;
-        // close_all_edit_conflict_dialogs: the questions go, the sessions' conflicts stay.
+        // close_edit_conflict_dialogs_for_link_change: the questions go.
         for f in &mut self.files {
             f.dlg = false;
+        }
+        // The same for the sessions: a conflict nobody can answer is dropped, and the file is
+        // uploaded again when the link is back (`drop_conflict_to_reask`).
+        for f in &self.files {
+            if let Some(id) = f.id
+                && let Some(s) = self.mgr.find_by_id_mut(id)
+            {
+                s.drop_conflict_to_reask();
+            }
         }
     }
 
@@ -1119,17 +1158,11 @@ fn the_model_checks_catch_deliberate_bugs() {
     }
 }
 
-/// A MODEL of the glue, not a test of the product: it drives `Sim::connecting()`, our copy of
-/// what `FilesView::set_link` does, and shows the spec's ConflictGetsAnswered failure
-/// (specs/RemoteEditConflict.cfg): a conflict question closed by a link change leaves the
-/// session in Conflict with nothing to answer (`set_link` closes the questions and keeps
-/// `session.conflict`; the poll and `rearm_unsent` skip a session with a conflict).
-///
-/// When the bug is fixed, the regression test belongs in `mod.rs` as a gpui test next to
-/// `edit_conflict_dialog_pauses_polling_and_rejects_stale_overwrite`, driving the real `set_link`.
-/// This one then only documents the fix in the model.
+/// specs/RemoteEditConflict.cfg: a conflict question closed by a link change must not leave the
+/// session in Conflict with nothing to answer. `Sim::connecting()` is our copy of what
+/// `FilesView::set_link` does (it calls the real `drop_conflict_to_reask`); the gpui test next to
+/// `edit_conflict_dialog_pauses_polling_and_rejects_stale_overwrite` drives the real `set_link`.
 #[test]
-#[ignore = "models a real bug: set_link(Connecting) closes the conflict question but keeps session.conflict, so the edit waits for an answer nobody can give (specs/RemoteEditConflict.cfg)"]
 fn model_of_glue_conflict_question_closed_by_a_link_change() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut sim = Sim::new(0, dir.path());
@@ -1150,11 +1183,9 @@ fn model_of_glue_conflict_question_closed_by_a_link_change() {
     sim.check_conflicts_answerable();
 }
 
-/// specs/RemoteEditReadErr.cfg: a file that stays unreadable is never uploaded and no reason is
-/// shown (`on_edit_read`, Io: only `in_flight` and `local_seen` are reset). Uses the real
-/// pure parts; the glue is the copy in `Sim::read_done`.
+/// specs/RemoteEditReadErr.cfg: a file that stays unreadable is shown as "could not read the
+/// file" and not read again (`on_edit_read`, Io: the real `EditSession::read_failed`).
 #[test]
-#[ignore = "real gap: a lasting read error leaves the edit unsent with no reason shown (specs/RemoteEditReadErr.cfg)"]
 fn model_of_glue_lasting_read_error_is_shown() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut sim = Sim::new(0, dir.path());

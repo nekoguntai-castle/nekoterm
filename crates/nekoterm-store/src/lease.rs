@@ -15,11 +15,15 @@
 //!   generation has moved on.
 //!
 //! On top of the check at use, every live lease is **wiped the moment the vault locks**
-//! (the lock itself calls the observers), and anything that must stop, such as a running
+//! (the lock itself calls the observers: the `Vault::lock` call that took the key returns only after
+//! it has called every observer registered before it, whatever other threads deliver; a second `lock`
+//! at the same time finds no key and returns at once; a once-only watch callback that
+//! another thread already took may still be running on that thread), and anything that must stop, such as a running
 //! connection test, can register a [`LockWatch`]. The check is the guarantee (it also covers
 //! a value that was decrypted before the lock and delivered after it); the immediate wipe and
-//! the watches are so memory and tasks do not wait for the next use. A new unlock never
-//! revives an old lease: leases are single-generation.
+//! the watches are so memory and tasks do not wait for the next use. An observer acts only if its
+//! token is stale, so a lease or watch made after a lock (current token) is not touched by that
+//! lock's delivery. A new unlock never revives an old lease: leases are single-generation.
 //!
 //! A lock can be noticed **inside a database transaction** (the vault checks its key in the
 //! transaction that uses it), so locking only moves the generation and queues the observers;
@@ -60,6 +64,12 @@ pub(crate) struct LockState {
     changed_at: AtomicU64,
     /// A lock happened whose observers have not been told yet (see [`LockState::bump`]).
     pending: AtomicBool,
+    /// How many times `Vault::lock` was called, whether or not it found a key to drop. Taken
+    /// before a key derivation and compared before the key is stored, so that a lock requested
+    /// during an unlock is not lost (see `Vault::unlock`).
+    lock_requests: AtomicU64,
+    /// How many key operations (`unlock`, `init`, `change_master_password`) are running now.
+    key_ops: AtomicU64,
     observers: Mutex<Vec<Weak<dyn LockObserver>>>,
 }
 
@@ -86,12 +96,52 @@ impl LockState {
         self.pending.store(true, Ordering::SeqCst);
     }
 
+    /// Count a `Vault::lock` call (call it under the key slot's mutex, with the key's removal).
+    pub(crate) fn count_lock_request(&self) {
+        self.lock_requests.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn lock_requests(&self) -> u64 {
+        self.lock_requests.load(Ordering::SeqCst)
+    }
+
+    /// Mark a key operation as running until the returned guard drops.
+    pub(crate) fn key_op(&self) -> KeyOp<'_> {
+        self.key_ops.fetch_add(1, Ordering::SeqCst);
+        KeyOp(self)
+    }
+
+    pub(crate) fn key_ops_running(&self) -> bool {
+        self.key_ops.load(Ordering::SeqCst) > 0
+    }
+
     /// Tell every live holder to let go, if a lock happened since the last delivery. Must not be
-    /// called while the connection mutex is held.
+    /// called while the connection mutex is held. Another thread's `deliver` may have taken the
+    /// flag and still be running; the caller does not wait for it (see [`LockState::deliver_all`]).
     pub(crate) fn deliver(&self) {
         if !self.pending.swap(false, Ordering::SeqCst) {
             return;
         }
+        self.run_observers();
+    }
+
+    /// Tell every live holder to let go, whatever the flag says. `Vault::lock` uses it after its own
+    /// `bump`: the snapshot is taken after the generation moved, so every observer registered
+    /// before it is called (and acts, because its token is stale) before `lock` returns, even when
+    /// another thread's `deliver` already swapped the flag. The flag is left as `bump` set it, so
+    /// the next `with_conn` calls the observers once more, which changes nothing (an observer
+    /// acts only on a stale token, and a watch runs once). A once-only callback that another
+    /// thread has already taken may still be running on that thread. Must not be called while the
+    /// connection mutex is held.
+    pub(crate) fn deliver_all(&self) {
+        debug_assert!(
+            !crate::secrets::store_lock_held(),
+            "observers must not be called while this thread holds the connection mutex"
+        );
+        self.run_observers();
+    }
+
+    fn run_observers(&self) {
         let live: Vec<Arc<dyn LockObserver>> = {
             let mut g = self.observers.lock().unwrap_or_else(|e| e.into_inner());
             g.retain(|w| w.strong_count() > 0);
@@ -106,6 +156,15 @@ impl LockState {
         let mut g = self.observers.lock().unwrap_or_else(|e| e.into_inner());
         g.retain(|w| w.strong_count() > 0);
         g.push(o);
+    }
+}
+
+/// Marks a key operation as running (see `LockState::key_op`).
+pub(crate) struct KeyOp<'a>(&'a LockState);
+
+impl Drop for KeyOp<'_> {
+    fn drop(&mut self) {
+        self.0.key_ops.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -197,9 +256,11 @@ impl<T> Leased<T> {
 }
 
 impl<T: Send + 'static> LockObserver for Leased<T> {
+    /// Wipe the value, but only if the lock generation has moved past this lease's token: a lease
+    /// registered after a bump but before the delivery snapshot has a current token and is kept.
     fn locked(&self) {
         let mut g = self.guard();
-        if matches!(*g, Slot::Held(_)) {
+        if !self.token.is_current() && matches!(*g, Slot::Held(_)) {
             *g = Slot::Wiped;
         }
     }
@@ -218,11 +279,16 @@ impl<T> std::fmt::Debug for Leased<T> {
 
 /// Runs a callback once, when the vault locks. Dropping it cancels the callback.
 pub struct LockWatch {
+    token: LockToken,
     f: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl LockObserver for LockWatch {
+    /// Run the callback, but only if the lock generation has moved past the watch's token.
     fn locked(&self) {
+        if self.token.is_current() {
+            return;
+        }
         let f = self.f.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(f) = f {
             f();
@@ -261,6 +327,7 @@ impl Store {
         f: impl FnOnce() + Send + 'static,
     ) -> Arc<LockWatch> {
         let w = Arc::new(LockWatch {
+            token: token.clone(),
             f: Mutex::new(Some(Box::new(f))),
         });
         let weak: Weak<dyn LockObserver> = Arc::downgrade(&w) as Weak<dyn LockObserver>;
@@ -372,6 +439,26 @@ mod tests {
             h3.fetch_add(10, Ordering::SeqCst);
         });
         assert_eq!(hits.load(Ordering::SeqCst), 11);
+    }
+
+    #[test]
+    fn an_observer_call_with_a_current_token_changes_nothing() {
+        // A lease or watch registered after a bump but before the delivery snapshot has a current
+        // token; the earlier lock's delivery must neither wipe nor fire it.
+        let s = unlocked_store();
+        let hits = Arc::new(AtomicU64::new(0));
+        let h = hits.clone();
+        let l = s.lease(s.lock_token(), 5u8);
+        let w = s.watch_lock(&s.lock_token(), move || {
+            h.fetch_add(1, Ordering::SeqCst);
+        });
+        l.locked();
+        w.locked();
+        assert_eq!(l.with(|v| *v), Some(5));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        s.vault().lock();
+        assert_eq!(l.with(|v| *v), None);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
     #[test]

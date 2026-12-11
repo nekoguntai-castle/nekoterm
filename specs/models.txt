@@ -6,14 +6,18 @@ LogRotation.tla   LogRotationOneProcess.cfg      pass      pr
 LogRotation.tla   LogRotationTwoProcesses.cfg    fail:RotationNeverStops  pr
 RemoteEdit.tla    RemoteEdit.cfg                 pass      pr
 RemoteEdit.tla    RemoteEditLive.cfg             pass      pr
-RemoteEdit.tla    RemoteEditConflict.cfg         fail:ConflictGetsAnswered  pr
+RemoteEdit.tla    RemoteEditConflict.cfg         pass      pr
 RemoteEdit.tla    RemoteEditBig.cfg              pass      nightly
 RemoteEdit.tla    RemoteEditOneFile.cfg          pass      pr
-RemoteEdit.tla    RemoteEditReadErr.cfg          fail:SavedEditSettles  pr
+RemoteEdit.tla    RemoteEditReadErr.cfg          pass      pr
+# Baseline: only the lost-connection case remains (an upload error after the write whose read-back fails too); tracker follow-up.
 RemoteEdit.tla    RemoteEditBaseline.cfg         fail:ConflictIsReal  pr
 SecretsLease.tla  SecretsLease.cfg               pass      pr
+SecretsLease.tla  SecretsLeaseUnlock.cfg         pass      pr
+SecretsLease.tla  SecretsLeaseTwoLocks.cfg       pass      pr
 SecretsLease.tla  SecretsLeaseLive.cfg           pass      pr
 SecretsLease.tla  SecretsLeaseLiveWatches.cfg    pass      pr
-SecretsLease.tla  SecretsLeaseSpurious.cfg       fail:WatchFiresOnlyAfterItsLock  pr
-SecretsLease.tla  SecretsLeaseSpuriousCell.cfg   fail:CellWipedOnlyAfterItsLock  pr
+SecretsLease.tla  SecretsLeaseSpurious.cfg       pass      pr
+SecretsLease.tla  SecretsLeaseSpuriousCell.cfg   pass      pr
 SecretsLease.tla  SecretsLeaseBig.cfg            pass      nightly
+SecretsLease.tla  SecretsLeaseBigWatches.cfg     pass      nightly

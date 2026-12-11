@@ -483,6 +483,25 @@ fn phase_after_submit_error(creating: bool, e: &StoreError) -> (UnlockPhase, Opt
             Some(describe_store_error(e)),
             can_reset,
         ),
+        // A lock (the idle timer, "Lock now") landed while the key was being derived: the vault
+        // stays locked, so ask again instead of showing a dead end.
+        StoreError::VaultLocked if !creating => (
+            UnlockPhase::Unlock,
+            Some(
+                "The vault was locked while it was unlocking. Enter the master password again."
+                    .to_string(),
+            ),
+            can_reset,
+        ),
+        // The vault was created, then locked before it could stay unlocked.
+        StoreError::VaultLocked => (
+            UnlockPhase::Unlock,
+            Some(
+                "The vault was created, then locked. Enter the master password to unlock it."
+                    .to_string(),
+            ),
+            can_reset,
+        ),
         StoreError::VaultNotInitialised => (
             UnlockPhase::Create,
             Some(describe_store_error(e)),
@@ -1334,15 +1353,15 @@ impl SecretsManagerDialog {
                     let r = svc
                         .store()
                         .vault()
-                        .change_master_password_report(&old, &new)
-                        .map(|rep| {
+                        .change_master_password_full(&old, &new)
+                        .map(|(unlocked, rep)| {
                             let titles: Vec<String> = rep
                                 .unreadable
                                 .iter()
                                 .filter_map(|k| svc.store().get_bookmark(&k.owner).ok())
                                 .map(|b| b.title)
                                 .collect();
-                            (rep, titles)
+                            (unlocked, rep, titles)
                         });
                     crate::alloc_tuning::trim();
                     r
@@ -1354,12 +1373,13 @@ impl SecretsManagerDialog {
                     }
                     let same_op = this.op_checks.is_current(op_tok);
                     match r {
-                        Ok((left, titles)) if !token.is_current() => {
-                            // The data is under the new password but the vault was locked meanwhile.
+                        Ok((unlocked, left, titles)) if !unlocked || !token.is_current() => {
+                            // The data is under the new password but the vault is locked: it was
+                            // locked before the change was submitted, or meanwhile.
                             cx.emit(AppRequest::Toast(
                                 ToastLevel::Info,
                                 format!(
-                                    "Master password changed. The vault was locked in the meantime: unlock it with the new password.{}",
+                                    "Master password changed. The vault is locked: unlock it with the new password.{}",
                                     unreadable_note(&left.unreadable, &titles, left.internal_unreadable)
                                 ),
                             ));
@@ -1368,7 +1388,7 @@ impl SecretsManagerDialog {
                             }
                             this.refresh(cx);
                         }
-                        Ok((left, titles)) => {
+                        Ok((_, left, titles)) => {
                             let level =
                                 if left.unreadable.is_empty() && left.internal_unreadable == 0 {
                                     ToastLevel::Success
@@ -2312,6 +2332,11 @@ mod tests {
         let (phase, err, can_reset) = phase_after_submit_error(false, &StoreError::WrongPassword);
         assert_eq!(phase, UnlockPhase::Unlock);
         assert_eq!(err.as_deref(), Some("Wrong master password."));
+        assert!(!can_reset);
+
+        let (phase, err, can_reset) = phase_after_submit_error(false, &StoreError::VaultLocked);
+        assert_eq!(phase, UnlockPhase::Unlock);
+        assert!(err.is_some());
         assert!(!can_reset);
 
         let (phase, err, can_reset) = phase_after_submit_error(false, &StoreError::Tampered);
