@@ -29,3 +29,18 @@ committed before its fix.
 
 - A-4: order agent keys so those matching `IdentityFile` go first.
 - C-6: a bookmark-count cap on native import.
+
+## Review round
+
+- F-5: kept unusable entries count against the 16-server limit; `parse_mcp_servers_lenient` never fails on
+  count (the first 16 usable entries are servers, the rest are listed as unusable); each unusable entry has a
+  Remove button in the MCP dialog (`McpEdit::RemoveInvalid`, named by its stored text).
+- C-3: `RekeyReport { unreadable, internal_unreadable }`; damaged `meta:*` rows are counted, the toast names
+  the bookmark titles (no ids, no values); README of nekoterm-store updated.
+- C-2: the id check moved from `validate` to `insert_raw`, so stored rows with an old unsafe id do not abort
+  moves and reorders.
+- F-4 on Windows: **not done, follow-up.** Killing `npx.cmd` / `cmd.exe` / `uvx` wrappers ends the direct child
+  only; a grandchild can keep the stdin pipe open and the `mcp-stdin` writer thread (blocked in a write) then
+  lives until it exits. A Job Object with `KILL_ON_JOB_CLOSE` fixes it (new `windows-sys` feature, unsafe FFI, a
+  window between spawn and assign, and a test that needs a real grandchild), which is more than this low batch
+  should carry. Effect today: one parked thread per hung server on Windows, no hang of the caller.
