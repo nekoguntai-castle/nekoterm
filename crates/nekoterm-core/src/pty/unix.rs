@@ -166,7 +166,11 @@ impl Core {
             match *st {
                 State::Running => *st = State::Closing,
                 State::Closing => {}
-                _ => return,
+                _ => {
+                    // Already over (the child ended by itself): a parked writer may still wait.
+                    self.writer_wake.notify();
+                    return;
+                }
             }
             // SAFETY: the child is not reaped while the state is Running/Closing (guarded by the mutex).
             unsafe { libc::kill(self.pid, sig) };
@@ -212,6 +216,9 @@ impl Core {
             State::Exited(libc::WEXITSTATUS(status))
         };
         *st = fin.clone();
+        // A writer parked on a full pty waits only for its own wake pipe: tell it the session is
+        // over (a child that ends on its own never goes through `begin_close`).
+        self.writer_wake.notify();
         Reaped::Done(fin)
     }
 }
