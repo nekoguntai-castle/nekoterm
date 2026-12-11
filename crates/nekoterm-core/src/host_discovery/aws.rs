@@ -4,9 +4,9 @@
 //! in [`DiscoveryConfig`].
 
 use super::{
-    AWS_TIMEOUT, DiscoveredHost, DiscoveryConfig, HostConnect, HostPlatform, HostSource, MAX_ITEMS,
-    MAX_TAGS_PER_HOST, RunOutcome, SourceStatus, run_bounded_cmd, sanitize_text, sort_hosts,
-    validate_aws_cli_value, validate_aws_instance_id, validate_host_or_ip,
+    AWS_TIMEOUT, DiscoveredHost, DiscoveryConfig, HostConnect, HostPlatform, HostSource,
+    MAX_TAGS_PER_HOST, PROBE_ITEMS, RunOutcome, SourceStatus, run_bounded_cmd, sanitize_text,
+    sort_hosts, validate_aws_cli_value, validate_aws_instance_id, validate_host_or_ip,
 };
 use serde::Deserialize;
 
@@ -223,7 +223,7 @@ pub fn parse_ec2_instances(stdout: &str) -> Result<Vec<DiscoveredHost>, String> 
     let mut hosts = Vec::new();
     'outer: for res in parsed.reservations {
         for inst in res.instances {
-            if hosts.len() >= MAX_ITEMS {
+            if hosts.len() >= PROBE_ITEMS {
                 break 'outer;
             }
             let Some(raw_id) = inst.instance_id.as_deref() else {
@@ -338,7 +338,7 @@ pub fn parse_ssm_instances(
 
     let mut hosts = Vec::new();
     for info in parsed.instance_information_list {
-        if hosts.len() >= MAX_ITEMS {
+        if hosts.len() >= PROBE_ITEMS {
             break;
         }
         let ping = info.ping_status.as_deref().unwrap_or("");

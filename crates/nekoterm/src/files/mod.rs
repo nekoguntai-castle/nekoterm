@@ -56,10 +56,11 @@ use model::{
 use nekoterm_core::ssh::runtime;
 use nekoterm_core::ssh::sftp::{
     CancellationToken, ClientProvider, ConflictDecision, ConflictPolicy, ConflictRequest,
-    EndpointId, FileType, LocalNameRules, Location, PlannedAction, QueueEvent, RemotePath,
-    ResumeCheckpoint, SftpClient, SftpError, StatusCode, SyncOp, TransferId, TransferOptions,
-    TransferQueue, TransferSpec, TransferState, build_mkdir_targets, build_transfer_specs,
-    local_mkdir_rel, local_remove_rel, sanitize_component,
+    EndpointId, EntryMeta, FileType, KeptTracker, LocalNameRules, Location, NowKind, PlannedAction,
+    QueueEvent, RemotePath, ResumeCheckpoint, SftpClient, SftpError, StatusCode, SyncOp,
+    TransferId, TransferOptions, TransferQueue, TransferSpec, TransferState, build_mkdir_targets,
+    build_transfer_specs, changed_since_scan, local_mkdir_rel, local_remove_batch,
+    remote_delete_scans, sanitize_component,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -434,6 +435,8 @@ enum Msg {
         removed: usize,
         mkdirs: usize,
         failed: usize,
+        /// Deletes left undone because the item changed after the scan.
+        skipped_changed: usize,
         first_error: Option<String>,
         cancelled: bool,
         touched_local: bool,
@@ -1479,6 +1482,10 @@ impl FilesView {
         );
     }
 
+    pub fn paused_transfers(&self) -> usize {
+        self.board.paused()
+    }
+
     pub fn unfinished_transfers(&self) -> usize {
         self.board.unfinished()
     }
@@ -2325,6 +2332,7 @@ impl FilesView {
                 removed,
                 mkdirs,
                 failed,
+                skipped_changed,
                 first_error,
                 cancelled,
                 touched_local,
@@ -2370,6 +2378,18 @@ impl FilesView {
                             "Sync complete: {removed} item{} deleted, {mkdirs} folder{} created.",
                             plural(removed as u64),
                             plural(mkdirs as u64),
+                        ),
+                        cx,
+                    );
+                }
+                if skipped_changed > 0 {
+                    self.toast(
+                        ToastLevel::Warning,
+                        format!(
+                            "{skipped_changed} item{} changed since the scan and {} left alone. Compare again to review {}.",
+                            plural(skipped_changed as u64),
+                            if skipped_changed == 1 { "was" } else { "were" },
+                            if skipped_changed == 1 { "it" } else { "them" },
                         ),
                         cx,
                     );
@@ -4009,7 +4029,7 @@ impl FilesView {
         local_mkdir_rels.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         let local_mkdir_rels: Vec<String> = local_mkdir_rels.into_iter().map(|(_, p)| p).collect();
 
-        let mut local_delete_rels: Vec<(usize, bool, String)> = actions
+        let mut local_delete_rels: Vec<(usize, bool, String, Option<EntryMeta>)> = actions
             .iter()
             .filter(|a| a.op == SyncOp::DeleteLocal)
             .map(|a| {
@@ -4017,6 +4037,7 @@ impl FilesView {
                     a.rel_path.matches('/').count(),
                     a.is_dir,
                     a.rel_path.clone(),
+                    a.scanned,
                 )
             })
             .collect();
@@ -4025,8 +4046,11 @@ impl FilesView {
                 .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| a.2.cmp(&b.2))
         });
-        let local_delete_rels: Vec<String> =
-            local_delete_rels.into_iter().map(|(_, _, p)| p).collect();
+        let local_delete_rels: Vec<(String, Option<EntryMeta>)> = local_delete_rels
+            .into_iter()
+            .map(|(_, _, p, s)| (p, s))
+            .collect();
+        let remote_delete_scans = remote_delete_scans(&actions, &remote_root);
 
         let has_side_ops = !remote_mkdirs.is_empty()
             || !local_mkdir_rels.is_empty()
@@ -4062,6 +4086,7 @@ impl FilesView {
             let mut removed = 0usize;
             let mut mkdirs = 0usize;
             let mut failed = 0usize;
+            let mut skipped_changed = 0usize;
             let mut first_error: Option<String> = None;
             let mut touched_local = false;
             let mut record_err = |who: String, msg: String| {
@@ -4124,6 +4149,7 @@ impl FilesView {
 
             // 3. Delete checked remote items (deepest-first, never following symlinks,
             //    non-recursive rmdir so unchecked children are never wiped).
+            let mut kept = KeptTracker::default();
             for rp in remote_deletes {
                 if cancel_task.is_cancelled() {
                     break;
@@ -4134,6 +4160,23 @@ impl FilesView {
                     r = client.lstat(&rp) => r,
                 };
                 match stat {
+                    Ok(a)
+                        if remote_delete_scans.get(&rp).is_some_and(|s| {
+                            changed_since_scan(
+                                s,
+                                remote_now_kind(&a),
+                                a.size,
+                                a.mtime.map(i64::from),
+                            )
+                        }) =>
+                    {
+                        skipped_changed += 1;
+                        kept.note_kept(rp.as_bytes());
+                    }
+                    // A child was left alone, so this folder is not empty: leave it too, quietly.
+                    Ok(_) if kept.blocks_dir(rp.as_bytes()) => {
+                        kept.note_kept(rp.as_bytes());
+                    }
                     Ok(a) if a.is_symlink() => {
                         record_err(
                             safe_text(rp.as_bytes()),
@@ -4178,27 +4221,23 @@ impl FilesView {
                 let root = lr.clone();
                 let cancel_blocking = cancel_task.clone();
                 let res = tokio::task::spawn_blocking(move || {
-                    let mut del = 0usize;
-                    let mut errs: Vec<(String, String)> = Vec::new();
-                    for rel in local_delete_rels {
-                        if cancel_blocking.is_cancelled() {
-                            break;
-                        }
-                        match local_remove_rel(&root, &rel) {
-                            Ok(true) => del += 1,
-                            Ok(false) => {}
-                            Err(e) => errs.push((
-                                safe_text(rel.as_bytes()),
-                                local::plain_io_op(&e, "remove"),
-                            )),
-                        }
-                    }
-                    (del, errs)
+                    let batch = local_remove_batch(&root, local_delete_rels, || {
+                        cancel_blocking.is_cancelled()
+                    });
+                    let errs: Vec<(String, String)> = batch
+                        .errors
+                        .iter()
+                        .map(|(rel, e)| {
+                            (safe_text(rel.as_bytes()), local::plain_io_op(e, "remove"))
+                        })
+                        .collect();
+                    (batch.removed, batch.skipped_changed, errs)
                 })
                 .await;
                 match res {
-                    Ok((d, errs)) => {
+                    Ok((d, sk, errs)) => {
                         removed += d;
+                        skipped_changed += sk;
                         if d > 0 {
                             touched_local = true;
                         }
@@ -4219,6 +4258,7 @@ impl FilesView {
                 removed,
                 mkdirs,
                 failed,
+                skipped_changed,
                 first_error,
                 cancelled,
                 touched_local,
@@ -6880,6 +6920,14 @@ impl FilesView {
             );
         }
         col.into_any_element()
+    }
+}
+/// What a server entry is now, for the re-check before a Compare & Sync delete.
+fn remote_now_kind(a: &nekoterm_core::ssh::sftp::Attrs) -> NowKind {
+    match a.file_type() {
+        FileType::File => NowKind::File,
+        FileType::Dir => NowKind::Dir,
+        _ => NowKind::Other,
     }
 }
 

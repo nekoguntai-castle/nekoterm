@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::store::Store;
 use crate::util::now_ms;
 
@@ -250,6 +250,20 @@ pub(crate) fn settings_map_on(c: &rusqlite::Connection) -> Result<Map<String, Va
     Ok(map)
 }
 
+/// Does `settings` hold a row for `key` whose value is not valid JSON (see [`settings_map_on`],
+/// which skips it)?
+fn row_is_corrupt(c: &rusqlite::Connection, key: &str) -> Result<bool> {
+    let mut stmt = c.prepare_cached("SELECT value FROM settings WHERE key = ?1")?;
+    let mut rows = stmt.query([key])?;
+    match rows.next()? {
+        Some(r) => {
+            let raw: String = r.get(0)?;
+            Ok(serde_json::from_str::<Value>(&raw).is_err())
+        }
+        None => Ok(false),
+    }
+}
+
 /// Which keys changed in one settings write.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsChange {
@@ -289,12 +303,44 @@ impl Store {
         Ok(AppSettings::from_map(self.settings_map()?))
     }
 
+    /// Is there a settings row for `key` whose value is not valid JSON? Such a row is skipped by
+    /// every read (it reads as the default), which is wrong for a security record: callers that
+    /// must not mistake it for "nothing stored" ask here.
+    pub fn setting_is_corrupt(&self, key: &str) -> Result<bool> {
+        self.with_conn(|c| row_is_corrupt(c, key))
+    }
+
+    /// [`Store::update_settings`], but refused with `Error::Invalid` (nothing written) when the
+    /// row for `guard_key` is present and unparseable, checked inside the same write transaction.
+    pub fn update_settings_guarded(
+        &self,
+        guard_key: &str,
+        f: impl FnOnce(&mut AppSettings),
+    ) -> Result<Vec<String>> {
+        self.update_settings_impl(Some(guard_key), f)
+    }
+
     /// Modify settings atomically. Only changed keys are written; subscribers
     /// are notified (after the commit, outside the database lock). Returns the
     /// changed keys.
     pub fn update_settings(&self, f: impl FnOnce(&mut AppSettings)) -> Result<Vec<String>> {
+        self.update_settings_impl(None, f)
+    }
+
+    fn update_settings_impl(
+        &self,
+        guard_key: Option<&str>,
+        f: impl FnOnce(&mut AppSettings),
+    ) -> Result<Vec<String>> {
         let mut changed = Vec::new();
         self.with_tx(|tx| {
+            if let Some(k) = guard_key {
+                if row_is_corrupt(tx, k)? {
+                    return Err(Error::Invalid(format!(
+                        "the stored value of the setting {k} is damaged; nothing was written"
+                    )));
+                }
+            }
             // Read inside the write transaction so a concurrent writer is never overwritten.
             let mut s = AppSettings::from_map(settings_map_on(tx)?);
             let before = s.to_map()?;
@@ -484,6 +530,66 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+
+    fn corrupt_row(store: &Store, key: &str) {
+        store
+            .with_conn(|c| {
+                c.execute(
+                    "INSERT INTO settings(key, value, updated_at) VALUES (?1, 'not json{', 0)",
+                    [key],
+                )?;
+                Ok(())
+            })
+            .expect("insert");
+    }
+
+    /// A row that is not valid JSON reads as "default" everywhere; the check for a security
+    /// record must still see it.
+    #[test]
+    fn a_corrupt_row_is_reported_and_a_good_or_missing_one_is_not() {
+        let store = Store::open_in_memory().expect("store");
+        assert!(!store.setting_is_corrupt("ui.some_key").expect("read"));
+        store
+            .set_setting_raw("ui.some_key", serde_json::json!(["a"]))
+            .expect("set");
+        assert!(!store.setting_is_corrupt("ui.some_key").expect("read"));
+        corrupt_row(&store, "ui.other_key");
+        assert!(store.setting_is_corrupt("ui.other_key").expect("read"));
+        assert!(!store.setting_is_corrupt("ui.some_key").expect("read"));
+    }
+
+    #[test]
+    fn a_guarded_update_refuses_over_a_corrupt_guard_row_and_only_then() {
+        let store = Store::open_in_memory().expect("store");
+        corrupt_row(&store, "ui.guarded");
+        let before: i64 = store
+            .with_conn(|c| Ok(c.query_row("SELECT COUNT(*) FROM settings", [], |r| r.get(0))?))
+            .expect("count");
+        let res = store.update_settings_guarded("ui.guarded", |s| {
+            s.extra
+                .insert("ui.guarded".into(), serde_json::json!(["x"]));
+        });
+        assert!(res.is_err(), "the corrupt row must not be overwritten");
+        let raw: String = store
+            .with_conn(|c| {
+                Ok(c.query_row(
+                    "SELECT value FROM settings WHERE key = 'ui.guarded'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("raw");
+        assert_eq!(raw, "not json{");
+        let after: i64 = store
+            .with_conn(|c| Ok(c.query_row("SELECT COUNT(*) FROM settings", [], |r| r.get(0))?))
+            .expect("count");
+        assert_eq!(before, after);
+        // Another key's corrupt row does not block a guarded update.
+        let ok = store.update_settings_guarded("ui.fine", |s| {
+            s.extra.insert("ui.fine".into(), serde_json::json!(["y"]));
+        });
+        assert!(ok.is_ok(), "the guard is about its own key only");
+    }
 
     #[test]
     fn auto_lock_has_one_clamp() {

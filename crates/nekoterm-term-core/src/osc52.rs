@@ -2,14 +2,17 @@
 //!
 //! Security model:
 //! - Default is `Write` ("write"): remote/local programs such as `tmux` or Neovim can write text
-//!   to the local clipboard.
+//!   to the local clipboard, but only from the focused pane of the focused window ([`write_allowed`]),
+//!   and each write shows a toast ([`TOAST`]).
 //! - Clipboard reads (`ClipboardLoad`) are ALWAYS refused so remote hosts can never read local
 //!   clipboard secrets.
 //! - Payloads larger than [`MAX_OSC52_BYTES`] (1 MiB) are dropped.
-//! - Rapid floods are rate-limited and only the latest pending write is kept (at most 1 MiB).
+//! - Rapid floods are rate-limited and only the newest pending write is kept (at most 1 MiB).
 //! - Clipboard contents are never written to logs or `Debug` output.
 
 use nekoterm_store::settings::AppSettings;
+use std::collections::HashMap;
+use std::hash::Hash;
 use std::time::{Duration, Instant};
 
 /// Generic settings key for OSC 52 clipboard access.
@@ -51,6 +54,56 @@ pub fn chosen(s: &AppSettings) -> Osc52Mode {
         .map_or(Osc52Mode::Write, parse)
 }
 
+/// The toast shown when a program set the clipboard (never the text itself).
+pub const TOAST: &str = "Clipboard set by the remote";
+
+/// Shown (at most once per pane per [`BLOCKED_TOAST_GAP`]) when a write from a pane without focus was
+/// refused. Never the text.
+pub const BLOCKED_TOAST: &str = "Clipboard write from a background tab was blocked";
+
+/// A pane that keeps writing the clipboard gets one "set" toast per this long.
+pub const SET_TOAST_GAP: Duration = Duration::from_secs(5);
+
+/// A pane that keeps trying from the background gets one "blocked" toast per this long.
+pub const BLOCKED_TOAST_GAP: Duration = Duration::from_secs(120);
+
+/// At most one thing per key (a pane) per `gap`: keeps a hostile pane from filling the screen with
+/// toasts. Keys that are older than the gap are forgotten, so it stays as small as the number of
+/// panes that were active lately.
+#[derive(Debug)]
+pub struct PaneGate<K> {
+    last: HashMap<K, Instant>,
+    gap: Duration,
+}
+
+impl<K: Hash + Eq + Copy> PaneGate<K> {
+    pub fn new(gap: Duration) -> Self {
+        Self {
+            last: HashMap::new(),
+            gap,
+        }
+    }
+
+    /// May `key` have one now? Counts as taken when it says yes.
+    pub fn allow(&mut self, key: K, now: Instant) -> bool {
+        let gap = self.gap;
+        self.last
+            .retain(|_, at| now.saturating_duration_since(*at) < gap);
+        if self.last.contains_key(&key) {
+            return false;
+        }
+        self.last.insert(key, now);
+        true
+    }
+}
+
+/// May an OSC 52 write from a pane reach the clipboard now? Only from the pane that has keyboard
+/// focus (the active pane of the shown tab, not hidden by a zoom) in the window that has focus: a
+/// background pane or tab could otherwise replace what the user copied (paste-jacking).
+pub fn write_allowed(pane_focused_and_active: bool, window_active: bool) -> bool {
+    pane_focused_and_active && window_active
+}
+
 /// Bounded single-slot queue with token-bucket rate limiting for OSC 52 clipboard writes.
 /// Intentionally omits `Debug` on the payload so clipboard contents never appear in logs.
 pub struct ClipboardQueue {
@@ -80,7 +133,8 @@ impl std::fmt::Debug for ClipboardQueue {
 
 impl ClipboardQueue {
     /// Queue a clipboard write if within [`MAX_OSC52_BYTES`] and allowed by the rate limit.
-    /// Returns `true` if accepted, `false` if dropped.
+    /// Returns `true` if it is a new write (the caller wakes the UI), `false` if it was over the
+    /// limit (it then still replaces an older write that waits, see below) or too large.
     pub fn push_at(&mut self, now: Instant, text: String) -> bool {
         if text.len() > MAX_OSC52_BYTES {
             return false;
@@ -102,6 +156,12 @@ impl ClipboardQueue {
             }
         }
         if self.tokens == 0 {
+            // Over the limit: not a new write for the caller to announce, but the newest text
+            // replaces an older one that still waits (the last yank is what the user means). With
+            // nothing waiting it is dropped: nothing would tell the UI to look for it.
+            if let Some(pending) = self.pending.as_mut() {
+                *pending = text;
+            }
             return false;
         }
         self.tokens -= 1;
@@ -153,13 +213,51 @@ mod tests {
         for i in 0..BURST_CAP {
             assert!(q.push_at(t0, format!("msg-{i}")));
         }
-        // Burst exhausted: next write at t0 is dropped, latest kept is msg-3.
+        // Burst exhausted: the next write is not counted as a new one, but it replaces the older
+        // write still waiting: the newest text is what the program wanted on the clipboard.
         assert!(!q.push_at(t0, "flood".into()));
-        assert_eq!(q.take().as_deref(), Some("msg-3"));
+        assert_eq!(q.take().as_deref(), Some("flood"));
+
+        // With nothing waiting, a write over the limit is dropped (it would sit unannounced).
+        assert!(!q.push_at(t0, "late-flood".into()));
+        assert!(q.take().is_none());
 
         // After one refill interval, one write is accepted again.
         assert!(q.push_at(t0 + REFILL_INTERVAL, "after".into()));
         assert_eq!(q.take().as_deref(), Some("after"));
+    }
+
+    #[test]
+    fn a_write_is_allowed_only_from_the_focused_pane_of_the_focused_window() {
+        assert!(write_allowed(true, true));
+        assert!(!write_allowed(false, true), "a background pane or tab");
+        assert!(
+            !write_allowed(true, false),
+            "the window is not the active one"
+        );
+        assert!(!write_allowed(false, false));
+    }
+
+    #[test]
+    fn a_gate_lets_one_through_per_key_per_gap_and_forgets_old_keys() {
+        let gap = Duration::from_secs(5);
+        let mut g = PaneGate::new(gap);
+        let t0 = Instant::now();
+        assert!(g.allow(1u32, t0));
+        assert!(
+            !g.allow(1, t0 + Duration::from_secs(1)),
+            "a burst is one toast"
+        );
+        assert!(
+            g.allow(2, t0 + Duration::from_secs(1)),
+            "another pane has its own"
+        );
+        assert!(!g.allow(1, t0 + Duration::from_secs(4)));
+        assert!(g.allow(1, t0 + gap), "after the gap it may again");
+        assert!(!g.allow(1, t0 + gap + Duration::from_secs(1)));
+        // Old keys are dropped when the gate is used again.
+        assert!(g.allow(3, t0 + gap * 3));
+        assert_eq!(g.last.len(), 1);
     }
 
     #[test]

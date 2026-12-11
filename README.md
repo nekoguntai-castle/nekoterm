@@ -156,7 +156,7 @@ nekoterm ssh [-p port] [-l user] [-i identity-file] [user@]host[:port]
 nekoterm ssh://user@host:2222      # confirms before connecting
 nekoterm --bookmark <name-or-id>
 nekoterm --dir <path>
-nekoterm --mcp                     # read-only stdio MCP server (zero secrets)
+nekoterm --mcp                     # read-only stdio MCP server (zero secrets; quick commands: name and description only, never the text)
 ```
 
 ---
