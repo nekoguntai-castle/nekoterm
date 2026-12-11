@@ -63,9 +63,10 @@ enum Remote {
 enum Outcome {
     Ok,
     Fail,
-    /// An error after the write landed (the final lstat of `upload_from_edit`). The real code
-    /// then reads the server copy, finds our snapshot and reports Uploaded (`landed_baseline`),
-    /// so the model only traces it; it ends as `Ok`.
+    /// An error after the write landed (the final lstat of `upload_from_edit`) and the read of the
+    /// server copy back failed too (`landed_copy`): the server has our file, the session's
+    /// baseline was not updated. When the read back works the real code reports Uploaded
+    /// (`landed_baseline`) and the model ends it as `Ok`.
     FailAfterWrite,
     Conflict,
     NotFile,
@@ -106,6 +107,10 @@ struct File {
     /// What the server has of ours.
     server: Vec<u8>,
     remote_state: Remote,
+    /// The server has our own write that the session's baseline does not know (FailAfterWrite,
+    /// not recovered): the next upload reports "changed on the server" (spec: `own`; a known
+    /// follow-up, RemoteEditBaseline.cfg).
+    own: bool,
     /// Reading the file fails for good (spec: `rbad`); only the ignored test sets it.
     read_broken: bool,
     discarded: bool,
@@ -130,6 +135,9 @@ struct Sim {
     kept_seen: HashMap<PathBuf, Vec<u8>>,
     /// Bugs to inject so the checks can be shown to fire (test-only knob, see the tests).
     bug: Option<Bug>,
+    /// Conflicts reported for our own earlier write (FailAfterWrite whose read back failed): the
+    /// known follow-up of RemoteEditBaseline.cfg, counted so it is not hidden.
+    known_false_conflicts: u32,
 }
 
 /// Deliberate mistakes in the driver, to show the invariants fire.
@@ -177,6 +185,7 @@ impl Sim {
             latest: Vec::new(),
             server: Vec::new(),
             remote_state: Remote::Same,
+            own: false,
             read_broken: false,
             discarded: false,
             task: None,
@@ -195,6 +204,7 @@ impl Sim {
             ask: None,
             kept_seen: HashMap::new(),
             bug: None,
+            known_false_conflicts: 0,
         }
     }
 
@@ -355,12 +365,17 @@ impl Sim {
             read_edit_snapshot(&local, stamp, &snap)
         };
         let s = self.mgr.find_by_id_mut(id).expect("session");
+        if res.is_ok() {
+            s.read_succeeded();
+        }
         match res {
             Err(EditReadError::TooLarge) => unreachable!("small files"),
-            Err(EditReadError::Io(_)) => {
+            Err(EditReadError::Io(_) | EditReadError::Snapshot(_)) => {
                 let _ = std::fs::remove_file(&snap);
-                s.read_failed(stamp);
-                self.trace.push(format!("read_done {i}: read error"));
+                // Quiet retries first (EditSession::read_error), then shown.
+                let lasting = s.read_error(stamp, UnsentReason::ReadFailed);
+                self.trace
+                    .push(format!("read_done {i}: read error (lasting {lasting})"));
             }
             Err(_) => {
                 let _ = std::fs::remove_file(&snap);
@@ -404,9 +419,11 @@ impl Sim {
         };
         let fail = self.rng.below(6) == 0;
         let remote = self.files[i].remote_state;
+        let own = self.files[i].own;
         // The write happens when the server copy matches the baseline (or the user chose to
-        // overwrite).
-        let can_write = remote == Remote::Same || (force && remote == Remote::Changed);
+        // overwrite): `own` is a server copy that does not.
+        let can_write =
+            (remote == Remote::Same && (!own || force)) || (force && remote == Remote::Changed);
         let outcome = if fail {
             if can_write && self.rng.below(2) == 0 {
                 Outcome::FailAfterWrite
@@ -415,25 +432,29 @@ impl Sim {
             }
         } else {
             match remote {
+                Remote::Same if own && !force => {
+                    self.known_false_conflicts += 1;
+                    Outcome::Conflict
+                }
                 Remote::Same => Outcome::Ok,
                 Remote::Changed if force => Outcome::Ok,
                 Remote::Changed => Outcome::Conflict,
                 Remote::NotFile => Outcome::NotFile,
             }
         };
+        // After an error that came after the write, `upload_from_edit` reads the server copy
+        // back: when it is our snapshot the upload is reported as done (recovered); when that
+        // read fails too the error stands and the baseline stays old.
+        let recovered = outcome == Outcome::FailAfterWrite && self.rng.below(2) == 0;
         if matches!(outcome, Outcome::Ok | Outcome::FailAfterWrite) {
+            self.files[i].own = outcome == Outcome::FailAfterWrite && !recovered;
             self.files[i].server = std::fs::read(&snap).expect("snapshot");
             self.files[i].remote_state = Remote::Same;
         }
-        self.trace
-            .push(format!("upload_step {i}: {outcome:?} (force {force})"));
-        // After an error that came after the write, `upload_from_edit` reads the server copy,
-        // finds the snapshot and reports Uploaded with the new baseline.
-        let outcome = if outcome == Outcome::FailAfterWrite {
-            Outcome::Ok
-        } else {
-            outcome
-        };
+        self.trace.push(format!(
+            "upload_step {i}: {outcome:?} (force {force}, recovered {recovered})"
+        ));
+        let outcome = if recovered { Outcome::Ok } else { outcome };
         self.files[i].task = Some(Task::Ack {
             stamp,
             hash,
@@ -621,10 +642,11 @@ impl Sim {
                 continue;
             }
             if let Some(Task::Up { snap, force, .. }) = &f.task
-                && (*force || (f.remote_state == Remote::Same))
+                && (*force || (f.remote_state == Remote::Same && !f.own))
                 && let Ok(b) = std::fs::read(snap)
             {
                 f.server = b;
+                f.own = false;
                 n += 1;
             }
         }

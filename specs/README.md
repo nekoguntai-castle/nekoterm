@@ -87,7 +87,8 @@ stop or a crash can fall between the server writing the file and the app recordi
 saves, two crashes) run on pull requests, `RemoteEditLive.cfg` (one file, two saves, one crash)
 checks liveness, `RemoteEditBig.cfg` (two files, one save each, two crashes) nightly. The constants `LastingReadError` (a file that stays unreadable) and `FailAfterWrite` (an upload that errors after its write landed) switch those behaviours on; `FailAfterWrite` is off in the three liveness configs because it doubles their size (`RemoteEditLive.cfg` took 3 min 54 s with it, 39 s without) and changes nothing for them.
 `RemoteEditConflict.cfg`, `RemoteEditReadErr.cfg` and `RemoteEditBaseline.cfg` each check one
-property that used to fail and now passes (see below).
+property that used to fail; the first two now pass, the third still fails for the lost-connection
+case (see below).
 
 Left out: the download and its cancel (`pending`); the content hash (a save that leaves the
 bytes equal to the server's, which the code treats as uploaded); a second server change while the
@@ -135,8 +136,9 @@ is for the current version (`whyc`; a save makes it false and the next poll clea
 a stale reason does not count as the answer to the new save. A mutant that never polls a file that
 has a reason is caught.
 
-Three expected failures found by the model were fixed (the configs stay, now `pass` in
-`models.txt`; each would fail again if its fix were removed):
+Three expected failures found by the model: two were fixed (the configs stay, now `pass` in
+`models.txt`; each would fail again if its fix were removed), one is fixed except for the lost
+connection (`fail:ConflictIsReal` stays in `models.txt`):
 
 `RemoteEditConflict.cfg`, `ConflictGetsAnswered`: a conflict ("the server changed the file too,
 waiting for you") is answered, or its session ends. It used to fail: the link going to Connecting
@@ -145,25 +147,35 @@ poll and `rearm_unsent` skipped the session and nothing could open the question 
 `set_link` drops the conflict with the question (`EditSession::drop_conflict_to_reask`, called
 from `close_edit_conflict_dialogs_for_link_change`; not while an "Overwrite" upload runs), so the
 next `rearm_unsent` uploads the file again, the upload checks the server, and the question opens
-again if the server still differs. In the spec `Connecting` drops `cfl` with `dlg`. (Second path:
-`force_upload_edit` with an upload already running used to return after the click had removed the
-question; it now opens the question again. That case is not reachable in the model.)
+again if the server still differs. The dropped session goes back to "saved, not uploaded yet" with
+`local_handled` set to `uploaded` (also when no upload was ever recorded, which `rearm_unsent`
+would skip), and the old "server copy kept" reason is cleared. In the spec `Connecting` drops
+`cfl` with `dlg`, resets `hnd` to `up` and the reason. `force_upload_edit` uses its answer once
+(it bumps the dialog sequence, so a repeated click is stale) and returns silently when an upload
+is running: that upload's result settles the session.
 
 `RemoteEditReadErr.cfg` (`LastingReadError = TRUE`), `SavedEditSettles`: a file that becomes
 unreadable for good (permissions, a disk fault). It used to be read again every two polls with
 nothing shown. Now `on_edit_read` on an `Io` error calls `EditSession::read_failed`: the stamp is
 handled, the reason is "could not read the file" and a toast says so once; a new save is a new
-stamp and is read again. A read that fails because the file changed stays silent and is retried.
+stamp and is read again. The first two failures of one stamp are retried quietly
+(`READ_RETRIES`; the count resets on a new stamp or a successful read), as is a read that fails
+because the file changed. A failure to write our own copy for the upload (the local temporary
+folder) has its own reason, "could not save a copy for upload". The spec does not count the quiet
+retries: `ReadBad` is the lasting failure after them.
 
 `RemoteEditBaseline.cfg` (`FailAfterWrite = TRUE`), `ConflictIsReal` (an invariant): an upload
 that errors after the rename landed (the final `lstat`) used to leave the session's baseline old,
 so the next save reported "changed on the server" for our own write. Now `upload_from_edit`, on
-an error other than a cancel, reads the server copy and, when it is the snapshot (`landed_baseline`:
-same content hash), reports `Uploaded` with the new baseline. Not covered: when that recovery
-read fails too (the connection is gone as well), the error stays and the baseline stays old, so
-a later save after the link is back can still report a false conflict (the owner can answer
-Overwrite; no edit is lost). The spec treats the recovery as always working, so with
-`FailAfterWrite` an upload either fails before the write or ends as a plain success.
+an error other than a cancel (and not when the transfer was cancelled: `landed_copy` is skipped),
+reads the server copy back and, when it is the snapshot (`landed_baseline`: same content hash),
+reports `Uploaded` with the new baseline and the same mode warning as a normal upload
+(`mode_warning`). The spec models both outcomes: recovered (a plain success) or the read back
+failing too (the connection is gone as well): the error stays, the baseline stays old (`own`),
+and a later save can report a false conflict (the owner can answer Overwrite; no edit is lost).
+`ConflictIsReal` therefore still fails with `FailAfterWrite`, and `models.txt` keeps
+`fail:ConflictIsReal` for this lost-connection case (tracker follow-up). The Rust model picks
+recovered or not at random and counts the false conflicts it reports (`known_false_conflicts`).
 
 Not modelled in any config: a server change that is also an own write on top of another change.
 
