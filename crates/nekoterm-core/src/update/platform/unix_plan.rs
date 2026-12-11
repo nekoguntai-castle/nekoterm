@@ -72,7 +72,8 @@ cleanup() {
     open -n "$app" || true
   fi
 }
-trap cleanup EXIT HUP INT TERM
+trap cleanup EXIT
+trap 'exit 130' HUP INT TERM
 
 i=0
 while kill -0 "$pid" 2>/dev/null; do
@@ -134,9 +135,11 @@ hdiutil detach "$mnt" -quiet || hdiutil detach -force "$mnt" >/dev/null 2>&1 || 
 rmdir "$mnt" >/dev/null 2>&1 || true
 mnt=""
 rm -f "$dmg" || true
-echo "relaunching $app"
-relaunched=1
-open -n "$app"
+if [ "$relaunched" -eq 0 ]; then
+  relaunched=1
+  echo "relaunching $app"
+  open -n "$app"
+fi
 "#;
 
 /// Detached POSIX `/bin/sh` script for Linux `.tar.gz` updates.
@@ -219,7 +222,8 @@ cleanup() {
   fi
   rm -rf "$staged" >/dev/null 2>&1 || true
 }
-trap cleanup EXIT HUP INT TERM
+trap cleanup EXIT
+trap 'exit 130' HUP INT TERM
 
 i=0
 while kill -0 "$pid" 2>/dev/null; do
@@ -277,9 +281,11 @@ rm -rf "$old_assets" "$old_licenses" || true
 rm -rf "$staged" || true
 rm -f "$tarball" || true
 
-echo "relaunching $cur_bin"
-relaunched=1
-nohup "$cur_bin" </dev/null >/dev/null 2>&1 &
+if [ "$relaunched" -eq 0 ]; then
+  relaunched=1
+  echo "relaunching $cur_bin"
+  nohup "$cur_bin" </dev/null >/dev/null 2>&1 &
+fi
 "#;
 
 /// Clean POSIX absolute path check that works identically in Windows and Unix unit tests.
@@ -1607,9 +1613,7 @@ mod tests {
     #[test]
     fn static_updater_scripts_register_traps_early_and_cover_full_rollback() {
         // Linux script: trap must precede the wait loop so timeout (exit 4) cleans up $staged.
-        let trap_pos = STATIC_LINUX_SCRIPT
-            .find("trap cleanup EXIT HUP INT TERM")
-            .unwrap();
+        let trap_pos = STATIC_LINUX_SCRIPT.find("trap cleanup EXIT\n").unwrap();
         let wait_pos = STATIC_LINUX_SCRIPT.find("while kill -0 \"$pid\"").unwrap();
         assert!(trap_pos < wait_pos);
 
@@ -1634,9 +1638,7 @@ mod tests {
         }
 
         // macOS script: trap precedes wait loop, cleanup restores $old_app when moved_old=1, rm -rf checked.
-        let mac_trap = STATIC_MACOS_SCRIPT
-            .find("trap cleanup EXIT HUP INT TERM")
-            .unwrap();
+        let mac_trap = STATIC_MACOS_SCRIPT.find("trap cleanup EXIT\n").unwrap();
         let mac_wait = STATIC_MACOS_SCRIPT.find("while kill -0 \"$pid\"").unwrap();
         assert!(mac_trap < mac_wait);
         for needle in [
