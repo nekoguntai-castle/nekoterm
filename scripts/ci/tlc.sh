@@ -17,11 +17,18 @@ tools="$(cd "$tools" && pwd)"
 
 jre_url='https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jre_x64_linux_hotspot_21.0.13.1_2.tar.gz'
 jre_sha='18f44fab9065217f3ba61d0eef8a7b5f3c3713aa7293001b0d4ac10ede3850f0'
-tla_url='https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar'
-# Upstream republished the v1.8.0 release on 2026-12-11 (build 6926ea7) with a new jar under the
-# same tag; the first build (ee917f6) had 28db9aef... The pin caught it: re-check the digest GitHub
-# shows for the asset before changing this.
-tla_sha='774754af3f523cc7c33185fe54af8db09323031c838aa04f27722340254a9017'
+tla_url='https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar'
+# v1.7.4 is the latest non-prerelease TLA+ release. v1.8.0 is a prerelease that upstream re-uploads
+# under the same tag (three different jars on 2026-12-10/11), so a pin on it breaks without notice.
+tla_sha='936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88'
+
+# TLC 1.7.x does not name the property in "Temporal properties were violated", so an expected
+# liveness failure is accepted only when the config checks exactly that one property.
+only_property() { # cfg file -> the names after PROPERTY/PROPERTIES, space-separated
+  tr -d '\r' < "$1" | awk '
+    /^[[:space:]]*[A-Z_]+([[:space:]]|$)/ { on = ($1 ~ /^PROPERT(Y|IES)$/); sub(/^[[:space:]]*[A-Z_]+/, "") }
+    on { for (i = 1; i <= NF; i++) if ($i !~ /^\\\*/) print $i }' | sort -u | paste -sd' '
+}
 
 fetch() { # url sha256 out
   if [ -f "$3" ] && echo "$2  $3" | sha256sum -c --status; then return 0; fi
@@ -68,8 +75,10 @@ while read -r spec cfg expected when; do
   if [ "$expected" = pass ] && [ "$code" -eq 0 ]; then
     echo "ok: $cfg (${secs}s)"
   elif [[ "$expected" == fail:* ]] && { [ "$code" -eq 12 ] || [ "$code" -eq 13 ]; } \
-      && grep -qE "(Invariant|Temporal propert(y|ies)|Action property) ${expected#fail:} (is|was|were) violated" \
-          "$tools/${cfg%.cfg}.log"; then
+      && { grep -qE "(Invariant|Temporal property|Action property) ${expected#fail:} (is|was) violated" \
+             "$tools/${cfg%.cfg}.log" \
+           || { [ "$code" -eq 13 ] && grep -q 'Temporal properties were violated' "$tools/${cfg%.cfg}.log" \
+                && [ "$(only_property "specs/$cfg")" = "${expected#fail:}" ]; }; }; then
     echo "ok: $cfg found the known violation of ${expected#fail:} (${secs}s)"
   else
     echo "FAIL: $cfg exit $code, expected $expected (${secs}s); full output:"
