@@ -1561,6 +1561,30 @@ mod tests {
     }
 
     #[test]
+    fn a_legacy_row_with_an_unsafe_id_does_not_abort_a_move_of_other_rows() {
+        let s = st();
+        let g = s.create_group("G", None).unwrap();
+        let old = s.create_bookmark(ssh("old", "h1", "u")).unwrap();
+        let other = s.create_bookmark(ssh("other", "h2", "u")).unwrap();
+        // Only an older native import could write such an id.
+        let bad = "old\u{1b}id".to_string();
+        s.with_conn(|c| {
+            c.execute(
+                "UPDATE bookmarks SET id = ?1, data = json_set(data, '$.id', ?1) WHERE id = ?2",
+                params![bad, old.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        s.bulk_move(&[other.id.clone(), bad], Some(&g.id))
+            .expect("a stored id is not checked again on update");
+        assert_eq!(
+            s.get_bookmark(&other.id).unwrap().group_id.as_deref(),
+            Some(g.id.as_str())
+        );
+    }
+
+    #[test]
     fn a_failed_bulk_create_in_a_new_group_leaves_no_group_and_no_bookmark() {
         let s = st();
         let good = ssh("good", "h1", "u");
