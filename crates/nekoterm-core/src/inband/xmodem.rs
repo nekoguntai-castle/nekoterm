@@ -74,6 +74,8 @@ const XMODEM_NAME: &str = "xmodem.bin";
 const BAD_FRAME_QUIET: Duration = Duration::from_millis(300);
 /// Two or more CAN in a row followed by this much silence are a cancel.
 const CAN_QUIET: Duration = Duration::from_millis(250);
+/// Text bytes after a run of CAN at the start of the input that make it a cancel without waiting.
+const CAN_TEXT: usize = 8;
 /// The sender waits this long past its retry time for the answer to the closing header: a receiver
 /// that dropped it short asks for it again on a timer of its own, about as long as ours.
 const FINAL_GRACE: Duration = Duration::from_secs(1);
@@ -86,6 +88,11 @@ const HUNT_GARBAGE: usize = 16;
 const EOT_CLOSED_MIN: Duration = Duration::from_secs(30);
 /// The receiver purges a noisy line for at most this long after a damaged frame, then NAKs anyway.
 const PURGE_CAP: Duration = Duration::from_secs(3);
+
+/// A byte a shell or bootloader prints after a cancel (text, line ends, backspace, escape, bell).
+fn can_text(b: u8) -> bool {
+    matches!(b, 0x20..=0x7e | b'\r' | b'\n' | b'\t' | 0x08 | 0x07 | 0x1b)
+}
 
 fn checksum(data: &[u8]) -> u8 {
     data.iter().fold(0u8, |a, &b| a.wrapping_add(b))
@@ -169,6 +176,10 @@ pub struct Receiver {
     quiet_until: Option<Instant>,
     /// Two or more CAN in a row were seen; a cancel unless other bytes follow before this moment.
     can_at: Option<Instant>,
+    /// A run of CAN began the input (right after our prompt, ACK or NAK): the text bytes that came
+    /// after it so far. A cancel once the line is quiet for `CAN_QUIET` or [`CAN_TEXT`] text bytes
+    /// followed; data after the run (not text) means it was frame data that lost its first bytes.
+    can_hold: Option<Vec<u8>>,
     /// The transfer ended on a run of CAN: the rest of that run is not the terminal's.
     can_ended: bool,
     /// Bytes received since our last prompt, NAK or ACK went out (a CAN run that is all of them is a cancel).
@@ -231,6 +242,7 @@ impl Receiver {
             purge_since: None,
             quiet_until: None,
             can_at: None,
+            can_hold: None,
             can_ended: false,
             since_prompt: 0,
             probe: None,
@@ -294,6 +306,9 @@ impl Receiver {
         self.buf.clear();
         self.quiet_until = None;
         self.can_at = None;
+        if let Some(h) = self.can_hold.take() {
+            self.rest.extend_from_slice(&h);
+        }
         self.prompt = None;
         self.next_retry = None;
     }
@@ -499,33 +514,54 @@ impl Receiver {
     }
 
     /// Track a run of CAN bytes seen between frames. Right after a good frame or our own prompt
-    /// (nothing hunted yet) a run of two or more is a cancel at once, whatever follows (bootloaders
-    /// send CAN CAN and then text). While hunting through data after damage, 0x18 data bytes are
-    /// common, so there a run of two or more is a cancel only once the line goes quiet (see `tick`),
-    /// or at once when five or more are followed by a backspace (what lrz and sz send).
+    /// (nothing hunted yet) a run of two or more is a cancel, and so is what follows it when that is
+    /// text or silence (a bootloader sends CAN CAN and then text, or nothing); but frame data that
+    /// lost its first bytes can start with 0x18 0x18 too and goes on at line speed, so there the
+    /// decision waits for the next bytes (see `can_hold`). While hunting through data after damage,
+    /// 0x18 data bytes are common, so there a run of two or more is a cancel only once the line goes
+    /// quiet (see `tick`). Five or more followed by a backspace (what lrz and sz send) cancel at once.
     fn track_can(&mut self, io: &mut Io, b: u8) {
         if b == CAN {
+            if self.can_hold.as_ref().is_some_and(|h| !h.is_empty()) {
+                // A CAN after text: not a cancel's tail but data.
+                self.can_hold = None;
+                self.can_at = None;
+                self.cans = 0;
+            }
             self.cans = self.cans.saturating_add(1);
             if self.cans >= 2 {
                 if self.hunted == 0
                     && self.quiet_until.is_none()
                     && self.since_prompt == u32::from(self.cans)
                 {
-                    self.can_ended = true;
-                    self.abort(io, FailReason::RemoteCancelled(String::new()), false);
-                } else {
-                    self.can_at = Some(io.now + CAN_QUIET);
+                    self.can_hold.get_or_insert_with(Vec::new);
                 }
+                self.can_at = Some(io.now + CAN_QUIET);
             }
             return;
         }
         let run = self.cans;
         self.cans = 0;
-        self.can_at = None;
         if b == 0x08 && run >= 5 {
+            self.can_at = None;
             self.rest.push(b);
             self.abort(io, FailReason::RemoteCancelled(String::new()), false);
+            return;
         }
+        if let Some(h) = self.can_hold.as_mut() {
+            if can_text(b) {
+                h.push(b);
+                if h.len() >= CAN_TEXT {
+                    self.abort(io, FailReason::RemoteCancelled(String::new()), false);
+                } else {
+                    self.can_at = Some(io.now + CAN_QUIET);
+                }
+                return;
+            }
+            // Binary right after the run: frame data, not a cancel.
+            self.can_hold = None;
+        }
+        self.can_at = None;
     }
 
     fn good(&mut self, io: &Io) {
@@ -682,6 +718,7 @@ impl Receiver {
     fn on_eot(&mut self, io: &mut Io) {
         self.cans = 0;
         self.can_at = None;
+        self.can_hold = None;
         if self.state == RState::AwaitHeader
             && self.eot_closed.is_some_and(|t| {
                 io.now.saturating_duration_since(t)
@@ -833,6 +870,7 @@ impl Machine for Receiver {
                     SOH | STX => {
                         self.cans = 0;
                         self.can_at = None;
+                        self.can_hold = None;
                         self.eot_seen = false;
                         self.heard_frame = true;
                         self.buf.push(b);
@@ -1029,6 +1067,8 @@ enum SState {
 /// How long a request byte must stand alone: silence before and after it (or only line ends or
 /// other request bytes next to it).
 const REQUEST_QUIET: Duration = Duration::from_millis(200);
+/// How old the closing header must be before a lone `C` after it counts as a request for it again.
+const FINAL_C_HOLD: Duration = Duration::from_millis(1500);
 /// Requests of the same kind, standing alone, before a manual sender writes anything.
 const REQUESTS_NEEDED: u32 = 2;
 
@@ -1193,6 +1233,13 @@ pub struct Sender {
     nak_read: u64,
     resent_since_nak: bool,
     read_no: u64,
+    /// The read during which a header was last written: bytes of that same read were on the line
+    /// before the write, so none of them answers it (a duplicated ACK and prompt after an EOT).
+    wrote_read: u64,
+    /// NAKs seen (in separate reads) while waiting for the prompt for the next header, and when the
+    /// last one came: the receiver did not take the EOT whose ACK we saw (that ACK was a stale one).
+    late_naks: u32,
+    late_nak_at: Option<Instant>,
     /// A `C` or `G` that ended a read while the closing header is unanswered: a request to send it
     /// again, unless text follows (the `C` of a shell prompt such as `C:\>`) before the quiet time ends.
     final_prompt: Option<(u8, Instant)>,
@@ -1240,6 +1287,9 @@ impl Sender {
             nak_read: 0,
             resent_since_nak: false,
             read_no: 0,
+            wrote_read: 0,
+            late_naks: 0,
+            late_nak_at: None,
             final_prompt: None,
             retries: 0,
             cans: 0,
@@ -1356,6 +1406,19 @@ impl Sender {
         self.end(io, ev, Phase::Done, false);
     }
 
+    /// When a lone `C` seen at `t` after the closing header counts as a request for it again: the line
+    /// stayed quiet for [`REQUEST_QUIET`], and the header is at least [`FINAL_C_HOLD`] old. A receiver
+    /// that dropped the header asks again only when its own timer runs out, seconds later; the first
+    /// bytes of a shell prompt come at once, and the rest of a slow one (a prompt command that takes
+    /// a moment) may follow later than the quiet time. Writing the header into a shell would be garbage.
+    fn final_prompt_due(&self, t: Instant) -> Instant {
+        let quiet = t + REQUEST_QUIET;
+        let aged = self
+            .resend_at
+            .and_then(|r| (r + FINAL_C_HOLD).checked_sub(self.limits.retry_timeout));
+        aged.map_or(quiet, |a| a.max(quiet))
+    }
+
     fn resendable(&self) -> bool {
         matches!(
             self.state,
@@ -1410,6 +1473,8 @@ impl Sender {
             }
         }
         io.out.extend_from_slice(&self.last);
+        self.wrote_read = self.read_no;
+        self.late_naks = 0;
         self.blk = 1;
         self.eot_naks = 0;
         self.last_eot_nak = None;
@@ -1520,6 +1585,8 @@ impl Sender {
 
     /// The receiver acknowledged the EOT: the file is stored.
     fn eot_acked(&mut self, io: &mut Io) {
+        self.late_naks = 0;
+        self.late_nak_at = None;
         self.wd.touch(io.now);
         self.retries = 0;
         self.resend_at = None;
@@ -1545,6 +1612,13 @@ impl Sender {
             (SState::WaitStart, _) => {
                 let is_request = matches!(b, CRC_CHAR | NAK) || (b == G_CHAR && self.ymodem);
                 self.gate.byte(b, is_request, io.now);
+            }
+            (SState::HeaderSent | SState::FinalHeaderSent, ACK)
+                if self.wrote_read == self.read_no =>
+            {
+                // Read together with the answer that made us write this header: it was on the line before
+                // the header, so it is a duplicate (the receiver answered a duplicated EOT twice). For
+                // the closing header it would end the batch before the receiver has seen the header.
             }
             (SState::HeaderSent, ACK) => {
                 self.wd.touch(io.now);
@@ -1607,6 +1681,9 @@ impl Sender {
                 self.last_eot_nak = Some(io.now);
                 self.nak_read = self.read_no;
                 self.eot_naks += 1;
+                // Only a live receiver sends a NAK: the repeats that follow are answers, not blind retries
+                // into a shell, so the cap on silent repeats starts over.
+                self.retries = 0;
 
                 if self.eot_naks > 1 {
                     self.resend(io);
@@ -1636,6 +1713,26 @@ impl Sender {
             (SState::AwaitNextHeader, CRC_CHAR | G_CHAR) => {
                 self.wd.touch(io.now);
                 self.send_next_header(io);
+            }
+            (SState::AwaitNextHeader, NAK) if self.ymodem && !self.g => {
+                // The receiver prompts for a header with `C`. A NAK, again and again, is its answer to
+                // the first EOT: the ACK we took for the EOT was a stale one. Send the EOT again (the
+                // receiver answers one it already took with ACK and the prompt).
+                let fresh = self
+                    .late_nak_at
+                    .is_none_or(|t| io.now.saturating_duration_since(t) >= NAK_DUP);
+                if !fresh {
+                    return;
+                }
+                self.late_nak_at = Some(io.now);
+                self.late_naks += 1;
+                if self.late_naks >= 2 {
+                    self.late_naks = 0;
+                    self.retries = 0;
+                    self.eot_naks = 0;
+                    self.last_eot_nak = None;
+                    self.send_eot(io);
+                }
             }
             (SState::FinalHeaderSent, ACK) => {
                 let ev = self.batch.finished();
@@ -1713,7 +1810,7 @@ impl Machine for Sender {
         if self.state == SState::FinalHeaderSent
             && self
                 .final_prompt
-                .is_some_and(|(_, t)| io.now >= t + REQUEST_QUIET)
+                .is_some_and(|(_, t)| io.now >= self.final_prompt_due(t))
         {
             self.final_prompt = None;
             self.resend(io);
@@ -1819,7 +1916,7 @@ impl Machine for Sender {
         } else {
             None
         };
-        let r = earliest(r, self.final_prompt.map(|(_, t)| t + REQUEST_QUIET));
+        let r = earliest(r, self.final_prompt.map(|(_, t)| self.final_prompt_due(t)));
         let g = if self.state == SState::WaitStart {
             self.gate.deadline()
         } else {
@@ -2701,6 +2798,10 @@ mod tests {
             } else {
                 h.input(&mut r, &[CAN, CAN]);
             }
+            // Silence decides it: nothing follows the run.
+            assert_eq!(r.phase(), Phase::Running);
+            h.now += CAN_QUIET;
+            h.tick(&mut r);
             assert_eq!(r.phase(), Phase::Aborted);
             assert!(matches!(
                 h.finals()[0],
@@ -2728,8 +2829,9 @@ mod tests {
         h.now += CAN_QUIET;
         h.tick(&mut r);
         assert_eq!(r.phase(), Phase::Running);
-        // Two CAN at a frame boundary are a cancel at once, whatever follows (a bootloader's
-        // "CAN CAN Aborted").
+        // Two CAN at a frame boundary followed by text are a cancel (a bootloader's "CAN CAN Aborted"):
+        // at once when the text goes on for [`CAN_TEXT`] bytes, or when the line goes quiet.
+        // (Replaces: "a cancel at once, whatever follows".)
         for cans in [2usize, 3, 4, 5, 9] {
             let (mut r, _s, mut h) = rx(Protocol::Xmodem(XmodemKind::Crc), Limits::default());
             h.pump(&mut r);
@@ -2743,6 +2845,9 @@ mod tests {
         let (mut r, _s, mut h) = rx(Protocol::Xmodem(XmodemKind::Crc), Limits::default());
         h.pump(&mut r);
         h.input(&mut r, &[CAN, CAN, b'q']);
+        assert_eq!(r.phase(), Phase::Running);
+        h.now += CAN_QUIET;
+        h.tick(&mut r);
         assert_eq!(r.phase(), Phase::Aborted);
         assert_eq!(r.take_rest(), b"q");
     }
@@ -3338,6 +3443,12 @@ mod tests {
         assert!(h.take_out().is_empty());
         h.now += REQUEST_QUIET;
         h.tick(&mut s);
+        assert!(
+            h.take_out().is_empty(),
+            "too soon after the header: could be a shell prompt"
+        );
+        h.now += FINAL_C_HOLD;
+        h.tick(&mut s);
         assert_eq!(h.take_out(), closing);
         assert_eq!(s.phase(), Phase::Running);
     }
@@ -3361,6 +3472,144 @@ mod tests {
         h.input(&mut s, &[ACK, b'C']);
         let hdr = h.take_out();
         assert_eq!(&hdr[3..5], b"b\0");
+    }
+
+    #[test]
+    fn frame_data_that_starts_18_18_after_a_prompt_is_not_a_cancel() {
+        // A frame that lost its SOH, block numbers and first bytes, whose payload starts 0x18 0x18,
+        // arrives right after our prompt: the data goes on at line speed, so it is no cancel.
+        let (mut r, _s, mut h) = rx(Protocol::Xmodem(XmodemKind::Crc), Limits::default());
+        h.pump(&mut r);
+        h.take_out();
+        let mut frame = vec![CAN, CAN];
+        frame.extend((0..126u8).map(|i| i.wrapping_mul(37).wrapping_add(1) | 0x80));
+        frame.extend_from_slice(&[0x12, 0x34]);
+        h.input(&mut r, &frame);
+        assert_eq!(r.phase(), Phase::Running);
+        h.now += CAN_QUIET;
+        h.tick(&mut r);
+        assert_eq!(r.phase(), Phase::Running);
+        // The sender's resend after our NAK or prompt is taken as usual.
+        h.now += Limits::default().retry_timeout;
+        h.tick(&mut r);
+        h.take_out();
+        h.input(&mut r, &block(1, b"abc", true, SUB));
+        assert_eq!(r.phase(), Phase::Running);
+        assert_eq!(h.take_out(), [ACK]);
+        // Data that begins with a few text-like bytes after the run is binary soon enough as well.
+        let (mut r, _s, mut h) = rx(Protocol::Xmodem(XmodemKind::Crc), Limits::default());
+        h.pump(&mut r);
+        h.input(&mut r, &[CAN, CAN, b'a', b'b', 0x00, 0xFF, 0x10, b'c']);
+        h.now += CAN_QUIET;
+        h.tick(&mut r);
+        assert_eq!(r.phase(), Phase::Running);
+        // A cancel followed by a prompt and then silence, text split across reads, is still one.
+        let (mut r, _s, mut h) = rx(Protocol::Xmodem(XmodemKind::Crc), Limits::default());
+        h.pump(&mut r);
+        h.input(&mut r, &[CAN, CAN, b'\r']);
+        h.input(&mut r, b"\n$ ");
+        assert_eq!(r.phase(), Phase::Running);
+        h.now += CAN_QUIET;
+        h.tick(&mut r);
+        assert_eq!(r.phase(), Phase::Aborted);
+        assert_eq!(r.take_rest(), b"\r\n$ ");
+    }
+
+    #[test]
+    fn a_prompt_split_after_the_c_is_not_answered_with_binary_when_the_rest_is_late() {
+        // The `C` of a shell prompt, and the rest of it more than REQUEST_QUIET later (a prompt
+        // command that takes a moment): nothing is written to the shell meanwhile.
+        let (mut s, mut h) = ymodem_sender(vec![MemSource::file("a", vec![1; 10])]);
+        h.pump(&mut s);
+        h.input(&mut s, &[ACK]);
+        h.pump(&mut s);
+        h.input(&mut s, &[NAK]);
+        h.take_out();
+        h.input(&mut s, &[ACK, b'C']);
+        h.take_out();
+        h.input(&mut s, b"C");
+        h.now += REQUEST_QUIET + Duration::from_millis(100);
+        h.tick(&mut s);
+        assert!(h.take_out().is_empty(), "nothing is written to the shell");
+        h.input(&mut s, b":\\>");
+        assert_eq!(s.phase(), Phase::Done);
+        assert!(h.take_out().is_empty());
+        assert_eq!(s.take_rest(), b"C:\\>");
+    }
+
+    #[test]
+    fn a_duplicated_ack_and_prompt_after_an_eot_do_not_skip_the_header_answer() {
+        // The EOT was duplicated and the receiver answered each with ACK and `C`, both in one read.
+        // The second pair was on the line before our header: it does not acknowledge it.
+        let (mut s, mut h) = ymodem_sender(vec![
+            MemSource::file("a", vec![1; 10]),
+            MemSource::file("b", vec![2; 10]),
+        ]);
+        h.pump(&mut s);
+        h.input(&mut s, &[ACK]);
+        h.pump(&mut s);
+        h.input(&mut s, &[NAK]);
+        h.take_out();
+        h.input(&mut s, &[ACK, b'C', ACK, b'C']);
+        assert_eq!(s.state, SState::HeaderSent);
+        assert_eq!(h.take_out().len(), 133, "the header, once");
+        h.pump(&mut s);
+        assert!(
+            h.take_out().is_empty(),
+            "no data before the header is acknowledged"
+        );
+        h.input(&mut s, &[ACK]);
+        assert_eq!(s.state, SState::AwaitDataStart);
+        // The same for the closing header: the second ACK must not end the batch before it was seen.
+        let (mut s, mut h) = ymodem_sender(vec![MemSource::file("a", vec![1; 10])]);
+        h.pump(&mut s);
+        h.input(&mut s, &[ACK]);
+        h.pump(&mut s);
+        h.input(&mut s, &[NAK]);
+        h.take_out();
+        h.input(&mut s, &[ACK, b'C', ACK, b'C']);
+        assert_eq!(s.state, SState::FinalHeaderSent);
+        assert_eq!(s.phase(), Phase::Running);
+        h.input(&mut s, &[ACK]);
+        assert_eq!(s.phase(), Phase::Done);
+    }
+
+    #[test]
+    fn naks_while_a_header_prompt_is_due_mean_the_eot_was_not_taken() {
+        // A stale ACK took the file's EOT for acknowledged; the receiver still waits for the second
+        // EOT and NAKs on its timer. One NAK is its answer to the EOT; the repeat means resend it.
+        let (mut s, mut h) = ymodem_sender(vec![MemSource::file("a", vec![1; 10])]);
+        h.pump(&mut s);
+        h.input(&mut s, &[ACK]);
+        h.pump(&mut s);
+        h.take_out();
+        h.input(&mut s, &[ACK]);
+        assert_eq!(s.state, SState::AwaitNextHeader);
+        h.input(&mut s, &[NAK]);
+        assert!(h.take_out().is_empty());
+        h.now += Limits::default().retry_timeout;
+        h.input(&mut s, &[NAK]);
+        assert_eq!(h.take_out(), [EOT]);
+        assert_eq!(s.state, SState::EotSent);
+        // The ACK and prompt that follow are taken as usual.
+        h.input(&mut s, &[ACK, b'C']);
+        assert_eq!(s.state, SState::FinalHeaderSent);
+    }
+
+    #[test]
+    fn naks_from_a_live_receiver_keep_the_eot_going_but_silence_does_not() {
+        // Each NAK is an answer from a receiver that is there: the cap of two repeats is for silence.
+        let (mut s, mut h) = ymodem_sender(vec![MemSource::file("a", vec![1; 10])]);
+        h.pump(&mut s);
+        h.input(&mut s, &[ACK]);
+        h.pump(&mut s);
+        h.take_out();
+        for i in 0..6 {
+            h.now += Duration::from_millis(100);
+            h.input(&mut s, &[NAK]);
+            assert_eq!(h.take_out(), [EOT], "NAK {i}");
+            assert_eq!(s.phase(), Phase::Running);
+        }
     }
 
     #[test]
@@ -3434,6 +3683,8 @@ mod tests {
         h.input(&mut r, &block(1, b"abc", true, SUB));
         h.take_out();
         h.input(&mut r, &[CAN, CAN, b'$']);
+        h.now += CAN_QUIET;
+        h.tick(&mut r);
         assert_eq!(r.phase(), Phase::Aborted);
     }
 

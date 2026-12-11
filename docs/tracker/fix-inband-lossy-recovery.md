@@ -41,29 +41,67 @@ un-ignored under a name that says what now holds, and failed before its fix.
 - YMODEM receiver: a repeated EOT for the file just stored gets ACK and the prompt again.
 
 The model test no longer excuses the fixed issues. Over 600 cases per test: ZMODEM, XMODEM,
-YMODEM-G and trzsz 0 excused, YMODEM 5 (0.8%); the cap is 2%, with no allowance for a single case. The ZMODEM result-count allowance for
+YMODEM-G and trzsz 0 excused, YMODEM 2 (0.3%; 5 of 3000); the cap is 2%, with no allowance for a single case. The ZMODEM result-count allowance for
 repeated refusals is gone (the count must match exactly).
 
 Not run here: the Docker reference tests against lrzsz and trzsz (`tests/inband_interop.rs` passes
 without Docker only for its non-Docker parts).
 
+Rare edge cases looked at in a later pass (tests that failed before are named in the code; the
+rest stays as a known limit, with the cost of each option):
+
+- XMODEM/YMODEM receiver: two or more CAN that are the first bytes after our prompt, ACK or NAK
+  are no longer a cancel at once. They are one when text follows (`CAN_TEXT` = 8 bytes of text,
+  line ends, backspace, escape or bell), or the line is quiet for 250 ms; five or more followed by
+  a backspace still cancel at once. A byte that is not text right after the run (frame data that
+  lost its SOH, block numbers and first bytes and starts 0x18 0x18) means data. Cost: a cancel by
+  a sender that sends only two to four CAN and then goes quiet ends 250 ms later than before.
+  Left: a frame whose payload begins with 0x18 0x18 and then eight bytes that are all text-like
+  (a rare frame of a rare loss).
+- YMODEM sender: a `C` (or `G`) that is the whole of a read after the closing header waits until
+  the header is 1.5 s old (and the line has been quiet for 200 ms) before it counts as the
+  receiver asking for the header again. A receiver that dropped the header asks on its own timer
+  (seconds); the first letter of a shell prompt comes at once, and its rest may be late. Cost: a
+  header that really was dropped is sent again up to 1.3 s later than before (still before the
+  retry limit and the 1 s grace). Left: a prompt whose rest comes later than 1.5 s.
+- YMODEM sender: an ACK read together with the answer that made us write a header (a duplicated
+  EOT answered twice with ACK and `C`) no longer counts as the ACK of that header; for the closing
+  header it used to end the batch as confirmed before the receiver had seen it (3 faults).
+- YMODEM sender: a NAK after the EOT (the receiver is there) starts the cap of two silent EOT
+  repeats over, so EOTs lost three times in a row no longer end a file with data while the
+  receiver keeps NAKing. Two NAKs in separate reads after an ACK that we took for the EOT's (a
+  stale ACK) send the EOT again.
+
 Known limits of the sender's guard against shell text:
 
 - A `C` or `G` that arrives in a read of its own and is followed by the rest of a prompt more than
-  200 ms later is taken as a request and the closing header is sent again (once, within the retry
+  1.5 s later is taken as a request and the closing header is sent again (once, within the retry
   limit).
 - A `C` held for that quiet time is dropped when an ACK or NAK arrives first (the ACK or NAK is
   handled instead).
-- The receiver cannot tell data that starts with two 0x18 bytes right after our prompt (a frame that
-  lost its SOH, block numbers and first bytes) from a cancel.
+- The receiver cannot tell data that starts with 0x18 0x18 followed by eight text-like bytes right
+  after our prompt (a frame that lost its SOH, block numbers and first bytes) from a cancel.
 
 ## Follow-ups
 
 Excused in `check()` in `inband/model_tests.rs` (YMODEM, several faults in one batch; no single-fault
 test yet). Each excuse also needs a minimum number of applied faults (the cause check), so a
-failure after fewer faults is a bug:
+failure after fewer faults is a bug. A replay with `NEKOTERM_INBAND_MODEL_SEED` does not excuse, so
+it shows the trace. 600 cases: 2 excused; 3000 cases: 5.
 
-- the sender gives up after three lost or unanswered EOTs in a row (3 of 600 cases, needs 3 faults;
-  the cap of two repeats protects a shell when the receiver is gone);
-- NAKs and resends of both sides crossing and feeding each other (1 of 600, needs 6 faults);
-- both sides stalled (1 of 600, needs 6 faults; seen with 12).
+- The sender gives up after three lost EOTs in a row of an EMPTY file (cases 303, 1155, 1911; needs
+  3 faults). For a file with data a NAK from the receiver counts as a sign of life, so this was
+  closed there. For an empty file the receiver's repeated prompt is a `C` after the EOT, and a `C`
+  cannot be told from the first letter of a shell prompt; a third EOT is Ctrl-D, which logs a shell
+  out. Cost of closing it: a shell logged out when a receiver has left; cost of leaving it: a
+  transfer of an empty file fails after three lost EOTs in a row (the receiver is told, nothing is
+  corrupted).
+- Two of the receiver's first prompts corrupted to `G` (cases 414, 1591; needs two faults on the
+  way back): the first prompt decides streaming, so the sender streams to a receiver that ACKs
+  each block and either aborts on its NAK or ends with the receiver reporting a short file, or
+  both stall. A sender that switched to ACK mode on ACKs for data blocks could recover; it would
+  have to know which of the streamed blocks the receiver took, which needs numbers on the ACKs
+  that XMODEM does not have. Not done.
+- Removed: the "NAK and resend storm" excuse (was case 102): a duplicated ACK and prompt after a
+  duplicated EOT made the sender take the second pair for the answers to its next header; fixed
+  by the causality rule above. The "both sides stalled" excuse (case 414) was the `G` shape above.
