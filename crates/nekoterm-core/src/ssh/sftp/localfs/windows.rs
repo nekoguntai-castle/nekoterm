@@ -409,3 +409,34 @@ mod reparse_tests {
         assert!(is_reparse_point_attr(0x0020 | FILE_ATTRIBUTE_REPARSE_POINT));
     }
 }
+
+#[cfg(test)]
+mod long_path_tests {
+    use super::*;
+
+    /// A directory whose absolute path is well past MAX_PATH (260), made through std, which
+    /// switches to the extended-length form by itself.
+    fn long_dir(root: &Path) -> PathBuf {
+        let mut d = root.to_path_buf();
+        while d.as_os_str().len() < 300 {
+            d.push("a-fairly-long-directory-name-to-pass-max-path");
+        }
+        std::fs::create_dir_all(&d).expect("long dir");
+        d
+    }
+
+    #[test]
+    fn publishing_into_a_path_longer_than_max_path_works() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = long_dir(tmp.path());
+        let (from, to) = (dir.join("download.part"), dir.join("download.bin"));
+        std::fs::write(&from, b"new").expect("part");
+        move_no_replace(&from, &to).expect("move_no_replace on a long path");
+        assert_eq!(std::fs::read(&to).expect("read"), b"new");
+
+        let again = dir.join("download2.part");
+        std::fs::write(&again, b"newer").expect("part 2");
+        replace_file(&to, &again).expect("replace_file on a long path");
+        assert_eq!(std::fs::read(&to).expect("read"), b"newer");
+    }
+}

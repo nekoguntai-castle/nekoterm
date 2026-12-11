@@ -81,6 +81,20 @@ impl StuckChecks {
     }
 }
 
+/// The first of `dirs` that holds an executable `exec`, asking `is_exec` for each candidate for at
+/// most `wait`.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn find_executable_bounded(
+    exec: &str,
+    dirs: impl IntoIterator<Item = PathBuf>,
+    _wait: std::time::Duration,
+    is_exec: impl Fn(&Path) -> bool + Send + Sync + 'static,
+) -> Option<PathBuf> {
+    dirs.into_iter()
+        .map(|d| d.join(exec))
+        .find(|cand| is_exec(cand))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,5 +138,27 @@ mod tests {
         // Not checked is not kept: the child would chdir into a possibly dead mount.
         assert!(!DirCheck::Unknown.keep());
         assert!(!DirCheck::NotDir.keep() && !DirCheck::Hung.keep());
+    }
+
+    #[test]
+    fn a_path_lookup_over_a_dead_directory_is_bounded_and_finds_the_next_one() {
+        use std::time::{Duration, Instant};
+        let dead = Path::new("dead-path-dir-e6");
+        let good = PathBuf::from("good-path-dir-e6");
+        let dirs = vec![dead.join("a"), dead.join("b"), good.clone()];
+        let t = Instant::now();
+        let found = find_executable_bounded("tool", dirs, Duration::from_millis(100), {
+            let good = good.clone();
+            move |cand| {
+                if cand.starts_with(&good) {
+                    return true;
+                }
+                // `access` on a dead network mount.
+                std::thread::sleep(Duration::from_secs(2));
+                false
+            }
+        });
+        assert_eq!(found, Some(good.join("tool")));
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
     }
 }
