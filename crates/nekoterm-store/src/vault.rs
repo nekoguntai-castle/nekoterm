@@ -129,6 +129,15 @@ impl Store {
     }
 }
 
+/// What a master password change could not carry over.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RekeyReport {
+    /// Saved secrets that did not open under the old key; left as they were, still unreadable.
+    pub unreadable: Vec<SecretKey>,
+    /// Rows of the store's own bookkeeping (not a user secret) that did not open; same treatment.
+    pub internal_unreadable: usize,
+}
+
 impl Vault {
     /// Use cheaper KDF settings when creating or re-keying the vault. Only for tests.
     #[doc(hidden)]
@@ -404,15 +413,32 @@ impl Vault {
     /// unlocked with the new key. Truncates the WAL afterwards so old
     /// ciphertexts and the old salt do not linger on disk.
     pub fn change_master_password(&self, old: &str, new: &str) -> Result<()> {
-        self.change_master_password_unlocked(old, new).map(drop)
+        self.change_master_password_full(old, new).map(drop)
     }
 
     /// As [`Vault::change_master_password`], and says whether the vault is unlocked afterwards.
+    pub fn change_master_password_unlocked(&self, old: &str, new: &str) -> Result<bool> {
+        self.change_master_password_full(old, new)
+            .map(|(unlocked, _)| unlocked)
+    }
+
+    /// As [`Vault::change_master_password`], and says which secrets could not be re-encrypted.
+    ///
+    /// A row that does not open under the old key (corrupt or tampered) used to make the whole
+    /// change fail, and the only way out was to reset the vault. It is now left exactly as it is:
+    /// it stays unreadable (it was before), nothing of it is deleted, and its key is returned so
+    /// the caller can tell the person. Every other row moves to the new password.
+    pub fn change_master_password_report(&self, old: &str, new: &str) -> Result<RekeyReport> {
+        self.change_master_password_full(old, new)
+            .map(|(_, report)| report)
+    }
+
+    /// Both answers: whether the vault is unlocked afterwards, and what could not be re-encrypted.
     /// The data is always re-encrypted; the new key is cached (vault left unlocked) only if the
     /// vault was unlocked under the old key when the call began and no lock was requested since.
     /// Called on a locked vault, or locked meanwhile (idle timer, "Lock now"), it leaves the vault
-    /// locked and returns `Ok(false)`.
-    pub fn change_master_password_unlocked(&self, old: &str, new: &str) -> Result<bool> {
+    /// locked and returns `false`.
+    pub fn change_master_password_full(&self, old: &str, new: &str) -> Result<(bool, RekeyReport)> {
         let ls = &self.store.inner.lock_state;
         let requests = ls.lock_requests();
         let _op = ls.key_op();
@@ -436,7 +462,7 @@ impl Vault {
         test_hook::after_derive();
         let (vn, vc) = crypto::seal(&new_key, VERIFIER_AAD, VERIFIER_PLAINTEXT)?;
         let new_ident = ident_of(&new_salt, &vn);
-        let unlocked = self.store.with_tx_then(
+        let (unlocked, left) = self.store.with_tx_then(
             |tx| {
                 let Some(now_meta) = read_meta_on(tx)? else {
                     self.clear_if(&old_ident);
@@ -453,12 +479,21 @@ impl Vault {
                     it.collect::<std::result::Result<_, _>>()?
                 };
                 let now = now_ms();
+                let mut unreadable: Vec<SecretKey> = Vec::new();
+                let mut internal = 0usize;
                 let mut upd = tx.prepare_cached(
                     "UPDATE vault_secrets SET nonce = ?3, ct = ?4, updated_at = ?5 WHERE owner = ?1 AND slot = ?2",
                 )?;
                 for (owner, slot, nonce, ct) in rows {
                     let aad = crypto::secret_aad(&owner, &slot);
-                    let plain = crypto::open(&old_key, &aad, &nonce, &ct)?;
+                    let Ok(plain) = crypto::open(&old_key, &aad, &nonce, &ct) else {
+                        if crate::binding::is_meta_owner(&owner) {
+                            internal += 1;
+                        } else {
+                            unreadable.push(SecretKey { owner, slot });
+                        }
+                        continue;
+                    };
                     let (n2, c2) = crypto::seal(&new_key, &aad, &plain)?;
                     upd.execute(params![owner, slot, n2.as_slice(), c2, now])?;
                 }
@@ -467,9 +502,9 @@ impl Vault {
                     "UPDATE vault_meta SET kdf_m_kib = ?1, kdf_t = ?2, kdf_p = ?3, salt = ?4, verifier_nonce = ?5, verifier_ct = ?6 WHERE id = 1",
                     params![new_params.m_kib, new_params.t, new_params.p, new_salt.as_slice(), vn.as_slice(), vc],
                 )?;
-                Ok(new_key)
+                Ok((new_key, (unreadable, internal)))
             },
-            |new_key| {
+            |(new_key, left)| {
                 let mut g = self.slot();
                 let keep = was_unlocked
                     && ls.lock_requests() == requests
@@ -488,11 +523,18 @@ impl Vault {
                 }
                 // else: locked at the start, or a lock was requested while re-keying: the data is
                 // under the new password, the vault stays locked.
-                keep
+                (keep, left)
             },
         )?;
         self.store.checkpoint();
-        Ok(unlocked)
+        let (unreadable, internal_unreadable) = left;
+        Ok((
+            unlocked,
+            RekeyReport {
+                unreadable,
+                internal_unreadable,
+            },
+        ))
     }
 
     /// Destroy the vault and every secret in it (the "forgot master password"
@@ -902,16 +944,64 @@ mod tests {
     }
 
     #[test]
-    fn failed_password_change_leaves_everything_untouched() {
+    fn the_password_change_report_names_the_rows_it_could_not_re_encrypt() {
         let (s, v) = vault();
         v.init("old").unwrap();
         v.set(&SecretKey::password("a"), &"A".into()).unwrap();
         v.set(&SecretKey::password("b"), &"B".into()).unwrap();
         corrupt_vault_ct(&s, "vault_secrets", "WHERE owner = 'b'");
-        assert!(v.change_master_password("old", "new").is_err());
+        let left = v
+            .change_master_password_report("old", "new")
+            .unwrap()
+            .unreadable;
+        assert_eq!(left, vec![SecretKey::password("b")]);
+        // The row is kept (not deleted) and still unreadable.
+        assert!(v.list_keys().unwrap().contains(&SecretKey::password("b")));
+        assert!(v.get(&SecretKey::password("b")).is_err());
+        // A later change names the same row again.
+        let again = v
+            .change_master_password_report("new", "newer")
+            .unwrap()
+            .unreadable;
+        assert_eq!(again, vec![SecretKey::password("b")]);
+        assert_eq!(
+            v.get(&SecretKey::password("a")).unwrap().unwrap().expose(),
+            "A"
+        );
+    }
+
+    #[test]
+    fn a_damaged_bookkeeping_row_is_counted_not_skipped_silently() {
+        let (s, v) = vault();
+        v.init("old").unwrap();
+        v.set(&SecretKey::password("a"), &"A".into()).unwrap();
+        v.set(&SecretKey::password("b"), &"B".into()).unwrap();
+        v.set(&SecretKey::new("meta:ai", "k"), &"M".into()).unwrap();
+        corrupt_vault_ct(
+            &s,
+            "vault_secrets",
+            "WHERE owner = 'b' OR owner = 'meta:ai'",
+        );
+        let r = v.change_master_password_report("old", "new").unwrap();
+        // A user secret is named; the store's own row is only counted (its name is no use to a
+        // person), but it is not silently skipped.
+        assert_eq!(r.unreadable, vec![SecretKey::password("b")]);
+        assert_eq!(r.internal_unreadable, 1);
+    }
+
+    #[test]
+    fn an_undecryptable_row_does_not_block_a_password_change() {
+        let (s, v) = vault();
+        v.init("old").unwrap();
+        v.set(&SecretKey::password("a"), &"A".into()).unwrap();
+        v.set(&SecretKey::password("b"), &"B".into()).unwrap();
+        corrupt_vault_ct(&s, "vault_secrets", "WHERE owner = 'b'");
+        // The one bad row used to make the change impossible (the only way out was to reset the
+        // vault). It must go through, and the readable secret must follow the new password.
+        v.change_master_password("old", "new").unwrap();
         v.lock();
-        assert!(matches!(v.unlock("new"), Err(Error::WrongPassword)));
-        v.unlock("old").unwrap();
+        assert!(matches!(v.unlock("old"), Err(Error::WrongPassword)));
+        v.unlock("new").unwrap();
         assert_eq!(
             v.get(&SecretKey::password("a")).unwrap().unwrap().expose(),
             "A"

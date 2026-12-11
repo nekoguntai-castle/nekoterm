@@ -416,7 +416,7 @@ pub struct Listing {
     show_hidden: bool,
     /// Only names containing this text (lower-cased) are shown; empty shows all.
     filter: String,
-    /// How many entries are hidden ones (counted at the last rebuild).
+    /// How many hidden entries match the filter (counted at the last rebuild).
     hidden_total: usize,
     pub state: LoadState,
     pub rejected: usize,
@@ -618,7 +618,7 @@ impl Listing {
         let filter = self.filter.as_str();
         self.hidden_total += self.entries[range.clone()]
             .iter()
-            .filter(|e| e.hidden)
+            .filter(|e| e.hidden && (filter.is_empty() || e.fold().contains(filter)))
             .count();
         let mut added: Vec<usize> = range
             .filter(|&i| hidden || !self.entries[i].hidden)
@@ -654,7 +654,11 @@ impl Listing {
     fn rebuild(&mut self) {
         let hidden = self.show_hidden;
         let filter = self.filter.as_str();
-        self.hidden_total = self.entries.iter().filter(|e| e.hidden).count();
+        self.hidden_total = self
+            .entries
+            .iter()
+            .filter(|e| e.hidden && (filter.is_empty() || e.fold().contains(filter)))
+            .count();
         let mut o: Vec<usize> = (0..self.entries.len())
             .filter(|i| hidden || !self.entries[*i].hidden)
             .filter(|i| filter.is_empty() || self.entries[*i].fold().contains(filter))
@@ -1337,11 +1341,19 @@ mod tests {
     }
 
     #[test]
-    fn the_filter_is_not_counted_as_hidden_items() {
+    fn the_hidden_count_follows_the_filter() {
         let mut l = listing_of(&[".dot", "a", "b"]);
         assert_eq!(l.hidden_count(), 1);
+        // The filter hides ".dot" too: "(1 hidden)" next to "1 item matching" would promise a
+        // hidden match that is not there.
         l.set_filter("a");
-        assert_eq!(l.hidden_count(), 1, "only dot files count as hidden");
+        assert_eq!(l.hidden_count(), 0, "no hidden entry matches the filter");
+        l.set_filter("dot");
+        assert_eq!(
+            l.hidden_count(),
+            1,
+            "a hidden entry that matches is still counted"
+        );
         l.set_show_hidden(true);
         assert_eq!(l.hidden_count(), 0);
     }

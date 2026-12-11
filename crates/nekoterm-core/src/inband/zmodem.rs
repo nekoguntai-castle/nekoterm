@@ -656,6 +656,8 @@ enum Rx {
 struct Cur {
     name: String,
     pos: u64,
+    /// The size the sender announced (`None`: it did not say).
+    size: Option<u64>,
 }
 
 /// Receives files sent by a remote `sz` (or any ZMODEM sender).
@@ -876,7 +878,11 @@ impl Receiver {
                 // Every received file starts from zero: no local file's length is ever
                 // reported to the remote.
                 self.batch.start_file(io, &name, info.size, 0);
-                self.cur = Some(Cur { name, pos: 0 });
+                self.cur = Some(Cur {
+                    name,
+                    pos: 0,
+                    size: info.size,
+                });
                 self.st = Rx::File;
                 self.discard = false;
                 self.retries = 0;
@@ -972,7 +978,23 @@ impl Receiver {
                 if self.st == Rx::File {
                     let at = self.cur.as_ref().map_or(0, |c| c.pos);
                     if u64::from(h.pos()) == at & 0xFFFF_FFFF {
-                        self.end_file(io, true, None);
+                        // A sender that ends the file early has not sent what it announced: the
+                        // file is cut short, not done. (More than announced is fine: a file can
+                        // grow while it is sent, and `0` means "unknown" for some senders.)
+                        let short = self
+                            .cur
+                            .as_ref()
+                            .and_then(|c| c.size.filter(|&s| s > at).map(|s| (at, s)));
+                        match short {
+                            Some((got, announced)) => self.end_file(
+                                io,
+                                false,
+                                Some(FileResult::Failed(FailReason::Protocol(format!(
+                                    "the file ended after {got} of {announced} bytes"
+                                )))),
+                            ),
+                            None => self.end_file(io, true, None),
+                        }
                         self.st = Rx::Init;
                         self.retries = 0;
                         self.zrinit(io);

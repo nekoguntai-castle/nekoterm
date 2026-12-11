@@ -130,17 +130,40 @@ fn send_and_pump(
     }
 }
 
+/// Every `ViewEvent::ClipboardWrite` the view emits from now on. The view only reports a write;
+/// the host decides whether the pane may set the clipboard (`osc52::write_allowed`).
+fn clipboard_events(
+    term: &Entity<TerminalView>,
+    cx: &mut VisualTestContext,
+) -> Arc<Mutex<Vec<String>>> {
+    let got: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let rec = got.clone();
+    let sub = cx.update(|_, app| {
+        app.subscribe(term, move |_v, ev, _cx| {
+            if let ViewEvent::ClipboardWrite(t) = ev {
+                rec.lock().unwrap().push(t.clone());
+            }
+        })
+    });
+    // The subscription lives as long as the test.
+    std::mem::forget(sub);
+    got
+}
+
 #[gpui::test]
 fn osc52_write_updates_clipboard_and_refuses_reads(cx: &mut TestAppContext) {
     let (term, out, writes, cx) = rig(cx, Osc52Mode::Write, NotifyMode::Background);
+    let got = clipboard_events(&term, cx);
     cx.update(|_, app| {
         app.write_to_clipboard(ClipboardItem::new_string("local-secret".into()));
     });
 
     // "copied-by-osc52" -> "Y29waWVkLWJ5LW9zYzUy"
     send_and_pump(&term, &out, b"\x1b]52;c;Y29waWVkLWJ5LW9zYzUy\x07", cx);
+    // The view reports the write; it does not set the clipboard itself (the host decides).
+    assert_eq!(got.lock().unwrap().as_slice(), ["copied-by-osc52"]);
     let clip = cx.update(|_, app| app.read_from_clipboard().and_then(|c| c.text()));
-    assert_eq!(clip.as_deref(), Some("copied-by-osc52"));
+    assert_eq!(clip.as_deref(), Some("local-secret"));
 
     // ClipboardLoad must ALWAYS be refused and never reply with clipboard contents.
     send_and_pump(&term, &out, b"\x1b]52;c;?\x07", cx);
@@ -159,12 +182,18 @@ fn osc52_write_updates_clipboard_and_refuses_reads(cx: &mut TestAppContext) {
         cx,
     );
     let clip_after = cx.update(|_, app| app.read_from_clipboard().and_then(|c| c.text()));
-    assert_eq!(clip_after.as_deref(), Some("copied-by-osc52"));
+    assert_eq!(clip_after.as_deref(), Some("local-secret"));
+    assert_eq!(
+        got.lock().unwrap().len(),
+        1,
+        "an oversized write is no event"
+    );
 }
 
 #[gpui::test]
 fn osc52_off_ignores_clipboard_writes(cx: &mut TestAppContext) {
     let (term, out, _writes, cx) = rig(cx, Osc52Mode::Off, NotifyMode::Background);
+    let got = clipboard_events(&term, cx);
     cx.update(|_, app| {
         app.write_to_clipboard(ClipboardItem::new_string("keep-me".into()));
     });
@@ -172,6 +201,7 @@ fn osc52_off_ignores_clipboard_writes(cx: &mut TestAppContext) {
     send_and_pump(&term, &out, b"\x1b]52;c;b3ZlcndyaXRl\x07", cx);
     let clip = cx.update(|_, app| app.read_from_clipboard().and_then(|c| c.text()));
     assert_eq!(clip.as_deref(), Some("keep-me"));
+    assert!(got.lock().unwrap().is_empty());
 }
 
 #[gpui::test]
@@ -217,6 +247,7 @@ fn flipping_osc52_and_notifications_from_off_to_on_drops_stale_queued_events(
     cx: &mut TestAppContext,
 ) {
     let (term, out, _writes, vcx) = rig(cx, Osc52Mode::Off, NotifyMode::Off);
+    let got = clipboard_events(&term, vcx);
     vcx.update(|_, app| {
         app.write_to_clipboard(ClipboardItem::new_string("keep-me".into()));
     });
@@ -265,6 +296,5 @@ fn flipping_osc52_and_notifications_from_off_to_on_drops_stale_queued_events(
     // Subsequent OSC 52 writes now work after flipping to Write.
     // "fresh" -> "ZnJlc2g="
     send_and_pump(&term, &out, b"\x1b]52;c;ZnJlc2g=\x07", vcx);
-    let clip_after = vcx.update(|_, app| app.read_from_clipboard().and_then(|c| c.text()));
-    assert_eq!(clip_after.as_deref(), Some("fresh"));
+    assert_eq!(got.lock().unwrap().as_slice(), ["fresh"]);
 }

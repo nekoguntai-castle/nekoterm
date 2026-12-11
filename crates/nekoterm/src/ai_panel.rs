@@ -25,7 +25,7 @@ use nekoterm_core::ai::{
     AiConfig, AiError, AiKeySource, AiProvider, ChatMessage, SuggestedCommand,
     extract_suggested_commands, send_chat, validate_endpoint_url,
 };
-use nekoterm_core::mcp::{MCP_LIST_TOOLS_TIMEOUT, McpClient, McpServerConfig, McpToolInfo};
+use nekoterm_core::mcp::{MCP_INITIALIZE_TIMEOUT, McpClient, McpServerConfig, McpToolInfo};
 use nekoterm_store::Error as StoreError;
 use zeroize::Zeroizing;
 
@@ -140,8 +140,11 @@ struct AttachChoice {
 }
 
 impl AttachChoice {
-    fn set_private(&mut self, private: bool) {
+    /// Set the active pane's Private state; true when it changed.
+    fn set_private(&mut self, private: bool) -> bool {
+        let changed = self.pane_private != private;
         self.pane_private = private;
+        changed
     }
 
     fn toggle(&mut self) {
@@ -159,6 +162,56 @@ impl AttachChoice {
 /// Send-time decision: the choice, the pane state Root reports now, and a hidden-input prompt.
 fn should_attach(wanted: bool, ctx_private: bool, input_hidden: bool) -> bool {
     wanted && !ctx_private && !input_hidden
+}
+
+/// What one MCP server is busy with. Listing its tools and running one of them are different
+/// jobs: tracked apart, so one ending never reads as the other and the button says which.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum McpWork {
+    Listing,
+    Calling,
+}
+
+/// The busy MCP servers, one job each (a server never lists and runs at once).
+#[derive(Debug, Default)]
+struct McpBusy(HashMap<String, McpWork>);
+
+impl McpBusy {
+    /// Start `work` on `id`. False (nothing changes) when the server is busy already.
+    fn begin(&mut self, id: &str, work: McpWork) -> bool {
+        if self.0.contains_key(id) {
+            return false;
+        }
+        self.0.insert(id.to_string(), work);
+        true
+    }
+
+    /// End `work` on `id`. False when the server was not doing that work.
+    fn end(&mut self, id: &str, work: McpWork) -> bool {
+        if self.0.get(id) == Some(&work) {
+            self.0.remove(id);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn of(&self, id: &str) -> Option<McpWork> {
+        self.0.get(id).copied()
+    }
+
+    fn is_busy(&self, id: &str) -> bool {
+        self.0.contains_key(id)
+    }
+}
+
+/// The note for a tool result that was thrown away: the history was cleared while the tool ran.
+/// `None` when the result is current and is shown.
+fn dropped_result_note(current: bool) -> Option<String> {
+    (!current).then(|| {
+        "The MCP tool finished, but its result was dropped: the history was cleared while it ran."
+            .to_string()
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -306,7 +359,7 @@ pub struct AiPanel {
     scroll: ScrollHandle,
     mcp_scroll: ScrollHandle,
     mcp_tools: HashMap<String, Vec<McpToolInfo>>,
-    mcp_loading: HashSet<String>,
+    mcp_busy: McpBusy,
     mcp_output: Option<(String, bool, bool)>,
     mcp_output_gen: u64,
     _subs: Vec<Subscription>,
@@ -384,7 +437,7 @@ impl AiPanel {
             scroll: ScrollHandle::new(),
             mcp_scroll: ScrollHandle::new(),
             mcp_tools: HashMap::new(),
-            mcp_loading: HashSet::new(),
+            mcp_busy: McpBusy::default(),
             mcp_output: None,
             mcp_output_gen: 1,
             _subs: subs,
@@ -419,8 +472,16 @@ impl AiPanel {
 
     /// Display hint only (disables the checkbox); it never changes the user's choice. The send
     /// path re-checks the private state that Root reports at that moment.
-    pub fn set_pane_private(&mut self, is_private: bool) {
-        self.attach.set_private(is_private);
+    /// The panel redraws when the state changed.
+    pub fn set_pane_private(&mut self, is_private: bool, cx: &mut Context<Self>) {
+        if self.attach.set_private(is_private) {
+            cx.notify();
+        }
+    }
+
+    /// The Private state last reported by Root.
+    pub fn pane_private(&self) -> bool {
+        self.attach.pane_private
     }
 
     /// The user's choice (checkbox), whatever the active pane is. Privacy is decided by the live
@@ -675,21 +736,21 @@ impl AiPanel {
             cx.notify();
             return;
         }
-        if self.mcp_loading.contains(&cfg.id) {
+        if self.mcp_busy.is_busy(&cfg.id) {
             return;
         }
         let id = cfg.id.clone();
         let id_done = id.clone();
         let expected_cmd = cfg.command.clone();
         let expected_args = cfg.args.clone();
-        self.mcp_loading.insert(id.clone());
+        self.mcp_busy.begin(&id, McpWork::Listing);
         self.error = None;
         cx.notify();
 
         bg(
             cx,
             move || -> Result<Vec<McpToolInfo>, String> {
-                let mut client = McpClient::connect_stdio(&cfg, MCP_LIST_TOOLS_TIMEOUT)
+                let mut client = McpClient::connect_stdio(&cfg, MCP_INITIALIZE_TIMEOUT)
                     .map_err(|e| e.to_string())?;
                 client.list_tools().map_err(|e| e.to_string())
             },
@@ -707,7 +768,7 @@ impl AiPanel {
         res: Result<Vec<McpToolInfo>, String>,
         cx: &mut Context<Self>,
     ) {
-        self.mcp_loading.remove(id);
+        self.mcp_busy.end(id, McpWork::Listing);
         let settings = crate::app::settings(cx);
         let still_valid = load_servers(&settings).into_iter().any(|s| {
             s.id == id && s.may_spawn() && s.command == expected_cmd && s.args == expected_args
@@ -744,7 +805,7 @@ impl AiPanel {
             cx.notify();
             return;
         };
-        if self.mcp_loading.contains(&cfg.id) {
+        if self.mcp_busy.is_busy(&cfg.id) {
             return;
         }
         let raw_args = self.mcp_args.read(cx).text().trim().to_string();
@@ -835,11 +896,11 @@ impl AiPanel {
             cx.notify();
             return;
         }
-        if self.mcp_loading.contains(&current.id) {
+        if self.mcp_busy.is_busy(&current.id) {
             return;
         }
         let id_done = current.id.clone();
-        self.mcp_loading.insert(current.id.clone());
+        self.mcp_busy.begin(&current.id, McpWork::Calling);
         self.mcp_output_gen = self.mcp_output_gen.wrapping_add(1);
         let output_gen = self.mcp_output_gen;
         self.error = None;
@@ -848,7 +909,7 @@ impl AiPanel {
         bg(
             cx,
             move || -> Result<nekoterm_core::mcp::McpToolResult, String> {
-                let mut client = McpClient::connect_stdio(&current, MCP_LIST_TOOLS_TIMEOUT)
+                let mut client = McpClient::connect_stdio(&current, MCP_INITIALIZE_TIMEOUT)
                     .map_err(|e| e.to_string())?;
                 client
                     .call_tool(&tool_name, args)
@@ -867,8 +928,9 @@ impl AiPanel {
         res: Result<nekoterm_core::mcp::McpToolResult, String>,
         cx: &mut Context<Self>,
     ) {
-        self.mcp_loading.remove(id);
-        if output_gen != self.mcp_output_gen {
+        self.mcp_busy.end(id, McpWork::Calling);
+        if let Some(note) = dropped_result_note(output_gen == self.mcp_output_gen) {
+            self.error = Some(note);
             cx.notify();
             return;
         }
@@ -966,15 +1028,22 @@ pub(crate) fn format_command_preview(cmd: &str) -> String {
     out
 }
 
+/// Marker put where the start of an over-long terminal context was cut off.
+const CONTEXT_CUT_MARKER: &str = "[earlier output omitted]\n";
+
+/// At most `max_bytes` of `s`, counting the marker. What matters in terminal output (the error, the
+/// prompt, the last lines) is at the end, so the END is kept and the start is cut, never in the
+/// middle of a character.
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
     }
-    let mut end = max_bytes;
-    while !s.is_char_boundary(end) {
-        end = end.saturating_sub(1);
+    let keep = max_bytes.saturating_sub(CONTEXT_CUT_MARKER.len());
+    let mut start = s.len() - keep;
+    while !s.is_char_boundary(start) {
+        start += 1;
     }
-    s[..end].to_string()
+    format!("{CONTEXT_CUT_MARKER}{}", &s[start..])
 }
 
 impl Render for AiPanel {
@@ -1222,7 +1291,8 @@ impl Render for AiPanel {
             mcp_strip = mcp_strip.child(self.mcp_args.clone());
             for (si, srv) in enabled_servers.iter().enumerate() {
                 let srv_load = srv.clone();
-                let loading = self.mcp_loading.contains(&srv.id);
+                let work = self.mcp_busy.of(&srv.id);
+                let loading = work.is_some();
                 let srv_row = div()
                     .hbox_center()
                     .justify_between()
@@ -1237,7 +1307,11 @@ impl Render for AiPanel {
                     .child(
                         Btn::secondary(
                             gpui::ElementId::Name(format!("ai-mcp-load-{si}").into()),
-                            if loading { "Loading..." } else { "Load tools" },
+                            match work {
+                                Some(McpWork::Listing) => "Loading...",
+                                Some(McpWork::Calling) => "Running a tool...",
+                                None => "Load tools",
+                            },
                             &p,
                         )
                         .enabled(!loading)
@@ -1397,6 +1471,21 @@ impl Render for AiPanel {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_context_limit_keeps_the_end_of_the_output() {
+        let mut text = "start-of-output\n".to_string();
+        text.push_str(&"x".repeat(3 * MAX_CONTEXT_BYTES));
+        text.push_str("\nerror: the failure is here\n");
+        let cut = truncate_utf8(&text, MAX_CONTEXT_BYTES);
+        assert!(cut.len() <= MAX_CONTEXT_BYTES, "{}", cut.len());
+        assert!(cut.contains("the failure is here"), "the end is kept");
+        assert!(!cut.contains("start-of-output"), "the start is dropped");
+        assert!(cut.contains("omitted"), "the cut is marked");
+        // A multi-byte character at the cut is not split.
+        let wide = "\u{3042}".repeat(MAX_CONTEXT_BYTES);
+        assert!(truncate_utf8(&wide, MAX_CONTEXT_BYTES).len() <= MAX_CONTEXT_BYTES);
+    }
+
     use super::*;
 
     pub(super) fn test_msg(role: &'static str, text: impl Into<String>) -> UiChatMessage {
@@ -1407,6 +1496,77 @@ mod tests {
         } else {
             UiChatMessage::assistant(text, Vec::new(), f)
         }
+    }
+
+    /// Audit 3 P9: listing tools and running a tool are two kinds of busy, tracked apart per
+    /// server. One ending never clears the other.
+    #[test]
+    fn mcp_busy_tracks_list_and_call_apart() {
+        let mut b = McpBusy::default();
+        assert!(!b.is_busy("s1"));
+        assert!(b.begin("s1", McpWork::Listing));
+        assert!(!b.begin("s1", McpWork::Calling), "one job per server");
+        assert_eq!(b.of("s1"), Some(McpWork::Listing));
+        assert!(
+            !b.end("s1", McpWork::Calling),
+            "a call ending is not the listing"
+        );
+        assert!(b.is_busy("s1"));
+        assert!(b.end("s1", McpWork::Listing));
+        assert!(b.begin("s1", McpWork::Calling));
+        assert!(b.begin("s2", McpWork::Listing), "servers are independent");
+        assert!(b.end("s1", McpWork::Calling));
+        assert!(!b.is_busy("s1"));
+    }
+
+    #[test]
+    fn a_dropped_tool_result_is_noted() {
+        assert!(dropped_result_note(true).is_none());
+        let n = dropped_result_note(false).expect("a note");
+        assert!(n.contains("history was cleared"), "{n}");
+    }
+
+    #[test]
+    fn the_private_flag_reports_whether_it_changed() {
+        let mut a = AttachChoice::default();
+        assert!(!a.set_private(false));
+        assert!(a.set_private(true));
+        assert!(!a.set_private(true));
+    }
+
+    /// Audit 3 P10: Root pushes the Private flag to the panel from one method that runs on state
+    /// changes, never from `render`.
+    #[test]
+    fn root_pushes_the_private_flag_from_its_sync_not_from_render() {
+        // Every file of Root: root.rs and root/*.rs.
+        let mut files = vec![("root.rs".to_string(), include_str!("root.rs").to_string())];
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/root");
+        let mut stack = vec![dir];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).expect("root dir").flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let text = std::fs::read_to_string(&p).expect("read");
+                    files.push((p.display().to_string(), text));
+                }
+            }
+        }
+        let calls: usize = files
+            .iter()
+            .map(|(_, s)| s.matches(".set_pane_private(").count())
+            .sum();
+        assert_eq!(calls, 1, "one writer of the flag");
+        let src = &files[0].1;
+        let at = src.find("fn sync_ai_private").expect("sync_ai_private");
+        let call = src
+            .find(".set_pane_private(")
+            .expect("the call is in root.rs");
+        assert!(
+            call > at && call - at < 600,
+            "the one call is inside sync_ai_private"
+        );
     }
 
     fn fp(provider: AiProvider, endpoint: &str, model: &str) -> ProviderFingerprint {
@@ -1756,9 +1916,9 @@ mod ui_tests {
             app.set_global(crate::app::SettingsGlobal(disabled));
         });
         panel.update(visual_cx, |p, cx| {
-            p.mcp_loading.insert("s1".into());
+            p.mcp_busy.begin("s1", McpWork::Listing);
             p.finish_load_mcp_tools("s1", "cmd1", &["--mcp".into()], Ok(sample_tools()), cx);
-            assert!(!p.mcp_loading.contains("s1"));
+            assert!(!p.mcp_busy.is_busy("s1"));
             assert!(!p.mcp_tools.contains_key("s1"));
             assert!(p.error.is_none());
         });
@@ -1769,9 +1929,9 @@ mod ui_tests {
             app.set_global(crate::app::SettingsGlobal(changed));
         });
         panel.update(visual_cx, |p, cx| {
-            p.mcp_loading.insert("s1".into());
+            p.mcp_busy.begin("s1", McpWork::Listing);
             p.finish_load_mcp_tools("s1", "cmd1", &["--mcp".into()], Err("boom".into()), cx);
-            assert!(!p.mcp_loading.contains("s1"));
+            assert!(!p.mcp_busy.is_busy("s1"));
             assert!(!p.mcp_tools.contains_key("s1"));
             assert!(p.error.is_none());
         });
@@ -1782,7 +1942,7 @@ mod ui_tests {
             app.set_global(crate::app::SettingsGlobal(matching));
         });
         panel.update(visual_cx, |p, cx| {
-            p.mcp_loading.insert("s1".into());
+            p.mcp_busy.begin("s1", McpWork::Listing);
             p.finish_load_mcp_tools("s1", "cmd1", &["--mcp".into()], Ok(sample_tools()), cx);
             assert_eq!(p.mcp_tools.get("s1").map(|v| v.len()), Some(1));
         });
@@ -1795,11 +1955,11 @@ mod ui_tests {
 
         panel.update(cx, |p, cx| {
             let stale_gen = p.mcp_output_gen;
-            p.mcp_loading.insert("s1".into());
+            p.mcp_busy.begin("s1", McpWork::Calling);
             p.clear_history(cx);
             assert_ne!(p.mcp_output_gen, stale_gen);
 
-            // Stale completion after clear_history must not write mcp_output or error.
+            // Stale completion after clear_history must not write mcp_output; it sets the dropped-result note instead.
             p.finish_invoke_mcp_tool(
                 "s1",
                 stale_gen,
@@ -1810,9 +1970,14 @@ mod ui_tests {
                 }),
                 cx,
             );
-            assert!(!p.mcp_loading.contains("s1"));
+            assert!(!p.mcp_busy.is_busy("s1"));
             assert!(p.mcp_output.is_none());
-            assert!(p.error.is_none());
+            assert!(
+                p.error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("history was cleared")),
+                "the dropped result is noted"
+            );
 
             // Current generation updates mcp_output; older generation after bump does not overwrite.
             let gen_now = p.mcp_output_gen;
@@ -1832,7 +1997,10 @@ mod ui_tests {
             );
             p.mcp_output_gen += 1;
             p.finish_invoke_mcp_tool("s1", gen_now, Err("stale err".into()), cx);
-            assert!(p.error.is_none());
+            assert!(
+                p.error.as_deref().is_some_and(|e| !e.contains("stale err")),
+                "a stale error text is never shown, only the note"
+            );
             assert_eq!(
                 p.mcp_output.as_ref().map(|(t, _, _)| t.as_str()),
                 Some("fresh output")

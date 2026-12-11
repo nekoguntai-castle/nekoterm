@@ -130,6 +130,57 @@ pub struct SessionSnapshot {
     pub bounds: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub more_windows: Vec<SessionWindow>,
+    /// What reading the file left out (never written; filled by [`parse`]).
+    #[serde(skip)]
+    pub left_out: LeftOut,
+}
+
+/// Tabs a read of the saved session did not bring back, by reason, so the restore can say so
+/// instead of opening fewer tabs without a word.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LeftOut {
+    /// Tabs whose panes could not be read (or were all unusable).
+    pub unreadable: usize,
+    /// Tabs past the per-window limit of [`MAX_TABS`].
+    pub over_tab_limit: usize,
+    /// Tabs of windows past the limit of [`MAX_WINDOWS`].
+    pub over_window_limit: usize,
+}
+
+impl LeftOut {
+    pub fn total(&self) -> usize {
+        self.unreadable + self.over_tab_limit + self.over_window_limit
+    }
+
+    /// The one line the restore shows, or None when nothing was left out.
+    pub fn message(&self) -> Option<String> {
+        if self.total() == 0 {
+            return None;
+        }
+        let mut why = Vec::new();
+        if self.unreadable > 0 {
+            why.push(format!("{} could not be read", self.unreadable));
+        }
+        if self.over_tab_limit > 0 {
+            why.push(format!(
+                "{} over the limit of {MAX_TABS} tabs per window",
+                self.over_tab_limit
+            ));
+        }
+        if self.over_window_limit > 0 {
+            why.push(format!(
+                "{} in windows over the limit of {MAX_WINDOWS}",
+                self.over_window_limit
+            ));
+        }
+        let n = self.total();
+        Some(format!(
+            "{n} {} from the last session {} not restored: {}.",
+            if n == 1 { "tab" } else { "tabs" },
+            if n == 1 { "was" } else { "were" },
+            why.join("; ")
+        ))
+    }
 }
 
 /// What a live pane supplies for session snapshot capture.
@@ -199,10 +250,21 @@ fn clean_pane_kind(kind: RestoredPaneKind) -> Option<RestoredPaneKind> {
                 label: text::title(&label, TITLE_MAX),
             })
         }
-        RestoredPaneKind::Target { target, label } => Some(RestoredPaneKind::Target {
-            target,
-            label: text::title(&label, TITLE_MAX),
-        }),
+        RestoredPaneKind::Target { target, label } => {
+            // A shell-list tab's directory is cleaned like a plain shell's (and checked again
+            // against the disk when it is used).
+            let target = match target {
+                RestoreTarget::ShellProfile { id, cwd } => RestoreTarget::ShellProfile {
+                    id,
+                    cwd: clean_cwd(cwd),
+                },
+                other => other,
+            };
+            Some(RestoredPaneKind::Target {
+                target,
+                label: text::title(&label, TITLE_MAX),
+            })
+        }
     }
 }
 
@@ -438,6 +500,7 @@ impl SessionSnapshot {
             tabs,
             bounds: None,
             more_windows: Vec::new(),
+            left_out: LeftOut::default(),
         }
     }
 
@@ -470,6 +533,7 @@ impl SessionSnapshot {
             tabs: first.tabs,
             bounds: first.bounds,
             more_windows: it.collect(),
+            left_out: LeftOut::default(),
         }
     }
 
@@ -494,9 +558,20 @@ impl SessionSnapshot {
     }
 }
 
+/// [`parse`], and what the read left out even when nothing could be restored (a file whose tabs
+/// are all unreadable gives `None` and a count, so the restore can still say so).
+pub fn parse_counted(bytes: &[u8]) -> (Option<SessionSnapshot>, LeftOut) {
+    parse_inner(bytes).unwrap_or((None, LeftOut::default()))
+}
+
 /// Parse and sanitize a `session-restore.json` byte slice. Returns `None` on oversized,
 /// malformed, or unusable files.
+#[cfg(test)]
 pub fn parse(bytes: &[u8]) -> Option<SessionSnapshot> {
+    parse_counted(bytes).0
+}
+
+fn parse_inner(bytes: &[u8]) -> Option<(Option<SessionSnapshot>, LeftOut)> {
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return None;
     }
@@ -509,13 +584,22 @@ pub fn parse(bytes: &[u8]) -> Option<SessionSnapshot> {
         tabs: raw.tabs,
         bounds: raw.bounds,
     }];
-    windows.extend(raw.more_windows.into_iter().take(MAX_WINDOWS));
+    let mut left_out = LeftOut::default();
+    for (i, w) in raw.more_windows.into_iter().enumerate() {
+        if i < MAX_WINDOWS {
+            windows.push(w);
+        } else {
+            left_out.over_window_limit += w.tabs.len();
+        }
+    }
     let cleaned: Vec<SessionWindow> = windows
         .into_iter()
         .map(|w| {
             // A place that does not read is no place (the window opens as a new one does).
             let bounds = w.place().map(MainWindowBounds::to_text);
-            let tabs = clean_tabs(w.tabs);
+            let (tabs, unreadable, over) = clean_tabs(w.tabs);
+            left_out.unreadable += unreadable;
+            left_out.over_tab_limit += over;
             SessionWindow {
                 active: w.active,
                 tabs,
@@ -524,8 +608,17 @@ pub fn parse(bytes: &[u8]) -> Option<SessionSnapshot> {
         })
         .collect();
     // Same rules as when writing: empty windows drop out, caps and `active` clamping apply.
-    let snap = SessionSnapshot::build_windows(cleaned);
-    (!snap.tabs.is_empty()).then_some(snap)
+    let cleaned_tabs: usize = cleaned.iter().map(|w| w.tabs.len()).sum();
+    let mut snap = SessionSnapshot::build_windows(cleaned);
+    let kept: usize = snap.tabs.len()
+        + snap
+            .more_windows
+            .iter()
+            .map(|w| w.tabs.len())
+            .sum::<usize>();
+    left_out.over_window_limit += cleaned_tabs.saturating_sub(kept);
+    snap.left_out = left_out.clone();
+    Some(((!snap.tabs.is_empty()).then_some(snap), left_out))
 }
 
 /// What a save should do with `session-restore.json`.
@@ -567,16 +660,21 @@ pub fn plan_save(
     SaveAction::Write(snap)
 }
 
-/// Sanitize one window's saved tabs (at most `MAX_TABS`).
-fn clean_tabs(raw: Vec<RestoredTab>) -> Vec<RestoredTab> {
+/// Sanitize one window's saved tabs (at most `MAX_TABS`): the kept ones, how many were
+/// unreadable and how many were over the limit.
+fn clean_tabs(raw: Vec<RestoredTab>) -> (Vec<RestoredTab>, usize, usize) {
     let mut budget = MAX_TABS;
     let mut tabs = Vec::new();
+    let mut unreadable = 0;
+    let mut over = 0;
     for t in raw {
         if budget == 0 {
-            break;
+            over += 1;
+            continue;
         }
         let mut count = 0;
         let Some(tree) = normalize_and_clean_node(t.tree, 1, &mut count) else {
+            unreadable += 1;
             continue;
         };
         let name = t
@@ -591,13 +689,38 @@ fn clean_tabs(raw: Vec<RestoredTab>) -> Vec<RestoredTab> {
         });
         budget -= 1;
     }
-    tabs
+    (tabs, unreadable, over)
+}
+
+/// How long a folder gets to answer "is this a directory?" on the UI thread.
+pub(crate) const DIR_PROBE_WAIT: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Whether `path` is a directory (see [`nekoterm_core::DirCheck`]), asked on a helper thread and given up on after `wait`: a dead
+/// network path (a gone UNC share, a mapped drive that went away) can block a plain `is_dir` for
+/// minutes, and this is called while a window is starting or a tab opens. The answer says
+/// whether the path is a directory, is not, or did not answer in time.
+pub(crate) fn bounded_dir_check(
+    path: &Path,
+    wait: std::time::Duration,
+    probe: impl FnOnce(PathBuf) -> bool + Send + 'static,
+) -> nekoterm_core::DirCheck {
+    let owned = path.to_path_buf();
+    nekoterm_core::answer_within(path, wait, move || probe(owned))
 }
 
 /// Validate a saved CWD on restore: must satisfy [`is_safe_local_cwd`], be native-absolute for
 /// the current OS, and exist as a directory on disk. Falls back to `None` otherwise without
 /// touching the filesystem for unsafe paths.
 pub fn validated_cwd(raw: Option<&str>) -> Option<PathBuf> {
+    validated_cwd_with(raw, DIR_PROBE_WAIT, |p| p.is_dir())
+}
+
+/// [`validated_cwd`] with the directory probe and the time it is given supplied.
+pub fn validated_cwd_with(
+    raw: Option<&str>,
+    wait: std::time::Duration,
+    probe: impl FnOnce(PathBuf) -> bool + Send + 'static,
+) -> Option<PathBuf> {
     let s = raw?.trim();
     if !is_safe_local_cwd(s) {
         return None;
@@ -610,8 +733,14 @@ pub fn validated_cwd(raw: Option<&str>) -> Option<PathBuf> {
     if !nekoterm_store::layouts::is_windows_drive_abs(s) {
         return None;
     }
-    let p = Path::new(s);
-    p.is_dir().then(|| p.to_path_buf())
+    let p = PathBuf::from(s);
+    // Only a definite "not a directory" drops the folder. One that did not answer in time is kept
+    // (the spawn layer asks again, bounded, and starts the shell elsewhere if it still hangs), so
+    // the next saved session does not forget a folder on a share that was merely slow.
+    match bounded_dir_check(&p, wait, probe) {
+        nekoterm_core::DirCheck::NotDir => None,
+        _ => Some(p),
+    }
 }
 
 /// Instantiate a `RestoredNode` into a `ui::panes::Layout` and `(PaneId, RestoredPaneKind)` leaves.
@@ -698,8 +827,9 @@ pub fn remove_gen(dir: &Path, save_gen: u64) {
     if guard.get(dir).is_some_and(|&last| save_gen <= last) {
         return;
     }
-    guard.insert(dir.to_path_buf(), save_gen);
-    let _ = remove_locked(dir);
+    if remove_locked(dir).is_ok() {
+        guard.insert(dir.to_path_buf(), save_gen);
+    }
 }
 
 pub fn sync_file_gen(
@@ -711,11 +841,15 @@ pub fn sync_file_gen(
     if guard.get(dir).is_some_and(|&last| save_gen <= last) {
         return Ok(());
     }
-    guard.insert(dir.to_path_buf(), save_gen);
-    match snap {
+    let res = match snap {
         Some(s) if !s.tabs.is_empty() => write_locked(dir, s),
         _ => remove_locked(dir),
+    };
+    // Only a snapshot that reached the disk counts as written, so the same number can be tried again.
+    if res.is_ok() {
+        guard.insert(dir.to_path_buf(), save_gen);
     }
+    res
 }
 
 #[cfg(test)]
@@ -735,18 +869,26 @@ pub fn startup_first_place() -> Option<MainWindowBounds> {
 }
 
 pub fn read(dir: &Path) -> Option<SessionSnapshot> {
+    read_counted(dir).0
+}
+
+/// [`read`], and what the read left out (also when no tab could be restored at all).
+pub fn read_counted(dir: &Path) -> (Option<SessionSnapshot>, LeftOut) {
+    let none = (None, LeftOut::default());
     let path = dir.join(FILE);
-    let meta = std::fs::symlink_metadata(&path).ok()?;
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return none;
+    };
     if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
-        return None;
+        return none;
     }
     let mut buf = Vec::new();
-    std::fs::File::open(&path)
-        .ok()?
-        .take(MAX_FILE_BYTES + 1)
-        .read_to_end(&mut buf)
-        .ok()?;
-    parse(&buf)
+    let read =
+        std::fs::File::open(&path).and_then(|f| f.take(MAX_FILE_BYTES + 1).read_to_end(&mut buf));
+    if read.is_err() {
+        return none;
+    }
+    parse_counted(&buf)
 }
 
 /// What startup should open after CLI requests and the one-time update restore have run.
@@ -1021,6 +1163,27 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_folder_on_a_dead_mount_does_not_hold_up_the_restore_and_is_not_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = dir.path().to_string_lossy().into_owned();
+        let t = std::time::Instant::now();
+        let got = validated_cwd_with(Some(&s), std::time::Duration::from_millis(100), |_| {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            true
+        });
+        assert_eq!(
+            got,
+            Some(dir.path().to_path_buf()),
+            "a folder that does not answer in time is kept, not dropped from the saved session"
+        );
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(1),
+            "{:?}",
+            t.elapsed()
+        );
+    }
+
+    #[test]
     fn mixed_tab_with_private_origin_does_not_leak_tab_title() {
         let p_priv = PaneId::alloc();
         let p_local = PaneId::alloc();
@@ -1066,6 +1229,23 @@ mod tests {
         assert!(read(dir.path()).is_none());
     }
 
+    #[test]
+    fn failed_write_does_not_record_the_generation_so_the_same_one_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap = SessionSnapshot::build(vec![tab("t")], 0);
+        let g = next_save_gen();
+        // A directory where the file goes makes the final rename fail.
+        std::fs::create_dir(dir.path().join(FILE)).unwrap();
+        assert!(sync_file_gen(dir.path(), Some(&snap), g).is_err());
+        std::fs::remove_dir(dir.path().join(FILE)).unwrap();
+        // The failed attempt must not have marked `g` as written.
+        sync_file_gen(dir.path(), Some(&snap), g).unwrap();
+        assert!(
+            read(dir.path()).is_some(),
+            "the retry of a failed generation must write the file"
+        );
+    }
+
     fn tab(name: &str) -> RestoredTab {
         RestoredTab {
             title: name.into(),
@@ -1098,6 +1278,82 @@ mod tests {
         assert_eq!(names(&ws[0]), ["a1", "a2"]);
         assert_eq!(ws[0].active, 1);
         assert_eq!(names(&ws[1]), ["b1"]);
+    }
+
+    #[test]
+    fn a_file_whose_tabs_are_all_unreadable_still_reports_them() {
+        let bad = |t: &str| RestoredTab {
+            title: t.into(),
+            name: None,
+            tree: RestoredNode::Leaf(RestoredPaneKind::Unknown),
+        };
+        let mut snap = SessionSnapshot::build(Vec::new(), 0);
+        snap.tabs = vec![bad("a"), bad("b")];
+        let (parsed, left) = parse_counted(&serde_json::to_vec(&snap).unwrap());
+        assert!(parsed.is_none(), "nothing to restore");
+        assert_eq!(left.unreadable, 2);
+        assert!(left.message().expect("a message").starts_with("2 tabs"));
+    }
+
+    #[test]
+    fn a_shell_list_tab_directory_is_cleaned_when_read() {
+        let shell = |cwd: &str| RestoredTab {
+            title: "s".into(),
+            name: None,
+            tree: RestoredNode::Leaf(RestoredPaneKind::Target {
+                target: RestoreTarget::ShellProfile {
+                    id: "pwsh".into(),
+                    cwd: Some(cwd.into()),
+                },
+                label: "PowerShell".into(),
+            }),
+        };
+        let mut snap = SessionSnapshot::build(Vec::new(), 0);
+        snap.tabs = vec![shell("relative/../x"), shell("/tmp\nrm")];
+        let back = parse(&serde_json::to_vec(&snap).unwrap()).expect("parses");
+        for t in &back.tabs {
+            let RestoredNode::Leaf(RestoredPaneKind::Target {
+                target: RestoreTarget::ShellProfile { cwd, .. },
+                ..
+            }) = &t.tree
+            else {
+                panic!("a shell target")
+            };
+            assert_eq!(*cwd, None, "an unsafe directory is dropped");
+        }
+    }
+
+    #[test]
+    fn restore_reports_the_number_of_tabs_it_left_out() {
+        // A first window with 33 good tabs and one unreadable, and 9 more windows.
+        let mut first = win(&(0..MAX_TABS + 3).map(|_| "t").collect::<Vec<_>>(), 0);
+        first.tabs.insert(
+            0,
+            RestoredTab {
+                title: "bad".into(),
+                name: None,
+                tree: RestoredNode::Leaf(RestoredPaneKind::Unknown),
+            },
+        );
+        let mut snap = SessionSnapshot::build(Vec::new(), 0);
+        snap.tabs = first.tabs;
+        snap.more_windows = (0..MAX_WINDOWS + 1).map(|_| win(&["w", "w"], 0)).collect();
+        let back = parse(&serde_json::to_vec(&snap).unwrap()).expect("parses");
+        assert_eq!(back.left_out.over_tab_limit, 3);
+        assert_eq!(back.left_out.unreadable, 1);
+        // The 9th of the more windows is never read; the first window plus 8 more make 9, and
+        // the 9th of those is past the limit of 8.
+        assert_eq!(back.left_out.over_window_limit, 4);
+        let msg = back.left_out.message().expect("a message");
+        assert!(
+            msg.starts_with("8 tabs from the last session were not restored:"),
+            "{msg}"
+        );
+        assert!(msg.contains("1 could not be read") && msg.contains("3 over the limit of 30"));
+        // A clean file says nothing.
+        let clean =
+            parse(&SessionSnapshot::build_windows(vec![win(&["a"], 0)]).to_bytes()).unwrap();
+        assert_eq!(clean.left_out.message(), None);
     }
 
     #[test]

@@ -219,6 +219,9 @@ pub struct DirSink {
     /// Case-folded paths of the files this sink published (the batch).
     written: HashSet<String>,
     ask: Option<(AskHandler, Duration)>,
+    /// A question went unanswered: the rest of the batch is not asked (each question holds the
+    /// driver for the whole timeout) and is skipped.
+    ask_unanswered: bool,
     /// Test seam: behave as if hard links did not work on this filesystem.
     no_link: bool,
     cur: Option<Cur>,
@@ -253,6 +256,7 @@ impl DirSink {
             made: Vec::new(),
             written: HashSet::new(),
             ask: None,
+            ask_unanswered: false,
             no_link: false,
             cur: None,
         }
@@ -275,7 +279,8 @@ impl DirSink {
     /// the time is up**: the remote tool waits for us meanwhile and gives up after a while that
     /// this code does not know (the container tests do not cover `Ask`), so keep the time short
     /// ([`DEFAULT_ASK_TIMEOUT`]) and run the driver on a multi-threaded runtime. A question that
-    /// times out skips the file.
+    /// times out skips the file, and so does every later question of this sink (the batch):
+    /// asking again would hold the driver for the whole time once more per file.
     pub fn on_ask(
         mut self,
         handler: impl Fn(AskRequest) + Send + 'static,
@@ -379,7 +384,10 @@ impl DirSink {
     }
 
     /// Put the question to the user and wait for the answer; no handler or no answer: skip.
-    fn ask_user(&self, meta: &FileMeta, name: &str) -> AskAnswer {
+    fn ask_user(&mut self, meta: &FileMeta, name: &str) -> AskAnswer {
+        if self.ask_unanswered {
+            return AskAnswer::Skip;
+        }
         let Some((handler, timeout)) = &self.ask else {
             return AskAnswer::Skip;
         };
@@ -394,7 +402,13 @@ impl DirSink {
             size: meta.size,
             reply,
         });
-        answers.recv_timeout(*timeout).unwrap_or(AskAnswer::Skip)
+        match answers.recv_timeout(*timeout) {
+            Ok(a) => a,
+            Err(_) => {
+                self.ask_unanswered = true;
+                AskAnswer::Skip
+            }
+        }
     }
 }
 
