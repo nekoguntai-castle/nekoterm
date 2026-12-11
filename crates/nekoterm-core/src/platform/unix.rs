@@ -1045,4 +1045,17 @@ mod editor_tests {
         let gui = editor_command_with(Path::new("app.jnlp"), Some("gedit"), None).unwrap();
         assert_eq!(gui.get_program(), "gedit");
     }
+
+    /// E-3 follow-up: a file with an executable bit is not handed to xdg-open, whatever its name.
+    #[test]
+    fn xdg_open_fallback_refuses_executable_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("Makefile");
+        std::fs::write(&f, "all:\n").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(editor_command_with(&f, None, None).is_ok());
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(editor_command_with(&f, None, None).is_err());
+    }
 }
