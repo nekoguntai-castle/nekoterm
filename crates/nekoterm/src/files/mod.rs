@@ -955,7 +955,7 @@ impl FilesView {
             self.close_chmod_dialog(cx);
             self.close_compare_dialog(cx);
             self.sync_ops = None;
-            self.close_all_edit_conflict_dialogs(cx);
+            self.close_edit_conflict_dialogs_for_link_change(cx);
             // A listing running on the dead session ends with what it has.
             if self.listing.state == LoadState::Loading {
                 self.list_task = None;
@@ -4556,6 +4556,7 @@ impl FilesView {
             if s.epoch != epoch || s.in_flight || s.conflict.is_some() || dialog_open {
                 continue;
             }
+            s.forget_stale_reason(now);
             // Nothing is read or hashed while there is no connection to upload on.
             if self.link != Link::Up {
                 continue;
@@ -4634,10 +4635,23 @@ impl FilesView {
                     );
                     return;
                 }
-                Err(edit::EditReadError::ChangedDuringRead) | Err(edit::EditReadError::Io(_)) => {
+                Err(edit::EditReadError::ChangedDuringRead) => {
                     let _ = std::fs::remove_file(&snapshot_path);
                     s.in_flight = false;
                     s.local_seen = None;
+                    return;
+                }
+                Err(edit::EditReadError::Io(_)) => {
+                    // Not read again until the next save; the bar says why. The error text may
+                    // carry a path, so the toast does not.
+                    let _ = std::fs::remove_file(&snapshot_path);
+                    s.read_failed(stamp);
+                    let name = s.display_name.clone();
+                    self.toast(
+                        ToastLevel::Warning,
+                        format!("{name}: Could not read the edited file. Save it again to retry."),
+                        cx,
+                    );
                     return;
                 }
             };
@@ -4801,6 +4815,26 @@ impl FilesView {
         }
     }
 
+    /// The link left Up: the open conflict questions close, and so does every conflict nobody can
+    /// answer now. The files are uploaded again when the connection is back (`rearm_unsent`);
+    /// the upload checks the server and asks again if it still differs. A conflict whose
+    /// "Overwrite" upload is running stays: that upload ends it.
+    fn close_edit_conflict_dialogs_for_link_change(&mut self, cx: &mut Context<Self>) {
+        self.close_all_edit_conflict_dialogs(cx);
+        let ids: Vec<u64> = self
+            .edits
+            .sessions()
+            .iter()
+            .filter(|s| s.conflict.is_some())
+            .map(|s| s.id)
+            .collect();
+        for id in ids {
+            if let Some(s) = self.edits.find_by_id_mut(id) {
+                s.drop_conflict_to_reask();
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn force_upload_edit(
         &mut self,
@@ -4833,7 +4867,28 @@ impl FilesView {
         let Some(s) = self.edits.find_by_id_mut(id) else {
             return;
         };
-        if s.epoch != epoch || s.in_flight {
+        if s.epoch != epoch {
+            return;
+        }
+        if s.in_flight {
+            // The click already removed the question. Ask again, so the conflict is not left
+            // with nothing to answer it; an upload that ends first closes or replaces it.
+            let name = s.display_name.clone();
+            self.open_edit_conflict_dialog(
+                id,
+                epoch,
+                remote_path,
+                local_path,
+                snapshot_path,
+                baseline,
+                expected_remote_snapshot,
+                stamp,
+                hash,
+                format!(
+                    "\"{name}\" changed on the server while you were editing it. Overwrite the remote file with your local copy?"
+                ),
+                cx,
+            );
             return;
         }
         s.in_flight = true;
@@ -9363,6 +9418,128 @@ mod focus_tests {
                 assert!(v.edits.find_by_id_mut(edit_id).unwrap().conflict.is_none());
                 assert!(!v.edit_conflict_dialogs.contains_key(&edit_id));
             });
+        });
+    }
+
+    #[gpui::test]
+    fn conflict_question_closed_by_a_link_change_is_asked_again(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
+        let snap_path = cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.edits = edit::EditManager::new(dir.path());
+                let remote = RemotePath::from("/srv/app.conf");
+                let (id, epoch, lp, _) = v.edits.begin_download(&remote, b"app.conf").unwrap();
+                edit::create_owner_only_dir(v.edits.edit_tmp_root()).unwrap();
+                edit::create_owner_only_dir(v.edits.session_dir()).unwrap();
+                edit::write_owner_only_atomic(&lp, b"v1").unwrap();
+                let init_stamp = edit::stamp_of(&lp);
+                assert!(v.edits.activate(
+                    id,
+                    epoch,
+                    remote,
+                    "app.conf".into(),
+                    lp,
+                    edit::RemoteBaseline {
+                        size: Some(2),
+                        mtime: Some(100),
+                        mode: Some(0o644),
+                        remote_hash: edit::sha256_bytes(b"v1"),
+                        observed_at: std::time::SystemTime::now(),
+                    },
+                    init_stamp,
+                    edit::sha256_bytes(b"v1"),
+                ));
+                let stamp2 = (std::time::UNIX_EPOCH + Duration::from_secs(200), 2u64);
+                let snap2 = v.edits.next_snapshot_path(id);
+                edit::write_owner_only_atomic(&snap2, b"v2").unwrap();
+                v.on_msg(
+                    Msg::EditUploaded {
+                        id,
+                        epoch,
+                        stamp: stamp2,
+                        hash: edit::sha256_bytes(b"v2"),
+                        snapshot_path: snap2.clone(),
+                        result: Ok(edit::EditUploadOutcome::Conflict(
+                            edit::RemoteConflict::Changed {
+                                size: Some(3),
+                                mtime: Some(150),
+                            },
+                        )),
+                    },
+                    cx,
+                );
+                assert!(v.edit_conflict_dialogs.contains_key(&id));
+                assert!(v.edits.find_by_id_mut(id).unwrap().conflict.is_some());
+
+                // The connection is lost and comes back: the question is gone, so the conflict
+                // goes too, and the file is picked up again.
+                v.set_link(Link::Connecting, cx);
+                assert!(v.edit_conflict_dialogs.is_empty());
+                let s = v.edits.find_by_id_mut(id).unwrap();
+                assert!(
+                    s.conflict.is_none(),
+                    "nothing is left waiting for an answer"
+                );
+                v.set_link(Link::Up, cx);
+                let s = v.edits.find_by_id_mut(id).unwrap();
+                assert_eq!(s.local_handled, s.uploaded, "the poll uploads it again");
+                assert_eq!(s.unsent_reason, Some(edit::UnsentReason::Saved));
+                snap2
+            })
+        });
+        assert!(!snap_path.exists(), "the conflict's snapshot is removed");
+    }
+
+    #[gpui::test]
+    fn a_poll_that_sees_a_newer_save_drops_the_old_failure_reason(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.edits = edit::EditManager::new(dir.path());
+                let remote = RemotePath::from("/srv/app.conf");
+                let (id, epoch, lp, _) = v.edits.begin_download(&remote, b"app.conf").unwrap();
+                edit::create_owner_only_dir(v.edits.edit_tmp_root()).unwrap();
+                edit::create_owner_only_dir(v.edits.session_dir()).unwrap();
+                edit::write_owner_only_atomic(&lp, b"v1").unwrap();
+                let init_stamp = edit::stamp_of(&lp);
+                assert!(v.edits.activate(
+                    id,
+                    epoch,
+                    remote,
+                    "app.conf".into(),
+                    lp,
+                    edit::RemoteBaseline {
+                        size: Some(2),
+                        mtime: Some(100),
+                        mode: Some(0o644),
+                        remote_hash: edit::sha256_bytes(b"v1"),
+                        observed_at: std::time::SystemTime::now(),
+                    },
+                    init_stamp,
+                    edit::sha256_bytes(b"v1"),
+                ));
+                let stamp2 = (std::time::UNIX_EPOCH + Duration::from_secs(200), 2u64);
+                let stamp3 = (std::time::UNIX_EPOCH + Duration::from_secs(300), 3u64);
+                {
+                    let s = v.edits.find_by_id_mut(id).unwrap();
+                    s.local_handled = Some(stamp2);
+                    s.local_now = Some(stamp2);
+                    s.unsent_reason = Some(edit::UnsentReason::Failed);
+                }
+                let pe = v.edit_poll_epoch;
+                v.on_edit_polled(pe, vec![(id, epoch, Some(stamp2))], cx);
+                let s = v.edits.find_by_id_mut(id).unwrap();
+                assert_eq!(s.unsent_reason, Some(edit::UnsentReason::Failed));
+                v.on_edit_polled(pe, vec![(id, epoch, Some(stamp3))], cx);
+                let s = v.edits.find_by_id_mut(id).unwrap();
+                assert_eq!(s.unsent_reason, None, "the reason was for the earlier save");
+            })
         });
     }
 

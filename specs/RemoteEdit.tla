@@ -22,11 +22,9 @@
 (* cfl = conflict.is_some(), dlg = an edit_conflict_dialogs entry,         *)
 (* why = unsent_reason, retry = retry_when_idle, mark = the per-file       *)
 (* ".synced" marker, live = a session record in EditManager.sessions.      *)
-(* whyc = why is for the version now in the file (the code does not clear *)
-(* unsent_reason when the file is saved again, so a reason can outlive     *)
-(* its version: a save makes whyc FALSE and leaves why). own = our own write is on the server but the session's    *)
-(* remote_baseline was not updated (the upload reported an error after the *)
-(* rename landed), so the next upload sees "changed on the server".        *)
+(* whyc = why is for the version now in the file (a save makes whyc FALSE; *)
+(* the next poll that sees the new stamp forgets the old reason,           *)
+(* EditSession::forget_stale_reason).                                      *)
 (*                                                                         *)
 (* Left out (see specs/README.md): the download and its cancel, the        *)
 (* content hash (a touch or an undone edit that makes the file equal the   *)
@@ -44,15 +42,16 @@ CONSTANTS Files,       \* remote files the user opens for editing
           MaxVer,      \* saves per file are at most MaxVer (versions 0..MaxVer)
           MaxCrash,    \* process crashes in one behaviour
           LastingReadError, \* BOOLEAN: a file can become unreadable for good (BreakRead)
-          FailAfterWrite    \* BOOLEAN: an upload can error after its write landed (off for the
-                            \* liveness configs: it doubles their size and changes nothing there)
+          FailAfterWrite    \* BOOLEAN: an upload can error after its write landed; upload_from_edit
+                            \* then reads the server copy, finds the snapshot and reports Uploaded
+                            \* (off for the liveness configs: it doubles their size)
 
 NoVer == -1
 Locs == {"none", "tmp", "orphan", "kept", "gone"}
 \* tmp: in this process's session folder (it owns the lock). orphan: in a session folder no
 \* process owns (after a crash, or after a failed move into edit-kept). kept: in edit-kept
 \* (a Stop-editing copy, or recovered by the sweep). gone: removed.
-Reasons == {"None", "Saved", "Failed", "Declined", "ServerChanged", "TooLarge"}
+Reasons == {"None", "Saved", "Failed", "Declined", "ServerChanged", "TooLarge", "ReadFailed"}
 
 VARIABLES
     fs,        \* file -> record, see below
@@ -79,19 +78,19 @@ vars == <<fs, link, proc, crashes, todo, ask, askset>>
 \*   snap  the version being uploaded; out  what the task found; frc  an "Overwrite" upload
 \*   cfl   conflict.is_some(); dlg  the conflict question is on screen
 \*   why   unsent_reason; whyc  why is for the current version; retry  retry_when_idle; tasks  upload
-\*   tasks running; own  see above; rbad  reading the file fails for good (LastingReadError only)
+\*   tasks running; rbad  reading the file fails for good (LastingReadError only)
 
 \* What a session leaves behind when it ends is blanked, so states that differ only in
 \* leftovers are one state. ver, srv, mark and dis stay.
 Blank == [live |-> FALSE, rem |-> "same", up |-> 0, hnd |-> 0, seen |-> NoVer,
           uph |-> "idle", snap |-> NoVer, out |-> "none", frc |-> FALSE, cfl |-> FALSE,
           dlg |-> FALSE, why |-> "None", whyc |-> FALSE, retry |-> FALSE, tasks |-> 0,
-          own |-> FALSE, rbad |-> FALSE]
+          rbad |-> FALSE]
 FileInit == [loc |-> "none", ver |-> 0, srv |-> 0, mark |-> 0, dis |-> FALSE,
              live |-> FALSE, rem |-> "same", up |-> 0, hnd |-> 0, seen |-> NoVer,
              uph |-> "idle", snap |-> NoVer, out |-> "none", frc |-> FALSE, cfl |-> FALSE,
              dlg |-> FALSE, why |-> "None", whyc |-> FALSE, retry |-> FALSE, tasks |-> 0,
-             own |-> FALSE, rbad |-> FALSE]
+             rbad |-> FALSE]
 
 Init ==
     /\ fs = [f \in Files |-> FileInit]
@@ -104,7 +103,7 @@ Merge(r, b) == [k \in DOMAIN r |-> IF k \in DOMAIN b THEN b[k] ELSE r[k]]
 \* session is stopped or the process dies may have landed on the server (the task is only
 \* cancelled; its result is ignored).
 Ended(r, newloc, w) ==
-    LET landed == w /\ r.uph = "up" /\ (r.frc \/ (r.rem = "same" /\ ~r.own))
+    LET landed == w /\ r.uph = "up" /\ (r.frc \/ (r.rem = "same"))
     IN Merge([r EXCEPT !.loc = newloc, !.srv = IF landed THEN r.snap ELSE r.srv], Blank)
 
 \* derive_edit_state(...).is_unsent(): not Synced.
@@ -145,9 +144,11 @@ ServerChange(f) ==
 Poll(f) ==
     LET r == fs[f] IN
     /\ r.live /\ link = "Up" /\ r.uph = "idle" /\ ~r.cfl /\ ~r.dlg
+    \* A stamp that is not the handled one: the reason on screen is for an older save, forget it.
     /\ IF r.ver = r.hnd THEN Set(f, [seen |-> NoVer])                       \* PollStep::Idle
-       ELSE IF r.seen = r.ver THEN Set(f, [uph |-> "read", snap |-> r.ver]) \* PollStep::Read
-       ELSE Set(f, [seen |-> r.ver])                                        \* PollStep::Wait
+       ELSE IF r.seen = r.ver
+            THEN Set(f, [uph |-> "read", snap |-> r.ver, why |-> "None", whyc |-> FALSE]) \* PollStep::Read
+       ELSE Set(f, [seen |-> r.ver, why |-> "None", whyc |-> FALSE])        \* PollStep::Wait
     /\ Rest
 
 \* The snapshot read finished and the connection is gone: nothing is uploaded, the file stays
@@ -157,24 +158,25 @@ ReadNoClient(f) ==
     /\ Set(f, [uph |-> "idle", snap |-> NoVer])
     /\ Rest
 
-\* The file changed during the read, or a passing I/O error: tried again on the next polls.
+\* The file changed during the read: tried again on the next polls.
 ReadFail(f) ==
     /\ fs[f].live /\ fs[f].uph = "read" /\ link = "Up" /\ ~fs[f].rbad
     /\ Set(f, [uph |-> "idle", snap |-> NoVer, seen |-> NoVer])
     /\ Rest
 
 \* The file becomes unreadable for good (permissions changed, a disk fault), only when
-\* LastingReadError. on_edit_read treats every Io error like a changed file: nothing handled,
-\* nothing shown, and the next polls read again (mod.rs:4643-4648).
+\* LastingReadError. (A passing Io error is treated like a changed file: ReadFail.)
 BreakRead(f) ==
     /\ LastingReadError /\ fs[f].live /\ ~fs[f].rbad
     /\ Set(f, [rbad |-> TRUE])
     /\ Rest
 
-\* The same step for a lasting error. Nothing says it ever stops, so the reads do not recover.
+\* The same step for a lasting error: on_edit_read -> EditSession::read_failed. The stamp is
+\* handled (no more reads of it) and the reason is shown; a new save is read again.
 ReadBad(f) ==
     /\ fs[f].live /\ fs[f].uph = "read" /\ link = "Up" /\ fs[f].rbad
-    /\ Set(f, [uph |-> "idle", snap |-> NoVer, seen |-> NoVer])
+    /\ Set(f, [uph |-> "idle", hnd |-> fs[f].snap, snap |-> NoVer, seen |-> NoVer,
+               why |-> "ReadFailed", whyc |-> (fs[f].snap = fs[f].ver)])
     /\ Rest
 
 \* EditReadError::TooLarge: the stamp is handled and a reason shown.
@@ -192,20 +194,21 @@ ReadOk(f) ==
 
 \* upload_from_edit on the server: it checks the server copy against the session's baseline
 \* first, then writes it (replacing it); or the transfer fails, before the write or after it
-\* (the final lstat, edit.rs:1653, can fail once the rename landed: the baseline is then not
-\* updated, `own`). With own set, the next upload finds the server copy different from the
-\* baseline and reports a conflict that is only our own earlier write.
+\* (the final lstat can fail once the rename landed). Then upload_from_edit reads the server
+\* copy, finds the snapshot in it and reports Uploaded with the new baseline (landed_baseline), so
+\* the branch above is the same as a plain success. Not modelled: the recovery itself failing
+\* (the connection is gone too); then the baseline stays old, see specs/README.md.
 UploadStep(f) ==
     LET r == fs[f]
-        canwrite == (r.rem = "same" /\ (~r.own \/ r.frc)) \/ (r.frc /\ r.rem = "changed")
+        canwrite == r.rem = "same" \/ (r.frc /\ r.rem = "changed")
     IN
     /\ r.live /\ r.uph = "up"
     /\ \/ Set(f, [uph |-> "ack", out |-> "fail"])
-       \/ /\ canwrite /\ FailAfterWrite
-          /\ Set(f, [uph |-> "ack", out |-> "fail", srv |-> r.snap, rem |-> "same", own |-> TRUE])
+       \/ /\ canwrite /\ FailAfterWrite   \* an error after the write: recovered, see above
+          /\ Set(f, [uph |-> "ack", out |-> "ok", srv |-> r.snap, rem |-> "same"])
        \/ /\ canwrite
-          /\ Set(f, [uph |-> "ack", out |-> "ok", srv |-> r.snap, rem |-> "same", own |-> FALSE])
-       \/ /\ ~r.frc /\ (r.rem = "changed" \/ (r.own /\ r.rem = "same"))
+          /\ Set(f, [uph |-> "ack", out |-> "ok", srv |-> r.snap, rem |-> "same"])
+       \/ /\ ~r.frc /\ r.rem = "changed"
           /\ Set(f, [uph |-> "ack", out |-> "conflict"])
        \/ /\ r.rem = "notfile"
           /\ Set(f, [uph |-> "ack", out |-> "notfile"])
@@ -258,12 +261,14 @@ Decline(f) ==
 ---------------------------------------------------------------------------
 \* Link changes: FilesView::set_link, attach.
 
-\* set_link(Connecting): sessions stay; the questions are closed
-\* (close_all_edit_conflict_dialogs) without touching the session's conflict record.
+\* set_link(Connecting): sessions stay; the questions are closed and their conflicts dropped
+\* (close_edit_conflict_dialogs_for_link_change, EditSession::drop_conflict_to_reask), so
+\* the next rearm uploads the file again and the upload asks again if the server still differs.
+\* A conflict with no question open is an Overwrite upload running: it stays.
 Connecting ==
     /\ link # "Connecting"
     /\ link' = "Connecting"
-    /\ fs' = [f \in Files |-> [fs[f] EXCEPT !.dlg = FALSE]]
+    /\ fs' = [f \in Files |-> IF fs[f].dlg THEN [fs[f] EXCEPT !.dlg = FALSE, !.cfl = FALSE] ELSE fs[f]]
     /\ UNCHANGED <<proc, crashes, todo, ask, askset>>
 
 \* StopAll(mode, fail, land, chosen): stop_all_keeping ("keep") or stop_all ("discard") on every live
@@ -411,7 +416,7 @@ TypeOK ==
          /\ r.ver \in 0..MaxVer /\ r.srv \in 0..r.ver
          /\ r.up \in 0..MaxVer /\ r.mark \in 0..MaxVer /\ r.hnd \in 0..MaxVer
          /\ r.seen \in -1..MaxVer /\ r.why \in Reasons /\ r.whyc \in BOOLEAN
-         /\ r.own \in BOOLEAN /\ r.rbad \in BOOLEAN
+         /\ r.rbad \in BOOLEAN
          /\ r.uph \in {"idle", "read", "up", "ack"}
 
 \* An edit the server does not have is never removed, except one the user chose to discard.
@@ -449,7 +454,7 @@ KeptIsNeverRemoved == [][\A f \in Files : fs[f].loc = "kept" => fs'[f].loc = "ke
 \* The conflict question, or a reason for the version now in the file. A reason for an older
 \* version (the code keeps unsent_reason when the file is saved again) is no answer for the
 \* new save.
-Shown(r) == r.cfl \/ (r.why \in {"Failed", "Declined", "ServerChanged", "TooLarge"} /\ r.whyc)
+Shown(r) == r.cfl \/ (r.why \in {"Failed", "Declined", "ServerChanged", "TooLarge", "ReadFailed"} /\ r.whyc)
 
 \* Every saved edit ends uploaded, or shown on screen as failed, declined or conflicted for
 \* this version, or the session ends (the file is kept, or a crash left it for the sweep).
@@ -458,8 +463,8 @@ SavedEditSettles ==
         (fs[f].live /\ fs[f].ver # fs[f].up)
             ~> (~fs[f].live \/ fs[f].ver = fs[f].up \/ Shown(fs[f]))
 
-\* A conflict reported is a change someone else made. Fails: after an upload that errored once
-\* its write had landed, the next save is reported as changed on the server (RemoteEditBaseline.cfg).
+\* A conflict reported is a change someone else made (checked with FailAfterWrite in
+\* RemoteEditBaseline.cfg: an upload that errors after its write landed is recovered).
 ConflictIsReal == \A f \in Files : fs[f].out = "conflict" => fs[f].rem = "changed"
 
 \* A conflict is answered (Overwrite or Cancel) or its session ends.

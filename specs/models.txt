@@ -6,8 +6,8 @@ LogRotation.tla   LogRotationOneProcess.cfg      pass      pr
 LogRotation.tla   LogRotationTwoProcesses.cfg    fail:RotationNeverStops  pr
 RemoteEdit.tla    RemoteEdit.cfg                 pass      pr
 RemoteEdit.tla    RemoteEditLive.cfg             pass      pr
-RemoteEdit.tla    RemoteEditConflict.cfg         fail:ConflictGetsAnswered  pr
+RemoteEdit.tla    RemoteEditConflict.cfg         pass      pr
 RemoteEdit.tla    RemoteEditBig.cfg              pass      nightly
 RemoteEdit.tla    RemoteEditOneFile.cfg          pass      pr
-RemoteEdit.tla    RemoteEditReadErr.cfg          fail:SavedEditSettles  pr
-RemoteEdit.tla    RemoteEditBaseline.cfg         fail:ConflictIsReal  pr
+RemoteEdit.tla    RemoteEditReadErr.cfg          pass      pr
+RemoteEdit.tla    RemoteEditBaseline.cfg         pass      pr
