@@ -367,7 +367,7 @@ impl Vault {
         let new_key = crypto::derive_key(new, &new_salt, new_params)?;
         let (vn, vc) = crypto::seal(&new_key, VERIFIER_AAD, VERIFIER_PLAINTEXT)?;
         let new_ident = ident_of(&new_salt, &vn);
-        let unreadable = self.store.with_tx_then(
+        let left = self.store.with_tx_then(
             |tx| {
                 let Some(now_meta) = read_meta_on(tx)? else {
                     self.clear_if(&old_ident);
@@ -385,13 +385,16 @@ impl Vault {
                 };
                 let now = now_ms();
                 let mut unreadable: Vec<SecretKey> = Vec::new();
+                let mut internal = 0usize;
                 let mut upd = tx.prepare_cached(
                     "UPDATE vault_secrets SET nonce = ?3, ct = ?4, updated_at = ?5 WHERE owner = ?1 AND slot = ?2",
                 )?;
                 for (owner, slot, nonce, ct) in rows {
                     let aad = crypto::secret_aad(&owner, &slot);
                     let Ok(plain) = crypto::open(&old_key, &aad, &nonce, &ct) else {
-                        if !crate::binding::is_meta_owner(&owner) {
+                        if crate::binding::is_meta_owner(&owner) {
+                            internal += 1;
+                        } else {
                             unreadable.push(SecretKey { owner, slot });
                         }
                         continue;
@@ -404,9 +407,9 @@ impl Vault {
                     "UPDATE vault_meta SET kdf_m_kib = ?1, kdf_t = ?2, kdf_p = ?3, salt = ?4, verifier_nonce = ?5, verifier_ct = ?6 WHERE id = 1",
                     params![new_params.m_kib, new_params.t, new_params.p, new_salt.as_slice(), vn.as_slice(), vc],
                 )?;
-                Ok((new_key, unreadable))
+                Ok((new_key, (unreadable, internal)))
             },
-            |(new_key, unreadable)| {
+            |(new_key, left)| {
                 let mut g = self.slot();
                 let still_unlocked = g.as_ref().is_some_and(|c| c.ident == old_ident);
                 if still_unlocked || !was_unlocked {
@@ -416,13 +419,14 @@ impl Vault {
                     });
                 }
                 // else: locked while re-keying: the data is under the new password, the vault stays locked.
-                unreadable
+                left
             },
         )?;
         self.store.checkpoint();
+        let (unreadable, internal_unreadable) = left;
         Ok(RekeyReport {
             unreadable,
-            internal_unreadable: 0,
+            internal_unreadable,
         })
     }
 
@@ -839,13 +843,19 @@ mod tests {
         v.set(&SecretKey::password("a"), &"A".into()).unwrap();
         v.set(&SecretKey::password("b"), &"B".into()).unwrap();
         corrupt_vault_ct(&s, "vault_secrets", "WHERE owner = 'b'");
-        let left = v.change_master_password_report("old", "new").unwrap().unreadable;
+        let left = v
+            .change_master_password_report("old", "new")
+            .unwrap()
+            .unreadable;
         assert_eq!(left, vec![SecretKey::password("b")]);
         // The row is kept (not deleted) and still unreadable.
         assert!(v.list_keys().unwrap().contains(&SecretKey::password("b")));
         assert!(v.get(&SecretKey::password("b")).is_err());
         // A later change names the same row again.
-        let again = v.change_master_password_report("new", "newer").unwrap().unreadable;
+        let again = v
+            .change_master_password_report("new", "newer")
+            .unwrap()
+            .unreadable;
         assert_eq!(again, vec![SecretKey::password("b")]);
         assert_eq!(
             v.get(&SecretKey::password("a")).unwrap().unwrap().expose(),
@@ -860,7 +870,11 @@ mod tests {
         v.set(&SecretKey::password("a"), &"A".into()).unwrap();
         v.set(&SecretKey::password("b"), &"B".into()).unwrap();
         v.set(&SecretKey::new("meta:ai", "k"), &"M".into()).unwrap();
-        corrupt_vault_ct(&s, "vault_secrets", "WHERE owner = 'b' OR owner = 'meta:ai'");
+        corrupt_vault_ct(
+            &s,
+            "vault_secrets",
+            "WHERE owner = 'b' OR owner = 'meta:ai'",
+        );
         let r = v.change_master_password_report("old", "new").unwrap();
         // A user secret is named; the store's own row is only counted (its name is no use to a
         // person), but it is not silently skipped.

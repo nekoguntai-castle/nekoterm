@@ -119,14 +119,43 @@ pub fn password_strength(pw: &str) -> Strength {
     }
 }
 
-/// What to add to the "master password changed" message when some saved passwords could not be
-/// re-encrypted (they did not open before the change either, and stay unreadable).
-fn unreadable_note(left: &[SecretKey], _titles: &[String], _internal: usize) -> String {
-    match left.len() {
-        0 => String::new(),
-        1 => " One saved password could not be re-encrypted (it was damaged) and stays unreadable: enter it again.".into(),
-        n => format!(" {n} saved passwords could not be re-encrypted (they were damaged) and stay unreadable: enter them again."),
+/// What to add to the "master password changed" message when some saved data could not be
+/// re-encrypted (it did not open before the change either, and stays unreadable). `titles` are
+/// the bookmarks the damaged passwords belong to, as far as they could be found; no ids and no
+/// secret values are shown.
+fn unreadable_note(left: &[SecretKey], titles: &[String], internal: usize) -> String {
+    let mut out = String::new();
+    if !left.is_empty() {
+        let n = left.len();
+        let what = if n == 1 {
+            "One saved password could not be re-encrypted (it was damaged) and stays unreadable"
+                .to_string()
+        } else {
+            format!(
+                "{n} saved passwords could not be re-encrypted (they were damaged) and stay unreadable"
+            )
+        };
+        out.push(' ');
+        out.push_str(&what);
+        if !titles.is_empty() {
+            let shown: Vec<String> = titles
+                .iter()
+                .take(5)
+                .map(|t| format!("\"{}\"", crate::ui::display::display_text(t, 40)))
+                .collect();
+            out.push_str(&format!(": {}", shown.join(", ")));
+            if titles.len() > 5 {
+                out.push_str(&format!(" and {} more", titles.len() - 5));
+            }
+        }
+        out.push_str(". Enter them again.");
     }
+    if internal > 0 {
+        out.push_str(&format!(
+            " {internal} internal record(s) of the application were damaged too and stay unreadable."
+        ));
+    }
+    out
 }
 
 /// What is wrong with a new master password, if anything.
@@ -1229,7 +1258,16 @@ impl SecretsManagerDialog {
                     let r = svc
                         .store()
                         .vault()
-                        .change_master_password_report(&old, &new);
+                        .change_master_password_report(&old, &new)
+                        .map(|rep| {
+                            let titles: Vec<String> = rep
+                                .unreadable
+                                .iter()
+                                .filter_map(|k| svc.store().get_bookmark(&k.owner).ok())
+                                .map(|b| b.title)
+                                .collect();
+                            (rep, titles)
+                        });
                     crate::alloc_tuning::trim();
                     r
                 },
@@ -1240,13 +1278,13 @@ impl SecretsManagerDialog {
                     }
                     let same_op = this.op_checks.is_current(op_tok);
                     match r {
-                        Ok(left) if !token.is_current() => {
+                        Ok((left, titles)) if !token.is_current() => {
                             // The data is under the new password but the vault was locked meanwhile.
                             cx.emit(AppRequest::Toast(
                                 ToastLevel::Info,
                                 format!(
                                     "Master password changed. The vault was locked in the meantime: unlock it with the new password.{}",
-                                    unreadable_note(&left.unreadable, &[], left.internal_unreadable)
+                                    unreadable_note(&left.unreadable, &titles, left.internal_unreadable)
                                 ),
                             ));
                             if same_op {
@@ -1254,15 +1292,23 @@ impl SecretsManagerDialog {
                             }
                             this.refresh(cx);
                         }
-                        Ok(left) => {
-                            let level = if left.unreadable.is_empty() {
-                                ToastLevel::Success
-                            } else {
-                                ToastLevel::Warning
-                            };
+                        Ok((left, titles)) => {
+                            let level =
+                                if left.unreadable.is_empty() && left.internal_unreadable == 0 {
+                                    ToastLevel::Success
+                                } else {
+                                    ToastLevel::Warning
+                                };
                             cx.emit(AppRequest::Toast(
                                 level,
-                                format!("Master password changed.{}", unreadable_note(&left.unreadable, &[], left.internal_unreadable)),
+                                format!(
+                                    "Master password changed.{}",
+                                    unreadable_note(
+                                        &left.unreadable,
+                                        &titles,
+                                        left.internal_unreadable
+                                    )
+                                ),
                             ));
                             if same_op {
                                 this.return_to_main(window, cx);
