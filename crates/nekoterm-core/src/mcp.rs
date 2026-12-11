@@ -12,7 +12,7 @@
 
 use std::fmt;
 use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -27,8 +27,14 @@ pub const MAX_MCP_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
 pub const MAX_MCP_SERVERS: usize = 16;
 /// Timeout for `initialize` and `tools/list`.
 pub const MCP_LIST_TOOLS_TIMEOUT: Duration = Duration::from_secs(5);
-/// Time allowed for the `initialize` handshake.
-pub const MCP_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Time allowed for the `initialize` handshake. Longer than a plain request: a server started
+/// with `npx -y` or `uvx` downloads and installs itself on its first launch, which takes tens of
+/// seconds on a slow link; the child is killed when the time is up, so a hung server costs this
+/// long once.
+pub const MCP_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(45);
+/// Time allowed for one line to be written to a server's stdin (a server that does not read
+/// would otherwise block the caller for good once the pipe is full).
+pub const MCP_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Timeout for `tools/call`.
 pub const MCP_CALL_TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 /// MCP protocol revision advertised during `initialize`.
@@ -486,6 +492,52 @@ pub fn parse_mcp_servers_json(raw: &str) -> Result<Vec<McpServerConfig>, String>
     Ok(list)
 }
 
+/// The stored server list read entry by entry: the entries that are usable, and the ones that
+/// are not (kept as they were written, with the reason), so a bad entry neither hides the good
+/// ones nor is lost when the list is saved again.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedMcpServers {
+    pub servers: Vec<McpServerConfig>,
+    pub invalid: Vec<(Value, String)>,
+}
+
+/// Like [`parse_mcp_servers_json`], but one invalid entry does not fail the whole list. `Err`
+/// only when the text is not a JSON list at all, or holds more than [`MAX_MCP_SERVERS`] entries;
+/// the caller must then leave the stored text alone.
+pub fn parse_mcp_servers_lenient(raw: &str) -> Result<ParsedMcpServers, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(ParsedMcpServers {
+            servers: Vec::new(),
+            invalid: Vec::new(),
+        });
+    }
+    let list: Vec<Value> = serde_json::from_str(trimmed)
+        .map_err(|_| "MCP server list is not valid JSON".to_string())?;
+    if list.len() > MAX_MCP_SERVERS {
+        return Err(format!(
+            "at most {MAX_MCP_SERVERS} MCP servers may be configured"
+        ));
+    }
+    let mut servers = Vec::new();
+    let mut invalid = Vec::new();
+    for v in list {
+        let id = v
+            .get("id")
+            .and_then(Value::as_str)
+            .map(|s| s.chars().take(40).collect::<String>())
+            .unwrap_or_default();
+        let checked = serde_json::from_value::<McpServerConfig>(v.clone())
+            .map_err(|_| "it is not a valid entry".to_string())
+            .and_then(|s| s.validate().map(|()| s));
+        match checked {
+            Ok(s) => servers.push(s),
+            Err(why) => invalid.push((v, format!("entry {id:?}: {why}"))),
+        }
+    }
+    Ok(ParsedMcpServers { servers, invalid })
+}
+
 /// Tool advertised by an external MCP server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpToolInfo {
@@ -812,18 +864,21 @@ impl LineWriter {
                     }
                 }
             })
-            .map_err(|e| McpClientError::Spawn(format!("failed to start MCP writer thread: {e}")))?;
+            .map_err(|e| {
+                McpClientError::Spawn(format!("failed to start MCP writer thread: {e}"))
+            })?;
         Ok(LineWriter { tx })
     }
 
-    pub(crate) fn write_line(&self, line: &str, _timeout: Duration) -> Result<(), McpClientError> {
+    pub(crate) fn write_line(&self, line: &str, timeout: Duration) -> Result<(), McpClientError> {
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
         self.tx
             .send((line.to_string(), ack_tx))
             .map_err(|_| McpClientError::Io("MCP stdin closed".into()))?;
-        match ack_rx.recv() {
+        match ack_rx.recv_timeout(timeout) {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => Err(McpClientError::Io(e)),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(McpClientError::Timeout),
             Err(_) => Err(McpClientError::Io("MCP stdin closed".into())),
         }
     }
@@ -833,7 +888,7 @@ impl LineWriter {
 pub struct McpClient {
     child: Child,
     reaped: bool,
-    stdin: Option<BufWriter<ChildStdin>>,
+    stdin: Option<LineWriter>,
     rx: mpsc::Receiver<Result<Option<String>, McpFrameError>>,
     next_id: u64,
 }
@@ -890,10 +945,17 @@ impl McpClient {
                 McpClientError::Spawn(format!("failed to start MCP reader thread: {e}"))
             })?;
 
+        let writer = match LineWriter::spawn(BufWriter::new(stdin)) {
+            Ok(w) => w,
+            Err(e) => {
+                kill_child_process_group(&mut child);
+                return Err(e);
+            }
+        };
         let mut client = McpClient {
             child,
             reaped: false,
-            stdin: Some(BufWriter::new(stdin)),
+            stdin: Some(writer),
             rx,
             next_id: 1,
         };
@@ -936,8 +998,7 @@ impl McpClient {
             }
         };
         let mut write_fn = |line: &str| -> Result<(), McpClientError> {
-            writeln!(stdin, "{line}").map_err(|e| McpClientError::Io(e.to_string()))?;
-            stdin.flush().map_err(|e| McpClientError::Io(e.to_string()))
+            stdin.write_line(line, MCP_WRITE_TIMEOUT)
         };
         let mut transport = McpTransport {
             next_id: self.next_id,
