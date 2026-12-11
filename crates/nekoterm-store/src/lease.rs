@@ -32,8 +32,19 @@
 //! `nekoterm::connect` (`SavedSecrets`, `flow::prepare`, the connection test) and by the
 //! tab's "save password" offer. Unit tests below and in `nekoterm::connect`.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+// Sync shim for the loom model checker (`RUSTFLAGS="--cfg loom"`, tests in `lease_loom_tests.rs`):
+// under `cfg(loom)` the atomics and mutexes below come from loom, so every interleaving of the
+// generation / lease / watch code is explored; otherwise they are std's, unchanged. `Arc` and
+// `Weak` stay std's in both builds (they carry no ordering this module relies on).
+#[cfg(loom)]
+use loom::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(loom)]
+use loom::sync::{Mutex, MutexGuard};
+#[cfg(not(loom))]
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+#[cfg(not(loom))]
+use std::sync::{Mutex, MutexGuard};
 
 use crate::store::Store;
 
@@ -48,7 +59,7 @@ pub(crate) struct LockState {
     /// vault, noticed in `key_on`) produced; 0 when there was none.
     changed_at: AtomicU64,
     /// A lock happened whose observers have not been told yet (see [`LockState::bump`]).
-    pending: std::sync::atomic::AtomicBool,
+    pending: AtomicBool,
     observers: Mutex<Vec<Weak<dyn LockObserver>>>,
 }
 
@@ -144,7 +155,7 @@ pub struct Leased<T> {
 }
 
 impl<T> Leased<T> {
-    fn guard(&self) -> std::sync::MutexGuard<'_, Slot<T>> {
+    fn guard(&self) -> MutexGuard<'_, Slot<T>> {
         self.slot.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -264,7 +275,6 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
 
     fn weak() -> crate::crypto::KdfParams {
         crate::crypto::KdfParams::weak_for_tests()
@@ -525,6 +535,11 @@ mod tests {
         assert_eq!(lease.with(|v| *v), None);
     }
 
+    #[cfg(not(loom))]
     #[path = "../../lease_model_tests.rs"]
     mod model;
 }
+
+#[cfg(all(test, loom))]
+#[path = "lease_loom_tests.rs"]
+mod loom_tests;

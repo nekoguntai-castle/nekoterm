@@ -178,3 +178,33 @@ invariants as they happen, and `NoLostDelivery` and the watch half of the livene
 the threads of a round have all stopped. The random choices of each thread follow the sequence
 number; the thread schedule does not. `NEKOTERM_LEASE_MODEL_SEED=<n>` replays one sequence,
 `NEKOTERM_LEASE_MODEL_CASES=<n>` sets how many (default 40).
+
+### Loom: the same properties on the code, every interleaving
+
+`crates/nekoterm-store/src/lease_loom_tests.rs` runs the real `LockState`, `Leased` and `LockWatch`
+code under [loom](https://github.com/tokio-rs/loom) (0.7, a test-only dependency built only with
+`--cfg loom`). A small shim at the top of `lease.rs` swaps `std`'s atomics and `Mutex` for loom's
+under `cfg(loom)`; the normal build is unchanged. Loom runs each test body under every thread
+interleaving (up to a preemption bound), so unlike the randomized test it cannot miss a schedule
+within the bound. No `Store` is involved (SQLite cannot run under loom): the tests call `bump`,
+`bump_changed`, `deliver` and the `lease` / `watch_lock` bodies directly.
+
+Checked: `Leased::with` answers `None` when it begins after a lock returned, and a lease stays dead
+(no revival); a lease taken during a lock is wiped by the observer call itself, not only at the next
+use; a stale lease is wiped and a stale watch fires exactly once after `bump` + `deliver`, including a
+watch registered while the lock lands; with two threads locking at once, every observer registered
+before has run once both returned (the guaranteed part of `NoLostDelivery`); a watch never fires
+twice (two `deliver`s and the immediate fire of `watch_lock` race for it); `lost_to_another_handle`
+is never true of a current token. Known gap (a) is the `#[ignore]`d test
+`lease_loom_lock_returns_only_after_the_observers_ran`: `--ignored` shows loom finding the
+interleaving where `lock` returns before any observer ran.
+
+Run (own target directory recommended):
+
+```
+RUSTFLAGS="--cfg loom" cargo test -p nekoterm-store --lib --release lease_loom -- --nocapture
+```
+
+The preemption bound is 6 (`LOOM_MAX_PREEMPTIONS` overrides it); the six tests explore 26 to 2,994
+interleavings each and finish in about a second after the build. Only `--lib` works under `--cfg loom` (loom is a dev-dependency, so the plain library build and `--all-targets` do not compile with the flag). CI runs them in the `loom` job of
+`.forgejo/workflows/formal.yml`.
