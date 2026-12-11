@@ -119,6 +119,16 @@ pub fn password_strength(pw: &str) -> Strength {
     }
 }
 
+/// What to add to the "master password changed" message when some saved passwords could not be
+/// re-encrypted (they did not open before the change either, and stay unreadable).
+fn unreadable_note(left: &[SecretKey]) -> String {
+    match left.len() {
+        0 => String::new(),
+        1 => " One saved password could not be re-encrypted (it was damaged) and stays unreadable: enter it again.".into(),
+        n => format!(" {n} saved passwords could not be re-encrypted (they were damaged) and stay unreadable: enter them again."),
+    }
+}
+
 /// What is wrong with a new master password, if anything.
 pub fn master_password_error(pw: &str, confirm: &str) -> Option<String> {
     if pw.chars().count() < 8 {
@@ -1216,7 +1226,10 @@ impl SecretsManagerDialog {
                 window,
                 cx,
                 move || {
-                    let r = svc.store().vault().change_master_password(&old, &new);
+                    let r = svc
+                        .store()
+                        .vault()
+                        .change_master_password_report(&old, &new);
                     crate::alloc_tuning::trim();
                     r
                 },
@@ -1227,18 +1240,29 @@ impl SecretsManagerDialog {
                     }
                     let same_op = this.op_checks.is_current(op_tok);
                     match r {
-                        Ok(()) if !token.is_current() => {
+                        Ok(left) if !token.is_current() => {
                             // The data is under the new password but the vault was locked meanwhile.
-                            cx.emit(AppRequest::Toast(ToastLevel::Info, "Master password changed. The vault was locked in the meantime: unlock it with the new password.".into()));
+                            cx.emit(AppRequest::Toast(
+                                ToastLevel::Info,
+                                format!(
+                                    "Master password changed. The vault was locked in the meantime: unlock it with the new password.{}",
+                                    unreadable_note(&left)
+                                ),
+                            ));
                             if same_op {
                                 this.return_to_main(window, cx);
                             }
                             this.refresh(cx);
                         }
-                        Ok(()) => {
+                        Ok(left) => {
+                            let level = if left.is_empty() {
+                                ToastLevel::Success
+                            } else {
+                                ToastLevel::Warning
+                            };
                             cx.emit(AppRequest::Toast(
-                                ToastLevel::Success,
-                                "Master password changed.".into(),
+                                level,
+                                format!("Master password changed.{}", unreadable_note(&left)),
                             ));
                             if same_op {
                                 this.return_to_main(window, cx);
