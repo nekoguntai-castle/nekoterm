@@ -30,8 +30,8 @@ use std::time::{Duration, Instant};
 
 pub(super) const DEFAULT_CASES: u64 = 40;
 /// Most cases per test (percent) whose liveness check may be excused as a known issue. Measured over
-/// 600 cases: YMODEM 0.8% (5), every other protocol 0. The fixes of the earlier known issues took YMODEM
-/// from 7.2% to this. A new known issue that grows the rate past the cap must be fixed or get its own
+/// 600 cases: YMODEM 0.3% (2), every other protocol 0; over 3000: 5 (0.17%). The fixes of the earlier
+/// known issues took YMODEM from 7.2% to this. A new known issue that grows the rate past the cap must be fixed or get its own
 /// test, not a higher cap.
 const SKIP_CAP_PERCENT: u64 = 2;
 const STEP_CAP: usize = 4_000_000;
@@ -98,6 +98,7 @@ pub(super) fn run_cases(test: &str, default: u64, f: impl Fn(u64, &mut Rng, &Tra
     let mut n = 0u64;
     for case in range {
         let trace = Trace::default();
+        CASE.with(|c| c.set(case));
         let mut rng = case_rng(test, case);
         let r = catch_unwind(AssertUnwindSafe(|| f(case, &mut rng, &trace)));
         if let Err(p) = r {
@@ -117,7 +118,7 @@ pub(super) fn run_cases(test: &str, default: u64, f: impl Fn(u64, &mut Rng, &Tra
         started.elapsed()
     );
     // A single replayed case proves nothing about the rate. One excused case is allowed whatever
-    // the run size: at the default 40 cases one known-issue case (the YMODEM rate is 0.8%) is 2.5%,
+    // the run size: at the default 40 cases one known-issue case (the YMODEM rate is 0.3%) is 2.5%,
     // above the cap, and the default run failed on it for some seeds without this.
     if env_seed().is_none() && n >= 20 {
         assert!(
@@ -1099,43 +1100,62 @@ fn check(spec: &Spec, run: &Run, site: &Site, applied: u32) {
     let failed = matches!(kind, Fail::Unfinished | Fail::NotDelivered);
     let ym = spec.family == Family::Ymodem && failed && run.a_applied > 0;
     // The cause check: each shape needs at least as many faults as it takes to produce it (three
-    // EOTs lost in a row; a crossing storm or a mutual stall from a burst of damage). A failure
-    // after fewer faults is a bug, whatever its outcome looks like.
-    let (eot_faults, burst_faults) = (3, 6);
+    // EOTs lost in a row; two prompts corrupted to `G`). A failure after fewer faults is a bug,
+    // whatever its outcome looks like.
+    let eot_faults = 3;
+    // The EOT shape is excused only for an empty file: after its EOT the receiver's repeated prompt
+    // (`C`) is the same byte as a shell prompt's first letter, so the sender cannot take it for a sign
+    // of life; for a file with data a NAK is one, and a `C` is taken for the ACK it stands for.
+    let last_started = run.a_events.iter().rev().find_map(|e| match e {
+        TransferEvent::FileStarted { index, .. } => Some(*index),
+        _ => None,
+    });
+    let ended_on_empty = last_started
+        .and_then(|i| spec.sent.get(i as usize))
+        .is_some_and(|f| f.data.is_empty());
     let reason = if ym
         && applied >= eot_faults
+        && ended_on_empty
         && matches!(fa, TransferEvent::Failed(FailReason::TooManyErrors))
-        && matches!(fin_b, TransferEvent::Failed(FailReason::RemoteCancelled(_)))
-    {
-        // The sender repeats an EOT at most twice (more would reach a shell as Ctrl-D when the
-        // receiver is gone) and gives up when three in a row are lost or unanswered.
-        Some("sender gave up repeating a lost EOT")
+        && matches!(
+            fin_b,
+            TransferEvent::Failed(FailReason::RemoteCancelled(_) | FailReason::TooManyErrors)
+        ) {
+        // The sender repeats an EOT at most twice without an answer (more would reach a shell as
+        // Ctrl-D when the receiver is gone) and gives up when three in a row are lost; an empty
+        // file's prompt is no answer.
+        Some("sender gave up repeating a lost EOT of an empty file")
     } else if ym
-        && applied >= burst_faults
-        && matches!(fa, TransferEvent::Failed(FailReason::TooManyErrors))
-        && matches!(fin_b, TransferEvent::Failed(FailReason::TooManyErrors))
+        && run.b_applied >= 2
+        && matches!(
+            (fa, fin_b),
+            (
+                TransferEvent::Failed(FailReason::Protocol(_) | FailReason::Stalled),
+                TransferEvent::Failed(FailReason::RemoteCancelled(_) | FailReason::Stalled)
+            )
+        )
     {
-        // Both sides' NAKs and resends cross and feed each other.
-        Some("NAK and resend storm, both sides TooManyErrors")
-    } else if ym
-        && applied >= burst_faults
-        && matches!(fa, TransferEvent::Failed(FailReason::Stalled))
-        && matches!(fin_b, TransferEvent::Failed(FailReason::Stalled))
-    {
-        Some("both sides stalled")
+        // Two of the receiver's first prompts reached the sender corrupted to `G` (one bit apart
+        // from `C`); the sender took them for a streaming request, as it must (the first prompt
+        // decides), and a receiver that ACKs every block cannot be told from one that lost them.
+        Some("two corrupted prompts taken for G")
     } else {
         None
     };
     match reason {
-        Some(r) => {
+        // A replay of one case (the seed variable) shows the failure and its trace instead.
+        Some(r) if env_seed().is_none() => {
             note_skip(r);
-            eprintln!("known issue, liveness skipped: {r} ({applied} faults)");
+            let case = CASE.with(|c| c.get());
+            eprintln!("known issue, liveness skipped: {r} ({applied} faults, case {case})");
         }
-        None => panic!("{msg}"),
+        _ => panic!("{msg}"),
     }
 }
 
 thread_local! {
+    /// The case being run (printed with a skipped case, so it can be replayed).
+    static CASE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Liveness checks excused as known issues in this thread's current `run_cases`, by reason.
     static SKIPS: RefCell<BTreeMap<&'static str, u32>> = const { RefCell::new(BTreeMap::new()) };
 }
