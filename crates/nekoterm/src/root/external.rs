@@ -25,6 +25,7 @@
 use super::*;
 use crate::binding_trust::DetailLine;
 use crate::deep_link::{self, NameLookup, Open, Scheme, Target};
+use crate::session_restore::{DIR_PROBE_WAIT, bounded_is_dir};
 use crate::ssh_view::SshArgs;
 use std::collections::VecDeque;
 
@@ -191,13 +192,13 @@ pub(crate) enum DirTarget {
 
 /// Re-check a `--dir` path from CLI or hand-over and verify it points to an existing directory.
 pub(crate) fn resolve_dir_target(raw: &str) -> DirTarget {
-    resolve_dir_target_with(raw, std::time::Duration::from_millis(400), |p| p.is_dir())
+    resolve_dir_target_with(raw, DIR_PROBE_WAIT, |p| p.is_dir())
 }
 
 /// [`resolve_dir_target`] with the directory probe and the time it is given supplied.
 pub(crate) fn resolve_dir_target_with(
     raw: &str,
-    _wait: std::time::Duration,
+    wait: std::time::Duration,
     probe: impl FnOnce(std::path::PathBuf) -> bool + Send + 'static,
 ) -> DirTarget {
     let dir = match deep_link::check_dir_path(raw) {
@@ -205,7 +206,7 @@ pub(crate) fn resolve_dir_target_with(
         Err(e) => return DirTarget::Invalid(e),
     };
     let path = std::path::PathBuf::from(&dir);
-    if probe(path.clone()) {
+    if bounded_is_dir(&path, wait, probe) {
         DirTarget::Open(path)
     } else {
         let shown = crate::ui::display::display_text(&dir, 200);
@@ -889,7 +890,11 @@ mod tests {
             true
         });
         assert!(matches!(got, DirTarget::NotFound(_)), "{got:?}");
-        assert!(t.elapsed() < std::time::Duration::from_secs(1), "{:?}", t.elapsed());
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(1),
+            "{:?}",
+            t.elapsed()
+        );
     }
 
     #[test]

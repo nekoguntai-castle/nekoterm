@@ -1,11 +1,13 @@
-//! The bookkeeping behind the bounded start-directory check (`unix_spawn::is_dir_bounded`).
+//! The bounded directory and PATH checks (`is_dir_bounded`, `find_executable_bounded`) and the bookkeeping behind them.
 //!
 //! `stat` on a path under a dead network mount can wait for minutes, so the check runs on a
 //! helper thread and is given up on after a short wait. The helper stays stuck, so the number of
 //! stuck helpers has to be bounded, but never in a way that makes later, unrelated paths look
-//! wrong. Pure decision code with no I/O, compiled everywhere so its tests run on every target.
+//! wrong. Compiled everywhere so its tests run on every target; the Unix spawn path and the app
+//! (start folders of tabs, `--dir`) use it at run time.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Stuck helpers tolerated in total. Past this no new check is started for a path that is not
 /// already known to be under a stuck one; its answer is "unknown", which does not keep the folder.
@@ -25,7 +27,7 @@ pub(crate) enum Admission {
 
 /// The answer to "is this a directory?" for the caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DirCheck {
+pub enum DirCheck {
     Dir,
     NotDir,
     /// The check was started and did not answer in time, or the path is under one that did not.
@@ -39,7 +41,7 @@ impl DirCheck {
     /// checked is dropped too: the child would `chdir` into it after the fork, and on a dead
     /// mount that blocks the child while the parent waits for its exec report on the thread that
     /// opens the tab. Falling back to the next candidate (home) is the safe answer.
-    pub(crate) fn keep(self) -> bool {
+    pub fn keep(self) -> bool {
         matches!(self, DirCheck::Dir)
     }
 }
@@ -81,18 +83,97 @@ impl StuckChecks {
     }
 }
 
-/// The first of `dirs` that holds an executable `exec`, asking `is_exec` for each candidate for at
-/// most `wait`.
+/// The checks abandoned on a hung mount that are still stuck, by path (see `dir_check`).
+fn stuck_checks() -> &'static std::sync::Mutex<StuckChecks> {
+    static STUCK: std::sync::OnceLock<std::sync::Mutex<StuckChecks>> = std::sync::OnceLock::new();
+    STUCK.get_or_init(|| std::sync::Mutex::new(StuckChecks::default()))
+}
+
+fn lock_stuck() -> std::sync::MutexGuard<'static, StuckChecks> {
+    stuck_checks()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Is `dir` a directory? This runs on the thread that opens the tab (the UI thread), and `stat`
+/// on a path under a dead network mount can wait for minutes, so it is asked on a helper thread
+/// and given up on after `wait`: the answer is then `Hung` and the next candidate (the home
+/// directory) is used. Stuck helpers are counted per path: a path at or below one that hung is
+/// not asked again (`Hung`), any other path is still checked, and only when many helpers are
+/// stuck at once is a check skipped (`Unknown`). Only `Dir` keeps the folder: an unchecked one is
+/// not passed on, because the child's `chdir` on a dead mount would block the tab being opened.
+/// (Canonicalising the path first would be a blocking `stat` itself, so it is not done.)
+pub fn is_dir_bounded(dir: &Path, wait: Duration) -> DirCheck {
+    let path = dir.to_path_buf();
+    answer_within(dir, wait, move || path.is_dir())
+}
+
+/// `probe`'s answer for `key`, or what could be said without it.
+pub fn answer_within(
+    key: &Path,
+    wait: Duration,
+    probe: impl FnOnce() -> bool + Send + 'static,
+) -> DirCheck {
+    match lock_stuck().admit(key) {
+        Admission::Covered => return DirCheck::Hung,
+        Admission::Full => return DirCheck::Unknown,
+        Admission::Check => {}
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("dir-check".into())
+        .spawn(move || {
+            let _ = tx.send(probe());
+        });
+    if spawned.is_err() {
+        return DirCheck::Unknown;
+    }
+    match rx.recv_timeout(wait) {
+        Ok(true) => DirCheck::Dir,
+        Ok(false) => DirCheck::NotDir,
+        // The helper ended without an answer (it panicked): nothing is stuck, nothing is known.
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => DirCheck::Unknown,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            // Still stuck: remember the path until the helper ends (the sender drops with it).
+            let key = key.to_path_buf();
+            lock_stuck().add(key.clone());
+            let k2 = key.clone();
+            let waiter = std::thread::Builder::new()
+                .name("dir-check-wait".into())
+                .spawn(move || {
+                    // Disconnected = the helper finished (a value or not); nothing more to wait on.
+                    let _ = rx.recv();
+                    lock_stuck().remove(&k2);
+                });
+            if waiter.is_err() {
+                lock_stuck().remove(&key);
+            }
+            DirCheck::Hung
+        }
+    }
+}
+
+/// The first of `dirs` that holds an executable `exec`, asking `is_exec` about each candidate for
+/// at most `wait`. `access` on a PATH entry under a dead network mount can wait for minutes, and
+/// this runs on the thread that opens the tab, so each directory is asked through
+/// [`answer_within`] (keyed by the directory): one that hangs is skipped, and later candidates
+/// under the same mount are not asked again.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn find_executable_bounded(
     exec: &str,
     dirs: impl IntoIterator<Item = PathBuf>,
-    _wait: std::time::Duration,
+    wait: Duration,
     is_exec: impl Fn(&Path) -> bool + Send + Sync + 'static,
 ) -> Option<PathBuf> {
-    dirs.into_iter()
-        .map(|d| d.join(exec))
-        .find(|cand| is_exec(cand))
+    let is_exec = std::sync::Arc::new(is_exec);
+    for dir in dirs {
+        let cand = dir.join(exec);
+        let (ask, probe_path) = (is_exec.clone(), cand.clone());
+        if answer_within(&dir, wait, move || ask(&probe_path)).keep() {
+            return Some(cand);
+        }
+    }
+    None
 }
 
 #[cfg(test)]

@@ -692,17 +692,33 @@ fn clean_tabs(raw: Vec<RestoredTab>) -> (Vec<RestoredTab>, usize, usize) {
     (tabs, unreadable, over)
 }
 
+/// How long a folder gets to answer "is this a directory?" on the UI thread.
+pub(crate) const DIR_PROBE_WAIT: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Whether `path` is a directory, asked on a helper thread and given up on after `wait`: a dead
+/// network path (a gone UNC share, a mapped drive that went away) can block a plain `is_dir` for
+/// minutes, and this is called while a window is starting or a tab opens. A path that does not
+/// answer in time, or sits under one that did not, is treated as not a directory.
+pub(crate) fn bounded_is_dir(
+    path: &Path,
+    wait: std::time::Duration,
+    probe: impl FnOnce(PathBuf) -> bool + Send + 'static,
+) -> bool {
+    let owned = path.to_path_buf();
+    nekoterm_core::answer_within(path, wait, move || probe(owned)).keep()
+}
+
 /// Validate a saved CWD on restore: must satisfy [`is_safe_local_cwd`], be native-absolute for
 /// the current OS, and exist as a directory on disk. Falls back to `None` otherwise without
 /// touching the filesystem for unsafe paths.
 pub fn validated_cwd(raw: Option<&str>) -> Option<PathBuf> {
-    validated_cwd_with(raw, std::time::Duration::from_millis(400), |p| p.is_dir())
+    validated_cwd_with(raw, DIR_PROBE_WAIT, |p| p.is_dir())
 }
 
 /// [`validated_cwd`] with the directory probe and the time it is given supplied.
 pub fn validated_cwd_with(
     raw: Option<&str>,
-    _wait: std::time::Duration,
+    wait: std::time::Duration,
     probe: impl FnOnce(PathBuf) -> bool + Send + 'static,
 ) -> Option<PathBuf> {
     let s = raw?.trim();
@@ -718,7 +734,7 @@ pub fn validated_cwd_with(
         return None;
     }
     let p = PathBuf::from(s);
-    probe(p.clone()).then_some(p)
+    bounded_is_dir(&p, wait, probe).then_some(p)
 }
 
 /// Instantiate a `RestoredNode` into a `ui::panes::Layout` and `(PaneId, RestoredPaneKind)` leaves.
@@ -1149,8 +1165,15 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_secs(2));
             true
         });
-        assert_eq!(got, None, "a folder that does not answer in time is not used");
-        assert!(t.elapsed() < std::time::Duration::from_secs(1), "{:?}", t.elapsed());
+        assert_eq!(
+            got, None,
+            "a folder that does not answer in time is not used"
+        );
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(1),
+            "{:?}",
+            t.elapsed()
+        );
     }
 
     #[test]
