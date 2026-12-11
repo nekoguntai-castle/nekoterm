@@ -1665,11 +1665,15 @@ mod tests {
         std::fs::create_dir_all(&staged).unwrap();
         let marker = dir.path().join("relaunched");
         let old = install.join("nekoterm");
-        std::fs::write(
-            &old,
-            format!("#!/bin/sh\necho old > '{}'\n", marker.display()),
-        )
-        .unwrap();
+        // Written, synced and closed before the script runs it: another test thread's fork
+        // could otherwise still hold the write descriptor (ETXTBSY on exec).
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&old).unwrap();
+            f.write_all(format!("#!/bin/sh\necho old > '{}'\n", marker.display()).as_bytes())
+                .unwrap();
+            f.sync_all().unwrap();
+        }
         std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(install.join("install-manifest.txt"), "old").unwrap();
         // The staged directory has no binary: the update fails after the app has exited.
@@ -1701,6 +1705,21 @@ mod tests {
             std::fs::read(install.join("install-manifest.txt")).unwrap(),
             b"old"
         );
+    }
+
+    /// A signal must end the script (through the EXIT trap), not run the cleanup and carry on
+    /// moving files, and the old version is started at most once.
+    #[test]
+    fn updater_scripts_end_on_a_signal_and_start_an_app_once() {
+        for script in [STATIC_LINUX_SCRIPT, STATIC_MACOS_SCRIPT] {
+            assert!(script.contains("trap cleanup EXIT\n"));
+            assert!(script.contains("trap 'exit 130' HUP INT TERM\n"));
+            assert!(!script.contains("trap cleanup EXIT HUP"));
+            assert!(
+                script.contains("if [ \"$relaunched\" -eq 0 ]; then\n  relaunched=1\n"),
+                "the success path must check and set `relaunched`"
+            );
+        }
     }
 
     /// E-2: the macOS script starts the old app again when it fails after the app has exited.
