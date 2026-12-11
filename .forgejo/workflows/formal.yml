@@ -10,6 +10,8 @@ on:
       - '.forgejo/workflows/formal.yml'
       - 'crates/nekoterm-core/src/ssh/pool.rs'
       - 'crates/nekoterm-core/src/log/mod.rs'
+      - 'crates/nekoterm/src/files/edit.rs'
+      - 'crates/nekoterm/src/files/mod.rs'
       - 'crates/nekoterm-store/src/lease.rs'
       - 'crates/nekoterm-store/src/lease/tests/model.rs'
       - 'crates/nekoterm-store/src/lease_loom_tests.rs'
