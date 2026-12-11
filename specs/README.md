@@ -83,9 +83,11 @@ the same file is a new session that behaves like the first). The upload task has
 (reading the snapshot, running on the server, finished with its result not yet handled), so a
 stop or a crash can fall between the server writing the file and the app recording it.
 
-`RemoteEdit.cfg` (two files, one save each, one crash) runs on pull requests, `RemoteEditLive.cfg`
-(one file, two saves, one crash) checks liveness, `RemoteEditBig.cfg` (two saves each) nightly.
-`RemoteEditConflict.cfg` checks one property that is expected to fail (see below).
+`RemoteEdit.cfg` (two files, one save each, one crash) and `RemoteEditOneFile.cfg` (one file, two
+saves, two crashes) run on pull requests, `RemoteEditLive.cfg` (one file, two saves, one crash)
+checks liveness, `RemoteEditBig.cfg` (two files, one save each, two crashes) nightly. The constants `LastingReadError` (a file that stays unreadable) and `FailAfterWrite` (an upload that errors after its write landed) switch those behaviours on; `FailAfterWrite` is off in the three liveness configs because it doubles their size (`RemoteEditLive.cfg` took 3 min 54 s with it, 39 s without) and changes nothing for them.
+`RemoteEditConflict.cfg`, `RemoteEditReadErr.cfg` and `RemoteEditBaseline.cfg` each check one
+property that is expected to fail (see below).
 
 Left out: the download and its cancel (`pending`); the content hash (a save that leaves the
 bytes equal to the server's, which the code treats as uploaded); a second server change while the
@@ -94,11 +96,13 @@ lock, and a second running process (a live folder is simply never swept); equal 
 a file system with a coarse clock (the sweep compares the marker's modified time only, the live
 code the modified time and the length); a name clash inside `edit-kept`; a move into `edit-kept`
 that fails half way through a folder; toasts; and an upload task that outlives its session (the
-real stop awaits the cancelled tasks before it removes the session folder).
+real stop waits for the cancelled tasks, but only up to `SHUTDOWN_BOUND`, `mod.rs:5038`; a task
+that ignores the cancel for longer is not modelled).
 
 Assumptions for the liveness checks: the app's own steps run (the poll, the snapshot read once it
 can succeed, the upload and its result, the sweep, the restart); a read that fails because the file
-changed is retried and eventually succeeds; the user answers an open question; and the link does
+changed, or by a passing I/O error, is retried and eventually succeeds (a read error that never
+goes away is the separate `RemoteEditReadErr.cfg` below); the user answers an open question; and the link does
 not stay in Connecting or flap into it for ever (from some point on it is Up or Down).
 
 Must never happen (safety). "Definitional" means the model's own actions make it true by
@@ -108,12 +112,12 @@ depends on the order and the combination of actions.
 | Name | In plain words | Kind |
 | --- | --- | --- |
 | `NoLostEdit` | A saved edit the server does not have is never removed, unless the user chose to discard it. A copy in `edit-kept`, and a file left in a folder nobody owns (the sweep recovers it), are not removed. Covers link Down, "Stop editing", close, a crash and the sweep, with a failed move into `edit-kept` and an upload that landed after the stop. | interaction |
-| `NoOverlappingUploads` | Two uploads of one file never run at once. | interaction: the poll must not start a read while one runs (the `in_flight` gate). The same gate in `force_upload_edit` is not reachable in the model, because a conflict blocks the poll; it is defence in depth. |
+| `NoOverlappingUploads` | Two uploads of one file never run at once. | Plainly: this checks the spec's own bookkeeping, a `tasks` counter that only the spec's actions change. The real guard is `in_flight`, and the spec's poll step that checks `uph = "idle"` stands for it; the model-based test checks `in_flight` against the real task. Dropping that check from the poll makes the check fail (a mutant, run while writing the model). The same gate in `force_upload_edit` is not reachable in the model, because a conflict blocks the poll; it is defence in depth. |
 | `UploadedIsTruthful` | The "uploaded" stamp and the marker the sweep trusts are never ahead of the server: they are written after the server has the file, not at the start of the upload. | interaction |
 | `SessionMatchesFolder` | A session record exists exactly while the file is in the folder this process owns, and a finished session leaves no upload, conflict or question behind. | mostly definitional |
 | `QuestionHasConflict` | The conflict question is on screen only while the session has the conflict. | mostly definitional |
-| `TaskCountMatches`, `TypeOK` | Bookkeeping: the upload task count is what the stage says; values stay in their ranges. | definitional |
-| `KeptIsNeverRemoved` | A file in `edit-kept` stays there. An action property, so it is checked with its own config (`PROPERTIES`). | definitional for the code that is modelled (nothing there removes `edit-kept`); the sweep and the stops do touch folders, so a change that did would fail it |
+| `TaskCountMatches`, `TypeOK` | Bookkeeping: the upload task count is what the stage says; values stay in their ranges. `TaskCountMatches` checks the spec's own `tasks` counter, not the code (the code has no counter; `in_flight` is the guard). | definitional |
+| `KeptIsNeverRemoved` | A file in `edit-kept` stays there. An action property, so it is checked with its own config (`PROPERTIES`). | holds by construction: no action of the spec removes a file from `edit-kept`, so TLC cannot find anything unless an action is added that does. It guards later edits of the spec. The model-based test checks the real folder the same way, which is the part that can fail. |
 
 The `cfl` (conflict) term of "unsent" never matters in the model: a session with a conflict
 always has a local version newer than the uploaded one. It is kept because the code has it.
@@ -122,10 +126,22 @@ Must eventually happen (liveness, `RemoteEditLive.cfg`):
 
 | Name | In plain words |
 | --- | --- |
-| `SavedEditSettles` | Every saved edit ends uploaded, or shown on screen as failed, declined or conflicted, or its session ends (the file is kept, or a crash left it for the sweep). |
+| `SavedEditSettles` | Every saved edit ends uploaded, or shown on screen as failed, declined or conflicted *for this version of the file*, or its session ends (the file is kept, or a crash left it for the sweep). |
 
-Known failure, `RemoteEditConflict.cfg` (its line in `models.txt` says
-`fail:ConflictGetsAnswered` until a fix flips it to `pass`):
+"For this version" matters: the code does not clear `unsent_reason` when the file is saved again
+(`derive_edit_state`, `edit.rs:497-517`), so after a failed upload and a new save, the bar shows
+the old reason ("failed") for a few seconds until the next poll starts the upload. The spec keeps
+whether a reason is for the current version (`whyc`), so such a stale reason does not count as the answer to
+the new save. With that, the property still passes: the poll does run for a file that has a
+reason, and the new save is uploaded. A mutant that never polls a file that has a reason is now
+caught (it passed before, because the stale reason counted as shown). The stale reason itself is a
+small UX issue, listed as a follow-up: clear `unsent_reason` (or show "Saved, not uploaded yet")
+when the stamp is newer than the one the reason was set for.
+
+Known failures, each with a config of its own whose line in `models.txt` says
+`fail:<property>` until a fix flips it to `pass`.
+
+`RemoteEditConflict.cfg`, `fail:ConflictGetsAnswered`:
 
 | Name | In plain words |
 | --- | --- |
@@ -140,11 +156,53 @@ of them keep the file). `SavedEditSettles` still holds because a session in Conf
 shown on screen. The model with the question's closing also dropping the conflict passes both
 this property and every safety check (checked while writing the model).
 
+`RemoteEditReadErr.cfg` (`LastingReadError = TRUE`), `fail:SavedEditSettles`: a file that
+becomes unreadable for good (permissions, a disk fault). `on_edit_read` treats an `Io` error like
+a file that changed during the read: it resets `in_flight` and `local_seen` only
+(`mod.rs:4643-4648`), nothing is handled and no reason is set. The poll reads again every two
+polls, for ever, and the edit stays unsent with nothing on screen but "not uploaded". The other
+liveness assumptions are unchanged; this config only drops the one that reads eventually succeed.
+Follow-up: after a few failed reads, set a reason ("could not read the file") and stop retrying.
+
+`RemoteEditBaseline.cfg`, `fail:ConflictIsReal` (an invariant, safety): `upload_from_edit` can
+return `Err` after the rename landed (the final `lstat`, `edit.rs:1653`). The server then has
+our file but the session's `remote_baseline` is the old one (it is only replaced on
+`Uploaded`). The next save compares the server copy with the old baseline and reports "changed
+on the server": a false conflict on our own write. The spec has the baseline as one flag (`own`)
+and shows it. Follow-up: on an error after a write, or before any retry, re-stat the server and
+accept a copy whose hash is the snapshot's. In the model-based test the stand-in server has the
+same flag, so those false conflicts appear in the random sequences too (they are harmless to every
+other check).
+
+Not modelled in any config: a server change that is also an own write on top of another change.
+
 The model-based test `crates/nekoterm/src/files/edit_model_tests.rs` is the link to the code. It
 drives the real `EditManager`, `EditSession`, `poll_step`, `link_step`, `stop_plan`,
 `stop_all_keeping` and `sweep_stale_sessions` on real files in a temporary folder through random
 sequences of the model's actions, with a stand-in server, and checks the safety invariants after
-every step and `SavedEditSettles` at the end of each sequence. The glue in `mod.rs` needs gpui,
-so the test repeats it field by field; a change there needs the same change in the test. The
-ignored test `conflict_question_closed_by_a_link_change_can_still_be_answered` is the known
-failure above.
+every step and `SavedEditSettles` at the end of each sequence. It also counts what the sequences
+did and fails if a branch is never reached (for example an upload that landed during a stop).
+
+The glue in `mod.rs` needs gpui, so the test copies it, it does not call it. What the copy
+leaves out or does differently:
+
+- `read_done` has no conflict-or-question check and no sequence-number check (`on_edit_read`
+  ignores a result when the session has a conflict or an open question, or when the epoch moved).
+- "Overwrite" uses the session's conflict stamp. The real `force_upload_edit` uses the values the
+  dialog's closure captured, and reads the file again when the snapshot is gone.
+- `register_upload`, `finish_upload` as the real task bookkeeping, and `active_uploads` are not
+  exercised; `in_flight` is the only guard that is.
+- `connecting()`, `link_down()` and `link_up()` are the test's copies of `set_link`.
+
+So the ignored tests `model_of_glue_conflict_question_closed_by_a_link_change` and
+`model_of_glue_lasting_read_error_is_shown` are models of the glue: they show the spec's
+failures on the copy, and they would stay red or green regardless of the real `set_link` or
+`on_edit_read`. When the conflict bug is fixed, its regression test must be a gpui test in
+`mod.rs` next to `edit_conflict_dialog_pauses_polling_and_rejects_stale_overwrite`, driving the real
+`set_link`. The clean fix for all of the above is to move this glue into plain `EditManager`
+functions that `mod.rs` and the test both call; then the test runs the real code and a change
+cannot drift from the copy.
+
+Overwrite with the link not Up is reachable in the real code (the `Msg::EditUploaded` arm opens
+the question without looking at the link) and in the model (`OverwriteNoClient`), and the test
+reaches it (the "overwrite not connected" count is checked).
