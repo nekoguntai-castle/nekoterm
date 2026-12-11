@@ -3142,6 +3142,5 @@ mod tests {
         assert_eq!(step, PollStep::Wait, "the poll picks the file up again");
     }
 
-    #[path = "../../edit_model_tests.rs"]
     mod model;
 }
