@@ -3781,4 +3781,14 @@ mod tests {
         assert_eq!(row.len(), 45);
         assert_eq!(row[Column(1)].c, 'b');
     }
+
+    /// D-7 follow-up: an absurd column index (a caller bug) is a clear panic, not an
+    /// allocation failure or an overflow.
+    #[test]
+    #[should_panic(expected = "largest supported row")]
+    fn compacted_row_index_mut_absurd_column_panics_clearly() {
+        use alacritty_terminal::index::Column;
+        let mut row = compacted_row();
+        row[Column(usize::MAX / 2)].c = 'x';
+    }
 }
