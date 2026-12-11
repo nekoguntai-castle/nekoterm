@@ -183,8 +183,8 @@ number; the thread schedule does not. `NEKOTERM_LEASE_MODEL_SEED=<n>` replays on
 
 `crates/nekoterm-store/src/lease_loom_tests.rs` runs the real `LockState`, `Leased` and `LockWatch`
 code under [loom](https://github.com/tokio-rs/loom) (0.7, a test-only dependency built only with
-`--cfg loom`). A small shim at the top of `lease.rs` swaps `std`'s atomics and `Mutex` for loom's
-under `cfg(loom)`; the normal build is unchanged. Loom runs each test body under every thread
+`--cfg nekoterm_loom`). A small shim at the top of `lease.rs` swaps `std`'s atomics and `Mutex` for loom's
+under `cfg(nekoterm_loom)`; the normal build is unchanged. Loom runs each test body under every thread
 interleaving (up to a preemption bound), so unlike the randomized test it cannot miss a schedule
 within the bound. No `Store` is involved (SQLite cannot run under loom): the tests call `bump`,
 `bump_changed`, `deliver` and the `lease` / `watch_lock` bodies directly.
@@ -202,9 +202,9 @@ interleaving where `lock` returns before any observer ran.
 Run (own target directory recommended):
 
 ```
-RUSTFLAGS="--cfg loom" cargo test -p nekoterm-store --lib --release lease_loom -- --nocapture
+RUSTFLAGS="--cfg nekoterm_loom" cargo test -p nekoterm-store --lib --release lease_loom -- --nocapture
 ```
 
 The preemption bound is 6 (`LOOM_MAX_PREEMPTIONS` overrides it); the six tests explore 26 to 2,994
-interleavings each and finish in about a second after the build. Only `--lib` works under `--cfg loom` (loom is a dev-dependency, so the plain library build and `--all-targets` do not compile with the flag). CI runs them in the `loom` job of
+interleavings each and finish in about a second after the build. Only `--lib` works under `--cfg nekoterm_loom` (the cfg is `nekoterm_loom`, not `loom`, so other crates that react to `cfg(loom)` build normally; loom is a dev-dependency, so the plain library build and `--all-targets` do not compile with the flag). CI runs them in the `loom` job of
 `.forgejo/workflows/formal.yml`.

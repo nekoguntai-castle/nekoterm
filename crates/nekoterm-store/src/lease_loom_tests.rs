@@ -1,6 +1,6 @@
 //! Loom model check of the lock generation and the lease machinery.
 //!
-//! Run with `RUSTFLAGS="--cfg loom" cargo test -p nekoterm-store --lib --release lease_loom`.
+//! Run with `RUSTFLAGS="--cfg nekoterm_loom" cargo test -p nekoterm-store --lib --release lease_loom`.
 //! Loom replaces the atomics and mutexes of `lease.rs` (see the shim at its top) and runs each
 //! test body under every thread interleaving, up to a preemption bound (6 unless
 //! `LOOM_MAX_PREEMPTIONS` is set). It checks the code-level counterparts of the safety
