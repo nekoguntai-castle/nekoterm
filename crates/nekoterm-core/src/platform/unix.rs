@@ -374,6 +374,14 @@ fn editor_command(path: &Path) -> std::io::Result<std::process::Command> {
     editor_command_with(path, visual.as_deref(), editor.as_deref())
 }
 
+/// Does the file have any executable permission bit? A desktop may run such a file instead of
+/// showing it. A missing file counts as not executable.
+#[cfg(not(target_os = "macos"))]
+fn has_exec_bit(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+}
+
 #[cfg(not(target_os = "macos"))]
 fn file_name(p: &Path) -> &str {
     p.file_name().and_then(|n| n.to_str()).unwrap_or("")
@@ -391,7 +399,7 @@ fn editor_command_with(
         let mut c = crate::platform::child_command(prog);
         c.args(args);
         c
-    } else if super::is_text_edit_name(file_name(path)) {
+    } else if super::is_text_edit_name(file_name(path)) && !has_exec_bit(path) {
         crate::platform::child_command("xdg-open")
     } else {
         return Err(std::io::Error::new(
