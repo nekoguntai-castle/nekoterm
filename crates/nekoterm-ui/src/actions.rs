@@ -574,7 +574,7 @@ pub const KINDS: &[KindInfo] = &[
     plain("import_export", "Import / export", &[]),
     plain("sync_now", "Sync now", &[]),
     plain("import_ssh_config", "Import from ~/.ssh/config...", &[]),
-    plain("secrets", "Saved passwords", &[]),
+    plain("secrets", "Saved passwords (vault)", &[]),
     plain("manage_known_hosts", "Manage known hosts", &[]),
     plain("lock_vault", "Lock the password vault", &[]),
     plain(
