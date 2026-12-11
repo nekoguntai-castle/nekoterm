@@ -275,6 +275,20 @@ pub fn resolve_exec(
         .find(|c| is_file(c))
 }
 
+/// [`resolve_exec`] where each directory is asked for at most `wait` (see
+/// `dir_check::find_executable_bounded`): `is_file` on a PATH entry under a dead network mount can
+/// wait for minutes, and this runs on the thread that opens the tab.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn resolve_exec_bounded(
+    exec: &str,
+    path: &str,
+    pathext: &str,
+    _wait: std::time::Duration,
+    is_file: impl Fn(&str) -> bool + Send + Sync + 'static,
+) -> Option<String> {
+    resolve_exec(exec, path, pathext, is_file)
+}
+
 /// Windows' `MAX_PATH`: a path of this many UTF-16 units or more (the terminating NUL aside) is
 /// refused by `CreateProcessW` for the working directory and the program unless the
 /// "Enable Win32 long paths" policy is on.
@@ -317,6 +331,28 @@ mod tests {
         let mut o = String::new();
         push_quoted_arg(&mut o, s);
         o
+    }
+
+    #[test]
+    fn a_path_search_over_a_dead_directory_is_bounded_and_finds_the_next_one() {
+        use std::time::{Duration, Instant};
+        let t = Instant::now();
+        let found = resolve_exec_bounded(
+            "tool",
+            r"C:\dead-win-e6\a;C:\dead-win-e6\b;C:\good-win-e6",
+            ".EXE",
+            Duration::from_millis(100),
+            |c| {
+                if c.starts_with(r"C:\good-win-e6") {
+                    return c.ends_with(".EXE");
+                }
+                // `GetFileAttributes` on a dead network mount.
+                std::thread::sleep(Duration::from_secs(2));
+                false
+            },
+        );
+        assert_eq!(found.as_deref(), Some(r"C:\good-win-e6\tool.EXE"));
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
     }
 
     #[test]

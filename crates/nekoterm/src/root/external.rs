@@ -25,7 +25,7 @@
 use super::*;
 use crate::binding_trust::DetailLine;
 use crate::deep_link::{self, NameLookup, Open, Scheme, Target};
-use crate::session_restore::{DIR_PROBE_WAIT, bounded_is_dir};
+use crate::session_restore::{DIR_PROBE_WAIT, bounded_dir_check};
 use crate::ssh_view::SshArgs;
 use std::collections::VecDeque;
 
@@ -188,6 +188,8 @@ pub(crate) enum DirTarget {
     Open(std::path::PathBuf),
     Invalid(&'static str),
     NotFound(String),
+    /// The folder is on a path that did not answer in time (a share that is gone or slow).
+    DidNotAnswer(String),
 }
 
 /// Re-check a `--dir` path from CLI or hand-over and verify it points to an existing directory.
@@ -206,7 +208,7 @@ pub(crate) fn resolve_dir_target_with(
         Err(e) => return DirTarget::Invalid(e),
     };
     let path = std::path::PathBuf::from(&dir);
-    if bounded_is_dir(&path, wait, probe) {
+    if bounded_dir_check(&path, wait, probe).keep() {
         DirTarget::Open(path)
     } else {
         let shown = crate::ui::display::display_text(&dir, 200);
@@ -765,6 +767,13 @@ impl Root {
                     cx,
                 );
             }
+            DirTarget::DidNotAnswer(shown) => {
+                self.toast(
+                    ToastLevel::Warning,
+                    format!("Folder \"{shown}\" did not answer in time."),
+                    cx,
+                );
+            }
             DirTarget::NotFound(shown) => {
                 self.toast(
                     ToastLevel::Warning,
@@ -889,7 +898,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_secs(2));
             true
         });
-        assert!(matches!(got, DirTarget::NotFound(_)), "{got:?}");
+        assert!(matches!(got, DirTarget::DidNotAnswer(_)), "{got:?}");
         assert!(
             t.elapsed() < std::time::Duration::from_secs(1),
             "{:?}",
