@@ -68,7 +68,7 @@ while read -r spec cfg expected when; do
   if [ "$expected" = pass ] && [ "$code" -eq 0 ]; then
     echo "ok: $cfg (${secs}s)"
   elif [[ "$expected" == fail:* ]] && { [ "$code" -eq 12 ] || [ "$code" -eq 13 ]; } \
-      && grep -qE "(Invariant|Temporal properties?|Action property) ${expected#fail:} (is|was|were) violated" \
+      && grep -qE "(Invariant|Temporal propert(y|ies)|Action property) ${expected#fail:} (is|was|were) violated" \
           "$tools/${cfg%.cfg}.log"; then
     echo "ok: $cfg found the known violation of ${expected#fail:} (${secs}s)"
   else
