@@ -359,34 +359,6 @@ pub fn plain_io_op(e: &std::io::Error, verb: &str) -> String {
     }
 }
 
-fn is_win_reserved_device_stem(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or(name);
-    let s = stem.trim_end_matches([' ', '.']).to_ascii_uppercase();
-    if matches!(
-        s.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) {
-        return true;
-    }
-    let rest = s.strip_prefix("COM").or_else(|| s.strip_prefix("LPT"));
-    matches!(
-        rest,
-        Some(
-            "1" | "2"
-                | "3"
-                | "4"
-                | "5"
-                | "6"
-                | "7"
-                | "8"
-                | "9"
-                | "\u{00B9}"
-                | "\u{00B2}"
-                | "\u{00B3}"
-        )
-    )
-}
-
 /// Pure single-segment local file/folder name validation parameterized by `windows` rules.
 pub fn check_local_name_for(name: &str, windows: bool) -> Result<(), &'static str> {
     super::model::check_new_name(name)?;
@@ -410,7 +382,7 @@ pub fn check_local_name_for(name: &str, windows: bool) -> Result<(), &'static st
         if name.ends_with(['.', ' ']) {
             return Err("A Windows name cannot end with a dot or a space.");
         }
-        if is_win_reserved_device_stem(name) {
+        if nekoterm_core::ssh::sftp::path::is_windows_reserved_name(name) {
             return Err("That is a reserved Windows device name.");
         }
     }
@@ -1789,6 +1761,53 @@ impl Render for LocalView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One rule set for reserved device names: the table both the Files pane and the SFTP download
+    /// sanitiser must agree with (`nekoterm_core::ssh::sftp::path`).
+    #[test]
+    fn the_files_pane_reserves_the_same_windows_device_names_as_the_download_rules() {
+        for n in [
+            "CON",
+            "con.txt",
+            "PRN",
+            "Aux",
+            "NUL",
+            "nul .txt",
+            "CONIN$",
+            "CONOUT$",
+            "COM0",
+            "COM1",
+            "com9.tar.gz",
+            "LPT0",
+            "lpt5",
+            "LPT9.log",
+            "COM\u{b9}",
+            "COM\u{b2}.txt",
+            "LPT\u{b3}",
+        ] {
+            assert!(
+                check_local_name_for(n, true).is_err(),
+                "{n:?} is reserved on Windows"
+            );
+        }
+        for n in [
+            "COM10",
+            "COM",
+            "COMX",
+            "LPT",
+            "CONSOLE",
+            "xcon",
+            "COM\u{b9}x",
+            "COM1x",
+            "a.com1",
+            "NULL",
+        ] {
+            assert!(
+                check_local_name_for(n, true).is_ok(),
+                "{n:?} is a usable name"
+            );
+        }
+    }
 
     #[test]
     fn a_name_survives_the_trip_through_raw_bytes() {

@@ -457,44 +457,47 @@ pub fn execute_import(
         });
     }
 
-    let (group_id, group_name) = match target {
-        TargetGroup::TopLevel => (None, None),
+    // One transaction for the whole import: a failure part way leaves no bookmark and no new
+    // group behind.
+    let fail = |e: nekoterm_store::Error| ImportError {
+        message: describe_store_error(&e),
+        imported: 0,
+    };
+    let (group_name, imported) = match target {
+        TargetGroup::TopLevel => {
+            let made = store.bulk_create(pending).map_err(fail)?;
+            (None, made.len())
+        }
         TargetGroup::Existing(id) => {
             let name = store
                 .list_groups()
                 .ok()
                 .and_then(|gs| gs.into_iter().find(|g| g.id == *id).map(|g| g.name));
-            (Some(id.clone()), name)
+            for bm in &mut pending {
+                bm.group_id = Some(id.clone());
+            }
+            let made = store.bulk_create(pending).map_err(fail)?;
+            (name, made.len())
         }
         TargetGroup::NamedOrNew(name) => {
-            let groups = store.list_groups().map_err(|e| ImportError {
-                message: describe_store_error(&e),
-                imported: 0,
-            })?;
+            let groups = store.list_groups().map_err(fail)?;
             if let Some(existing_group) = groups
                 .into_iter()
                 .find(|g| g.parent_id.is_none() && g.name == *name)
             {
-                (Some(existing_group.id), Some(existing_group.name))
+                for bm in &mut pending {
+                    bm.group_id = Some(existing_group.id.clone());
+                }
+                let made = store.bulk_create(pending).map_err(fail)?;
+                (Some(existing_group.name), made.len())
             } else {
-                let created = store.create_group(name, None).map_err(|e| ImportError {
-                    message: describe_store_error(&e),
-                    imported: 0,
-                })?;
-                (Some(created.id), Some(created.name))
+                let (created, made) = store
+                    .bulk_create_in_new_group(name, pending)
+                    .map_err(fail)?;
+                (Some(created.name), made.len())
             }
         }
     };
-
-    let mut imported = 0usize;
-    for mut bm in pending {
-        bm.group_id = group_id.clone();
-        store.create_bookmark(bm).map_err(|e| ImportError {
-            message: describe_store_error(&e),
-            imported,
-        })?;
-        imported += 1;
-    }
     Ok(ImportOutcome {
         imported,
         skipped,

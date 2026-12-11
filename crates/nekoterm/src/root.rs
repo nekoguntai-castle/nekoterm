@@ -1287,7 +1287,7 @@ pub struct Root {
     /// Counts the tmux gateways seen (`TmuxGatewayState::attach_seq`).
     tmux_attach_counter: u64,
     /// The second row's height as of the last frame (`tmux_row_seen` changing makes the tiled area
-    /// be measured again).
+    /// be measured again). Written only by `Root::note_tmux_row_height`.
     tmux_row_seen: f32,
     /// Scroll state of the second tab row (a session with more windows than fit).
     tmux_row_scroll: gpui::ScrollHandle,
@@ -1486,6 +1486,9 @@ pub struct Root {
     /// its length does not count pushes).
     #[cfg(all(test, not(windows)))]
     toast_log: Vec<String>,
+    /// Per pane, when the last "clipboard set" and "clipboard write blocked" toasts were shown.
+    clip_set_toasts: crate::osc52::PaneGate<PaneId>,
+    clip_blocked_toasts: crate::osc52::PaneGate<PaneId>,
     pending: PendingQueue,
     /// The in-memory profile is in use: nothing is saved (a banner says so).
     temporary: bool,
@@ -2073,6 +2076,8 @@ impl Root {
             toast_log: Vec::new(),
             folder_toasts: Vec::new(),
             pending: PendingQueue::default(),
+            clip_set_toasts: crate::osc52::PaneGate::new(crate::osc52::SET_TOAST_GAP),
+            clip_blocked_toasts: crate::osc52::PaneGate::new(crate::osc52::BLOCKED_TOAST_GAP),
             temporary: false,
             profile_existed: false,
             pending_restore: (None, crate::update::restore::Taken::NoFile),
@@ -2617,6 +2622,7 @@ impl Root {
         self.quick_drawer.update(cx, |q, cx| q.reload(cx));
         self.refresh_toolbar_refs(cx);
         self.reload_discovery_saved_marks(cx);
+        self.relist_open_discovery(cx);
     }
 
     pub(crate) fn on_runtime_store_ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2703,6 +2709,20 @@ impl Root {
                 .downcast::<crate::host_discovery_ui::HostDiscoveryDialog>()
             {
                 d.update(cx, |d, cx| d.reload_saved(cx));
+            }
+        }
+    }
+
+    /// List again in an open host discovery dialog whose listing used other settings than the ones
+    /// in force now (it was opened before the store was ready and listed with the defaults).
+    fn relist_open_discovery(&self, cx: &mut Context<Self>) {
+        for m in &self.modals {
+            if let Ok(d) = m
+                .view
+                .clone()
+                .downcast::<crate::host_discovery_ui::HostDiscoveryDialog>()
+            {
+                d.update(cx, |d, cx| d.relist_if_settings_changed(cx));
             }
         }
     }
@@ -2941,10 +2961,26 @@ impl Root {
                 eprintln!(
                     "nekoterm: update: the saved tabs from before a restart were ignored ({why:?})"
                 );
+                if self.settings.reopen_tabs_after_update {
+                    self.toast(
+                        ToastLevel::Info,
+                        format!(
+                            "Tabs from before the update were not reopened: {}.",
+                            why.message()
+                        ),
+                        cx,
+                    );
+                }
                 return false;
             }
             Taken::Found(s) => Ok(*s),
         };
+        if self.settings.reopen_tabs_after_update
+            && let Ok(s) = &read
+            && let Some(msg) = restore::left_out_message(s.left_out())
+        {
+            self.toast(ToastLevel::Info, msg, cx);
+        }
         let tabs = restore::decide(read, self.settings.reopen_tabs_after_update);
         if tabs.is_empty() {
             return false;
@@ -3153,9 +3189,14 @@ impl Root {
                         this.apply_sizes(window, cx);
                     }
                     ViewEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
-                    ViewEvent::TriggerAlert(n) => this.trigger_alert(id, n.clone(), window, cx),
+                    ViewEvent::TriggerAlert(n, more) => {
+                        this.trigger_alert(id, n.clone(), *more, window, cx)
+                    }
                     ViewEvent::Notification { title, body } => {
                         this.pane_notification(id, title, body, window, cx)
+                    }
+                    ViewEvent::ClipboardWrite(text) => {
+                        this.pane_clipboard_write(id, text.clone(), window, cx)
                     }
                     ViewEvent::ScrollChanged => {
                         if this.ws.is_active(id) && crate::status_bar::enabled(&this.settings) {
@@ -3306,9 +3347,14 @@ impl Root {
                     // The file browser inside asks for a dialog or a toast.
                     SshEvent::App(r) => this.handle_request(r.clone(), None, window, cx),
                     SshEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
-                    SshEvent::TriggerAlert(n) => this.trigger_alert(id, n.clone(), window, cx),
+                    SshEvent::TriggerAlert(n, more) => {
+                        this.trigger_alert(id, n.clone(), *more, window, cx)
+                    }
                     SshEvent::Notification { title, body } => {
                         this.pane_notification(id, title, body, window, cx)
+                    }
+                    SshEvent::ClipboardWrite(text) => {
+                        this.pane_clipboard_write(id, text.clone(), window, cx)
                     }
                     SshEvent::ScrollChanged => {
                         if this.ws.is_active(id) && crate::status_bar::enabled(&this.settings) {
@@ -3427,9 +3473,14 @@ impl Root {
                         this.connect_pane_again(id, *auto, window, cx)
                     }
                     StreamEvent::Activity { bell } => this.pane_activity(id, *bell, cx),
-                    StreamEvent::TriggerAlert(n) => this.trigger_alert(id, n.clone(), window, cx),
+                    StreamEvent::TriggerAlert(n, more) => {
+                        this.trigger_alert(id, n.clone(), *more, window, cx)
+                    }
                     StreamEvent::Notification { title, body } => {
                         this.pane_notification(id, title, body, window, cx)
+                    }
+                    StreamEvent::ClipboardWrite(text) => {
+                        this.pane_clipboard_write(id, text.clone(), window, cx)
                     }
                     StreamEvent::ScrollChanged => {
                         if this.ws.is_active(id) && crate::status_bar::enabled(&this.settings) {
@@ -3500,8 +3551,7 @@ impl Root {
                     RemoteDesktopViewEvent::Established => {
                         this.sync_pane_visibility(cx);
                         this.quick_established(id, cx);
-                        if !v.read(cx).is_edited()
-                            && let Some(b) = v.read(cx).bookmark_id().map(str::to_string)
+                        if let Some(b) = v.read(cx).bookmark_id().map(str::to_string)
                             && let Some((t, tgt, kind)) = ht.clone()
                         {
                             app::with_store(
@@ -3705,13 +3755,24 @@ impl Root {
         notice.update(cx, |v, cx| v.set_reconnect_error(None, cx));
         let notice = notice.downgrade();
         let at = Placement::ReplaceInPlace(id);
-        if let RestoreTarget::ShellProfile { id: profile_id } = target {
+        if let RestoreTarget::ShellProfile {
+            id: profile_id,
+            cwd,
+        } = target
+        {
             // The shell list is probed off the UI thread, as the new tab menu does.
             app::bg_in(
                 window,
                 cx,
-                nekoterm_core::shell::discover,
-                move |this, profiles, window, cx| {
+                move || {
+                    // The shell list, and whether the directory it was in still is one: both off
+                    // the UI thread.
+                    (
+                        nekoterm_core::shell::discover(),
+                        crate::session_restore::validated_cwd(cwd.as_deref()),
+                    )
+                },
+                move |this, (profiles, start_dir), window, cx| {
                     if this.ws.pane(id).is_none() {
                         // The tab moved to another window or closed: that notice is not ours to
                         // leave waiting.
@@ -3730,7 +3791,7 @@ impl Root {
                     };
                     match this.open_profile_at(
                         &profile,
-                        None,
+                        start_dir,
                         Placement::ReplaceInPlace(id),
                         window,
                         cx,
@@ -4370,6 +4431,7 @@ impl Root {
         &mut self,
         pane: PaneId,
         rule_name: String,
+        more: usize,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
@@ -4391,6 +4453,7 @@ impl Root {
             window.is_window_active(),
             tab_label,
             &rule_name,
+            more,
         ) {
             self.toast(ToastLevel::Info, text, cx);
         }
@@ -4661,7 +4724,7 @@ impl Root {
                 logging_stopped,
                 casting,
                 broadcast: self.effective_broadcast(cx).scope(),
-                active_transfers,
+                transfers: active_transfers,
                 sync_indicator,
             },
         ))
@@ -6165,6 +6228,40 @@ impl Root {
         }
     }
 
+    /// A program in `pane` set the clipboard (`OSC 52`). It is written only when that pane is the
+    /// active one of the shown tab in the window that has focus (`osc52::write_allowed`), and a
+    /// toast says so (one per pane per `SET_TOAST_GAP`, so a flood is one toast). Any other pane
+    /// is refused: a background pane or tab must not replace what the user copied. That says so
+    /// once per pane per `BLOCKED_TOAST_GAP`. No toast carries the text.
+    fn pane_clipboard_write(
+        &mut self,
+        pane: PaneId,
+        text: String,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focused_active = self.ws.tab_index_of(pane).is_some_and(|tab| {
+            let zoomed = self.ws.tabs.get(tab).and_then(|t| t.zoomed);
+            crate::tab_activity::on_screen(tab == self.ws.active, zoomed, pane)
+                && self.ws.is_active(pane)
+        });
+        let now = std::time::Instant::now();
+        if !crate::osc52::write_allowed(focused_active, window.is_window_active()) {
+            if self.clip_blocked_toasts.allow(pane, now) {
+                self.toast(
+                    ToastLevel::Info,
+                    crate::osc52::BLOCKED_TOAST.to_string(),
+                    cx,
+                );
+            }
+            return;
+        }
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        if self.clip_set_toasts.allow(pane, now) {
+            self.toast(ToastLevel::Info, crate::osc52::TOAST.to_string(), cx);
+        }
+    }
+
     /// A terminal notification (`OSC 9`, `OSC 777`, `OSC 99`) arrived from `pane`. Show a toast
     /// naming the tab when allowed by `ui.notifications` (never leaking raw untrusted text to logs).
     fn pane_notification(
@@ -6621,7 +6718,7 @@ impl Root {
                     }
                 }
                 Pane::Local(v) if now => v.update(cx, |v, _| v.set_viewport(sz, window)),
-                Pane::RemoteDesktop(v) => v.update(cx, |v, _| v.set_pane_size(sz)),
+                Pane::RemoteDesktop(v) => v.update(cx, |v, cx| v.set_pane_size(sz, cx)),
                 Pane::Local(_) | Pane::Notice(_) => {}
             }
         }
@@ -8915,6 +9012,7 @@ impl Root {
         // toolbar acts on.
         self.track_window_question(window, cx);
         self.follow_files_focus(window, cx);
+        self.sync_ai_private(cx);
         let owner = self.focus_state(window, cx).owner();
         self.publish_gate(window, cx);
         if let Some(intent) = self.intent.take()
@@ -9037,6 +9135,7 @@ impl Root {
             })
         });
         gate_stale
+            || self.ai_panel.read(cx).pane_private() != self.active_pane_is_private(cx)
             || (self.focus_target(owner, cx).is_some()
                 && self.focus_place(owner, window, cx) != Place::Owner)
     }
@@ -10802,7 +10901,7 @@ impl Root {
             return;
         }
         let result = match &target {
-            RestoreTarget::ShellProfile { id: profile_id } => {
+            RestoreTarget::ShellProfile { id: profile_id, .. } => {
                 let profile_id = profile_id.clone();
                 let start_dir = self.start_dir_for_new_shell(cx);
                 // The shell list is probed off the UI thread, as the new tab menu does.
@@ -10877,15 +10976,12 @@ impl Root {
             return;
         };
         let (text, level) = match v.update(cx, |v, cx| v.copy_last_output(cx)) {
-            Some(false) => ("Copied the output of the last command.", ToastLevel::Info),
-            Some(true) => (
+            Ok(false) => ("Copied the output of the last command.", ToastLevel::Info),
+            Ok(true) => (
                 "Copied the output of the last command, cut at 1 MiB.",
                 ToastLevel::Info,
             ),
-            None => (
-                "No finished command output to copy. It needs shell integration (palette: Show shell integration setup).",
-                ToastLevel::Info,
-            ),
+            Err(miss) => (miss.message(), ToastLevel::Info),
         };
         self.toast(level, text.into(), cx);
     }
@@ -10981,6 +11077,16 @@ impl Root {
             }
             FleetDiffPanelEvent::Toast(level, msg) => self.toast(level, msg, cx),
         }
+    }
+
+    /// Tell the AI panel whether the active pane is Private (a display hint; the send path asks
+    /// Root again). Runs with the other state bookkeeping in `sync_focus_with`, and the frame's
+    /// safety net (`focus_needs_attention`) asks for it when the panel is behind; never from
+    /// `render`.
+    fn sync_ai_private(&mut self, cx: &mut Context<Self>) {
+        let active_private = self.active_pane_is_private(cx);
+        self.ai_panel
+            .update(cx, |panel, cx| panel.set_pane_private(active_private, cx));
     }
 
     fn active_pane_is_private(&self, _cx: &gpui::App) -> bool {
@@ -11310,7 +11416,7 @@ impl Root {
                 Pane::Notice(_) => {}
             }
         }
-        out.active_transfers = crate::window_hub::active_transfers_across_windows_with_local(
+        out.transfers = crate::window_hub::active_transfers_across_windows_with_local(
             Some((self.window_id, self.unified_active_transfers(cx))),
             cx,
         );
@@ -11345,28 +11451,37 @@ impl Root {
         });
     }
 
-    pub(crate) fn unified_active_transfers_public(&self, cx: &gpui::App) -> usize {
+    pub(crate) fn unified_active_transfers_public(
+        &self,
+        cx: &gpui::App,
+    ) -> crate::transfers_view::TransferCounts {
         self.unified_active_transfers(cx)
     }
 
-    fn unified_active_transfers(&self, cx: &gpui::App) -> usize {
-        let mut active = 0usize;
+    fn unified_active_transfers(&self, cx: &gpui::App) -> crate::transfers_view::TransferCounts {
+        let mut counts = crate::transfers_view::TransferCounts::default();
+        let add_files = |counts: &mut crate::transfers_view::TransferCounts,
+                         f: &gpui::Entity<crate::files::FilesView>| {
+            let f = f.read(cx);
+            counts.unfinished += f.unfinished_transfers();
+            counts.paused += f.paused_transfers();
+        };
         for (id, ps) in self.ws.panes() {
             if let Some(f) = self.files_of_id(id, cx) {
-                active += f.read(cx).unfinished_transfers();
+                add_files(&mut counts, &f);
             }
             if let Some(tv) = ps.view.terminal(cx)
                 && tv.read(cx).has_active_inband_transfer()
             {
-                active += 1;
+                counts.unfinished += 1;
             }
         }
         for d in &self.docks {
             if let Some(f) = self.files_of_id(d.id, cx) {
-                active += f.read(cx).unfinished_transfers();
+                add_files(&mut counts, &f);
             }
         }
-        active
+        counts
     }
 
     pub(crate) fn collect_live_transfers(
@@ -11797,13 +11912,85 @@ impl Root {
             return;
         };
         let weak = view.downgrade();
-        let spec = app::PortForwardsSpec {
-            backend,
-            on_change: Some(std::rc::Rc::new(move |cx| {
-                let _ = weak.update(cx, |_, cx| cx.notify());
-            })),
+        // The bookmark this pane was opened from, if any: what "from bookmark" and "Save to
+        // bookmark" are about. A quick connect has none, so every forward is this session's.
+        let bookmark_id = self
+            .ws
+            .panes()
+            .find(|(_, ps)| matches!(&ps.view, Pane::Ssh(v) if v == view))
+            .and_then(|(_, ps)| ps.live_bookmark_id(cx).map(str::to_string));
+        let store = cx.try_global::<Services>().map(|s| s.store().clone());
+        let save: Option<app::SaveForwardCb> = bookmark_id.clone().map(|id| {
+            let store = store.clone();
+            let cb: app::SaveForwardCb = std::rc::Rc::new(move |spec, _cx| {
+                let store = store
+                    .as_ref()
+                    .ok_or_else(|| "The bookmark store is not available.".to_string())?;
+                store
+                    .update_bookmark_merged(&id, |old, _| {
+                        crate::forwards_ui::with_forward_saved(old, spec)
+                    })
+                    .map_err(|e| app::describe_store_error(&e))?
+                    .map(|_| ())
+            });
+            cb
+        });
+        let connect_time = view.read(cx).configured_forwards();
+        let make =
+            move |backend, saved: Vec<nekoterm_core::ssh::ForwardSpec>| app::PortForwardsSpec {
+                backend,
+                on_change: Some(std::rc::Rc::new(move |cx| {
+                    let _ = weak.update(cx, |_, cx| cx.notify());
+                })),
+                saved,
+                save,
+            };
+        // The bookmark's forwards are read when the dialog opens, off the UI thread: a forward
+        // saved earlier (or removed in the editor) shows as it is now, not as it was at connect
+        // time. The connect-time list stands in when the store cannot be read.
+        let (Some(id), Some(store)) = (bookmark_id, store) else {
+            self.open_dialog(
+                DialogKind::PortForwards(make(backend, connect_time)),
+                window,
+                cx,
+            );
+            return;
         };
-        self.open_dialog(DialogKind::PortForwards(spec), window, cx);
+        let read = cx.background_spawn(async move {
+            store
+                .get_bookmark(&id)
+                .ok()
+                .map(|b| crate::forwards_ui::saved_specs(&b))
+        });
+        let view = view.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let saved = read.await.unwrap_or(connect_time);
+            let _ = this.update_in(cx, |root, window, cx| {
+                if root.has_port_forwards_modal() {
+                    return;
+                }
+                // The session may have ended while the store was read: say so, do not drop it.
+                let Some(backend) = view.read(cx).forwards_backend() else {
+                    root.toast(
+                        ToastLevel::Info,
+                        "Port forwards could not open: the SSH session is no longer connected."
+                            .into(),
+                        cx,
+                    );
+                    return;
+                };
+                if root.focus_state(window, cx).blocks_content() {
+                    root.toast(
+                        ToastLevel::Info,
+                        "Port forwards could not open: close the dialog in the way first.".into(),
+                        cx,
+                    );
+                    return;
+                }
+                root.open_dialog(DialogKind::PortForwards(make(backend, saved)), window, cx);
+            });
+        })
+        .detach();
     }
 
     /// Open the file browser (a Files pane). With a bookmark (from the sidebar's menu) it goes
@@ -12217,6 +12404,10 @@ impl Root {
         if panes::zoom_hides_prompt(Some(zoomed), &prompts) && self.ws.end_zoom(tab) {
             self.sync_pane_visibility(cx);
             self.apply_sizes(window, cx);
+            // Nothing the user pressed ended it: say why the view changed.
+            if let Some(text) = panes::zoom_end_notice(Some(zoomed), &prompts) {
+                self.toast(ToastLevel::Info, text, cx);
+            }
             cx.notify();
             return true;
         }
@@ -12344,6 +12535,8 @@ impl Root {
         if !crate::window_hub::global_broadcast(cx).is_on() {
             return;
         }
+        // Worded for the tab the broadcast was started in: a tmux window is not "a tab".
+        let tmux_window = self.broadcast_in_tmux_window(cx);
         let local_all = self.all_panes();
         let local_eligible = self.eligible_panes(cx);
         let shown = if check_tab {
@@ -12356,22 +12549,40 @@ impl Root {
             Some((self.window_id, &local_all, &local_eligible, shown)),
             cx,
         );
-        self.broadcast_ended(ended, cx);
+        self.broadcast_ended(ended, tmux_window, cx);
+    }
+
+    /// Whether the running broadcast is of one tab that is a tmux window (read before the hub ends
+    /// it, which forgets its tab): the wording of why it ended depends on it.
+    fn broadcast_in_tmux_window(&self, cx: &gpui::App) -> bool {
+        crate::window_hub::global_broadcast(cx)
+            .active_scope_tab()
+            .is_some_and(|t| self.tmux_virtual_tab(t).is_some())
     }
 
     fn broadcast_active_closed(&mut self, id: PaneId, cx: &mut Context<Self>) {
         if crate::window_hub::global_broadcast(cx).is_on() {
             self.publish_local_prod_panes(cx);
+            let tmux_window = self.broadcast_in_tmux_window(cx);
             let ended = crate::window_hub::broadcast_active_closed(Some(self.window_id), id, cx);
-            self.broadcast_ended(ended, cx);
+            self.broadcast_ended(ended, tmux_window, cx);
         }
     }
 
     /// Say why broadcast ended by itself.
-    fn broadcast_ended(&mut self, ended: Option<broadcast::Ended>, cx: &mut Context<Self>) {
+    fn broadcast_ended(
+        &mut self,
+        ended: Option<broadcast::Ended>,
+        tmux_window: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.derive_broadcast_flags(cx);
         if let Some(e) = ended {
-            self.toast(ToastLevel::Info, e.message().into(), cx);
+            self.toast(
+                ToastLevel::Info,
+                tmux::broadcast_end_text(e, tmux_window).into(),
+                cx,
+            );
         }
         cx.notify();
     }
@@ -12422,6 +12633,7 @@ impl Root {
         let plan = broadcast::plan_delivery(source_hidden, &receivers);
         if !plan.leave.is_empty() {
             self.publish_local_prod_panes(cx);
+            let tmux_window = self.broadcast_in_tmux_window(cx);
             let ended = crate::window_hub::broadcast_leave(Some(self.window_id), &plan.leave, cx);
             self.toast(
                 ToastLevel::Info,
@@ -12429,7 +12641,7 @@ impl Root {
                     .into(),
                 cx,
             );
-            self.broadcast_ended(ended, cx);
+            self.broadcast_ended(ended, tmux_window, cx);
         }
         let bc = self.effective_broadcast(cx);
         plan.deliver
@@ -13221,9 +13433,7 @@ impl Root {
             let Some(tv) = self.ws.pane(p).and_then(|ps| ps.view.terminal(cx)) else {
                 continue;
             };
-            if let Some(line) = tv.read(cx).current_input_line()
-                && let Some(hit) = crate::prod_shield::inspect_command(&line, custom_rules)
-            {
+            if let Some((line, hit)) = tv.read(cx).firewall_hit(custom_rules) {
                 return Some((p, line, hit));
             }
         }
@@ -13433,6 +13643,10 @@ impl Root {
         }
         let next = !ps.view.is_observe(cx);
         ps.view.set_observe(next, cx);
+        // A gateway's Observe is its tmux panes' too, those that exist already included.
+        if self.tmux_gateways.contains_key(&pane) {
+            self.reapply_tmux_observe(pane, cx);
+        }
         self.broadcast_reconcile(true, cx);
         self.apply_sizes(window, cx);
         cx.notify();
@@ -14656,6 +14870,7 @@ impl Root {
             },
             |root: &mut Root, found, window, cx| {
                 let mut adopted = Vec::new();
+                let mut pin_copies: Vec<(String, String)> = Vec::new();
                 for (pane, found_bm) in found {
                     root.quick_saves.resolved(pane, found_bm.is_some());
                     if let Some((b, fp)) = found_bm
@@ -14680,6 +14895,17 @@ impl Root {
                         if let Pane::Ssh(v) = &ps.view {
                             let v = v.clone();
                             v.update(cx, |v, cx| v.adopt_bookmark(b.id.clone(), dest.clone(), cx));
+                        }
+                        // The pinned folders of the quick-connect address go with the tab: the
+                        // bookmark has its own pin namespace (copied, not moved: another tab may
+                        // still use the old address).
+                        if let Some(old) = &old_host
+                            && let Some(from) = crate::files::pins::pin_host_key_for(old)
+                            && let Some(to) = crate::files::pins::pin_host_key_for(
+                                &files_toggle::HostKey::Bookmark(b.id.clone()),
+                            )
+                        {
+                            pin_copies.push((from, to));
                         }
                         // If a docked Files browser was open for the quick-connect host and no
                         // other tab pane still uses that quick-connect host key, adopt the dock
@@ -14745,6 +14971,33 @@ impl Root {
                 }
                 if !adopted.is_empty() {
                     root.apply_to_pane_ids(&adopted, window, cx);
+                }
+                if !pin_copies.is_empty()
+                    && let Some(svc) = app::services(cx)
+                {
+                    // The store tells every Files view to reload its pins when this lands.
+                    app::bg_in(
+                        window,
+                        cx,
+                        move || {
+                            pin_copies
+                                .iter()
+                                .filter(|(from, to)| {
+                                    svc.store().copy_pinned_paths(from, to).is_err()
+                                })
+                                .count()
+                        },
+                        |root: &mut Root, failed, _, cx| {
+                            if failed > 0 {
+                                root.toast(
+                                    ToastLevel::Warning,
+                                    "The pinned folders could not be copied to the new bookmark."
+                                        .into(),
+                                    cx,
+                                );
+                            }
+                        },
+                    );
                 }
                 cx.notify();
             },
@@ -15788,7 +16041,7 @@ impl Root {
         for (id, r) in panes {
             let Some(ps) = self.ws.pane(id) else { continue };
             let chip = if several {
-                crate::ui::mark_bar::chip(&self.pane_marking(id, cx).0, &p)
+                crate::ui::mark_bar::chip(&self.pane_marking_shown(id, cx).0, &p)
             } else {
                 None
             };
@@ -16350,7 +16603,7 @@ impl Root {
             let Some(ps) = self.ws.pane(id) else { continue };
             let r = fp.rect.to_pixels(boxed);
             let header = crate::ui::floating::FLOATING_HEADER_HEIGHT;
-            let chip = crate::ui::mark_bar::chip(&self.pane_marking(id, cx).0, &p);
+            let chip = crate::ui::mark_bar::chip(&self.pane_marking_shown(id, cx).0, &p);
             let needs_you = id != active && ps.view.needs_you(cx);
             let mark = match pane_mark(
                 several,
@@ -17006,16 +17259,15 @@ impl Root {
 }
 
 impl Root {
-    /// The strip that says typing goes to several panes, with the way to stop it. None when
-    /// broadcast is off or when this window has no participating panes in an `All` broadcast.
-    fn broadcast_bar(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    /// What the broadcast bar and the toolbar chip both say: the scope and the one summary of who
+    /// receives typing. None when broadcast is off or this window has no participating panes.
+    fn broadcast_summary(&self, cx: &gpui::App) -> Option<(broadcast::Scope, broadcast::Summary)> {
         let bc_state = self.effective_broadcast(cx);
         let scope = bc_state.scope()?;
         let local_all = self.all_panes();
         if !bc_state.participates(&local_all) {
             return None;
         }
-        let p = self.palette;
         let (_, shown) = self.shown_tab_panes();
         let zoomed = self.ws.tabs.get(self.ws.active).and_then(|t| t.zoomed);
         let local_eligible = self.eligible_panes(cx);
@@ -17035,6 +17287,15 @@ impl Root {
             &eligible,
             self.ws.active_pane_id(),
         );
+        Some((scope, sum))
+    }
+
+    /// The strip that says typing goes to several panes, with the way to stop it. None when
+    /// broadcast is off or when this window has no participating panes in an `All` broadcast.
+    fn broadcast_bar(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let (scope, sum) = self.broadcast_summary(cx)?;
+        let bc_state = self.effective_broadcast(cx);
+        let p = self.palette;
         let bc = nekoterm_store::Color::new(
             broadcast::COLOUR.0,
             broadcast::COLOUR.1,
@@ -17422,7 +17683,7 @@ impl Root {
             .enumerate()
             // A prompt in a tab that is not shown cannot take the keyboard: the tab gets a marker.
             .map(|(i, t)| {
-                let marking = self.pane_marking(t.active, cx);
+                let marking = self.pane_marking_shown(t.active, cx);
                 TabSpec {
                     id: t.id,
                     title: t.title.clone(),
@@ -17438,12 +17699,17 @@ impl Root {
                             }
                             _ => None,
                         });
-                        match shared {
+                        let text = match shared {
                             Some(n) => format!(
                                 "{base}\n{}",
                                 crate::share_chip::tab_tooltip_line(n).unwrap_or_default()
                             ),
                             None => base,
+                        };
+                        if self.shield_limited(t.active, cx) {
+                            format!("{text}\n{}", crate::prod_shield::LIMITED_TIP)
+                        } else {
+                            text
                         }
                     },
                     // Only a tab that is a local shell (its origin pane is one): the program running in the
@@ -17573,15 +17839,10 @@ impl Render for Root {
         let tmux_sessions = self.tmux_sessions(&all_specs);
         let ids: Vec<u64> = self.ws.tabs.iter().map(|t| t.id).collect();
         let tmux_rows = crate::ui::tmux_rows::build_rows(&ids, self.ws.active, &tmux_sessions);
-        let tmux_h = if tmux_rows.second.is_some() {
-            crate::ui::tabs::TMUX_ROW_HEIGHT
-        } else {
-            0.0
-        };
-        if (self.tmux_row_seen - tmux_h).abs() > 0.01 {
+        let tmux_h = crate::ui::tmux_rows::row_height(&tmux_rows);
+        if self.note_tmux_row_height(tmux_h).is_some() {
             // The second row came or went: the tiled area measured under the old height is stale
             // (it is measured again as it paints, and the panes are sized for it).
-            self.tmux_row_seen = tmux_h;
             self.measured.set(None);
         }
         let keychain_waiting = crate::window_hub::keychain_waiting(cx);
@@ -17593,9 +17854,6 @@ impl Render for Root {
             ));
         });
         self.settle_activity();
-        let active_private = self.active_pane_is_private(cx);
-        self.ai_panel
-            .update(cx, |panel, _| panel.set_pane_private(active_private));
         if self.widgets_panel_visible {
             let fleet = self.fleet_summary(cx);
             self.widgets_panel.update(cx, |w, _| w.set_fleet(fleet));

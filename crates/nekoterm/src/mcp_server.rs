@@ -2,7 +2,8 @@
 //!
 //! Security posture:
 //! * Exposes strictly non-secret metadata (`list_bookmarks`, `search_bookmarks`, `list_profiles`,
-//!   `list_quick_commands`).
+//!   `list_quick_commands`: name, description and the Enter flag, never the command text, which
+//!   the store treats as possibly holding a secret).
 //! * NEVER touches the password vault, OS keychain, private key paths, proxy commands, or
 //!   bookmark `extra`/`overrides`.
 //! * Logs diagnostics only to `stderr`; `stdout` is strictly line-delimited JSON-RPC 2.0.
@@ -128,7 +129,6 @@ impl McpDataSource for StoreDataSource {
                 id: q.id,
                 name: q.name,
                 description: q.description,
-                command: q.text,
                 press_enter: q.enter,
             })
             .collect())
@@ -217,5 +217,28 @@ mod tests {
         let hits = ds.search_bookmarks("ops").unwrap();
         assert_eq!(hits.len(), 1);
         assert!(ds.search_bookmarks("nonexistent").unwrap().is_empty());
+    }
+
+    #[test]
+    fn quick_command_text_never_leaves_over_mcp() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .create_quick_command(&nekoterm_store::QuickCommandInput {
+                name: "Deploy".into(),
+                text: "echo hunter2-token".into(),
+                enter: true,
+                description: "Runs the deploy".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let srv = McpServer::new(StoreDataSource::new(store));
+        let reply = srv
+            .handle_message(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_quick_commands","arguments":{}}}"#,
+            )
+            .unwrap();
+        assert!(!reply.contains("hunter2-token"), "{reply}");
+        assert!(reply.contains("Deploy"));
+        assert!(reply.contains("Runs the deploy"));
     }
 }

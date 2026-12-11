@@ -26,8 +26,8 @@ use crate::ui::widgets::{ButtonKind, button};
 use gpui::{
     AnyElement, AppContext, Bounds, ClickEvent, Context, DragMoveEvent, Entity, EventEmitter,
     FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    ParentElement, Pixels, Point, Render, StatefulInteractiveElement, Styled, Subscription,
-    UniformListScrollHandle, Window, canvas, div, px,
+    ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, UniformListScrollHandle, Window, canvas, div, px,
 };
 use nekoterm_store::layouts::SavedLayout;
 use nekoterm_store::model::{GroupNode, Tree};
@@ -320,6 +320,20 @@ pub fn body_kind(nodes_empty: bool, rows_empty: bool, query_empty: bool) -> Body
 /// Kinds the app can open. Any other kind is an `Unknown` session: listed, read-only, never opened.
 pub fn kind_available(kind: &str) -> bool {
     matches!(kind, "ssh" | "local" | "telnet" | "serial" | "rdp" | "vnc")
+}
+
+/// The tooltip of the number on a folder row. The number counts what is directly inside the
+/// folder (subfolders count as one each, what is inside them does not); while a search or
+/// filter is on it counts only the matches directly inside.
+pub fn folder_count_tip(count: usize, filtered: bool) -> String {
+    let what = if filtered { "matching" } else { "" };
+    let noun = if count == 1 { "item" } else { "items" };
+    let what = if what.is_empty() {
+        noun.to_string()
+    } else {
+        format!("{what} {noun}")
+    };
+    format!("{count} {what} directly in this folder (not counting what is inside its subfolders)")
 }
 
 pub fn kind_glyph(kind: &str) -> &'static str {
@@ -2474,6 +2488,7 @@ impl Sidebar {
         reorderable: bool,
         dot: Option<nekoterm_store::Color>,
         active_tag: Option<&str>,
+        filtered: bool,
         p: Palette,
         me: &Entity<Sidebar>,
     ) -> AnyElement {
@@ -2583,9 +2598,14 @@ impl Sidebar {
                 if child_count > 0 {
                     el = el.child(
                         div()
+                            .id(SharedString::from(format!("sb-count-{key}")))
                             .text_size(px(11.0))
                             .text_color(hsla(p.text_dim))
-                            .child(format!("{child_count}")),
+                            .child(format!("{child_count}"))
+                            .tooltip(crate::ui::tooltip::chrome_tooltip(
+                                folder_count_tip(child_count, filtered),
+                                p,
+                            )),
                     );
                 }
             }
@@ -3805,6 +3825,7 @@ impl Render for Sidebar {
                 let selected = self.selected_key.clone();
                 let hint = self.hint.clone();
                 let active_tag = self.tag_filter.clone();
+                let filtered = self.has_active_filter();
                 let me2 = me.clone();
                 let dragging = cx.has_active_drag();
                 let reorderable = !self.reordering_disabled();
@@ -3832,6 +3853,7 @@ impl Render for Sidebar {
                                     reorderable,
                                     row_dot(info, &index, &labels, &profile_env, &p),
                                     active_tag.as_deref(),
+                                    filtered,
                                     p,
                                     &me2,
                                 ))
@@ -4115,6 +4137,18 @@ mod tests {
     use super::*;
     use nekoterm_store::bookmarks::build_tree;
     use nekoterm_store::model::Group;
+
+    #[test]
+    fn the_folder_number_says_what_it_counts() {
+        assert_eq!(
+            folder_count_tip(3, false),
+            "3 items directly in this folder (not counting what is inside its subfolders)"
+        );
+        assert_eq!(
+            folder_count_tip(1, true),
+            "1 matching item directly in this folder (not counting what is inside its subfolders)"
+        );
+    }
 
     #[test]
     fn body_is_the_welcome_with_no_bookmarks_even_when_recents_exist() {
