@@ -479,6 +479,12 @@ impl Vault {
                         key: new_key,
                         ident: new_ident,
                     });
+                } else if g.as_ref().is_some_and(|c| c.ident == old_ident) {
+                    // Locked at the start but unlocked with the old password while re-keying: that
+                    // key no longer opens anything. Drop it, so the vault really ends locked.
+                    *g = None;
+                    drop(g);
+                    ls.bump();
                 }
                 // else: locked at the start, or a lock was requested while re-keying: the data is
                 // under the new password, the vault stays locked.

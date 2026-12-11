@@ -85,9 +85,9 @@ snapshot of the observers, then each observer, one step each). Each critical sec
 mutex is one step; each separate atomic operation is a step of its own. The environment re-keys the
 vault from another handle. `SecretsLease.cfg` (one lock, no unlock, leases and watches with release and drop; 6 s) and `SecretsLeaseUnlock.cfg`
 (unlocks, leases only; 2 s) run on pull requests with the two liveness configs and the two `Spurious` configs (about 30 s together);
-`SecretsLeaseBig.cfg` (two locks with an unlock between, leases only; about 2 min) runs nightly. Unlocks multiply the state count, so they are off in the configs
+`SecretsLeaseTwoLocks.cfg` (MaxGen 2, unlocks and watches, no churn or leases; 9 s) also runs on pull requests; `SecretsLeaseBig.cfg` (two locks with an unlock between, leases only; about 2 min) and `SecretsLeaseBigWatches.cfg` (the same with leases and watches, no churn; about 6 min) run nightly. Unlocks multiply the state count, so they are off in the configs
 that do not look at them. Which mutants each config kills: `SecretsLease.cfg` m1, m2, m5, m6, m8, m9, m10; `SecretsLeaseUnlock.cfg` m3, m4, m12, m16-m19;
-the liveness configs m8L, m9L, m11L; the `Spurious` configs m15 (watch) and m14 (lease); `SecretsLeaseBig.cfg` m7 and m13 (they need two key drops).
+the liveness configs m8L, m9L, m11L; the `Spurious` configs m15 (watch) and m14 (lease); `SecretsLeaseTwoLocks.cfg` m7 and m13 (they need two key drops).
 
 Must never happen (invariants):
 
@@ -161,13 +161,13 @@ only on its own thread's guard). Between `Vault::lock` taking the key and its `f
 `with` on a lease of the old generation still answers (the key is already gone, the generation has
 not moved yet): the guarantee is about the generation, not the key.
 
-Fixed since the pilot (`fix/vault-lock-during-unlock`): a `Vault::lock` that returned before any observer ran (it now calls `deliver_all`, which does not depend on the `pending` flag another thread may have swapped; the spec shows it as `LockReturnsAfterObservers`), and a `lock` that landed while `unlock` derived its key being lost (`lock` counts every request under the key slot's mutex, `unlock` compares the count before it stores the key and otherwise fails with `Error::VaultLocked`; the spec shows it as `LockDuringUnlockNotLost`; the snapshot is read as the first statement of `unlock`, before the first `with_conn`, which can wait; the key derivation itself is not a step: a lock may land anywhere after the snapshot. `init` and `change_master_password` use the same rule: a lock requested meanwhile leaves the vault locked, and a password change on a vault that was locked at its start also leaves it locked; `Vault::change_master_password_unlocked` tells the caller which).
+Fixed since the pilot (`fix/vault-lock-during-unlock`): a `Vault::lock` that returned before any observer ran (it now calls `deliver_all`, which does not depend on the `pending` flag another thread may have swapped; the spec shows it as `LockReturnsAfterObservers`), and a `lock` that landed while `unlock` derived its key being lost (`lock` counts every request under the key slot's mutex, `unlock` compares the count before it stores the key and otherwise fails with `Error::VaultLocked`; the spec shows it as `LockDuringUnlockNotLost`; the snapshot is read as the first statement of `unlock`, before the first `with_conn`, which can wait; the key derivation itself is not a step: a lock may land anywhere after the snapshot. The spec models `unlock` only. `init` and `change_master_password` use the same counter in the Rust code (a lock requested meanwhile leaves the vault locked; a password change on a vault that was locked at its start, or unlocked with the old password meanwhile, also ends locked; `Vault::change_master_password_unlocked` tells the caller which) and are covered by Rust tests only, in `lease/tests/model.rs`.
 
 Not modelled / known gaps:
 
 * A once-only callback (a watch) that another thread has already taken may still be running on that thread when `Vault::lock` returns: `lock` guarantees every observer was *called*, not that every callback finished.
 * The guarantee in `LockReturnsAfterObservers` is for the `lock` call that took the key. A second `lock` that runs at the same time finds no key, bumps nothing and returns at once, possibly before the first has finished delivering.
-* `Vault::lock` that finds no key (another thread already dropped it) does not call the observers itself: that thread delivers after its transaction. `Vault::init` and `change_master_password` are not covered by the unlock counter (`change_master_password` has its own `was_unlocked` guard).
+* `Vault::lock` that finds no key (another thread already dropped it) does not call the observers itself: that thread delivers after its transaction. `init` and `change_master_password` are not in the spec (see above).
 
 The model-based test `crates/nekoterm-store/src/lease/tests/model.rs` is the link to the code. It
 drives the real store (two handles on one database file, the weak key-derivation settings, no

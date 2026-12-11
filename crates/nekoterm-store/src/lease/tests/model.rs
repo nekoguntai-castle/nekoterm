@@ -675,6 +675,28 @@ fn a_lock_during_a_password_change_stands() {
     v.unlock("new").expect("unlock with the new password");
 }
 
+/// A vault locked when the change starts and unlocked with the old password while it re-keys ends
+/// locked: the old key is dropped (an ordinary lock, not "changed elsewhere").
+#[test]
+fn an_unlock_with_the_old_password_during_a_password_change_ends_locked() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let a = Store::open_in_dir(dir.path()).expect("store");
+    let v = a.vault().with_params(weak());
+    v.init("old").expect("init");
+    v.lock();
+    let v2 = v.clone();
+    let (derived, go, h) =
+        paused_derivation(move || v2.change_master_password_unlocked("old", "new"));
+    derived.recv().expect("derived");
+    v.unlock("old").expect("unlock with the old password lands first");
+    let token = a.lock_token();
+    go.send(()).expect("go");
+    assert!(matches!(h.join().expect("join"), Ok(false)));
+    assert!(!v.is_unlocked());
+    assert!(!token.is_current() && !token.lost_to_another_handle());
+    v.unlock("new").expect("unlock with the new password");
+}
+
 /// A password change that is not interrupted leaves the vault unlocked under the new key.
 #[test]
 fn an_uninterrupted_password_change_leaves_the_vault_unlocked() {

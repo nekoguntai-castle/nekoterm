@@ -2091,10 +2091,11 @@ pub fn lock_vault_global(idle: bool, cx: &mut App) {
             .background_spawn(async move {
                 let v = svc.store().vault();
                 let was = v.is_unlocked();
-                // An unlock (or init, or password change) running now ends locked because of this
-                // lock, and its own message says so: not "nothing to lock".
-                let busy = v.key_operation_running();
                 v.lock();
+                // An unlock (or init, or password change) running now ends locked because of this
+                // lock, and its own message says so: not "nothing to lock". Read after the lock,
+                // so one that started meanwhile counts too.
+                let busy = v.key_operation_running();
                 (was, busy)
             })
             .await;
