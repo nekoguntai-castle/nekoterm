@@ -403,7 +403,7 @@ impl SettingsDialog {
                 // The stamp is taken before the editor starts, so nothing it does is mistaken
                 // for our own write.
                 let stamp = stamp_of(&target);
-                let open_err = nekoterm_core::platform::open_in_file_manager(&target)
+                let open_err = nekoterm_core::platform::open_in_editor(&target)
                     .err()
                     .map(|e| format!("Could not open an editor: {e}"));
                 Ok((stamp, open_err))
