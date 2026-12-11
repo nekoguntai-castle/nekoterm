@@ -59,9 +59,86 @@ impl Chunk {
     }
 }
 
+impl Chunk {
+    fn len(&self) -> usize {
+        match self {
+            Chunk::Whole(b) => b.len(),
+            Chunk::Acc(b) => b.len(),
+        }
+    }
+
+    /// Append `data` in place if the result stays within `MERGE_LIMIT`.
+    fn try_append(&mut self, data: &[u8]) -> bool {
+        if self.len() + data.len() > MERGE_LIMIT {
+            return false;
+        }
+        match self {
+            Chunk::Acc(acc) => acc.extend_from_slice(data),
+            Chunk::Whole(b) => {
+                let mut acc =
+                    BytesMut::with_capacity((b.len() + data.len()).clamp(2048, MERGE_LIMIT));
+                acc.extend_from_slice(b);
+                acc.extend_from_slice(data);
+                *self = Chunk::Acc(acc);
+            }
+        }
+        true
+    }
+}
+
+/// Once the queue holds this many items, small further items are packed into [`Mixed`] items.
+const MAX_QUEUE_ITEMS: usize = 2048;
+/// Top bit of a [`Mixed`] run length: the run is stderr.
+const EXT_BIT: u32 = 1 << 31;
+
+#[derive(Default)]
+struct Mixed {
+    buf: BytesMut,
+    runs: VecDeque<u32>,
+}
+
+impl Mixed {
+    fn append(&mut self, data: &[u8], ext: bool) {
+        // Callers only pass items below MERGE_LIMIT, so lengths fit below the flag bit.
+        let len = data.len() as u32;
+        self.buf.extend_from_slice(data);
+        let flag = if ext { EXT_BIT } else { 0 };
+        if let Some(last) = self.runs.back_mut()
+            && *last & EXT_BIT == flag
+            && (*last & !EXT_BIT) + len < EXT_BIT
+        {
+            *last += len;
+            return;
+        }
+        self.runs.push_back(flag | len);
+    }
+}
+
+/// Closes the pipe state if the drain task ends in any way, a panic included, and wakes the credit
+/// task so it can exit.
+struct EndGuard {
+    shared: Arc<Shared>,
+    credit: Arc<Notify>,
+}
+
+impl Drop for EndGuard {
+    fn drop(&mut self) {
+        {
+            let mut st = self.shared.lock();
+            st.ended = true;
+            self.shared.wake(&mut st);
+        }
+        self.credit.notify_one();
+    }
+}
+
 enum Queued {
     Data(Chunk),
-    Ext(Bytes),
+    Ext(Chunk),
+    /// Small data and stderr items that arrived once the queue was already long, packed into one
+    /// buffer so a server alternating one-byte data and stderr messages cannot cost one queue item
+    /// per message. Order is kept: `runs` says which bytes of `buf` belong to which stream.
+    Mixed(Mixed),
     ExitStatus(u32),
     ExitSignal(String),
     Eof,
@@ -76,6 +153,9 @@ struct State {
     /// without one was dropped with its transport.
     peer_closed: bool,
     eof: bool,
+    /// An exit status / exit signal was already queued (later repeats are dropped).
+    exit_status_seen: bool,
+    exit_signal_seen: bool,
     waker: Option<Waker>,
 }
 
@@ -174,14 +254,32 @@ impl Pipe {
         let credit_notify = Arc::new(Notify::new());
         let stopped = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(Notify::new());
-        let (sh, owed_task, credit_task, stopped_task, stop_task) = (
-            shared.clone(),
-            owed.clone(),
-            credit_notify.clone(),
-            stopped.clone(),
-            stop.clone(),
-        );
+        let (sh, stopped_task, stop_task) = (shared.clone(), stopped.clone(), stop.clone());
+        // Window credit goes out from its own task. Sending it awaits russh's connection command
+        // queue; doing that in the drain task would stop it reading while the connection task may
+        // itself be waiting for room in this channel's queue.
+        let (sh_credit, owed_credit, credit_wait) =
+            (shared.clone(), owed.clone(), credit_notify.clone());
+        let credit_write = write;
         tokio::spawn(async move {
+            loop {
+                credit_wait.notified().await;
+                if sh_credit.lock().ended {
+                    return;
+                }
+                let n = owed_credit.swap(0, Ordering::AcqRel);
+                if n > 0 {
+                    credit_write.window_consumed(n).await;
+                }
+            }
+        });
+        let end_guard = EndGuard {
+            shared: shared.clone(),
+            credit: credit_notify.clone(),
+        };
+        tokio::spawn(async move {
+            let _end_guard = end_guard;
+            async move {
             loop {
                 if stopped_task.load(Ordering::Acquire) {
                     let mut st = sh.lock();
@@ -201,22 +299,30 @@ impl Pipe {
                         sh.wake(&mut st);
                         return;
                     }
-                    () = credit_task.notified() => {
-                        let n = owed_task.swap(0, Ordering::AcqRel);
-                        if n > 0 {
-                            write.window_consumed(n).await;
-                        }
-                    }
                     m = read.wait_msg() => {
                         let mut st = sh.lock();
                         match m {
                             Some(ChannelMsg::Data { data }) => push(&mut st, data, false),
                             Some(ChannelMsg::ExtendedData { data, .. }) => push(&mut st, data, true),
-                            Some(ChannelMsg::ExitStatus { exit_status }) => st.queue.push_back(Queued::ExitStatus(exit_status)),
-                            Some(ChannelMsg::ExitSignal { signal_name, .. }) => st.queue.push_back(Queued::ExitSignal(sig_name(&signal_name))),
+                            // Each of these is queued once: repeats carry no information and
+                            // cost the peer no window.
+                            Some(ChannelMsg::ExitStatus { exit_status }) => {
+                                if !st.exit_status_seen {
+                                    st.exit_status_seen = true;
+                                    st.queue.push_back(Queued::ExitStatus(exit_status));
+                                }
+                            }
+                            Some(ChannelMsg::ExitSignal { signal_name, .. }) => {
+                                if !st.exit_signal_seen {
+                                    st.exit_signal_seen = true;
+                                    st.queue.push_back(Queued::ExitSignal(sig_name(&signal_name)));
+                                }
+                            }
                             Some(ChannelMsg::Eof) => {
-                                st.eof = true;
-                                st.queue.push_back(Queued::Eof);
+                                if !st.eof {
+                                    st.eof = true;
+                                    st.queue.push_back(Queued::Eof);
+                                }
                             }
                             Some(ChannelMsg::Close) => {
                                 st.peer_closed = true;
@@ -235,6 +341,8 @@ impl Pipe {
                     }
                 }
             }
+            }
+            .await;
         });
         Pipe {
             shared,
@@ -252,21 +360,8 @@ impl Pipe {
             let notified = self.shared.notify.notified();
             {
                 let mut st = self.shared.lock();
-                if let Some(q) = st.queue.pop_front() {
-                    return match q {
-                        Queued::Data(c) => {
-                            let b = c.into_bytes();
-                            st.queued_bytes -= b.len();
-                            Item::Data(b)
-                        }
-                        Queued::Ext(b) => {
-                            st.queued_bytes -= b.len();
-                            Item::Ext(b)
-                        }
-                        Queued::ExitStatus(s) => Item::ExitStatus(s),
-                        Queued::ExitSignal(s) => Item::ExitSignal(s),
-                        Queued::Eof => Item::Eof,
-                    };
+                if let Some(item) = pop(&mut st) {
+                    return item;
                 }
                 if st.ended {
                     return Item::End;
@@ -332,32 +427,85 @@ fn sig_name(s: &russh::Sig) -> String {
     }
 }
 
+/// Take the next item off the queue (and its bytes off `queued_bytes`).
+fn pop(st: &mut State) -> Option<Item> {
+    loop {
+        if let Some(Queued::Mixed(m)) = st.queue.front_mut() {
+            let Some(run) = m.runs.pop_front() else {
+                st.queue.pop_front();
+                continue;
+            };
+            let len = (run & !EXT_BIT) as usize;
+            let b = m.buf.split_to(len).freeze();
+            if m.runs.is_empty() {
+                st.queue.pop_front();
+            }
+            st.queued_bytes -= len;
+            return Some(if run & EXT_BIT != 0 {
+                Item::Ext(b)
+            } else {
+                Item::Data(b)
+            });
+        }
+        return Some(match st.queue.pop_front()? {
+            Queued::Data(c) => {
+                let b = c.into_bytes();
+                st.queued_bytes -= b.len();
+                Item::Data(b)
+            }
+            Queued::Ext(c) => {
+                let b = c.into_bytes();
+                st.queued_bytes -= b.len();
+                Item::Ext(b)
+            }
+            Queued::Mixed(_) => continue,
+            Queued::ExitStatus(s) => Item::ExitStatus(s),
+            Queued::ExitSignal(s) => Item::ExitSignal(s),
+            Queued::Eof => Item::Eof,
+        });
+    }
+}
+
 fn push(st: &mut State, data: Bytes, ext: bool) {
-    st.queued_bytes += data.len();
-    if ext {
-        st.queue.push_back(Queued::Ext(data));
+    // Empty items cost the peer no window, so a hostile server could queue them without limit.
+    if data.is_empty() {
         return;
     }
-    if data.len() < MERGE_LIMIT / 4
-        && let Some(Queued::Data(chunk)) = st.queue.back_mut()
-    {
-        match chunk {
-            Chunk::Acc(acc) if acc.len() + data.len() <= MERGE_LIMIT => {
-                acc.extend_from_slice(&data);
-                return;
+    st.queued_bytes += data.len();
+    if data.len() < MERGE_LIMIT / 4 {
+        // Small items are appended to the tail item of the same kind, in place.
+        match st.queue.back_mut() {
+            Some(Queued::Data(c)) if !ext => {
+                if c.try_append(&data) {
+                    return;
+                }
             }
-            Chunk::Whole(b) if b.len() + data.len() <= MERGE_LIMIT => {
-                let mut acc =
-                    BytesMut::with_capacity((b.len() + data.len()).clamp(2048, MERGE_LIMIT));
-                acc.extend_from_slice(b);
-                acc.extend_from_slice(&data);
-                *chunk = Chunk::Acc(acc);
+            Some(Queued::Ext(c)) if ext => {
+                if c.try_append(&data) {
+                    return;
+                }
+            }
+            Some(Queued::Mixed(m)) => {
+                m.append(&data, ext);
                 return;
             }
             _ => {}
         }
+        // Alternating kinds never merge, so a long queue packs small items of both kinds into one
+        // buffer instead of one queue item per message.
+        if st.queue.len() >= MAX_QUEUE_ITEMS {
+            let mut m = Mixed::default();
+            m.append(&data, ext);
+            st.queue.push_back(Queued::Mixed(m));
+            return;
+        }
     }
-    st.queue.push_back(Queued::Data(Chunk::Whole(data)));
+    let chunk = Chunk::Whole(data);
+    st.queue.push_back(if ext {
+        Queued::Ext(chunk)
+    } else {
+        Queued::Data(chunk)
+    });
 }
 
 type WriteFuture = Pin<Box<dyn std::future::Future<Output = Result<usize, russh::Error>> + Send>>;
@@ -485,16 +633,13 @@ impl AsyncRead for ChannelRead {
         if this.rest.is_empty() {
             let mut st = this.shared.pipe.shared.lock();
             loop {
-                match st.queue.pop_front() {
-                    Some(Queued::Data(c)) => {
-                        let b = c.into_bytes();
-                        st.queued_bytes -= b.len();
+                match pop(&mut st) {
+                    Some(Item::Data(b)) => {
                         this.rest = b;
                         break;
                     }
-                    Some(Queued::Ext(b)) => {
+                    Some(Item::Ext(b)) => {
                         // Stderr of a stream channel is not part of the stream; still return its window.
-                        st.queued_bytes -= b.len();
                         this.shared.pipe.consumed(b.len());
                     }
                     Some(_) => {}
@@ -831,5 +976,295 @@ mod tests {
         pipe.stop();
         drain_to_end(&pipe).await;
         assert!(!pipe.peer_closed());
+    }
+
+    #[test]
+    fn a_hostile_flood_of_tiny_or_empty_items_cannot_grow_the_queue() {
+        let mut st = State::default();
+        // One million one-byte stderr messages fit the window but must not become a million items.
+        for _ in 0..1_000_000 {
+            push(&mut st, Bytes::from_static(b"e"), true);
+        }
+        assert!(st.queue.len() <= 100, "{} queued items", st.queue.len());
+        assert_eq!(st.queued_bytes, 1_000_000);
+        // Zero-length data costs no window, so it must not be queued at all.
+        let before = st.queue.len();
+        for _ in 0..1_000_000 {
+            push(&mut st, Bytes::new(), false);
+            push(&mut st, Bytes::new(), true);
+        }
+        assert_eq!(st.queue.len(), before);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn repeated_exit_and_eof_messages_are_queued_once() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let pipe = Pipe::start_inner(FakeRead(rx), Arc::new(FakeWrite::default()));
+        for _ in 0..10_000 {
+            tx.send(ChannelMsg::ExitStatus { exit_status: 3 }).unwrap();
+            tx.send(ChannelMsg::Eof).unwrap();
+        }
+        tx.send(ChannelMsg::Close).unwrap();
+        let (mut statuses, mut eofs) = (0, 0);
+        loop {
+            match pipe.next().await {
+                Item::ExitStatus(3) => statuses += 1,
+                Item::Eof => eofs += 1,
+                Item::End => break,
+                _ => {}
+            }
+        }
+        assert_eq!((statuses, eofs), (1, 1));
+    }
+
+    use std::sync::atomic::AtomicUsize;
+
+    /// Bound for every wait in these tests; a pass never waits on it.
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    async fn within<F: std::future::Future>(f: F) -> F::Output {
+        tokio::time::timeout(LIMIT, f)
+            .await
+            .expect("timed out waiting for the pipe")
+    }
+
+    /// Reads from an unbounded channel and counts how many messages the drain task has taken.
+    struct CountingRead {
+        rx: mpsc::UnboundedReceiver<ChannelMsg>,
+        reads: Arc<AtomicUsize>,
+        read_notify: Arc<Notify>,
+    }
+
+    impl PipeRead for CountingRead {
+        async fn wait_msg(&mut self) -> Option<ChannelMsg> {
+            let m = self.rx.recv().await;
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.read_notify.notify_one();
+            m
+        }
+    }
+
+    /// A window sink whose `window_consumed` does not return until the test opens the gate (as
+    /// when russh's connection command queue is full).
+    struct GatedWindow {
+        gate: tokio::sync::Semaphore,
+        calls: AtomicU32,
+        entered: Notify,
+    }
+
+    impl WindowSink for GatedWindow {
+        async fn window_consumed(&self, _bytes: u32) {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_one();
+            if let Ok(p) = self.gate.acquire().await {
+                p.forget();
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_drain_keeps_reading_while_a_window_credit_cannot_be_sent() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let read_notify = Arc::new(Notify::new());
+        let sink = Arc::new(GatedWindow {
+            gate: tokio::sync::Semaphore::new(0),
+            calls: AtomicU32::new(0),
+            entered: Notify::new(),
+        });
+        let pipe = Pipe::start_inner(
+            CountingRead {
+                rx,
+                reads: reads.clone(),
+                read_notify: read_notify.clone(),
+            },
+            sink.clone(),
+        );
+        // The credit send is now stuck inside `window_consumed`.
+        pipe.consumed(CREDIT_STEP as usize);
+        within(sink.entered.notified()).await;
+        assert_eq!(sink.calls.load(Ordering::SeqCst), 1);
+        // Data keeps arriving: russh's 100-slot channel queue must keep being emptied, otherwise
+        // the connection task blocks on it while we wait on the connection task.
+        for _ in 0..5 {
+            tx.send(ChannelMsg::Data {
+                data: Bytes::from_static(b"x"),
+            })
+            .unwrap();
+        }
+        within(async {
+            while reads.load(Ordering::SeqCst) < 5 {
+                read_notify.notified().await;
+            }
+        })
+        .await;
+        sink.gate.add_permits(1);
+    }
+
+    /// A window sink that tells the test when it is dropped (the credit task holds the only one).
+    struct DropWindow(Arc<Notify>);
+
+    impl WindowSink for DropWindow {
+        async fn window_consumed(&self, _bytes: u32) {}
+    }
+
+    impl Drop for DropWindow {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+
+    struct PanicRead;
+
+    impl PipeRead for PanicRead {
+        async fn wait_msg(&mut self) -> Option<ChannelMsg> {
+            panic!("the drain task fails (expected by this test)");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_credit_task_exits_when_the_drain_ends() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let dropped = Arc::new(Notify::new());
+        let _pipe = Pipe::start_inner(FakeRead(rx), Arc::new(DropWindow(dropped.clone())));
+        drop(tx);
+        within(dropped.notified()).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_credit_task_exits_and_the_pipe_ends_when_the_drain_panics() {
+        let dropped = Arc::new(Notify::new());
+        let pipe = Pipe::start_inner(PanicRead, Arc::new(DropWindow(dropped.clone())));
+        within(dropped.notified()).await;
+        assert!(matches!(within(pipe.next()).await, Item::End));
+    }
+
+    #[test]
+    fn alternating_one_byte_data_and_stderr_cannot_grow_the_queue() {
+        let mut st = State::default();
+        for i in 0..1_000_000 {
+            push(&mut st, Bytes::from_static(b"x"), i % 2 == 1);
+        }
+        assert!(st.queue.len() <= 5000, "{} queued items", st.queue.len());
+        assert_eq!(st.queued_bytes, 1_000_000);
+    }
+
+    /// Feeds `msgs` through a pipe and returns what `next` yields, with window reported as consumed.
+    async fn run_through_pipe(msgs: Vec<ChannelMsg>) -> (Pipe, Vec<Item>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let pipe = Pipe::start_inner(FakeRead(rx), Arc::new(FakeWrite::default()));
+        for m in msgs {
+            tx.send(m).unwrap();
+        }
+        tx.send(ChannelMsg::Close).unwrap();
+        let mut items = Vec::new();
+        loop {
+            match within(pipe.next()).await {
+                Item::End => break,
+                it => {
+                    match &it {
+                        Item::Data(b) | Item::Ext(b) => pipe.consumed(b.len()),
+                        _ => {}
+                    }
+                    items.push(it);
+                }
+            }
+        }
+        (pipe, items)
+    }
+
+    fn data(b: &'static [u8]) -> ChannelMsg {
+        ChannelMsg::Data {
+            data: Bytes::from_static(b),
+        }
+    }
+
+    fn ext(b: &'static [u8]) -> ChannelMsg {
+        ChannelMsg::ExtendedData {
+            data: Bytes::from_static(b),
+            ext: 1,
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn order_of_data_and_stderr_is_kept_when_the_queue_is_long() {
+        let mut msgs = Vec::new();
+        // Long queue of large items, so the small ones after it take the overflow path.
+        for _ in 0..3000 {
+            msgs.push(ChannelMsg::Data {
+                data: Bytes::from(vec![b'L'; 5000]),
+            });
+        }
+        msgs.extend([data(b"a"), ext(b"b"), data(b"c"), data(b"d"), ext(b"e")]);
+        let (pipe, items) = run_through_pipe(msgs).await;
+        // Item boundaries may differ; the order and kind of every byte must not (large filler dropped).
+        let flat: Vec<(bool, u8)> = items
+            .iter()
+            .flat_map(|i| match i {
+                Item::Data(b) => b.iter().map(|x| (false, *x)).collect::<Vec<_>>(),
+                Item::Ext(b) => b.iter().map(|x| (true, *x)).collect(),
+                _ => Vec::new(),
+            })
+            .filter(|(_, x)| *x != b'L')
+            .collect();
+        assert_eq!(
+            flat,
+            vec![
+                (false, b'a'),
+                (true, b'b'),
+                (false, b'c'),
+                (false, b'd'),
+                (true, b'e')
+            ],
+            "order of stream bytes"
+        );
+        assert_eq!(pipe.shared.lock().queued_bytes, 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn queued_bytes_and_owed_credit_balance_after_merging() {
+        let mut msgs = Vec::new();
+        for i in 0..200_000 {
+            msgs.push(if i % 2 == 0 { data(b"x") } else { ext(b"y") });
+        }
+        let (pipe, items) = run_through_pipe(msgs).await;
+        let (mut d, mut e) = (0, 0);
+        for it in &items {
+            match it {
+                Item::Data(b) => d += b.len(),
+                Item::Ext(b) => e += b.len(),
+                _ => {}
+            }
+        }
+        assert_eq!((d, e), (100_000, 100_000));
+        assert_eq!(pipe.shared.lock().queued_bytes, 0);
+        // Below CREDIT_STEP nothing was sent yet, so every consumed byte is still owed.
+        assert_eq!(pipe.owed.load(Ordering::Acquire), 200_000);
+    }
+
+    #[test]
+    fn small_stderr_chunks_are_appended_in_place() {
+        let mut st = State::default();
+        push(&mut st, Bytes::from_static(b"a"), true);
+        push(&mut st, Bytes::from_static(b"b"), true);
+        let ptr = match st.queue.back() {
+            Some(Queued::Ext(Chunk::Acc(acc))) => acc.as_ptr(),
+            _ => panic!("stderr should accumulate in a growable chunk"),
+        };
+        for _ in 0..1000 {
+            push(&mut st, Bytes::from_static(b"c"), true);
+        }
+        match st.queue.back() {
+            Some(Queued::Ext(Chunk::Acc(acc))) => {
+                assert_eq!(
+                    acc.as_ptr(),
+                    ptr,
+                    "the buffer was copied instead of appended to"
+                );
+                assert_eq!(acc.len(), 1002);
+            }
+            _ => panic!("stderr should stay in one chunk"),
+        }
+        assert_eq!(st.queue.len(), 1);
     }
 }

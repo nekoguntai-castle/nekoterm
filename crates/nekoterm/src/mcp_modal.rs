@@ -15,7 +15,8 @@ use gpui::{
     div, px,
 };
 use nekoterm_core::mcp::{
-    MAX_MCP_SERVERS, MCP_LIST_TOOLS_TIMEOUT, McpClient, McpServerConfig, parse_mcp_servers_json,
+    MAX_MCP_SERVERS, MCP_INITIALIZE_TIMEOUT, McpClient, McpServerConfig, ParsedMcpServers,
+    parse_mcp_servers_lenient,
 };
 
 use crate::app::{AppRequest, ConfirmSpec, DialogKind, bg, with_store};
@@ -31,14 +32,55 @@ use crate::ui::widgets::{Btn, ButtonKind, button, message};
 
 pub const MCP_SERVERS_KEY: &str = "ui.mcp_servers";
 
-/// Read and validate configured MCP servers from `AppSettings`.
-pub fn load_servers(s: &nekoterm_store::AppSettings) -> Vec<McpServerConfig> {
-    let raw = s
-        .extra
+fn raw_servers(s: &nekoterm_store::AppSettings) -> &str {
+    s.extra
         .get(MCP_SERVERS_KEY)
         .and_then(|v| v.as_str())
-        .unwrap_or("[]");
-    parse_mcp_servers_json(raw).unwrap_or_default()
+        .unwrap_or("[]")
+}
+
+/// Read and validate configured MCP servers from `AppSettings`. An entry that is not usable is
+/// left out of the result (and named by [`mcp_problems`]); it does not hide the others.
+pub fn load_servers(s: &nekoterm_store::AppSettings) -> Vec<McpServerConfig> {
+    parse_mcp_servers_lenient(raw_servers(s))
+        .map(|p| p.servers)
+        .unwrap_or_default()
+}
+
+/// Why the stored list cannot be used in full (one line each); empty when all of it is fine.
+pub fn mcp_problems(s: &nekoterm_store::AppSettings) -> Vec<String> {
+    match parse_mcp_servers_lenient(raw_servers(s)) {
+        Ok(p) => p
+            .invalid
+            .into_iter()
+            .map(|(_, why)| format!("Left out, not usable: {why}"))
+            .collect(),
+        Err(why) => vec![format!(
+            "The saved MCP server list cannot be read ({why}). It is left as it is; no server runs and nothing here is saved until it is fixed."
+        )],
+    }
+}
+
+/// A stored entry that cannot be used: its text as stored (what a removal names it by) and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InvalidEntry {
+    pub raw: String,
+    pub why: String,
+}
+
+/// The stored entries that cannot be used, so the dialog can show and remove them.
+pub fn mcp_invalid_entries(s: &nekoterm_store::AppSettings) -> Vec<InvalidEntry> {
+    parse_mcp_servers_lenient(raw_servers(s))
+        .map(|p| {
+            p.invalid
+                .into_iter()
+                .map(|(v, why)| InvalidEntry {
+                    raw: v.to_string(),
+                    why,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// One change the dialog makes to the stored server list. A server is named by its id, never by
@@ -60,6 +102,10 @@ pub enum McpEdit {
     Remove {
         id: String,
     },
+    /// Delete an entry that cannot be used, named by its text as stored.
+    RemoveInvalid {
+        raw: String,
+    },
 }
 
 /// The notice for an Add whose id is already in the stored list.
@@ -75,6 +121,16 @@ pub fn apply_edit(
     current: &[McpServerConfig],
     edit: &McpEdit,
 ) -> Result<Vec<McpServerConfig>, String> {
+    apply_edit_reserving(current, 0, edit)
+}
+
+/// As [`apply_edit`], with `reserved` places of the server limit taken by stored entries that
+/// cannot be used (they are kept, so they count).
+fn apply_edit_reserving(
+    current: &[McpServerConfig],
+    reserved: usize,
+    edit: &McpEdit,
+) -> Result<Vec<McpServerConfig>, String> {
     let gone = || MCP_GONE.to_string();
     let mut next = current.to_vec();
     match edit {
@@ -82,7 +138,7 @@ pub fn apply_edit(
             if next.iter().any(|s| s.id == cfg.id) {
                 return Err(MCP_DUPLICATE_ID.to_string());
             }
-            if next.len() >= MAX_MCP_SERVERS {
+            if next.len() + reserved >= MAX_MCP_SERVERS {
                 return Err(format!(
                     "At most {MAX_MCP_SERVERS} MCP servers may be configured."
                 ));
@@ -111,6 +167,7 @@ pub fn apply_edit(
             s.confirmed = true;
             s.enabled = true;
         }
+        McpEdit::RemoveInvalid { .. } => {}
         McpEdit::Remove { id } => {
             let before = next.len();
             next.retain(|s| s.id != *id);
@@ -132,14 +189,44 @@ pub fn store_edit(
     let mut out = Err(MCP_GONE.to_string());
     store
         .update_settings(|s| {
-            let current = load_servers(s);
-            out = apply_edit(&current, edit);
+            // Entries that are not usable stay in the stored text as they were written; a list
+            // that cannot be read at all is never written over.
+            let ParsedMcpServers { servers, invalid } =
+                match parse_mcp_servers_lenient(raw_servers(s)) {
+                    Ok(p) => p,
+                    Err(why) => {
+                        out = Err(format!(
+                            "The saved MCP server list cannot be read ({why}). Nothing was changed."
+                        ));
+                        return;
+                    }
+                };
+            let mut invalid = invalid;
+            if let McpEdit::RemoveInvalid { raw } = edit {
+                let before = invalid.len();
+                invalid.retain(|(v, _)| {
+                    let text = v.to_string();
+                    text != *raw
+                });
+                if invalid.len() == before {
+                    out = Err(MCP_GONE.to_string());
+                    return;
+                }
+            }
+            out = apply_edit_reserving(&servers, invalid.len(), edit);
             if let Ok(next) = &out {
-                let json = serde_json::to_string(next).unwrap_or_else(|_| "[]".into());
-                if next.is_empty() {
+                let mut all: Vec<serde_json::Value> = next
+                    .iter()
+                    .filter_map(|s| serde_json::to_value(s).ok())
+                    .collect();
+                all.extend(invalid.into_iter().map(|(v, _)| v));
+                if all.is_empty() {
                     s.extra.remove(MCP_SERVERS_KEY);
                 } else {
-                    s.extra.insert(MCP_SERVERS_KEY.into(), json.into());
+                    s.extra.insert(
+                        MCP_SERVERS_KEY.into(),
+                        serde_json::Value::Array(all).to_string().into(),
+                    );
                 }
             }
         })
@@ -460,6 +547,14 @@ impl McpServersDialog {
         self.persist_edit(McpEdit::Remove { id: id.to_string() }, cx);
     }
 
+    /// Delete an unusable entry from the stored list.
+    fn remove_invalid(&mut self, raw: String, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
+        self.persist_edit(McpEdit::RemoveInvalid { raw }, cx);
+    }
+
     fn test_server(&mut self, id: String, cx: &mut Context<Self>) {
         if self.saving {
             return;
@@ -492,7 +587,7 @@ impl McpServersDialog {
         bg(
             cx,
             move || -> Result<Vec<String>, String> {
-                let mut client = McpClient::connect_stdio(&cfg, MCP_LIST_TOOLS_TIMEOUT)
+                let mut client = McpClient::connect_stdio(&cfg, MCP_INITIALIZE_TIMEOUT)
                     .map_err(|e| e.to_string())?;
                 let tools = client.list_tools().map_err(|e| e.to_string())?;
                 Ok(tools.into_iter().map(|t| t.name).collect())
@@ -712,6 +807,51 @@ impl Render for McpServersDialog {
                         ),
                     ),
             );
+        let stored = crate::app::settings(cx);
+        let invalid = mcp_invalid_entries(&stored);
+        if invalid.is_empty() {
+            // The list as a whole cannot be read (or is fine): nothing to remove one by one.
+            for problem in mcp_problems(&stored) {
+                body = body.child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(hsla(p.danger))
+                        .child(crate::ui::display::message_text(&problem)),
+                );
+            }
+        }
+        for (i, entry) in invalid.into_iter().enumerate() {
+            let raw = entry.raw.clone();
+            body =
+                body.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(12.0))
+                                .text_color(hsla(p.danger))
+                                .child(crate::ui::display::message_text(&format!(
+                                    "Left out, not usable: {}",
+                                    entry.why
+                                ))),
+                        )
+                        .child(
+                            Btn::danger(
+                                gpui::ElementId::Name(format!("mcp-del-invalid-{i}").into()),
+                                "Remove",
+                                &p,
+                            )
+                            .enabled(!self.saving)
+                            .on(cx.listener(
+                                move |this, _e, _w, cx| this.remove_invalid(raw.clone(), cx),
+                            )),
+                        ),
+                );
+        }
         if let Some(err) = &self.error {
             body = body.child(
                 div()
@@ -824,6 +964,101 @@ mod tests {
         );
         assert_eq!(dup, Err(MCP_DUPLICATE_ID.to_string()));
         assert_ne!(MCP_DUPLICATE_ID, MCP_GONE);
+    }
+
+    fn put_raw(store: &nekoterm_store::Store, raw: &str) {
+        store
+            .update_settings(|s| {
+                s.extra.insert(MCP_SERVERS_KEY.into(), raw.into());
+            })
+            .unwrap();
+    }
+
+    fn raw_list() -> String {
+        let good = serde_json::to_value(srv("s1", true, true)).unwrap();
+        let mut bad = serde_json::to_value(srv("s2", true, true)).unwrap();
+        bad["command"] = "".into();
+        serde_json::Value::Array(vec![good, bad]).to_string()
+    }
+
+    #[test]
+    fn one_invalid_entry_does_not_hide_the_valid_ones() {
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        put_raw(&store, &raw_list());
+        let s = store.settings().unwrap();
+        assert_eq!(load_servers(&s), vec![srv("s1", true, true)]);
+        let problems = mcp_problems(&s);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("s2"), "{problems:?}");
+    }
+
+    #[test]
+    fn kept_invalid_entries_count_against_the_server_limit() {
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        // 15 usable entries and one unusable: the list is full.
+        let mut list: Vec<serde_json::Value> = (0..MAX_MCP_SERVERS - 1)
+            .map(|i| serde_json::to_value(srv(&format!("v{i}"), false, false)).unwrap())
+            .collect();
+        let mut bad = serde_json::to_value(srv("bad", true, true)).unwrap();
+        bad["command"] = "".into();
+        list.push(bad);
+        put_raw(&store, &serde_json::Value::Array(list).to_string());
+        assert!(store_edit(&store, &McpEdit::Add(srv("extra", false, false))).is_err());
+        // The stored list is still readable: nothing went over the limit.
+        assert_eq!(
+            load_servers(&store.settings().unwrap()).len(),
+            MAX_MCP_SERVERS - 1
+        );
+    }
+
+    #[test]
+    fn an_unusable_entry_can_be_removed() {
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        put_raw(&store, &raw_list());
+        let s = store.settings().unwrap();
+        let raw = {
+            let v: serde_json::Value = serde_json::from_str(raw_servers(&s)).unwrap();
+            v[1].to_string()
+        };
+        store_edit(&store, &McpEdit::RemoveInvalid { raw: raw.clone() }).unwrap();
+        let s = store.settings().unwrap();
+        assert!(mcp_problems(&s).is_empty(), "{:?}", mcp_problems(&s));
+        assert_eq!(load_servers(&s), vec![srv("s1", true, true)]);
+        // Removing it twice is refused like any edit of something that is gone.
+        assert_eq!(
+            store_edit(&store, &McpEdit::RemoveInvalid { raw }),
+            Err(MCP_GONE.to_string())
+        );
+    }
+
+    #[test]
+    fn a_save_keeps_the_invalid_entry_and_a_failed_parse_is_never_overwritten() {
+        let store = nekoterm_store::Store::open_in_memory().unwrap();
+        put_raw(&store, &raw_list());
+        store_edit(&store, &McpEdit::Add(srv("s3", false, false))).unwrap();
+        let raw = store.settings().unwrap().extra[MCP_SERVERS_KEY]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let ids: Vec<&str> = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].as_str().unwrap())
+            .collect();
+        assert!(
+            ids.contains(&"s1") && ids.contains(&"s2") && ids.contains(&"s3"),
+            "{ids:?}"
+        );
+
+        // A stored value that is not a list at all: refuse the edit, leave the text as it is.
+        put_raw(&store, "{not json");
+        assert!(store_edit(&store, &McpEdit::Add(srv("s4", false, false))).is_err());
+        assert_eq!(
+            store.settings().unwrap().extra[MCP_SERVERS_KEY].as_str(),
+            Some("{not json")
+        );
     }
 
     #[test]
