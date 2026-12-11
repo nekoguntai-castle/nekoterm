@@ -25,7 +25,7 @@ use nekoterm_core::ai::{
     AiConfig, AiError, AiKeySource, AiProvider, ChatMessage, SuggestedCommand,
     extract_suggested_commands, send_chat, validate_endpoint_url,
 };
-use nekoterm_core::mcp::{MCP_LIST_TOOLS_TIMEOUT, McpClient, McpServerConfig, McpToolInfo};
+use nekoterm_core::mcp::{MCP_INITIALIZE_TIMEOUT, McpClient, McpServerConfig, McpToolInfo};
 use nekoterm_store::Error as StoreError;
 use zeroize::Zeroizing;
 
@@ -750,7 +750,7 @@ impl AiPanel {
         bg(
             cx,
             move || -> Result<Vec<McpToolInfo>, String> {
-                let mut client = McpClient::connect_stdio(&cfg, MCP_LIST_TOOLS_TIMEOUT)
+                let mut client = McpClient::connect_stdio(&cfg, MCP_INITIALIZE_TIMEOUT)
                     .map_err(|e| e.to_string())?;
                 client.list_tools().map_err(|e| e.to_string())
             },
@@ -909,7 +909,7 @@ impl AiPanel {
         bg(
             cx,
             move || -> Result<nekoterm_core::mcp::McpToolResult, String> {
-                let mut client = McpClient::connect_stdio(&current, MCP_LIST_TOOLS_TIMEOUT)
+                let mut client = McpClient::connect_stdio(&current, MCP_INITIALIZE_TIMEOUT)
                     .map_err(|e| e.to_string())?;
                 client
                     .call_tool(&tool_name, args)
@@ -1028,15 +1028,22 @@ pub(crate) fn format_command_preview(cmd: &str) -> String {
     out
 }
 
+/// Marker put where the start of an over-long terminal context was cut off.
+const CONTEXT_CUT_MARKER: &str = "[earlier output omitted]\n";
+
+/// At most `max_bytes` of `s`, counting the marker. What matters in terminal output (the error, the
+/// prompt, the last lines) is at the end, so the END is kept and the start is cut, never in the
+/// middle of a character.
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
     }
-    let mut end = max_bytes;
-    while !s.is_char_boundary(end) {
-        end = end.saturating_sub(1);
+    let keep = max_bytes.saturating_sub(CONTEXT_CUT_MARKER.len());
+    let mut start = s.len() - keep;
+    while !s.is_char_boundary(start) {
+        start += 1;
     }
-    s[..end].to_string()
+    format!("{CONTEXT_CUT_MARKER}{}", &s[start..])
 }
 
 impl Render for AiPanel {
