@@ -2671,7 +2671,7 @@ mod tests {
         bad[l - 1] ^= 1;
         h.input(&mut r, &bad);
         // The NAK waits until the line has been quiet: the rest of a cut frame may still arrive.
-        assert_eq!(h.take_out(), []);
+        assert!(h.take_out().is_empty());
         h.now += BAD_FRAME_QUIET;
         h.tick(&mut r);
         assert_eq!(h.take_out(), [NAK]);
