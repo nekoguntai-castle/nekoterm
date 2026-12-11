@@ -1166,8 +1166,9 @@ mod tests {
             true
         });
         assert_eq!(
-            got, None,
-            "a folder that does not answer in time is not used"
+            got,
+            Some(dir.path().to_path_buf()),
+            "a folder that does not answer in time is kept, not dropped from the saved session"
         );
         assert!(
             t.elapsed() < std::time::Duration::from_secs(1),
