@@ -1790,6 +1790,29 @@ impl Render for LocalView {
 mod tests {
     use super::*;
 
+    /// One rule set for reserved device names: the table both the Files pane and the SFTP download
+    /// sanitiser must agree with (`nekoterm_core::ssh::sftp::path`).
+    #[test]
+    fn the_files_pane_reserves_the_same_windows_device_names_as_the_download_rules() {
+        for n in [
+            "CON", "con.txt", "PRN", "Aux", "NUL", "nul .txt", "CONIN$", "CONOUT$", "COM0", "COM1",
+            "com9.tar.gz", "LPT0", "lpt5", "LPT9.log", "COM\u{b9}", "COM\u{b2}.txt", "LPT\u{b3}",
+        ] {
+            assert!(
+                check_local_name_for(n, true).is_err(),
+                "{n:?} is reserved on Windows"
+            );
+        }
+        for n in [
+            "COM10", "COM", "COMX", "LPT", "CONSOLE", "xcon", "COM\u{b9}x", "COM1x", "a.com1", "NULL",
+        ] {
+            assert!(
+                check_local_name_for(n, true).is_ok(),
+                "{n:?} is a usable name"
+            );
+        }
+    }
+
     #[test]
     fn a_name_survives_the_trip_through_raw_bytes() {
         let dir = PathBuf::from("base");

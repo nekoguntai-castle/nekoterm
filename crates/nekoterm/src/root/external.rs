@@ -191,12 +191,21 @@ pub(crate) enum DirTarget {
 
 /// Re-check a `--dir` path from CLI or hand-over and verify it points to an existing directory.
 pub(crate) fn resolve_dir_target(raw: &str) -> DirTarget {
+    resolve_dir_target_with(raw, std::time::Duration::from_millis(400), |p| p.is_dir())
+}
+
+/// [`resolve_dir_target`] with the directory probe and the time it is given supplied.
+pub(crate) fn resolve_dir_target_with(
+    raw: &str,
+    _wait: std::time::Duration,
+    probe: impl FnOnce(std::path::PathBuf) -> bool + Send + 'static,
+) -> DirTarget {
     let dir = match deep_link::check_dir_path(raw) {
         Ok(d) => d,
         Err(e) => return DirTarget::Invalid(e),
     };
     let path = std::path::PathBuf::from(&dir);
-    if path.is_dir() {
+    if probe(path.clone()) {
         DirTarget::Open(path)
     } else {
         let shown = crate::ui::display::display_text(&dir, 200);
@@ -868,6 +877,19 @@ mod tests {
         assert_eq!(q.next(true), Some(Open::Dir("/tmp/a".into())));
         assert_eq!(q.next(true), Some(Open::Dir("/tmp/b".into())));
         assert_eq!(q.next(true), None);
+    }
+
+    #[test]
+    fn a_dir_request_on_a_dead_mount_does_not_freeze_the_caller() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let raw = tmp.path().to_string_lossy().to_string();
+        let t = std::time::Instant::now();
+        let got = resolve_dir_target_with(&raw, std::time::Duration::from_millis(100), |_| {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            true
+        });
+        assert!(matches!(got, DirTarget::NotFound(_)), "{got:?}");
+        assert!(t.elapsed() < std::time::Duration::from_secs(1), "{:?}", t.elapsed());
     }
 
     #[test]

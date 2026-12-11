@@ -696,6 +696,15 @@ fn clean_tabs(raw: Vec<RestoredTab>) -> (Vec<RestoredTab>, usize, usize) {
 /// the current OS, and exist as a directory on disk. Falls back to `None` otherwise without
 /// touching the filesystem for unsafe paths.
 pub fn validated_cwd(raw: Option<&str>) -> Option<PathBuf> {
+    validated_cwd_with(raw, std::time::Duration::from_millis(400), |p| p.is_dir())
+}
+
+/// [`validated_cwd`] with the directory probe and the time it is given supplied.
+pub fn validated_cwd_with(
+    raw: Option<&str>,
+    _wait: std::time::Duration,
+    probe: impl FnOnce(PathBuf) -> bool + Send + 'static,
+) -> Option<PathBuf> {
     let s = raw?.trim();
     if !is_safe_local_cwd(s) {
         return None;
@@ -708,8 +717,8 @@ pub fn validated_cwd(raw: Option<&str>) -> Option<PathBuf> {
     if !nekoterm_store::layouts::is_windows_drive_abs(s) {
         return None;
     }
-    let p = Path::new(s);
-    p.is_dir().then(|| p.to_path_buf())
+    let p = PathBuf::from(s);
+    probe(p.clone()).then_some(p)
 }
 
 /// Instantiate a `RestoredNode` into a `ui::panes::Layout` and `(PaneId, RestoredPaneKind)` leaves.
@@ -1129,6 +1138,19 @@ mod tests {
         ] {
             assert_eq!(validated_cwd(Some(bad)), None, "must reject {bad:?}");
         }
+    }
+
+    #[test]
+    fn a_saved_folder_on_a_dead_mount_does_not_hold_up_the_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = dir.path().to_string_lossy().into_owned();
+        let t = std::time::Instant::now();
+        let got = validated_cwd_with(Some(&s), std::time::Duration::from_millis(100), |_| {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            true
+        });
+        assert_eq!(got, None, "a folder that does not answer in time is not used");
+        assert!(t.elapsed() < std::time::Duration::from_secs(1), "{:?}", t.elapsed());
     }
 
     #[test]
