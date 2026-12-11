@@ -10,10 +10,12 @@
 //! `Msg::EditUploaded` arm, the conflict question, `set_link`, "Stop editing") and needs gpui, so
 //! `Sim` below repeats it field by field; a change there needs the same change here. Not covered:
 //! the upload itself (`upload_from_edit`, a stand-in server is used), gpui, timing, a cancelled
-//! task that outlives its session.
+//! task that outlives its session. What `Sim` copies from `mod.rs` instead of calling is listed in
+//! `specs/README.md`; the clean fix is to move that glue into plain `EditManager` functions that
+//! `mod.rs` and this test both call.
 //!
 //! Replay one sequence with `NEKOTERM_EDIT_MODEL_SEED=<sequence>`; change the number of sequences
-//! with `NEKOTERM_EDIT_MODEL_CASES=<n>` (default 20).
+//! with `NEKOTERM_EDIT_MODEL_CASES=<n>` (default 100).
 
 use super::*;
 use crate::files::Link;
@@ -61,6 +63,9 @@ enum Remote {
 enum Outcome {
     Ok,
     Fail,
+    /// An error after the write landed (the final lstat of `upload_from_edit`): the server has
+    /// our file, the session's baseline was not updated.
+    FailAfterWrite,
     Conflict,
     NotFile,
 }
@@ -100,6 +105,11 @@ struct File {
     /// What the server has of ours.
     server: Vec<u8>,
     remote_state: Remote,
+    /// The server has our own write that the session's baseline does not know (FailAfterWrite):
+    /// the next upload reports "changed on the server" (spec: `own`).
+    own: bool,
+    /// Reading the file fails for good (spec: `rbad`); only the ignored test sets it.
+    read_broken: bool,
     discarded: bool,
     task: Option<Task>,
     /// The conflict question is on screen.
@@ -169,6 +179,8 @@ impl Sim {
             latest: Vec::new(),
             server: Vec::new(),
             remote_state: Remote::Same,
+            own: false,
+            read_broken: false,
             discarded: false,
             task: None,
             dlg: false,
@@ -336,7 +348,11 @@ impl Sim {
             return;
         }
         let local = self.files[i].local.clone().expect("local");
-        let res = read_edit_snapshot(&local, stamp, &snap);
+        let res = if self.files[i].read_broken {
+            Err(EditReadError::Io("unreadable".into()))
+        } else {
+            read_edit_snapshot(&local, stamp, &snap)
+        };
         let s = self.mgr.find_by_id_mut(id).expect("session");
         match res {
             Err(EditReadError::TooLarge) => unreachable!("small files"),
@@ -382,17 +398,28 @@ impl Sim {
         };
         let fail = self.rng.below(6) == 0;
         let remote = self.files[i].remote_state;
+        let own = self.files[i].own;
+        // The write happens when the server copy matches the baseline (or the user chose to
+        // overwrite): `own` is a server copy that does not.
+        let can_write =
+            (remote == Remote::Same && (!own || force)) || (force && remote == Remote::Changed);
         let outcome = if fail {
-            Outcome::Fail
+            if can_write && self.rng.below(2) == 0 {
+                Outcome::FailAfterWrite
+            } else {
+                Outcome::Fail
+            }
         } else {
             match remote {
+                Remote::Same if own && !force => Outcome::Conflict,
                 Remote::Same => Outcome::Ok,
                 Remote::Changed if force => Outcome::Ok,
                 Remote::Changed => Outcome::Conflict,
                 Remote::NotFile => Outcome::NotFile,
             }
         };
-        if outcome == Outcome::Ok {
+        if matches!(outcome, Outcome::Ok | Outcome::FailAfterWrite) {
+            self.files[i].own = outcome == Outcome::FailAfterWrite;
             self.files[i].server = std::fs::read(&snap).expect("snapshot");
             self.files[i].remote_state = Remote::Same;
         }
@@ -464,7 +491,7 @@ impl Sim {
                 }
                 self.files[i].dlg = false;
             }
-            Outcome::Fail => {
+            Outcome::Fail | Outcome::FailAfterWrite => {
                 let _ = std::fs::remove_file(&snap);
                 if let Some(old) = s.conflict.take() {
                     let _ = std::fs::remove_file(&old.snapshot_path);
@@ -563,18 +590,38 @@ impl Sim {
 
     // ---- stopping ---------------------------------------------------------------------------
 
-    /// What a stop leaves with the files: the sessions are gone, a running upload may have landed.
-    fn sessions_ended(&mut self, discarded: &[String], landed: bool) {
+    /// A running upload task may have landed on the server before it is cancelled (spec: `Ended`
+    /// with `w`). Call it BEFORE the stop: the snapshot is read from the session folder, which the
+    /// cleanup removes.
+    fn land_running_uploads(&mut self, landed: bool) {
+        if !landed {
+            return;
+        }
+        let mut n = 0;
         for f in &mut self.files {
             if f.id.is_none() {
                 continue;
             }
             if let Some(Task::Up { snap, force, .. }) = &f.task
-                && landed
-                && (f.remote_state == Remote::Same || *force)
+                && (*force || (f.remote_state == Remote::Same && !f.own))
                 && let Ok(b) = std::fs::read(snap)
             {
                 f.server = b;
+                f.own = false;
+                n += 1;
+            }
+        }
+        if n > 0 {
+            self.trace
+                .push(format!("upload landed during the stop ({n})"));
+        }
+    }
+
+    /// What a stop leaves with the files: the sessions are gone.
+    fn sessions_ended(&mut self, discarded: &[String]) {
+        for f in &mut self.files {
+            if f.id.is_none() {
+                continue;
             }
             f.id = None;
             f.task = None;
@@ -595,12 +642,13 @@ impl Sim {
         }
         let landed = self.rng.below(2) == 0;
         self.trace.push("stop keeping unsent".into());
+        self.land_running_uploads(landed);
         if self.bug == Some(Bug::DownDeletes) {
             let stop = self.mgr.stop_all();
             if let Some(dir) = &stop.old_session_dir {
                 cleanup_session_dir(dir, &stop.edit_tmp_root);
             }
-            self.sessions_ended(&[], landed);
+            self.sessions_ended(&[]);
             return;
         }
         let (stop, report) = self.mgr.stop_all_keeping(SystemTime::now());
@@ -610,7 +658,7 @@ impl Sim {
         if block {
             let _ = std::fs::remove_file(self.kept_root());
         }
-        self.sessions_ended(&[], landed);
+        self.sessions_ended(&[]);
         let _ = report;
     }
 
@@ -618,11 +666,12 @@ impl Sim {
     fn stop_discarding(&mut self, discarded: Vec<String>) {
         let landed = self.rng.below(2) == 0;
         self.trace.push(format!("stop discarding {discarded:?}"));
+        self.land_running_uploads(landed);
         let stop = self.mgr.stop_all();
         if let Some(dir) = &stop.old_session_dir {
             cleanup_session_dir(dir, &stop.edit_tmp_root);
         }
-        self.sessions_ended(&discarded, landed);
+        self.sessions_ended(&discarded);
     }
 
     /// `stop_editing_clicked`.
@@ -686,9 +735,10 @@ impl Sim {
         self.crashes += 1;
         self.trace.push("crash + restart".into());
         let landed = self.rng.below(2) == 0;
+        self.land_running_uploads(landed);
         let fresh = EditManager::new(&self.data);
         drop(std::mem::replace(&mut self.mgr, fresh));
-        self.sessions_ended(&[], landed);
+        self.sessions_ended(&[]);
         self.ask = None;
         self.link = Link::Connecting;
     }
@@ -868,24 +918,32 @@ impl Sim {
         };
         if hit(40) {
             self.start_edit(i)
-        } else if hit(200) {
+        } else if hit(150) {
             self.save(i)
-        } else if hit(30) {
-            self.server_change(i)
-        } else if hit(580) {
-            self.advance(live_pick)
         } else if hit(60) {
-            self.answer(i)
-        } else if hit(8) {
+            self.server_change(i)
+        } else if hit(500) {
+            // The server is slow two times in three: an upload task stays in the Up stage long
+            // enough for a stop or a crash to meet it (the "landed" branch).
+            let slow = matches!(self.files[live_pick].task, Some(Task::Up { .. }))
+                && self.rng.below(3) != 0;
+            if !slow {
+                self.advance(live_pick)
+            }
+        } else if hit(120) {
+            // Answer a question that is on screen when there is one.
+            let asked = (0..self.files.len()).find(|&k| self.files[k].dlg);
+            self.answer(asked.unwrap_or(i))
+        } else if hit(12) {
             self.connecting()
-        } else if hit(6) {
+        } else if hit(10) {
             self.link_down()
         } else if hit(25) {
             let attach = self.rng.below(2) == 0;
             self.link_up(attach)
-        } else if hit(8) {
+        } else if hit(15) {
             self.stop_click()
-        } else if hit(20) {
+        } else if hit(25) {
             self.ask_answer()
         } else if hit(3) {
             self.close_view()
@@ -926,7 +984,11 @@ impl Sim {
             let state = s.state_at(stamp_of(&s.local_path));
             let shown = match state {
                 EditState::Synced | EditState::Conflict => true,
-                EditState::NotUploaded(r) => r != UnsentReason::Saved,
+                // A reason counts only when it is for the file as it is now: the code keeps
+                // unsent_reason when the file is saved again (the spec's whyc).
+                EditState::NotUploaded(r) => {
+                    r != UnsentReason::Saved && s.local_handled == stamp_of(&s.local_path)
+                }
                 EditState::Uploading => false,
             };
             if !shown {
@@ -986,27 +1048,62 @@ fn cases() -> std::ops::Range<u64> {
     let n: u64 = std::env::var("NEKOTERM_EDIT_MODEL_CASES")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(20);
+        .unwrap_or(100);
     0..n
 }
 
+/// A trace line without its numbers, for counting what the random sequences did.
+fn action_key(line: &str) -> String {
+    line.split_whitespace()
+        .map(|w| w.trim_end_matches(':'))
+        .filter(|w| {
+            !w.chars()
+                .all(|c| c.is_ascii_digit() || c == '(' || c == ')')
+        })
+        .take(3)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Actions the default run must reach, so a branch that cannot happen any more (the snapshot
+/// gone before a stop reads it, a question closed before it is answered) is noticed.
+const MUST_HAPPEN: &[&str] = &[
+    "ack Ok",
+    "ack Conflict",
+    "ack NotFile",
+    "ack Fail",
+    "upload_step FailAfterWrite (force",
+    "overwrite",
+    "overwrite not connected",
+    "decline",
+    "upload landed during",
+    "stop keeping unsent",
+    "stop discarding",
+    "crash + restart",
+    "sweep",
+    "link Down",
+];
+
 #[test]
 fn remote_edit_matches_the_spec_model_on_random_sequences() {
-    let started = std::time::Instant::now();
     let range = cases();
-    let n = range.end - range.start;
+    let all = std::env::var("NEKOTERM_EDIT_MODEL_SEED").is_err();
     let mut tally = std::collections::BTreeMap::<String, usize>::new();
     for seq in range {
         for line in run_sequence(seq, None, false) {
-            let key: Vec<&str> = line.split([' ', ':']).take(3).collect();
-            *tally.entry(key.join(" ")).or_default() += 1;
+            *tally.entry(action_key(&line)).or_default() += 1;
         }
     }
-    eprintln!(
-        "edit model: {n} sequences x {OPS_PER_SEQUENCE} steps in {:?}",
-        started.elapsed()
-    );
-    eprintln!("edit model: action counts {tally:?}");
+    if all {
+        let missing: Vec<&&str> = MUST_HAPPEN
+            .iter()
+            .filter(|k| !tally.keys().any(|t| t.starts_with(**k)))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "the random sequences never did {missing:?}; counts: {tally:?}"
+        );
+    }
 }
 
 /// The checks fire: a driver that deletes unsent files on Down, or whose sweep cannot tell an
@@ -1022,12 +1119,18 @@ fn the_model_checks_catch_deliberate_bugs() {
     }
 }
 
-/// RemoteEditConflict.cfg: a conflict question closed by a link change leaves the session in
-/// Conflict with nothing to answer (`set_link` closes the questions, keeps `session.conflict`;
-/// the poll and `rearm_unsent` skip a session with a conflict).
+/// A MODEL of the glue, not a test of the product: it drives `Sim::connecting()`, our copy of
+/// what `FilesView::set_link` does, and shows the spec's ConflictGetsAnswered failure
+/// (specs/RemoteEditConflict.cfg): a conflict question closed by a link change leaves the
+/// session in Conflict with nothing to answer (`set_link` closes the questions and keeps
+/// `session.conflict`; the poll and `rearm_unsent` skip a session with a conflict).
+///
+/// When the bug is fixed, the regression test belongs in `mod.rs` as a gpui test next to
+/// `edit_conflict_dialog_pauses_polling_and_rejects_stale_overwrite`, driving the real `set_link`.
+/// This one then only documents the fix in the model.
 #[test]
-#[ignore = "real bug: set_link(Connecting) closes the conflict question but keeps session.conflict, so the edit waits for an answer nobody can give (specs/RemoteEditConflict.cfg)"]
-fn conflict_question_closed_by_a_link_change_can_still_be_answered() {
+#[ignore = "models a real bug: set_link(Connecting) closes the conflict question but keeps session.conflict, so the edit waits for an answer nobody can give (specs/RemoteEditConflict.cfg)"]
+fn model_of_glue_conflict_question_closed_by_a_link_change() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut sim = Sim::new(0, dir.path());
     sim.start_edit(0);
@@ -1045,6 +1148,20 @@ fn conflict_question_closed_by_a_link_change_can_still_be_answered() {
     sim.connecting();
     sim.link_up(false);
     sim.check_conflicts_answerable();
+}
+
+/// specs/RemoteEditReadErr.cfg: a file that stays unreadable is never uploaded and no reason is
+/// shown (`on_edit_read`, Io: only `in_flight` and `local_seen` are reset). Uses the real
+/// pure parts; the glue is the copy in `Sim::read_done`.
+#[test]
+#[ignore = "real gap: a lasting read error leaves the edit unsent with no reason shown (specs/RemoteEditReadErr.cfg)"]
+fn model_of_glue_lasting_read_error_is_shown() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut sim = Sim::new(0, dir.path());
+    sim.start_edit(0);
+    sim.save(0);
+    sim.files[0].read_broken = true;
+    sim.settle();
 }
 
 impl Sim {

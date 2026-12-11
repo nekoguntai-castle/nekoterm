@@ -8,3 +8,6 @@ RemoteEdit.tla    RemoteEdit.cfg                 pass      pr
 RemoteEdit.tla    RemoteEditLive.cfg             pass      pr
 RemoteEdit.tla    RemoteEditConflict.cfg         fail:ConflictGetsAnswered  pr
 RemoteEdit.tla    RemoteEditBig.cfg              pass      nightly
+RemoteEdit.tla    RemoteEditOneFile.cfg          pass      pr
+RemoteEdit.tla    RemoteEditReadErr.cfg          fail:SavedEditSettles  pr
+RemoteEdit.tla    RemoteEditBaseline.cfg         fail:ConflictIsReal  pr
