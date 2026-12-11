@@ -365,7 +365,10 @@ impl From<StoreError> for OpError {
     }
 }
 
-const MAX_FILE: u64 = 256 * 1024 * 1024;
+/// A native export of thousands of bookmarks is a few MB; the file is held in memory several times
+/// (bytes, text, parsed document) while the store is locked for the apply, so the cap is far below
+/// the old 256 MiB.
+const MAX_FILE: u64 = 64 * 1024 * 1024;
 
 fn read_file_bytes(path: &Path) -> Result<Vec<u8>, OpError> {
     use std::io::Read;
@@ -382,7 +385,7 @@ fn read_file_bytes(path: &Path) -> Result<Vec<u8>, OpError> {
     }
     if md.len() > MAX_FILE {
         return Err(OpError::plain(
-            "That file is larger than 256 MB; it is not an export.",
+            "That file is larger than 64 MB; it is not an export.",
         ));
     }
     let ext = path
@@ -408,7 +411,7 @@ fn read_file_bytes(path: &Path) -> Result<Vec<u8>, OpError> {
         return Err(OpError::plain(if max_for_ext == MAX_COMPETITOR_FILE {
             "Third-party export files are limited to 16 MB."
         } else {
-            "That file is larger than 256 MB; it is not an export."
+            "That file is larger than 64 MB; it is not an export."
         }));
     }
     Ok(bytes)
