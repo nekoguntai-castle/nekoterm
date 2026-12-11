@@ -398,11 +398,24 @@ async fn run(s: Scenario) -> Result<String, String> {
     tokio::time::sleep(Duration::from_millis(100)).await;
     let line = b"\r\nuser@host:~$ echo done\r\ndone\r\n";
     // Sent from a task: the remote may still be flooding, and the channel only drains while we collect.
+    // The remote's machine can still be answering what it had already read (a slow run is stopped
+    // by the user, so its backlog of ACKs and prompts is late); the driver drops text held behind
+    // such protocol bytes, as designed. A real prompt is shown again, so the line is sent again
+    // until the remote has gone quiet.
     tokio::spawn(async move {
-        let _ = tx2.send(SessionEvent::Data(Bytes::from_static(line))).await;
+        for _ in 0..4 {
+            if tx2
+                .send(SessionEvent::Data(Bytes::from_static(line)))
+                .await
+                .is_err()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
     });
     let mut after = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + Duration::from_secs(9);
     while Instant::now() < deadline {
         let seen = collect(&mut ib, 1, |x| {
             x.text.windows(line.len()).any(|w| w == line)
