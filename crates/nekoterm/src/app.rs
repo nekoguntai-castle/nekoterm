@@ -697,6 +697,32 @@ mod tests {
         assert!(t.contains("cancelled"), "{t}");
     }
 
+    /// Settings > Security: Encrypted vault, then Saved passwords. The handle cached while the
+    /// keychain was in use must not make the window keep saying "system keychain".
+    #[test]
+    fn the_saved_passwords_window_follows_a_switch_from_keychain_to_vault() {
+        use nekoterm_store::secrets::BackendKind;
+        use nekoterm_store::settings::SecretBackendChoice;
+        let store = Store::open_in_memory().unwrap();
+        store
+            .update_settings(|s| s.secret_backend = SecretBackendChoice::Keychain)
+            .unwrap();
+        let svc = Services::new(store);
+        // Cache a keychain handle without touching the real keychain (no call reaches it).
+        let cached = svc.secret_store_with_probe(&|| Ok(())).unwrap();
+        assert_eq!(cached.kind(), BackendKind::Keychain);
+        svc.store()
+            .update_settings(|s| s.secret_backend = SecretBackendChoice::Vault)
+            .unwrap();
+        let info = crate::secrets_ui::probe_vault(&svc).unwrap();
+        assert_eq!(
+            info.backend,
+            BackendKind::Vault,
+            "still the cached keychain handle"
+        );
+        assert!(!info.initialised, "a new vault has no master password yet");
+    }
+
     #[test]
     fn services_new_keeps_a_backend_the_test_chose_and_defaults_the_rest_to_the_vault() {
         use nekoterm_store::settings::SecretBackendChoice;
