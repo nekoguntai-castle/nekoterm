@@ -153,7 +153,7 @@ struct Chan {
     applied: u32,
     held: Vec<(Vec<u8>, u8)>,
     /// A corruption turned a `C` prompt into a `G` (one bit apart).
-    c_to_g: bool,
+    c_to_g: u32,
     /// The bytes this direction delivered contained two 0x18 in a row (what a receiver reads as the
     /// sender's CAN CAN, whether it was data or damage).
     /// Test seam: XOR `mask` into the `nth` byte (counting from 0) equal to `byte`.
@@ -181,7 +181,7 @@ impl Chan {
             kinds: Vec::new(),
             applied: 0,
             held: Vec::new(),
-            c_to_g: false,
+            c_to_g: 0,
             xor_nth: None,
             drop_containing: None,
             skip_chunks: 0,
@@ -236,7 +236,7 @@ impl Chan {
                     self.name
                 ));
                 if mask == 0x04 && chunk[i] == 0x47 {
-                    self.c_to_g = true;
+                    self.c_to_g += 1;
                 }
             }
         }
@@ -317,7 +317,7 @@ impl Chan {
                     let before = chunk[at];
                     chunk[at] ^= 1 << bit;
                     if before == 0x43 && chunk[at] == 0x47 {
-                        self.c_to_g = true;
+                        self.c_to_g += 1;
                     }
                 }
                 Kind::Reorder => {
@@ -377,7 +377,7 @@ struct Run {
     steps: usize,
     a_applied: u32,
     b_applied: u32,
-    b_c_to_g: bool,
+    b_c_to_g: u32,
     a_log: Vec<u8>,
     b_log: Vec<u8>,
 }
@@ -1126,7 +1126,7 @@ fn check(spec: &Spec, run: &Run, site: &Site, applied: u32) {
         // file's prompt is no answer.
         Some("sender gave up repeating a lost EOT of an empty file")
     } else if ym
-        && run.b_applied >= 2
+        && run.b_c_to_g >= 2
         && matches!(
             (fa, fin_b),
             (
@@ -2059,7 +2059,7 @@ fn ymodem_sender_ignores_a_prompt_flipped_to_g() {
         Chan::clean("a->b"),
         cb,
     );
-    assert!(run.b_c_to_g, "the scripted flip did not happen");
+    assert!(run.b_c_to_g > 0, "the scripted flip did not happen");
     // Wanted: one flipped prompt costs a retry at most; the transfer still finishes.
     assert!(
         matches!(finals(&run.a_events)[0], TransferEvent::Finished { .. })
