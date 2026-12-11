@@ -65,3 +65,287 @@ rotated siblings, process A moves `x.log` aside, B creates `x.log`, and A's `cre
 fails, so A's log stops. Known and documented in `log/mod.rs`; its line in `models.txt` says
 `fail:RotationNeverStops` until a fix flips it to `pass`. Not modelled: a second process that
 appends to the planned name without `unique`.
+
+## RemoteEdit.tla: remote edit, upload on save
+
+Code: the pure parts of `crates/nekoterm/src/files/edit.rs` (`EditState`, `poll_step`, `link_step`,
+`stop_plan`, `rearm_unsent`, `end_upload`, `stop_all_keeping`, `keep_files`,
+`sweep_stale_sessions`) and their use in `crates/nekoterm/src/files/mod.rs` (`on_edit_polled`,
+`on_edit_read`, the `Msg::EditUploaded` arm, the conflict question, `set_link`, `attach`,
+"Stop editing", `shutdown` and `Drop`).
+
+One or two files under edit. The user saves them, a poll sees a save after two equal stamps, an
+upload reads a snapshot and copies it to the server, someone else may change the server file,
+the link goes Up, Connecting and Down, the user clicks "Stop editing" (keep, discard or cancel),
+the pane or window closes, the process crashes, and the next start sweeps the folders the crash
+left. A file's content is a version number. Each file is edited in one session (a second edit of
+the same file is a new session that behaves like the first). The upload task has three stages
+(reading the snapshot, running on the server, finished with its result not yet handled), so a
+stop or a crash can fall between the server writing the file and the app recording it.
+
+`RemoteEdit.cfg` (two files, one save each, one crash) and `RemoteEditOneFile.cfg` (one file, two
+saves, two crashes) run on pull requests, `RemoteEditLive.cfg` (one file, two saves, one crash)
+checks liveness, `RemoteEditBig.cfg` (two files, one save each, two crashes) nightly. The constants `LastingReadError` (a file that stays unreadable) and `FailAfterWrite` (an upload that errors after its write landed) switch those behaviours on; `FailAfterWrite` is off in the three liveness configs because it doubles their size (`RemoteEditLive.cfg` took 3 min 54 s with it, 39 s without) and changes nothing for them.
+`RemoteEditConflict.cfg`, `RemoteEditReadErr.cfg` and `RemoteEditBaseline.cfg` each check one
+property that is expected to fail (see below).
+
+Left out: the download and its cancel (`pending`); the content hash (a save that leaves the
+bytes equal to the server's, which the code treats as uploaded); a second server change while the
+conflict question is open; the 24-hour age rule and the `alive` heartbeat for a folder without a
+lock, and a second running process (a live folder is simply never swept); equal modified times on
+a file system with a coarse clock (the sweep compares the marker's modified time only, the live
+code the modified time and the length); a name clash inside `edit-kept`; a move into `edit-kept`
+that fails half way through a folder; toasts; and an upload task that outlives its session (the
+real stop waits for the cancelled tasks, but only up to `SHUTDOWN_BOUND`, `mod.rs:5038`; a task
+that ignores the cancel for longer is not modelled).
+
+Assumptions for the liveness checks: the app's own steps run (the poll, the snapshot read once it
+can succeed, the upload and its result, the sweep, the restart); a read that fails because the file
+changed, or by a passing I/O error, is retried and eventually succeeds (a read error that never
+goes away is the separate `RemoteEditReadErr.cfg` below); the user answers an open question; and the link does
+not stay in Connecting or flap into it for ever (from some point on it is Up or Down).
+
+Must never happen (safety). "Definitional" means the model's own actions make it true by
+construction and the check only keeps a later edit of the spec honest; "interaction" means it
+depends on the order and the combination of actions.
+
+| Name | In plain words | Kind |
+| --- | --- | --- |
+| `NoLostEdit` | A saved edit the server does not have is never removed, unless the user chose to discard it. A copy in `edit-kept`, and a file left in a folder nobody owns (the sweep recovers it), are not removed. Covers link Down, "Stop editing", close, a crash and the sweep, with a failed move into `edit-kept` and an upload that landed after the stop. | interaction |
+| `NoOverlappingUploads` | Two uploads of one file never run at once. | Plainly: this checks the spec's own bookkeeping, a `tasks` counter that only the spec's actions change. The real guard is `in_flight`, and the spec's poll step that checks `uph = "idle"` stands for it; the model-based test checks `in_flight` against the real task. Dropping that check from the poll makes the check fail (a mutant, run while writing the model). The same gate in `force_upload_edit` is not reachable in the model, because a conflict blocks the poll; it is defence in depth. |
+| `UploadedIsTruthful` | The "uploaded" stamp and the marker the sweep trusts are never ahead of the server: they are written after the server has the file, not at the start of the upload. | interaction |
+| `SessionMatchesFolder` | A session record exists exactly while the file is in the folder this process owns, and a finished session leaves no upload, conflict or question behind. | mostly definitional |
+| `QuestionHasConflict` | The conflict question is on screen only while the session has the conflict. | mostly definitional |
+| `TaskCountMatches`, `TypeOK` | Bookkeeping: the upload task count is what the stage says; values stay in their ranges. `TaskCountMatches` checks the spec's own `tasks` counter, not the code (the code has no counter; `in_flight` is the guard). | definitional |
+| `KeptIsNeverRemoved` | A file in `edit-kept` stays there. An action property, so it is checked with its own config (`PROPERTIES`). | holds by construction: no action of the spec removes a file from `edit-kept`, so TLC cannot find anything unless an action is added that does. It guards later edits of the spec. The model-based test checks the real folder the same way, which is the part that can fail. |
+
+The `cfl` (conflict) term of "unsent" never matters in the model: a session with a conflict
+always has a local version newer than the uploaded one. It is kept because the code has it.
+
+Must eventually happen (liveness, `RemoteEditLive.cfg`):
+
+| Name | In plain words |
+| --- | --- |
+| `SavedEditSettles` | Every saved edit ends uploaded, or shown on screen as failed, declined or conflicted *for this version of the file*, or its session ends (the file is kept, or a crash left it for the sweep). |
+
+"For this version" matters: the code does not clear `unsent_reason` when the file is saved again
+(`derive_edit_state`, `edit.rs:497-517`), so after a failed upload and a new save, the bar shows
+the old reason ("failed") for a few seconds until the next poll starts the upload. The spec keeps
+whether a reason is for the current version (`whyc`), so such a stale reason does not count as the answer to
+the new save. With that, the property still passes: the poll does run for a file that has a
+reason, and the new save is uploaded. A mutant that never polls a file that has a reason is now
+caught (it passed before, because the stale reason counted as shown). The stale reason itself is a
+small UX issue, listed as a follow-up: clear `unsent_reason` (or show "Saved, not uploaded yet")
+when the stamp is newer than the one the reason was set for.
+
+Known failures, each with a config of its own whose line in `models.txt` says
+`fail:<property>` until a fix flips it to `pass`.
+
+`RemoteEditConflict.cfg`, `fail:ConflictGetsAnswered`:
+
+| Name | In plain words |
+| --- | --- |
+| `ConflictGetsAnswered` | A conflict ("the server changed the file too, waiting for you") is answered, or its session ends. |
+
+TLC finds: save, the server file changes, the upload finds the conflict and the question opens,
+the link goes to Connecting (`set_link` closes the question, `close_all_edit_conflict_dialogs`,
+and leaves `session.conflict` set), the link comes back Up. The bar still says "waiting for you",
+the poll skips the session (a conflict is set) and `rearm_unsent` skips it, and nothing can open
+the question again, so only "Stop editing", a disconnect or a close ends it (no edit is lost: all
+of them keep the file). `SavedEditSettles` still holds because a session in Conflict counts as
+shown on screen. The model with the question's closing also dropping the conflict passes both
+this property and every safety check (checked while writing the model).
+
+`RemoteEditReadErr.cfg` (`LastingReadError = TRUE`), `fail:SavedEditSettles`: a file that
+becomes unreadable for good (permissions, a disk fault). `on_edit_read` treats an `Io` error like
+a file that changed during the read: it resets `in_flight` and `local_seen` only
+(`mod.rs:4643-4648`), nothing is handled and no reason is set. The poll reads again every two
+polls, for ever, and the edit stays unsent with nothing on screen but "not uploaded". The other
+liveness assumptions are unchanged; this config only drops the one that reads eventually succeed.
+Follow-up: after a few failed reads, set a reason ("could not read the file") and stop retrying.
+
+`RemoteEditBaseline.cfg`, `fail:ConflictIsReal` (an invariant, safety): `upload_from_edit` can
+return `Err` after the rename landed (the final `lstat`, `edit.rs:1653`). The server then has
+our file but the session's `remote_baseline` is the old one (it is only replaced on
+`Uploaded`). The next save compares the server copy with the old baseline and reports "changed
+on the server": a false conflict on our own write. The spec has the baseline as one flag (`own`)
+and shows it. Follow-up: on an error after a write, or before any retry, re-stat the server and
+accept a copy whose hash is the snapshot's. In the model-based test the stand-in server has the
+same flag, so those false conflicts appear in the random sequences too (they are harmless to every
+other check).
+
+Not modelled in any config: a server change that is also an own write on top of another change.
+
+The model-based test `crates/nekoterm/src/files/edit/tests/model.rs` is the link to the code. It
+drives the real `EditManager`, `EditSession`, `poll_step`, `link_step`, `stop_plan`,
+`stop_all_keeping` and `sweep_stale_sessions` on real files in a temporary folder through random
+sequences of the model's actions, with a stand-in server, and checks the safety invariants after
+every step and `SavedEditSettles` at the end of each sequence. It also counts what the sequences
+did and fails if a branch is never reached (for example an upload that landed during a stop).
+
+The glue in `mod.rs` needs gpui, so the test copies it, it does not call it. What the copy
+leaves out or does differently:
+
+- `read_done` has no conflict-or-question check and no sequence-number check (`on_edit_read`
+  ignores a result when the session has a conflict or an open question, or when the epoch moved).
+- "Overwrite" uses the session's conflict stamp. The real `force_upload_edit` uses the values the
+  dialog's closure captured, and reads the file again when the snapshot is gone.
+- `register_upload`, `finish_upload` as the real task bookkeeping, and `active_uploads` are not
+  exercised; `in_flight` is the only guard that is.
+- `connecting()`, `link_down()` and `link_up()` are the test's copies of `set_link`.
+
+So the ignored tests `model_of_glue_conflict_question_closed_by_a_link_change` and
+`model_of_glue_lasting_read_error_is_shown` are models of the glue: they show the spec's
+failures on the copy, and they would stay red or green regardless of the real `set_link` or
+`on_edit_read`. When the conflict bug is fixed, its regression test must be a gpui test in
+`mod.rs` next to `edit_conflict_dialog_pauses_polling_and_rejects_stale_overwrite`, driving the real
+`set_link`. The clean fix for all of the above is to move this glue into plain `EditManager`
+functions that `mod.rs` and the test both call; then the test runs the real code and a change
+cannot drift from the copy.
+
+Overwrite with the link not Up is reachable in the real code (the `Msg::EditUploaded` arm opens
+the question without looking at the link) and in the model (`OverwriteNoClient`), and the test
+reaches it (the "overwrite not connected" count is checked).
+
+## SecretsLease.tla: the lock generation and the leases on decrypted secrets
+
+Code: `crates/nekoterm-store/src/lease.rs` (`LockState`, `LockToken`, `Leased`, `LockWatch`,
+`Store::lease`, `Store::watch_lock`), the `with_conn` / `with_tx*` wrappers in `store.rs`, and
+`Vault::lock`, `unlock`, `clear_if` and `key_on` in `vault.rs`.
+
+Two tasks, one vault key, one connection mutex, and per task one lease cell and one lock watch.
+A task takes a token, decrypts (needs the key), leases the value (the cell is registered, then
+checked once more), reads a lease with `with` (any task may read any lease), releases it, registers
+a watch (register, then call it at once if the token is already stale) and drops it. A task runs
+`Vault::lock` (take the key, `generation.fetch_add`, `pending.store`, then `deliver`), or a
+connection call (`with_conn` and friends) in which it can notice that another handle re-keyed
+the vault (`clear_if`, then `bump_changed`: `fetch_add`, `changed_at.store`, `pending.store`) or
+unlock; when the connection is released the task calls `deliver` (`pending.swap`, then the
+snapshot of the observers, then each observer, one step each). Each critical section under a
+mutex is one step; each separate atomic operation is a step of its own. The environment re-keys the
+vault from another handle. `SecretsLease.cfg` (one lock, two tasks) runs on pull requests,
+`SecretsLeaseBig.cfg` (two locks, so a lock, an unlock and a second lock) nightly.
+
+Must never happen (invariants):
+
+| Name | In plain words |
+| --- | --- |
+| `WithNeverStale` | `Leased::with` never gives back a value once the generation has moved past the lease's token. |
+| `NoObserverWhileConnHeld` | A thread never calls a lock observer (a lease wipe or a watch callback) while it holds the connection mutex, so a watch may use the store. |
+| `UnlockNeverRevives` | A lease that answered "no value" never answers with a value later, whatever unlocks happen. |
+| `GenerationOnlyGrows` | The generation never goes down (an unlock never gives an old generation back). |
+| `WatchFiresAtMostOnce` | A watch callback runs at most once. |
+| `ChangedAtNeverAhead` | `changed_at` is never ahead of the generation, so `lost_to_another_handle` is never true of a current token. |
+| `NoLostDelivery` | When no task is in the middle of anything, no registered lease still holds a value of an old generation and no registered watch is still armed on an old generation: every lock reached every observer. |
+| `ConnIsExclusive` | Model sanity: one task at a time holds the connection mutex. |
+
+What these checks can and cannot catch. Five invariants are definitional: they cannot fail unless
+the definition of an action changes (`GenerationOnlyGrows`, `ChangedAtNeverAhead`,
+`WatchFiresAtMostOnce`, `NoObserverWhileConnHeld`, `ConnIsExclusive`; each is true because the
+action that writes the variable is written that way). `WithNeverStale` and `UnlockNeverRevives`
+restate what `CellWith` and `Mk` do, so they hold by construction of those two actions. They
+guard the spec against a later edit and tie the model to the Rust test, nothing more. The checks
+that test interactions between threads are `NoLostDelivery` and the two liveness properties
+(`LockWipesLeases`, `WatchesFire`): they depend on the order of `pending`, the snapshot, the
+final check after registering and the delivery steps.
+
+To show that each property can fail, the spec was mutated by hand (the mutants are in the
+author's scratch folder, not in the repository) and TLC run on each:
+
+| Mutant (one change to the spec) | TLC reports |
+| --- | --- |
+| `with` does not compare the token with the generation | `WithNeverStale` |
+| `deliver` runs observers inside the connection mutex | `NoObserverWhileConnHeld` |
+| unlock gives the old generation back | `GenerationOnlyGrows` (and `WithNeverStale` when only the lease is stale) |
+| a "no value" cell answers with a value again | `UnlockNeverRevives` |
+| a watch callback runs twice | `WatchFiresAtMostOnce` |
+| `changed_at` stored before the `fetch_add` | `ChangedAtNeverAhead` |
+| `pending` cleared after the snapshot | `NoLostDelivery` |
+| lease or watch without the final check after registering | `NoLostDelivery`; `LockWipesLeases` / `WatchesFire` in the liveness configs |
+| `Vault::lock` does not call `deliver` | `NoLostDelivery` |
+| `deliver` never runs the observers | `LockWipesLeases` (liveness config) |
+
+Must eventually happen (liveness; `SecretsLeaseLive.cfg` checks the first, `SecretsLeaseLiveWatches.cfg` the second, each with one lock, tasks that only lease or only watch, no release or drop and no symmetry, because TLC needs over twelve minutes for the temporal check of the whole model):
+
+| Name | In plain words |
+| --- | --- |
+| `LockWipesLeases` | After a lock, a registered lease that still holds a value of an old generation is wiped. |
+| `WatchesFire` | After a lock, a registered watch armed on an old generation fires. |
+
+Known and harmless, expected to fail in `SecretsLeaseSpurious.cfg` (its line in `models.txt` says
+`fail:WatchFiresOnlyAfterItsLock`): `WatchFiresOnlyAfterItsLock` says that a watch fires only for a
+lock after its token was taken. It does not hold: `bump` sets `pending` before `deliver` takes its
+snapshot, so a watch registered in between (on an already locked vault, with the new generation as
+its token) is told about the lock that came before it. The same holds for a lease, which is then
+wiped although its token is current (`Leased::locked` ignores the token, like `LockWatch::locked`),
+pinned by `SecretsLeaseSpuriousCell.cfg` (`fail:CellWipedOnlyAfterItsLock`). Both errors are on the safe side (a spurious cancel or wipe,
+never a missed one).
+
+Assumptions and what is left out: a thread in the middle of an operation finishes it (fairness);
+starting an operation, re-keying and dropping a watch or lease are free choices; the value in a
+lease is only "there or not" (no `Drop` order, no zeroising); one lease and one watch per task, so
+the registered set is at most four; `Vault::reset` and `change_master_password` call `bump` inside
+a transaction like the notice path does (without `changed_at`) and are not modelled
+separately; the idle lock calls `Vault::lock`; a lease or watch dropped after `deliver` took its
+snapshot is not modelled (the snapshot keeps it alive, so in the code its callback still runs
+once); `with` is one step (the check and the read happen under the cell's mutex; the generation
+may move while the caller's closure runs, which is outside the guarantee). `Vault::lock` takes no
+connection mutex, so it can run observers while another thread holds the connection: the
+invariant is per thread, which is what matters (the observer's own store call would deadlock
+only on its own thread's guard). Between `Vault::lock` taking the key and its `fetch_add`, a
+`with` on a lease of the old generation still answers (the key is already gone, the generation has
+not moved yet): the guarantee is about the generation, not the key.
+
+Not modelled / known gaps:
+
+* A single `pending` flag. If another thread's `deliver` already swapped it to false, a
+  `Vault::lock` (vault.rs:317-322) can return before any observer ran: the other thread is still
+  between its swap and its snapshot. Safety still holds, because `Leased::with` compares the token
+  with the generation itself, but the module doc's "the lock itself calls the observers" is not
+  strictly true. The spec has the same flag, so it shows this behaviour (a lease stays held for a
+  while after a lock) but does not call it out.
+* A `Vault::lock` that lands while `unlock` derives its key (vault.rs:292-313) does nothing: no key
+  is held yet, so `had` is false and the generation does not move. Then `unlock` caches the key and
+  the vault is unlocked, so the lock is lost. The model cannot express it: `VLock` needs a held key
+  and `ConnUnlock` is one atomic step (the derivation is not a step). The test
+  `a_lock_during_unlock_is_not_lost` in `lease/tests/model.rs` fails against the real code (a costly KDF stored in the vault row makes the derivation long, and the lock lands in its middle); it is
+  `#[ignore]`d until a follow-up decides what the behaviour should be.
+
+The model-based test `crates/nekoterm-store/src/lease/tests/model.rs` is the link to the code. It
+drives the real store (two handles on one database file, the weak key-derivation settings, no
+keychain) with three threads that run random actions in rounds (lease, use, release, watch,
+drop a watch, store calls, lock, unlock, re-key from the other handle), checks the first six
+invariants as they happen, and `NoLostDelivery` and the watch half of the liveness properties when
+the threads of a round have all stopped. The random choices of each thread follow the sequence
+number; the thread schedule does not. `NEKOTERM_LEASE_MODEL_SEED=<n>` replays one sequence,
+`NEKOTERM_LEASE_MODEL_CASES=<n>` sets how many (default 40).
+
+### Loom: the same properties on the code, every interleaving
+
+`crates/nekoterm-store/src/lease_loom_tests.rs` runs the real `LockState`, `Leased` and `LockWatch`
+code under [loom](https://github.com/tokio-rs/loom) (0.7, a test-only dependency built only with
+`--cfg nekoterm_loom`). A small shim at the top of `lease.rs` swaps `std`'s atomics and `Mutex` for loom's
+under `cfg(nekoterm_loom)`; the normal build is unchanged. Loom runs each test body under every thread
+interleaving (up to a preemption bound), so unlike the randomized test it cannot miss a schedule
+within the bound. No `Store` is involved (SQLite cannot run under loom): the tests call `bump`,
+`bump_changed`, `deliver` and the `lease` / `watch_lock` bodies directly.
+
+Checked: `Leased::with` answers `None` when it begins after a lock returned, and a lease stays dead
+(no revival); a lease taken during a lock is wiped by the observer call itself, not only at the next
+use; a stale lease is wiped and a stale watch fires exactly once after `bump` + `deliver`, including a
+watch registered while the lock lands; with two threads locking at once, every observer registered
+before has run once both returned (the guaranteed part of `NoLostDelivery`); a watch never fires
+twice (two `deliver`s and the immediate fire of `watch_lock` race for it); `lost_to_another_handle`
+is never true of a current token. Known gap (a) is the `#[ignore]`d test
+`lease_loom_lock_returns_only_after_the_observers_ran`: `--ignored` shows loom finding the
+interleaving where `lock` returns before any observer ran.
+
+Run (own target directory recommended):
+
+```
+RUSTFLAGS="--cfg nekoterm_loom" cargo test -p nekoterm-store --lib --release lease_loom -- --nocapture
+```
+
+The preemption bound is 6 (`LOOM_MAX_PREEMPTIONS` overrides it); the six tests explore 26 to 2,994
+interleavings each and finish in about a second after the build. Only `--lib` works under `--cfg nekoterm_loom` (the cfg is `nekoterm_loom`, not `loom`, so other crates that react to `cfg(loom)` build normally; loom is a dev-dependency, so the plain library build and `--all-targets` do not compile with the flag). CI runs them in the `loom` job of
+`.forgejo/workflows/formal.yml`.

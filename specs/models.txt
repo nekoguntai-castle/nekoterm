@@ -4,3 +4,16 @@ SshPool.tla       SshPoolLive.cfg                pass      pr
 SshPool.tla       SshPoolBig.cfg                 pass      nightly
 LogRotation.tla   LogRotationOneProcess.cfg      pass      pr
 LogRotation.tla   LogRotationTwoProcesses.cfg    fail:RotationNeverStops  pr
+RemoteEdit.tla    RemoteEdit.cfg                 pass      pr
+RemoteEdit.tla    RemoteEditLive.cfg             pass      pr
+RemoteEdit.tla    RemoteEditConflict.cfg         fail:ConflictGetsAnswered  pr
+RemoteEdit.tla    RemoteEditBig.cfg              pass      nightly
+RemoteEdit.tla    RemoteEditOneFile.cfg          pass      pr
+RemoteEdit.tla    RemoteEditReadErr.cfg          fail:SavedEditSettles  pr
+RemoteEdit.tla    RemoteEditBaseline.cfg         fail:ConflictIsReal  pr
+SecretsLease.tla  SecretsLease.cfg               pass      pr
+SecretsLease.tla  SecretsLeaseLive.cfg           pass      pr
+SecretsLease.tla  SecretsLeaseLiveWatches.cfg    pass      pr
+SecretsLease.tla  SecretsLeaseSpurious.cfg       fail:WatchFiresOnlyAfterItsLock  pr
+SecretsLease.tla  SecretsLeaseSpuriousCell.cfg   fail:CellWipedOnlyAfterItsLock  pr
+SecretsLease.tla  SecretsLeaseBig.cfg            pass      nightly
