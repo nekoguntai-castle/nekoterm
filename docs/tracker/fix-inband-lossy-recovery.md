@@ -51,8 +51,8 @@ Rare edge cases looked at in a later pass (tests that failed before are named in
 rest stays as a known limit, with the cost of each option):
 
 - XMODEM/YMODEM receiver: two or more CAN that are the first bytes after our prompt, ACK or NAK
-  are no longer a cancel at once. They are one when text follows (`CAN_TEXT` = 8 bytes of text,
-  line ends, backspace, escape or bell), or the line is quiet for 250 ms; five or more followed by
+  are no longer a cancel at once. They are one when text follows (`CAN_TEXT` = 8 bytes that are not NUL, SOH, STX or EOT; bytes
+  from 0x80 up only while they form valid UTF-8, so localized messages cancel and binary does not), or the line is quiet for 250 ms; five or more followed by
   a backspace still cancel at once. A byte that is not text right after the run (frame data that
   lost its SOH, block numbers and first bytes and starts 0x18 0x18) means data. Cost: a cancel by
   a sender that sends only two to four CAN and then goes quiet ends 250 ms later than before.
@@ -69,8 +69,11 @@ rest stays as a known limit, with the cost of each option):
   header it used to end the batch as confirmed before the receiver had seen it (3 faults).
 - YMODEM sender: a NAK after the EOT (the receiver is there) starts the cap of two silent EOT
   repeats over, so EOTs lost three times in a row no longer end a file with data while the
-  receiver keeps NAKing. Two NAKs in separate reads after an ACK that we took for the EOT's (a
-  stale ACK) send the EOT again.
+  receiver keeps NAKing. Only a NAK within one retry time of our write counts, and the EOTs of one
+  file are capped in all at `max_retries` (line noise that looks like a NAK on a serial console
+  with no receiver cannot draw Ctrl-D into the shell without end). Two NAKs in separate reads
+  within two retry times after an ACK that we took for the EOT's (a stale ACK) send the EOT again,
+  once per file.
 
 Known limits of the sender's guard against shell text:
 
@@ -79,8 +82,8 @@ Known limits of the sender's guard against shell text:
   limit).
 - A `C` held for that quiet time is dropped when an ACK or NAK arrives first (the ACK or NAK is
   handled instead).
-- The receiver cannot tell data that starts with 0x18 0x18 followed by eight text-like bytes right
-  after our prompt (a frame that lost its SOH, block numbers and first bytes) from a cancel.
+- The receiver cannot tell data that starts with 0x18 0x18 followed by eight bytes that are neither
+  NUL, SOH, STX nor EOT, and valid UTF-8 where 0x80 or above, right after our prompt (a frame that lost its SOH, block numbers and first bytes) from a cancel.
 
 ## Follow-ups
 
@@ -96,8 +99,7 @@ it shows the trace. 600 cases: 2 excused; 3000 cases: 5.
   out. Cost of closing it: a shell logged out when a receiver has left; cost of leaving it: a
   transfer of an empty file fails after three lost EOTs in a row (the receiver is told, nothing is
   corrupted).
-- Two of the receiver's first prompts corrupted to `G` (cases 414, 1591; needs two faults on the
-  way back): the first prompt decides streaming, so the sender streams to a receiver that ACKs
+- Two of the receiver's first prompts corrupted to `G` (cases 414, 1591; the model counts the `C` to `G` flips and needs two): the first prompt decides streaming, so the sender streams to a receiver that ACKs
   each block and either aborts on its NAK or ends with the receiver reporting a short file, or
   both stall. A sender that switched to ACK mode on ACKs for data blocks could recover; it would
   have to know which of the streamed blocks the receiver took, which needs numbers on the ACKs

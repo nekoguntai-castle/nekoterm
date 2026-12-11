@@ -89,9 +89,11 @@ const EOT_CLOSED_MIN: Duration = Duration::from_secs(30);
 /// The receiver purges a noisy line for at most this long after a damaged frame, then NAKs anyway.
 const PURGE_CAP: Duration = Duration::from_secs(3);
 
-/// A byte a shell or bootloader prints after a cancel (text, line ends, backspace, escape, bell).
+/// A byte a shell or bootloader prints after a cancel: everything but what starts or ends a frame
+/// (SOH, STX, EOT) and NUL. Bytes from 0x80 up are text only while the text so far is valid UTF-8
+/// (see `track_can`): binary data is not, and localized messages are.
 fn can_text(b: u8) -> bool {
-    matches!(b, 0x20..=0x7e | b'\r' | b'\n' | b'\t' | 0x08 | 0x07 | 0x1b)
+    !matches!(b, 0x00 | SOH | STX | EOT)
 }
 
 fn checksum(data: &[u8]) -> u8 {
@@ -549,7 +551,15 @@ impl Receiver {
             return;
         }
         if let Some(h) = self.can_hold.as_mut() {
-            if can_text(b) {
+            let utf8_ok = b < 0x80 || {
+                let mut t = h.clone();
+                t.push(b);
+                match std::str::from_utf8(&t) {
+                    Ok(_) => true,
+                    Err(e) => e.error_len().is_none(),
+                }
+            };
+            if can_text(b) && utf8_ok {
                 h.push(b);
                 if h.len() >= CAN_TEXT {
                     self.abort(io, FailReason::RemoteCancelled(String::new()), false);
@@ -1240,6 +1250,14 @@ pub struct Sender {
     /// last one came: the receiver did not take the EOT whose ACK we saw (that ACK was a stale one).
     late_naks: u32,
     late_nak_at: Option<Instant>,
+    /// When the receiver last ACKed an EOT, and whether that ACK was already doubted once (the EOT
+    /// is sent again at most once for it).
+    eot_acked_at: Option<Instant>,
+    late_resent: bool,
+    /// When we last wrote an EOT or frame (a NAK counts as an answer only soon after), and how many
+    /// EOTs went out for this file in all: line noise that looks like a NAK cannot draw them forever.
+    last_write: Option<Instant>,
+    eot_total: u32,
     /// A `C` or `G` that ended a read while the closing header is unanswered: a request to send it
     /// again, unless text follows (the `C` of a shell prompt such as `C:\>`) before the quiet time ends.
     final_prompt: Option<(u8, Instant)>,
@@ -1290,6 +1308,10 @@ impl Sender {
             wrote_read: 0,
             late_naks: 0,
             late_nak_at: None,
+            eot_acked_at: None,
+            late_resent: false,
+            last_write: None,
+            eot_total: 0,
             final_prompt: None,
             retries: 0,
             cans: 0,
@@ -1427,6 +1449,10 @@ impl Sender {
     }
 
     fn arm(&mut self, io: &Io) {
+        self.last_write = Some(io.now);
+        if self.state == SState::EotSent {
+            self.eot_total = self.eot_total.saturating_add(1);
+        }
         self.resend_at = Some(io.now + self.limits.retry_timeout);
     }
 
@@ -1475,6 +1501,8 @@ impl Sender {
         io.out.extend_from_slice(&self.last);
         self.wrote_read = self.read_no;
         self.late_naks = 0;
+        self.late_resent = false;
+        self.eot_total = 0;
         self.blk = 1;
         self.eot_naks = 0;
         self.last_eot_nak = None;
@@ -1586,6 +1614,7 @@ impl Sender {
     /// The receiver acknowledged the EOT: the file is stored.
     fn eot_acked(&mut self, io: &mut Io) {
         self.late_naks = 0;
+        self.eot_acked_at = Some(io.now);
         self.late_nak_at = None;
         self.wd.touch(io.now);
         self.retries = 0;
@@ -1681,9 +1710,18 @@ impl Sender {
                 self.last_eot_nak = Some(io.now);
                 self.nak_read = self.read_no;
                 self.eot_naks += 1;
-                // Only a live receiver sends a NAK: the repeats that follow are answers, not blind retries
-                // into a shell, so the cap on silent repeats starts over.
-                self.retries = 0;
+                // A NAK soon after our write is (most likely) from a live receiver: the repeats that follow
+                // are answers, not blind retries into a shell, so the cap on silent repeats starts over.
+                // Line noise can look like a NAK, so the EOTs for one file are capped in all.
+                if self.eot_total > self.limits.max_retries {
+                    self.abort(io, FailReason::TooManyErrors, true);
+                    return;
+                }
+                if self.last_write.is_some_and(|t| {
+                    io.now.saturating_duration_since(t) <= self.limits.retry_timeout
+                }) {
+                    self.retries = 0;
+                }
 
                 if self.eot_naks > 1 {
                     self.resend(io);
@@ -1718,6 +1756,12 @@ impl Sender {
                 // The receiver prompts for a header with `C`. A NAK, again and again, is its answer to
                 // the first EOT: the ACK we took for the EOT was a stale one. Send the EOT again (the
                 // receiver answers one it already took with ACK and the prompt).
+                let in_window = self.eot_acked_at.is_some_and(|t| {
+                    io.now.saturating_duration_since(t) <= self.limits.retry_timeout * 2
+                });
+                if !in_window || self.late_resent {
+                    return;
+                }
                 let fresh = self
                     .late_nak_at
                     .is_none_or(|t| io.now.saturating_duration_since(t) >= NAK_DUP);
@@ -1729,6 +1773,7 @@ impl Sender {
                 if self.late_naks >= 2 {
                     self.late_naks = 0;
                     self.retries = 0;
+                    self.late_resent = true;
                     self.eot_naks = 0;
                     self.last_eot_nak = None;
                     self.send_eot(io);
@@ -3610,6 +3655,76 @@ mod tests {
             assert_eq!(h.take_out(), [EOT], "NAK {i}");
             assert_eq!(s.phase(), Phase::Running);
         }
+    }
+
+    #[test]
+    fn a_cancel_followed_by_utf8_text_is_a_cancel() {
+        let (mut r, _s, mut h) = rx(Protocol::Xmodem(XmodemKind::Crc), Limits::default());
+        h.pump(&mut r);
+        h.take_out();
+        let mut v = vec![CAN, CAN];
+        v.extend_from_slice("Übertragung abgebrochen ✓\r\n> ".as_bytes());
+        h.input(&mut r, &v);
+        assert_eq!(r.phase(), Phase::Aborted);
+        assert_eq!(r.take_rest(), "Übertragung abgebrochen ✓\r\n> ".as_bytes());
+    }
+
+    #[test]
+    fn line_noise_that_looks_like_a_nak_cannot_draw_eots_forever() {
+        // A serial console with no receiver behind it, and noise bytes 0x15: each one is no answer
+        // to anything. The EOTs for the file are capped in all.
+        let (mut s, mut h) = ymodem_sender(vec![MemSource::file("a", vec![1; 10])]);
+        h.pump(&mut s);
+        h.input(&mut s, &[ACK]);
+        h.pump(&mut s);
+        h.take_out();
+        let mut eots = 0;
+        for _ in 0..200 {
+            h.now += Duration::from_millis(100);
+            h.input(&mut s, &[NAK]);
+            eots += h.take_out().iter().filter(|&&b| b == EOT).count();
+            if s.phase() != Phase::Running {
+                break;
+            }
+        }
+        assert_eq!(s.phase(), Phase::Aborted);
+        assert!(eots <= 12, "{eots} EOTs");
+    }
+
+    #[test]
+    fn a_stale_ack_naks_count_only_soon_and_resend_once() {
+        let limits = Limits::default();
+        let mk = || {
+            let (mut s, mut h) = ymodem_sender(vec![MemSource::file("a", vec![1; 10])]);
+            h.pump(&mut s);
+            h.input(&mut s, &[ACK]);
+            h.pump(&mut s);
+            h.take_out();
+            h.input(&mut s, &[ACK]);
+            assert_eq!(s.state, SState::AwaitNextHeader);
+            (s, h)
+        };
+        // NAKs long after the ACK are not about it.
+        let (mut s, mut h) = mk();
+        h.now += limits.retry_timeout * 3;
+        h.input(&mut s, &[NAK]);
+        h.now += limits.retry_timeout;
+        h.input(&mut s, &[NAK]);
+        assert!(h.take_out().is_empty());
+        assert_eq!(s.state, SState::AwaitNextHeader);
+        // Once only: after the resent EOT is ACKed again, more NAKs do not send it a second time.
+        let (mut s, mut h) = mk();
+        h.input(&mut s, &[NAK]);
+        h.now += Duration::from_secs(1);
+        h.input(&mut s, &[NAK]);
+        assert_eq!(h.take_out(), [EOT]);
+        h.input(&mut s, &[ACK]);
+        assert_eq!(s.state, SState::AwaitNextHeader);
+        for _ in 0..4 {
+            h.now += Duration::from_secs(1);
+            h.input(&mut s, &[NAK]);
+        }
+        assert!(h.take_out().is_empty());
     }
 
     #[test]
