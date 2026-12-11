@@ -52,6 +52,9 @@ mnt=""
 new_app=""
 old_app=""
 moved_old=0
+# Set once the old process is gone: from then on a failed update starts the old app again.
+app_gone=0
+relaunched=0
 cleanup() {
   if [ "$moved_old" -eq 1 ] && [ ! -e "$app" ] && [ -e "$old_app" ]; then
     mv "$old_app" "$app" || true
@@ -62,6 +65,11 @@ cleanup() {
   fi
   if [ -n "$new_app" ]; then
     rm -rf "$new_app" >/dev/null 2>&1 || true
+  fi
+  if [ "$app_gone" -eq 1 ] && [ "$relaunched" -eq 0 ] && [ -e "$app" ]; then
+    echo "update failed; starting the old version again"
+    relaunched=1
+    open -n "$app" || true
   fi
 }
 trap cleanup EXIT HUP INT TERM
@@ -75,6 +83,7 @@ while kill -0 "$pid" 2>/dev/null; do
   i=$((i + 1))
   sleep 0.5
 done
+app_gone=1
 
 mnt=$(mktemp -d "${TMPDIR:-/tmp}/nekoterm-upd.XXXXXX") || exit 1
 chmod 700 "$mnt"
@@ -126,6 +135,7 @@ rmdir "$mnt" >/dev/null 2>&1 || true
 mnt=""
 rm -f "$dmg" || true
 echo "relaunching $app"
+relaunched=1
 open -n "$app"
 "#;
 
@@ -172,6 +182,9 @@ old_licenses="${install_dir}/.licenses.old.${pid}"
 new_licenses="${staged}/licenses"
 
 need_rollback=0
+# Set once the old process is gone: from then on a failed update starts the old version again.
+app_gone=0
+relaunched=0
 
 rollback() {
   echo "update failed; rolling back"
@@ -199,6 +212,11 @@ cleanup() {
   if [ "$need_rollback" -eq 1 ]; then
     rollback
   fi
+  if [ "$app_gone" -eq 1 ] && [ "$relaunched" -eq 0 ] && [ -x "$cur_bin" ]; then
+    echo "update failed; starting the old version again"
+    relaunched=1
+    nohup "$cur_bin" </dev/null >/dev/null 2>&1 &
+  fi
   rm -rf "$staged" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT HUP INT TERM
@@ -212,6 +230,7 @@ while kill -0 "$pid" 2>/dev/null; do
   i=$((i + 1))
   sleep 0.5
 done
+app_gone=1
 
 if [ ! -f "$new_bin" ] || [ ! -f "$new_manifest" ]; then
   echo "staged update is incomplete"
@@ -259,6 +278,7 @@ rm -rf "$staged" || true
 rm -f "$tarball" || true
 
 echo "relaunching $cur_bin"
+relaunched=1
 nohup "$cur_bin" </dev/null >/dev/null 2>&1 &
 "#;
 
@@ -1677,13 +1697,19 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert!(marker.exists(), "the old version was not started again");
-        assert_eq!(std::fs::read(install.join("install-manifest.txt")).unwrap(), b"old");
+        assert_eq!(
+            std::fs::read(install.join("install-manifest.txt")).unwrap(),
+            b"old"
+        );
     }
 
     /// E-2: the macOS script starts the old app again when it fails after the app has exited.
     #[test]
     fn macos_script_relaunches_the_old_app_after_a_failed_update() {
         let cleanup = STATIC_MACOS_SCRIPT.split("trap cleanup").next().unwrap();
-        assert!(cleanup.contains("open -n \"$app\""), "no relaunch in cleanup");
+        assert!(
+            cleanup.contains("open -n \"$app\""),
+            "no relaunch in cleanup"
+        );
     }
 }
