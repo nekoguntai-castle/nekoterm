@@ -62,16 +62,17 @@ fn is_ours(dir: &Path) -> bool {
 
 /// Give a directory the protected DACL (current user, SYSTEM, Administrators; full control,
 /// inheritable so files created inside carry it), but only when it is empty or already NekoTerm's
-/// (see `is_ours`); any other directory is left alone. Errors are ignored, as on Unix.
-pub(crate) fn restrict_dir(path: &Path) {
+/// (see `is_ours`); any other directory is left alone and counts as done.
+pub(crate) fn try_restrict_dir(path: &Path) -> std::io::Result<()> {
     if is_ours(path) {
-        let _ = acl::apply(path, true);
+        acl::apply(path, true)
+    } else {
+        Ok(())
     }
 }
-/// Give a file the protected DACL. Errors are ignored, as on Unix; a volume without ACL support
-/// is accepted as is.
-pub(crate) fn restrict_file(path: &Path) {
-    let _ = acl::apply(path, false);
+/// Give a file the protected DACL; a volume without ACL support is accepted as is.
+pub(crate) fn try_restrict_file(path: &Path) -> std::io::Result<()> {
+    acl::apply(path, false)
 }
 /// The protected DACL for secret files: three allow ACEs with full control (the user of the
 /// process token, SYSTEM, BUILTIN\Administrators; what the user profile carries and what

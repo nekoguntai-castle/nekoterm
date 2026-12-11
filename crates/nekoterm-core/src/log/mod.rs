@@ -747,12 +747,35 @@ fn rotated_siblings_exist(path: &Path) -> bool {
     })
 }
 
+/// Protect a log file for its owner only (the per-OS seam `platform::restrict_file`; a no-op on
+/// Unix, where the mode does the job). A file made just now must be protected, or opening fails.
+/// A file that was already there may belong to a shared folder where we can append but not change
+/// the ACL: that is a warning (no path in it) and logging goes on.
+fn restrict_log_file(
+    path: &Path,
+    existed: bool,
+    restrict: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    match restrict(path) {
+        Err(e) if existed => {
+            eprintln!(
+                "nekoterm: could not restrict access to an existing session log ({:?}); logging continues",
+                e.kind()
+            );
+            Ok(())
+        }
+        r => r,
+    }
+}
+
 /// Open for append, creating with mode 0600. `exclusive`: the file must not exist yet.
 ///
 /// Unix: never through a symbolic link (`O_NOFOLLOW`), never blocking on a FIFO (`O_NONBLOCK`),
 /// and the result must be a regular file owned by us with one hard link; its mode is forced to
-/// 0600. Other systems: only the regular-file check.
+/// 0600. Windows: the protected owner-only DACL (`platform::restrict_file`) and the regular-file
+/// check. Other systems: only the regular-file check.
 fn open_private(path: &Path, exclusive: bool) -> io::Result<File> {
+    let existed = !exclusive && path.exists();
     let mut o = OpenOptions::new();
     o.append(true);
     if exclusive {
@@ -776,6 +799,9 @@ fn open_private(path: &Path, exclusive: bool) -> io::Result<File> {
             f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
     }
+    // Windows: the protected owner/SYSTEM/Administrators DACL (the per-OS seam; a no-op on Unix,
+    // where the mode above does the job). A volume without ACL support is accepted as is.
+    restrict_log_file(path, existed, crate::platform::restrict_file)?;
     Ok(f)
 }
 
@@ -1488,6 +1514,35 @@ pub(crate) fn timestamp(t: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A log that already exists and can be appended to but whose ACL cannot be changed (a shared
+    /// folder) keeps logging; a log made now whose protection fails is an error.
+    #[test]
+    fn a_failed_restrict_stops_a_new_log_but_not_an_existing_one() {
+        let denied = |_: &Path| -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
+        };
+        let p = Path::new("any.log");
+        assert!(restrict_log_file(p, true, denied).is_ok());
+        let e = restrict_log_file(p, false, denied).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        assert!(restrict_log_file(p, false, |_| Ok(())).is_ok());
+    }
+
+    /// Windows has no mode bits: a new log file gets the protected owner/SYSTEM/Administrators DACL.
+    #[cfg(windows)]
+    #[test]
+    fn a_new_log_file_carries_the_protected_owner_only_dacl() {
+        use crate::platform::test_support::{dacl_of, expected_sids, sorted_sids};
+        let t = tempfile::tempdir().unwrap();
+        for (name, exclusive) in [("excl.log", true), ("append.log", false)] {
+            let path = t.path().join(name);
+            let _f = open_private(&path, exclusive).unwrap();
+            let d = dacl_of(&path);
+            assert!(d.protected, "{name}: {d:?}");
+            assert_eq!(sorted_sids(&d), expected_sids(), "{name}");
+        }
+    }
 
     /// One folder spelled two ways is one lock: a bare name and `./name` are both in the current
     /// folder, a relative and an absolute path to one folder agree, and on Windows case does not

@@ -478,7 +478,10 @@ impl<T: GridCell> Grid<T> {
     }
 
     #[inline]
-    pub fn cursor_cell(&mut self) -> &mut T {
+    pub fn cursor_cell(&mut self) -> &mut T
+    where
+        T: GridCell + Default,
+    {
         let point = self.cursor.point;
         &mut self[point.line][point.column]
     }
@@ -519,7 +522,7 @@ impl<T: GridCell> Index<Point> for Grid<T> {
     }
 }
 
-impl<T: GridCell> IndexMut<Point> for Grid<T> {
+impl<T: GridCell + Default> IndexMut<Point> for Grid<T> {
     #[inline]
     fn index_mut(&mut self, point: Point) -> &mut T {
         &mut self[point.line][point.column]
