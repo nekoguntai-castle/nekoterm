@@ -3864,7 +3864,7 @@ fn grid_link_row(
         } else {
             chars.push(cell.c);
         }
-        links.push(cell.hyperlink().map(|h| h.uri().to_string()));
+        links.push(cell.hyperlink());
     }
     GridLinkRow {
         chars,
@@ -3875,7 +3875,7 @@ fn grid_link_row(
 
 struct GridLinkRow {
     chars: Vec<char>,
-    links: Vec<Option<String>>,
+    links: Vec<Option<alacritty_terminal::term::cell::Hyperlink>>,
     wrapped: bool,
 }
 
@@ -3893,12 +3893,18 @@ impl crate::term_menu::LinkRowSource for GridLinkRow {
     }
 
     fn cell_hyperlink(&self, col: usize) -> Option<&str> {
-        let own = self.links.get(col).and_then(|s| s.as_deref());
+        let own = self
+            .links
+            .get(col)
+            .and_then(|h| h.as_ref().map(|h| h.uri()));
         if own.is_some() {
             return own;
         }
         if self.chars.get(col) == Some(&'\0') && col > 0 {
-            return self.links.get(col - 1).and_then(|s| s.as_deref());
+            return self
+                .links
+                .get(col - 1)
+                .and_then(|h| h.as_ref().map(|h| h.uri()));
         }
         None
     }
