@@ -21,9 +21,9 @@ use gpui::{
     Subscription, Task, Window, canvas, div, fill, point, px, size,
 };
 use nekoterm_core::remote_desktop::{
-    DisconnectReason, RdpClipboardMode, RdpSecurityMode, RemoteDesktopCommand, RemoteDesktopConfig,
-    RemoteDesktopEvent as CoreEvent, RemoteDesktopProtocol, RemoteDesktopSession, ResizeOutcome,
-    ResizeResult,
+    CertPins, DisconnectReason, RdpClipboardMode, RdpSecurityMode, RemoteDesktopCommand,
+    RemoteDesktopConfig, RemoteDesktopEvent as CoreEvent, RemoteDesktopProtocol,
+    RemoteDesktopSession, ResizeOutcome, ResizeResult,
 };
 use nekoterm_store::lease::Leased;
 use nekoterm_store::model::{
@@ -1436,6 +1436,44 @@ impl RemoteDesktopView {
         self.start(window, cx);
     }
 
+    /// The pin store for this connection: only an RDP connection that accepts self-signed
+    /// certificates pins (a certificate the system trusts needs no pin).
+    fn cert_pins(&self, cx: &App) -> Option<Arc<dyn CertPins>> {
+        if self.plan.protocol != RemoteDesktopProtocol::Rdp || !self.plan.tls_accept_self_signed {
+            return None;
+        }
+        let svc = app::services(cx)?;
+        Some(Arc::new(crate::rdp_pins::SnapshotPins::load(
+            svc.store(),
+            &self.plan.host,
+            self.plan.port,
+        )))
+    }
+
+    /// The user trusts the certificate the server showed instead of the pinned one: pin it, then
+    /// connect again. Only the banner button does this (no key, and not Enter).
+    fn trust_new_certificate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Phase::Down(Reason::RdpCertChanged { new, .. }) = &self.phase else {
+            return;
+        };
+        let new = new.clone();
+        let Some(svc) = app::services(cx) else {
+            return;
+        };
+        let (host, port) = (self.plan.host.clone(), self.plan.port);
+        let mut outcome = Err("not run".to_string());
+        let res = svc.store().update_settings(|s| {
+            outcome = crate::rdp_pins::replace(s, &host, port, &new);
+        });
+        if let Some(e) = res.err().map(|e| e.to_string()).or(outcome.err()) {
+            cx.emit(RemoteDesktopViewEvent::Notice(format!(
+                "Could not save the certificate pin: {e}"
+            )));
+            return;
+        }
+        self.ask_reconnect(window, cx);
+    }
+
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.restart_guard.new_attempt();
         self.release_held_inputs();
@@ -1479,6 +1517,7 @@ impl RemoteDesktopView {
             connect_timeout: Duration::from_secs(15),
             tls_accept_self_signed: self.plan.tls_accept_self_signed,
             cert_verifier: None,
+            cert_pins: self.cert_pins(cx),
             security_mode: self.plan.security_mode,
             clipboard_mode: self.effective_clipboard_mode(),
         };
@@ -1940,6 +1979,7 @@ impl RemoteDesktopView {
             Click::CancelAutoReconnect => {}
             Click::Submit => self.submit_edit(window, cx),
             Click::Back => self.close_edit(cx),
+            Click::TrustCertificate => self.trust_new_certificate(window, cx),
         }
     }
 
@@ -1977,6 +2017,7 @@ impl RemoteDesktopView {
             auto_reconnect: None,
             form: self.down_state.edit.as_ref(),
             hint,
+            offer_trust: matches!(self.phase, Phase::Down(Reason::RdpCertChanged { .. })),
         })
     }
 
@@ -2908,6 +2949,10 @@ fn reason_from_disconnect(protocol: RemoteDesktopProtocol, reason: &DisconnectRe
         DisconnectReason::ServerClosed(_) => Reason::ServerClosed,
         DisconnectReason::AuthRequired | DisconnectReason::AuthFailed(_) => Reason::AuthRejected,
         DisconnectReason::TimedOut => Reason::TimedOut,
+        DisconnectReason::CertChanged { old, new } => Reason::RdpCertChanged {
+            old: old.clone(),
+            new: new.clone(),
+        },
         DisconnectReason::Connect(m)
         | DisconnectReason::TlsRejected(m)
         | DisconnectReason::NegotiationFailed(m)
@@ -2931,6 +2976,33 @@ fn reason_from_disconnect(protocol: RemoteDesktopProtocol, reason: &DisconnectRe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_changed_certificate_is_its_own_reason_and_never_retried_by_itself() {
+        let r = reason_from_disconnect(
+            RemoteDesktopProtocol::Rdp,
+            &DisconnectReason::CertChanged {
+                old: "SHA256:old".into(),
+                new: "SHA256:new".into(),
+            },
+        );
+        assert_eq!(
+            r,
+            Reason::RdpCertChanged {
+                old: "SHA256:old".into(),
+                new: "SHA256:new".into()
+            }
+        );
+        let head = r.headline();
+        assert!(
+            head.contains("SHA256:old") && head.contains("SHA256:new"),
+            "{head}"
+        );
+        assert!(!crate::reconnect::is_retryable_reason(&r));
+        // The username goes out in the X.224 request before TLS: only the password is held back.
+        assert!(head.contains("no password was sent"), "{head}");
+        assert!(!head.contains("no credentials"), "{head}");
+    }
 
     fn rdp_plan(host: &str, port: u16, user: &str, domain: Option<&str>) -> RemoteDesktopPlan {
         let vnc = VncSession::default();
