@@ -198,14 +198,32 @@ impl LocalNameRules {
 
 const WIN_RESERVED_CHARS: &[char] = &['<', '>', ':', '"', '\\', '|', '?', '*'];
 
+/// Whether `name` is a reserved Windows device name: `CON`, `PRN`, `AUX`, `NUL`, `CONIN$`,
+/// `CONOUT$`, `COM0`-`COM9`, `LPT0`-`LPT9` and the superscript forms `COM¹ COM² COM³` / `LPT¹ LPT²
+/// LPT³`, in any case, with or without an extension (`con.txt`) and with trailing dots or spaces
+/// before the extension (`nul .txt`). The one rule set for the SFTP download sanitiser and for
+/// the Files pane's local names.
+pub fn is_windows_reserved_name(name: &str) -> bool {
+    win_reserved_stem(name.split('.').next().unwrap_or(""))
+}
+
 fn win_reserved_stem(stem: &str) -> bool {
     let s = stem.trim_end_matches([' ', '.']).to_ascii_uppercase();
-    matches!(s.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
-        || ((s.starts_with("COM") || s.starts_with("LPT"))
-            && s.len() == 4
-            && s[3..].chars().all(|c| c.is_ascii_digit()))
-        // COM¹ COM² COM³ and LPT¹ LPT² LPT³ are reserved too.
-        || ((s.starts_with("COM") || s.starts_with("LPT")) && matches!(s[3..].chars().next(), Some('¹' | '²' | '³')))
+    if matches!(
+        s.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    let Some(rest) = s.strip_prefix("COM").or_else(|| s.strip_prefix("LPT")) else {
+        return false;
+    };
+    // `COM0`-`COM9`, or one superscript digit; nothing else follows.
+    let mut chars = rest.chars();
+    matches!(
+        (chars.next(), chars.next()),
+        (Some('0'..='9' | '¹' | '²' | '³'), None)
+    )
 }
 
 /// A name made safe for the local disk.
@@ -422,6 +440,48 @@ pub fn join_local(dir: &Path, component: &str) -> Result<PathBuf, SftpError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The single reserved-name rule set (shared with the Files pane's local names).
+    #[test]
+    fn reserved_windows_device_names_table() {
+        for n in [
+            "CON",
+            "con.txt",
+            "PRN",
+            "Aux",
+            "NUL",
+            "nul .txt",
+            "CONIN$",
+            "CONOUT$",
+            "COM0",
+            "COM1",
+            "com9.tar.gz",
+            "LPT0",
+            "lpt5",
+            "LPT9.log",
+            "COM\u{b9}",
+            "COM\u{b2}.txt",
+            "LPT\u{b3}",
+        ] {
+            assert!(is_windows_reserved_name(n), "{n:?} is reserved");
+        }
+        for n in [
+            "COM10",
+            "COM",
+            "COMX",
+            "LPT",
+            "CONSOLE",
+            "xcon",
+            "COM\u{b9}x",
+            "COM1x",
+            "a.com1",
+            "NULL",
+            "",
+            ".con",
+        ] {
+            assert!(!is_windows_reserved_name(n), "{n:?} is not reserved");
+        }
+    }
 
     /// A name made up for a "keep both" copy yields to a real name from the listing that turns up later.
     #[test]

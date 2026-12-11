@@ -349,9 +349,43 @@ pub(super) fn is_plain_own_file(f: &File) -> bool {
     f.metadata().is_ok_and(|m| m.is_file()) && handle_info(f).is_some_and(|(_, links)| links <= 1)
 }
 
+/// The path as a NUL-terminated UTF-16 string for a Win32 call that has no `\\?\` handling of its
+/// own (`MoveFileExW`, `ReplaceFileW`). std switches to the extended-length form by itself when it
+/// creates a file, so a path past MAX_PATH that was written through std must be given the same
+/// treatment here, or the publish step fails after the whole download.
 fn wide(p: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
-    p.as_os_str().encode_wide().chain(Some(0)).collect()
+    let units: Vec<u16> = p.as_os_str().encode_wide().collect();
+    extended_length(units).into_iter().chain(Some(0)).collect()
+}
+
+/// `units` made absolute and prefixed with `\\?\` (`\\?\UNC\` for a share) when it is long enough
+/// to need it. Short paths and paths already in a `\\?\` or `\\.\` form are left as they are.
+fn extended_length(units: Vec<u16>) -> Vec<u16> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    // Directories are limited to MAX_PATH - 12, files to MAX_PATH including the NUL.
+    const NEEDS_PREFIX_AT: usize = 248;
+    let text = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+    if units.len() < NEEDS_PREFIX_AT
+        || units.starts_with(&text(r"\\?\"))
+        || units.starts_with(&text(r"\\.\"))
+    {
+        return units;
+    }
+    let abs = match std::path::absolute(PathBuf::from(std::ffi::OsString::from_wide(&units))) {
+        Ok(a) => a.as_os_str().encode_wide().collect::<Vec<u16>>(),
+        Err(_) => return units,
+    };
+    if let Some(rest) = abs.strip_prefix(text(r"\\").as_slice()) {
+        // A share: \\server\share\x becomes \\?\UNC\server\share\x.
+        let mut out = text(r"\\?\UNC\");
+        out.extend_from_slice(rest);
+        out
+    } else {
+        let mut out = text(r"\\?\");
+        out.extend_from_slice(&abs);
+        out
+    }
 }
 
 /// `ERROR_FILE_EXISTS` (80) or `ERROR_ALREADY_EXISTS` (183).

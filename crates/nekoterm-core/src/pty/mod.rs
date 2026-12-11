@@ -41,6 +41,7 @@ mod unix_spawn;
 // target; only the Unix spawn path uses it at run time.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) mod dir_check;
+pub use dir_check::{DirCheck, answer_within, is_dir_bounded};
 #[cfg(unix)]
 pub use unix::Session;
 

@@ -208,12 +208,8 @@ fn parse_ssh(args: &mut impl Iterator<Item = String>) -> Result<ssh_view::SshArg
 fn args_as_text(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Vec<String>, String> {
     args.enumerate()
         .map(|(i, a)| {
-            a.into_string().map_err(|_| {
-                format!(
-                    "argument {} is not valid Unicode and was not used",
-                    i + 1
-                )
-            })
+            a.into_string()
+                .map_err(|_| format!("argument {} is not valid Unicode and was not used", i + 1))
         })
         .collect()
 }
