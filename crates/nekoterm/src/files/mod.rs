@@ -4641,20 +4641,24 @@ impl FilesView {
                     s.local_seen = None;
                     return;
                 }
-                Err(edit::EditReadError::Io(_)) => {
-                    // Not read again until the next save; the bar says why. The error text may
-                    // carry a path, so the toast does not.
+                Err(e @ (edit::EditReadError::Io(_) | edit::EditReadError::Snapshot(_))) => {
+                    // Read again quietly on the next polls; when it keeps failing it is not read
+                    // until the next save and the bar says why. The error text may carry a path,
+                    // so the toast does not.
                     let _ = std::fs::remove_file(&snapshot_path);
-                    s.read_failed(stamp);
-                    let name = s.display_name.clone();
-                    self.toast(
-                        ToastLevel::Warning,
-                        format!("{name}: Could not read the edited file. Save it again to retry."),
-                        cx,
-                    );
+                    let reason = edit::read_error_reason(&e);
+                    if s.read_error(stamp, reason) {
+                        let name = s.display_name.clone();
+                        self.toast(
+                            ToastLevel::Warning,
+                            format!("{name}: {} Save it again to retry.", reason.toast_text()),
+                            cx,
+                        );
+                    }
                     return;
                 }
             };
+            s.read_succeeded();
             if hash == s.local_hash {
                 let _ = std::fs::remove_file(&snapshot_path);
                 s.in_flight = false;
@@ -4853,6 +4857,8 @@ impl FilesView {
         if self.edit_conflict_seq.get(&id).copied() != Some(seq) {
             return;
         }
+        // The answer is used once: a repeat click of the same dialog is stale from here on.
+        self.bump_edit_conflict_seq(id);
         let Some(client) = self.slot.get() else {
             if let Some(s) = self.edits.find_by_id_mut(id)
                 && s.epoch == epoch
@@ -4871,24 +4877,7 @@ impl FilesView {
             return;
         }
         if s.in_flight {
-            // The click already removed the question. Ask again, so the conflict is not left
-            // with nothing to answer it; an upload that ends first closes or replaces it.
-            let name = s.display_name.clone();
-            self.open_edit_conflict_dialog(
-                id,
-                epoch,
-                remote_path,
-                local_path,
-                snapshot_path,
-                baseline,
-                expected_remote_snapshot,
-                stamp,
-                hash,
-                format!(
-                    "\"{name}\" changed on the server while you were editing it. Overwrite the remote file with your local copy?"
-                ),
-                cx,
-            );
+            // An upload is running; its result settles the session.
             return;
         }
         s.in_flight = true;
@@ -9491,6 +9480,97 @@ mod focus_tests {
             })
         });
         assert!(!snap_path.exists(), "the conflict's snapshot is removed");
+    }
+
+    #[gpui::test]
+    fn an_overwrite_answer_is_used_once(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let queue = TransferQueue::new(Default::default()).expect("queue");
+        let (view, cx) =
+            cx.add_window_view(|_, cx| FilesView::new("host".into(), queue, false, None, cx));
+        let toasts: Rc<RefCell<Vec<(ToastLevel, String)>>> = Rc::new(Default::default());
+        let toasts_sub = toasts.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, ev, _| {
+                if let FilesEvent::App(AppRequest::Toast(lvl, text)) = ev {
+                    toasts_sub.borrow_mut().push((*lvl, text.clone()));
+                }
+            })
+            .detach();
+            view.update(cx, |v, cx| {
+                v.edits = edit::EditManager::new(dir.path());
+                let remote = RemotePath::from("/srv/app.conf");
+                let (id, epoch, lp, _) = v.edits.begin_download(&remote, b"app.conf").unwrap();
+                edit::create_owner_only_dir(v.edits.edit_tmp_root()).unwrap();
+                edit::create_owner_only_dir(v.edits.session_dir()).unwrap();
+                edit::write_owner_only_atomic(&lp, b"v1").unwrap();
+                let init_stamp = edit::stamp_of(&lp);
+                let baseline = edit::RemoteBaseline {
+                    size: Some(2),
+                    mtime: Some(100),
+                    mode: Some(0o644),
+                    remote_hash: edit::sha256_bytes(b"v1"),
+                    observed_at: std::time::SystemTime::now(),
+                };
+                assert!(v.edits.activate(
+                    id,
+                    epoch,
+                    remote.clone(),
+                    "app.conf".into(),
+                    lp.clone(),
+                    baseline,
+                    init_stamp,
+                    edit::sha256_bytes(b"v1"),
+                ));
+                let stamp2 = (std::time::UNIX_EPOCH + Duration::from_secs(200), 2u64);
+                let snap2 = v.edits.next_snapshot_path(id);
+                edit::write_owner_only_atomic(&snap2, b"v2").unwrap();
+                v.on_msg(
+                    Msg::EditUploaded {
+                        id,
+                        epoch,
+                        stamp: stamp2,
+                        hash: edit::sha256_bytes(b"v2"),
+                        snapshot_path: snap2.clone(),
+                        result: Ok(edit::EditUploadOutcome::Conflict(
+                            edit::RemoteConflict::Changed {
+                                size: Some(3),
+                                mtime: Some(150),
+                            },
+                        )),
+                    },
+                    cx,
+                );
+                let seq = v.edit_conflict_seq[&id];
+                // The same answer twice (a double click): only the first one is used. Without a
+                // connection the first says so; the second is stale and says nothing.
+                for _ in 0..2 {
+                    v.force_upload_edit(
+                        id,
+                        epoch,
+                        seq,
+                        remote.clone(),
+                        lp.clone(),
+                        snap2.clone(),
+                        baseline,
+                        Some((Some(3), Some(150))),
+                        stamp2,
+                        edit::sha256_bytes(b"v2"),
+                        cx,
+                    );
+                }
+                assert_ne!(
+                    v.edit_conflict_seq[&id], seq,
+                    "the answer used the sequence"
+                );
+            })
+        });
+        let n = toasts
+            .borrow()
+            .iter()
+            .filter(|(_, m)| m == "Not connected.")
+            .count();
+        assert_eq!(n, 1, "the repeated answer is stale: {:?}", toasts.borrow());
     }
 
     #[gpui::test]

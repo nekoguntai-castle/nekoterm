@@ -15,7 +15,7 @@ use gpui::{
 use nekoterm_core::ssh::sftp::{
     Attrs, Conflict, ConflictAction, ConflictDecision, ConflictPolicy, ConflictResolver,
     ControlToken, FileOutcome, FileType, LocalNameRules, Place, RemotePath, SftpClient, SftpError,
-    TransferOptions, TransferResult, run_transfer, sanitize_component,
+    Signal, TransferOptions, TransferResult, run_transfer, sanitize_component,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -26,6 +26,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// Maximum file size allowed for "Edit in local editor" (10 MiB).
 pub const MAX_EDIT_BYTES: u64 = 10 * 1024 * 1024;
+/// Failed reads of one saved version that are retried quietly before the reason is shown.
+pub const READ_RETRIES: u8 = 2;
 
 /// How often active local temp files are polled for saved changes.
 pub const EDIT_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -222,6 +224,16 @@ pub enum EditReadError {
     TooLarge,
     ChangedDuringRead,
     Io(String),
+    /// The copy for the upload could not be written (local temporary folder).
+    Snapshot(String),
+}
+
+/// The reason a read error is shown with once it is lasting.
+pub fn read_error_reason(e: &EditReadError) -> UnsentReason {
+    match e {
+        EditReadError::Snapshot(_) => UnsentReason::SnapshotFailed,
+        _ => UnsentReason::ReadFailed,
+    }
 }
 
 /// Read an edited local file up to `MAX_EDIT_BYTES`, verify its stamp did not change while reading,
@@ -247,7 +259,7 @@ pub fn read_edit_snapshot(
         return Err(EditReadError::ChangedDuringRead);
     }
     let hash = sha256_bytes(&buf);
-    write_owner_only_atomic(snap_path, &buf).map_err(|e| EditReadError::Io(e.to_string()))?;
+    write_owner_only_atomic(snap_path, &buf).map_err(|e| EditReadError::Snapshot(e.to_string()))?;
     Ok(hash)
 }
 
@@ -414,6 +426,8 @@ pub struct EditSession {
     /// An upload began on a connection that has since been replaced: if it fails, the file is
     /// uploaded again on the new connection.
     pub retry_when_idle: bool,
+    /// Failed reads of the file at one stamp (see [`EditSession::read_error`]).
+    pub read_errors: Option<(LocalStamp, u8)>,
 }
 
 /// Why a saved edit has not reached the server.
@@ -431,9 +445,19 @@ pub enum UnsentReason {
     TooLarge,
     /// The saved file could not be read (a full disk, a file another program holds open).
     ReadFailed,
+    /// The copy kept for the upload could not be written (the local temporary folder).
+    SnapshotFailed,
 }
 
 impl UnsentReason {
+    /// The sentence a toast says when a read error is lasting (no path or error text in it).
+    pub fn toast_text(self) -> &'static str {
+        match self {
+            UnsentReason::SnapshotFailed => "Could not save a copy for upload.",
+            _ => "Could not read the edited file.",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             UnsentReason::Saved => "saved, not uploaded yet",
@@ -442,6 +466,7 @@ impl UnsentReason {
             UnsentReason::ServerChanged => "server entry changed",
             UnsentReason::TooLarge => "over the 10 MB limit",
             UnsentReason::ReadFailed => "could not read the file",
+            UnsentReason::SnapshotFailed => "could not save a copy for upload",
         }
     }
 }
@@ -503,10 +528,12 @@ impl EditSession {
     }
 
     /// The conflict question was closed by a link change (it cannot be answered any more):
-    /// drop the conflict and its snapshot, keeping `local_handled`, so the next `rearm_unsent`
-    /// uploads the file again; the upload checks the server and asks again if it still differs.
-    /// Not while an upload runs: an "Overwrite" upload reads that snapshot and ends the conflict
-    /// itself. Returns whether the conflict was dropped.
+    /// drop the conflict and its snapshot, and mark the file as saved and not yet handled
+    /// (`local_handled` back to `uploaded`, which is `None` when no upload was ever recorded, so
+    /// the poll reads it either way), so the next poll uploads it again; the upload checks the
+    /// server and asks again if it still differs. The old reason (`Declined`) is for the
+    /// question that is gone. Not while an upload runs: an "Overwrite" upload reads that
+    /// snapshot and ends the conflict itself. Returns whether the conflict was dropped.
     pub fn drop_conflict_to_reask(&mut self) -> bool {
         if self.in_flight {
             return false;
@@ -514,21 +541,48 @@ impl EditSession {
         match self.conflict.take() {
             Some(c) => {
                 let _ = std::fs::remove_file(&c.snapshot_path);
+                self.local_handled = self.uploaded;
+                self.local_seen = None;
+                self.unsent_reason = Some(UnsentReason::Saved);
                 true
             }
             None => false,
         }
     }
 
+    /// A read of the saved file failed. The first `READ_RETRIES` failures of one stamp are quiet:
+    /// the poll reads the same stamp again. Returns true when the failure is lasting (the stamp
+    /// is then handled with `reason` shown, see [`EditSession::read_failed`]).
+    pub fn read_error(&mut self, stamp: LocalStamp, reason: UnsentReason) -> bool {
+        self.in_flight = false;
+        self.local_seen = None;
+        let n = match self.read_errors {
+            Some((s, n)) if s == stamp => n.saturating_add(1),
+            _ => 1,
+        };
+        self.read_errors = Some((stamp, n));
+        if n <= READ_RETRIES {
+            return false;
+        }
+        self.read_failed(stamp, reason);
+        true
+    }
+
+    /// A read worked: failures counted so far no longer matter.
+    pub fn read_succeeded(&mut self) {
+        self.read_errors = None;
+    }
+
     /// The saved file could not be read. The stamp is handled (the poll does not read it again,
     /// which would fail the same way every two seconds) and the reason is shown; a new save is a
     /// new stamp and is read again.
-    pub fn read_failed(&mut self, stamp: LocalStamp) {
+    pub fn read_failed(&mut self, stamp: LocalStamp, reason: UnsentReason) {
         self.in_flight = false;
         self.local_seen = None;
         self.local_handled = Some(stamp);
         self.local_now = Some(stamp);
-        self.unsent_reason = Some(UnsentReason::ReadFailed);
+        self.unsent_reason = Some(reason);
+        self.read_errors = None;
     }
 
     /// `unsent_reason` is for the stamp in `local_handled`. When the file now has another stamp
@@ -905,6 +959,7 @@ impl EditManager {
             unsent_reason: None,
             local_now: local_stamp,
             retry_when_idle: false,
+            read_errors: None,
         });
         self.mark_synced_file(id);
         true
@@ -1563,6 +1618,8 @@ pub async fn upload_from_edit(
     resume_key: Vec<u8>,
     ctl: ControlToken,
 ) -> Result<EditUploadOutcome, SftpError> {
+    let expected_mode = expected.mode;
+    let ctl_after = ctl.clone();
     let first = upload_from_edit_once(
         client,
         remote_path,
@@ -1577,15 +1634,15 @@ pub async fn upload_from_edit(
     let Err(err) = first else {
         return first;
     };
-    if matches!(err, SftpError::Cancelled) {
+    if matches!(err, SftpError::Cancelled) || ctl_after.signal() == Signal::Cancel {
         return Err(err);
     }
     // The error may have come after the rename landed (the final `lstat`): when the server copy
     // is our snapshot, it is uploaded, and the session needs its baseline.
-    match landed_copy(client, remote_path, local_hash).await {
-        Some(new_baseline) => Ok(EditUploadOutcome::Uploaded {
+    match landed_copy(client, remote_path, local_hash, expected_mode).await {
+        Some((new_baseline, warning)) => Ok(EditUploadOutcome::Uploaded {
             new_baseline,
-            warning: None,
+            warning,
         }),
         None => Err(err),
     }
@@ -1597,13 +1654,14 @@ async fn landed_copy(
     client: &SftpClient,
     remote_path: &RemotePath,
     local_hash: [u8; 32],
-) -> Option<RemoteBaseline> {
+    expected_mode: Option<u32>,
+) -> Option<(RemoteBaseline, Option<String>)> {
     let attrs = client.try_lstat(remote_path).await.ok()??;
     if !attrs.is_file() {
         return None;
     }
     let bytes = read_remote_bounded(client, remote_path, None).await.ok()?;
-    landed_baseline(&attrs, &bytes, local_hash, SystemTime::now())
+    landed_baseline(&attrs, &bytes, local_hash, expected_mode, SystemTime::now())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1752,33 +1810,31 @@ async fn upload_from_edit_once(
 
     let new_attrs = client.lstat(remote_path).await?;
     let new_baseline = RemoteBaseline::from_attrs(&new_attrs, local_hash, SystemTime::now());
-    let mut warning = None;
-    if let Some(exp_mode) = expected.mode {
-        let exp_special = exp_mode & 0o7000;
-        if exp_special != 0
-            && new_baseline
-                .mode
-                .is_none_or(|m| (m & 0o7000) != exp_special)
-        {
-            warning = Some(format!(
-                "Uploaded, but special permission bits ({exp_special:04o}) could not be preserved on the server."
-            ));
-        } else if (exp_mode & 0o007) == 0
-            && new_baseline
-                .mode
-                .is_some_and(|m| (m & !exp_mode & 0o077) != 0)
-        {
-            warning = Some(
-                "Uploaded, but the server kept wider group/other permissions than the original file."
-                    .to_string(),
-            );
-        }
-    }
+    let warning = mode_warning(expected.mode, new_baseline.mode);
 
     Ok(EditUploadOutcome::Uploaded {
         new_baseline,
         warning,
     })
+}
+
+/// The note shown after an upload when the server copy's mode is not what the file had: special
+/// bits lost, or wider group/other permissions kept.
+pub fn mode_warning(expected_mode: Option<u32>, new_mode: Option<u32>) -> Option<String> {
+    let exp_mode = expected_mode?;
+    let exp_special = exp_mode & 0o7000;
+    if exp_special != 0 && new_mode.is_none_or(|m| (m & 0o7000) != exp_special) {
+        Some(format!(
+            "Uploaded, but special permission bits ({exp_special:04o}) could not be preserved on the server."
+        ))
+    } else if (exp_mode & 0o007) == 0 && new_mode.is_some_and(|m| (m & !exp_mode & 0o077) != 0) {
+        Some(
+            "Uploaded, but the server kept wider group/other permissions than the original file."
+                .to_string(),
+        )
+    } else {
+        None
+    }
 }
 
 /// The server copy `attrs` with content `remote_bytes` is the very file we meant to upload
@@ -1789,10 +1845,14 @@ pub fn landed_baseline(
     attrs: &Attrs,
     remote_bytes: &[u8],
     local_hash: [u8; 32],
+    expected_mode: Option<u32>,
     now: SystemTime,
-) -> Option<RemoteBaseline> {
-    (attrs.is_file() && sha256_bytes(remote_bytes) == local_hash)
-        .then(|| RemoteBaseline::from_attrs(attrs, local_hash, now))
+) -> Option<(RemoteBaseline, Option<String>)> {
+    (attrs.is_file() && sha256_bytes(remote_bytes) == local_hash).then(|| {
+        let baseline = RemoteBaseline::from_attrs(attrs, local_hash, now);
+        let warning = mode_warning(expected_mode, baseline.mode);
+        (baseline, warning)
+    })
 }
 
 /// Choice emitted by [`EditConflictDialog`].
@@ -2839,6 +2899,11 @@ mod tests {
         // The link change closed the question: the session drops the conflict.
         assert!(mgr.find_by_id_mut(id).unwrap().drop_conflict_to_reask());
         assert!(mgr.sessions()[0].conflict.is_none());
+        assert_ne!(
+            mgr.sessions()[0].unsent_reason,
+            Some(UnsentReason::Declined),
+            "the reason was for the question that is gone"
+        );
         assert!(!snap.exists(), "the conflict's snapshot is removed");
         // The connection coming back picks the file up again (the upload checks the server).
         mgr.rearm_unsent();
@@ -2880,7 +2945,7 @@ mod tests {
         let s = mgr.find_by_id_mut(id).unwrap();
         s.in_flight = true;
         s.local_seen = Some(stamp);
-        s.read_failed(stamp);
+        s.read_failed(stamp, UnsentReason::ReadFailed);
         assert!(!s.in_flight);
         assert_eq!(
             s.state_at(Some(stamp)),
@@ -2940,14 +3005,141 @@ mod tests {
         };
         let now = SystemTime::now();
         let hash = sha256_bytes(b"mine");
-        let b = landed_baseline(&attrs(0o100644, 4), b"mine", hash, now).expect("ours");
+        let (b, w) =
+            landed_baseline(&attrs(0o100644, 4), b"mine", hash, Some(0o644), now).expect("ours");
+        assert_eq!(w, None, "same mode: no warning");
         assert_eq!(b.size, Some(4));
         assert_eq!(b.mtime, Some(500));
         assert_eq!(b.remote_hash, hash);
         assert_eq!(b.mode, Some(0o644));
         // Someone else's content, a folder: not ours.
-        assert!(landed_baseline(&attrs(0o100644, 5), b"their", hash, now).is_none());
-        assert!(landed_baseline(&attrs(0o040755, 4), b"mine", hash, now).is_none());
+        assert!(landed_baseline(&attrs(0o100644, 5), b"their", hash, Some(0o644), now).is_none());
+        assert!(landed_baseline(&attrs(0o040755, 4), b"mine", hash, Some(0o644), now).is_none());
+    }
+
+    #[test]
+    fn a_recovered_upload_warns_about_the_mode_like_a_normal_one() {
+        let attrs = |perm: u32| Attrs {
+            size: Some(4),
+            uid: None,
+            gid: None,
+            permissions: Some(perm),
+            atime: None,
+            mtime: Some(500),
+        };
+        let now = SystemTime::now();
+        let hash = sha256_bytes(b"mine");
+        // The file had the setuid bit; the server copy lost it.
+        let (_, w) =
+            landed_baseline(&attrs(0o100755), b"mine", hash, Some(0o4755), now).expect("ours");
+        assert!(w.is_some_and(|w| w.contains("4000")), "special bits lost");
+        // The file was private; the server copy is group readable.
+        let (_, w) =
+            landed_baseline(&attrs(0o100640), b"mine", hash, Some(0o600), now).expect("ours");
+        assert!(w.is_some_and(|w| w.contains("wider")));
+        // No mode known: no warning.
+        let (_, w) = landed_baseline(&attrs(0o100640), b"mine", hash, None, now).expect("ours");
+        assert_eq!(w, None);
+        assert_eq!(mode_warning(Some(0o644), Some(0o644)), None);
+    }
+
+    #[test]
+    fn read_errors_are_retried_quietly_twice_then_shown() {
+        let data = tempfile::tempdir().unwrap();
+        let (mut mgr, id, local, _s) = manager_with_file(data.path(), b"a.txt");
+        user_saves(&local, b"mine");
+        let stamp = stamp_of(&local).unwrap();
+        let s = mgr.find_by_id_mut(id).unwrap();
+        for _ in 0..READ_RETRIES {
+            s.in_flight = true;
+            assert!(
+                !s.read_error(stamp, UnsentReason::ReadFailed),
+                "quiet retry"
+            );
+            assert!(!s.in_flight);
+            assert_eq!(s.local_seen, None, "the poll reads the same stamp again");
+            assert_ne!(s.local_handled, Some(stamp));
+            assert_ne!(s.unsent_reason, Some(UnsentReason::ReadFailed));
+        }
+        assert!(s.read_error(stamp, UnsentReason::ReadFailed), "lasting");
+        assert_eq!(s.local_handled, Some(stamp));
+        assert_eq!(s.unsent_reason, Some(UnsentReason::ReadFailed));
+        // A new stamp counts from one again; a success forgets the count.
+        s.local_handled = None;
+        let newer = (stamp.0 + Duration::from_secs(5), stamp.1 + 1);
+        assert!(!s.read_error(newer, UnsentReason::ReadFailed));
+        assert_eq!(s.read_errors, Some((newer, 1)));
+        assert!(!s.read_error(newer, UnsentReason::ReadFailed));
+        s.read_succeeded();
+        assert!(!s.read_error(newer, UnsentReason::ReadFailed));
+        assert_eq!(s.read_errors, Some((newer, 1)));
+    }
+
+    #[test]
+    fn a_failed_snapshot_write_has_its_own_reason() {
+        let data = tempfile::tempdir().unwrap();
+        let (mut mgr, id, local, _s) = manager_with_file(data.path(), b"a.txt");
+        user_saves(&local, b"mine");
+        let stamp = stamp_of(&local).unwrap();
+        // The copy cannot be written: its path is a folder.
+        let bad = data.path().to_path_buf();
+        assert!(matches!(
+            read_edit_snapshot(&local, stamp, &bad),
+            Err(EditReadError::Snapshot(_))
+        ));
+        let s = mgr.find_by_id_mut(id).unwrap();
+        for _ in 0..=READ_RETRIES {
+            s.read_error(stamp, UnsentReason::SnapshotFailed);
+        }
+        assert_eq!(
+            s.state_at(Some(stamp)),
+            EditState::NotUploaded(UnsentReason::SnapshotFailed)
+        );
+        assert_eq!(
+            read_error_reason(&EditReadError::Snapshot(String::new())),
+            UnsentReason::SnapshotFailed
+        );
+        assert_eq!(
+            read_error_reason(&EditReadError::Io(String::new())),
+            UnsentReason::ReadFailed
+        );
+        assert_eq!(
+            UnsentReason::SnapshotFailed.toast_text(),
+            "Could not save a copy for upload."
+        );
+        assert_eq!(
+            UnsentReason::ReadFailed.toast_text(),
+            "Could not read the edited file."
+        );
+        assert_eq!(
+            UnsentReason::SnapshotFailed.label(),
+            "could not save a copy for upload"
+        );
+    }
+
+    #[test]
+    fn a_dropped_conflict_without_an_upload_record_is_still_read_again() {
+        let data = tempfile::tempdir().unwrap();
+        let (mut mgr, id, local, _s) = manager_with_file(data.path(), b"a.txt");
+        user_saves(&local, b"mine");
+        let stamp = stamp_of(&local).unwrap();
+        let snap = mgr.next_snapshot_path(id);
+        create_owner_only_dir(snap.parent().unwrap()).unwrap();
+        write_owner_only_atomic(&snap, b"mine").unwrap();
+        let s = mgr.find_by_id_mut(id).unwrap();
+        s.uploaded = None;
+        s.local_handled = Some(stamp);
+        s.unsent_reason = Some(UnsentReason::Declined);
+        s.conflict = Some(ActiveConflict {
+            local_stamp: stamp,
+            local_hash: sha256_bytes(b"mine"),
+            snapshot_path: snap,
+        });
+        assert!(s.drop_conflict_to_reask());
+        assert_ne!(s.unsent_reason, Some(UnsentReason::Declined));
+        assert_eq!(s.local_handled, None);
+        let (step, _) = poll_step(s.local_handled, s.local_seen, Some(stamp));
+        assert_eq!(step, PollStep::Wait, "the poll picks the file up again");
     }
 
     #[path = "../../edit_model_tests.rs"]

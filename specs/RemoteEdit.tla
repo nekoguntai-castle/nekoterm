@@ -24,7 +24,10 @@
 (* ".synced" marker, live = a session record in EditManager.sessions.      *)
 (* whyc = why is for the version now in the file (a save makes whyc FALSE; *)
 (* the next poll that sees the new stamp forgets the old reason,           *)
-(* EditSession::forget_stale_reason).                                      *)
+(* EditSession::forget_stale_reason). own = our own write is on the server *)
+(* but the session's remote_baseline was not updated (the upload errored   *)
+(* after the rename landed and reading the server copy back failed too),   *)
+(* so the next upload sees "changed on the server".                        *)
 (*                                                                         *)
 (* Left out (see specs/README.md): the download and its cancel, the        *)
 (* content hash (a touch or an undone edit that makes the file equal the   *)
@@ -43,8 +46,9 @@ CONSTANTS Files,       \* remote files the user opens for editing
           MaxCrash,    \* process crashes in one behaviour
           LastingReadError, \* BOOLEAN: a file can become unreadable for good (BreakRead)
           FailAfterWrite    \* BOOLEAN: an upload can error after its write landed; upload_from_edit
-                            \* then reads the server copy, finds the snapshot and reports Uploaded
-                            \* (off for the liveness configs: it doubles their size)
+                            \* then reads the server copy back: when it is the snapshot the upload
+                            \* is reported as done (recovered), otherwise it is an error and the
+                            \* baseline stays old (off for the liveness configs: it doubles their size)
 
 NoVer == -1
 Locs == {"none", "tmp", "orphan", "kept", "gone"}
@@ -78,19 +82,19 @@ vars == <<fs, link, proc, crashes, todo, ask, askset>>
 \*   snap  the version being uploaded; out  what the task found; frc  an "Overwrite" upload
 \*   cfl   conflict.is_some(); dlg  the conflict question is on screen
 \*   why   unsent_reason; whyc  why is for the current version; retry  retry_when_idle; tasks  upload
-\*   tasks running; rbad  reading the file fails for good (LastingReadError only)
+\*   tasks running; own  see above; rbad  reading the file fails for good (LastingReadError only)
 
 \* What a session leaves behind when it ends is blanked, so states that differ only in
 \* leftovers are one state. ver, srv, mark and dis stay.
 Blank == [live |-> FALSE, rem |-> "same", up |-> 0, hnd |-> 0, seen |-> NoVer,
           uph |-> "idle", snap |-> NoVer, out |-> "none", frc |-> FALSE, cfl |-> FALSE,
           dlg |-> FALSE, why |-> "None", whyc |-> FALSE, retry |-> FALSE, tasks |-> 0,
-          rbad |-> FALSE]
+          own |-> FALSE, rbad |-> FALSE]
 FileInit == [loc |-> "none", ver |-> 0, srv |-> 0, mark |-> 0, dis |-> FALSE,
              live |-> FALSE, rem |-> "same", up |-> 0, hnd |-> 0, seen |-> NoVer,
              uph |-> "idle", snap |-> NoVer, out |-> "none", frc |-> FALSE, cfl |-> FALSE,
              dlg |-> FALSE, why |-> "None", whyc |-> FALSE, retry |-> FALSE, tasks |-> 0,
-             rbad |-> FALSE]
+             own |-> FALSE, rbad |-> FALSE]
 
 Init ==
     /\ fs = [f \in Files |-> FileInit]
@@ -103,7 +107,7 @@ Merge(r, b) == [k \in DOMAIN r |-> IF k \in DOMAIN b THEN b[k] ELSE r[k]]
 \* session is stopped or the process dies may have landed on the server (the task is only
 \* cancelled; its result is ignored).
 Ended(r, newloc, w) ==
-    LET landed == w /\ r.uph = "up" /\ (r.frc \/ (r.rem = "same"))
+    LET landed == w /\ r.uph = "up" /\ (r.frc \/ (r.rem = "same" /\ ~r.own))
     IN Merge([r EXCEPT !.loc = newloc, !.srv = IF landed THEN r.snap ELSE r.srv], Blank)
 
 \* derive_edit_state(...).is_unsent(): not Synced.
@@ -195,20 +199,24 @@ ReadOk(f) ==
 \* upload_from_edit on the server: it checks the server copy against the session's baseline
 \* first, then writes it (replacing it); or the transfer fails, before the write or after it
 \* (the final lstat can fail once the rename landed). Then upload_from_edit reads the server
-\* copy, finds the snapshot in it and reports Uploaded with the new baseline (landed_baseline), so
-\* the branch above is the same as a plain success. Not modelled: the recovery itself failing
-\* (the connection is gone too); then the baseline stays old, see specs/README.md.
+\* copy back (landed_copy): when it is the snapshot the upload is reported as done with the new
+\* baseline (recovered, same as a plain success); when that read fails too (the connection is
+\* gone) the error stands and the baseline stays old (`own`). With own set, the next upload finds
+\* the server copy different from the baseline and reports a conflict that is only our own
+\* earlier write (a follow-up, see specs/README.md).
 UploadStep(f) ==
     LET r == fs[f]
-        canwrite == r.rem = "same" \/ (r.frc /\ r.rem = "changed")
+        canwrite == (r.rem = "same" /\ (~r.own \/ r.frc)) \/ (r.frc /\ r.rem = "changed")
     IN
     /\ r.live /\ r.uph = "up"
     /\ \/ Set(f, [uph |-> "ack", out |-> "fail"])
-       \/ /\ canwrite /\ FailAfterWrite   \* an error after the write: recovered, see above
-          /\ Set(f, [uph |-> "ack", out |-> "ok", srv |-> r.snap, rem |-> "same"])
+       \/ /\ canwrite /\ FailAfterWrite   \* an error after the write, the server copy read back: recovered
+          /\ Set(f, [uph |-> "ack", out |-> "ok", srv |-> r.snap, rem |-> "same", own |-> FALSE])
+       \/ /\ canwrite /\ FailAfterWrite   \* the same error, and the read back fails too
+          /\ Set(f, [uph |-> "ack", out |-> "fail", srv |-> r.snap, rem |-> "same", own |-> TRUE])
        \/ /\ canwrite
-          /\ Set(f, [uph |-> "ack", out |-> "ok", srv |-> r.snap, rem |-> "same"])
-       \/ /\ ~r.frc /\ r.rem = "changed"
+          /\ Set(f, [uph |-> "ack", out |-> "ok", srv |-> r.snap, rem |-> "same", own |-> FALSE])
+       \/ /\ ~r.frc /\ (r.rem = "changed" \/ (r.own /\ r.rem = "same"))
           /\ Set(f, [uph |-> "ack", out |-> "conflict"])
        \/ /\ r.rem = "notfile"
           /\ Set(f, [uph |-> "ack", out |-> "notfile"])
@@ -268,7 +276,7 @@ Decline(f) ==
 Connecting ==
     /\ link # "Connecting"
     /\ link' = "Connecting"
-    /\ fs' = [f \in Files |-> IF fs[f].dlg THEN [fs[f] EXCEPT !.dlg = FALSE, !.cfl = FALSE] ELSE fs[f]]
+    /\ fs' = [f \in Files |-> IF fs[f].dlg THEN [fs[f] EXCEPT !.dlg = FALSE, !.cfl = FALSE, !.hnd = fs[f].up, !.seen = NoVer, !.why = "Saved", !.whyc = FALSE] ELSE fs[f]]
     /\ UNCHANGED <<proc, crashes, todo, ask, askset>>
 
 \* StopAll(mode, fail, land, chosen): stop_all_keeping ("keep") or stop_all ("discard") on every live
@@ -416,7 +424,7 @@ TypeOK ==
          /\ r.ver \in 0..MaxVer /\ r.srv \in 0..r.ver
          /\ r.up \in 0..MaxVer /\ r.mark \in 0..MaxVer /\ r.hnd \in 0..MaxVer
          /\ r.seen \in -1..MaxVer /\ r.why \in Reasons /\ r.whyc \in BOOLEAN
-         /\ r.rbad \in BOOLEAN
+         /\ r.own \in BOOLEAN /\ r.rbad \in BOOLEAN
          /\ r.uph \in {"idle", "read", "up", "ack"}
 
 \* An edit the server does not have is never removed, except one the user chose to discard.
@@ -463,8 +471,9 @@ SavedEditSettles ==
         (fs[f].live /\ fs[f].ver # fs[f].up)
             ~> (~fs[f].live \/ fs[f].ver = fs[f].up \/ Shown(fs[f]))
 
-\* A conflict reported is a change someone else made (checked with FailAfterWrite in
-\* RemoteEditBaseline.cfg: an upload that errors after its write landed is recovered).
+\* A conflict reported is a change someone else made. Fails with FailAfterWrite (RemoteEditBaseline.cfg):
+\* an upload that errors after its write landed, and whose server copy cannot be read back either,
+\* leaves the baseline old; the next save is reported as changed on the server.
 ConflictIsReal == \A f \in Files : fs[f].out = "conflict" => fs[f].rem = "changed"
 
 \* A conflict is answered (Overwrite or Cancel) or its session ends.
