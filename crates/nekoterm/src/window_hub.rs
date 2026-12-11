@@ -2087,12 +2087,15 @@ pub fn lock_vault_global(idle: bool, cx: &mut App) {
         return;
     };
     cx.spawn(async move |cx| {
-        let was = cx
+        let (was, busy) = cx
             .background_spawn(async move {
                 let v = svc.store().vault();
                 let was = v.is_unlocked();
+                // An unlock (or init, or password change) running now ends locked because of this
+                // lock, and its own message says so: not "nothing to lock".
+                let busy = v.key_operation_running();
                 v.lock();
-                was
+                (was, busy)
             })
             .await;
         let _ = cx.update(|cx| {
@@ -2103,7 +2106,7 @@ pub fn lock_vault_global(idle: bool, cx: &mut App) {
                     "The password vault is locked."
                 };
                 broadcast_vault_locked(Some(msg.into()), cx);
-            } else if !idle {
+            } else if !idle && !busy {
                 toast_active(
                     ToastLevel::Info,
                     "Nothing to lock: the password vault is not unlocked.".into(),

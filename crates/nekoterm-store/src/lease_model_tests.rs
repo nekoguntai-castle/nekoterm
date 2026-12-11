@@ -568,3 +568,140 @@ fn a_lock_during_unlock_is_not_lost() {
     a.vault().unlock("pw").expect("unlock again");
     assert!(a.vault().is_unlocked());
 }
+
+/// Runs `f` on a thread whose key derivation pauses (test hook) until `go` is sent; returns the
+/// receiver that says the derivation is done, the sender to continue, and the join handle.
+fn paused_derivation<R: Send + 'static>(
+    f: impl FnOnce() -> R + Send + 'static,
+) -> (
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+    std::thread::JoinHandle<R>,
+) {
+    let (derived_tx, derived_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let h = std::thread::spawn(move || {
+        crate::vault::test_hook::set_after_derive(move || {
+            let _ = derived_tx.send(());
+            let _ = go_rx.recv();
+        });
+        f()
+    });
+    (derived_rx, go_tx, h)
+}
+
+/// The snapshot of the lock requests is taken first thing in `unlock`: a lock that lands while
+/// `unlock` still waits for the connection (a long write, another handle) is not lost either.
+#[test]
+fn a_lock_while_unlock_waits_for_the_connection_is_not_lost() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let a = Store::open_in_dir(dir.path()).expect("store");
+    a.vault().with_params(weak()).init("pw").expect("init");
+    a.vault().lock();
+    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = {
+        let a = a.clone();
+        std::thread::spawn(move || {
+            let _ = a.with_conn(|_| {
+                let _ = held_tx.send(());
+                let _ = release_rx.recv();
+                Ok(())
+            });
+        })
+    };
+    held_rx.recv().expect("connection held");
+    let a2 = a.clone();
+    let unlocker = std::thread::spawn(move || a2.vault().unlock("pw"));
+    while !a.vault().key_operation_running() {
+        std::thread::yield_now();
+    }
+    a.vault().lock(); // unlock is queued behind the connection and has not read anything yet
+    release_tx.send(()).expect("release");
+    holder.join().expect("holder");
+    let r = unlocker.join().expect("unlock thread");
+    assert!(matches!(r, Err(crate::Error::VaultLocked)), "got {r:?}");
+    assert!(!a.vault().is_unlocked());
+}
+
+#[test]
+fn a_running_key_operation_is_visible_and_ends() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let a = Store::open_in_dir(dir.path()).expect("store");
+    a.vault().with_params(weak()).init("pw").expect("init");
+    a.vault().lock();
+    assert!(!a.vault().key_operation_running());
+    let a2 = a.clone();
+    let (derived, go, h) = paused_derivation(move || a2.vault().unlock("pw"));
+    derived.recv().expect("derived");
+    assert!(a.vault().key_operation_running());
+    go.send(()).expect("go");
+    h.join().expect("join").expect("unlock");
+    assert!(!a.vault().key_operation_running());
+}
+
+/// A password change on a vault that is locked when it starts re-keys the data and leaves the
+/// vault locked, and says so.
+#[test]
+fn a_password_change_on_a_locked_vault_leaves_it_locked() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let a = Store::open_in_dir(dir.path()).expect("store");
+    let v = a.vault().with_params(weak());
+    v.init("old").expect("init");
+    v.lock();
+    let unlocked = v
+        .change_master_password_unlocked("old", "new")
+        .expect("change");
+    assert!(!unlocked && !v.is_unlocked());
+    assert!(matches!(v.unlock("old"), Err(crate::Error::WrongPassword)));
+    v.unlock("new").expect("unlock with the new password");
+}
+
+/// A lock requested while the new key is derived stands: the data is re-keyed, the vault stays locked.
+#[test]
+fn a_lock_during_a_password_change_stands() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let a = Store::open_in_dir(dir.path()).expect("store");
+    let v = a.vault().with_params(weak());
+    v.init("old").expect("init");
+    let v2 = v.clone();
+    let (derived, go, h) =
+        paused_derivation(move || v2.change_master_password_unlocked("old", "new"));
+    derived.recv().expect("derived");
+    v.lock();
+    go.send(()).expect("go");
+    assert!(matches!(h.join().expect("join"), Ok(false)));
+    assert!(!v.is_unlocked());
+    v.unlock("new").expect("unlock with the new password");
+}
+
+/// A password change that is not interrupted leaves the vault unlocked under the new key.
+#[test]
+fn an_uninterrupted_password_change_leaves_the_vault_unlocked() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let a = Store::open_in_dir(dir.path()).expect("store");
+    let v = a.vault().with_params(weak());
+    v.init("old").expect("init");
+    assert!(matches!(
+        v.change_master_password_unlocked("old", "new"),
+        Ok(true)
+    ));
+    assert!(v.is_unlocked());
+}
+
+/// `init` that is locked while it derives creates the vault and leaves it locked.
+#[test]
+fn a_lock_during_init_leaves_the_new_vault_locked() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let a = Store::open_in_dir(dir.path()).expect("store");
+    let v = a.vault().with_params(weak());
+    let v2 = v.clone();
+    let (derived, go, h) = paused_derivation(move || v2.init("pw"));
+    derived.recv().expect("derived");
+    v.lock();
+    go.send(()).expect("go");
+    let r = h.join().expect("join");
+    assert!(matches!(r, Err(crate::Error::VaultLocked)), "got {r:?}");
+    assert!(v.is_initialised().expect("initialised") && !v.is_unlocked());
+    v.unlock("pw").expect("unlock");
+}

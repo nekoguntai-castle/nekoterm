@@ -33,8 +33,8 @@ use crate::util::now_ms;
 const VERIFIER_PLAINTEXT: &[u8] = b"nekoterm-vault-verifier-v1";
 const VERIFIER_AAD: &[u8] = b"nekoterm-vault-verifier";
 
-/// Test-only hook on the thread that runs `unlock`: runs once, after the key was derived and
-/// before it is stored, so a test can land a `lock` in that window without timing.
+/// Test-only hook on the thread that runs `unlock`, `init` or `change_master_password`: runs once,
+/// after the (new) key was derived and before it is stored, so a test can land a `lock` in that window without timing.
 #[cfg(test)]
 pub(crate) mod test_hook {
     use std::cell::RefCell;
@@ -154,10 +154,6 @@ impl Vault {
         self.slot().clone()
     }
 
-    fn set_cached(&self, key: Key, ident: Vec<u8>) {
-        *self.slot() = Some(CachedKey { key, ident });
-    }
-
     fn clear_if(&self, ident: &[u8]) {
         let mut g = self.slot();
         if g.as_ref().is_some_and(|c| c.ident == ident) {
@@ -255,7 +251,13 @@ impl Vault {
     }
 
     /// Create the vault with a master password and leave it unlocked.
+    ///
+    /// A lock requested while it runs (see [`Vault::unlock`]) leaves the new vault locked and the call
+    /// returns [`Error::VaultLocked`] (the vault exists; unlock it with the new password).
     pub fn init(&self, master_password: &str) -> Result<()> {
+        let ls = &self.store.inner.lock_state;
+        let requests = ls.lock_requests();
+        let _op = ls.key_op();
         if master_password.is_empty() {
             return Err(Error::Invalid("master password must not be empty".into()));
         }
@@ -264,6 +266,8 @@ impl Vault {
         }
         let salt = crypto::new_salt()?;
         let key = crypto::derive_key(master_password, &salt, self.params)?;
+        #[cfg(test)]
+        test_hook::after_derive();
         let (nonce, ct) = crypto::seal(&key, VERIFIER_AAD, VERIFIER_PLAINTEXT)?;
         let ident = ident_of(&salt, &nonce);
         let pinned = self.store.with_tx_then(
@@ -279,14 +283,23 @@ impl Vault {
                 crate::secrets::pin_vault_if_unresolved(tx)
             },
             |pinned| {
-                self.set_cached(key, ident);
-                pinned
+                // Under the slot mutex, which `lock` also holds when it counts its request.
+                let mut slot = self.slot();
+                let locked_meanwhile = ls.lock_requests() != requests;
+                if !locked_meanwhile {
+                    *slot = Some(CachedKey { key, ident });
+                }
+                (pinned, locked_meanwhile)
             },
         )?;
+        let (pinned, locked_meanwhile) = pinned;
         if pinned {
             self.store.notify(&crate::settings::SettingsChange {
                 keys: vec!["secret_backend_resolved".into()],
             });
+        }
+        if locked_meanwhile {
+            return Err(Error::VaultLocked);
         }
         Ok(())
     }
@@ -314,13 +327,16 @@ impl Vault {
 
     /// Derive the key and keep it in memory. `WrongPassword` if it does not match.
     pub fn unlock(&self, master_password: &str) -> Result<()> {
+        // Count lock requests from the very start (before anything that can wait, such as the
+        // connection mutex): a `lock` that lands while the key is being derived finds no key to
+        // drop and moves nothing, and must not be undone below.
+        let ls = &self.store.inner.lock_state;
+        let requests = ls.lock_requests();
+        let _op = ls.key_op();
         let meta = self
             .store
             .with_conn(read_meta_on)?
             .ok_or(Error::VaultNotInitialised)?;
-        // Count lock requests from before the derivation: a `lock` that lands while the key is
-        // being derived finds no key to drop and moves nothing, and must not be undone below.
-        let requests = self.store.inner.lock_state.lock_requests();
         let key = Self::verified_key(&meta, master_password)?;
         #[cfg(test)]
         test_hook::after_derive();
@@ -347,6 +363,13 @@ impl Vault {
         })
     }
 
+    /// Whether an `unlock`, `init` or `change_master_password` is running on this store right now
+    /// (any handle). A `lock` made then is not "nothing to lock": it makes that operation leave the
+    /// vault locked.
+    pub fn key_operation_running(&self) -> bool {
+        self.store.inner.lock_state.key_ops_running()
+    }
+
     /// Forget the key (zeroised on drop).
     ///
     /// Advances the lock generation and wipes every lease on decrypted secrets (`lease.rs`)
@@ -355,9 +378,13 @@ impl Vault {
     /// A lock requested while [`Vault::unlock`] is deriving its key finds no key to drop, but it is
     /// counted: that unlock then fails with [`Error::VaultLocked`] and the vault stays locked.
     ///
-    /// When this call dropped the key, it returns only after it has called every observer
+    /// When this call took the key, it returns only after it has called every observer
     /// registered before it (`LockState::deliver_all`), whatever other threads are delivering.
     pub fn lock(&self) {
+        debug_assert!(
+            !crate::secrets::store_lock_held(),
+            "Vault::lock must not be called while this thread holds the connection mutex"
+        );
         let had = {
             let mut slot = self.slot();
             self.store.inner.lock_state.count_lock_request();
@@ -377,6 +404,18 @@ impl Vault {
     /// unlocked with the new key. Truncates the WAL afterwards so old
     /// ciphertexts and the old salt do not linger on disk.
     pub fn change_master_password(&self, old: &str, new: &str) -> Result<()> {
+        self.change_master_password_unlocked(old, new).map(drop)
+    }
+
+    /// As [`Vault::change_master_password`], and says whether the vault is unlocked afterwards.
+    /// The data is always re-encrypted; the new key is cached (vault left unlocked) only if the
+    /// vault was unlocked under the old key when the call began and no lock was requested since.
+    /// Called on a locked vault, or locked meanwhile (idle timer, "Lock now"), it leaves the vault
+    /// locked and returns `Ok(false)`.
+    pub fn change_master_password_unlocked(&self, old: &str, new: &str) -> Result<bool> {
+        let ls = &self.store.inner.lock_state;
+        let requests = ls.lock_requests();
+        let _op = ls.key_op();
         if new.is_empty() {
             return Err(Error::Invalid("master password must not be empty".into()));
         }
@@ -393,9 +432,11 @@ impl Vault {
         let new_params = self.params.max_with(meta.params);
         let new_salt = crypto::new_salt()?;
         let new_key = crypto::derive_key(new, &new_salt, new_params)?;
+        #[cfg(test)]
+        test_hook::after_derive();
         let (vn, vc) = crypto::seal(&new_key, VERIFIER_AAD, VERIFIER_PLAINTEXT)?;
         let new_ident = ident_of(&new_salt, &vn);
-        self.store.with_tx_then(
+        let unlocked = self.store.with_tx_then(
             |tx| {
                 let Some(now_meta) = read_meta_on(tx)? else {
                     self.clear_if(&old_ident);
@@ -430,18 +471,22 @@ impl Vault {
             },
             |new_key| {
                 let mut g = self.slot();
-                let still_unlocked = g.as_ref().is_some_and(|c| c.ident == old_ident);
-                if still_unlocked || !was_unlocked {
+                let keep = was_unlocked
+                    && ls.lock_requests() == requests
+                    && g.as_ref().is_some_and(|c| c.ident == old_ident);
+                if keep {
                     *g = Some(CachedKey {
                         key: new_key,
                         ident: new_ident,
                     });
                 }
-                // else: locked while re-keying: the data is under the new password, the vault stays locked.
+                // else: locked at the start, or a lock was requested while re-keying: the data is
+                // under the new password, the vault stays locked.
+                keep
             },
         )?;
         self.store.checkpoint();
-        Ok(())
+        Ok(unlocked)
     }
 
     /// Destroy the vault and every secret in it (the "forgot master password"
