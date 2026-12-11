@@ -2087,7 +2087,7 @@ pub fn lock_vault_global(idle: bool, cx: &mut App) {
         return;
     };
     cx.spawn(async move |cx| {
-        let (was, chosen) = cx
+        let (was, chosen, vault_exists) = cx
             .background_spawn(async move {
                 let v = svc.store().vault();
                 let was = v.is_unlocked();
@@ -2096,6 +2096,7 @@ pub fn lock_vault_global(idle: bool, cx: &mut App) {
                 (
                     was,
                     s.map(|s| (s.secret_backend, s.secret_backend_resolved)),
+                    svc.store().vault().is_initialised().ok(),
                 )
             })
             .await;
@@ -2115,6 +2116,7 @@ pub fn lock_vault_global(idle: bool, cx: &mut App) {
                             crate::settings_ui::secrets_where::nothing_to_lock_text(
                                 choice,
                                 resolved,
+                                vault_exists,
                                 nekoterm_core::platform::keychain_names(),
                             )
                         }

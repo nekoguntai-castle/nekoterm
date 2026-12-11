@@ -31,3 +31,8 @@ set a master password.
   dialog (that guard is per dialog); the store's own lock and `MigrationReport.choice_changed`
   keep the data safe.
 - Not seen on screen.
+
+Review round: the switch button is disabled while the write runs (`switching`); a missing store
+shows a status; the window says passwords saved earlier in the OS store stay there while the vault
+has no master password; the lock toast also says "no vault" for an unsettled Automatic with no
+vault; the portability text no longer overstates Import / export.

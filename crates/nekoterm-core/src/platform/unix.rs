@@ -1073,6 +1073,7 @@ pub(super) fn keychain_names() -> super::KeychainNames {
     super::KeychainNames {
         store: "the macOS Keychain",
         protection: "your Mac login",
+        may_ask_unlock: false,
     }
 }
 
@@ -1081,5 +1082,6 @@ pub(super) fn keychain_names() -> super::KeychainNames {
     super::KeychainNames {
         store: "the system secret service (keyring)",
         protection: "your desktop login",
+        may_ask_unlock: true,
     }
 }

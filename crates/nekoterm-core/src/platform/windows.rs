@@ -906,5 +906,6 @@ pub(super) fn keychain_names() -> super::KeychainNames {
     super::KeychainNames {
         store: "Windows Credential Manager",
         protection: "your Windows sign-in",
+        may_ask_unlock: false,
     }
 }
