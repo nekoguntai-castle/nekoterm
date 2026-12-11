@@ -83,8 +83,11 @@ the vault (`clear_if`, then `bump_changed`: `fetch_add`, `changed_at.store`, `pe
 unlock; when the connection is released the task calls `deliver` (`pending.swap`, then the
 snapshot of the observers, then each observer, one step each). Each critical section under a
 mutex is one step; each separate atomic operation is a step of its own. The environment re-keys the
-vault from another handle. `SecretsLease.cfg` (one lock, two tasks) runs on pull requests,
-`SecretsLeaseBig.cfg` (two locks, so a lock, an unlock and a second lock) nightly.
+vault from another handle. `SecretsLease.cfg` (one lock, no unlock, leases and watches with release and drop; 6 s) and `SecretsLeaseUnlock.cfg`
+(unlocks, leases only; 2 s) run on pull requests with the two liveness configs and the two `Spurious` configs (about 30 s together);
+`SecretsLeaseBig.cfg` (two locks with an unlock between, leases only; about 2 min) runs nightly. Unlocks multiply the state count, so they are off in the configs
+that do not look at them. Which mutants each config kills: `SecretsLease.cfg` m1, m2, m5, m6, m8, m9, m10; `SecretsLeaseUnlock.cfg` m3, m4, m12, m16-m19;
+the liveness configs m8L, m9L, m11L; the `Spurious` configs m15 (watch) and m14 (lease); `SecretsLeaseBig.cfg` m7 and m13 (they need two key drops).
 
 Must never happen (invariants):
 
