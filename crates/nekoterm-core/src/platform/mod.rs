@@ -1454,6 +1454,13 @@ mod tests {
             "x.snap",
             "photo.png",
             "a.out",
+            "run.sh",
+            "x.bash",
+            "x.py",
+            "x.pl",
+            "x.rb",
+            "page.html",
+            "page.htm",
         ] {
             assert!(!is_text_edit_name(bad), "should refuse {bad}");
         }
@@ -1463,10 +1470,8 @@ mod tests {
             "README.md",
             ".env",
             ".bashrc",
-            "script.sh",
             "main.rs",
             "data.json",
-            "Makefile",
         ] {
             assert!(is_text_edit_name(ok), "should allow {ok}");
         }
