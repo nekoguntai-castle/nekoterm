@@ -3740,7 +3740,8 @@ mod tests {
     /// shortens it); writing through `IndexMut` or reading a range past its end must not panic.
     fn compacted_row() -> alacritty_terminal::grid::Row<alacritty_terminal::term::cell::Cell> {
         use alacritty_terminal::index::Column;
-        let mut row = alacritty_terminal::grid::Row::<alacritty_terminal::term::cell::Cell>::new(80);
+        let mut row =
+            alacritty_terminal::grid::Row::<alacritty_terminal::term::cell::Cell>::new(80);
         row[Column(0)].c = 'a';
         row[Column(1)].c = 'b';
         assert!(row.compact() > 0);
@@ -3769,8 +3770,11 @@ mod tests {
         assert_eq!(row[Column(0)..Column(80)][1].c, 'b');
         assert!(row[Column(79)..].is_empty());
         // Writes make the cells exist.
-        assert_eq!(row[Column(10)..Column(20)].len(), 10);
-        assert_eq!(row[..Column(30)].len(), 30);
-        assert_eq!(row[..=Column(39)].len(), 40);
+        assert_eq!(row[Column(10)..Column(20)].iter_mut().count(), 10);
+        assert_eq!(row[..Column(30)].iter_mut().count(), 30);
+        assert_eq!(row[..=Column(39)].iter_mut().count(), 40);
+        assert_eq!(row[Column(45)..].iter_mut().count(), 0);
+        assert_eq!(row.len(), 45);
+        assert_eq!(row[Column(1)].c, 'b');
     }
 }

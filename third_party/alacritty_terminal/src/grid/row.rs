@@ -37,6 +37,15 @@ impl<T: PartialEq + GridCell> PartialEq for Row<T> {
 }
 
 impl<T: Default> Row<T> {
+    /// NekoTerm patch: make sure the row has at least `len` cells; a compacted history row is
+    /// shorter than the grid is wide, and the cells it lost are default cells.
+    #[inline]
+    fn grow_to(&mut self, len: usize) {
+        if self.inner.len() < len {
+            self.inner.resize_with(len, T::default);
+        }
+    }
+
     /// Create a new terminal row.
     ///
     /// Ideally the `template` should be `Copy` in all performance sensitive scenarios.
@@ -289,9 +298,10 @@ impl<T: GridCell> Index<Column> for Row<T> {
     }
 }
 
-impl<T: GridCell> IndexMut<Column> for Row<T> {
+impl<T: GridCell + Default> IndexMut<Column> for Row<T> {
     #[inline]
     fn index_mut(&mut self, index: Column) -> &mut T {
+        self.grow_to(index.0 + 1);
         self.occ = max(self.occ, *index + 1);
         &mut self.inner[index.0]
     }
@@ -300,15 +310,20 @@ impl<T: GridCell> IndexMut<Column> for Row<T> {
 impl<T> Index<Range<Column>> for Row<T> {
     type Output = [T];
 
+    /// NekoTerm patch: cells past the end of a compacted row are default cells; the slice stops
+    /// at the stored ones.
     #[inline]
     fn index(&self, index: Range<Column>) -> &[T] {
-        &self.inner[(index.start.0)..(index.end.0)]
+        let end = min(index.end.0, self.inner.len());
+        let start = min(index.start.0, end);
+        &self.inner[start..end]
     }
 }
 
-impl<T> IndexMut<Range<Column>> for Row<T> {
+impl<T: Default> IndexMut<Range<Column>> for Row<T> {
     #[inline]
     fn index_mut(&mut self, index: Range<Column>) -> &mut [T] {
+        self.grow_to(index.end.0);
         self.occ = max(self.occ, *index.end);
         &mut self.inner[(index.start.0)..(index.end.0)]
     }
@@ -317,15 +332,17 @@ impl<T> IndexMut<Range<Column>> for Row<T> {
 impl<T> Index<RangeTo<Column>> for Row<T> {
     type Output = [T];
 
+    /// NekoTerm patch: see `Index<Range<Column>>`.
     #[inline]
     fn index(&self, index: RangeTo<Column>) -> &[T] {
-        &self.inner[..(index.end.0)]
+        &self.inner[..min(index.end.0, self.inner.len())]
     }
 }
 
-impl<T> IndexMut<RangeTo<Column>> for Row<T> {
+impl<T: Default> IndexMut<RangeTo<Column>> for Row<T> {
     #[inline]
     fn index_mut(&mut self, index: RangeTo<Column>) -> &mut [T] {
+        self.grow_to(index.end.0);
         self.occ = max(self.occ, *index.end);
         &mut self.inner[..(index.end.0)]
     }
@@ -334,15 +351,17 @@ impl<T> IndexMut<RangeTo<Column>> for Row<T> {
 impl<T> Index<RangeFrom<Column>> for Row<T> {
     type Output = [T];
 
+    /// NekoTerm patch: see `Index<Range<Column>>`.
     #[inline]
     fn index(&self, index: RangeFrom<Column>) -> &[T] {
-        &self.inner[(index.start.0)..]
+        &self.inner[min(index.start.0, self.inner.len())..]
     }
 }
 
-impl<T> IndexMut<RangeFrom<Column>> for Row<T> {
+impl<T: Default> IndexMut<RangeFrom<Column>> for Row<T> {
     #[inline]
     fn index_mut(&mut self, index: RangeFrom<Column>) -> &mut [T] {
+        self.grow_to(index.start.0);
         self.occ = self.len();
         &mut self.inner[(index.start.0)..]
     }
@@ -368,15 +387,17 @@ impl<T> IndexMut<RangeFull> for Row<T> {
 impl<T> Index<RangeToInclusive<Column>> for Row<T> {
     type Output = [T];
 
+    /// NekoTerm patch: see `Index<Range<Column>>`.
     #[inline]
     fn index(&self, index: RangeToInclusive<Column>) -> &[T] {
-        &self.inner[..=(index.end.0)]
+        &self.inner[..min(index.end.0 + 1, self.inner.len())]
     }
 }
 
-impl<T> IndexMut<RangeToInclusive<Column>> for Row<T> {
+impl<T: Default> IndexMut<RangeToInclusive<Column>> for Row<T> {
     #[inline]
     fn index_mut(&mut self, index: RangeToInclusive<Column>) -> &mut [T] {
+        self.grow_to(index.end.0 + 1);
         self.occ = max(self.occ, *index.end + 1);
         &mut self.inner[..=(index.end.0)]
     }
