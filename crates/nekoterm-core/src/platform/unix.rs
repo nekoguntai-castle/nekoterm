@@ -374,6 +374,11 @@ fn editor_command(path: &Path) -> std::io::Result<std::process::Command> {
     editor_command_with(path, visual.as_deref(), editor.as_deref())
 }
 
+#[cfg(not(target_os = "macos"))]
+fn file_name(p: &Path) -> &str {
+    p.file_name().and_then(|n| n.to_str()).unwrap_or("")
+}
+
 /// [`editor_command`] for given `$VISUAL` and `$EDITOR` values.
 #[cfg(not(target_os = "macos"))]
 fn editor_command_with(
@@ -386,8 +391,14 @@ fn editor_command_with(
         let mut c = crate::platform::child_command(prog);
         c.args(args);
         c
-    } else {
+    } else if super::is_text_edit_name(file_name(path)) {
         crate::platform::child_command("xdg-open")
+    } else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "No graphical editor is set ($VISUAL or $EDITOR), and the desktop might start this \
+             kind of file instead of showing it. Set $VISUAL to an editor, or open the file by hand.",
+        ));
     };
     cmd.arg(&arg);
     Ok(cmd)
