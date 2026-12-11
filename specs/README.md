@@ -26,7 +26,7 @@ tasks) runs on pull requests, `SshPoolBig.cfg` (three tasks) nightly.
 Assumptions: a leader's connect eventually ends, with a connection or an error (a password prompt
 nobody answers keeps followers waiting, which is the intended behaviour); spawned disconnects run.
 
-The model-based test `crates/nekoterm-core/src/ssh/pool_model_tests.rs` is the link to the code. It
+The model-based test `crates/nekoterm-core/src/ssh/pool/tests/model.rs` is the link to the code. It
 drives the real pool (against an in-process SSH server) through random sequences of the same
 actions and checks the same invariants through the public API after each one. It runs each
 action to completion, plus one leader and follower pair at a time, so it covers far fewer
@@ -179,7 +179,7 @@ recovered or not at random and counts the false conflicts it reports (`known_fal
 
 Not modelled in any config: a server change that is also an own write on top of another change.
 
-The model-based test `crates/nekoterm/src/files/edit_model_tests.rs` is the link to the code. It
+The model-based test `crates/nekoterm/src/files/edit/tests/model.rs` is the link to the code. It
 drives the real `EditManager`, `EditSession`, `poll_step`, `link_step`, `stop_plan`,
 `stop_all_keeping` and `sweep_stale_sessions` on real files in a temporary folder through random
 sequences of the model's actions, with a stand-in server, and checks the safety invariants after
