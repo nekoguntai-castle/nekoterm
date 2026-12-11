@@ -1,8 +1,8 @@
 //! Tailscale peer discovery via `tailscale status --json`.
 
 use super::{
-    DiscoveredHost, HostConnect, HostPlatform, HostSource, LOCAL_TIMEOUT, MAX_ITEMS,
-    MAX_TAGS_PER_HOST, RunOutcome, SourceStatus, run_bounded_cmd, sanitize_text, sort_hosts,
+    DiscoveredHost, HostConnect, HostPlatform, HostSource, LOCAL_TIMEOUT, MAX_TAGS_PER_HOST,
+    PROBE_ITEMS, RunOutcome, SourceStatus, run_bounded_cmd, sanitize_text, sort_hosts,
     validate_host_or_ip,
 };
 use serde::Deserialize;
@@ -118,7 +118,7 @@ pub fn parse_status_json(stdout: &str) -> Result<(SourceStatus, Vec<DiscoveredHo
     let mut hosts = Vec::new();
     if let Some(peers) = parsed.peer {
         for (map_key, peer) in peers {
-            if hosts.len() >= MAX_ITEMS {
+            if hosts.len() >= PROBE_ITEMS {
                 break;
             }
             let raw_id = peer.id.as_deref().unwrap_or(map_key.as_str());

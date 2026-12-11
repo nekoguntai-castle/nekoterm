@@ -22,6 +22,22 @@ pub const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(4);
 pub const MAX_STDOUT_BYTES: usize = 1024 * 1024;
 /// Maximum discovered items per runtime to keep UI lists bounded.
 pub const MAX_ITEMS: usize = 512;
+/// How many rows a parser reads before it stops: one more than [`MAX_ITEMS`], so a list that
+/// was cut can be told from one that fit exactly (see [`cap_list`]).
+pub const PROBE_ITEMS: usize = MAX_ITEMS + 1;
+
+/// Keep the first [`MAX_ITEMS`] of `list`. Returns whether anything was left out, so a dialog
+/// can say "first 512 shown" instead of presenting the cut list as the whole one.
+pub fn cap_list<T>(list: &mut Vec<T>) -> bool {
+    let cut = list.len() > MAX_ITEMS;
+    list.truncate(MAX_ITEMS);
+    cut
+}
+
+/// The line that says a list was cut (None when it was not).
+pub fn cut_notice(cut: bool) -> Option<String> {
+    cut.then(|| format!("First {MAX_ITEMS} shown; more exist and are not listed."))
+}
 
 /// The shell a container attach starts.
 pub const DEFAULT_SHELL: &str = "/bin/sh";
@@ -147,10 +163,14 @@ pub struct DiscoveryResult {
     /// Whether `DOCKER_HOST` was set when the list was made (shown with a `default` context).
     pub docker_host_set: bool,
     pub docker: Vec<DockerContainer>,
+    /// More containers exist than `docker` holds (the list was cut at [`MAX_ITEMS`]).
+    pub docker_cut: bool,
     pub kube_status: ToolStatus,
     /// The kubectl context the pod list was made under.
     pub kube_context: Option<String>,
     pub kube: Vec<KubePod>,
+    /// More pods exist than `kube` holds (the list was cut at [`MAX_ITEMS`]).
+    pub kube_cut: bool,
 }
 
 /// Where a container shell attaches: the one value the listing builds, the attach runs, the pane
@@ -564,7 +584,7 @@ pub fn attach_spawn_spec(
 pub fn parse_docker_ps(stdout: &str, context: Option<&str>) -> Vec<DockerContainer> {
     let mut out = Vec::new();
     for line in stdout.lines() {
-        if out.len() >= MAX_ITEMS {
+        if out.len() >= PROBE_ITEMS {
             break;
         }
         let line = line.trim_end_matches('\r');
@@ -608,7 +628,7 @@ pub fn parse_docker_ps(stdout: &str, context: Option<&str>) -> Vec<DockerContain
 pub fn parse_kubectl_pods(stdout: &str, context: Option<&str>) -> Vec<KubePod> {
     let mut out = Vec::new();
     for line in stdout.lines() {
-        if out.len() >= MAX_ITEMS {
+        if out.len() >= PROBE_ITEMS {
             break;
         }
         let trimmed = line.trim();
@@ -822,7 +842,7 @@ fn run_real(program: &str, args: &[String]) -> RunOutcome {
 
 /// Discover Docker containers locally, under the docker context current now (captured first and
 /// passed explicitly, so the list and every attach from it name the same context).
-pub fn discover_docker() -> (ToolStatus, Option<String>, Vec<DockerContainer>) {
+pub fn discover_docker() -> (ToolStatus, Option<String>, Vec<DockerContainer>, bool) {
     discover_docker_with(&mut run_real)
 }
 
@@ -830,47 +850,49 @@ pub fn discover_docker() -> (ToolStatus, Option<String>, Vec<DockerContainer>) {
 /// that context, then each item carries it.
 fn discover_docker_with(
     run: &mut dyn FnMut(&str, &[String]) -> RunOutcome,
-) -> (ToolStatus, Option<String>, Vec<DockerContainer>) {
+) -> (ToolStatus, Option<String>, Vec<DockerContainer>, bool) {
     let probe = run("docker", &["context".to_string(), "show".to_string()]);
     let context = match pin_docker_context(probe) {
         Ok(c) => c,
-        Err(status) => return (status, None, Vec::new()),
+        Err(status) => return (status, None, Vec::new(), false),
     };
     match run("docker", &docker_list_args(context.as_deref())) {
         RunOutcome::Ok(out) => {
-            let list = parse_docker_ps(&out, context.as_deref());
-            (ToolStatus::Ok, context, list)
+            let mut list = parse_docker_ps(&out, context.as_deref());
+            let cut = cap_list(&mut list);
+            (ToolStatus::Ok, context, list, cut)
         }
-        RunOutcome::NotFound => (ToolStatus::Unavailable, None, Vec::new()),
-        RunOutcome::Failed(msg) => (ToolStatus::Error(msg), context, Vec::new()),
+        RunOutcome::NotFound => (ToolStatus::Unavailable, None, Vec::new(), false),
+        RunOutcome::Failed(msg) => (ToolStatus::Error(msg), context, Vec::new(), false),
     }
 }
 
 /// Discover Kubernetes pods across all namespaces, under the kubectl context current now
 /// (captured first and passed explicitly, like [`discover_docker`]).
-pub fn discover_kubectl() -> (ToolStatus, Option<String>, Vec<KubePod>) {
+pub fn discover_kubectl() -> (ToolStatus, Option<String>, Vec<KubePod>, bool) {
     discover_kubectl_with(&mut run_real)
 }
 
 /// The kubectl probe, list and parse, with the runner given.
 fn discover_kubectl_with(
     run: &mut dyn FnMut(&str, &[String]) -> RunOutcome,
-) -> (ToolStatus, Option<String>, Vec<KubePod>) {
+) -> (ToolStatus, Option<String>, Vec<KubePod>, bool) {
     let probe = run(
         "kubectl",
         &["config".to_string(), "current-context".to_string()],
     );
     let context = match pin_kube_context(probe) {
         Ok(c) => c,
-        Err(status) => return (status, None, Vec::new()),
+        Err(status) => return (status, None, Vec::new(), false),
     };
     match run("kubectl", &kubectl_list_args(context.as_deref())) {
         RunOutcome::Ok(out) => {
-            let pods = parse_kubectl_pods(&out, context.as_deref());
-            (ToolStatus::Ok, context, pods)
+            let mut pods = parse_kubectl_pods(&out, context.as_deref());
+            let cut = cap_list(&mut pods);
+            (ToolStatus::Ok, context, pods, cut)
         }
-        RunOutcome::NotFound => (ToolStatus::Unavailable, None, Vec::new()),
-        RunOutcome::Failed(msg) => (ToolStatus::Error(msg), context, Vec::new()),
+        RunOutcome::NotFound => (ToolStatus::Unavailable, None, Vec::new(), false),
+        RunOutcome::Failed(msg) => (ToolStatus::Error(msg), context, Vec::new(), false),
     }
 }
 
@@ -879,18 +901,21 @@ pub fn discover_all() -> DiscoveryResult {
     std::thread::scope(|s| {
         let docker_job = s.spawn(discover_docker);
         let kube_job = s.spawn(discover_kubectl);
-        let (docker_status, docker_context, docker) = docker_job.join().unwrap_or_else(|_| {
-            (
-                ToolStatus::Error("docker discovery panicked".into()),
-                None,
-                Vec::new(),
-            )
-        });
-        let (kube_status, kube_context, kube) = kube_job.join().unwrap_or_else(|_| {
+        let (docker_status, docker_context, docker, docker_cut) =
+            docker_job.join().unwrap_or_else(|_| {
+                (
+                    ToolStatus::Error("docker discovery panicked".into()),
+                    None,
+                    Vec::new(),
+                    false,
+                )
+            });
+        let (kube_status, kube_context, kube, kube_cut) = kube_job.join().unwrap_or_else(|_| {
             (
                 ToolStatus::Error("kubectl discovery panicked".into()),
                 None,
                 Vec::new(),
+                false,
             )
         });
         DiscoveryResult {
@@ -898,9 +923,11 @@ pub fn discover_all() -> DiscoveryResult {
             docker_context,
             docker_host_set: docker_host_set(),
             docker,
+            docker_cut,
             kube_status,
             kube_context,
             kube,
+            kube_cut,
         }
     })
 }
@@ -932,6 +959,30 @@ mod tests {
         assert_eq!(list[0].display_name, "web-app");
         assert_eq!(list[0].image, "nginx:1.25");
         assert_eq!(list[0].status, "Up 2 hours");
+    }
+
+    #[test]
+    fn a_list_longer_than_the_cap_says_it_was_cut() {
+        let row = |i: usize| format!("abc{i:06}\tweb{i}\timg\tUp\trunning\n");
+        let fits: String = (0..512).map(row).collect();
+        let over: String = (0..600).map(row).collect();
+        let calls = std::cell::Cell::new(0);
+        let mut run = |_: &str, a: &[String]| {
+            calls.set(calls.get() + 1);
+            if a.first().map(String::as_str) == Some("context") {
+                RunOutcome::Ok("default\n".into())
+            } else if calls.get() < 3 {
+                RunOutcome::Ok(fits.clone())
+            } else {
+                RunOutcome::Ok(over.clone())
+            }
+        };
+        let (_, _, items, cut) = discover_docker_with(&mut run);
+        assert_eq!(items.len(), 512);
+        assert!(!cut, "exactly 512 is not a cut list");
+        let (_, _, items, cut) = discover_docker_with(&mut run);
+        assert_eq!(items.len(), 512);
+        assert!(cut, "600 rows listed as 512 must say so");
     }
 
     #[test]
@@ -1393,7 +1444,7 @@ mod tests {
     #[test]
     fn r5_the_captured_docker_context_is_the_one_listed_and_attached() {
         let mut calls = Vec::new();
-        let (status, ctx, items) = discover_docker_with(&mut fake(
+        let (status, ctx, items, _) = discover_docker_with(&mut fake(
             RunOutcome::Ok("ctx-a\n".into()),
             "abc\tweb\timg\tUp\trunning\ndef\tdb\timg\tUp\trunning\n",
             &mut calls,
@@ -1418,7 +1469,7 @@ mod tests {
             RunOutcome::Failed("timed out".into()),
         ] {
             let mut calls = Vec::new();
-            let (status, _, items) = discover_docker_with(&mut fake(probe, "x", &mut calls));
+            let (status, _, items, _) = discover_docker_with(&mut fake(probe, "x", &mut calls));
             assert!(matches!(status, ToolStatus::Error(_)), "{status:?}");
             assert!(items.is_empty());
             assert_eq!(calls.len(), 1, "no listing after a refused context");
@@ -1428,7 +1479,7 @@ mod tests {
     #[test]
     fn r5_the_captured_kube_context_is_the_one_listed_and_attached() {
         let mut calls = Vec::new();
-        let (status, ctx, pods) = discover_kubectl_with(&mut fake(
+        let (status, ctx, pods, _) = discover_kubectl_with(&mut fake(
             RunOutcome::Ok("prod@eks\n".into()),
             "shop api-0 Running api,sidecar\nshop api-1 Running api\n",
             &mut calls,
@@ -1455,7 +1506,7 @@ mod tests {
         }
         // No current context set: listed without one, and said so (ctx None).
         let mut calls = Vec::new();
-        let (status, ctx, _) = discover_kubectl_with(&mut fake(
+        let (status, ctx, _, _) = discover_kubectl_with(&mut fake(
             RunOutcome::Failed("error: current-context is not set".into()),
             "",
             &mut calls,
@@ -1464,7 +1515,7 @@ mod tests {
         assert_eq!(calls[1].1, kubectl_list_args(None));
         // A failed check: an error, nothing listed.
         let mut calls = Vec::new();
-        let (status, _, _) = discover_kubectl_with(&mut fake(
+        let (status, _, _, _) = discover_kubectl_with(&mut fake(
             RunOutcome::Failed("command timed out".into()),
             "",
             &mut calls,

@@ -54,6 +54,12 @@ pub enum StartKind {
     Edited,
 }
 
+/// The bookmark a tab belongs to: its own, unless the user retargeted the tab ("Edit and retry"),
+/// which makes it a different place. The one rule for every remote view's `bookmark_id`.
+pub fn bookmark_if_unedited(edited: bool, bookmark: Option<&str>) -> Option<&str> {
+    if edited { None } else { bookmark }
+}
+
 /// The down-period state of one remote tab. `E` is the view's edit form.
 pub struct Down<E> {
     /// The "edit and retry" form of the banner. Only meaningful while the session is down.
@@ -544,6 +550,29 @@ mod tests {
         let mut up = D::new();
         up.banner_shown_again(false, t0);
         assert!(up.gate.is_none());
+    }
+
+    #[test]
+    fn an_edited_tab_belongs_to_no_bookmark() {
+        assert_eq!(bookmark_if_unedited(false, Some("b1")), Some("b1"));
+        assert_eq!(bookmark_if_unedited(true, Some("b1")), None);
+        assert_eq!(bookmark_if_unedited(false, None), None);
+    }
+
+    /// Audit 3 P7: the RDP/VNC view answers `bookmark_id` through the same rule as the SSH view.
+    #[test]
+    fn both_views_answer_bookmark_id_through_the_one_rule() {
+        for (name, src) in [
+            ("ssh_view.rs", include_str!("ssh_view.rs")),
+            (
+                "remote_desktop_view.rs",
+                include_str!("remote_desktop_view.rs"),
+            ),
+        ] {
+            let at = src.find("pub fn bookmark_id(").expect(name);
+            let body = &src[at..src.len().min(at + 300)];
+            assert!(body.contains("bookmark_if_unedited"), "{name}: {body}");
+        }
     }
 
     #[test]

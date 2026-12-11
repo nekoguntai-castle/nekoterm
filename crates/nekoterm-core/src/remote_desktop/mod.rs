@@ -87,6 +87,31 @@ pub struct CertificateInfo {
 /// Callback invoked during TLS handshake to verify or approve a server certificate.
 pub type CertVerifyCallback = Arc<dyn Fn(&CertificateInfo) -> Result<(), String> + Send + Sync>;
 
+/// What [`CertPins::pin_if_absent`] found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PinOutcome {
+    /// Nothing was pinned for the host and port; this fingerprint is now.
+    Pinned,
+    /// Something was already pinned (a record that cannot be read back is an `Err`, not this);
+    /// nothing was written. The caller compares.
+    Existing(String),
+}
+
+/// Where RDP leaf-certificate fingerprints are remembered (trust on first use). The fingerprint is
+/// the `SHA256:<base64-no-pad>` text of [`CertificateInfo::fingerprint`]. Hosts compare
+/// case-insensitively. Every `Err` means "cannot tell": the caller refuses the connection, it never
+/// treats that as "nothing pinned".
+pub trait CertPins: Send + Sync {
+    /// The fingerprint pinned for `host:port` (`Ok(None)`: really nothing). Called inside the TLS
+    /// handshake, so it must not block: answer from a snapshot taken before the connection started.
+    fn pinned(&self, host: &str, port: u16) -> Result<Option<String>, String>;
+    /// Pin `fingerprint` for `host:port` only if nothing is pinned for it, in one atomic step
+    /// (compare and set). Never replaces a record. May block: the engine calls it off the
+    /// async workers, after the handshake succeeded and before any credential is sent.
+    fn pin_if_absent(&self, host: &str, port: u16, fingerprint: &str)
+    -> Result<PinOutcome, String>;
+}
+
 /// Connection parameters for a VNC or RDP session.
 #[derive(Clone)]
 pub struct RemoteDesktopConfig {
@@ -102,6 +127,11 @@ pub struct RemoteDesktopConfig {
     pub connect_timeout: Duration,
     pub tls_accept_self_signed: bool,
     pub cert_verifier: Option<CertVerifyCallback>,
+    /// Trust-on-first-use pins for the accepted self-signed certificate (RDP). Required when
+    /// `tls_accept_self_signed` is set: without it the connection is refused (never "accept any
+    /// certificate"). A `cert_verifier` callback, when set, replaces all of this: the callback
+    /// alone decides and nothing is pinned.
+    pub cert_pins: Option<Arc<dyn CertPins>>,
     pub security_mode: RdpSecurityMode,
     pub clipboard_mode: RdpClipboardMode,
 }
@@ -121,6 +151,7 @@ impl Default for RemoteDesktopConfig {
             connect_timeout: Duration::from_secs(15),
             tls_accept_self_signed: false,
             cert_verifier: None,
+            cert_pins: None,
             security_mode: RdpSecurityMode::Auto,
             clipboard_mode: RdpClipboardMode::Off,
         }
@@ -142,6 +173,7 @@ impl fmt::Debug for RemoteDesktopConfig {
             .field("connect_timeout", &self.connect_timeout)
             .field("tls_accept_self_signed", &self.tls_accept_self_signed)
             .field("cert_verifier", &self.cert_verifier.is_some())
+            .field("cert_pins", &self.cert_pins.is_some())
             .field("security_mode", &self.security_mode)
             .field("clipboard_mode", &self.clipboard_mode)
             .finish()
@@ -187,6 +219,11 @@ pub enum RemoteDesktopError {
     AuthRequired,
     AuthFailed(String),
     TlsRejected(String),
+    /// The certificate differs from the one pinned for this host and port; nothing was sent.
+    CertChanged {
+        old: String,
+        new: String,
+    },
     NegotiationFailed(String),
     Protocol(String),
     Io(String),
@@ -216,6 +253,9 @@ impl fmt::Display for RemoteDesktopError {
             RemoteDesktopError::AuthRequired => write!(f, "password required"),
             RemoteDesktopError::AuthFailed(m) => write!(f, "authentication failed: {m}"),
             RemoteDesktopError::TlsRejected(m) => write!(f, "TLS certificate rejected: {m}"),
+            RemoteDesktopError::CertChanged { old, new } => {
+                write!(f, "TLS certificate changed (pinned {old}, presented {new})")
+            }
             RemoteDesktopError::NegotiationFailed(m) => write!(f, "{m}"),
             RemoteDesktopError::Protocol(m) => write!(f, "protocol error: {m}"),
             RemoteDesktopError::Io(m) => write!(f, "I/O error: {m}"),
@@ -242,6 +282,9 @@ pub enum DisconnectReason {
     Connect(String),
     /// TLS certificate was rejected.
     TlsRejected(String),
+    /// The certificate differs from the pinned one (fingerprints as `SHA256:...`); the connection
+    /// was dropped before any credential was sent.
+    CertChanged { old: String, new: String },
     /// Protocol or security negotiation failed.
     NegotiationFailed(String),
     /// Protocol or framing error.
@@ -268,6 +311,9 @@ impl fmt::Display for DisconnectReason {
             DisconnectReason::TimedOut => write!(f, "connection timed out"),
             DisconnectReason::Connect(m) => write!(f, "connection failed: {m}"),
             DisconnectReason::TlsRejected(m) => write!(f, "TLS certificate rejected: {m}"),
+            DisconnectReason::CertChanged { old, new } => {
+                write!(f, "TLS certificate changed (pinned {old}, presented {new})")
+            }
             DisconnectReason::NegotiationFailed(m) => write!(f, "{m}"),
             DisconnectReason::Protocol(m) => write!(f, "protocol error: {m}"),
             DisconnectReason::Io(m) => write!(f, "I/O error: {m}"),
@@ -284,6 +330,10 @@ impl From<&RemoteDesktopError> for DisconnectReason {
             RemoteDesktopError::TimedOut => DisconnectReason::TimedOut,
             RemoteDesktopError::Connect(m) => DisconnectReason::Connect(m.clone()),
             RemoteDesktopError::TlsRejected(m) => DisconnectReason::TlsRejected(m.clone()),
+            RemoteDesktopError::CertChanged { old, new } => DisconnectReason::CertChanged {
+                old: old.clone(),
+                new: new.clone(),
+            },
             RemoteDesktopError::NegotiationFailed(m) => {
                 DisconnectReason::NegotiationFailed(m.clone())
             }

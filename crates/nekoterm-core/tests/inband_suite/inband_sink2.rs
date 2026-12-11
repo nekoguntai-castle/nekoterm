@@ -274,3 +274,25 @@ fn leftover_temporary_files_are_listed_and_never_deleted() {
     assert!(listed[0].exists(), "listing deletes nothing");
     assert_eq!(list_leftover_temp_files(d.path()).unwrap(), listed);
 }
+
+/// D-4: a question nobody answered is not asked again for the rest of the batch; each question
+/// holds the driver for the whole timeout, so N colliding files would hold it N times.
+#[test]
+fn ask_after_an_unanswered_question_does_not_wait_again() {
+    let d = tempfile::tempdir().unwrap();
+    for n in ["a", "b", "c"] {
+        fs::write(d.path().join(n), b"OLD").unwrap();
+    }
+    let (mut s, asked) = asking(d.path(), None);
+    assert_eq!(s.open(&FileMeta::file("a", None)).unwrap(), SinkOpen::Skip);
+    assert!(asked.try_recv().is_ok());
+    let t = std::time::Instant::now();
+    assert_eq!(s.open(&FileMeta::file("b", None)).unwrap(), SinkOpen::Skip);
+    assert_eq!(s.open(&FileMeta::file("c", None)).unwrap(), SinkOpen::Skip);
+    assert!(
+        t.elapsed() < Duration::from_millis(150),
+        "waited again: {:?}",
+        t.elapsed()
+    );
+    assert!(asked.try_recv().is_err(), "asked again");
+}

@@ -34,7 +34,8 @@ use windows as os;
 #[cfg(feature = "ssh")]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod x11_peer;
-#[cfg(all(windows, test, feature = "ssh"))]
+#[cfg(all(windows, test))]
+#[allow(unused_imports)]
 pub(crate) use windows::test_support;
 #[cfg(all(windows, test))]
 pub(crate) use windows::{directory_of_pid, foreground_now, group_now};
@@ -712,6 +713,82 @@ pub fn is_dangerous_edit_extension(name: &str) -> bool {
     DANGEROUS.iter().any(|d| ext.eq_ignore_ascii_case(d))
 }
 
+/// Is `name` a plain text type that a desktop opener (`xdg-open`) will show in an editor? The
+/// fallback for a missing GUI editor accepts only these (and names without an extension; scripts
+/// and HTML are left out, a desktop may run or prompt for them; the caller also refuses files with
+/// an executable bit): the
+/// deny-list of [`is_dangerous_edit_extension`] cannot know every type a desktop launches.
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+pub(crate) fn is_text_edit_name(name: &str) -> bool {
+    let trimmed = name.trim_end_matches(['.', ' ']);
+    let ext = Path::new(trimmed)
+        .extension()
+        .and_then(|e| e.to_str())
+        .or_else(|| trimmed.strip_prefix('.').filter(|s| !s.contains('.')));
+    let Some(ext) = ext else {
+        // No extension (`Makefile`, `config`): the desktop looks at the content.
+        return true;
+    };
+    const TEXT: &[&str] = &[
+        "txt",
+        "text",
+        "md",
+        "markdown",
+        "rst",
+        "adoc",
+        "log",
+        "csv",
+        "tsv",
+        "json",
+        "jsonc",
+        "json5",
+        "yaml",
+        "yml",
+        "toml",
+        "ini",
+        "conf",
+        "cfg",
+        "config",
+        "properties",
+        "env",
+        "xml",
+        "css",
+        "scss",
+        "sql",
+        "diff",
+        "patch",
+        "tex",
+        "srt",
+        "lock",
+        "service",
+        "socket",
+        "timer",
+        "mount",
+        "rs",
+        "c",
+        "h",
+        "cc",
+        "cpp",
+        "hpp",
+        "go",
+        "java",
+        "kt",
+        "ts",
+        "tsx",
+        "jsx",
+        "vim",
+        "bashrc",
+        "zshrc",
+        "profile",
+        "gitignore",
+        "gitconfig",
+        "editorconfig",
+        "dockerignore",
+        "npmrc",
+    ];
+    TEXT.iter().any(|t| ext.eq_ignore_ascii_case(t))
+}
+
 /// Pure Linux `$VISUAL` / `$EDITOR` selection: accepts only a single safe GUI editor command
 /// without shell metacharacters (terminal-only editors like `vim` or `nano` cannot run without a
 /// TTY here, so the caller falls back to `xdg-open`).
@@ -1352,6 +1429,42 @@ mod tests {
         }
     }
 
+    /// E-3: the xdg-open fallback takes text types only; launchers and packages the deny-list
+    /// does not know are refused.
+    #[test]
+    fn text_edit_names_are_an_allow_list() {
+        for bad in [
+            "app.jnlp",
+            "pkg.deb",
+            "pkg.rpm",
+            "setup.run",
+            "tool.bin",
+            "x.flatpakref",
+            "x.snap",
+            "photo.png",
+            "a.out",
+            "run.sh",
+            "x.bash",
+            "x.py",
+            "x.pl",
+            "x.rb",
+            "page.html",
+            "page.htm",
+        ] {
+            assert!(!is_text_edit_name(bad), "should refuse {bad}");
+        }
+        for ok in [
+            "config.toml",
+            "notes.TXT",
+            "README.md",
+            ".env",
+            ".bashrc",
+            "main.rs",
+            "data.json",
+        ] {
+            assert!(is_text_edit_name(ok), "should allow {ok}");
+        }
+    }
     #[test]
     fn linux_editor_command_picks_safe_gui_editors_only() {
         assert_eq!(
