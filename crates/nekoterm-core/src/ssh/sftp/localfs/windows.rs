@@ -349,9 +349,52 @@ pub(super) fn is_plain_own_file(f: &File) -> bool {
     f.metadata().is_ok_and(|m| m.is_file()) && handle_info(f).is_some_and(|(_, links)| links <= 1)
 }
 
+/// The path as a NUL-terminated UTF-16 string for a Win32 call that has no `\\?\` handling of its
+/// own (`MoveFileExW`, `ReplaceFileW`). std switches to the extended-length form by itself when it
+/// creates a file, so a path past MAX_PATH that was written through std must be given the same
+/// treatment here, or the publish step fails after the whole download.
 fn wide(p: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
-    p.as_os_str().encode_wide().chain(Some(0)).collect()
+    let units: Vec<u16> = p.as_os_str().encode_wide().collect();
+    extended_length(units, |p: &Path| std::path::absolute(p))
+        .into_iter()
+        .chain(Some(0))
+        .collect()
+}
+
+/// `units` made absolute and prefixed with `\\?\` (`\\?\UNC\` for a share) when the absolute path
+/// is long enough to need it (a short relative path under a long working directory can be). Paths
+/// that are short, or already in a `\\?\` or `\\.\` form (also after `absolute` normalised a
+/// `//?/` spelling), are left as they are. `absolute` is `std::path::absolute`.
+fn extended_length(units: Vec<u16>, absolute: impl Fn(&Path) -> io::Result<PathBuf>) -> Vec<u16> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    // Directories are limited to MAX_PATH - 12, files to MAX_PATH including the NUL.
+    const NEEDS_PREFIX_AT: usize = 248;
+    let text = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+    let verbatim = |u: &[u16]| u.starts_with(&text(r"\\?\")) || u.starts_with(&text(r"\\.\"));
+    if verbatim(&units) {
+        return units;
+    }
+    let abs = match absolute(&PathBuf::from(std::ffi::OsString::from_wide(&units))) {
+        Ok(a) => a.as_os_str().encode_wide().collect::<Vec<u16>>(),
+        Err(_) => return units,
+    };
+    if verbatim(&abs) {
+        return abs;
+    }
+    if abs.len() < NEEDS_PREFIX_AT {
+        return units;
+    }
+    if let Some(rest) = abs.strip_prefix(text(r"\\").as_slice()) {
+        // A share: \\server\share\x becomes \\?\UNC\server\share\x.
+        let mut out = text(r"\\?\UNC\");
+        out.extend_from_slice(rest);
+        out
+    } else {
+        let mut out = text(r"\\?\");
+        out.extend_from_slice(&abs);
+        out
+    }
 }
 
 /// `ERROR_FILE_EXISTS` (80) or `ERROR_ALREADY_EXISTS` (183).
@@ -407,5 +450,82 @@ mod reparse_tests {
         assert!(is_reparse_point_attr(0x0010 | FILE_ATTRIBUTE_REPARSE_POINT));
         // FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_REPARSE_POINT (symlink file / reparse file).
         assert!(is_reparse_point_attr(0x0020 | FILE_ATTRIBUTE_REPARSE_POINT));
+    }
+}
+
+#[cfg(test)]
+mod long_path_tests {
+    use super::*;
+
+    /// A directory whose absolute path is well past MAX_PATH (260), made through std, which
+    /// switches to the extended-length form by itself.
+    fn long_dir(root: &Path) -> PathBuf {
+        let mut d = root.to_path_buf();
+        while d.as_os_str().len() < 300 {
+            d.push("a-fairly-long-directory-name-to-pass-max-path");
+        }
+        std::fs::create_dir_all(&d).expect("long dir");
+        d
+    }
+
+    #[test]
+    fn publishing_into_a_path_longer_than_max_path_works() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = long_dir(tmp.path());
+        let (from, to) = (dir.join("download.part"), dir.join("download.bin"));
+        std::fs::write(&from, b"new").expect("part");
+        move_no_replace(&from, &to).expect("move_no_replace on a long path");
+        assert_eq!(std::fs::read(&to).expect("read"), b"new");
+
+        let again = dir.join("download2.part");
+        std::fs::write(&again, b"newer").expect("part 2");
+        replace_file(&to, &again).expect("replace_file on a long path");
+        assert_eq!(std::fs::read(&to).expect("read"), b"newer");
+    }
+}
+
+#[cfg(test)]
+mod extended_length_tests {
+    use super::*;
+
+    fn units(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    fn long(prefix: &str) -> String {
+        format!("{prefix}{}", "d\\".repeat(150))
+    }
+
+    #[test]
+    fn a_forward_slash_verbatim_path_is_not_taken_for_a_share() {
+        let p = long("//?/C:/");
+        let got = extended_length(units(&p), |p: &Path| std::path::absolute(p));
+        let got = String::from_utf16(&got).expect("utf16");
+        assert!(got.starts_with(r"\\?\C:\d\"), "{got}");
+        assert!(!got.contains("UNC"), "{got}");
+    }
+
+    #[test]
+    fn a_short_relative_path_is_measured_after_it_is_made_absolute() {
+        let abs = long(r"C:\base\");
+        let got = extended_length(units("sub\\file"), |_| Ok(PathBuf::from(&abs)));
+        assert_eq!(
+            String::from_utf16(&got).expect("utf16"),
+            format!(r"\\?\{abs}")
+        );
+    }
+
+    #[test]
+    fn short_and_verbatim_paths_are_left_alone() {
+        let short = units(r"C:\a\b");
+        assert_eq!(
+            extended_length(short.clone(), |p: &Path| std::path::absolute(p)),
+            short
+        );
+        let v = units(&long(r"\\?\C:\"));
+        assert_eq!(
+            extended_length(v.clone(), |p: &Path| std::path::absolute(p)),
+            v
+        );
     }
 }
