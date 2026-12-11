@@ -536,7 +536,6 @@ mod tests {
     }
 
     #[cfg(not(nekoterm_loom))]
-    #[path = "../../lease_model_tests.rs"]
     mod model;
 }
 
