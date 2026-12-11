@@ -678,6 +678,9 @@ pub struct Receiver {
     cur: Option<Cur>,
     discard: bool,
     skip_next: bool,
+    /// Raw name and size of the last file answered with ZSKIP: the sender repeats the ZFILE when
+    /// that reply is lost, and the repeat must get ZSKIP again, not a second result or a transfer.
+    last_refused: Option<(Vec<u8>, Option<u64>)>,
     spoke: bool,
     phase: Phase,
     rest: Vec<u8>,
@@ -710,6 +713,7 @@ impl Receiver {
             cur: None,
             discard: false,
             skip_next: false,
+            last_refused: None,
             spoke: false,
             phase: Phase::Running,
             rest: Vec::new(),
@@ -808,6 +812,17 @@ impl Receiver {
             self.hdr(io, ZNAK, 0);
             return;
         };
+        if self
+            .last_refused
+            .as_ref()
+            .is_some_and(|(n, sz)| *n == info.name && *sz == info.size)
+        {
+            // The ZSKIP for this file was lost and the sender repeated its ZFILE: skip it again.
+            self.hdr(io, ZSKIP, 0);
+            self.st = Rx::Init;
+            return;
+        }
+        self.last_refused = Some((info.name.clone(), info.size));
         if self.batch.index >= self.limits.max_files {
             self.fail(
                 io,
@@ -876,6 +891,7 @@ impl Receiver {
                 // Every received file starts from zero: no local file's length is ever
                 // reported to the remote.
                 self.batch.start_file(io, &name, info.size, 0);
+                self.last_refused = None;
                 self.cur = Some(Cur { name, pos: 0 });
                 self.st = Rx::File;
                 self.discard = false;
