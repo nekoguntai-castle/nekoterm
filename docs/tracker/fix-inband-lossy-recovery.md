@@ -107,3 +107,12 @@ it shows the trace. 600 cases: 2 excused; 3000 cases: 5.
 - Removed: the "NAK and resend storm" excuse (was case 102): a duplicated ACK and prompt after a
   duplicated EOT made the sender take the second pair for the answers to its next header; fixed
   by the causality rule above. The "both sides stalled" excuse (case 414) was the `G` shape above.
+
+CI flake (`inband_random`, seed 1797024679746, Ymodem upload, "the terminal did not come back"):
+reproduced locally under load (8 parallel runs, about 1 in 25) and also with the code from before
+this branch's fixes, so it is not from the new sender paths. A slow run is stopped by the user after
+12 s; the remote's machine then still answers its backlog (ACKs, prompts), and the driver drops
+text held behind such protocol bytes while draining, as designed. The test now sends its prompt
+line again (every 2 s, 4 times) until the remote is quiet. Found on the way: the receiver wrote its
+timer prompts and NAKs while a CAN run at a boundary was waiting for the quiet time; it writes
+nothing now while `can_hold` is set (test `a_receiver_writes_nothing_while_a_cancel_is_pending`).

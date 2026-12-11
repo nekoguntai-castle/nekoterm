@@ -943,6 +943,11 @@ impl Machine for Receiver {
             self.abort(io, FailReason::RemoteCancelled(String::new()), false);
             return;
         }
+        if self.can_hold.is_some() {
+            // A cancel may be under way: write nothing (a prompt or NAK now would reach the shell
+            // the sender has just returned to) until the next bytes or the quiet time decide.
+            return;
+        }
         if self.quiet_until.is_some_and(|t| io.now >= t) {
             // The line is quiet after a damaged frame: ask for it again.
             self.quiet_until = None;
@@ -1030,6 +1035,9 @@ impl Machine for Receiver {
         }
         if !self.started {
             return Some(self.wd.deadline());
+        }
+        if self.can_hold.is_some() {
+            return earliest(Some(self.wd.deadline()), self.can_at);
         }
         earliest(
             earliest(Some(self.wd.deadline()), self.next_retry),
@@ -3724,6 +3732,30 @@ mod tests {
             h.now += Duration::from_secs(1);
             h.input(&mut s, &[NAK]);
         }
+        assert!(h.take_out().is_empty());
+    }
+
+    #[test]
+    fn a_receiver_writes_nothing_while_a_cancel_is_pending() {
+        // The sender cancelled (CAN CAN, then silence) and is back at its shell: a prompt, NAK or
+        // retry from us during the wait for the quiet time would be typed into that shell.
+        let retry = Limits::default().retry_timeout;
+        let (mut r, _s, mut h) = rx(Protocol::Xmodem(XmodemKind::Crc), Limits::default());
+        h.pump(&mut r);
+        h.take_out();
+        h.now += retry - Duration::from_millis(100);
+        h.input(&mut r, &[CAN, CAN]);
+        assert!(r.deadline().is_some_and(|d| d <= h.now + CAN_QUIET));
+        h.now += Duration::from_millis(150);
+        h.tick(&mut r);
+        assert!(
+            h.take_out().is_empty(),
+            "nothing is written during the wait"
+        );
+        assert_eq!(r.phase(), Phase::Running);
+        h.now += CAN_QUIET;
+        h.tick(&mut r);
+        assert_eq!(r.phase(), Phase::Aborted);
         assert!(h.take_out().is_empty());
     }
 
