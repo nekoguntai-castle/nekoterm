@@ -688,7 +688,8 @@ fn an_unlock_with_the_old_password_during_a_password_change_ends_locked() {
     let (derived, go, h) =
         paused_derivation(move || v2.change_master_password_unlocked("old", "new"));
     derived.recv().expect("derived");
-    v.unlock("old").expect("unlock with the old password lands first");
+    v.unlock("old")
+        .expect("unlock with the old password lands first");
     let token = a.lock_token();
     go.send(()).expect("go");
     assert!(matches!(h.join().expect("join"), Ok(false)));
