@@ -55,7 +55,7 @@ impl Strength {
         match self {
             Strength::None => "Choose a master password. It protects every saved password.",
             Strength::Weak => {
-                "Too easy to guess. Use at least 12 characters, ideally a few unrelated words."
+                "Too easy to guess. 8 characters is the minimum; 12 or more, ideally a few unrelated words, is much safer."
             }
             Strength::Fair => {
                 "Acceptable, but longer is better. Add length or mix letters, digits and symbols."
@@ -204,13 +204,17 @@ pub struct VaultInfo {
 pub fn probe_vault(services: &Services) -> Result<VaultInfo, StoreError> {
     let once = || -> Result<VaultInfo, StoreError> {
         let s = services.secret_store()?;
+        // `state()` checks that the cached handle is still for the storage chosen in Settings
+        // (BackendChanged otherwise). `kind()` alone does not, so without this a switch from the
+        // keychain to the vault kept showing "kept in the system keychain" until a restart.
+        let state = s.state()?;
         Ok(match s.kind() {
             BackendKind::Keychain => VaultInfo {
                 backend: BackendKind::Keychain,
                 initialised: true,
                 unlocked: true,
             },
-            BackendKind::Vault => match s.state()? {
+            BackendKind::Vault => match state {
                 BackendState::Ready => VaultInfo {
                     backend: BackendKind::Vault,
                     initialised: true,
@@ -1984,6 +1988,12 @@ mod tests {
         assert!(Strength::Weak < Strength::Strong);
         assert_eq!(Strength::Good.bars(), 3);
         assert!(!Strength::Weak.hint().is_empty());
+        // The hint shown next to the length error names the same minimum, not a different one.
+        assert!(
+            Strength::Weak
+                .hint()
+                .contains("8 characters is the minimum")
+        );
     }
 
     #[test]
