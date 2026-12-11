@@ -15,7 +15,8 @@ use gpui::{
     div, px,
 };
 use nekoterm_core::mcp::{
-    MAX_MCP_SERVERS, MCP_LIST_TOOLS_TIMEOUT, McpClient, McpServerConfig, parse_mcp_servers_json,
+    MAX_MCP_SERVERS, MCP_INITIALIZE_TIMEOUT, McpClient, McpServerConfig, ParsedMcpServers,
+    parse_mcp_servers_lenient,
 };
 
 use crate::app::{AppRequest, ConfirmSpec, DialogKind, bg, with_store};
@@ -31,19 +32,33 @@ use crate::ui::widgets::{Btn, ButtonKind, button, message};
 
 pub const MCP_SERVERS_KEY: &str = "ui.mcp_servers";
 
-/// Read and validate configured MCP servers from `AppSettings`.
-pub fn load_servers(s: &nekoterm_store::AppSettings) -> Vec<McpServerConfig> {
-    let raw = s
-        .extra
+fn raw_servers(s: &nekoterm_store::AppSettings) -> &str {
+    s.extra
         .get(MCP_SERVERS_KEY)
         .and_then(|v| v.as_str())
-        .unwrap_or("[]");
-    parse_mcp_servers_json(raw).unwrap_or_default()
+        .unwrap_or("[]")
 }
 
-/// Why entries of the stored list cannot be used (one line each); empty when all are fine.
-pub fn mcp_problems(_s: &nekoterm_store::AppSettings) -> Vec<String> {
-    Vec::new()
+/// Read and validate configured MCP servers from `AppSettings`. An entry that is not usable is
+/// left out of the result (and named by [`mcp_problems`]); it does not hide the others.
+pub fn load_servers(s: &nekoterm_store::AppSettings) -> Vec<McpServerConfig> {
+    parse_mcp_servers_lenient(raw_servers(s))
+        .map(|p| p.servers)
+        .unwrap_or_default()
+}
+
+/// Why the stored list cannot be used in full (one line each); empty when all of it is fine.
+pub fn mcp_problems(s: &nekoterm_store::AppSettings) -> Vec<String> {
+    match parse_mcp_servers_lenient(raw_servers(s)) {
+        Ok(p) => p
+            .invalid
+            .into_iter()
+            .map(|(_, why)| format!("Left out, not usable: {why}"))
+            .collect(),
+        Err(why) => vec![format!(
+            "The saved MCP server list cannot be read ({why}). It is left as it is; no server runs and nothing here is saved until it is fixed."
+        )],
+    }
 }
 
 /// One change the dialog makes to the stored server list. A server is named by its id, never by
@@ -137,14 +152,32 @@ pub fn store_edit(
     let mut out = Err(MCP_GONE.to_string());
     store
         .update_settings(|s| {
-            let current = load_servers(s);
-            out = apply_edit(&current, edit);
+            // Entries that are not usable stay in the stored text as they were written; a list
+            // that cannot be read at all is never written over.
+            let ParsedMcpServers { servers, invalid } =
+                match parse_mcp_servers_lenient(raw_servers(s)) {
+                    Ok(p) => p,
+                    Err(why) => {
+                        out = Err(format!(
+                            "The saved MCP server list cannot be read ({why}). Nothing was changed."
+                        ));
+                        return;
+                    }
+                };
+            out = apply_edit(&servers, edit);
             if let Ok(next) = &out {
-                let json = serde_json::to_string(next).unwrap_or_else(|_| "[]".into());
-                if next.is_empty() {
+                let mut all: Vec<serde_json::Value> = next
+                    .iter()
+                    .filter_map(|s| serde_json::to_value(s).ok())
+                    .collect();
+                all.extend(invalid.into_iter().map(|(v, _)| v));
+                if all.is_empty() {
                     s.extra.remove(MCP_SERVERS_KEY);
                 } else {
-                    s.extra.insert(MCP_SERVERS_KEY.into(), json.into());
+                    s.extra.insert(
+                        MCP_SERVERS_KEY.into(),
+                        serde_json::Value::Array(all).to_string().into(),
+                    );
                 }
             }
         })
@@ -497,7 +530,7 @@ impl McpServersDialog {
         bg(
             cx,
             move || -> Result<Vec<String>, String> {
-                let mut client = McpClient::connect_stdio(&cfg, MCP_LIST_TOOLS_TIMEOUT)
+                let mut client = McpClient::connect_stdio(&cfg, MCP_INITIALIZE_TIMEOUT)
                     .map_err(|e| e.to_string())?;
                 let tools = client.list_tools().map_err(|e| e.to_string())?;
                 Ok(tools.into_iter().map(|t| t.name).collect())
@@ -717,6 +750,14 @@ impl Render for McpServersDialog {
                         ),
                     ),
             );
+        for problem in mcp_problems(&crate::app::settings(cx)) {
+            body = body.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(hsla(p.danger))
+                    .child(crate::ui::display::message_text(&problem)),
+            );
+        }
         if let Some(err) = &self.error {
             body = body.child(
                 div()
@@ -873,7 +914,10 @@ mod tests {
             .iter()
             .map(|e| e["id"].as_str().unwrap())
             .collect();
-        assert!(ids.contains(&"s1") && ids.contains(&"s2") && ids.contains(&"s3"), "{ids:?}");
+        assert!(
+            ids.contains(&"s1") && ids.contains(&"s2") && ids.contains(&"s3"),
+            "{ids:?}"
+        );
 
         // A stored value that is not a list at all: refuse the edit, leave the text as it is.
         put_raw(&store, "{not json");
