@@ -2706,6 +2706,5 @@ mod tests {
         assert_eq!(r.removed, 1);
     }
 
-    #[path = "../../edit_model_tests.rs"]
     mod model;
 }
