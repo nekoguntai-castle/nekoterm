@@ -901,3 +901,10 @@ pub(super) fn x11_unavailable_reason() -> Option<&'static str> {
 pub(super) fn session_procs(shell_pid: u32) -> super::SessionProcs {
     win_foreground::other_procs(shell_pid)
 }
+
+pub(super) fn keychain_names() -> super::KeychainNames {
+    super::KeychainNames {
+        store: "Windows Credential Manager",
+        protection: "your Windows sign-in",
+    }
+}

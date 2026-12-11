@@ -2087,12 +2087,16 @@ pub fn lock_vault_global(idle: bool, cx: &mut App) {
         return;
     };
     cx.spawn(async move |cx| {
-        let was = cx
+        let (was, chosen) = cx
             .background_spawn(async move {
                 let v = svc.store().vault();
                 let was = v.is_unlocked();
                 v.lock();
-                was
+                let s = svc.store().settings().ok();
+                (
+                    was,
+                    s.map(|s| (s.secret_backend, s.secret_backend_resolved)),
+                )
             })
             .await;
         let _ = cx.update(|cx| {
@@ -2106,7 +2110,16 @@ pub fn lock_vault_global(idle: bool, cx: &mut App) {
             } else if !idle {
                 toast_active(
                     ToastLevel::Info,
-                    "Nothing to lock: the password vault is not unlocked.".into(),
+                    match chosen {
+                        Some((choice, resolved)) => {
+                            crate::settings_ui::secrets_where::nothing_to_lock_text(
+                                choice,
+                                resolved,
+                                nekoterm_core::platform::keychain_names(),
+                            )
+                        }
+                        None => "Nothing to lock: the password vault is not unlocked.".to_string(),
+                    },
                     cx,
                 );
             }
