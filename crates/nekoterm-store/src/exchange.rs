@@ -1129,8 +1129,25 @@ fn apply(
     let strat = opts.strategy;
 
     // ---- groups (parents first) -------------------------------------------
-    let doc_group_ids: HashSet<&str> = doc.groups.iter().map(|g| g.id.as_str()).collect();
-    let mut pending: Vec<&Group> = doc.groups.iter().collect();
+    // A group whose id is not acceptable is left out; its children move to the top level.
+    let mut pending: Vec<&Group> = Vec::new();
+    for g in &doc.groups {
+        if crate::util::valid_id(&g.id) {
+            pending.push(g);
+        } else {
+            report.warnings.push(format!(
+                "group {:?} skipped: its id is not acceptable",
+                g.name
+            ));
+            report.record(
+                "group",
+                &crate::util::shown_name(&g.id),
+                &g.name,
+                Action::Invalid,
+            );
+        }
+    }
+    let doc_group_ids: HashSet<&str> = pending.iter().map(|g| g.id.as_str()).collect();
     let mut gmap: HashMap<String, String> = HashMap::new();
     while !pending.is_empty() {
         let before = pending.len();
@@ -1414,7 +1431,12 @@ fn apply(
                 report
                     .warnings
                     .push(format!("bookmark {:?} skipped: {why}", b.title));
-                report.record("bookmark", &b.id, &b.title, Action::Invalid);
+                report.record(
+                    "bookmark",
+                    &crate::util::shown_name(&b.id),
+                    &b.title,
+                    Action::Invalid,
+                );
             }
             Err(e) => return Err(e),
         }
@@ -1422,6 +1444,19 @@ fn apply(
 
     // ---- themes -------------------------------------------------------------
     for t in &doc.themes {
+        if !crate::util::valid_id(&t.id) {
+            report.warnings.push(format!(
+                "theme {:?} skipped: its id is not acceptable",
+                t.name
+            ));
+            report.record(
+                "theme",
+                &crate::util::shown_name(&t.id),
+                &t.name,
+                Action::Invalid,
+            );
+            continue;
+        }
         if t.is_builtin() || builtin_theme(&t.id).is_some() {
             report.warnings.push(format!(
                 "theme {:?} uses a reserved built-in id; skipped",
@@ -2976,6 +3011,36 @@ mod tests {
         doc.themes.push(th);
         let r = t.import(&doc, &ImportOptions::default()).unwrap();
         assert_eq!(r.themes.skipped, 1);
+        assert!(t.list_user_themes().unwrap().is_empty());
+    }
+
+    #[test]
+    fn import_rejects_unsafe_bookmark_group_and_theme_ids() {
+        let t = Store::open_in_memory().unwrap();
+        let mut doc = ExportDoc::empty();
+        let mut b = Bookmark::ssh("bad-id", "h", "u");
+        b.id = "bm\u{1b}[31m".into();
+        doc.bookmarks.push(b);
+        doc.groups.push(Group {
+            id: "g\u{202e}x".into(),
+            name: "bad group".into(),
+            parent_id: None,
+            color: None,
+            sort_order: 0,
+            created_at: 1,
+            updated_at: 1,
+            extra: Extra::new(),
+        });
+        let mut th = crate::theme::builtin_theme("builtin:nord").unwrap();
+        th.id = "th\u{0}x".into();
+        th.name = "bad theme".into();
+        doc.themes.push(th);
+        let r = t.import(&doc, &ImportOptions::default()).unwrap();
+        assert_eq!(r.bookmarks.created, 0, "{r:?}");
+        assert_eq!(r.groups.created, 0, "{r:?}");
+        assert_eq!(r.themes.created, 0, "{r:?}");
+        assert!(t.list_bookmarks().unwrap().is_empty());
+        assert!(t.list_groups().unwrap().is_empty());
         assert!(t.list_user_themes().unwrap().is_empty());
     }
 

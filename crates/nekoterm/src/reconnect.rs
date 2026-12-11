@@ -78,6 +78,7 @@ pub fn is_retryable_reason(reason: &Reason) -> bool {
         | Reason::SerialNotFound
         | Reason::SerialBusy
         | Reason::RdpNlaRequired
+        | Reason::RdpCertChanged { .. }
         | Reason::ProgramEnded(_)
         | Reason::Cancelled
         | Reason::Other(_) => false,

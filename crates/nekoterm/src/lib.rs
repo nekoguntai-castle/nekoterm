@@ -80,6 +80,7 @@ mod quick_run;
 mod quick_save;
 mod rail_place;
 mod rail_window;
+mod rdp_pins;
 mod readable;
 mod recent;
 mod reconnect;
@@ -203,6 +204,17 @@ fn parse_ssh(args: &mut impl Iterator<Item = String>) -> Result<ssh_view::SshArg
     Ok(out)
 }
 
+/// The command line as text. An argument that is not valid Unicode is refused: converted lossily
+/// it would name a different file or folder than the one asked for.
+fn args_as_text(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Vec<String>, String> {
+    args.enumerate()
+        .map(|(i, a)| {
+            a.into_string()
+                .map_err(|_| format!("argument {} is not valid Unicode and was not used", i + 1))
+        })
+        .collect()
+}
+
 pub fn run() -> std::process::ExitCode {
     alloc_tuning::tune();
     stats::mark_process_start();
@@ -211,7 +223,15 @@ pub fn run() -> std::process::ExitCode {
     let mut stream_texts: Vec<String> = Vec::new();
     let mut opens: Vec<deep_link::Open> = Vec::new();
     let mut new_window = false;
-    let mut argv: Vec<String> = std::env::args().skip(1).collect();
+    // `std::env::args()` panics on an argument that is not valid Unicode (Explorer "Open in
+    // NekoTerm here" on a folder name with an unpaired surrogate): refuse it with a message.
+    let mut argv: Vec<String> = match args_as_text(std::env::args_os().skip(1)) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("nekoterm: {e}");
+            return std::process::ExitCode::from(2);
+        }
+    };
     // macOS LaunchServices passes `-psn_0_...` when launching an app bundle.
     if cfg!(target_os = "macos") {
         argv.retain(|a| !a.starts_with("-psn_"));

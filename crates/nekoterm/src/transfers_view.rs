@@ -793,11 +793,50 @@ pub fn badge_text(running: usize) -> Option<String> {
 }
 
 /// The sentence for the tooltip of that badge.
-pub fn badge_tip(running: usize) -> Option<String> {
-    match running {
-        0 => None,
-        1 => Some("1 transfer running".to_string()),
-        n => Some(format!("{n} transfers running")),
+pub fn badge_tip(counts: TransferCounts) -> Option<String> {
+    counts.sentence()
+}
+
+/// Unfinished transfers in every window (the one number the status bar, the Files icon and the
+/// widgets panel show), and how many of them are paused or waiting for an answer: those are
+/// counted, but nothing is moving on them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TransferCounts {
+    pub unfinished: usize,
+    pub paused: usize,
+}
+
+impl TransferCounts {
+    pub fn plus(self, other: Self) -> Self {
+        Self {
+            unfinished: self.unfinished + other.unfinished,
+            paused: self.paused + other.paused,
+        }
+    }
+
+    /// "3 in all windows" or "3 in all windows (1 paused)"; `None` when there is nothing.
+    pub fn in_all_windows(self) -> Option<String> {
+        if self.unfinished == 0 {
+            return None;
+        }
+        let paused = if self.paused > 0 {
+            format!(" ({} paused)", self.paused)
+        } else {
+            String::new()
+        };
+        Some(format!("{} in all windows{paused}", self.unfinished))
+    }
+
+    /// The same with its noun: "1 transfer in all windows", "3 transfers in all windows (1 paused)".
+    pub fn sentence(self) -> Option<String> {
+        let n = self.in_all_windows()?;
+        let (num, rest) = n.split_once(' ')?;
+        let noun = if self.unfinished == 1 {
+            "transfer"
+        } else {
+            "transfers"
+        };
+        Some(format!("{num} {noun} {rest}"))
     }
 }
 
@@ -1404,9 +1443,21 @@ mod tests {
         assert_eq!(badge_text(9).as_deref(), Some("9"));
         assert_eq!(badge_text(10).as_deref(), Some("9+"));
         assert_eq!(badge_text(400).as_deref(), Some("9+"));
-        assert_eq!(badge_tip(0), None);
-        assert_eq!(badge_tip(1).as_deref(), Some("1 transfer running"));
-        assert_eq!(badge_tip(3).as_deref(), Some("3 transfers running"));
+        let c = |unfinished, paused| TransferCounts { unfinished, paused };
+        assert_eq!(badge_tip(c(0, 0)), None);
+        assert_eq!(
+            badge_tip(c(1, 0)).as_deref(),
+            Some("1 transfer in all windows")
+        );
+        assert_eq!(
+            badge_tip(c(3, 1)).as_deref(),
+            Some("3 transfers in all windows (1 paused)")
+        );
+        assert_eq!(
+            c(3, 1).in_all_windows().as_deref(),
+            Some("3 in all windows (1 paused)")
+        );
+        assert_eq!(c(2, 0).plus(c(1, 1)), c(3, 1));
     }
 
     #[test]

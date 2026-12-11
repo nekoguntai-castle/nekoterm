@@ -71,17 +71,39 @@ pub fn format_toast(tab_label: &str, title: &str, body: &str) -> String {
 
 /// The toast for a trigger rule's Notify flag: the same rule as a terminal notification (the
 /// Notifications setting and whether the pane is being looked at), naming the tab it came from.
-/// `None` when it must stay quiet.
+/// `more` alerts of the pane's rules held back by the rate limit since the last one shown are
+/// counted after the rule's name, outside its quotes. `None` when it must stay quiet.
 pub fn trigger_toast(
     mode: NotifyMode,
     pane_focused_and_active: bool,
     window_active: bool,
     tab_label: &str,
     rule_name: &str,
+    more: usize,
 ) -> Option<String> {
     should_notify(mode, pane_focused_and_active, window_active).then(|| {
-        crate::ui::display::message_text(&format!("{tab_label}: trigger \"{rule_name}\" matched"))
+        crate::ui::display::message_text(&with_more_of(
+            format!("{tab_label}: trigger \"{rule_name}\" matched"),
+            more,
+            "more alerts",
+        ))
     })
+}
+
+/// `text` with "(+N more)" when `more` notices were held back by a rate limit since the last
+/// one shown (nothing added for 0).
+pub fn with_more(text: String, more: usize) -> String {
+    with_more_of(text, more, "more")
+}
+
+/// [`with_more`] saying what was held back: "(+N more alerts)". The count is shared by every
+/// rule of a pane, so it names alerts, not the rule that is shown.
+pub fn with_more_of(text: String, more: usize, what: &str) -> String {
+    match (more, text.is_empty()) {
+        (0, _) => text,
+        (n, true) => format!("+{n} {what}"),
+        (n, false) => format!("{text} (+{n} {what})"),
+    }
 }
 
 /// Per-pane bounded, rate-limited notification queue.
@@ -89,6 +111,10 @@ pub fn trigger_toast(
 pub struct NotificationQueue {
     items: VecDeque<TermNotification>,
     last_accepted: Option<Instant>,
+    /// Notifications refused by the rate limit since the last accepted one: the next accepted one
+    /// says so ("+N more"). A flood that ends with no later notification leaves no trace: nothing
+    /// is accepted to carry the count.
+    suppressed: usize,
 }
 
 impl std::fmt::Debug for NotificationQueue {
@@ -109,12 +135,14 @@ impl NotificationQueue {
         if let Some(prev) = self.last_accepted
             && now.saturating_duration_since(prev) < RATE_LIMIT
         {
+            self.suppressed += 1;
             return false;
         }
         self.last_accepted = Some(now);
         if self.items.len() >= MAX_QUEUED {
             self.items.pop_front();
         }
+        let body = with_more(body, std::mem::take(&mut self.suppressed));
         self.items.push_back(TermNotification { title, body });
         true
     }
@@ -144,17 +172,25 @@ mod tests {
     #[test]
     fn trigger_toast_follows_the_notifications_setting_and_names_the_tab() {
         assert_eq!(
-            trigger_toast(NotifyMode::Off, false, false, "build", "Errors"),
+            trigger_toast(NotifyMode::Off, false, false, "build", "Errors", 0),
             None
         );
         assert_eq!(
-            trigger_toast(NotifyMode::Background, true, true, "build", "Errors"),
+            trigger_toast(NotifyMode::Background, true, true, "build", "Errors", 0),
             None
         );
-        let t = trigger_toast(NotifyMode::Background, false, true, "build", "Errors").unwrap();
+        let t = trigger_toast(NotifyMode::Background, false, true, "build", "Errors", 0).unwrap();
         assert!(t.contains("build") && t.contains("Errors"), "{t}");
-        let t = trigger_toast(NotifyMode::Always, true, true, "build", "Errors").unwrap();
+        let t = trigger_toast(NotifyMode::Always, true, true, "build", "Errors", 0).unwrap();
         assert!(t.contains("build") && t.contains("Errors"), "{t}");
+    }
+
+    #[test]
+    fn a_held_back_count_follows_the_quoted_rule_name() {
+        let t = trigger_toast(NotifyMode::Always, false, false, "build", "Errors", 2).unwrap();
+        assert_eq!(t, "build: trigger \"Errors\" matched (+2 more alerts)");
+        let t = trigger_toast(NotifyMode::Always, false, false, "build", "Errors", 0).unwrap();
+        assert_eq!(t, "build: trigger \"Errors\" matched");
     }
 
     #[test]
@@ -193,8 +229,22 @@ mod tests {
         let drained = q.take_all();
         assert_eq!(drained.len(), 2);
         assert_eq!(drained[0].body, "First");
-        assert_eq!(drained[1].body, "Second");
+        assert_eq!(
+            drained[1].body, "Second (+2 more)",
+            "the two refused ones leave a trace on the next one"
+        );
         assert!(q.take_all().is_empty());
+    }
+
+    #[test]
+    fn with_more_names_what_the_rate_limit_held_back() {
+        assert_eq!(with_more("Done".into(), 0), "Done");
+        assert_eq!(with_more("Done".into(), 3), "Done (+3 more)");
+        assert_eq!(with_more(String::new(), 1), "+1 more");
+        assert_eq!(
+            with_more_of("Rule".into(), 2, "more alerts"),
+            "Rule (+2 more alerts)"
+        );
     }
 
     #[test]
