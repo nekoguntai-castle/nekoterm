@@ -192,8 +192,10 @@ impl CertPins for SnapshotPins {
 mod tests {
     use super::*;
 
-    const A: &str = "SHA256:AAAA";
-    const B: &str = "SHA256:BBBB";
+    const A: &str = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const B: &str = "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+    const C: &str = "SHA256:CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC";
+    const OK: &str = "SHA256:ooooooooooooooooooooooooooooooooooooooooooo";
 
     fn with_items(items: serde_json::Value) -> AppSettings {
         let mut s = AppSettings::default();
@@ -206,6 +208,33 @@ mod tests {
             .get(SETTING_KEY)
             .and_then(|v| v.as_array().cloned())
             .unwrap_or_default()
+    }
+
+    /// Review: only the exact form core produces is a fingerprint (`SHA256:` and 43 base64
+    /// characters, no padding); anything else is a damaged record, never text for the banner.
+    #[test]
+    fn only_the_exact_no_pad_sha256_form_is_a_fingerprint() {
+        let good = format!("SHA256:{}", "A".repeat(43));
+        assert!(valid_fingerprint(&good));
+        assert!(valid_fingerprint(&format!("SHA256:{}+/", "b".repeat(41))));
+        for bad in [
+            format!("SHA256:{}", "A".repeat(42)),
+            format!("SHA256:{}", "A".repeat(44)),
+            format!("SHA256:{}=", "A".repeat(42)),
+            format!("SHA256:{}\u{202e}", "A".repeat(42)),
+            format!("SHA256:{}\u{ff21}", "A".repeat(42)),
+            format!("sha256:{}", "A".repeat(43)),
+            format!("SHA256:{}", "A".repeat(5000)),
+            String::new(),
+        ] {
+            assert!(!valid_fingerprint(&bad), "{bad:?}");
+        }
+        // A record carrying such a value is damaged for its host: refuse.
+        let s = with_items(serde_json::json!([format!(
+            "h:1 SHA256:{}\u{202e}",
+            "A".repeat(42)
+        )]));
+        assert!(lookup(&s, "h", 1).is_err());
     }
 
     #[test]
@@ -238,12 +267,12 @@ mod tests {
     fn a_damaged_record_for_the_host_is_an_error_and_is_kept() {
         let mut s = with_items(serde_json::json!([
             "h:1 not-a-fingerprint",
-            "h:2 SHA256:ok"
+            format!("h:2 {OK}")
         ]));
         assert!(lookup(&s, "h", 1).is_err());
         assert!(pin_if_absent(&mut s, "h", 1, B).is_err());
         assert_eq!(items(&s)[0], serde_json::json!("h:1 not-a-fingerprint"));
-        assert_eq!(lookup(&s, "h", 2), Ok(Some("SHA256:ok".into())));
+        assert_eq!(lookup(&s, "h", 2), Ok(Some(OK.into())));
         // A value that is not a list at all is damaged too.
         let s = with_items(serde_json::json!("oops"));
         assert!(lookup(&s, "h", 1).is_err());
@@ -252,13 +281,13 @@ mod tests {
     /// Unrelated junk is ignored by lookups and survives every write.
     #[test]
     fn unrelated_junk_survives_a_write() {
-        let mut s = with_items(serde_json::json!(["nonsense", 5, "h:2 SHA256:ok"]));
+        let mut s = with_items(serde_json::json!(["nonsense", 5, format!("h:2 {OK}")]));
         assert_eq!(lookup(&s, "h", 1), Ok(None));
         pin_if_absent(&mut s, "h", 1, A).expect("pinned");
         let v = items(&s);
         assert!(v.contains(&serde_json::json!("nonsense")));
         assert!(v.contains(&serde_json::json!(5)));
-        assert!(v.contains(&serde_json::json!("h:2 SHA256:ok")));
+        assert!(v.contains(&serde_json::json!(format!("h:2 {OK}"))));
         assert_eq!(v.len(), 4);
     }
 
@@ -324,7 +353,7 @@ mod tests {
         assert_eq!(pins.pinned("h", 1), Ok(Some(A.into())));
         // The write is compare and set against the store, not the snapshot.
         assert_eq!(
-            pins.pin_if_absent("h", 1, "SHA256:CCCC"),
+            pins.pin_if_absent("h", 1, C),
             Ok(PinOutcome::Existing(B.into()))
         );
     }
