@@ -61,6 +61,28 @@ pub fn mcp_problems(s: &nekoterm_store::AppSettings) -> Vec<String> {
     }
 }
 
+/// A stored entry that cannot be used: its text as stored (what a removal names it by) and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InvalidEntry {
+    pub raw: String,
+    pub why: String,
+}
+
+/// The stored entries that cannot be used, so the dialog can show and remove them.
+pub fn mcp_invalid_entries(s: &nekoterm_store::AppSettings) -> Vec<InvalidEntry> {
+    parse_mcp_servers_lenient(raw_servers(s))
+        .map(|p| {
+            p.invalid
+                .into_iter()
+                .map(|(v, why)| InvalidEntry {
+                    raw: v.to_string(),
+                    why,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// One change the dialog makes to the stored server list. A server is named by its id, never by
 /// its place in a list, and the change is applied to the list as stored when it is written.
 #[derive(Clone, Debug, PartialEq)]
@@ -99,6 +121,16 @@ pub fn apply_edit(
     current: &[McpServerConfig],
     edit: &McpEdit,
 ) -> Result<Vec<McpServerConfig>, String> {
+    apply_edit_reserving(current, 0, edit)
+}
+
+/// As [`apply_edit`], with `reserved` places of the server limit taken by stored entries that
+/// cannot be used (they are kept, so they count).
+fn apply_edit_reserving(
+    current: &[McpServerConfig],
+    reserved: usize,
+    edit: &McpEdit,
+) -> Result<Vec<McpServerConfig>, String> {
     let gone = || MCP_GONE.to_string();
     let mut next = current.to_vec();
     match edit {
@@ -106,7 +138,7 @@ pub fn apply_edit(
             if next.iter().any(|s| s.id == cfg.id) {
                 return Err(MCP_DUPLICATE_ID.to_string());
             }
-            if next.len() >= MAX_MCP_SERVERS {
+            if next.len() + reserved >= MAX_MCP_SERVERS {
                 return Err(format!(
                     "At most {MAX_MCP_SERVERS} MCP servers may be configured."
                 ));
@@ -169,7 +201,16 @@ pub fn store_edit(
                         return;
                     }
                 };
-            out = apply_edit(&servers, edit);
+            let mut invalid = invalid;
+            if let McpEdit::RemoveInvalid { raw } = edit {
+                let before = invalid.len();
+                invalid.retain(|(v, _)| v.to_string() != *raw);
+                if invalid.len() == before {
+                    out = Err(MCP_GONE.to_string());
+                    return;
+                }
+            }
+            out = apply_edit_reserving(&servers, invalid.len(), edit);
             if let Ok(next) = &out {
                 let mut all: Vec<serde_json::Value> = next
                     .iter()
@@ -503,6 +544,14 @@ impl McpServersDialog {
         self.persist_edit(McpEdit::Remove { id: id.to_string() }, cx);
     }
 
+    /// Delete an unusable entry from the stored list.
+    fn remove_invalid(&mut self, raw: String, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
+        self.persist_edit(McpEdit::RemoveInvalid { raw }, cx);
+    }
+
     fn test_server(&mut self, id: String, cx: &mut Context<Self>) {
         if self.saving {
             return;
@@ -755,13 +804,50 @@ impl Render for McpServersDialog {
                         ),
                     ),
             );
-        for problem in mcp_problems(&crate::app::settings(cx)) {
-            body = body.child(
-                div()
-                    .text_size(px(12.0))
-                    .text_color(hsla(p.danger))
-                    .child(crate::ui::display::message_text(&problem)),
-            );
+        let stored = crate::app::settings(cx);
+        let invalid = mcp_invalid_entries(&stored);
+        if invalid.is_empty() {
+            // The list as a whole cannot be read (or is fine): nothing to remove one by one.
+            for problem in mcp_problems(&stored) {
+                body = body.child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(hsla(p.danger))
+                        .child(crate::ui::display::message_text(&problem)),
+                );
+            }
+        }
+        for (i, entry) in invalid.into_iter().enumerate() {
+            let raw = entry.raw.clone();
+            body =
+                body.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(12.0))
+                                .text_color(hsla(p.danger))
+                                .child(crate::ui::display::message_text(&format!(
+                                    "Left out, not usable: {}",
+                                    entry.why
+                                ))),
+                        )
+                        .child(
+                            Btn::danger(
+                                gpui::ElementId::Name(format!("mcp-del-invalid-{i}").into()),
+                                "Remove",
+                                &p,
+                            )
+                            .enabled(!self.saving)
+                            .on(cx.listener(
+                                move |this, _e, _w, cx| this.remove_invalid(raw.clone(), cx),
+                            )),
+                        ),
+                );
         }
         if let Some(err) = &self.error {
             body = body.child(
@@ -916,7 +1002,10 @@ mod tests {
         put_raw(&store, &serde_json::Value::Array(list).to_string());
         assert!(store_edit(&store, &McpEdit::Add(srv("extra", false, false))).is_err());
         // The stored list is still readable: nothing went over the limit.
-        assert_eq!(load_servers(&store.settings().unwrap()).len(), MAX_MCP_SERVERS - 1);
+        assert_eq!(
+            load_servers(&store.settings().unwrap()).len(),
+            MAX_MCP_SERVERS - 1
+        );
     }
 
     #[test]

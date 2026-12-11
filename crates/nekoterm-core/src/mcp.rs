@@ -502,8 +502,9 @@ pub struct ParsedMcpServers {
 }
 
 /// Like [`parse_mcp_servers_json`], but one invalid entry does not fail the whole list. `Err`
-/// only when the text is not a JSON list at all, or holds more than [`MAX_MCP_SERVERS`] entries;
-/// the caller must then leave the stored text alone.
+/// only when the text is not a JSON list at all; the caller must then leave the stored text alone.
+/// Only the first [`MAX_MCP_SERVERS`] usable entries are kept as servers; any more are returned as
+/// unusable (so a list that grew past the limit still shows what it can, and can be trimmed).
 pub fn parse_mcp_servers_lenient(raw: &str) -> Result<ParsedMcpServers, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -514,11 +515,6 @@ pub fn parse_mcp_servers_lenient(raw: &str) -> Result<ParsedMcpServers, String> 
     }
     let list: Vec<Value> = serde_json::from_str(trimmed)
         .map_err(|_| "MCP server list is not valid JSON".to_string())?;
-    if list.len() > MAX_MCP_SERVERS {
-        return Err(format!(
-            "at most {MAX_MCP_SERVERS} MCP servers may be configured"
-        ));
-    }
     let mut servers = Vec::new();
     let mut invalid = Vec::new();
     for v in list {
@@ -531,7 +527,11 @@ pub fn parse_mcp_servers_lenient(raw: &str) -> Result<ParsedMcpServers, String> 
             .map_err(|_| "it is not a valid entry".to_string())
             .and_then(|s| s.validate().map(|()| s));
         match checked {
-            Ok(s) => servers.push(s),
+            Ok(s) if servers.len() < MAX_MCP_SERVERS => servers.push(s),
+            Ok(_) => invalid.push((
+                v,
+                format!("entry {id:?}: more than {MAX_MCP_SERVERS} servers; not used"),
+            )),
             Err(why) => invalid.push((v, format!("entry {id:?}: {why}"))),
         }
     }
@@ -1044,9 +1044,7 @@ mod tests {
 
     #[test]
     fn the_lenient_parse_keeps_the_first_sixteen_and_reports_the_rest() {
-        let one = |i: usize| {
-            json!({"id": format!("s{i}"), "name": "n", "command": "c", "args": [], "enabled": false, "confirmed": false})
-        };
+        let one = |i: usize| json!({"id": format!("s{i}"), "name": "n", "command": "c", "args": [], "enabled": false, "confirmed": false});
         let raw = Value::Array((0..MAX_MCP_SERVERS + 4).map(one).collect()).to_string();
         let p = parse_mcp_servers_lenient(&raw).expect("a long list is not a failed parse");
         assert_eq!(p.servers.len(), MAX_MCP_SERVERS);
