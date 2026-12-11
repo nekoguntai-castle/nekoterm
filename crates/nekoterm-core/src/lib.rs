@@ -18,6 +18,7 @@ pub mod log;
 pub mod mcp;
 pub mod platform;
 mod pty;
+pub use pty::{DirCheck, answer_within, is_dir_bounded};
 #[cfg(feature = "remote-desktop")]
 pub mod remote_desktop;
 #[cfg(feature = "serial")]

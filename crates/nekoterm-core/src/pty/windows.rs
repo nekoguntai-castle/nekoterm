@@ -383,6 +383,10 @@ impl WinOs {
 // Starting a child
 // ---------------------------------------------------------------------------
 
+/// How long the program search and the start-folder check give a directory to answer: a dead
+/// network path can block them for minutes on the thread that opens the tab.
+const FS_PROBE_WAIT: std::time::Duration = std::time::Duration::from_millis(400);
+
 /// Everything `CreateProcessW` needs, as UTF-16.
 struct Prepared {
     app: Vec<u16>,
@@ -402,7 +406,7 @@ fn prepare(spec: &SpawnSpec) -> Result<Prepared, String> {
     let path = win_cmdline::env_get(&env, "PATH").unwrap_or_default();
     let pathext =
         win_cmdline::env_get(&env, "PATHEXT").unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".into());
-    let app = win_cmdline::resolve_exec(&spec.exec, &path, &pathext, |p| {
+    let app = win_cmdline::resolve_exec_bounded(&spec.exec, &path, &pathext, FS_PROBE_WAIT, |p| {
         std::path::Path::new(p).is_file()
     })
     .ok_or_else(|| format!("{}: not found in PATH", spec.exec))?;
@@ -415,7 +419,7 @@ fn prepare(spec: &SpawnSpec) -> Result<Prepared, String> {
         .iter()
         .cloned()
         .chain(home)
-        .find(|d| d.is_dir())
+        .find(|d| super::dir_check::is_dir_bounded(d, FS_PROBE_WAIT).keep())
         .map(|d| os_wide_nul(d.as_os_str()));
     if app.contains('\0') || cmdline.contains('\0') {
         return Err("the command line contains a NUL character".into());

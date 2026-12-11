@@ -257,6 +257,9 @@ pub struct PlannedAction {
     pub is_dir: bool,
     pub bytes: u64,
     pub status: DiffStatus,
+    /// What the scan saw at the path this action deletes (size and mtime), so the delete can
+    /// skip an item that changed since. `None` for actions that delete nothing.
+    pub scanned: Option<EntryMeta>,
 }
 
 /// Validate a forward-slash relative path so it can never escape its root directory.
@@ -575,6 +578,11 @@ pub fn plan_sync(
             is_dir,
             bytes,
             status: entry.status,
+            scanned: match op {
+                SyncOp::DeleteLocal => entry.local,
+                SyncOp::DeleteRemote => entry.remote,
+                _ => None,
+            },
         };
 
         match op {
@@ -805,6 +813,14 @@ pub fn local_mkdir_rel(root: &Path, rel_path: &str) -> io::Result<()> {
 ///
 /// Returns `Ok(true)` if an item was removed, `Ok(false)` if it was already absent.
 pub fn local_remove_rel(root: &Path, rel_path: &str) -> io::Result<bool> {
+    Ok(remove_rel_inner(root, rel_path, None)? == RemoveOutcome::Removed)
+}
+
+fn remove_rel_inner(
+    root: &Path,
+    rel_path: &str,
+    scanned: Option<&EntryMeta>,
+) -> io::Result<RemoveOutcome> {
     if !is_safe_local_rel_path(rel_path, LocalNameRules::native()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -820,36 +836,165 @@ pub fn local_remove_rel(root: &Path, rel_path: &str) -> io::Result<bool> {
     };
     let mut cur = match localfs::Dir::open_root(root) {
         Ok(d) => d,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(RemoveOutcome::Gone),
         Err(e) => return Err(e),
     };
     for &seg in parents {
         match cur.open_child(OsStr::new(seg)) {
             Ok(next) => cur = next,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(RemoveOutcome::Gone),
             Err(e) => return Err(e),
         }
     }
     let leaf_os = OsStr::new(leaf);
     let Some(meta) = cur.lstat(leaf_os)? else {
-        return Ok(false);
+        return Ok(RemoveOutcome::Gone);
     };
+    let now = match meta.kind {
+        localfs::Kind::File => NowKind::File,
+        localfs::Kind::Dir => NowKind::Dir,
+        _ => NowKind::Other,
+    };
+    if let Some(scanned) = scanned
+        && changed_since_scan(scanned, now, Some(meta.size), meta.mtime.map(i64::from))
+    {
+        return Ok(RemoveOutcome::SkippedChanged);
+    }
     match meta.kind {
         localfs::Kind::Symlink => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "refused to delete symbolic link",
         )),
         localfs::Kind::Dir => match cur.remove_dir(leaf_os) {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Ok(()) => Ok(RemoveOutcome::Removed),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(RemoveOutcome::Gone),
             Err(e) => Err(e),
         },
         _ => match cur.remove_file(leaf_os) {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Ok(()) => Ok(RemoveOutcome::Removed),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(RemoveOutcome::Gone),
             Err(e) => Err(e),
         },
     }
+}
+
+/// True when what is at the path now no longer matches what the scan saw, so a delete planned
+/// from the scan must not run: another kind of thing (a folder replaced by a file, a file by a
+/// folder or a link), or for a file another size or mtime. A folder that is still a folder is not
+/// "changed" (its delete is non-recursive and fails by itself when it still has content).
+pub fn changed_since_scan(
+    scanned: &EntryMeta,
+    now: NowKind,
+    size: Option<u64>,
+    mtime_secs: Option<i64>,
+) -> bool {
+    match (scanned.is_dir, now) {
+        (true, NowKind::Dir) => false,
+        (false, NowKind::File) => size != Some(scanned.size) || mtime_secs != scanned.mtime_secs,
+        _ => true,
+    }
+}
+
+/// What kind of thing is at a path now, for [`changed_since_scan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NowKind {
+    File,
+    Dir,
+    /// A symbolic link or anything else.
+    Other,
+}
+
+/// Remembers the paths a batch of deletes left alone, so a directory that still holds one of them
+/// is skipped quietly instead of failing as "not empty".
+#[derive(Debug, Default)]
+pub struct KeptTracker {
+    kept: Vec<Vec<u8>>,
+}
+
+impl KeptTracker {
+    pub fn note_kept(&mut self, path: &[u8]) {
+        self.kept.push(path.to_vec());
+    }
+
+    /// True when a kept path lies below `dir` (`dir` itself does not count).
+    pub fn blocks_dir(&self, dir: &[u8]) -> bool {
+        self.kept
+            .iter()
+            .any(|k| k.len() > dir.len() && k.starts_with(dir) && k[dir.len()] == b'/')
+    }
+}
+
+/// Result of [`local_remove_batch`].
+#[derive(Debug, Default)]
+pub struct LocalRemoveBatch {
+    pub removed: usize,
+    pub skipped_changed: usize,
+    pub errors: Vec<(String, io::Error)>,
+}
+
+/// Remove `items` (deepest first, each with what the scan saw) under `root`. An item that changed
+/// since the scan is left alone, and so is a directory that still holds one.
+pub fn local_remove_batch(
+    root: &Path,
+    items: Vec<(String, Option<EntryMeta>)>,
+    cancelled: impl Fn() -> bool,
+) -> LocalRemoveBatch {
+    let mut out = LocalRemoveBatch::default();
+    let mut kept = KeptTracker::default();
+    for (rel, scanned) in items {
+        if cancelled() {
+            break;
+        }
+        if kept.blocks_dir(rel.as_bytes()) {
+            kept.note_kept(rel.as_bytes());
+            continue;
+        }
+        match local_remove_rel_checked(root, &rel, scanned.as_ref()) {
+            Ok(RemoveOutcome::Removed) => out.removed += 1,
+            Ok(RemoveOutcome::Gone) => {}
+            Ok(RemoveOutcome::SkippedChanged) => {
+                out.skipped_changed += 1;
+                kept.note_kept(rel.as_bytes());
+            }
+            Err(e) => out.errors.push((rel, e)),
+        }
+    }
+    out
+}
+
+/// What the scan saw at each remote path the actions delete, for [`changed_since_scan`] right
+/// before the delete runs. Paths that fail validation are left out (they are never deleted).
+pub fn remote_delete_scans(
+    actions: &[PlannedAction],
+    remote_root: &RemotePath,
+) -> std::collections::HashMap<RemotePath, EntryMeta> {
+    actions
+        .iter()
+        .filter(|a| a.op == SyncOp::DeleteRemote)
+        .filter_map(|a| {
+            let meta = a.scanned?;
+            Some((join_remote_rel(remote_root, &a.rel_path).ok()?, meta))
+        })
+        .collect()
+}
+
+/// What [`local_remove_rel_checked`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoveOutcome {
+    Removed,
+    /// Nothing was there.
+    Gone,
+    /// The item changed since the scan; it was left alone.
+    SkippedChanged,
+}
+
+/// [`local_remove_rel`], but an item whose size or mtime differs from `scanned` is left alone.
+pub fn local_remove_rel_checked(
+    root: &Path,
+    rel_path: &str,
+    scanned: Option<&EntryMeta>,
+) -> io::Result<RemoveOutcome> {
+    remove_rel_inner(root, rel_path, scanned)
 }
 
 /// Compare a local directory against a remote SFTP directory asynchronously.
@@ -1706,6 +1851,203 @@ mod tests {
         assert_eq!(deletes, vec!["del/sub/leaf.txt", "del/sub", "del"]);
     }
 
+    fn scanned_file(size: u64, mtime: i64) -> EntryMeta {
+        EntryMeta {
+            is_dir: false,
+            size,
+            mtime_secs: Some(mtime),
+        }
+    }
+
+    #[test]
+    fn planned_deletes_carry_what_the_scan_saw() {
+        let meta = scanned_file(7, 1_700_000_000);
+        let entries = vec![
+            DiffEntry {
+                rel_path: "gone.txt".into(),
+                local: None,
+                remote: Some(meta),
+                status: DiffStatus::OnlyRemote,
+            },
+            DiffEntry {
+                rel_path: "stale.txt".into(),
+                local: Some(meta),
+                remote: None,
+                status: DiffStatus::OnlyLocal,
+            },
+        ];
+        let plan = plan_sync(&entries, SyncDirection::MirrorToRemote, true);
+        let del = plan.iter().find(|a| a.rel_path == "gone.txt").unwrap();
+        assert_eq!(del.op, SyncOp::DeleteRemote);
+        assert_eq!(del.scanned, Some(meta));
+        let plan = plan_sync(&entries, SyncDirection::MirrorToLocal, true);
+        let del = plan.iter().find(|a| a.rel_path == "stale.txt").unwrap();
+        assert_eq!(del.op, SyncOp::DeleteLocal);
+        assert_eq!(del.scanned, Some(meta));
+    }
+
+    #[test]
+    fn changed_since_scan_compares_size_and_mtime_of_files_only() {
+        let m = scanned_file(7, 100);
+        assert!(!changed_since_scan(&m, NowKind::File, Some(7), Some(100)));
+        assert!(changed_since_scan(&m, NowKind::File, Some(8), Some(100)));
+        assert!(changed_since_scan(&m, NowKind::File, Some(7), Some(101)));
+        assert!(changed_since_scan(&m, NowKind::File, None, Some(100)));
+        let dir = EntryMeta {
+            is_dir: true,
+            size: 0,
+            mtime_secs: Some(100),
+        };
+        assert!(!changed_since_scan(
+            &dir,
+            NowKind::Dir,
+            Some(4096),
+            Some(999)
+        ));
+    }
+
+    #[test]
+    fn a_local_file_changed_since_the_scan_survives_its_planned_delete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let f = root.join("victim.txt");
+        std::fs::write(&f, b"old").unwrap();
+        let md = std::fs::metadata(&f).unwrap();
+        let mtime = md
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let scanned = EntryMeta {
+            is_dir: false,
+            size: md.len(),
+            mtime_secs: Some(mtime),
+        };
+        // Changed after the scan: longer content.
+        std::fs::write(&f, b"new and longer content").unwrap();
+        let out = local_remove_rel_checked(&root, "victim.txt", Some(&scanned)).unwrap();
+        assert_eq!(out, RemoveOutcome::SkippedChanged);
+        assert!(f.exists(), "a file changed after the scan was deleted");
+
+        // Unchanged since a fresh look: removed.
+        let md = std::fs::metadata(&f).unwrap();
+        let fresh = EntryMeta {
+            is_dir: false,
+            size: md.len(),
+            mtime_secs: md
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|d| d.as_secs() as i64),
+        };
+        let out = local_remove_rel_checked(&root, "victim.txt", Some(&fresh)).unwrap();
+        assert_eq!(out, RemoveOutcome::Removed);
+        assert!(!f.exists());
+    }
+
+    #[test]
+    fn a_kind_change_since_the_scan_counts_as_changed() {
+        let dir = EntryMeta {
+            is_dir: true,
+            size: 0,
+            mtime_secs: Some(100),
+        };
+        let file = scanned_file(7, 100);
+        assert!(!changed_since_scan(&dir, NowKind::Dir, Some(0), Some(999)));
+        assert!(changed_since_scan(&dir, NowKind::File, Some(7), Some(100)));
+        assert!(changed_since_scan(&dir, NowKind::Other, None, None));
+        assert!(changed_since_scan(&file, NowKind::Dir, Some(7), Some(100)));
+        assert!(changed_since_scan(
+            &file,
+            NowKind::Other,
+            Some(7),
+            Some(100)
+        ));
+        assert!(!changed_since_scan(
+            &file,
+            NowKind::File,
+            Some(7),
+            Some(100)
+        ));
+    }
+
+    #[test]
+    fn a_folder_replaced_by_a_file_since_the_scan_is_not_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let f = root.join("was_a_folder");
+        std::fs::write(&f, b"precious").unwrap();
+        let md = std::fs::metadata(&f).unwrap();
+        let scanned_dir = EntryMeta {
+            is_dir: true,
+            size: 0,
+            mtime_secs: md
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|d| d.as_secs() as i64),
+        };
+        let out = local_remove_rel_checked(&root, "was_a_folder", Some(&scanned_dir)).unwrap();
+        assert_eq!(out, RemoveOutcome::SkippedChanged);
+        assert_eq!(std::fs::read(&f).unwrap(), b"precious");
+    }
+
+    #[test]
+    fn a_folder_that_keeps_a_changed_child_is_skipped_without_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        std::fs::create_dir(root.join("d")).unwrap();
+        let child = root.join("d").join("c.txt");
+        std::fs::write(&child, b"old").unwrap();
+        let md = std::fs::metadata(&child).unwrap();
+        let child_scan = EntryMeta {
+            is_dir: false,
+            size: md.len(),
+            mtime_secs: md
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|d| d.as_secs() as i64),
+        };
+        let dir_scan = EntryMeta {
+            is_dir: true,
+            size: 0,
+            mtime_secs: None,
+        };
+        std::fs::write(&child, b"changed after the scan").unwrap();
+        let batch = local_remove_batch(
+            &root,
+            vec![
+                ("d/c.txt".to_string(), Some(child_scan)),
+                ("d".to_string(), Some(dir_scan)),
+            ],
+            || false,
+        );
+        assert_eq!(batch.skipped_changed, 1);
+        assert_eq!(batch.removed, 0);
+        assert!(
+            batch.errors.is_empty(),
+            "the folder must not fail as not empty: {:?}",
+            batch.errors
+        );
+        assert!(child.exists());
+    }
+
+    #[test]
+    fn kept_tracker_blocks_only_folders_above_a_kept_path() {
+        let mut k = KeptTracker::default();
+        k.note_kept(b"a/b/c.txt");
+        assert!(k.blocks_dir(b"a/b"));
+        assert!(k.blocks_dir(b"a"));
+        assert!(!k.blocks_dir(b"a/b/c.txt"));
+        assert!(!k.blocks_dir(b"a/bc"));
+        assert!(!k.blocks_dir(b"x"));
+    }
+
     #[test]
     fn build_transfer_specs_sets_overwrite_orders_deletes_and_rejects_traversal() {
         let actions = vec![
@@ -1715,6 +2057,7 @@ mod tests {
                 is_dir: false,
                 bytes: 12,
                 status: DiffStatus::OnlyLocal,
+                scanned: None,
             },
             PlannedAction {
                 rel_path: "a".into(),
@@ -1722,6 +2065,7 @@ mod tests {
                 is_dir: true,
                 bytes: 0,
                 status: DiffStatus::OnlyLocal,
+                scanned: None,
             },
             PlannedAction {
                 rel_path: "down.txt".into(),
@@ -1729,6 +2073,7 @@ mod tests {
                 is_dir: false,
                 bytes: 34,
                 status: DiffStatus::OnlyRemote,
+                scanned: None,
             },
             PlannedAction {
                 rel_path: "../evil.txt".into(),
@@ -1736,6 +2081,7 @@ mod tests {
                 is_dir: false,
                 bytes: 99,
                 status: DiffStatus::OnlyLocal,
+                scanned: None,
             },
             PlannedAction {
                 rel_path: "/abs/evil.txt".into(),
@@ -1743,6 +2089,7 @@ mod tests {
                 is_dir: false,
                 bytes: 0,
                 status: DiffStatus::OnlyRemote,
+                scanned: None,
             },
             PlannedAction {
                 rel_path: "old".into(),
@@ -1750,6 +2097,7 @@ mod tests {
                 is_dir: true,
                 bytes: 0,
                 status: DiffStatus::OnlyRemote,
+                scanned: None,
             },
             PlannedAction {
                 rel_path: "old/child.txt".into(),
@@ -1757,6 +2105,7 @@ mod tests {
                 is_dir: false,
                 bytes: 5,
                 status: DiffStatus::OnlyRemote,
+                scanned: None,
             },
             PlannedAction {
                 rel_path: "local_old".into(),
@@ -1764,6 +2113,7 @@ mod tests {
                 is_dir: true,
                 bytes: 0,
                 status: DiffStatus::OnlyLocal,
+                scanned: None,
             },
             PlannedAction {
                 rel_path: "local_old/nested/f.txt".into(),
@@ -1771,6 +2121,7 @@ mod tests {
                 is_dir: false,
                 bytes: 5,
                 status: DiffStatus::OnlyLocal,
+                scanned: None,
             },
         ];
 

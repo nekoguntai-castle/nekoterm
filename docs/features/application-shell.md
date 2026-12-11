@@ -138,7 +138,7 @@ behaviour of the window itself.
   prompt only. **A secret is never broadcast to a pane that would show it**: when the typing pane's input is hidden (a
   no-echo `read -s`, `sudo`, a telnet login with the server echoing), it goes only to receivers whose own input is hidden
   at that moment; every other receiver gets nothing of it and leaves. The same holds for paste. While on, a bar under the
-  tab strip says "Typing goes to N panes" (with how many are in other tabs, hidden by a zoom, or left) and has a Stop
+  tab strip says "Typing goes to N panes" (with how many are in other tabs, hidden by a zoom, or that left the broadcast) and has a Stop
   button; every receiving pane has a border in a magenta that is neither the active pane's accent nor the attention colour
   (the active pane keeps its accent border with the broadcast ring inside it). A paste with any line break to several panes
   asks once ("Paste N lines into M panes?", with the same preview as the single-pane question, `paste_confirm.rs`, `paste_dialog.rs`); when the set changes while the question is open the paste goes only to panes

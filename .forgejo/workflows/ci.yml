@@ -609,6 +609,50 @@ jobs:
             sccache --stop-server </dev/null || true
           fi
 
+  # Dependency advisories (RustSec). Independent of every other job: no `needs`, no path filter, so
+  # a new advisory against an unchanged Cargo.lock is also caught by the nightly run. Fails only on
+  # vulnerabilities: unmaintained, unsound and yanked notices are warnings and do not fail the job
+  # (the unmaintained ones come in through gpui; the git2 `unsound` notices only through gpui's
+  # test-support dev-dependencies). No `--ignore` is needed today; add one only with a comment that
+  # names the advisory and why it cannot be fixed. cargo-audit is pinned and built with --locked
+  # (about 3 to 5 minutes, parallel to the other jobs, sccache when configured). No actions/cache
+  # step on purpose: scripts/ci/test-cache-keys-match.sh requires every cache step in this file to
+  # have a twin in cache-warm.yml, and a prebuilt binary download would need a checksum pinned here.
+  audit:
+    name: audit
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:c8238aa647436ef6f03c28bcb890099105c72f5a897d4433387944e2841cdb17
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Configure CI build environment
+        env:
+          SCCACHE_WEBDAV_ENDPOINT: ${{ vars.SCCACHE_WEBDAV_ENDPOINT }}
+          SCCACHE_WEBDAV_USERNAME: ${{ secrets.SCCACHE_WEBDAV_USERNAME }}
+          SCCACHE_WEBDAV_PASSWORD: ${{ secrets.SCCACHE_WEBDAV_PASSWORD }}
+        run: bash scripts/ci/setup-ci-build-env.sh --linker=none
+
+      - name: Check Rust toolchain
+        run: scripts/ci/setup-rust.sh
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --version 0.23.0 --locked --root "/tmp/audit-tools"
+
+      - name: Audit Cargo.lock
+        run: |
+          # Exit status is non-zero for vulnerabilities only (no --deny warnings).
+          "/tmp/audit-tools/bin/cargo-audit" audit
+
+      - name: Show sccache stats
+        if: always()
+        run: |
+          if [ "${RUSTC_WRAPPER:-}" = "sccache" ]; then
+            sccache --stop-server </dev/null || true
+          fi
+
   # Runs in the pre-baked Debian 13 image using the GUI binary built by `build`:
   # no apt-get, no Rust cache restore, and no duplicate compilation.
   selftest:

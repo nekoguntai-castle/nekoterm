@@ -13,7 +13,7 @@
 use super::error::SshError;
 use super::flow::{Item, Pipe};
 use super::options::ConnectOptions;
-use super::shell::request_reply;
+use super::shell::{LateReplies, request_reply_within};
 use crate::platform::{self, AgentEndpoint, LocalIo};
 use bytes::Bytes;
 use russh::Channel;
@@ -413,6 +413,7 @@ impl AgentForward {
     pub(crate) async fn begin_session(
         &self,
         channel: &mut Channel<Msg>,
+        late: &mut LateReplies,
     ) -> Result<Option<AgentForwardGrant>, SshError> {
         if !self.is_enabled() {
             return Ok(None);
@@ -428,7 +429,10 @@ impl AgentForward {
         };
         let sent = async {
             channel.agent_forward(true).await.map_err(SshError::from)?;
-            request_reply(channel, "agent-forward").await
+            // No answer in time counts as a refusal: the shell goes on without the agent.
+            request_reply_within(channel, "agent-forward", late)
+                .await
+                .map(|r| r.unwrap_or(false))
         }
         .await;
         match sent {
@@ -1339,7 +1343,10 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
         // 1. Server refuses `auth-agent-req@openssh.com` (Ok(false)): armed returns to 0 and
         // subsequent incoming channel opens are refused.
         let mut ch1 = cli.channel_open_session().await.expect("session 1");
-        let g1 = fwd.begin_session(&mut ch1).await.expect("begin_session ok");
+        let g1 = fwd
+            .begin_session(&mut ch1, &mut LateReplies::default())
+            .await
+            .expect("begin_session ok");
         assert!(g1.is_none());
         assert_eq!(fwd.status().state, AgentForwardState::RefusedByServer);
         assert_eq!(lock(&fwd.inner.core).armed, 0);
@@ -1350,7 +1357,7 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
         accept_flag.store(true, Ordering::SeqCst);
         let mut ch2 = cli.channel_open_session().await.expect("session 2");
         let g2 = fwd
-            .begin_session(&mut ch2)
+            .begin_session(&mut ch2, &mut LateReplies::default())
             .await
             .expect("begin_session ok")
             .expect("grant");
@@ -1392,7 +1399,7 @@ LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
         drop(cli);
 
         let err = fwd
-            .begin_session(&mut ch)
+            .begin_session(&mut ch, &mut LateReplies::default())
             .await
             .err()
             .expect("transport error must propagate instead of returning Ok(None)");

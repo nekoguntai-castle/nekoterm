@@ -1,11 +1,13 @@
-//! The bookkeeping behind the bounded start-directory check (`unix_spawn::is_dir_bounded`).
+//! The bounded directory and PATH checks (`is_dir_bounded`, `find_executable_bounded`) and the bookkeeping behind them.
 //!
 //! `stat` on a path under a dead network mount can wait for minutes, so the check runs on a
 //! helper thread and is given up on after a short wait. The helper stays stuck, so the number of
 //! stuck helpers has to be bounded, but never in a way that makes later, unrelated paths look
-//! wrong. Pure decision code with no I/O, compiled everywhere so its tests run on every target.
+//! wrong. Compiled everywhere so its tests run on every target; the Unix spawn path and the app
+//! (start folders of tabs, `--dir`) use it at run time.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Stuck helpers tolerated in total. Past this no new check is started for a path that is not
 /// already known to be under a stuck one; its answer is "unknown", which does not keep the folder.
@@ -25,7 +27,7 @@ pub(crate) enum Admission {
 
 /// The answer to "is this a directory?" for the caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DirCheck {
+pub enum DirCheck {
     Dir,
     NotDir,
     /// The check was started and did not answer in time, or the path is under one that did not.
@@ -39,22 +41,47 @@ impl DirCheck {
     /// checked is dropped too: the child would `chdir` into it after the fork, and on a dead
     /// mount that blocks the child while the parent waits for its exec report on the thread that
     /// opens the tab. Falling back to the next candidate (home) is the safe answer.
-    pub(crate) fn keep(self) -> bool {
+    pub fn keep(self) -> bool {
         matches!(self, DirCheck::Dir)
     }
 }
 
 /// Paths of the checks that are still stuck.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct StuckChecks {
     paths: Vec<PathBuf>,
+    /// Whether paths are compared without regard to case (Windows file names are).
+    case_insensitive: bool,
+}
+
+impl Default for StuckChecks {
+    fn default() -> Self {
+        Self::with_case_insensitive(cfg!(windows))
+    }
 }
 
 impl StuckChecks {
+    pub(crate) fn with_case_insensitive(case_insensitive: bool) -> Self {
+        StuckChecks {
+            paths: Vec::new(),
+            case_insensitive,
+        }
+    }
+
+    /// The form a path is compared in.
+    fn key(&self, p: &Path) -> PathBuf {
+        if self.case_insensitive {
+            PathBuf::from(p.to_string_lossy().to_lowercase())
+        } else {
+            p.to_path_buf()
+        }
+    }
+
     pub(crate) fn admit(&self, path: &Path) -> Admission {
         // A dead mount hangs everything below its mount point, so a stuck check at a path or above
         // it means this one would hang as well. (Paths above a stuck one are fine: `stat` of a
         // parent does not touch the mount.)
+        let path = self.key(path);
         if self.paths.iter().any(|stuck| path.starts_with(stuck)) {
             return Admission::Covered;
         }
@@ -65,12 +92,14 @@ impl StuckChecks {
     }
 
     pub(crate) fn add(&mut self, path: PathBuf) {
-        self.paths.push(path);
+        let key = self.key(&path);
+        self.paths.push(key);
     }
 
     /// One stuck check at `path` ended.
     pub(crate) fn remove(&mut self, path: &Path) {
-        if let Some(i) = self.paths.iter().position(|p| p == path) {
+        let key = self.key(path);
+        if let Some(i) = self.paths.iter().position(|p| *p == key) {
             self.paths.swap_remove(i);
         }
     }
@@ -79,6 +108,151 @@ impl StuckChecks {
     pub(crate) fn len(&self) -> usize {
         self.paths.len()
     }
+}
+
+/// The checks abandoned on a hung mount that are still stuck, by path (see `dir_check`).
+fn stuck_checks() -> &'static std::sync::Mutex<StuckChecks> {
+    static STUCK: std::sync::OnceLock<std::sync::Mutex<StuckChecks>> = std::sync::OnceLock::new();
+    STUCK.get_or_init(|| std::sync::Mutex::new(StuckChecks::default()))
+}
+
+/// Is `dir` a directory? This runs on the thread that opens the tab (the UI thread), and `stat`
+/// on a path under a dead network mount can wait for minutes, so it is asked on a helper thread
+/// and given up on after `wait`: the answer is then `Hung` and the next candidate (the home
+/// directory) is used. Stuck helpers are counted per path: a path at or below one that hung is
+/// not asked again (`Hung`), any other path is still checked, and only when many helpers are
+/// stuck at once is a check skipped (`Unknown`). Only `Dir` keeps the folder: an unchecked one is
+/// not passed on, because the child's `chdir` on a dead mount would block the tab being opened.
+/// (Canonicalising the path first would be a blocking `stat` itself, so it is not done.)
+pub fn is_dir_bounded(dir: &Path, wait: Duration) -> DirCheck {
+    let path = dir.to_path_buf();
+    answer_within(dir, wait, move || path.is_dir())
+}
+
+/// `probe`'s answer for `key`, or what could be said without it.
+pub fn answer_within(
+    key: &Path,
+    wait: Duration,
+    probe: impl FnOnce() -> bool + Send + 'static,
+) -> DirCheck {
+    answer_within_in(stuck_checks(), key, wait, is_clearly_local, probe)
+}
+
+/// Whether `path` is surely on a local disk, so that asking about it cannot hang. Windows: a
+/// drive-letter path on a fixed drive. Elsewhere nothing is known without reading the mount table.
+fn is_clearly_local(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+        // DRIVE_FIXED
+        const DRIVE_FIXED: u32 = 3;
+        let units: Vec<u16> = path.as_os_str().encode_wide().take(3).collect();
+        let [d, 0x3A, sep] = units[..] else {
+            return false;
+        };
+        if !(char::from_u32(u32::from(d)).is_some_and(|c| c.is_ascii_alphabetic())
+            && (sep == 0x5C || sep == 0x2F))
+        {
+            return false;
+        }
+        let root = [d, 0x3A, 0x5C, 0];
+        // SAFETY: `root` is a NUL-terminated UTF-16 string that lives for the call.
+        unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_FIXED }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// [`answer_within`] against a given registry of stuck checks, and with `is_local` telling which
+/// paths are known not to be on a network share.
+pub(crate) fn answer_within_in(
+    stuck: &'static std::sync::Mutex<StuckChecks>,
+    key: &Path,
+    wait: Duration,
+    is_local: fn(&Path) -> bool,
+    probe: impl FnOnce() -> bool + Send + 'static,
+) -> DirCheck {
+    let lock_stuck = || {
+        stuck
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    match lock_stuck().admit(key) {
+        Admission::Covered => return DirCheck::Hung,
+        // Too many helpers are stuck to start another, but a path that is surely local cannot hang:
+        // ask it directly rather than call every local folder unknown.
+        Admission::Full if is_local(key) => {
+            return if probe() {
+                DirCheck::Dir
+            } else {
+                DirCheck::NotDir
+            };
+        }
+        Admission::Full => return DirCheck::Unknown,
+        Admission::Check => {}
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("dir-check".into())
+        .spawn(move || {
+            let _ = tx.send(probe());
+        });
+    if spawned.is_err() {
+        return DirCheck::Unknown;
+    }
+    match rx.recv_timeout(wait) {
+        Ok(true) => DirCheck::Dir,
+        Ok(false) => DirCheck::NotDir,
+        // The helper ended without an answer (it panicked): nothing is stuck, nothing is known.
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => DirCheck::Unknown,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            // Still stuck: remember the path until the helper ends (the sender drops with it).
+            let key = key.to_path_buf();
+            lock_stuck().add(key.clone());
+            let k2 = key.clone();
+            let waiter = std::thread::Builder::new()
+                .name("dir-check-wait".into())
+                .spawn(move || {
+                    // Disconnected = the helper finished (a value or not); nothing more to wait on.
+                    let _ = rx.recv();
+                    stuck
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&k2);
+                });
+            if waiter.is_err() {
+                lock_stuck().remove(&key);
+            }
+            DirCheck::Hung
+        }
+    }
+}
+
+/// The first of `dirs` that holds an executable `exec`, asking `is_exec` about each candidate for
+/// at most `wait`. `access` on a PATH entry under a dead network mount can wait for minutes, and
+/// this runs on the thread that opens the tab, so each directory is asked through
+/// [`answer_within`] (keyed by the directory): one that hangs is skipped, and later candidates
+/// under the same mount are not asked again.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn find_executable_bounded(
+    exec: &str,
+    dirs: impl IntoIterator<Item = PathBuf>,
+    wait: Duration,
+    is_exec: impl Fn(&Path) -> bool + Send + Sync + 'static,
+) -> Option<PathBuf> {
+    let is_exec = std::sync::Arc::new(is_exec);
+    for dir in dirs {
+        let cand = dir.join(exec);
+        let (ask, probe_path) = (is_exec.clone(), cand.clone());
+        if answer_within(&dir, wait, move || ask(&probe_path)).keep() {
+            return Some(cand);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -124,5 +298,66 @@ mod tests {
         // Not checked is not kept: the child would chdir into a possibly dead mount.
         assert!(!DirCheck::Unknown.keep());
         assert!(!DirCheck::NotDir.keep() && !DirCheck::Hung.keep());
+    }
+
+    #[test]
+    fn a_path_lookup_over_a_dead_directory_is_bounded_and_finds_the_next_one() {
+        use std::time::Instant;
+        let dead = Path::new("dead-path-dir-e6");
+        let good = PathBuf::from("good-path-dir-e6");
+        let dirs = vec![dead.join("a"), dead.join("b"), good.clone()];
+        let t = Instant::now();
+        let found = find_executable_bounded("tool", dirs, Duration::from_millis(100), {
+            let good = good.clone();
+            move |cand| {
+                if cand.starts_with(&good) {
+                    return true;
+                }
+                // `access` on a dead network mount.
+                std::thread::sleep(Duration::from_secs(2));
+                false
+            }
+        });
+        assert_eq!(found, Some(good.join("tool")));
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn stuck_paths_are_compared_without_case_when_the_file_system_is_not_case_sensitive() {
+        let mut s = StuckChecks::with_case_insensitive(true);
+        s.add(PathBuf::from("/Mnt/Dead"));
+        assert_eq!(s.admit(Path::new("/mnt/dead/x")), Admission::Covered);
+        s.remove(Path::new("/MNT/DEAD"));
+        assert_eq!(s.len(), 0);
+        let mut exact = StuckChecks::with_case_insensitive(false);
+        exact.add(PathBuf::from("/Mnt/Dead"));
+        assert_eq!(exact.admit(Path::new("/mnt/dead/x")), Admission::Check);
+    }
+
+    #[test]
+    fn a_local_path_is_still_checked_when_many_helpers_are_stuck() {
+        let registry: &'static std::sync::Mutex<StuckChecks> =
+            Box::leak(Box::new(std::sync::Mutex::new(StuckChecks::default())));
+        for i in 0..MAX_STUCK_CHECKS {
+            registry
+                .lock()
+                .unwrap()
+                .add(PathBuf::from(format!("/full-m{i}/x")));
+        }
+        let wait = Duration::from_millis(100);
+        let local: fn(&Path) -> bool = |p| p.starts_with("/local");
+        assert_eq!(
+            answer_within_in(registry, Path::new("/local/a"), wait, local, || true),
+            DirCheck::Dir
+        );
+        assert_eq!(
+            answer_within_in(registry, Path::new("/local/b"), wait, local, || false),
+            DirCheck::NotDir
+        );
+        // A path that may be on a share is still not asked.
+        assert_eq!(
+            answer_within_in(registry, Path::new("/share/a"), wait, local, || true),
+            DirCheck::Unknown
+        );
     }
 }

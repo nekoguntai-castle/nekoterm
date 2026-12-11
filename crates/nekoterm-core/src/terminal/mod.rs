@@ -12,12 +12,26 @@ use graphics::{GraphicsEvent, MAX_IMAGE_ENCODED_BYTES};
 const MAX_CONTROL_HEADER_BYTES: usize = 4096;
 /// Maximum DCS parameter bytes before the final byte.
 const MAX_DCS_PARAMS_BYTES: usize = 64;
+/// Most bytes of one OSC (the number is the whole sequence) that are passed on to the emulator. The
+/// emulator keeps an OSC whole until its terminator, so without a bound a peer that never sends one
+/// makes it hold all the output. Larger than the biggest passed-through OSC the app uses: OSC 52 at
+/// its 1 MiB limit is about 1.4 MiB of base64. (An iTerm2 image, `OSC 1337;File=`, has its own,
+/// larger cap and is held to it.)
+pub const MAX_PASSTHROUGH_OSC_BYTES: usize = 2 * 1024 * 1024;
 
 /// Event extracted from the raw terminal output stream without modifying the stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StreamEvent {
     Shell(ShellEvent),
     Graphics(GraphicsEvent),
+    /// The OSC being passed through to the emulator grew past [`MAX_PASSTHROUGH_OSC_BYTES`]: the
+    /// caller feeds the segment, then throws away the emulator's VT parser and starts a new one,
+    /// which drops what the parser buffered without acting on it (a CAN or ESC would make the
+    /// parser dispatch the OSC it holds). The rest of the OSC follows as [`StreamEvent::Discard`].
+    /// (The segment can be empty.)
+    AbortOsc,
+    /// The segment is the rest of an aborted OSC: the caller must not feed it to the emulator.
+    Discard,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +49,7 @@ enum State {
     OscEsc(OscKind),
     SkipOsc,
     SkipOscEsc,
+    DropOsc,
     ApcStart,
     ApcKitty,
     ApcKittyEsc,
@@ -53,6 +68,8 @@ pub struct StreamScanner {
     state: State,
     buf: Vec<u8>,
     dcs_params: Vec<u8>,
+    /// Bytes of the OSC in `SkipOsc` that may still go to the emulator.
+    skip_budget: usize,
     local_host: String,
     osc99: Osc99State,
 }
@@ -64,6 +81,7 @@ impl StreamScanner {
             state: State::Ground,
             buf: Vec::new(),
             dcs_params: Vec::new(),
+            skip_budget: 0,
             local_host: local_host.into(),
             osc99: Osc99State::default(),
         }
@@ -102,16 +120,56 @@ impl StreamScanner {
                     }
                     i += 1;
                 }
-                State::SkipOsc => match memchr::memchr2(0x07, 0x1b, &data[i..]) {
-                    None => return (data.len(), None),
-                    Some(off) => {
-                        let b = data[i + off];
-                        i += off + 1;
-                        self.state = if b == 0x07 {
-                            State::Ground
-                        } else {
-                            State::SkipOscEsc
-                        };
+                State::SkipOsc => {
+                    let window = (data.len() - i).min(self.skip_budget);
+                    // The emulator's parser ends an OSC at BEL, ESC, CAN and SUB.
+                    match data[i..i + window]
+                        .iter()
+                        .position(|&b| matches!(b, 0x07 | 0x1b | 0x18 | 0x1a))
+                    {
+                        None => {
+                            i += window;
+                            self.skip_budget -= window;
+                            if self.skip_budget == 0 {
+                                // Too long: the emulator is told to cancel the OSC, and the rest
+                                // of it is dropped here.
+                                self.state = State::DropOsc;
+                                return (i, Some(StreamEvent::AbortOsc));
+                            }
+                            return (data.len(), None);
+                        }
+                        Some(off) => {
+                            let b = data[i + off];
+                            i += off + 1;
+                            self.skip_budget = self.skip_budget.saturating_sub(off + 1);
+                            self.state = if b != 0x1b {
+                                State::Ground
+                            } else {
+                                State::SkipOscEsc
+                            };
+                        }
+                    }
+                }
+                State::DropOsc => match memchr::memchr3(0x07, 0x18, 0x1a, &data[i..]) {
+                    // ESC is not dropped: the emulator is in its ground state and treats `ESC \`
+                    // as nothing, and a new sequence starting here must reach it.
+                    None => match memchr::memchr(0x1b, &data[i..]) {
+                        None => return (data.len(), Some(StreamEvent::Discard)),
+                        Some(off) => {
+                            self.state = State::Ground;
+                            if off == 0 {
+                                continue;
+                            }
+                            return (i + off, Some(StreamEvent::Discard));
+                        }
+                    },
+                    Some(term) => {
+                        self.state = State::Ground;
+                        let end = memchr::memchr(0x1b, &data[i..i + term]).unwrap_or(term + 1);
+                        if end == 0 {
+                            continue;
+                        }
+                        return (i + end, Some(StreamEvent::Discard));
                     }
                 },
                 State::SkipOscEsc => {
@@ -377,9 +435,16 @@ impl StreamScanner {
         let maybe_iterm2 =
             self.buf.len() < ITERM2_PREFIX.len() && ITERM2_PREFIX.starts_with(&self.buf);
         if !maybe_shell && !maybe_iterm2 {
+            let seen = self.buf.len();
             self.reset_buf();
-            self.state = State::SkipOsc;
+            self.skip_osc(seen);
         }
+    }
+
+    /// Pass the rest of an OSC to the emulator unread, `seen` bytes of it having gone by.
+    fn skip_osc(&mut self, seen: usize) {
+        self.skip_budget = MAX_PASSTHROUGH_OSC_BYTES.saturating_sub(seen);
+        self.state = State::SkipOsc;
     }
 
     fn push_osc_slice(&mut self, kind: OscKind, slice: &[u8]) {
@@ -389,8 +454,9 @@ impl StreamScanner {
             OscKind::Unknown => MAX_OSC_BYTES,
         };
         if self.buf.len().saturating_add(slice.len()) > limit {
+            let seen = self.buf.len().saturating_add(slice.len());
             self.reset_buf();
-            self.state = State::SkipOsc;
+            self.skip_osc(seen);
             return;
         }
         if memchr::memchr(0x1a, slice).is_some() {
@@ -569,6 +635,113 @@ mod tests {
             "aborted APC must shrink capacity, got {}",
             s.buf.capacity()
         );
+    }
+
+    /// What the emulator is fed for `frames`, the way the app feeds it: every scanned segment,
+    /// except that the rest of a cancelled OSC is dropped and a cancel starts the emulator's
+    /// parser afresh (the app replaces it: a CAN would make it dispatch the OSC it holds). One
+    /// entry for each parser the bytes went to.
+    fn emulator_input(frames: &[&[u8]]) -> Vec<Vec<u8>> {
+        let mut s = StreamScanner::new("box");
+        let mut parsers = vec![Vec::new()];
+        for frame in frames {
+            let mut rest = *frame;
+            while !rest.is_empty() {
+                let (n, ev) = s.scan(rest);
+                assert!(n <= rest.len());
+                assert!(n > 0 || ev.is_some());
+                match ev {
+                    Some(StreamEvent::Discard) => {}
+                    Some(StreamEvent::AbortOsc) => {
+                        if let Some(cur) = parsers.last_mut() {
+                            cur.extend_from_slice(&rest[..n]);
+                        }
+                        parsers.push(Vec::new());
+                    }
+                    _ => {
+                        if let Some(cur) = parsers.last_mut() {
+                            cur.extend_from_slice(&rest[..n]);
+                        }
+                    }
+                }
+                rest = &rest[n..];
+            }
+        }
+        parsers
+    }
+
+    #[test]
+    fn an_unterminated_osc_reaches_the_emulator_bounded_and_text_after_it_prints() {
+        const LIMIT: usize = 2 * 1024 * 1024;
+        let mut data = b"before\x1b]0;".to_vec();
+        data.extend(std::iter::repeat_n(b'A', 64 * 1024 * 1024));
+        data.extend_from_slice(b"\x07after");
+        let frames: Vec<&[u8]> = data.chunks(64 * 1024).collect();
+        let parsers = emulator_input(&frames);
+        assert_eq!(parsers.len(), 2, "one cancel");
+        assert!(
+            parsers[0].len() <= LIMIT + 64,
+            "the emulator was handed {} bytes of one OSC",
+            parsers[0].len()
+        );
+        assert!(parsers[0].starts_with(b"before\x1b]0;"));
+        assert_eq!(
+            parsers[1], b"after",
+            "the terminator is dropped and the text after it follows"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_osc_ends_at_st_or_at_an_escape_that_starts_something_else() {
+        let long = vec![b'A'; MAX_PASSTHROUGH_OSC_BYTES + 100];
+        for (end, rest) in [
+            (&b"\x1b\\"[..], &b"x"[..]),
+            (&b"\x1b[31m"[..], &b"x"[..]),
+            (&b"\x18"[..], &b"x"[..]),
+            (&b"\x07"[..], &b"x"[..]),
+        ] {
+            let mut data = b"\x1b]2;".to_vec();
+            data.extend_from_slice(&long);
+            data.extend_from_slice(end);
+            data.extend_from_slice(rest);
+            let frames: Vec<&[u8]> = data.chunks(1000).collect();
+            let parsers = emulator_input(&frames);
+            assert_eq!(parsers.len(), 2, "{end:?}");
+            assert!(parsers[0].len() < MAX_PASSTHROUGH_OSC_BYTES + 64, "{end:?}");
+            // An ESC reaches the emulator (it starts the next sequence); BEL and CAN are dropped
+            // with the rest of the OSC.
+            let tail = if end[0] == 0x1b {
+                [end, rest].concat()
+            } else {
+                rest.to_vec()
+            };
+            assert_eq!(parsers[1], tail, "{end:?}");
+        }
+    }
+
+    #[test]
+    fn an_osc_ended_by_can_or_sub_is_over_for_the_scanner_too() {
+        // The emulator's parser ends an OSC at CAN and SUB: the plain text after it is output, however
+        // much of it follows.
+        for end in [0x18u8, 0x1a] {
+            let mut data = b"\x1b]2;x".to_vec();
+            data.push(end);
+            data.extend(std::iter::repeat_n(b'A', MAX_PASSTHROUGH_OSC_BYTES + 1000));
+            let frames: Vec<&[u8]> = data.chunks(4096).collect();
+            let parsers = emulator_input(&frames);
+            assert_eq!(parsers.len(), 1, "end byte {end:#x}: no cancel");
+            assert!(parsers[0] == data, "end byte {end:#x}: nothing is dropped");
+        }
+    }
+
+    #[test]
+    fn an_osc_52_at_its_size_limit_reaches_the_emulator_whole() {
+        // 1 MiB decoded is about 1.4 MiB of base64.
+        let mut data = b"\x1b]52;c;".to_vec();
+        data.extend(std::iter::repeat_n(b'A', 1_400_000));
+        data.extend_from_slice(b"\x07z");
+        let frames: Vec<&[u8]> = data.chunks(4096).collect();
+        assert_eq!(emulator_input(&frames), vec![data]);
     }
 
     #[test]

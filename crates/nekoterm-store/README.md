@@ -163,8 +163,10 @@ in bookmark JSON or the `bookmarks` table. They are addressed by
    held in memory while unlocked (`Zeroizing`, dropped on `lock()`); the master
    password is not stored. `change_master_password(old, new)` verifies the old
    password, re-encrypts every row and replaces salt and verifier in **one
-   transaction** (a corrupt row aborts the whole change and the old password
-   keeps working). `reset()` wipes the vault (forgotten password).
+   transaction** (a row that does not open under the old password does not abort the change: it is
+   left exactly as it was, still under the old key, so it stays unreadable and cannot be
+   recovered after the change; `change_master_password_report` returns its key and a count of
+   damaged bookkeeping rows, and the app tells the person). `reset()` wipes the vault (forgotten password).
 
 Choice: setting `secret_backend` = `auto` (default) | `keychain` | `vault`.
 `Store::secret_store()` returns an `Arc<dyn SecretStore>`. **`auto` is decided
