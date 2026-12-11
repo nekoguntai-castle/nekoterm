@@ -36,8 +36,15 @@ fn target(host: &str, port: u16) -> Result<String, String> {
     Ok(format!("{h}:{port}"))
 }
 
+/// Exactly what core writes: `SHA256:` and the 43 base64 characters of a SHA-256 without
+/// padding. Anything else in a record (very long text, control or bidirectional characters)
+/// is damage, so it can never reach the banner.
 fn valid_fingerprint(fp: &str) -> bool {
-    fp.starts_with("SHA256:") && !fp.chars().any(|c| c.is_whitespace() || c.is_control())
+    fp.strip_prefix("SHA256:").is_some_and(|b| {
+        b.len() == 43
+            && b.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/')
+    })
 }
 
 /// The list as stored, every item kept as it is (unrelated or damaged items must survive a write).
@@ -154,10 +161,16 @@ pub struct SnapshotPins {
 
 impl SnapshotPins {
     pub fn load(store: &Store, host: &str, port: u16) -> Self {
-        let snapshot = store
-            .settings()
-            .map_err(|e| format!("the settings cannot be read: {e}"))
-            .and_then(|s| lookup(&s, host, port));
+        // A row that is not valid JSON reads as "nothing stored" through the store; for a security
+        // record that is damage, not first use.
+        let snapshot = match store.setting_is_corrupt(SETTING_KEY) {
+            Ok(false) => store
+                .settings()
+                .map_err(|e| format!("the settings cannot be read: {e}"))
+                .and_then(|s| lookup(&s, host, port)),
+            Ok(true) => Err("the stored RDP certificate pins are damaged".to_string()),
+            Err(e) => Err(format!("the settings cannot be read: {e}")),
+        };
         Self {
             store: store.clone(),
             target: target(host, port),
@@ -182,7 +195,9 @@ impl CertPins for SnapshotPins {
     ) -> Result<PinOutcome, String> {
         let mut out = Err("not run".to_string());
         self.store
-            .update_settings(|s| out = pin_if_absent(s, host, port, fingerprint))
+            .update_settings_guarded(SETTING_KEY, |s| {
+                out = pin_if_absent(s, host, port, fingerprint)
+            })
             .map_err(|e| format!("the settings cannot be written: {e}"))?;
         out
     }

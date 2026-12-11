@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::store::Store;
 use crate::util::now_ms;
 
@@ -250,6 +250,20 @@ pub(crate) fn settings_map_on(c: &rusqlite::Connection) -> Result<Map<String, Va
     Ok(map)
 }
 
+/// Does `settings` hold a row for `key` whose value is not valid JSON (see [`settings_map_on`],
+/// which skips it)?
+fn row_is_corrupt(c: &rusqlite::Connection, key: &str) -> Result<bool> {
+    let mut stmt = c.prepare_cached("SELECT value FROM settings WHERE key = ?1")?;
+    let mut rows = stmt.query([key])?;
+    match rows.next()? {
+        Some(r) => {
+            let raw: String = r.get(0)?;
+            Ok(serde_json::from_str::<Value>(&raw).is_err())
+        }
+        None => Ok(false),
+    }
+}
+
 /// Which keys changed in one settings write.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsChange {
@@ -292,26 +306,41 @@ impl Store {
     /// Is there a settings row for `key` whose value is not valid JSON? Such a row is skipped by
     /// every read (it reads as the default), which is wrong for a security record: callers that
     /// must not mistake it for "nothing stored" ask here.
-    pub fn setting_is_corrupt(&self, _key: &str) -> Result<bool> {
-        Ok(false)
+    pub fn setting_is_corrupt(&self, key: &str) -> Result<bool> {
+        self.with_conn(|c| row_is_corrupt(c, key))
     }
 
     /// [`Store::update_settings`], but refused with `Error::Invalid` (nothing written) when the
     /// row for `guard_key` is present and unparseable, checked inside the same write transaction.
     pub fn update_settings_guarded(
         &self,
-        _guard_key: &str,
+        guard_key: &str,
         f: impl FnOnce(&mut AppSettings),
     ) -> Result<Vec<String>> {
-        self.update_settings(f)
+        self.update_settings_impl(Some(guard_key), f)
     }
 
     /// Modify settings atomically. Only changed keys are written; subscribers
     /// are notified (after the commit, outside the database lock). Returns the
     /// changed keys.
     pub fn update_settings(&self, f: impl FnOnce(&mut AppSettings)) -> Result<Vec<String>> {
+        self.update_settings_impl(None, f)
+    }
+
+    fn update_settings_impl(
+        &self,
+        guard_key: Option<&str>,
+        f: impl FnOnce(&mut AppSettings),
+    ) -> Result<Vec<String>> {
         let mut changed = Vec::new();
         self.with_tx(|tx| {
+            if let Some(k) = guard_key {
+                if row_is_corrupt(tx, k)? {
+                    return Err(Error::Invalid(format!(
+                        "the stored value of the setting {k} is damaged; nothing was written"
+                    )));
+                }
+            }
             // Read inside the write transaction so a concurrent writer is never overwritten.
             let mut s = AppSettings::from_map(settings_map_on(tx)?);
             let before = s.to_map()?;
