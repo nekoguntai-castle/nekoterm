@@ -2087,14 +2087,19 @@ pub fn lock_vault_global(idle: bool, cx: &mut App) {
         return;
     };
     cx.spawn(async move |cx| {
-        let (was, chosen, vault_exists) = cx
+        let (was, busy, chosen, vault_exists) = cx
             .background_spawn(async move {
                 let v = svc.store().vault();
                 let was = v.is_unlocked();
                 v.lock();
+                // An unlock (or init, or password change) running now ends locked because of this
+                // lock, and its own message says so: not "nothing to lock". Read after the lock,
+                // so one that started meanwhile counts too.
+                let busy = v.key_operation_running();
                 let s = svc.store().settings().ok();
                 (
                     was,
+                    busy,
                     s.map(|s| (s.secret_backend, s.secret_backend_resolved)),
                     svc.store().vault().is_initialised().ok(),
                 )
@@ -2108,7 +2113,7 @@ pub fn lock_vault_global(idle: bool, cx: &mut App) {
                     "The password vault is locked."
                 };
                 broadcast_vault_locked(Some(msg.into()), cx);
-            } else if !idle {
+            } else if !idle && !busy {
                 toast_active(
                     ToastLevel::Info,
                     match chosen {

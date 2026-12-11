@@ -58,6 +58,7 @@ fn lease<T: Send + 'static>(st: &Arc<LockState>, token: LockToken, value: T) -> 
 fn watch(st: &Arc<LockState>, token: &LockToken, hits: &Arc<AtomicUsize>) -> Arc<LockWatch> {
     let h = hits.clone();
     let w = Arc::new(LockWatch {
+        token: token.clone(),
         f: Mutex::new(Some(Box::new(move || {
             h.fetch_add(1, Ordering::SeqCst);
         }))),
@@ -70,9 +71,10 @@ fn watch(st: &Arc<LockState>, token: &LockToken, hits: &Arc<AtomicUsize>) -> Arc
     w
 }
 
+/// `Vault::lock` after it dropped the key.
 fn lock(st: &LockState) {
     st.bump();
-    st.deliver();
+    st.deliver_all();
 }
 
 /// `WithNeverStale`: a `with` that begins after a lock completed answers `None`, a value it
@@ -241,34 +243,80 @@ fn lease_loom_changed_at_is_never_ahead_of_the_generation() {
     });
 }
 
-/// Known gap (a) of `specs/README.md`: with the single `pending` flag, a thread's `deliver` can
-/// swap it to false while another thread's `lock` finds it already false and returns before any
-/// observer ran. This asserts the stronger property "when `lock` returns, the observers have
-/// run" and fails in some interleaving; it is `#[ignore]`d until the behaviour is decided.
-/// Run it with `--ignored` to see the counterexample.
+/// Formerly known gap (a): with only the single `pending` flag, a thread's `deliver` could swap it to
+/// false while another thread's `lock` found it already false and returned before any observer ran.
+/// `lock` now calls `deliver_all` (no flag), so when it returns every observer registered before it
+/// has been called. Checked on a lease whose value is dropped only by the observer call (the lease
+/// is not read, so the lazy wipe in `with` cannot do it); the observer's own mutex makes a second
+/// caller wait for a first one that is mid-call.
 #[test]
-#[ignore = "known gap (a): lock can return before any observer ran"]
 fn lease_loom_lock_returns_only_after_the_observers_ran() {
+    struct Probe(Arc<AtomicUsize>);
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
     model("lock_returns_after_observers", || {
         let st = Arc::new(LockState::default());
         let t = token(&st);
-        let hits = Arc::new(AtomicUsize::new(0));
-        let w = watch(&st, &t, &hits);
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let l = lease(&st, t, Probe(dropped.clone()));
 
+        // Thread `a` is another thread that dropped the key (noticed inside a transaction) and
+        // delivers through the shared flag; thread `b` is `Vault::lock` that took the key later (an
+        // unlock came between), the call the guarantee is about. A second `lock` that finds no key
+        // does not bump and is not covered; the real `lock` cannot bump twice for one key.
         let s1 = st.clone();
-        let a = thread::spawn(move || lock(&s1));
+        let a = thread::spawn(move || {
+            s1.bump_changed();
+            s1.deliver();
+        });
         let s2 = st.clone();
-        let h2 = hits.clone();
+        let d2 = dropped.clone();
         let b = thread::spawn(move || {
             lock(&s2);
             assert_eq!(
-                h2.load(Ordering::SeqCst),
+                d2.load(Ordering::SeqCst),
                 1,
-                "lock returned before any observer ran"
+                "lock returned before the observer ran"
             );
         });
         a.join().unwrap();
         b.join().unwrap();
-        drop(w);
+        drop(l);
+    });
+}
+
+/// A watch registered after a bump but before the delivery snapshot has a current token and is left
+/// alone by that bump's delivery (the former "spurious" fire); one with a stale token is told once.
+/// Nothing bumps after the registration, so a current token stays current.
+#[test]
+fn lease_loom_current_token_is_not_told_stale_one_is() {
+    model("current_token_not_told", || {
+        let st = Arc::new(LockState::default());
+        let stale = token(&st);
+        st.bump();
+        let cur = token(&st);
+        let hits_stale = Arc::new(AtomicUsize::new(0));
+        let hits_cur = Arc::new(AtomicUsize::new(0));
+        let s1 = st.clone();
+        let deliverer = thread::spawn(move || s1.deliver_all());
+        let w_cur = watch(&st, &cur, &hits_cur);
+        let w_stale = watch(&st, &stale, &hits_stale);
+        deliverer.join().unwrap();
+        assert_eq!(
+            hits_cur.load(Ordering::SeqCst),
+            0,
+            "a current token was told"
+        );
+        assert!(
+            hits_stale.load(Ordering::SeqCst) <= 1,
+            "a stale watch fired twice"
+        );
+        // A stale watch registered after the delivery fired at registration; one registered
+        // before is told by the delivery: either way it has fired by now.
+        assert_eq!(hits_stale.load(Ordering::SeqCst), 1);
+        drop((w_stale, w_cur));
     });
 }
