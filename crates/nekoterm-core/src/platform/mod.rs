@@ -717,8 +717,87 @@ pub fn is_dangerous_edit_extension(name: &str) -> bool {
 /// fallback for a missing GUI editor accepts only these (and names without an extension): the
 /// deny-list of [`is_dangerous_edit_extension`] cannot know every type a desktop launches.
 #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
-pub(crate) fn is_text_edit_name(_name: &str) -> bool {
-    true
+pub(crate) fn is_text_edit_name(name: &str) -> bool {
+    let trimmed = name.trim_end_matches(['.', ' ']);
+    let ext = Path::new(trimmed)
+        .extension()
+        .and_then(|e| e.to_str())
+        .or_else(|| trimmed.strip_prefix('.').filter(|s| !s.contains('.')));
+    let Some(ext) = ext else {
+        // No extension (`Makefile`, `config`): the desktop looks at the content.
+        return true;
+    };
+    const TEXT: &[&str] = &[
+        "txt",
+        "text",
+        "md",
+        "markdown",
+        "rst",
+        "adoc",
+        "log",
+        "csv",
+        "tsv",
+        "json",
+        "jsonc",
+        "json5",
+        "yaml",
+        "yml",
+        "toml",
+        "ini",
+        "conf",
+        "cfg",
+        "config",
+        "properties",
+        "env",
+        "xml",
+        "html",
+        "htm",
+        "css",
+        "scss",
+        "sql",
+        "diff",
+        "patch",
+        "tex",
+        "srt",
+        "lock",
+        "service",
+        "socket",
+        "timer",
+        "mount",
+        "rs",
+        "c",
+        "h",
+        "cc",
+        "cpp",
+        "hpp",
+        "go",
+        "java",
+        "kt",
+        "py",
+        "rb",
+        "pl",
+        "php",
+        "lua",
+        "ts",
+        "tsx",
+        "js",
+        "jsx",
+        "mjs",
+        "sh",
+        "bash",
+        "zsh",
+        "fish",
+        "vim",
+        "bashrc",
+        "zshrc",
+        "profile",
+        "gitignore",
+        "gitconfig",
+        "editorconfig",
+        "dockerignore",
+        "npmrc",
+    ];
+    TEXT.iter().any(|t| ext.eq_ignore_ascii_case(t))
 }
 
 /// Pure Linux `$VISUAL` / `$EDITOR` selection: accepts only a single safe GUI editor command
