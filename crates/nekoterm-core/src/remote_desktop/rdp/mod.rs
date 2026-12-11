@@ -1833,23 +1833,33 @@ impl ServerCertVerifier for RdpCertVerifier {
         }
 
         if self.accept_self_signed {
-            // Trust on first use: the first certificate seen is pinned, and only that one is
-            // accepted afterwards. This runs inside the TLS handshake, before CredSSP, so a
-            // changed certificate is refused before any credential is sent.
-            if let Some(pins) = &self.pins {
-                match pins.pinned(&self.host, self.port) {
-                    Err(_) | Ok(None) => {
-                        let _ = pins.pin_if_absent(&self.host, self.port, &fingerprint);
+            // Trust on first use. The pin is only READ here (from the snapshot taken before the
+            // connection started): a changed certificate is refused inside the handshake, before
+            // CredSSP, so no password is sent; a read that fails refuses too (never "nothing
+            // pinned"). A first use is noted, and written after the handshake succeeded, when
+            // the server has proved it holds the key (`commit_first_use`).
+            let Some(pins) = &self.pins else {
+                return Err(rustls::Error::General(
+                    "accepting a self-signed RDP certificate needs a pin store".into(),
+                ));
+            };
+            match pins.pinned(&self.host, self.port) {
+                Err(e) => {
+                    return Err(rustls::Error::General(format!(
+                        "cannot check the pinned RDP certificate: {e}"
+                    )));
+                }
+                Ok(None) => self
+                    .first_use
+                    .store(true, std::sync::atomic::Ordering::SeqCst),
+                Ok(Some(old)) if old == fingerprint => {}
+                Ok(Some(old)) => {
+                    if let Ok(mut slot) = self.changed.lock() {
+                        *slot = Some((old, fingerprint));
                     }
-                    Ok(Some(old)) if old == fingerprint => {}
-                    Ok(Some(old)) => {
-                        if let Ok(mut slot) = self.changed.lock() {
-                            *slot = Some((old, fingerprint));
-                        }
-                        return Err(rustls::Error::General(
-                            "RDP certificate differs from the pinned one".into(),
-                        ));
-                    }
+                    return Err(rustls::Error::General(
+                        "RDP certificate differs from the pinned one".into(),
+                    ));
                 }
             }
             return Ok(ServerCertVerified::assertion());
@@ -1918,18 +1928,45 @@ fn fingerprint_of(der: &[u8]) -> String {
 /// After a successful handshake with nothing pinned before: pin the leaf the server proved it
 /// holds, before any credential is sent.
 async fn commit_first_use(
-    _pins: &Arc<dyn CertPins>,
-    _host: &str,
-    _port: u16,
-    _leaf: &[u8],
+    pins: &Arc<dyn CertPins>,
+    host: &str,
+    port: u16,
+    leaf: &[u8],
 ) -> Result<(), RemoteDesktopError> {
-    let _ = PinOutcome::Pinned;
-    Ok(())
+    let fingerprint = fingerprint_of(leaf);
+    let (p, h, fp) = (Arc::clone(pins), host.to_string(), fingerprint.clone());
+    // One atomic compare-and-set in the store, on the blocking pool (it is a SQLite write).
+    let res = tokio::task::spawn_blocking(move || p.pin_if_absent(&h, port, &fp)).await;
+    match res {
+        Ok(Ok(PinOutcome::Pinned)) => Ok(()),
+        Ok(Ok(PinOutcome::Existing(old))) if old == fingerprint => Ok(()),
+        // Another connection pinned a different certificate first: same as a changed one.
+        Ok(Ok(PinOutcome::Existing(old))) => Err(RemoteDesktopError::CertChanged {
+            old,
+            new: fingerprint,
+        }),
+        Ok(Err(e)) => Err(RemoteDesktopError::TlsRejected(format!(
+            "cannot pin the RDP certificate: {e}"
+        ))),
+        Err(_) => Err(RemoteDesktopError::TlsRejected(
+            "cannot pin the RDP certificate".into(),
+        )),
+    }
 }
 
 fn build_tls_connector(
     config: &RemoteDesktopConfig,
 ) -> Result<(tokio_rustls::TlsConnector, PinState), RemoteDesktopError> {
+    // Accepting a self-signed certificate means "accept the pinned one": without a pin store
+    // there is nothing to pin, and that must never turn into "accept any certificate". A
+    // verifier callback is the explicit replacement: it alone decides.
+    if config.tls_accept_self_signed && config.cert_verifier.is_none() && config.cert_pins.is_none()
+    {
+        return Err(RemoteDesktopError::InvalidConfig(
+            "accepting a self-signed certificate needs the certificate pin store, which is not available"
+                .into(),
+        ));
+    }
     let provider = Arc::new(crate::tls_crypto_provider());
     let platform = if !config.tls_accept_self_signed && config.cert_verifier.is_none() {
         rustls_platform_verifier::Verifier::new(Arc::clone(&provider))
@@ -2064,6 +2101,28 @@ pub(crate) async fn run_session(
             .connect(server_name, tcp)
             .await
             .map_err(|e| tls_failure(&e, &pin_state.changed))?;
+
+        // A first use: pin the leaf now that the handshake proved the server holds its key, and
+        // before CredSSP sends anything. A failure drops the connection.
+        if pin_state
+            .first_use
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && config.cert_verifier.is_none()
+            && let Some(pins) = &config.cert_pins
+        {
+            let leaf = tls_stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|certs| certs.first())
+                .map(|c| c.as_ref().to_vec())
+                .ok_or_else(|| {
+                    RemoteDesktopError::TlsRejected(
+                        "Server presented no TLS certificate to pin".into(),
+                    )
+                })?;
+            commit_first_use(pins, config.host.trim(), config.port, &leaf).await?;
+        }
 
         let selected_bits = if selected == SelectedProtocol::Hybrid {
             let leaf_cert_der = tls_stream

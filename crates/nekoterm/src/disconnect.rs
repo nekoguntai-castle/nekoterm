@@ -127,7 +127,7 @@ impl Reason {
                     .into()
             }
             Reason::RdpCertChanged { old, new } => format!(
-                "The RDP server's certificate changed since you trusted it. NekoTerm did not connect and sent no credentials. Pinned: {old}. Now presented: {new}. Trust it only if you know the server was reinstalled or its certificate renewed"
+                "The RDP server's certificate changed since you trusted it. NekoTerm did not connect and no password was sent (the user name goes out in the connection request, before TLS). Pinned: {old}. Now presented: {new}. Trust it only if you know the server was reinstalled or its certificate renewed"
             ),
             // The text can carry a signal name the server chose: sanitised, and said to be its word.
             Reason::ProgramEnded(how) => format!(

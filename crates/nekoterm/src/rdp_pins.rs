@@ -8,109 +8,182 @@
 //!
 //! The pins are records `"<host>:<port> SHA256:<base64>"` in the machine-local setting
 //! [`SETTING_KEY`]: not exported, not synced, one record per host and port (the host is
-//! lower-cased), at most [`MAX_RECORDS`] (the oldest go first). Missing setting = nothing pinned,
+//! lower-cased), at most [`MAX_RECORDS`] (a full list refuses a new host; nothing is evicted).
+//! Anything that cannot be read (a damaged record or list, a host that cannot be written back, a
+//! store that cannot be read) refuses the connection: it never counts as "nothing pinned". The
+//! pin is read once before the connection starts and written after the TLS handshake as one
+//! compare and set (a record is never replaced except by the Trust button). Missing setting = nothing pinned,
 //! so no schema migration is needed. A pin is not tied to the bookmark: two bookmarks for the
 //! same host and port share it, and deleting a bookmark leaves it.
 
 use nekoterm_core::remote_desktop::{CertPins, PinOutcome};
 use nekoterm_store::{AppSettings, Store};
+use serde_json::Value;
 
 /// The machine-local setting that holds the pins.
 pub const SETTING_KEY: &str = "ui.rdp_cert_pins";
-/// More records than this are never kept (the oldest go first).
+/// At most this many records. A new host is refused when the list is full; nothing is evicted
+/// (an evicted pin would let the next certificate for that host be pinned unasked).
 pub const MAX_RECORDS: usize = 256;
 
-fn target(host: &str, port: u16) -> String {
-    format!("{}:{port}", host.trim().to_ascii_lowercase())
+/// `host:port` as written in a record. A host that could not be read back (empty, white space or
+/// control characters) is refused: it would be "first use" on every connect.
+fn target(host: &str, port: u16) -> Result<String, String> {
+    let h = host.trim().to_ascii_lowercase();
+    if h.is_empty() || h.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("this host name cannot be pinned".into());
+    }
+    Ok(format!("{h}:{port}"))
 }
 
 fn valid_fingerprint(fp: &str) -> bool {
     fp.starts_with("SHA256:") && !fp.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
-fn parts(record: &str) -> Option<(&str, &str)> {
-    let (t, fp) = record.split_once(' ')?;
-    (t.rsplit_once(':').is_some() && valid_fingerprint(fp)).then_some((t, fp))
+/// The list as stored, every item kept as it is (unrelated or damaged items must survive a write).
+/// A value that is not a list is damage: `Err`.
+fn items(s: &AppSettings) -> Result<Vec<Value>, String> {
+    match s.extra.get(SETTING_KEY) {
+        None => Ok(Vec::new()),
+        Some(Value::Array(a)) => Ok(a.clone()),
+        Some(_) => Err("the stored RDP certificate pins are damaged".into()),
+    }
 }
 
-fn stored(s: &AppSettings) -> Vec<String> {
-    s.extra
-        .get(SETTING_KEY)
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str())
-                .filter(|r| parts(r).is_some())
-                .map(str::to_string)
-                .take(MAX_RECORDS)
-                .collect()
-        })
-        .unwrap_or_default()
+/// Does `item` belong to `target`? `Some(Ok(fp))` a good record, `Some(Err)` a record for this
+/// host that cannot be read (it counts as present), `None` not about this host.
+fn belongs(item: &Value, t: &str) -> Option<Result<String, ()>> {
+    let r = item.as_str()?;
+    let (token, rest) = match r.split_once(' ') {
+        Some((a, b)) => (a, Some(b)),
+        None => (r, None),
+    };
+    if !token.eq_ignore_ascii_case(t) {
+        return None;
+    }
+    Some(match rest {
+        Some(fp) if valid_fingerprint(fp) => Ok(fp.to_string()),
+        _ => Err(()),
+    })
 }
 
-/// The fingerprint pinned for `host:port`.
+fn find(all: &[Value], t: &str) -> Result<Option<String>, String> {
+    let mut found: Option<String> = None;
+    for m in all.iter().filter_map(|i| belongs(i, t)) {
+        match (m, &found) {
+            (Ok(fp), None) => found = Some(fp),
+            (Ok(fp), Some(first)) if fp == *first => {}
+            // A damaged record, or two different ones, for the same host.
+            _ => return Err("the stored pin for this host is damaged".into()),
+        }
+    }
+    Ok(found)
+}
+
+fn save(s: &mut AppSettings, all: Vec<Value>) {
+    s.extra.insert(SETTING_KEY.into(), Value::Array(all));
+}
+
+/// The fingerprint pinned for `host:port`. `Err`: it cannot be told (a damaged record, a damaged
+/// list, a host that cannot be pinned): the connection is refused.
 pub fn lookup(s: &AppSettings, host: &str, port: u16) -> Result<Option<String>, String> {
-    let t = target(host, port);
-    Ok(stored(s).iter().find_map(|r| {
-        parts(r)
-            .filter(|(rt, _)| *rt == t)
-            .map(|(_, fp)| fp.to_string())
-    }))
+    let t = target(host, port)?;
+    find(&items(s)?, &t)
 }
 
-fn set(s: &mut AppSettings, host: &str, port: u16, fingerprint: &str) {
-    let t = target(host, port);
-    let mut all: Vec<String> = stored(s)
-        .into_iter()
-        .filter(|r| parts(r).is_none_or(|(rt, _)| rt != t))
-        .collect();
-    all.push(format!("{t} {fingerprint}"));
-    let skip = all.len().saturating_sub(MAX_RECORDS);
-    let all: Vec<String> = all.into_iter().skip(skip).collect();
-    s.extra.insert(SETTING_KEY.into(), serde_json::json!(all));
-}
-
-/// Pin `fingerprint` for `host:port` unless something is pinned.
+/// Pin `fingerprint` for `host:port` only if nothing is there (called inside the store's write
+/// transaction, so it is one compare and set). Never replaces; a damaged record is "present".
 pub fn pin_if_absent(
     s: &mut AppSettings,
     host: &str,
     port: u16,
     fingerprint: &str,
 ) -> Result<PinOutcome, String> {
-    set(s, host, port, fingerprint);
+    if !valid_fingerprint(fingerprint) {
+        return Err("not a certificate fingerprint".into());
+    }
+    let t = target(host, port)?;
+    let mut all = items(s)?;
+    if let Some(old) = find(&all, &t)? {
+        return Ok(PinOutcome::Existing(old));
+    }
+    if all.len() >= MAX_RECORDS {
+        return Err(format!(
+            "the list of pinned RDP certificates is full ({MAX_RECORDS} hosts); remove an entry from the setting {SETTING_KEY} first"
+        ));
+    }
+    all.push(Value::String(format!("{t} {fingerprint}")));
+    save(s, all);
     Ok(PinOutcome::Pinned)
 }
 
-/// Replace the pin for `host:port` (only the Trust button does this).
-pub fn replace(s: &mut AppSettings, host: &str, port: u16, fingerprint: &str) -> Result<(), String> {
-    set(s, host, port, fingerprint);
+/// Replace the pin for `host:port` (only the "Trust the new certificate" button does this; it
+/// also repairs a damaged record for the host). Other items are kept.
+pub fn replace(
+    s: &mut AppSettings,
+    host: &str,
+    port: u16,
+    fingerprint: &str,
+) -> Result<(), String> {
+    if !valid_fingerprint(fingerprint) {
+        return Err("not a certificate fingerprint".into());
+    }
+    let t = target(host, port)?;
+    let mut all = items(s)?;
+    let before = all.len();
+    all.retain(|i| belongs(i, &t).is_none());
+    if all.len() == before && before >= MAX_RECORDS {
+        return Err(format!(
+            "the list of pinned RDP certificates is full ({MAX_RECORDS} hosts); remove an entry from the setting {SETTING_KEY} first"
+        ));
+    }
+    all.push(Value::String(format!("{t} {fingerprint}")));
+    save(s, all);
     Ok(())
 }
 
-/// The engine's view of the pins for one connection.
+/// The engine's view of the pins for one connection. The pin for the host is read ONCE, on the
+/// UI side before the connection starts, so the TLS handshake never touches the database; the
+/// write after the handshake is a compare and set in the store. An unreadable store is kept as
+/// an error and refuses the handshake.
 pub struct SnapshotPins {
     store: Store,
+    target: Result<String, String>,
+    snapshot: Result<Option<String>, String>,
 }
 
 impl SnapshotPins {
-    pub fn load(store: &Store, _host: &str, _port: u16) -> Self {
+    pub fn load(store: &Store, host: &str, port: u16) -> Self {
+        let snapshot = store
+            .settings()
+            .map_err(|e| format!("the settings cannot be read: {e}"))
+            .and_then(|s| lookup(&s, host, port));
         Self {
             store: store.clone(),
+            target: target(host, port),
+            snapshot,
         }
     }
 }
 
 impl CertPins for SnapshotPins {
     fn pinned(&self, host: &str, port: u16) -> Result<Option<String>, String> {
-        let s = self.store.settings().map_err(|e| e.to_string())?;
-        lookup(&s, host, port)
+        if target(host, port)? != *self.target.as_ref().map_err(|e| e.clone())? {
+            return Err("the pin snapshot is for another host".into());
+        }
+        self.snapshot.clone()
     }
 
-    fn pin_if_absent(&self, host: &str, port: u16, fingerprint: &str) -> Result<PinOutcome, String> {
+    fn pin_if_absent(
+        &self,
+        host: &str,
+        port: u16,
+        fingerprint: &str,
+    ) -> Result<PinOutcome, String> {
         let mut out = Err("not run".to_string());
         self.store
             .update_settings(|s| out = pin_if_absent(s, host, port, fingerprint))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("the settings cannot be written: {e}"))?;
         out
     }
 }
@@ -163,7 +236,10 @@ mod tests {
     /// Review 1: a damaged record for the host counts as present (refuse), it is not dropped.
     #[test]
     fn a_damaged_record_for_the_host_is_an_error_and_is_kept() {
-        let mut s = with_items(serde_json::json!(["h:1 not-a-fingerprint", "h:2 SHA256:ok"]));
+        let mut s = with_items(serde_json::json!([
+            "h:1 not-a-fingerprint",
+            "h:2 SHA256:ok"
+        ]));
         assert!(lookup(&s, "h", 1).is_err());
         assert!(pin_if_absent(&mut s, "h", 1, B).is_err());
         assert_eq!(items(&s)[0], serde_json::json!("h:1 not-a-fingerprint"));
@@ -196,7 +272,11 @@ mod tests {
         assert_eq!(items(&s).len(), MAX_RECORDS);
         assert!(pin_if_absent(&mut s, "extra", 1, A).is_err());
         assert_eq!(items(&s).len(), MAX_RECORDS);
-        assert_eq!(lookup(&s, "many", 0), Ok(Some(A.into())), "the oldest stays");
+        assert_eq!(
+            lookup(&s, "many", 0),
+            Ok(Some(A.into())),
+            "the oldest stays"
+        );
         // Trusting a new certificate for a host that has a record still works when full.
         replace(&mut s, "many", 0, B).expect("replace in place");
         assert_eq!(lookup(&s, "many", 0), Ok(Some(B.into())));
