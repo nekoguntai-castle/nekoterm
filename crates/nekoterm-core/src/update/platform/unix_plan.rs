@@ -52,6 +52,9 @@ mnt=""
 new_app=""
 old_app=""
 moved_old=0
+# Set once the old process is gone: from then on a failed update starts the old app again.
+app_gone=0
+relaunched=0
 cleanup() {
   if [ "$moved_old" -eq 1 ] && [ ! -e "$app" ] && [ -e "$old_app" ]; then
     mv "$old_app" "$app" || true
@@ -63,8 +66,14 @@ cleanup() {
   if [ -n "$new_app" ]; then
     rm -rf "$new_app" >/dev/null 2>&1 || true
   fi
+  if [ "$app_gone" -eq 1 ] && [ "$relaunched" -eq 0 ] && [ -e "$app" ]; then
+    echo "update failed; starting the old version again"
+    relaunched=1
+    open -n "$app" || true
+  fi
 }
-trap cleanup EXIT HUP INT TERM
+trap cleanup EXIT
+trap 'exit 130' HUP INT TERM
 
 i=0
 while kill -0 "$pid" 2>/dev/null; do
@@ -75,6 +84,7 @@ while kill -0 "$pid" 2>/dev/null; do
   i=$((i + 1))
   sleep 0.5
 done
+app_gone=1
 
 mnt=$(mktemp -d "${TMPDIR:-/tmp}/nekoterm-upd.XXXXXX") || exit 1
 chmod 700 "$mnt"
@@ -125,8 +135,11 @@ hdiutil detach "$mnt" -quiet || hdiutil detach -force "$mnt" >/dev/null 2>&1 || 
 rmdir "$mnt" >/dev/null 2>&1 || true
 mnt=""
 rm -f "$dmg" || true
-echo "relaunching $app"
-open -n "$app"
+if [ "$relaunched" -eq 0 ]; then
+  relaunched=1
+  echo "relaunching $app"
+  open -n "$app"
+fi
 "#;
 
 /// Detached POSIX `/bin/sh` script for Linux `.tar.gz` updates.
@@ -172,6 +185,9 @@ old_licenses="${install_dir}/.licenses.old.${pid}"
 new_licenses="${staged}/licenses"
 
 need_rollback=0
+# Set once the old process is gone: from then on a failed update starts the old version again.
+app_gone=0
+relaunched=0
 
 rollback() {
   echo "update failed; rolling back"
@@ -199,9 +215,15 @@ cleanup() {
   if [ "$need_rollback" -eq 1 ]; then
     rollback
   fi
+  if [ "$app_gone" -eq 1 ] && [ "$relaunched" -eq 0 ] && [ -x "$cur_bin" ]; then
+    echo "update failed; starting the old version again"
+    relaunched=1
+    nohup "$cur_bin" </dev/null >/dev/null 2>&1 &
+  fi
   rm -rf "$staged" >/dev/null 2>&1 || true
 }
-trap cleanup EXIT HUP INT TERM
+trap cleanup EXIT
+trap 'exit 130' HUP INT TERM
 
 i=0
 while kill -0 "$pid" 2>/dev/null; do
@@ -212,6 +234,7 @@ while kill -0 "$pid" 2>/dev/null; do
   i=$((i + 1))
   sleep 0.5
 done
+app_gone=1
 
 if [ ! -f "$new_bin" ] || [ ! -f "$new_manifest" ]; then
   echo "staged update is incomplete"
@@ -258,8 +281,11 @@ rm -rf "$old_assets" "$old_licenses" || true
 rm -rf "$staged" || true
 rm -f "$tarball" || true
 
-echo "relaunching $cur_bin"
-nohup "$cur_bin" </dev/null >/dev/null 2>&1 &
+if [ "$relaunched" -eq 0 ]; then
+  relaunched=1
+  echo "relaunching $cur_bin"
+  nohup "$cur_bin" </dev/null >/dev/null 2>&1 &
+fi
 "#;
 
 /// Clean POSIX absolute path check that works identically in Windows and Unix unit tests.
@@ -1587,9 +1613,7 @@ mod tests {
     #[test]
     fn static_updater_scripts_register_traps_early_and_cover_full_rollback() {
         // Linux script: trap must precede the wait loop so timeout (exit 4) cleans up $staged.
-        let trap_pos = STATIC_LINUX_SCRIPT
-            .find("trap cleanup EXIT HUP INT TERM")
-            .unwrap();
+        let trap_pos = STATIC_LINUX_SCRIPT.find("trap cleanup EXIT\n").unwrap();
         let wait_pos = STATIC_LINUX_SCRIPT.find("while kill -0 \"$pid\"").unwrap();
         assert!(trap_pos < wait_pos);
 
@@ -1614,9 +1638,7 @@ mod tests {
         }
 
         // macOS script: trap precedes wait loop, cleanup restores $old_app when moved_old=1, rm -rf checked.
-        let mac_trap = STATIC_MACOS_SCRIPT
-            .find("trap cleanup EXIT HUP INT TERM")
-            .unwrap();
+        let mac_trap = STATIC_MACOS_SCRIPT.find("trap cleanup EXIT\n").unwrap();
         let mac_wait = STATIC_MACOS_SCRIPT.find("while kill -0 \"$pid\"").unwrap();
         assert!(mac_trap < mac_wait);
         for needle in [
@@ -1631,5 +1653,84 @@ mod tests {
                 "missing in STATIC_MACOS_SCRIPT: {needle}"
             );
         }
+    }
+
+    /// E-2 (Unix only: runs the real script with `/bin/sh`): a failed update puts the old version
+    /// back and starts it again; the app is not left closed.
+    #[cfg(unix)]
+    #[test]
+    fn linux_script_relaunches_the_old_version_after_a_failed_update() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let install = dir.path().join("install");
+        let staged = install.join(".nekoterm-update-1");
+        std::fs::create_dir_all(&staged).unwrap();
+        let marker = dir.path().join("relaunched");
+        let old = install.join("nekoterm");
+        // Written, synced and closed before the script runs it: another test thread's fork
+        // could otherwise still hold the write descriptor (ETXTBSY on exec).
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&old).unwrap();
+            f.write_all(format!("#!/bin/sh\necho old > '{}'\n", marker.display()).as_bytes())
+                .unwrap();
+            f.sync_all().unwrap();
+        }
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(install.join("install-manifest.txt"), "old").unwrap();
+        // The staged directory has no binary: the update fails after the app has exited.
+        let mut gone = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let pid = gone.id();
+        gone.wait().unwrap();
+        let log = dir.path().join("update.log");
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(STATIC_LINUX_SCRIPT)
+            .arg("sh")
+            .arg(&staged)
+            .arg(&install)
+            .arg(pid.to_string())
+            .arg(dir.path().join("update.tar.gz"))
+            .arg(&log)
+            .status()
+            .unwrap();
+        assert!(!status.success());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(marker.exists(), "the old version was not started again");
+        assert_eq!(
+            std::fs::read(install.join("install-manifest.txt")).unwrap(),
+            b"old"
+        );
+    }
+
+    /// A signal must end the script (through the EXIT trap), not run the cleanup and carry on
+    /// moving files, and the old version is started at most once.
+    #[test]
+    fn updater_scripts_end_on_a_signal_and_start_an_app_once() {
+        for script in [STATIC_LINUX_SCRIPT, STATIC_MACOS_SCRIPT] {
+            assert!(script.contains("trap cleanup EXIT\n"));
+            assert!(script.contains("trap 'exit 130' HUP INT TERM\n"));
+            assert!(!script.contains("trap cleanup EXIT HUP"));
+            assert!(
+                script.contains("if [ \"$relaunched\" -eq 0 ]; then\n  relaunched=1\n"),
+                "the success path must check and set `relaunched`"
+            );
+        }
+    }
+
+    /// E-2: the macOS script starts the old app again when it fails after the app has exited.
+    #[test]
+    fn macos_script_relaunches_the_old_app_after_a_failed_update() {
+        let cleanup = STATIC_MACOS_SCRIPT.split("trap cleanup").next().unwrap();
+        assert!(
+            cleanup.contains("open -n \"$app\""),
+            "no relaunch in cleanup"
+        );
     }
 }

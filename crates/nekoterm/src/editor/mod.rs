@@ -3396,7 +3396,7 @@ impl BookmarkEditor {
             ));
             c = c.child(form_row(
                 "TLS",
-                Some("Enable only for trusted hosts with self-signed certificates.".into()),
+                Some("Enable only for trusted hosts with self-signed certificates. The first certificate is remembered; a different one later is refused until you trust it.".into()),
                 self.check(
                     "rdp-tls-self".into(),
                     "Accept self-signed certificates",

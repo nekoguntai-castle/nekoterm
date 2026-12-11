@@ -190,9 +190,41 @@ fn search_text_for(b: &Bookmark) -> String {
     ))
 }
 
+/// Fill what is missing and insert every bookmark of `items` after the last one of its group.
+fn insert_bulk(tx: &Connection, items: &mut [Bookmark]) -> Result<()> {
+    let now = now_ms();
+    let mut next: HashMap<Option<String>, i64> = HashMap::new();
+    for b in items {
+        if b.id.is_empty() {
+            b.id = new_id();
+        }
+        if b.created_at == 0 {
+            b.created_at = now;
+        }
+        if b.updated_at == 0 {
+            b.updated_at = now;
+        }
+        let n = match next.get(&b.group_id) {
+            Some(n) => *n,
+            None => next_bookmark_order(tx, b.group_id.as_deref())?,
+        };
+        b.sort_order = n;
+        next.insert(b.group_id.clone(), n + 1);
+        insert_raw(tx, b)?;
+    }
+    Ok(())
+}
+
 /// Insert a bookmark exactly as given (ids, times and order are kept).
 pub(crate) fn insert_raw(conn: &Connection, b: &Bookmark) -> Result<()> {
     validate(b, None)?;
+    // Only a new row is checked: the id of a stored row never changes on update, and a row an
+    // older import wrote with an unsafe id must not make a batch of other changes fail.
+    if !crate::util::valid_id(&b.id) {
+        return Err(Error::Invalid(
+            "bookmark id has characters that are not allowed or is too long".into(),
+        ));
+    }
     if let Some(g) = &b.group_id {
         if !group_exists(conn, g)? {
             return Err(Error::not_found("group", g));
@@ -715,33 +747,48 @@ impl Store {
     /// the last one of its group (in the given order).
     pub fn bulk_create(&self, items: Vec<Bookmark>) -> Result<Vec<Bookmark>> {
         let mut items = items;
-        self.with_tx(|tx| {
-            let now = now_ms();
-            let mut next: HashMap<Option<String>, i64> = HashMap::new();
-            for b in &mut items {
-                if b.id.is_empty() {
-                    b.id = new_id();
-                }
-                if b.created_at == 0 {
-                    b.created_at = now;
-                }
-                if b.updated_at == 0 {
-                    b.updated_at = now;
-                }
-                let n = match next.get(&b.group_id) {
-                    Some(n) => *n,
-                    None => next_bookmark_order(tx, b.group_id.as_deref())?,
-                };
-                b.sort_order = n;
-                next.insert(b.group_id.clone(), n + 1);
-                insert_raw(tx, b)?;
-            }
-            Ok(())
-        })?;
+        self.with_tx(|tx| insert_bulk(tx, &mut items))?;
         if !items.is_empty() {
             self.notify_event(&crate::store::StoreEvent::Bookmarks);
         }
         Ok(items)
+    }
+
+    /// Make a new top-level group named `name` and put `items` in it, in one transaction: if any
+    /// bookmark is refused, no group is left behind either.
+    pub fn bulk_create_in_new_group(
+        &self,
+        name: &str,
+        items: Vec<Bookmark>,
+    ) -> Result<(Group, Vec<Bookmark>)> {
+        if name.trim().is_empty() {
+            return Err(Error::Invalid("group name is empty".into()));
+        }
+        let mut items = items;
+        let now = now_ms();
+        let g = self.with_tx(|tx| {
+            let g = Group {
+                id: new_id(),
+                name: name.to_string(),
+                parent_id: None,
+                color: None,
+                sort_order: next_group_order(tx, None)?,
+                created_at: now,
+                updated_at: now,
+                extra: Default::default(),
+            };
+            insert_group_raw(tx, &g)?;
+            for b in &mut items {
+                b.group_id = Some(g.id.clone());
+            }
+            insert_bulk(tx, &mut items)?;
+            Ok(g)
+        })?;
+        self.notify_event(&crate::store::StoreEvent::Groups);
+        if !items.is_empty() {
+            self.notify_event(&crate::store::StoreEvent::Bookmarks);
+        }
+        Ok((g, items))
     }
 
     /// Ids that existed are deleted; the report says which, plus secrets to purge
@@ -1513,6 +1560,48 @@ mod tests {
 
     fn ssh(title: &str, host: &str, user: &str) -> Bookmark {
         Bookmark::ssh(title, host, user)
+    }
+
+    #[test]
+    fn a_legacy_row_with_an_unsafe_id_does_not_abort_a_move_of_other_rows() {
+        let s = st();
+        let g = s.create_group("G", None).unwrap();
+        let old = s.create_bookmark(ssh("old", "h1", "u")).unwrap();
+        let other = s.create_bookmark(ssh("other", "h2", "u")).unwrap();
+        // Only an older native import could write such an id.
+        let bad = "old\u{1b}id".to_string();
+        s.with_conn(|c| {
+            c.execute(
+                "UPDATE bookmarks SET id = ?1, data = json_set(data, '$.id', ?1) WHERE id = ?2",
+                params![bad, old.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        s.bulk_move(&[other.id.clone(), bad], Some(&g.id))
+            .expect("a stored id is not checked again on update");
+        assert_eq!(
+            s.get_bookmark(&other.id).unwrap().group_id.as_deref(),
+            Some(g.id.as_str())
+        );
+    }
+
+    #[test]
+    fn a_failed_bulk_create_in_a_new_group_leaves_no_group_and_no_bookmark() {
+        let s = st();
+        let good = ssh("good", "h1", "u");
+        let mut bad = ssh("bad", "h2", "u");
+        bad.title = "  ".into();
+        assert!(s
+            .bulk_create_in_new_group("Imported", vec![good, bad])
+            .is_err());
+        assert!(s.list_groups().unwrap().is_empty());
+        assert!(s.list_bookmarks().unwrap().is_empty());
+        let (g, made) = s
+            .bulk_create_in_new_group("Imported", vec![ssh("a", "h", "u")])
+            .unwrap();
+        assert_eq!(made.len(), 1);
+        assert_eq!(made[0].group_id.as_deref(), Some(g.id.as_str()));
     }
 
     #[test]

@@ -452,6 +452,15 @@ impl Board {
         }
     }
 
+    /// Unfinished rows that are counted but not moving: paused, or stopped on a question nobody
+    /// answered.
+    pub fn paused(&self) -> usize {
+        self.rows
+            .iter()
+            .filter(|r| matches!(r.state, RowState::Paused | RowState::WaitingForAnswer))
+            .count()
+    }
+
     pub fn unfinished(&self) -> usize {
         self.rows.iter().filter(|r| !r.state.is_finished()).count()
     }
@@ -1308,6 +1317,23 @@ mod tests {
             assert_eq!(new.state, RowState::Queued);
             assert_eq!(new.dest_dir, "/srv");
         }
+    }
+
+    #[test]
+    fn paused_counts_only_unfinished_rows_that_do_not_move() {
+        let mut b = Board::default();
+        let states = [
+            RowState::Queued,
+            RowState::Running,
+            RowState::Paused,
+            RowState::Completed,
+        ];
+        for (i, s) in states.into_iter().enumerate() {
+            let mut r = row(i as u64 + 1);
+            r.state = s;
+            b.add(r);
+        }
+        assert_eq!((b.unfinished(), b.paused()), (3, 1));
     }
 
     fn progress(id: u64, attempt: u32, done: u64, total: u64) -> QueueEvent {
