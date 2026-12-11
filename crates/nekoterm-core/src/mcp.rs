@@ -1043,6 +1043,17 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
+    fn the_lenient_parse_keeps_the_first_sixteen_and_reports_the_rest() {
+        let one = |i: usize| {
+            json!({"id": format!("s{i}"), "name": "n", "command": "c", "args": [], "enabled": false, "confirmed": false})
+        };
+        let raw = Value::Array((0..MAX_MCP_SERVERS + 4).map(one).collect()).to_string();
+        let p = parse_mcp_servers_lenient(&raw).expect("a long list is not a failed parse");
+        assert_eq!(p.servers.len(), MAX_MCP_SERVERS);
+        assert_eq!(p.invalid.len(), 4);
+    }
+
+    #[test]
     fn the_initialize_handshake_gets_time_for_a_first_package_download() {
         // `npx -y` / `uvx` fetch the server on first use; 5 s (the tools/list limit) is not enough.
         assert!(MCP_INITIALIZE_TIMEOUT >= Duration::from_secs(30));
