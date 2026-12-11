@@ -182,6 +182,8 @@ pub enum Click {
     CancelAutoReconnect,
     /// Retry with the form's values.
     Submit,
+    /// Pin the certificate the RDP server showed and connect again (a button only, no key).
+    TrustCertificate,
     /// Close the form, back to the banner.
     Back,
 }
@@ -201,6 +203,8 @@ pub struct DownBanner<'a> {
     pub auto_reconnect: Option<crate::reconnect::CountdownDisplay>,
     pub form: Option<&'a EditForm>,
     pub hint: &'static str,
+    /// Offer "Trust the new certificate" (an RDP certificate that no longer matches its pin).
+    pub offer_trust: bool,
 }
 
 /// The colour of a down banner: the error colour for a failure, a calmer one for a normal close.
@@ -256,15 +260,20 @@ pub fn down_banner_shape(m: &DownBanner<'_>) -> crate::pane_question::Shape {
                 ("Cancel".chars().count(), BTN),
             ]));
         }
-        rows.push(Row::Pieces(
-            Action::ALL
-                .iter()
-                .map(|a| match a {
-                    Action::Reconnect => (reconnect_text(m).chars().count(), BTN),
-                    a => (a.label().chars().count() + 3, BTN),
-                })
-                .collect(),
-        ));
+        let mut buttons: Vec<(usize, f32)> = Action::ALL
+            .iter()
+            .map(|a| match a {
+                Action::Reconnect => (reconnect_text(m).chars().count(), BTN),
+                a => (a.label().chars().count() + 3, BTN),
+            })
+            .collect();
+        if m.offer_trust {
+            buttons.push((
+                "Trust the new certificate and reconnect".chars().count(),
+                BTN,
+            ));
+        }
+        rows.push(Row::Pieces(buttons));
     }
     Shape {
         frame: BANNER_FRAME,
@@ -439,6 +448,14 @@ pub fn down_banner_body<V: 'static>(
             };
             row = row.child(button(id, text, Click::Act(a), cx));
         }
+        if m.offer_trust {
+            row = row.child(button(
+                "disconnect-trust",
+                "Trust the new certificate and reconnect".to_string(),
+                Click::TrustCertificate,
+                cx,
+            ));
+        }
         col = col.child(row);
     }
     col
@@ -489,6 +506,7 @@ mod tests {
             auto_reconnect: None,
             form: None,
             hint: "",
+            offer_trust: false,
         };
         let with_cd = DownBanner {
             shown: &shown,
@@ -503,6 +521,7 @@ mod tests {
             }),
             form: None,
             hint: "",
+            offer_trust: false,
         };
         assert_eq!(
             down_banner_shape(&with_cd).rows.len(),
@@ -530,6 +549,7 @@ mod tests {
                 auto_reconnect: self.countdown,
                 form: None,
                 hint: "",
+                offer_trust: false,
             };
             div().size_full().relative().child(down_banner(
                 &self.theme,
