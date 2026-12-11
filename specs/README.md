@@ -167,10 +167,10 @@ Not modelled / known gaps:
   is held yet, so `had` is false and the generation does not move. Then `unlock` caches the key and
   the vault is unlocked, so the lock is lost. The model cannot express it: `VLock` needs a held key
   and `ConnUnlock` is one atomic step (the derivation is not a step). The test
-  `a_lock_during_unlock_is_not_lost` in `lease_model_tests.rs` fails against the real code (a costly KDF stored in the vault row makes the derivation long, and the lock lands in its middle); it is
+  `a_lock_during_unlock_is_not_lost` in `lease/tests/model.rs` fails against the real code (a costly KDF stored in the vault row makes the derivation long, and the lock lands in its middle); it is
   `#[ignore]`d until a follow-up decides what the behaviour should be.
 
-The model-based test `crates/nekoterm-store/src/lease_model_tests.rs` is the link to the code. It
+The model-based test `crates/nekoterm-store/src/lease/tests/model.rs` is the link to the code. It
 drives the real store (two handles on one database file, the weak key-derivation settings, no
 keychain) with three threads that run random actions in rounds (lease, use, release, watch,
 drop a watch, store calls, lock, unlock, re-key from the other handle), checks the first six
