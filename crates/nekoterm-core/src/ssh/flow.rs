@@ -917,16 +917,29 @@ mod tests {
         assert_eq!((statuses, eofs), (1, 1));
     }
 
+    use std::sync::atomic::AtomicUsize;
+
+    /// Bound for every wait in these tests; a pass never waits on it.
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    async fn within<F: std::future::Future>(f: F) -> F::Output {
+        tokio::time::timeout(LIMIT, f)
+            .await
+            .expect("timed out waiting for the pipe")
+    }
+
     /// Reads from an unbounded channel and counts how many messages the drain task has taken.
     struct CountingRead {
         rx: mpsc::UnboundedReceiver<ChannelMsg>,
-        reads: Arc<std::sync::atomic::AtomicUsize>,
+        reads: Arc<AtomicUsize>,
+        read_notify: Arc<Notify>,
     }
 
     impl PipeRead for CountingRead {
         async fn wait_msg(&mut self) -> Option<ChannelMsg> {
             let m = self.rx.recv().await;
             self.reads.fetch_add(1, Ordering::SeqCst);
+            self.read_notify.notify_one();
             m
         }
     }
@@ -936,11 +949,13 @@ mod tests {
     struct GatedWindow {
         gate: tokio::sync::Semaphore,
         calls: AtomicU32,
+        entered: Notify,
     }
 
     impl WindowSink for GatedWindow {
         async fn window_consumed(&self, _bytes: u32) {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_one();
             if let Ok(p) = self.gate.acquire().await {
                 p.forget();
             }
@@ -950,26 +965,24 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn the_drain_keeps_reading_while_a_window_credit_cannot_be_sent() {
         let (tx, rx) = mpsc::unbounded_channel();
-        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let read_notify = Arc::new(Notify::new());
         let sink = Arc::new(GatedWindow {
             gate: tokio::sync::Semaphore::new(0),
             calls: AtomicU32::new(0),
+            entered: Notify::new(),
         });
         let pipe = Pipe::start_inner(
             CountingRead {
                 rx,
                 reads: reads.clone(),
+                read_notify: read_notify.clone(),
             },
             sink.clone(),
         );
         // The credit send is now stuck inside `window_consumed`.
         pipe.consumed(CREDIT_STEP as usize);
-        for _ in 0..100 {
-            if sink.calls.load(Ordering::SeqCst) > 0 {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        within(sink.entered.notified()).await;
         assert_eq!(sink.calls.load(Ordering::SeqCst), 1);
         // Data keeps arriving: russh's 100-slot channel queue must keep being emptied, otherwise
         // the connection task blocks on it while we wait on the connection task.
@@ -979,17 +992,153 @@ mod tests {
             })
             .unwrap();
         }
-        for _ in 0..100 {
-            if reads.load(Ordering::SeqCst) >= 5 {
-                break;
+        within(async {
+            while reads.load(Ordering::SeqCst) < 5 {
+                read_notify.notified().await;
             }
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(
-            reads.load(Ordering::SeqCst),
-            5,
-            "the drain stopped reading while its window credit was pending"
-        );
+        })
+        .await;
         sink.gate.add_permits(1);
+    }
+
+    /// A window sink that tells the test when it is dropped (the credit task holds the only one).
+    struct DropWindow(Arc<Notify>);
+
+    impl WindowSink for DropWindow {
+        async fn window_consumed(&self, _bytes: u32) {}
+    }
+
+    impl Drop for DropWindow {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+
+    struct PanicRead;
+
+    impl PipeRead for PanicRead {
+        async fn wait_msg(&mut self) -> Option<ChannelMsg> {
+            panic!("the drain task fails (expected by this test)");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_credit_task_exits_when_the_drain_ends() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let dropped = Arc::new(Notify::new());
+        let _pipe = Pipe::start_inner(FakeRead(rx), Arc::new(DropWindow(dropped.clone())));
+        drop(tx);
+        within(dropped.notified()).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_credit_task_exits_and_the_pipe_ends_when_the_drain_panics() {
+        let dropped = Arc::new(Notify::new());
+        let pipe = Pipe::start_inner(PanicRead, Arc::new(DropWindow(dropped.clone())));
+        within(dropped.notified()).await;
+        assert!(matches!(within(pipe.next()).await, Item::End));
+    }
+
+    #[test]
+    fn alternating_one_byte_data_and_stderr_cannot_grow_the_queue() {
+        let mut st = State::default();
+        for i in 0..1_000_000 {
+            push(&mut st, Bytes::from_static(b"x"), i % 2 == 1);
+        }
+        assert!(st.queue.len() <= 5000, "{} queued items", st.queue.len());
+        assert_eq!(st.queued_bytes, 1_000_000);
+    }
+
+    /// Feeds `msgs` through a pipe and returns what `next` yields, with window reported as consumed.
+    async fn run_through_pipe(msgs: Vec<ChannelMsg>) -> (Pipe, Vec<Item>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let pipe = Pipe::start_inner(FakeRead(rx), Arc::new(FakeWrite::default()));
+        for m in msgs {
+            tx.send(m).unwrap();
+        }
+        tx.send(ChannelMsg::Close).unwrap();
+        let mut items = Vec::new();
+        loop {
+            match within(pipe.next()).await {
+                Item::End => break,
+                it => {
+                    match &it {
+                        Item::Data(b) | Item::Ext(b) => pipe.consumed(b.len()),
+                        _ => {}
+                    }
+                    items.push(it);
+                }
+            }
+        }
+        (pipe, items)
+    }
+
+    fn data(b: &'static [u8]) -> ChannelMsg {
+        ChannelMsg::Data {
+            data: Bytes::from_static(b),
+        }
+    }
+
+    fn ext(b: &'static [u8]) -> ChannelMsg {
+        ChannelMsg::ExtendedData {
+            data: Bytes::from_static(b),
+            ext: 1,
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn order_of_data_and_stderr_is_kept_when_the_queue_is_long() {
+        let mut msgs = Vec::new();
+        // Long queue of large items, so the small ones after it take the overflow path.
+        for _ in 0..3000 {
+            msgs.push(ChannelMsg::Data {
+                data: Bytes::from(vec![b'L'; 5000]),
+            });
+        }
+        msgs.extend([data(b"a"), ext(b"b"), data(b"c"), data(b"d"), ext(b"e")]);
+        let (pipe, items) = run_through_pipe(msgs).await;
+        // Item boundaries may differ; the order and kind of every byte must not (large filler dropped).
+        let flat: Vec<(bool, u8)> = items
+            .iter()
+            .flat_map(|i| match i {
+                Item::Data(b) => b.iter().map(|x| (false, *x)).collect::<Vec<_>>(),
+                Item::Ext(b) => b.iter().map(|x| (true, *x)).collect(),
+                _ => Vec::new(),
+            })
+            .filter(|(_, x)| *x != b'L')
+            .collect();
+        assert_eq!(
+            flat,
+            vec![
+                (false, b'a'),
+                (true, b'b'),
+                (false, b'c'),
+                (false, b'd'),
+                (true, b'e')
+            ],
+            "order of stream bytes"
+        );
+        assert_eq!(pipe.shared.lock().queued_bytes, 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn queued_bytes_and_owed_credit_balance_after_merging() {
+        let mut msgs = Vec::new();
+        for i in 0..200_000 {
+            msgs.push(if i % 2 == 0 { data(b"x") } else { ext(b"y") });
+        }
+        let (pipe, items) = run_through_pipe(msgs).await;
+        let (mut d, mut e) = (0, 0);
+        for it in &items {
+            match it {
+                Item::Data(b) => d += b.len(),
+                Item::Ext(b) => e += b.len(),
+                _ => {}
+            }
+        }
+        assert_eq!((d, e), (100_000, 100_000));
+        assert_eq!(pipe.shared.lock().queued_bytes, 0);
+        // Below CREDIT_STEP nothing was sent yet, so every consumed byte is still owed.
+        assert_eq!(pipe.owed.load(Ordering::Acquire), 200_000);
     }
 }
