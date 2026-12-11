@@ -68,10 +68,20 @@ impl StuckChecks {
         }
     }
 
+    /// The form a path is compared in.
+    fn key(&self, p: &Path) -> PathBuf {
+        if self.case_insensitive {
+            PathBuf::from(p.to_string_lossy().to_lowercase())
+        } else {
+            p.to_path_buf()
+        }
+    }
+
     pub(crate) fn admit(&self, path: &Path) -> Admission {
         // A dead mount hangs everything below its mount point, so a stuck check at a path or above
         // it means this one would hang as well. (Paths above a stuck one are fine: `stat` of a
         // parent does not touch the mount.)
+        let path = self.key(path);
         if self.paths.iter().any(|stuck| path.starts_with(stuck)) {
             return Admission::Covered;
         }
@@ -82,12 +92,14 @@ impl StuckChecks {
     }
 
     pub(crate) fn add(&mut self, path: PathBuf) {
-        self.paths.push(path);
+        let key = self.key(&path);
+        self.paths.push(key);
     }
 
     /// One stuck check at `path` ended.
     pub(crate) fn remove(&mut self, path: &Path) {
-        if let Some(i) = self.paths.iter().position(|p| p == path) {
+        let key = self.key(path);
+        if let Some(i) = self.paths.iter().position(|p| *p == key) {
             self.paths.swap_remove(i);
         }
     }
@@ -123,7 +135,36 @@ pub fn answer_within(
     wait: Duration,
     probe: impl FnOnce() -> bool + Send + 'static,
 ) -> DirCheck {
-    answer_within_in(stuck_checks(), key, wait, |_: &Path| false, probe)
+    answer_within_in(stuck_checks(), key, wait, is_clearly_local, probe)
+}
+
+/// Whether `path` is surely on a local disk, so that asking about it cannot hang. Windows: a
+/// drive-letter path on a fixed drive. Elsewhere nothing is known without reading the mount table.
+fn is_clearly_local(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+        // DRIVE_FIXED
+        const DRIVE_FIXED: u32 = 3;
+        let units: Vec<u16> = path.as_os_str().encode_wide().take(3).collect();
+        let [d, 0x3A, sep] = units[..] else {
+            return false;
+        };
+        if !(char::from_u32(u32::from(d)).is_some_and(|c| c.is_ascii_alphabetic())
+            && (sep == 0x5C || sep == 0x2F))
+        {
+            return false;
+        }
+        let root = [d, 0x3A, 0x5C, 0];
+        // SAFETY: `root` is a NUL-terminated UTF-16 string that lives for the call.
+        unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_FIXED }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 /// [`answer_within`] against a given registry of stuck checks, and with `is_local` telling which
@@ -132,7 +173,7 @@ pub(crate) fn answer_within_in(
     stuck: &'static std::sync::Mutex<StuckChecks>,
     key: &Path,
     wait: Duration,
-    _is_local: fn(&Path) -> bool,
+    is_local: fn(&Path) -> bool,
     probe: impl FnOnce() -> bool + Send + 'static,
 ) -> DirCheck {
     let lock_stuck = || {
@@ -142,6 +183,15 @@ pub(crate) fn answer_within_in(
     };
     match lock_stuck().admit(key) {
         Admission::Covered => return DirCheck::Hung,
+        // Too many helpers are stuck to start another, but a path that is surely local cannot hang:
+        // ask it directly rather than call every local folder unknown.
+        Admission::Full if is_local(key) => {
+            return if probe() {
+                DirCheck::Dir
+            } else {
+                DirCheck::NotDir
+            };
+        }
         Admission::Full => return DirCheck::Unknown,
         Admission::Check => {}
     }

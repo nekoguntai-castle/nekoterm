@@ -37,9 +37,8 @@ mod unix;
 #[cfg(unix)]
 mod unix_spawn;
 
-// Bookkeeping for the bounded start-directory check. Compiled everywhere so its tests run on every
-// target; only the Unix spawn path uses it at run time.
-#[cfg_attr(not(unix), allow(dead_code))]
+// The bounded start-directory and PATH checks and their bookkeeping. Compiled everywhere so tests run on every
+// target; the spawn paths and the app use them at run time.
 pub(crate) mod dir_check;
 pub use dir_check::{DirCheck, answer_within, is_dir_bounded};
 #[cfg(unix)]

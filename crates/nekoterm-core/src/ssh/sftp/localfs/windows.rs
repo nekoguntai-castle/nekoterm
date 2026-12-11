@@ -362,23 +362,29 @@ fn wide(p: &Path) -> Vec<u16> {
         .collect()
 }
 
-/// `units` made absolute and prefixed with `\\?\` (`\\?\UNC\` for a share) when it is long enough
-/// to need it. Short paths and paths already in a `\\?\` or `\\.\` form are left as they are.
+/// `units` made absolute and prefixed with `\\?\` (`\\?\UNC\` for a share) when the absolute path
+/// is long enough to need it (a short relative path under a long working directory can be). Paths
+/// that are short, or already in a `\\?\` or `\\.\` form (also after `absolute` normalised a
+/// `//?/` spelling), are left as they are. `absolute` is `std::path::absolute`.
 fn extended_length(units: Vec<u16>, absolute: impl Fn(&Path) -> io::Result<PathBuf>) -> Vec<u16> {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     // Directories are limited to MAX_PATH - 12, files to MAX_PATH including the NUL.
     const NEEDS_PREFIX_AT: usize = 248;
     let text = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
-    if units.len() < NEEDS_PREFIX_AT
-        || units.starts_with(&text(r"\\?\"))
-        || units.starts_with(&text(r"\\.\"))
-    {
+    let verbatim = |u: &[u16]| u.starts_with(&text(r"\\?\")) || u.starts_with(&text(r"\\.\"));
+    if verbatim(&units) {
         return units;
     }
     let abs = match absolute(&PathBuf::from(std::ffi::OsString::from_wide(&units))) {
         Ok(a) => a.as_os_str().encode_wide().collect::<Vec<u16>>(),
         Err(_) => return units,
     };
+    if verbatim(&abs) {
+        return abs;
+    }
+    if abs.len() < NEEDS_PREFIX_AT {
+        return units;
+    }
     if let Some(rest) = abs.strip_prefix(text(r"\\").as_slice()) {
         // A share: \\server\share\x becomes \\?\UNC\server\share\x.
         let mut out = text(r"\\?\UNC\");

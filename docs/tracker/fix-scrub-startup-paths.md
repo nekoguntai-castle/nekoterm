@@ -22,6 +22,8 @@ Fixes from bug scrub 1:
   the core rule no longer treats `COM¹x` as reserved.
 - E-6: the PATH lookup of the Unix spawn path asks each directory through the bounded helper.
 
+Review round: the Windows spawn path (`pty/windows.rs`) is bounded too (start folder and PATH search); a folder that did not answer is kept in the saved session and `--dir` says it "did not answer in time"; after 16 stuck helpers fixed drives are still asked directly; stuck-path keys ignore case on Windows; `extended_length` handles `//?/` spellings and measures the absolute path.
+
 Verified on Windows ARM64: G-2, B-4, B-6, G-3 and the bounded-lookup logic of E-6 (the lookup
 logic is platform independent and tested with an injected slow probe). The Unix `access` call
 itself runs only on Linux and macOS.
@@ -30,3 +32,6 @@ itself runs only on Linux and macOS.
 
 - The 8.3 short-alias and length rules of the download sanitiser are still not applied to
   names typed in the Files pane.
+- The other UI-thread `is_dir` probes (`files/mod.rs`, `files/local.rs`, `inband_ui.rs`, `root.rs`) are not bounded yet.
+- G-2 under the GUI subsystem shows nothing to a user who started the app from Explorer; a message box would.
+- Unix: after 16 stuck helpers every new path is "unknown" (Windows asks fixed drives directly); reading the mount table would tell local paths there.

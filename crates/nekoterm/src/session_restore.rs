@@ -697,8 +697,8 @@ pub(crate) const DIR_PROBE_WAIT: std::time::Duration = std::time::Duration::from
 
 /// Whether `path` is a directory (see [`nekoterm_core::DirCheck`]), asked on a helper thread and given up on after `wait`: a dead
 /// network path (a gone UNC share, a mapped drive that went away) can block a plain `is_dir` for
-/// minutes, and this is called while a window is starting or a tab opens. A path that does not
-/// answer in time, or sits under one that did not, is treated as not a directory.
+/// minutes, and this is called while a window is starting or a tab opens. The answer says
+/// whether the path is a directory, is not, or did not answer in time.
 pub(crate) fn bounded_dir_check(
     path: &Path,
     wait: std::time::Duration,
@@ -734,7 +734,13 @@ pub fn validated_cwd_with(
         return None;
     }
     let p = PathBuf::from(s);
-    bounded_dir_check(&p, wait, probe).keep().then_some(p)
+    // Only a definite "not a directory" drops the folder. One that did not answer in time is kept
+    // (the spawn layer asks again, bounded, and starts the shell elsewhere if it still hangs), so
+    // the next saved session does not forget a folder on a share that was merely slow.
+    match bounded_dir_check(&p, wait, probe) {
+        nekoterm_core::DirCheck::NotDir => None,
+        _ => Some(p),
+    }
 }
 
 /// Instantiate a `RestoredNode` into a `ui::panes::Layout` and `(PaneId, RestoredPaneKind)` leaves.
