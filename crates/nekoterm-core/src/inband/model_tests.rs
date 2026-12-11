@@ -1096,7 +1096,12 @@ fn check(spec: &Spec, run: &Run, site: &Site, applied: u32) {
     // in one batch; every single-fault shape has its own passing test.
     let failed = matches!(kind, Fail::Unfinished | Fail::NotDelivered);
     let ym = spec.family == Family::Ymodem && failed && run.a_applied > 0;
+    // The cause check: each shape needs at least as many faults as it takes to produce it (three
+    // EOTs lost in a row; a crossing storm or a mutual stall from a burst of damage). A failure
+    // after fewer faults is a bug, whatever its outcome looks like.
+    let (eot_faults, burst_faults) = (3, 6);
     let reason = if ym
+        && applied >= eot_faults
         && matches!(fa, TransferEvent::Failed(FailReason::TooManyErrors))
         && matches!(fin_b, TransferEvent::Failed(FailReason::RemoteCancelled(_)))
     {
@@ -1104,12 +1109,14 @@ fn check(spec: &Spec, run: &Run, site: &Site, applied: u32) {
         // receiver is gone) and gives up when three in a row are lost or unanswered.
         Some("sender gave up repeating a lost EOT")
     } else if ym
+        && applied >= burst_faults
         && matches!(fa, TransferEvent::Failed(FailReason::TooManyErrors))
         && matches!(fin_b, TransferEvent::Failed(FailReason::TooManyErrors))
     {
         // Both sides' NAKs and resends cross and feed each other.
         Some("NAK and resend storm, both sides TooManyErrors")
     } else if ym
+        && applied >= burst_faults
         && matches!(fa, TransferEvent::Failed(FailReason::Stalled))
         && matches!(fin_b, TransferEvent::Failed(FailReason::Stalled))
     {
@@ -1120,7 +1127,7 @@ fn check(spec: &Spec, run: &Run, site: &Site, applied: u32) {
     match reason {
         Some(r) => {
             note_skip(r);
-            eprintln!("known issue, liveness skipped: {r}");
+            eprintln!("known issue, liveness skipped: {r} ({applied} faults)");
         }
         None => panic!("{msg}"),
     }
@@ -2347,6 +2354,51 @@ fn a_lost_zskip_reply_does_not_receive_a_skipped_file() {
     assert!(
         !got.iter().any(|n| n.starts_with("skipme")),
         "the skipped file was stored: {got:?}; events {:?}",
+        brief(&run.b_events)
+    );
+}
+
+#[test]
+fn a_second_file_with_the_same_name_and_size_is_not_taken_for_a_repeat_of_a_skipped_one() {
+    // Two different files, same name and size: the first is skipped by the user, the second must
+    // still be offered and stored (only a ZFILE identical in every byte is a repeat).
+    let files: Vec<Sent> = (0..2)
+        .map(|i| Sent {
+            name: "dup.bin".to_string(),
+            dir: Vec::new(),
+            data: Rng::new(70 + i).bytes(300),
+            refusable: false,
+        })
+        .collect();
+    let second = files[1].data.clone();
+    let site = Site::new();
+    let t0 = Instant::now();
+    let s = zmodem::Sender::new(PipeProps::CLEAN, Limits::default(), out_files(&files), t0);
+    let r = zmodem::Receiver::new(
+        PipeProps::CLEAN,
+        Limits::default(),
+        Box::new(DirSink::new(&site.dest, Collision::Rename)),
+        t0,
+    );
+    let r: Box<dyn Machine> = Box::new(SkipFirst {
+        inner: Box::new(r),
+        done: false,
+    });
+    let run = run_pair(
+        Box::new(s),
+        r,
+        Chan::clean("a->b"),
+        Chan::clean("b->a"),
+        ChunkMode::Whole,
+        1,
+        t0,
+        &Trace::default(),
+    );
+    let got = std::fs::read(site.dest.join("dup.bin")).ok();
+    assert_eq!(
+        got.as_ref(),
+        Some(&second),
+        "the second file was not received: {:?}",
         brief(&run.b_events)
     );
 }
