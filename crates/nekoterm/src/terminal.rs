@@ -3735,4 +3735,60 @@ mod tests {
             }
         }
     }
+
+    /// D-7: a compacted history row is shorter than the grid is wide (the vendored alacritty
+    /// shortens it); writing through `IndexMut` or reading a range past its end must not panic.
+    fn compacted_row() -> alacritty_terminal::grid::Row<alacritty_terminal::term::cell::Cell> {
+        use alacritty_terminal::index::Column;
+        let mut row =
+            alacritty_terminal::grid::Row::<alacritty_terminal::term::cell::Cell>::new(80);
+        row[Column(0)].c = 'a';
+        row[Column(1)].c = 'b';
+        assert!(row.compact() > 0);
+        assert!(row.len() < 80);
+        row
+    }
+
+    #[test]
+    fn compacted_row_index_mut_column_past_the_end_grows_the_row() {
+        use alacritty_terminal::index::Column;
+        let mut row = compacted_row();
+        row[Column(40)].c = 'x';
+        assert_eq!(row[Column(40)].c, 'x');
+        assert_eq!(row[Column(1)].c, 'b');
+        assert_eq!(row[Column(41)].c, ' ');
+    }
+
+    #[test]
+    fn compacted_row_ranges_past_the_end_do_not_panic() {
+        use alacritty_terminal::index::Column;
+        let mut row = compacted_row();
+        let len = row.len();
+        // Reads see the stored cells only (the rest are default cells).
+        assert_eq!(row[Column(0)..Column(80)].len(), len);
+        assert_eq!(row[..Column(80)].len(), len);
+        assert_eq!(row[Column(0)..Column(80)][1].c, 'b');
+        assert!(row[Column(79)..].is_empty());
+        // Writes make the cells exist.
+        let w: &mut [_] = &mut row[Column(10)..Column(20)];
+        assert_eq!(w.len(), 10);
+        let w: &mut [_] = &mut row[..Column(30)];
+        assert_eq!(w.len(), 30);
+        let w: &mut [_] = &mut row[..=Column(39)];
+        assert_eq!(w.len(), 40);
+        let w: &mut [_] = &mut row[Column(45)..];
+        assert_eq!(w.len(), 0);
+        assert_eq!(row.len(), 45);
+        assert_eq!(row[Column(1)].c, 'b');
+    }
+
+    /// D-7 follow-up: an absurd column index (a caller bug) is a clear panic, not an
+    /// allocation failure or an overflow.
+    #[test]
+    #[should_panic(expected = "largest supported row")]
+    fn compacted_row_index_mut_absurd_column_panics_clearly() {
+        use alacritty_terminal::index::Column;
+        let mut row = compacted_row();
+        row[Column(usize::MAX / 2)].c = 'x';
+    }
 }
