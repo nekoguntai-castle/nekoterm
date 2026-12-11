@@ -2705,4 +2705,6 @@ mod tests {
         assert!(!old.exists());
         assert_eq!(r.removed, 1);
     }
+
+    mod model;
 }

@@ -43,3 +43,10 @@ windows-sys = { version = "0.61", features = [
 
 [dev-dependencies]
 tempfile = "3"
+
+# Model checker for the lock generation and leases (specs/README.md, "Loom"); built only with RUSTFLAGS="--cfg nekoterm_loom".
+[target.'cfg(nekoterm_loom)'.dev-dependencies]
+loom = "0.7"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(nekoterm_loom)'] }

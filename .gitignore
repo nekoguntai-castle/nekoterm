@@ -2,3 +2,4 @@ target/
 /target-update-hooks/
 node_modules/
 .claude/
+specs/*_TTrace_*
