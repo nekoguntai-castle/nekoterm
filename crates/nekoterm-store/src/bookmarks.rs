@@ -91,11 +91,6 @@ pub(crate) fn validate(
     if b.id.is_empty() {
         return Err(Error::Invalid("bookmark id is empty".into()));
     }
-    if !crate::util::valid_id(&b.id) {
-        return Err(Error::Invalid(
-            "bookmark id has characters that are not allowed or is too long".into(),
-        ));
-    }
     if b.title.trim().is_empty() {
         return Err(Error::Invalid("bookmark title is empty".into()));
     }
@@ -223,6 +218,13 @@ fn insert_bulk(tx: &Connection, items: &mut [Bookmark]) -> Result<()> {
 /// Insert a bookmark exactly as given (ids, times and order are kept).
 pub(crate) fn insert_raw(conn: &Connection, b: &Bookmark) -> Result<()> {
     validate(b, None)?;
+    // Only a new row is checked: the id of a stored row never changes on update, and a row an
+    // older import wrote with an unsafe id must not make a batch of other changes fail.
+    if !crate::util::valid_id(&b.id) {
+        return Err(Error::Invalid(
+            "bookmark id has characters that are not allowed or is too long".into(),
+        ));
+    }
     if let Some(g) = &b.group_id {
         if !group_exists(conn, g)? {
             return Err(Error::not_found("group", g));
