@@ -214,7 +214,7 @@ diff -ruN a/src/grid/resize.rs b/src/grid/resize.rs
 diff -ruN a/src/grid/row.rs b/src/grid/row.rs
 --- a/src/grid/row.rs	2026-12-01 05:51:45
 +++ b/src/grid/row.rs	2026-12-10 14:00:00
-@@ -24,13 +24,28 @@
+@@ -24,13 +24,38 @@
      pub(crate) occ: usize,
  }
  
@@ -233,10 +233,20 @@ diff -ruN a/src/grid/row.rs b/src/grid/row.rs
  }
  
  impl<T: Default> Row<T> {
++    /// NekoTerm patch: the most cells a row may be grown to (the widest terminal is far below
++    /// this). A larger index is a caller bug and panics with a clear message; without the cap it
++    /// would be an allocation failure or an overflow.
++    const MAX_GROWN_CELLS: usize = 1 << 16;
++
 +    /// NekoTerm patch: make sure the row has at least `len` cells; a compacted history row is
 +    /// shorter than the grid is wide, and the cells it lost are default cells.
 +    #[inline]
 +    fn grow_to(&mut self, len: usize) {
++        assert!(
++            len <= Self::MAX_GROWN_CELLS,
++            "row index {len} is past the largest supported row ({} cells)",
++            Self::MAX_GROWN_CELLS
++        );
 +        if self.inner.len() < len {
 +            self.inner.resize_with(len, T::default);
 +        }
@@ -245,7 +255,7 @@ diff -ruN a/src/grid/row.rs b/src/grid/row.rs
      /// Create a new terminal row.
      ///
      /// Ideally the `template` should be `Copy` in all performance sensitive scenarios.
-@@ -93,10 +108,13 @@
+@@ -93,10 +118,13 @@
          T: ResetDiscriminant<D> + GridCell,
          D: PartialEq,
      {
@@ -261,7 +271,7 @@ diff -ruN a/src/grid/row.rs b/src/grid/row.rs
          if self.inner[len - 1].discriminant() != template.discriminant() {
              self.occ = len;
          }
-@@ -108,6 +126,33 @@
+@@ -108,6 +136,33 @@
  
          self.occ = 0;
      }
@@ -295,7 +305,7 @@ diff -ruN a/src/grid/row.rs b/src/grid/row.rs
  }
  
  #[allow(clippy::len_without_is_empty)]
-@@ -160,6 +205,57 @@
+@@ -160,6 +215,57 @@
      }
  
      #[inline]
@@ -353,7 +363,7 @@ diff -ruN a/src/grid/row.rs b/src/grid/row.rs
      pub fn front_split_off(&mut self, at: usize) -> Vec<T> {
          self.occ = self.occ.saturating_sub(at);
  
-@@ -190,18 +286,22 @@
+@@ -190,18 +296,22 @@
      }
  }
  
@@ -375,11 +385,11 @@ diff -ruN a/src/grid/row.rs b/src/grid/row.rs
 +impl<T: GridCell + Default> IndexMut<Column> for Row<T> {
      #[inline]
      fn index_mut(&mut self, index: Column) -> &mut T {
-+        self.grow_to(index.0 + 1);
++        self.grow_to(index.0.saturating_add(1));
          self.occ = max(self.occ, *index + 1);
          &mut self.inner[index.0]
      }
-@@ -210,15 +310,20 @@
+@@ -210,15 +320,20 @@
  impl<T> Index<Range<Column>> for Row<T> {
      type Output = [T];
  
@@ -402,7 +412,7 @@ diff -ruN a/src/grid/row.rs b/src/grid/row.rs
          self.occ = max(self.occ, *index.end);
          &mut self.inner[(index.start.0)..(index.end.0)]
      }
-@@ -227,15 +332,17 @@
+@@ -227,15 +342,17 @@
  impl<T> Index<RangeTo<Column>> for Row<T> {
      type Output = [T];
  
@@ -422,7 +432,7 @@ diff -ruN a/src/grid/row.rs b/src/grid/row.rs
          self.occ = max(self.occ, *index.end);
          &mut self.inner[..(index.end.0)]
      }
-@@ -244,15 +351,17 @@
+@@ -244,15 +361,17 @@
  impl<T> Index<RangeFrom<Column>> for Row<T> {
      type Output = [T];
  
@@ -442,7 +452,7 @@ diff -ruN a/src/grid/row.rs b/src/grid/row.rs
          self.occ = self.len();
          &mut self.inner[(index.start.0)..]
      }
-@@ -278,15 +387,17 @@
+@@ -278,15 +397,17 @@
  impl<T> Index<RangeToInclusive<Column>> for Row<T> {
      type Output = [T];
  
@@ -450,7 +460,7 @@ diff -ruN a/src/grid/row.rs b/src/grid/row.rs
      #[inline]
      fn index(&self, index: RangeToInclusive<Column>) -> &[T] {
 -        &self.inner[..=(index.end.0)]
-+        &self.inner[..min(index.end.0 + 1, self.inner.len())]
++        &self.inner[..min(index.end.0.saturating_add(1), self.inner.len())]
      }
  }
  
@@ -458,7 +468,7 @@ diff -ruN a/src/grid/row.rs b/src/grid/row.rs
 +impl<T: Default> IndexMut<RangeToInclusive<Column>> for Row<T> {
      #[inline]
      fn index_mut(&mut self, index: RangeToInclusive<Column>) -> &mut [T] {
-+        self.grow_to(index.end.0 + 1);
++        self.grow_to(index.end.0.saturating_add(1));
          self.occ = max(self.occ, *index.end + 1);
          &mut self.inner[..=(index.end.0)]
      }

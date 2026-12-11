@@ -37,10 +37,20 @@ impl<T: PartialEq + GridCell> PartialEq for Row<T> {
 }
 
 impl<T: Default> Row<T> {
+    /// NekoTerm patch: the most cells a row may be grown to (the widest terminal is far below
+    /// this). A larger index is a caller bug and panics with a clear message; without the cap it
+    /// would be an allocation failure or an overflow.
+    const MAX_GROWN_CELLS: usize = 1 << 16;
+
     /// NekoTerm patch: make sure the row has at least `len` cells; a compacted history row is
     /// shorter than the grid is wide, and the cells it lost are default cells.
     #[inline]
     fn grow_to(&mut self, len: usize) {
+        assert!(
+            len <= Self::MAX_GROWN_CELLS,
+            "row index {len} is past the largest supported row ({} cells)",
+            Self::MAX_GROWN_CELLS
+        );
         if self.inner.len() < len {
             self.inner.resize_with(len, T::default);
         }
@@ -301,7 +311,7 @@ impl<T: GridCell> Index<Column> for Row<T> {
 impl<T: GridCell + Default> IndexMut<Column> for Row<T> {
     #[inline]
     fn index_mut(&mut self, index: Column) -> &mut T {
-        self.grow_to(index.0 + 1);
+        self.grow_to(index.0.saturating_add(1));
         self.occ = max(self.occ, *index + 1);
         &mut self.inner[index.0]
     }
@@ -390,14 +400,14 @@ impl<T> Index<RangeToInclusive<Column>> for Row<T> {
     /// NekoTerm patch: see `Index<Range<Column>>`.
     #[inline]
     fn index(&self, index: RangeToInclusive<Column>) -> &[T] {
-        &self.inner[..min(index.end.0 + 1, self.inner.len())]
+        &self.inner[..min(index.end.0.saturating_add(1), self.inner.len())]
     }
 }
 
 impl<T: Default> IndexMut<RangeToInclusive<Column>> for Row<T> {
     #[inline]
     fn index_mut(&mut self, index: RangeToInclusive<Column>) -> &mut [T] {
-        self.grow_to(index.end.0 + 1);
+        self.grow_to(index.end.0.saturating_add(1));
         self.occ = max(self.occ, *index.end + 1);
         &mut self.inner[..=(index.end.0)]
     }

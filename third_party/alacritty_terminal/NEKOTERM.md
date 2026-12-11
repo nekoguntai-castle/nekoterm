@@ -33,7 +33,8 @@ Each addition is marked "NekoTerm patch":
    - The other `Row` accessors cope with a compacted row too: `IndexMut<Column>` and the `IndexMut`
      range forms grow the row with default cells (so they, `IndexMut<Point> for Grid<T>` and
      `Grid::cursor_cell` need `T: Default`), and the
-     read-only range forms stop at the stored cells instead of panicking.
+     read-only range forms stop at the stored cells instead of panicking. Growing is capped at
+     65536 cells (`Row::MAX_GROWN_CELLS`); a larger index panics with a clear message.
    - Never relies on `Row::occ` or `Cell::is_empty()` for trimming, so BCE colored backgrounds,
      tabs, SGR flags, `WRAPLINE`, `LEADING_WIDE_CHAR_SPACER`, and `CellExtra` (hyperlinks,
      underline color, zerowidth) are preserved losslessly.
