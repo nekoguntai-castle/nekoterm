@@ -176,7 +176,7 @@ other check).
 
 Not modelled in any config: a server change that is also an own write on top of another change.
 
-The model-based test `crates/nekoterm/src/files/edit_model_tests.rs` is the link to the code. It
+The model-based test `crates/nekoterm/src/files/edit/tests/model.rs` is the link to the code. It
 drives the real `EditManager`, `EditSession`, `poll_step`, `link_step`, `stop_plan`,
 `stop_all_keeping` and `sweep_stale_sessions` on real files in a temporary folder through random
 sequences of the model's actions, with a stand-in server, and checks the safety invariants after

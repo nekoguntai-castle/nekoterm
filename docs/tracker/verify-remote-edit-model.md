@@ -9,7 +9,7 @@
 
 TLA+ model `specs/RemoteEdit.tla` (safety, liveness and three expected-failure configs on pull
 requests, a bigger model nightly) and a randomized model test of the pure functions in
-`files/edit.rs` (`files/edit_model_tests.rs`). Test-only; no product change. The test copies some
+`files/edit.rs` (`files/edit/tests/model.rs`). Test-only; no product change. The test copies some
 glue from `files/mod.rs` rather than calling it (listed in `specs/README.md`).
 
 ## Follow-ups
