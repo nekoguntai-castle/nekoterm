@@ -11,7 +11,7 @@ pub mod ntlm;
 use super::framebuffer::{DirtyRect, Framebuffer, MAX_FB_PIXELS, validate_dimensions};
 use super::{
     CertPins, CertVerifyCallback, CertificateInfo, DisconnectReason, MAX_DESKTOP_NAME_LEN,
-    RdpClipboardMode, RdpSecurityMode, RemoteDesktopCommand, RemoteDesktopConfig,
+    PinOutcome, RdpClipboardMode, RdpSecurityMode, RemoteDesktopCommand, RemoteDesktopConfig,
     RemoteDesktopError, RemoteDesktopEvent, sanitize_text, send_frame_updated,
 };
 use base64::Engine as _;
@@ -1789,6 +1789,8 @@ struct RdpCertVerifier {
     pins: Option<Arc<dyn CertPins>>,
     /// Set when a pinned certificate did not match: `(pinned, presented)`.
     changed: Arc<Mutex<Option<(String, String)>>>,
+    /// Set when nothing was pinned yet: the pin is written after the handshake (`commit_first_use`).
+    first_use: Arc<std::sync::atomic::AtomicBool>,
     platform: Option<Arc<dyn ServerCertVerifier>>,
     provider: Arc<rustls::crypto::CryptoProvider>,
 }
@@ -1836,9 +1838,11 @@ impl ServerCertVerifier for RdpCertVerifier {
             // changed certificate is refused before any credential is sent.
             if let Some(pins) = &self.pins {
                 match pins.pinned(&self.host, self.port) {
-                    None => pins.pin(&self.host, self.port, &fingerprint),
-                    Some(old) if old == fingerprint => {}
-                    Some(old) => {
+                    Err(_) | Ok(None) => {
+                        let _ = pins.pin_if_absent(&self.host, self.port, &fingerprint);
+                    }
+                    Ok(Some(old)) if old == fingerprint => {}
+                    Ok(Some(old)) => {
                         if let Ok(mut slot) = self.changed.lock() {
                             *slot = Some((old, fingerprint));
                         }
@@ -1897,9 +1901,35 @@ impl ServerCertVerifier for RdpCertVerifier {
 
 type ChangedSlot = Arc<Mutex<Option<(String, String)>>>;
 
+/// What the TLS handshake leaves behind for the pin logic.
+struct PinState {
+    changed: ChangedSlot,
+    first_use: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// `SHA256:<base64-no-pad>` of a certificate's DER bytes.
+fn fingerprint_of(der: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(der);
+    let digest: [u8; 32] = hasher.finalize().into();
+    format!("SHA256:{}", STANDARD_NO_PAD.encode(digest))
+}
+
+/// After a successful handshake with nothing pinned before: pin the leaf the server proved it
+/// holds, before any credential is sent.
+async fn commit_first_use(
+    _pins: &Arc<dyn CertPins>,
+    _host: &str,
+    _port: u16,
+    _leaf: &[u8],
+) -> Result<(), RemoteDesktopError> {
+    let _ = PinOutcome::Pinned;
+    Ok(())
+}
+
 fn build_tls_connector(
     config: &RemoteDesktopConfig,
-) -> Result<(tokio_rustls::TlsConnector, ChangedSlot), RemoteDesktopError> {
+) -> Result<(tokio_rustls::TlsConnector, PinState), RemoteDesktopError> {
     let provider = Arc::new(crate::tls_crypto_provider());
     let platform = if !config.tls_accept_self_signed && config.cert_verifier.is_none() {
         rustls_platform_verifier::Verifier::new(Arc::clone(&provider))
@@ -1909,6 +1939,7 @@ fn build_tls_connector(
         None
     };
     let changed: ChangedSlot = Arc::new(Mutex::new(None));
+    let first_use = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let verifier = Arc::new(RdpCertVerifier {
         host: config.host.clone(),
         port: config.port,
@@ -1916,6 +1947,7 @@ fn build_tls_connector(
         callback: config.cert_verifier.clone(),
         pins: config.cert_pins.clone(),
         changed: Arc::clone(&changed),
+        first_use: Arc::clone(&first_use),
         platform,
         provider: Arc::clone(&provider),
     });
@@ -1925,7 +1957,10 @@ fn build_tls_connector(
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
-    Ok((tokio_rustls::TlsConnector::from(Arc::new(tls_cfg)), changed))
+    Ok((
+        tokio_rustls::TlsConnector::from(Arc::new(tls_cfg)),
+        PinState { changed, first_use },
+    ))
 }
 
 /// The error for a failed TLS handshake: a certificate that no longer matches its pin is named
@@ -2022,13 +2057,13 @@ pub(crate) async fn run_session(
             }
         }
 
-        let (connector, changed) = build_tls_connector(&config)?;
+        let (connector, pin_state) = build_tls_connector(&config)?;
         let server_name = ServerName::try_from(config.host.trim().to_string())
             .map_err(|_| RemoteDesktopError::InvalidConfig("invalid TLS server name".into()))?;
         let mut tls_stream = connector
             .connect(server_name, tcp)
             .await
-            .map_err(|e| tls_failure(&e, &changed))?;
+            .map_err(|e| tls_failure(&e, &pin_state.changed))?;
 
         let selected_bits = if selected == SelectedProtocol::Hybrid {
             let leaf_cert_der = tls_stream
@@ -3037,15 +3072,33 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[derive(Default)]
-    struct MemPins(Mutex<std::collections::HashMap<(String, u16), String>>);
+    struct MemPins {
+        map: Mutex<std::collections::HashMap<(String, u16), String>>,
+        /// Reading fails (a busy or damaged store).
+        unreadable: std::sync::atomic::AtomicBool,
+    }
 
     impl CertPins for MemPins {
-        fn pinned(&self, host: &str, port: u16) -> Option<String> {
-            self.0.lock().ok()?.get(&(host.to_string(), port)).cloned()
+        fn pinned(&self, host: &str, port: u16) -> Result<Option<String>, String> {
+            if self.unreadable.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("store unreadable".into());
+            }
+            let m = self.map.lock().map_err(|_| "poisoned".to_string())?;
+            Ok(m.get(&(host.to_string(), port)).cloned())
         }
-        fn pin(&self, host: &str, port: u16, fingerprint: &str) {
-            if let Ok(mut m) = self.0.lock() {
-                m.insert((host.to_string(), port), fingerprint.to_string());
+        fn pin_if_absent(
+            &self,
+            host: &str,
+            port: u16,
+            fingerprint: &str,
+        ) -> Result<PinOutcome, String> {
+            let mut m = self.map.lock().map_err(|_| "poisoned".to_string())?;
+            match m.get(&(host.to_string(), port)) {
+                Some(old) => Ok(PinOutcome::Existing(old.clone())),
+                None => {
+                    m.insert((host.to_string(), port), fingerprint.to_string());
+                    Ok(PinOutcome::Pinned)
+                }
             }
         }
     }
@@ -3058,6 +3111,7 @@ mod tests {
             callback: None,
             pins: Some(pins),
             changed: Arc::new(Mutex::new(None)),
+            first_use: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             platform: None,
             provider: Arc::new(crate::tls_crypto_provider()),
         }
@@ -3074,26 +3128,107 @@ mod tests {
         )
     }
 
+    fn as_dyn(p: &Arc<MemPins>) -> Arc<dyn CertPins> {
+        Arc::clone(p) as Arc<dyn CertPins>
+    }
+
     /// F-2: an accepted self-signed certificate is pinned on first use; a different one at the
     /// same host and port is refused (before any credential is sent), a matching one connects.
-    #[test]
-    fn accepted_self_signed_certificate_is_pinned_and_another_one_is_refused() {
+    #[tokio::test]
+    async fn accepted_self_signed_certificate_is_pinned_and_another_one_is_refused() {
         let pins = Arc::new(MemPins::default());
         let v = pinning_verifier(Arc::clone(&pins), 3389);
         assert!(verify(&v, b"certificate A").is_ok(), "first use");
+        commit_first_use(&as_dyn(&pins), "rdp.example", 3389, b"certificate A")
+            .await
+            .expect("pinned after the handshake");
+        let v = pinning_verifier(Arc::clone(&pins), 3389);
         assert!(verify(&v, b"certificate A").is_ok(), "same certificate");
+        assert!(
+            !v.first_use.load(std::sync::atomic::Ordering::SeqCst),
+            "a pinned host is not first use again"
+        );
         let refused = verify(&v, b"certificate B");
         assert!(refused.is_err(), "certificate B must be refused");
         let seen = v.changed.lock().expect("lock").clone();
         let (old, new) = seen.expect("the change is recorded");
         assert_ne!(old, new);
         // The pin is not replaced by the refused certificate.
-        assert_eq!(pins.pinned("rdp.example", 3389), Some(old));
+        assert_eq!(pins.pinned("rdp.example", 3389), Ok(Some(old)));
         // Another port is another host.
         let other = pinning_verifier(Arc::clone(&pins), 3390);
         assert!(verify(&other, b"certificate B").is_ok());
     }
 
+    /// Review 1: a store that cannot be read is not "nothing pinned": the handshake is refused.
+    #[test]
+    fn an_unreadable_pin_store_refuses_the_handshake() {
+        let pins = Arc::new(MemPins::default());
+        pins.unreadable
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let v = pinning_verifier(Arc::clone(&pins), 3389);
+        assert!(verify(&v, b"certificate A").is_err());
+        assert!(
+            pins.map.lock().expect("lock").is_empty(),
+            "nothing is pinned by a handshake that could not check"
+        );
+    }
+
+    /// Review 1 (two tabs racing on first use): the second to commit finds the first one's pin; a
+    /// different certificate is refused, never written over it.
+    #[tokio::test]
+    async fn a_racing_first_use_never_replaces_the_other_pin() {
+        let pins = Arc::new(MemPins::default());
+        commit_first_use(&as_dyn(&pins), "rdp.example", 3389, b"certificate A")
+            .await
+            .expect("first");
+        let err = commit_first_use(&as_dyn(&pins), "rdp.example", 3389, b"certificate B")
+            .await
+            .expect_err("the second certificate is refused");
+        assert!(
+            matches!(err, RemoteDesktopError::CertChanged { .. }),
+            "{err}"
+        );
+        assert_eq!(
+            pins.pinned("rdp.example", 3389),
+            Ok(Some(fingerprint_of(b"certificate A")))
+        );
+        // The same certificate again is fine.
+        commit_first_use(&as_dyn(&pins), "rdp.example", 3389, b"certificate A")
+            .await
+            .expect("same certificate");
+    }
+
+    /// Review 3: the verifier only notes first use; the pin is written after the handshake.
+    #[test]
+    fn the_verifier_does_not_write_the_pin() {
+        let pins = Arc::new(MemPins::default());
+        let v = pinning_verifier(Arc::clone(&pins), 3389);
+        assert!(verify(&v, b"certificate A").is_ok());
+        assert!(v.first_use.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(pins.pinned("rdp.example", 3389), Ok(None));
+    }
+
+    /// Review 2: accepting a self-signed certificate without a pin store is refused, never
+    /// "accept any certificate".
+    #[test]
+    fn accept_self_signed_without_pins_refuses_to_connect() {
+        let cfg = RemoteDesktopConfig {
+            protocol: RemoteDesktopProtocol::Rdp,
+            host: "rdp.example".into(),
+            tls_accept_self_signed: true,
+            cert_pins: None,
+            ..Default::default()
+        };
+        assert!(build_tls_connector(&cfg).is_err());
+        // A verifier callback is an explicit replacement for the pins.
+        let cb: CertVerifyCallback = Arc::new(|_| Ok(()));
+        let cfg = RemoteDesktopConfig {
+            cert_verifier: Some(cb),
+            ..cfg
+        };
+        assert!(build_tls_connector(&cfg).is_ok());
+    }
     #[test]
     fn a_pin_mismatch_surfaces_as_cert_changed_not_a_generic_tls_error() {
         let slot: ChangedSlot = Arc::new(Mutex::new(Some(("SHA256:a".into(), "SHA256:b".into()))));

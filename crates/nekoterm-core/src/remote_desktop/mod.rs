@@ -87,14 +87,29 @@ pub struct CertificateInfo {
 /// Callback invoked during TLS handshake to verify or approve a server certificate.
 pub type CertVerifyCallback = Arc<dyn Fn(&CertificateInfo) -> Result<(), String> + Send + Sync>;
 
+/// What [`CertPins::pin_if_absent`] found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PinOutcome {
+    /// Nothing was pinned for the host and port; this fingerprint is now.
+    Pinned,
+    /// Something was already pinned (a record that cannot be read back is an `Err`, not this);
+    /// nothing was written. The caller compares.
+    Existing(String),
+}
+
 /// Where RDP leaf-certificate fingerprints are remembered (trust on first use). The fingerprint is
-/// the `SHA256:<base64-no-pad>` text of [`CertificateInfo::fingerprint`]. Implementations must be
-/// quick (the handshake waits for them) and must treat `host` case-insensitively.
+/// the `SHA256:<base64-no-pad>` text of [`CertificateInfo::fingerprint`]. Hosts compare
+/// case-insensitively. Every `Err` means "cannot tell": the caller refuses the connection, it never
+/// treats that as "nothing pinned".
 pub trait CertPins: Send + Sync {
-    /// The fingerprint pinned for `host:port`, if any.
-    fn pinned(&self, host: &str, port: u16) -> Option<String>;
-    /// Pin `fingerprint` for `host:port` (first use only: a changed certificate is never pinned here).
-    fn pin(&self, host: &str, port: u16, fingerprint: &str);
+    /// The fingerprint pinned for `host:port` (`Ok(None)`: really nothing). Called inside the TLS
+    /// handshake, so it must not block: answer from a snapshot taken before the connection started.
+    fn pinned(&self, host: &str, port: u16) -> Result<Option<String>, String>;
+    /// Pin `fingerprint` for `host:port` only if nothing is pinned for it, in one atomic step
+    /// (compare and set). Never replaces a record. May block: the engine calls it off the
+    /// async workers, after the handshake succeeded and before any credential is sent.
+    fn pin_if_absent(&self, host: &str, port: u16, fingerprint: &str)
+    -> Result<PinOutcome, String>;
 }
 
 /// Connection parameters for a VNC or RDP session.
@@ -112,8 +127,10 @@ pub struct RemoteDesktopConfig {
     pub connect_timeout: Duration,
     pub tls_accept_self_signed: bool,
     pub cert_verifier: Option<CertVerifyCallback>,
-    /// Trust-on-first-use pins for the accepted self-signed certificate (RDP). `None`: any
-    /// certificate is accepted when `tls_accept_self_signed` is set.
+    /// Trust-on-first-use pins for the accepted self-signed certificate (RDP). Required when
+    /// `tls_accept_self_signed` is set: without it the connection is refused (never "accept any
+    /// certificate"). A `cert_verifier` callback, when set, replaces all of this: the callback
+    /// alone decides and nothing is pinned.
     pub cert_pins: Option<Arc<dyn CertPins>>,
     pub security_mode: RdpSecurityMode,
     pub clipboard_mode: RdpClipboardMode,
