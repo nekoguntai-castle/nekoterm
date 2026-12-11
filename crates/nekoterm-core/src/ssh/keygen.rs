@@ -311,6 +311,57 @@ fn install_temp_file(tmp: &Path, dst: &Path, overwrite: bool) -> Result<(), Keyg
     })
 }
 
+/// Move an existing private key out of the way. `None`: there was nothing there.
+fn backup_private(private_path: &Path) -> Result<Option<PathBuf>, KeygenError> {
+    match private_path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(KeygenError::Io(e)),
+        // Only a regular file is a key to keep: a directory or a link is not moved around.
+        Ok(md) if md.is_file() => {}
+        Ok(_) => {
+            return Err(KeygenError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "{} exists and is not a regular file; it was not touched",
+                    private_path.display()
+                ),
+            )));
+        }
+    }
+    let backup = temp_sibling(private_path, "old")?;
+    std::fs::rename(private_path, &backup)?;
+    Ok(Some(backup))
+}
+
+/// Put the moved-aside private key back. `Ok(true)`: restored; `Ok(false)`: there was none.
+fn restore_private(backup: Option<&Path>, private_path: &Path) -> Result<bool, std::io::Error> {
+    match backup {
+        Some(b) => std::fs::rename(b, private_path).map(|()| true),
+        None => Ok(false),
+    }
+}
+
+/// The error of a failed install, saying what became of the previous key pair.
+fn with_restore_note(
+    e: KeygenError,
+    what: &str,
+    backup: Option<&Path>,
+    restored: Result<bool, std::io::Error>,
+) -> KeygenError {
+    let note = match (restored, backup) {
+        (Ok(true), _) => "the previous key pair was restored and is unchanged".to_string(),
+        (Err(r), Some(b)) => format!(
+            "the previous private key could not be put back ({r}); it is still at {}",
+            b.display()
+        ),
+        // Nothing was moved aside: this is the plain failure, as before.
+        _ => return e,
+    };
+    KeygenError::Io(std::io::Error::other(format!(
+        "could not install the new {what}: {e}; {note}"
+    )))
+}
+
 /// Generate an SSH keypair and write the private key (`0600` / restricted DACL) and `.pub` file
 /// (`0644`) atomically to disk.
 pub fn generate_and_write(spec: &KeygenSpec) -> Result<GeneratedKey, KeygenError> {
@@ -372,15 +423,42 @@ pub fn generate_and_write(spec: &KeygenSpec) -> Result<GeneratedKey, KeygenError
         return Err(e);
     }
 
+    // Overwriting: the old private key is moved aside (not deleted) until both new files are
+    // in place. The old .pub needs no copy: a failed rename leaves it where it was.
+    let backup = if spec.overwrite {
+        match backup_private(&private_path) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_priv);
+                let _ = std::fs::remove_file(&tmp_pub);
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
     if let Err(e) = install_temp_file(&tmp_priv, &private_path, spec.overwrite) {
         let _ = std::fs::remove_file(&tmp_pub);
-        return Err(e);
+        let restored = restore_private(backup.as_deref(), &private_path);
+        return Err(with_restore_note(
+            e,
+            "private key",
+            backup.as_deref(),
+            restored,
+        ));
     }
     if let Err(e) = install_temp_file(&tmp_pub, &public_path, spec.overwrite) {
-        if !spec.overwrite {
-            let _ = std::fs::remove_file(&private_path);
-        }
-        return Err(e);
+        let _ = std::fs::remove_file(&private_path);
+        let restored = restore_private(backup.as_deref(), &private_path);
+        return Err(with_restore_note(
+            e,
+            "public key",
+            backup.as_deref(),
+            restored,
+        ));
+    }
+    if let Some(b) = &backup {
+        let _ = std::fs::remove_file(b);
     }
 
     Ok(GeneratedKey {
@@ -686,6 +764,66 @@ mod tests {
             Err(KeygenError::AlreadyExists(_))
         ));
         assert!(!priv2.exists());
+    }
+
+    #[test]
+    fn a_failed_pub_install_with_overwrite_restores_the_old_private_key_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let priv_path = dir.path().join("id_pair");
+        std::fs::write(&priv_path, b"OLD PRIVATE").unwrap();
+        // The .pub target is a directory: renaming the new file over it fails.
+        let pub_path = public_path_for(&priv_path);
+        std::fs::create_dir(&pub_path).unwrap();
+        let spec = KeygenSpec {
+            algorithm: KeyAlgorithm::Ed25519,
+            comment: "pair@test".into(),
+            passphrase: None,
+            private_path: priv_path.clone(),
+            overwrite: true,
+        };
+        let err = generate_and_write(&spec).expect_err("the .pub install must fail");
+        assert_eq!(
+            std::fs::read(&priv_path).unwrap(),
+            b"OLD PRIVATE",
+            "the old private key is back, not a key without its .pub"
+        );
+        assert!(pub_path.is_dir(), "the old .pub is untouched");
+        let text = err.to_string();
+        assert!(
+            text.contains("previous") && text.contains("restored"),
+            "the error says what happened: {text}"
+        );
+        let left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with('.'))
+            .collect();
+        assert!(left.is_empty(), "no temporary or backup files: {left:?}");
+    }
+
+    #[test]
+    fn overwrite_refuses_a_directory_at_the_private_key_path_and_touches_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let priv_path = dir.path().join("id_dir");
+        std::fs::create_dir(&priv_path).unwrap();
+        std::fs::write(priv_path.join("inner"), b"x").unwrap();
+        let spec = KeygenSpec {
+            algorithm: KeyAlgorithm::Ed25519,
+            comment: "dir@test".into(),
+            passphrase: None,
+            private_path: priv_path.clone(),
+            overwrite: true,
+        };
+        let err = generate_and_write(&spec).expect_err("a directory is not a key");
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+        assert!(priv_path.is_dir(), "the directory was not moved aside");
+        assert!(priv_path.join("inner").is_file());
+        let left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n != "id_dir")
+            .collect();
+        assert!(left.is_empty(), "no temp, backup or .pub files: {left:?}");
     }
 
     #[test]

@@ -709,6 +709,17 @@ pub fn logging_toggle_presentation(live: &ToolbarLiveState) -> (&'static str, St
     }
 }
 
+/// The text of the broadcast chip: the number of panes that receive typing, as the broadcast bar
+/// counts them (`broadcast::Summary::receiving`), shown as it is: 0 when the active pane is not
+/// in the broadcast.
+pub fn broadcast_chip_text(scope: BroadcastScope, panes: usize) -> String {
+    let word = match scope {
+        BroadcastScope::All => "All",
+        BroadcastScope::Tab => "Tab",
+    };
+    format!("Broadcast: {word} ({panes})")
+}
+
 fn render_widget(
     kind: ToolbarWidgetKind,
     index: usize,
@@ -723,12 +734,12 @@ fn render_widget(
             let (dot_color, text, tip) = match active {
                 Some(BroadcastScope::All) => (
                     p.warn,
-                    format!("Broadcast: All ({})", live.broadcast_panes.max(1)),
+                    broadcast_chip_text(BroadcastScope::All, live.broadcast_panes),
                     "Broadcasting typing to every tab — click to stop".to_string(),
                 ),
                 Some(BroadcastScope::Tab) => (
                     p.warn,
-                    format!("Broadcast: Tab ({})", live.broadcast_panes.max(1)),
+                    broadcast_chip_text(BroadcastScope::Tab, live.broadcast_panes),
                     "Broadcasting typing to panes in this tab — click to stop".to_string(),
                 ),
                 None => (
@@ -960,6 +971,18 @@ mod tests {
     use super::*;
     use nekoterm_store::toolbar::ToolbarItem;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn the_broadcast_chip_shows_the_real_count_not_at_least_one() {
+        assert_eq!(
+            broadcast_chip_text(BroadcastScope::Tab, 0),
+            "Broadcast: Tab (0)"
+        );
+        assert_eq!(
+            broadcast_chip_text(BroadcastScope::All, 3),
+            "Broadcast: All (3)"
+        );
+    }
 
     #[test]
     fn resolve_button_keeps_unknown_and_missing_targets_disabled() {

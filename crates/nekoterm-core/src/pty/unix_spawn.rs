@@ -10,7 +10,7 @@
 //! `/dev/fd` with `read_dir` and collects the numbers in a `Vec` after the fork,
 //! i.e. it allocates and takes locks in the child (not async-signal-safe).
 
-use super::dir_check::{Admission, DirCheck, StuckChecks};
+use super::dir_check::{find_executable_bounded, is_dir_bounded};
 use crate::spec::SpawnSpec;
 use std::ffi::{CString, OsStr, OsString};
 use std::io;
@@ -64,14 +64,11 @@ fn resolve_exec(exec: &str, env: &[(OsString, OsString)]) -> Result<PathBuf, Str
         .find(|(k, _)| k == "PATH")
         .map(|(_, v)| v.clone())
         .unwrap_or_else(|| OsString::from("/usr/local/bin:/usr/bin:/bin"));
-    for dir in std::env::split_paths(&path) {
-        if dir.as_os_str().is_empty() {
-            continue;
-        }
-        let cand = dir.join(exec);
-        if is_executable_file(&cand) {
-            return Ok(cand);
-        }
+    // `access` on a PATH entry under a dead network mount can wait for minutes, and this runs on
+    // the thread that opens the tab: each entry is asked within a bound.
+    let dirs = std::env::split_paths(&path).filter(|d| !d.as_os_str().is_empty());
+    if let Some(found) = find_executable_bounded(exec, dirs, DIR_CHECK_WAIT, is_executable_file) {
+        return Ok(found);
     }
     Err(format!("{exec}: not found in PATH"))
 }
@@ -132,76 +129,6 @@ fn prepare(spec: &SpawnSpec) -> Result<Prepared, String> {
 
 /// How long the start directory is given to answer `stat`.
 const DIR_CHECK_WAIT: std::time::Duration = std::time::Duration::from_millis(400);
-
-/// The checks abandoned on a hung mount that are still stuck, by path (see `dir_check`).
-fn stuck_checks() -> &'static std::sync::Mutex<StuckChecks> {
-    static STUCK: std::sync::OnceLock<std::sync::Mutex<StuckChecks>> = std::sync::OnceLock::new();
-    STUCK.get_or_init(|| std::sync::Mutex::new(StuckChecks::default()))
-}
-
-fn lock_stuck() -> std::sync::MutexGuard<'static, StuckChecks> {
-    stuck_checks()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// Is `dir` a directory? This runs on the thread that opens the tab (the UI thread), and `stat`
-/// on a path under a dead network mount can wait for minutes, so it is asked on a helper thread
-/// and given up on after `wait`: the answer is then `Hung` and the next candidate (the home
-/// directory) is used. Stuck helpers are counted per path: a path at or below one that hung is
-/// not asked again (`Hung`), any other path is still checked, and only when many helpers are
-/// stuck at once is a check skipped (`Unknown`). Only `Dir` keeps the folder: an unchecked one is
-/// not passed on, because the child's `chdir` on a dead mount would block the tab being opened.
-/// (Canonicalising the path first would be a blocking `stat` itself, so it is not done.)
-fn is_dir_bounded(dir: &Path, wait: std::time::Duration) -> DirCheck {
-    let path = dir.to_path_buf();
-    answer_within(dir, wait, move || path.is_dir())
-}
-
-/// `probe`'s answer for `key`, or what could be said without it.
-fn answer_within(
-    key: &Path,
-    wait: std::time::Duration,
-    probe: impl FnOnce() -> bool + Send + 'static,
-) -> DirCheck {
-    match lock_stuck().admit(key) {
-        Admission::Covered => return DirCheck::Hung,
-        Admission::Full => return DirCheck::Unknown,
-        Admission::Check => {}
-    }
-    let (tx, rx) = std::sync::mpsc::channel();
-    let spawned = std::thread::Builder::new()
-        .name("dir-check".into())
-        .spawn(move || {
-            let _ = tx.send(probe());
-        });
-    if spawned.is_err() {
-        return DirCheck::Unknown;
-    }
-    match rx.recv_timeout(wait) {
-        Ok(true) => DirCheck::Dir,
-        Ok(false) => DirCheck::NotDir,
-        // The helper ended without an answer (it panicked): nothing is stuck, nothing is known.
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => DirCheck::Unknown,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            // Still stuck: remember the path until the helper ends (the sender drops with it).
-            let key = key.to_path_buf();
-            lock_stuck().add(key.clone());
-            let k2 = key.clone();
-            let waiter = std::thread::Builder::new()
-                .name("dir-check-wait".into())
-                .spawn(move || {
-                    // Disconnected = the helper finished (a value or not); nothing more to wait on.
-                    let _ = rx.recv();
-                    lock_stuck().remove(&k2);
-                });
-            if waiter.is_err() {
-                lock_stuck().remove(&key);
-            }
-            DirCheck::Hung
-        }
-    }
-}
 
 fn set_cloexec(fd: RawFd) {
     // SAFETY: plain fcntl on a descriptor we own.
@@ -416,6 +343,8 @@ pub fn spawn(spec: &SpawnSpec) -> Result<Spawned, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pty::DirCheck;
+    use crate::pty::dir_check::answer_within;
     use std::io::Read;
     use std::time::{Duration, Instant};
 

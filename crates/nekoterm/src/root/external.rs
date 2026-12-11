@@ -25,6 +25,7 @@
 use super::*;
 use crate::binding_trust::DetailLine;
 use crate::deep_link::{self, NameLookup, Open, Scheme, Target};
+use crate::session_restore::{DIR_PROBE_WAIT, bounded_dir_check};
 use crate::ssh_view::SshArgs;
 use std::collections::VecDeque;
 
@@ -187,24 +188,41 @@ pub(crate) enum DirTarget {
     Open(std::path::PathBuf),
     Invalid(&'static str),
     NotFound(String),
+    /// The folder is on a path that did not answer in time (a share that is gone or slow).
+    DidNotAnswer(String),
 }
 
 /// Re-check a `--dir` path from CLI or hand-over and verify it points to an existing directory.
 pub(crate) fn resolve_dir_target(raw: &str) -> DirTarget {
+    resolve_dir_target_with(raw, DIR_PROBE_WAIT, |p| p.is_dir())
+}
+
+/// [`resolve_dir_target`] with the directory probe and the time it is given supplied.
+pub(crate) fn resolve_dir_target_with(
+    raw: &str,
+    wait: std::time::Duration,
+    probe: impl FnOnce(std::path::PathBuf) -> bool + Send + 'static,
+) -> DirTarget {
     let dir = match deep_link::check_dir_path(raw) {
         Ok(d) => d,
         Err(e) => return DirTarget::Invalid(e),
     };
     let path = std::path::PathBuf::from(&dir);
-    if path.is_dir() {
-        DirTarget::Open(path)
+    let check = bounded_dir_check(&path, wait, probe);
+    if check.keep() {
+        return DirTarget::Open(path);
+    }
+    let shown = crate::ui::display::display_text(&dir, 200);
+    let shown = if shown.is_empty() {
+        "that folder".into()
     } else {
-        let shown = crate::ui::display::display_text(&dir, 200);
-        DirTarget::NotFound(if shown.is_empty() {
-            "that folder".into()
-        } else {
-            shown
-        })
+        shown
+    };
+    match check {
+        nekoterm_core::DirCheck::Hung | nekoterm_core::DirCheck::Unknown => {
+            DirTarget::DidNotAnswer(shown)
+        }
+        _ => DirTarget::NotFound(shown),
     }
 }
 
@@ -755,6 +773,13 @@ impl Root {
                     cx,
                 );
             }
+            DirTarget::DidNotAnswer(shown) => {
+                self.toast(
+                    ToastLevel::Warning,
+                    format!("Folder \"{shown}\" did not answer in time."),
+                    cx,
+                );
+            }
             DirTarget::NotFound(shown) => {
                 self.toast(
                     ToastLevel::Warning,
@@ -868,6 +893,23 @@ mod tests {
         assert_eq!(q.next(true), Some(Open::Dir("/tmp/a".into())));
         assert_eq!(q.next(true), Some(Open::Dir("/tmp/b".into())));
         assert_eq!(q.next(true), None);
+    }
+
+    #[test]
+    fn a_dir_request_on_a_dead_mount_does_not_freeze_the_caller() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let raw = tmp.path().to_string_lossy().to_string();
+        let t = std::time::Instant::now();
+        let got = resolve_dir_target_with(&raw, std::time::Duration::from_millis(100), |_| {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            true
+        });
+        assert!(matches!(got, DirTarget::DidNotAnswer(_)), "{got:?}");
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(1),
+            "{:?}",
+            t.elapsed()
+        );
     }
 
     #[test]

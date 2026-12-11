@@ -172,25 +172,116 @@ impl Drop for ShellSession {
     }
 }
 
-/// Wait for the answer to a request: `Ok(true)` success, `Ok(false)` the server refused it, an
-/// error when the channel went away first.
-pub(crate) async fn request_reply(ch: &mut Channel<Msg>, what: &str) -> Result<bool, SshError> {
-    loop {
-        match ch.wait().await {
-            Some(ChannelMsg::Success) => return Ok(true),
-            Some(ChannelMsg::Failure) => return Ok(false),
-            Some(ChannelMsg::Close) | None => {
-                return Err(SshError::Channel(format!(
-                    "channel closed during {what} request"
-                )));
+/// Replies still owed to requests on one channel that timed out. A reply has no id: the next
+/// answer read would be taken for the next request's. So each timed-out request is counted, and
+/// that many answers are read and dropped before the next one is believed.
+#[derive(Default)]
+pub(crate) struct LateReplies(usize);
+
+/// Wait for the answer to a request: `Ok(Some(true))` success, `Ok(Some(false))` the server
+/// refused it, an error when the channel went away first, and `Ok(None)` when the server did not
+/// answer in time (and `late`
+/// then owes that answer). For the optional requests (X11, agent forwarding) that a refusal does
+/// not fail the shell: a silence is treated as a refusal there.
+pub(crate) async fn request_reply_within(
+    ch: &mut Channel<Msg>,
+    what: &str,
+    late: &mut LateReplies,
+) -> Result<Option<bool>, SshError> {
+    let owed = &mut late.0;
+    let wait = async {
+        loop {
+            match ch.wait().await {
+                Some(ChannelMsg::Success | ChannelMsg::Failure) if *owed > 0 => *owed -= 1,
+                Some(ChannelMsg::Success) => return Ok(true),
+                Some(ChannelMsg::Failure) => return Ok(false),
+                Some(ChannelMsg::Close) | None => {
+                    return Err(SshError::Channel(format!(
+                        "channel closed during {what} request"
+                    )));
+                }
+                Some(_) => {}
             }
-            Some(_) => {}
+        }
+    };
+    // A server that never answers must not hold the caller (and its channel) until a keepalive
+    // kills the whole connection, which never happens with keepalives off.
+    let answered = tokio::time::timeout(REQUEST_REPLY_TIMEOUT, wait).await;
+    match answered {
+        Ok(r) => r.map(Some),
+        Err(_) => {
+            late.0 += 1;
+            Ok(None)
         }
     }
 }
 
+/// How long the server may take to answer a channel open (session, direct-tcpip). Short under
+/// test so the timeout path can run.
+pub(crate) const CHANNEL_OPEN_TIMEOUT: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(1500)
+} else {
+    std::time::Duration::from_secs(30)
+};
+
+/// How long after the timeout a channel open that finally succeeds is still closed again.
+const LATE_OPEN_GRACE: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_secs(3)
+} else {
+    std::time::Duration::from_secs(120)
+};
+
+/// Run a channel open with a limit: `None` when the server did not answer in time. The open is
+/// not cancelled by the timeout (a request that was sent cannot be taken back, and the server
+/// may open the channel after all). The whole life of the open is in one spawned task, which
+/// ends by itself after [`CHANNEL_OPEN_TIMEOUT`] + [`LATE_OPEN_GRACE`] whatever the caller does:
+/// if the channel arrives and nobody waits for it any more (the caller timed out, or was dropped
+/// because its tab or task went away) the task closes it, so the server is not left holding an
+/// open channel and the connection handle is not held for ever.
+pub(crate) async fn open_bounded<F>(open: F) -> Option<Result<Channel<Msg>, russh::Error>>
+where
+    F: std::future::Future<Output = Result<Channel<Msg>, russh::Error>> + Send + 'static,
+{
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        if let Ok(r) = tokio::time::timeout(CHANNEL_OPEN_TIMEOUT + LATE_OPEN_GRACE, open).await
+            && let Err(Ok(ch)) = tx.send(r)
+        {
+            let _ = ch.close().await;
+        }
+    });
+    match tokio::time::timeout(CHANNEL_OPEN_TIMEOUT, rx).await {
+        Ok(Ok(r)) => Some(r),
+        // The task ended without an answer (panic, or runtime shutdown): the connection is going.
+        Ok(Err(_)) => Some(Err(russh::Error::SendError)),
+        Err(_) => None,
+    }
+}
+
+/// How long the server may take to answer a channel request (pty, shell, exec, x11, agent
+/// forwarding). Short under test so the timeout path can run.
+pub(crate) const REQUEST_REPLY_TIMEOUT: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(1500)
+} else {
+    std::time::Duration::from_secs(30)
+};
+
 pub(crate) async fn expect_reply(ch: &mut Channel<Msg>, what: &str) -> Result<(), SshError> {
-    if request_reply(ch, what).await? {
+    expect_reply_after(ch, what, &mut LateReplies::default()).await
+}
+
+/// [`expect_reply`] on a channel that may still owe answers to earlier timed-out requests.
+async fn expect_reply_after(
+    ch: &mut Channel<Msg>,
+    what: &str,
+    late: &mut LateReplies,
+) -> Result<(), SshError> {
+    let answer = request_reply_within(ch, what, late).await?;
+    if answer.ok_or_else(|| {
+        SshError::Channel(format!(
+            "no answer to the {what} request within {REQUEST_REPLY_TIMEOUT:?}"
+        ))
+    })? {
         Ok(())
     } else {
         Err(SshError::Channel(format!(
@@ -207,7 +298,33 @@ pub(crate) async fn start(
     x11: Option<&X11Forwarder>,
     agent_forward: Option<&AgentForward>,
 ) -> Result<(ShellSession, mpsc::Receiver<ShellEvent>), SshError> {
+    // Any failure of the requests (refusal, silence, lost connection) closes the channel: a
+    // channel dropped without a close stays open on the server.
+    let (x11_grant, agent_grant) =
+        match setup_requests(&mut channel, opts, x11, agent_forward).await {
+            Ok(g) => g,
+            Err(e) => {
+                let _ = channel.close().await;
+                return Err(e);
+            }
+        };
+    start_io(channel, loss, torn_down, x11_grant, agent_grant)
+}
+
+type Grants = (
+    Option<super::x11::X11Grant>,
+    Option<super::agent_forward::AgentForwardGrant>,
+);
+
+/// pty, X11, agent forwarding, environment and the shell or command request, each answered.
+async fn setup_requests(
+    channel: &mut Channel<Msg>,
+    opts: &ShellOptions,
+    x11: Option<&X11Forwarder>,
+    agent_forward: Option<&AgentForward>,
+) -> Result<Grants, SshError> {
     use russh::Pty;
+    let mut late = LateReplies::default();
     if opts.pty {
         channel
             .request_pty(
@@ -221,18 +338,18 @@ pub(crate) async fn start(
             )
             .await
             .map_err(SshError::from)?;
-        expect_reply(&mut channel, "pty").await?;
+        expect_reply_after(channel, "pty", &mut late).await?;
     }
     // X11 forwarding is requested after the pty and before the shell or command, as OpenSSH does.
     // A refusal by the server is a notice (events and status), not an error.
     let x11_grant = match x11 {
-        Some(f) => f.begin_session(&mut channel).await?,
+        Some(f) => f.begin_session(channel, &mut late).await?,
         None => None,
     };
     // Agent forwarding is requested only when explicitly enabled for the connection; a refusal or
     // unavailable local agent records a notice and never fails the shell.
     let agent_grant = match agent_forward {
-        Some(f) => f.begin_session(&mut channel).await?,
+        Some(f) => f.begin_session(channel, &mut late).await?,
         None => None,
     };
     for (k, v) in &opts.env {
@@ -246,16 +363,26 @@ pub(crate) async fn start(
             .map_err(SshError::from)?,
         None => channel.request_shell(true).await.map_err(SshError::from)?,
     }
-    expect_reply(
-        &mut channel,
+    expect_reply_after(
+        channel,
         if opts.command.is_some() {
             "exec"
         } else {
             "shell"
         },
+        &mut late,
     )
     .await?;
+    Ok((x11_grant, agent_grant))
+}
 
+fn start_io(
+    channel: Channel<Msg>,
+    loss: watch::Receiver<Option<SshError>>,
+    torn_down: Arc<AtomicBool>,
+    x11_grant: Option<super::x11::X11Grant>,
+    agent_grant: Option<super::agent_forward::AgentForwardGrant>,
+) -> Result<(ShellSession, mpsc::Receiver<ShellEvent>), SshError> {
     let (out_tx, out_rx) = mpsc::channel(OUT_CHANNEL);
     let (input_tx, mut input_rx) = mpsc::channel::<Bytes>(IN_CHANNEL);
     let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel::<Ctl>();

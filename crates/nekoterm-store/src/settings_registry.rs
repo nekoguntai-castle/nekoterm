@@ -1992,6 +1992,15 @@ static REGISTRY: &[SettingInfo] = &[
     )
     .secret(),
     row(
+        "ui.rdp_cert_pins",
+        Kind::TextList,
+        DefaultValue::Absent(&DefaultValue::EmptyList),
+        None,
+        "Pinned RDP certificates",
+        "records of the certificate fingerprint pinned for each RDP host and port (accepted self-signed certificates, trust on first use)",
+    )
+    .secret(),
+    row(
         "ui.trusted_agent_hosts",
         Kind::TextList,
         DefaultValue::Absent(&DefaultValue::EmptyList),
