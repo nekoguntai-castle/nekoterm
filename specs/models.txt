@@ -5,6 +5,7 @@ SshPool.tla       SshPoolBig.cfg                 pass      nightly
 LogRotation.tla   LogRotationOneProcess.cfg      pass      pr
 LogRotation.tla   LogRotationTwoProcesses.cfg    fail:RotationNeverStops  pr
 SecretsLease.tla  SecretsLease.cfg               pass      pr
+SecretsLease.tla  SecretsLeaseUnlock.cfg         pass      pr
 SecretsLease.tla  SecretsLeaseLive.cfg           pass      pr
 SecretsLease.tla  SecretsLeaseLiveWatches.cfg    pass      pr
 SecretsLease.tla  SecretsLeaseSpurious.cfg       pass      pr
