@@ -1129,8 +1129,25 @@ fn apply(
     let strat = opts.strategy;
 
     // ---- groups (parents first) -------------------------------------------
-    let doc_group_ids: HashSet<&str> = doc.groups.iter().map(|g| g.id.as_str()).collect();
-    let mut pending: Vec<&Group> = doc.groups.iter().collect();
+    // A group whose id is not acceptable is left out; its children move to the top level.
+    let mut pending: Vec<&Group> = Vec::new();
+    for g in &doc.groups {
+        if crate::util::valid_id(&g.id) {
+            pending.push(g);
+        } else {
+            report.warnings.push(format!(
+                "group {:?} skipped: its id is not acceptable",
+                g.name
+            ));
+            report.record(
+                "group",
+                &crate::util::shown_name(&g.id),
+                &g.name,
+                Action::Invalid,
+            );
+        }
+    }
+    let doc_group_ids: HashSet<&str> = pending.iter().map(|g| g.id.as_str()).collect();
     let mut gmap: HashMap<String, String> = HashMap::new();
     while !pending.is_empty() {
         let before = pending.len();
@@ -1414,7 +1431,12 @@ fn apply(
                 report
                     .warnings
                     .push(format!("bookmark {:?} skipped: {why}", b.title));
-                report.record("bookmark", &b.id, &b.title, Action::Invalid);
+                report.record(
+                    "bookmark",
+                    &crate::util::shown_name(&b.id),
+                    &b.title,
+                    Action::Invalid,
+                );
             }
             Err(e) => return Err(e),
         }
@@ -1422,6 +1444,19 @@ fn apply(
 
     // ---- themes -------------------------------------------------------------
     for t in &doc.themes {
+        if !crate::util::valid_id(&t.id) {
+            report.warnings.push(format!(
+                "theme {:?} skipped: its id is not acceptable",
+                t.name
+            ));
+            report.record(
+                "theme",
+                &crate::util::shown_name(&t.id),
+                &t.name,
+                Action::Invalid,
+            );
+            continue;
+        }
         if t.is_builtin() || builtin_theme(&t.id).is_some() {
             report.warnings.push(format!(
                 "theme {:?} uses a reserved built-in id; skipped",
