@@ -283,10 +283,16 @@ pub fn resolve_exec_bounded(
     exec: &str,
     path: &str,
     pathext: &str,
-    _wait: std::time::Duration,
+    wait: std::time::Duration,
     is_file: impl Fn(&str) -> bool + Send + Sync + 'static,
 ) -> Option<String> {
-    resolve_exec(exec, path, pathext, is_file)
+    let is_file = std::sync::Arc::new(is_file);
+    resolve_exec(exec, path, pathext, |c| {
+        // Keyed by the directory, so one dead directory is asked once, not once per extension.
+        let dir = c.rfind(['\\', '/']).map_or(c, |i| &c[..i]);
+        let (ask, cand) = (is_file.clone(), c.to_string());
+        super::dir_check::answer_within(std::path::Path::new(dir), wait, move || ask(&cand)).keep()
+    })
 }
 
 /// Windows' `MAX_PATH`: a path of this many UTF-16 units or more (the terminating NUL aside) is

@@ -208,15 +208,21 @@ pub(crate) fn resolve_dir_target_with(
         Err(e) => return DirTarget::Invalid(e),
     };
     let path = std::path::PathBuf::from(&dir);
-    if bounded_dir_check(&path, wait, probe).keep() {
-        DirTarget::Open(path)
+    let check = bounded_dir_check(&path, wait, probe);
+    if check.keep() {
+        return DirTarget::Open(path);
+    }
+    let shown = crate::ui::display::display_text(&dir, 200);
+    let shown = if shown.is_empty() {
+        "that folder".into()
     } else {
-        let shown = crate::ui::display::display_text(&dir, 200);
-        DirTarget::NotFound(if shown.is_empty() {
-            "that folder".into()
-        } else {
-            shown
-        })
+        shown
+    };
+    match check {
+        nekoterm_core::DirCheck::Hung | nekoterm_core::DirCheck::Unknown => {
+            DirTarget::DidNotAnswer(shown)
+        }
+        _ => DirTarget::NotFound(shown),
     }
 }
 
