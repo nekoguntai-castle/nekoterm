@@ -203,7 +203,7 @@ pub fn parse(bytes: &[u8], now: u64, running: &str) -> Result<Snapshot, Reject> 
         .take(MAX_TABS)
         .filter_map(|t| TabRecord::new(t.kind, &t.title).map(|r| r.with_name(t.name.as_deref())))
         .collect();
-    s.left_out = held - s.tabs.len() + s.dropped;
+    s.left_out = held.saturating_sub(s.tabs.len()).saturating_add(s.dropped);
     Ok(s)
 }
 
@@ -538,6 +538,19 @@ mod tests {
         assert_eq!(back.left_out(), 4);
         let few = Snapshot::build("0.1.0", tabs3(), 1_000).to_bytes();
         assert_eq!(parse(&few, 1_000, "0.1.0").expect("reads").left_out(), 0);
+    }
+
+    /// A hand-edited file with a huge count must not panic or wrap.
+    #[test]
+    fn a_huge_dropped_count_saturates() {
+        let mut v: serde_json::Value =
+            serde_json::from_slice(&Snapshot::build("0.1.0", tabs3(), 1_000).to_bytes())
+                .expect("json");
+        v["dropped"] = serde_json::json!(usize::MAX);
+        let bytes = serde_json::to_vec(&v).expect("bytes");
+        let back = parse(&bytes, 1_000, "0.1.0").expect("reads");
+        assert_eq!(back.left_out(), usize::MAX);
+        assert!(left_out_message(back.left_out()).is_some());
     }
 
     #[test]
