@@ -116,3 +116,80 @@ jobs:
         with:
           path: target/loom
           key: ${{ steps.cache.outputs.cache-primary-key }}
+
+  # Kani (https://github.com/model-checking/kani) proves small pure functions for every input within a
+  # bound (specs/README.md, "Kani"): no panic or overflow, plus a functional property where cheap.
+  # Nightly and on manual dispatch only, never on pull requests. Kani downloads its own pinned nightly
+  # toolchain (`cargo kani setup`); that is fine here, CI only. The harnesses are the `#[cfg(kani)] mod
+  # proofs` blocks next to the functions they check. Expected time: a cold run is the kani-verifier
+  # compile (a few minutes), the toolchain download, a build of the crates' dependencies with Kani's
+  # compiler, and the proofs; see docs/tracker/verify-kani-proofs.md for measured numbers.
+  kani:
+    name: kani
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:c8238aa647436ef6f03c28bcb890099105c72f5a897d4433387944e2841cdb17
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+      CARGO_NET_RETRY: "5"
+      CARGO_TARGET_DIR: target/kani
+      KANI_VERSION: 0.68.0
+    steps:
+      - name: Checkout
+        uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Trust checkout directory
+        run: |
+          mkdir -p "$HOME"
+          printf '[safe]\n\tdirectory = %s\n' "$PWD" >> "$HOME/.gitconfig"
+
+      - name: Check Rust toolchain
+        run: scripts/ci/setup-rust.sh
+
+      - name: Restore Kani
+        id: cache
+        uses: https://data.forgejo.org/actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+            ~/.rustup/toolchains/nightly-*
+          key: kani-v1-0.68.0
+
+      - name: Install Kani
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! cargo kani --version 2>/dev/null | grep -q "$KANI_VERSION"; then
+            cargo install --locked kani-verifier --version "$KANI_VERSION"
+          fi
+          cargo kani setup
+
+      - name: Save Kani
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: https://data.forgejo.org/actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+            ~/.rustup/toolchains/nightly-*
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+      - name: Prove
+        timeout-minutes: 35
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          mkdir -p target
+          set -o pipefail
+          bash scripts/ci/kani.sh 2>&1 | tee target/kani.log
+          grep KANI-RESULT target/kani.log
+          ! grep -q 'KANI-RESULT FAIL' target/kani.log
+          # Every harness the script lists must have reported ok, so a run cut short fails.
+          want=$(grep -c '^run ' scripts/ci/kani.sh)
+          got=$(grep -c '^KANI-RESULT ok ' target/kani.log)
+          echo "kani: $got of $want harnesses ok"
+          test "$got" -eq "$want"
