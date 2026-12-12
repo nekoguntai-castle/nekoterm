@@ -16,6 +16,8 @@
 pub mod codec;
 pub mod layout;
 pub mod parser;
+#[cfg(test)]
+mod testkit;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -1330,4 +1332,6 @@ mod tests {
         assert!(!client.has_outbound());
         assert_eq!(client.list_windows(), Err(TmuxError::NotAttached));
     }
+
+    mod model;
 }
