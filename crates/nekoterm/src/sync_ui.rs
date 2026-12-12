@@ -1489,10 +1489,21 @@ impl SyncDialog {
 
             let mut clist = div().vbox().gap(px(6.0));
             for (idx, c) in plan.conflicts.iter().enumerate() {
+                // A password-only question decides the saved password and nothing else: the
+                // title and other fields of the bookmark still merge.
+                let (local_label, remote_label, kind_label) = if c.secret_only {
+                    (
+                        "Keep this computer's password",
+                        "Keep the file's password",
+                        "Saved password",
+                    )
+                } else {
+                    ("Keep local", "Keep remote", c.kind.label())
+                };
                 let mut segs = vec![
                     segment(
                         ("c-loc", idx),
-                        "Keep local",
+                        local_label,
                         c.resolution == ConflictChoice::KeepLocal,
                         p,
                         cx.listener(move |this, _e, _w, cx| {
@@ -1501,7 +1512,7 @@ impl SyncDialog {
                     ),
                     segment(
                         ("c-rem", idx),
-                        "Keep remote",
+                        remote_label,
                         c.resolution == ConflictChoice::KeepRemote,
                         p,
                         cx.listener(move |this, _e, _w, cx| {
@@ -1542,7 +1553,7 @@ impl SyncDialog {
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .child(format!(
                                         "[{}] {}",
-                                        c.kind.label(),
+                                        kind_label,
                                         display_text(&c.label, 80)
                                     )),
                             )

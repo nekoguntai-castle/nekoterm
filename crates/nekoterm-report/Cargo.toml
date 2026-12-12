@@ -8,3 +8,7 @@ description = "UI-agnostic problem report assembly, redaction, and seen-connecti
 [dependencies]
 nekoterm-store = { path = "../nekoterm-store" }
 serde_json = "1.0.154"
+
+# Kani proofs (specs/README.md, "Kani"); the nightly CI job `kani` is the only build that sets this cfg.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
