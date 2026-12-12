@@ -130,6 +130,13 @@ pub struct SessionSnapshot {
     pub bounds: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub more_windows: Vec<SessionWindow>,
+    /// Tabs `build_windows` could not keep: over `MAX_TABS` in a window. Written, so the next
+    /// start can say so instead of opening fewer tabs without a word.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dropped_tabs: usize,
+    /// Tabs of windows past `MAX_WINDOWS` that `build_windows` could not keep (written, as above).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dropped_window_tabs: usize,
     /// What reading the file left out (never written; filled by [`parse`]).
     #[serde(skip)]
     pub left_out: LeftOut,
@@ -149,7 +156,9 @@ pub struct LeftOut {
 
 impl LeftOut {
     pub fn total(&self) -> usize {
-        self.unreadable + self.over_tab_limit + self.over_window_limit
+        self.unreadable
+            .saturating_add(self.over_tab_limit)
+            .saturating_add(self.over_window_limit)
     }
 
     /// The one line the restore shows, or None when nothing was left out.
@@ -486,6 +495,46 @@ pub fn capture_tab(
     })
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// One live tab, as [`capture_window`] reads it.
+pub struct LiveTab<'a> {
+    /// The tab's layout, or None when it has none to capture.
+    pub layout: Option<Layout>,
+    pub title: &'a str,
+    pub name: Option<&'a str>,
+    /// The tab the saved session marks as active.
+    pub shown: bool,
+}
+
+/// One window's tabs for the snapshot, in order: each live tab through [`capture_tab`]. Every
+/// captured tab is kept (`build_windows` applies the limit and counts what it cuts); `active`
+/// is the shown tab's place among them.
+pub fn capture_window<'a>(
+    tabs: impl IntoIterator<Item = LiveTab<'a>>,
+    source_of: &dyn Fn(PaneId) -> SessionLeafSource,
+) -> SessionWindow {
+    let mut out = Vec::new();
+    let mut active = 0usize;
+    for tab in tabs {
+        let Some(layout) = tab.layout else { continue };
+        let Some(restored) = capture_tab(&layout, tab.title, tab.name, source_of) else {
+            continue;
+        };
+        if tab.shown {
+            active = out.len();
+        }
+        out.push(restored);
+    }
+    SessionWindow {
+        active,
+        tabs: out,
+        bounds: None,
+    }
+}
+
 impl SessionSnapshot {
     pub fn build(tabs: Vec<RestoredTab>, active: usize) -> Self {
         let tabs: Vec<RestoredTab> = tabs.into_iter().take(MAX_TABS).collect();
@@ -500,6 +549,8 @@ impl SessionSnapshot {
             tabs,
             bounds: None,
             more_windows: Vec::new(),
+            dropped_tabs: 0,
+            dropped_window_tabs: 0,
             left_out: LeftOut::default(),
         }
     }
@@ -508,10 +559,13 @@ impl SessionSnapshot {
     /// dropped; each window keeps at most `MAX_TABS` tabs and at most `MAX_WINDOWS` windows are kept.
     pub fn build_windows(windows: Vec<SessionWindow>) -> Self {
         let mut kept: Vec<SessionWindow> = Vec::new();
+        let (mut dropped_tabs, mut dropped_window_tabs) = (0, 0);
         for w in windows {
             if kept.len() >= MAX_WINDOWS {
-                break;
+                dropped_window_tabs += w.tabs.len();
+                continue;
             }
+            dropped_tabs += w.tabs.len().saturating_sub(MAX_TABS);
             let tabs: Vec<RestoredTab> = w.tabs.into_iter().take(MAX_TABS).collect();
             if tabs.is_empty() {
                 continue;
@@ -533,6 +587,8 @@ impl SessionSnapshot {
             tabs: first.tabs,
             bounds: first.bounds,
             more_windows: it.collect(),
+            dropped_tabs,
+            dropped_window_tabs,
             left_out: LeftOut::default(),
         }
     }
@@ -579,6 +635,7 @@ fn parse_inner(bytes: &[u8]) -> Option<(Option<SessionSnapshot>, LeftOut)> {
     if raw.format != FORMAT {
         return None;
     }
+    let (saved_tabs, saved_window_tabs) = (raw.dropped_tabs, raw.dropped_window_tabs);
     let mut windows = vec![SessionWindow {
         active: raw.active,
         tabs: raw.tabs,
@@ -617,6 +674,11 @@ fn parse_inner(bytes: &[u8]) -> Option<(Option<SessionSnapshot>, LeftOut)> {
             .map(|w| w.tabs.len())
             .sum::<usize>();
     left_out.over_window_limit += cleaned_tabs.saturating_sub(kept);
+    // What the writer could not keep, said when it wrote (not counted twice if written again).
+    left_out.over_tab_limit = left_out.over_tab_limit.saturating_add(saved_tabs);
+    left_out.over_window_limit = left_out.over_window_limit.saturating_add(saved_window_tabs);
+    snap.dropped_tabs = 0;
+    snap.dropped_window_tabs = 0;
     snap.left_out = left_out.clone();
     Some(((!snap.tabs.is_empty()).then_some(snap), left_out))
 }
@@ -1260,6 +1322,38 @@ mod tests {
             tabs: names.iter().map(|n| tab(n)).collect(),
             bounds: None,
         }
+    }
+
+    /// A hand-edited file with huge counts must not panic or wrap.
+    #[test]
+    fn huge_dropped_counts_saturate() {
+        let mut v: serde_json::Value = serde_json::from_slice(
+            &SessionSnapshot::build_windows(vec![win(&["a"], 0)]).to_bytes(),
+        )
+        .expect("json");
+        v["dropped_tabs"] = serde_json::json!(usize::MAX);
+        v["dropped_window_tabs"] = serde_json::json!(usize::MAX);
+        let (back, left) = parse_counted(&serde_json::to_vec(&v).expect("bytes"));
+        assert!(back.is_some());
+        assert_eq!(left.over_tab_limit, usize::MAX);
+        assert_eq!(left.over_window_limit, usize::MAX);
+        assert_eq!(left.total(), usize::MAX);
+        assert!(left.message().is_some());
+    }
+
+    /// Quit-restore model: what `build_windows` cuts is said when the file is read.
+    #[test]
+    fn what_the_writer_cut_is_counted_when_the_file_is_read() {
+        let many: Vec<&str> = (0..MAX_TABS + 3).map(|_| "t").collect();
+        let mut wins = vec![win(&many, 0)];
+        wins.extend((0..MAX_WINDOWS).map(|_| win(&["a", "b"], 0)));
+        let snap = SessionSnapshot::build_windows(wins);
+        let (back, left) = parse_counted(&snap.to_bytes());
+        assert!(back.is_some());
+        assert_eq!(left.over_tab_limit, 3);
+        assert_eq!(left.over_window_limit, 2);
+        let (_, again) = parse_counted(&back.expect("some").to_bytes());
+        assert_eq!(again.total(), 0, "a read snapshot does not count twice");
     }
 
     fn names(w: &SessionWindow) -> Vec<String> {

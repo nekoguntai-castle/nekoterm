@@ -7421,7 +7421,7 @@ impl Root {
         &self,
         cx: &gpui::App,
     ) -> Vec<crate::update::restore::TabRecord> {
-        self.restore_records(cx)
+        crate::update::restore::records_of_window(self.closing_window, || self.restore_records(cx))
     }
 
     pub(crate) fn open_quit_confirm(

@@ -696,4 +696,6 @@ mod tests {
             Err(LayoutError::DuplicatePaneId(TmuxPaneId(1)))
         );
     }
+
+    mod props;
 }

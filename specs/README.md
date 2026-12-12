@@ -353,6 +353,28 @@ The preemption bound is 6 (`LOOM_MAX_PREEMPTIONS` overrides it); the eight tests
 interleavings each and finish in about a second after the build. Only `--lib` works under `--cfg nekoterm_loom` (the cfg is `nekoterm_loom`, not `loom`, so other crates that react to `cfg(loom)` build normally; loom is a dev-dependency, so the plain library build and `--all-targets` do not compile with the flag). CI runs them in the `loom` job of
 `.forgejo/workflows/formal.yml`.
 
+## Quit and restore order: no TLA+ spec
+
+The quit sequence (ask, snapshot of what the next start restores, teardown of windows and tmux
+gateways, exit) has no TLA+ spec: it is one short, single-threaded sequence, and what can go wrong
+is what each step reads, not an interleaving of threads. Two things stand in for a spec.
+
+* `crates/nekoterm/src/quit.rs` makes the order a type. `quit::start` runs commit (update install
+  only), snapshot, teardown, and `Effects::teardown` takes a `&SnapshotTaken`, which only `start`
+  can make after the snapshot step. `Quit` holds the step (`Running`, `Snapshot`, `Teardown`,
+  `Exit`), which only moves forward; a second request finds it past `Running` and does nothing.
+  `window_hub::quit_now_all` runs it with `AppQuit`. Audit 3 T1 (the restore file written after
+  the tmux gateways were gone) can no longer be written by moving a line.
+* `crates/nekoterm/src/quit/tests/model.rs` is a randomized model test (400 sequences by
+  default; `NEKOTERM_QUIT_MODEL_SEED=<n>` replays one, `NEKOTERM_QUIT_MODEL_CASES=<n>` sets the
+  count). It runs the real `quit::start`, `quit_question`, `session_restore::{capture_window,
+  plan_save, parse_counted}` and `update::restore::{record_for, Snapshot, parse, decide}` against a
+  small world with random events (tab closes, gateway detaches, link drops, window closes, second
+  quit request, install request, cancel, refused install). Invariants: snapshot before any
+  teardown, each step once, a cancelled or refused quit changes nothing, the files hold what the
+  reference says, and every tab is restored or counted as left out when the file is read.
+  Not covered: the gpui side of `AppQuit`, files on disk, the installer, the SFTP waits.
+
 ## Sync.tla: encrypted file sync between two devices
 
 Code: `crates/nekoterm-store/src/sync.rs` (`prepare_sync`, `apply_sync`, the sync-state baseline),
@@ -416,3 +438,69 @@ tear between the stamp check and the rename (two devices writing within microsec
 update; no check can prevent it in a shared folder), failures other than a stale plan, the vault
 lock, remembered passphrases, clocks and `updated_at_ms`, the sidecar of the sync state. The Rust
 test does not drive `AutoSyncGuard` (it lives in the app crate and its completion handlers need gpui).
+
+## tmux control mode (`tmux_cc`): model-based test, decoder properties, fuzz targets
+
+No TLA+ spec: the client is one thread and one byte stream, so the checks run on the real code with
+a reference model written in the test. Code: `crates/nekoterm-core/src/tmux_cc/` (`mod.rs`
+`TmuxClient`, `parser.rs`, `layout.rs`, `codec.rs`).
+
+`tmux_cc/tests/model.rs` drives the real `TmuxClient` against an in-process fake tmux server. The
+fake answers each command the client wrote with a `%begin`/`%end` (or `%error`) block with its own
+numbering and flags 1, sends blocks of its own with flags 0 (the implicit attach block, hook output),
+and interleaves `%output` and `%extended-output` with octal escapes, window, layout, session, pause,
+subscription notices, `%exit` and a lone ST. It re-attaches after an exit and sends terminal text
+between sessions. The stream is cut at random chunk boundaries (one byte, small, large, whole) and
+uses `\n` or `\r\n`. Faults, by case: a long but valid line, more windows than the client tracks, a
+block that never closes (no `%end`, or one with a wrong number, time or flags), a line over the
+limit, a response over the line cap; at any time garbage lines, unknown and malformed notifications,
+a stray `%end`, content lines that look like guards, bad layout checksums. The model says what each
+line means once its last byte is delivered (events, phase, the queue of commands, the tracked
+windows, layouts, session, active window and paused panes); the real client is compared with it
+after every feed.
+
+Must always hold (checked on every case):
+
+| Name | In plain words |
+| --- | --- |
+| Events | The events are exactly the expected ones, in order, however the stream is cut. |
+| Matching | A reply is matched to the command it answers: the first line of the reply is the command text; the model writes the expected text of every command itself (including quoted names) and checks the bytes on the wire against it, in order; a command is answered once. |
+| Output | The `%output` bytes of a pane arrive in order, never past what was sent, and all of it at the end. |
+| State | The tracked state equals the model's after every line; the phase equals the model's. |
+| Passthrough | Terminal text outside control mode comes out unchanged and in order (a partial `ESC P 1000 p` is held back, no more than 6 bytes). |
+| Injection | Every line the client writes is one command it queued: a name with a newline, quote or NUL never makes a second line. |
+| Bounds | The parser buffer stays under its caps; windows <= 64, paused panes <= 128, in-flight commands <= 256. |
+| Liveness | After the server goes quiet and answers what it received, every command has had its one reply, unless the client left `Active` or the stream carried a block that never closes. |
+
+The last exception is by design: inside a block the client takes everything as content until a
+`%end`/`%error` with the same time, number and flags, so a damaged guard hides all that follows
+(also `%exit` and ST) until a cap is hit or the stream ends. The test models this exactly (the
+events stop), counts such a case as "excused" and caps them at 15% of a run (measured about 9%).
+
+`tmux_cc/parser/tests/props.rs` and `tmux_cc/layout/tests/props.rs` feed random bytes, token-biased
+bytes, valid streams and mutations of them (and every prefix of a layout, deep nesting, thousands of
+panes, huge numbers) to the parser, the client and the layout parser. Checked: no panic; the result
+does not depend on how the stream is cut (whole, byte by byte, random, every two-way split of a
+session); events and the bytes they carry are bounded by the input; the parser never holds more than
+it was given; input without ESC is passthrough unchanged; the line cap is exact at the byte, also
+with a CR; time is bounded (a flood of small `%layout-change` lines against a full window table
+costs under 20 times the same flood with no paused pane, measured in the same process; it was about 400 times before the fix); the octal decoder never grows its input and inverts tmux's escaping; an
+accepted layout respects the limits, has the right checksum, finite ratios that sum to one, and
+parses to the same tree after printing; a layout the test builds comes back exactly with
+consistent geometry. `fuzz/` (outside the workspace) has cargo-fuzz targets `tmux_parser` and
+`tmux_layout` with the same properties; not run in CI yet (see the tracker file).
+
+Replay: `NEKOTERM_TMUX_MODEL_SEED=<case>` runs one case of a test, `NEKOTERM_TMUX_MODEL_CASES=<n>`
+sets the number of cases (defaults: model 1500 in about 1.5 s, parser properties 3000, layout 6000).
+
+Not modelled / known gaps:
+
+* The app side (`crates/nekoterm/src/tmux_ui.rs`, `root/tmux.rs`): channels, redraw after overflow,
+  tabs. Only the protocol engine is checked.
+* `TmuxClient::reset`, and a client that is fed after `flush_passthrough`.
+* Real tmux: the fake follows the notes in the code and `scripts/e2e-tmux.sh` covers the real server.
+* The layout parser does not check that children fit their parent (a layout with children that do
+  not fill it is accepted; the app uses normalised ratios, so it is harmless there).
+* Block content that is not valid UTF-8 is made lossy (`U+FFFD`), by design; the model expects it.
+* Memory is checked as buffer sizes against the caps, not as heap use; the largest holdings are one
+  response (16 MiB), one line (256 KiB) and two layout strings of up to 256 KiB per window.
