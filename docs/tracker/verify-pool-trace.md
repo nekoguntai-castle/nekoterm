@@ -2,14 +2,14 @@
 
 - Session: Windows
 - Branch: `verify/pool-trace`
-- State: in progress (branch pushed, no PR yet)
+- State: in review
 - Started: 2026-12-12
 - Replaces: new
 - Follows: `verify-pool-tla-pilot.md`
 
 Checks that real pool runs are behaviours `specs/SshPool.tla` allows.
 
-- Cargo feature `pool-trace` of `nekoterm-core` (off by default, in no release build, guarded by
+- Cargo feature `pool-trace` of `nekoterm-core` (off by default, never in a release build; test builds with `--all-features` compile it in, inert without `NEKOTERM_POOL_TRACE`; guarded by
   `scripts/ci/check-no-test-hooks.sh`): `src/ssh/pool/trace.rs` and `ptrace!` calls in `pool.rs`
   write one JSON line per transition to the file named by `NEKOTERM_POOL_TRACE`, numbered under
   the pool's own lock. With the feature off the calls expand to nothing.

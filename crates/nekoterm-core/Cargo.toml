@@ -16,12 +16,12 @@ ssh = ["dep:unicode-normalization", "dep:russh", "dep:getrandom", "dep:rand", "d
        "tokio/rt-multi-thread", "tokio/net", "tokio/io-util", "tokio/time", "tokio/macros", "tokio/process", "tokio/fs"]
 
 # Test-only trace of the SSH connection pool's transitions (src/ssh/pool/trace.rs), written as JSON lines to the file named by
-# NEKOTERM_POOL_TRACE, for trace validation against specs/SshPool.tla (scripts/ci/pool-trace.sh). Nothing enables it;
-# scripts/ci/check-no-test-hooks.sh checks that a normal build does not have it.
+# NEKOTERM_POOL_TRACE, for trace validation against specs/SshPool.tla (scripts/ci/pool-trace.sh). Never in a release build;
+# test builds with --all-features compile it in, inert without NEKOTERM_POOL_TRACE. scripts/ci/check-no-test-hooks.sh checks that a normal build does not have it.
 pool-trace = ["ssh"]
 
 # Telnet client sessions (src/telnet/, blocking sockets on plain threads, no tokio runtime needed).
-telnet =["dep:socket2", "dep:zeroize"]
+telnet = ["dep:socket2", "dep:zeroize"]
 # Serial port sessions (src/serial/, `serialport` crate with its libudev feature off: no system packages needed).
 serial = ["dep:serialport"]
 

@@ -255,7 +255,9 @@ jobs:
 
       - name: Check the trace against SshPool.tla
         timeout-minutes: 25
-        run: bash scripts/ci/pool-trace.sh target/pool-trace.ndjson
+        # The floor: the 31 pool tests record over 100 distinct runs today; fewer than 50 means the
+        # recording lost most of them.
+        run: bash scripts/ci/pool-trace.sh --min-accepted 50 target/pool-trace.ndjson
 
       - name: Save build cache
         if: steps.cache.outputs.cache-hit != 'true'
