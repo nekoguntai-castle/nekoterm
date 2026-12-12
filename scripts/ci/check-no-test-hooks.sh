@@ -3,7 +3,7 @@
 # http to loopback). The hooks are a cargo feature (`update-test-hooks`) that nothing in the workspace turns
 # on by itself; this check verifies that either:
 #   - `--check-features`: `cargo metadata --format-version 1 --locked` reports no workspace member with
-#     `test-hooks` or `update-test-hooks` enabled (plus control checks that turning them on IS detected), or
+#     `test-hooks`, `update-test-hooks` or `pool-trace` enabled (plus control checks that turning them on IS detected), or
 #   - full build mode (`--release|--debug|--profile <name>`): builds the workspace the documented way, tests
 #     and benches included (`cargo build --workspace --all-targets`), and fails if `nekoterm --version` says
 #     it has the hooks.
@@ -41,7 +41,7 @@ map_profile() {
 extract_enabled_hook_features() {
   # Reads `cargo metadata --format-version 1 --locked ...` JSON from stdin and prints
   # sorted unique `<pkg_name>:<feature>` lines for workspace members that have
-  # `test-hooks` or `update-test-hooks` enabled. Exits non-zero if metadata is invalid
+  # `test-hooks`, `update-test-hooks` or `pool-trace` enabled. Exits non-zero if metadata is invalid
   # or contains 0 workspace members.
   if command -v python3 >/dev/null 2>&1 && python3 -c 'import json,sys' >/dev/null 2>&1; then
     python3 -c '
@@ -63,7 +63,7 @@ for node in nodes:
         continue
     pkg = names.get(nid, nid)
     for feat in (node.get("features") or []):
-        if feat in ("test-hooks", "update-test-hooks"):
+        if feat in ("test-hooks", "update-test-hooks", "pool-trace"):
             hits.add(f"{pkg}:{feat}")
 for h in sorted(hits):
     print(h)
@@ -88,7 +88,7 @@ for (const node of nodes) {
   if (!ws.has(node.id)) continue;
   const pkg = names[node.id] || node.id;
   for (const feat of (node.features || [])) {
-    if (feat === "test-hooks" || feat === "update-test-hooks") {
+    if (feat === "test-hooks" || feat === "update-test-hooks" || feat === "pool-trace") {
       hits.add(`${pkg}:${feat}`);
     }
   }
@@ -112,7 +112,7 @@ run_check_features() {
     printf '%s\n' "$hits" | sed 's/^/  /'
     exit 1
   fi
-  echo "default workspace features: none of test-hooks/update-test-hooks enabled"
+  echo "default workspace features: none of test-hooks/update-test-hooks/pool-trace enabled"
 
   if [ "${NEKOTERM_SKIP_HOOKS_CONTROL:-0}" != 1 ]; then
     local upd_meta upd_hits th_meta th_hits
@@ -134,6 +134,16 @@ run_check_features() {
       exit 1
     fi
     echo "control (nekoterm/test-hooks): detected nekoterm"
+
+    local pt_meta pt_hits
+    pt_meta=$(cargo metadata --format-version 1 --locked --features nekoterm-core/pool-trace)
+    pt_hits=$(printf '%s' "$pt_meta" | extract_enabled_hook_features)
+    if ! printf '%s\n' "$pt_hits" | grep -qxF "nekoterm-core:pool-trace"; then
+      echo "FAIL: control check (--features nekoterm-core/pool-trace) did not detect nekoterm-core:pool-trace:"
+      printf '%s\n' "$pt_hits" | sed 's/^/  /'
+      exit 1
+    fi
+    echo "control (nekoterm-core/pool-trace): detected nekoterm-core"
   fi
 
   echo "OK: no test hooks enabled in default workspace features"
@@ -187,6 +197,13 @@ echo "all-targets build: $V"
 case "$V" in
   *"test hooks"*) echo "FAIL: the workspace build has the update test hooks ON"; exit 1 ;;
 esac
+
+# The pool trace (cargo feature `pool-trace`) names its output file in an environment variable: a
+# normal binary must not contain that name.
+if grep -aq 'NEKOTERM_POOL_TRACE' "$BIN"; then
+  echo "FAIL: the workspace build contains the pool trace (NEKOTERM_POOL_TRACE)"
+  exit 1
+fi
 
 if [ "${NEKOTERM_SKIP_HOOKS_CONTROL:-0}" != 1 ]; then
   HT="${NEKOTERM_HOOKS_TARGET:-$ROOT/target/update-hooks}"

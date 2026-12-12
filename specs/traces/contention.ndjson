@@ -1,0 +1,17 @@
+# A hand-written trace: two tasks race for the key, the leader fails and the follower gets its
+# error; a third task connects, but detach_all runs before it can insert, so its connection
+# stays unpooled. SshPoolTrace.tla must accept it.
+{"pool":"hand-2","seq":1,"ev":"begin","ep":0,"kid":1,"ix":0,"fl":0,"call":1}
+{"pool":"hand-2","seq":2,"ev":"leader","ep":0,"kid":1,"ix":0,"fl":1,"call":1}
+{"pool":"hand-2","seq":3,"ev":"begin","ep":0,"kid":1,"ix":0,"fl":1,"call":2}
+{"pool":"hand-2","seq":4,"ev":"follower","ep":0,"kid":1,"ix":0,"fl":1,"call":2}
+{"pool":"hand-2","seq":5,"ev":"lead_err","ep":0,"kid":1,"ix":0,"fl":0,"call":1,"outcome":"Failed"}
+{"pool":"hand-2","seq":6,"ev":"finish","ep":0,"kid":1,"ix":0,"fl":0,"call":1}
+{"pool":"hand-2","seq":7,"ev":"follow_end","ep":0,"kid":1,"ix":0,"fl":0,"call":2,"outcome":"Failed"}
+{"pool":"hand-2","seq":8,"ev":"finish","ep":0,"kid":1,"ix":0,"fl":0,"call":2}
+{"pool":"hand-2","seq":9,"ev":"begin","ep":0,"kid":1,"ix":0,"fl":0,"call":3}
+{"pool":"hand-2","seq":10,"ev":"leader","ep":0,"kid":1,"ix":0,"fl":1,"call":3}
+{"pool":"hand-2","seq":11,"ev":"lead_ok","ep":0,"kid":1,"ix":0,"fl":1,"call":3}
+{"pool":"hand-2","seq":12,"ev":"detach_all","ep":1,"kid":0}
+{"pool":"hand-2","seq":13,"ev":"still_pooled","ep":1,"kid":1,"ix":0,"fl":0,"call":3,"ok":false}
+{"pool":"hand-2","seq":14,"ev":"finish","ep":1,"kid":1,"ix":0,"fl":0,"call":3}

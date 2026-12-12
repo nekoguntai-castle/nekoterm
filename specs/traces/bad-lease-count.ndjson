@@ -1,0 +1,15 @@
+# The same run as basic.ndjson, except that the reuse (event 8) reports three leases where the
+# spec has two. SshPoolTrace.tla must reject it, at that event.
+{"pool":"hand-bad","seq":1,"ev":"begin","ep":0,"kid":1,"ix":0,"fl":0,"call":1}
+{"pool":"hand-bad","seq":2,"ev":"leader","ep":0,"kid":1,"ix":0,"fl":1,"call":1}
+{"pool":"hand-bad","seq":3,"ev":"lead_ok","ep":0,"kid":1,"ix":0,"fl":1,"call":1}
+{"pool":"hand-bad","seq":4,"ev":"still_pooled","ep":0,"kid":1,"ix":0,"fl":1,"call":1,"ok":true}
+{"pool":"hand-bad","seq":5,"ev":"insert","ep":0,"kid":1,"ix":7,"fl":0,"call":1,"ok":true,"eid":7,"old":0,"old_closed":false}
+{"pool":"hand-bad","seq":6,"ev":"finish","ep":0,"kid":1,"ix":7,"fl":0,"call":1}
+{"pool":"hand-bad","seq":7,"ev":"begin","ep":0,"kid":1,"ix":7,"fl":0,"call":2}
+{"pool":"hand-bad","seq":8,"ev":"hit","ep":0,"kid":1,"ix":7,"fl":0,"call":2,"eid":7,"leases":3}
+{"pool":"hand-bad","seq":9,"ev":"finish","ep":0,"kid":1,"ix":7,"fl":0,"call":2}
+{"pool":"hand-bad","seq":10,"ev":"clone","ep":0,"kid":1,"ix":7,"fl":0,"eid":7,"rec":true,"leases":3}
+{"pool":"hand-bad","seq":11,"ev":"drop","ep":0,"kid":1,"ix":7,"fl":0,"eid":7,"leases":2,"closed":false}
+{"pool":"hand-bad","seq":12,"ev":"drop","ep":0,"kid":1,"ix":7,"fl":0,"eid":7,"leases":1,"closed":false}
+{"pool":"hand-bad","seq":13,"ev":"drop","ep":0,"kid":1,"ix":0,"fl":0,"eid":7,"leases":0,"closed":false}

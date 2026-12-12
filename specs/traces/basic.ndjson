@@ -1,0 +1,16 @@
+# A hand-written trace (same format as the `pool-trace` feature writes): one task connects and
+# pools a connection, another reuses it, a lease is cloned, then all leases drop. SshPoolTrace.tla
+# must accept it.
+{"pool":"hand-1","seq":1,"ev":"begin","ep":0,"kid":1,"ix":0,"fl":0,"call":1}
+{"pool":"hand-1","seq":2,"ev":"leader","ep":0,"kid":1,"ix":0,"fl":1,"call":1}
+{"pool":"hand-1","seq":3,"ev":"lead_ok","ep":0,"kid":1,"ix":0,"fl":1,"call":1}
+{"pool":"hand-1","seq":4,"ev":"still_pooled","ep":0,"kid":1,"ix":0,"fl":1,"call":1,"ok":true}
+{"pool":"hand-1","seq":5,"ev":"insert","ep":0,"kid":1,"ix":7,"fl":0,"call":1,"ok":true,"eid":7,"old":0,"old_closed":false}
+{"pool":"hand-1","seq":6,"ev":"finish","ep":0,"kid":1,"ix":7,"fl":0,"call":1}
+{"pool":"hand-1","seq":7,"ev":"begin","ep":0,"kid":1,"ix":7,"fl":0,"call":2}
+{"pool":"hand-1","seq":8,"ev":"hit","ep":0,"kid":1,"ix":7,"fl":0,"call":2,"eid":7,"leases":2}
+{"pool":"hand-1","seq":9,"ev":"finish","ep":0,"kid":1,"ix":7,"fl":0,"call":2}
+{"pool":"hand-1","seq":10,"ev":"clone","ep":0,"kid":1,"ix":7,"fl":0,"eid":7,"rec":true,"leases":3}
+{"pool":"hand-1","seq":11,"ev":"drop","ep":0,"kid":1,"ix":7,"fl":0,"eid":7,"leases":2,"closed":false}
+{"pool":"hand-1","seq":12,"ev":"drop","ep":0,"kid":1,"ix":7,"fl":0,"eid":7,"leases":1,"closed":false}
+{"pool":"hand-1","seq":13,"ev":"drop","ep":0,"kid":1,"ix":0,"fl":0,"eid":7,"leases":0,"closed":false}
