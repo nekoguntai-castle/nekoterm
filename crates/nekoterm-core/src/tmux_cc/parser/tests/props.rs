@@ -524,8 +524,8 @@ fn octal_decoder_never_grows_and_inverts_tmux_escaping() {
     );
 }
 
-/// A full table: 64 windows of 128 panes each (a flat split), then pane 1000 paused.
-fn full_table() -> Vec<u8> {
+/// A full table: 64 windows of 128 panes each (a flat split), then (when `paused`) pane 1000 paused.
+fn full_table(paused: bool) -> Vec<u8> {
     let mut data = DCS_START.to_vec();
     for w in 0..MAX_TMUX_WINDOWS {
         let mut body = String::from("500x500,0,0{");
@@ -538,52 +538,84 @@ fn full_table() -> Vec<u8> {
         body.push('}');
         data.extend_from_slice(format!("%layout-change @{w} {body}\n").as_bytes());
     }
-    data.extend_from_slice(b"%pause %1000\n");
+    if paused {
+        data.extend_from_slice(b"%pause %1000\n");
+    }
     data
 }
 
-fn flood_rate(name: &str, setup: Vec<u8>, line: impl Fn(u64) -> String, lines: u64) -> f64 {
-    let mut data = setup;
-    let setup_len = data.len();
+/// Seconds per flood byte: the setup is fed first and left out of the time; the flood goes in
+/// 64 KiB chunks. The best of three runs, so a busy machine does not decide the result.
+fn flood_cost(name: &str, setup: &[u8], line: impl Fn(u64) -> String, lines: u64) -> f64 {
+    let mut flood = Vec::new();
     for i in 0..lines {
-        data.extend_from_slice(line(i).as_bytes());
+        flood.extend_from_slice(line(i).as_bytes());
     }
-    let started = Instant::now();
-    let out = run_client(&data, &mut |rest| rest);
-    let elapsed = started.elapsed();
-    let flood = data.len() - setup_len;
-    let rate = flood as f64 / elapsed.as_secs_f64();
+    let mut best = f64::MAX;
+    for _ in 0..3 {
+        let mut client = TmuxClient::new();
+        let _ = client.feed(setup);
+        let started = Instant::now();
+        let mut events = 0;
+        for chunk in flood.chunks(64 * 1024) {
+            events += client.feed(chunk).events.len();
+        }
+        let secs = started.elapsed().as_secs_f64();
+        assert!(events > 0, "{name}: the flood produced nothing");
+        best = best.min(secs);
+    }
+    let per_byte = best / flood.len() as f64;
     eprintln!(
-        "{name}: {flood} bytes of flood, {} events, {elapsed:?} in all ({:.1} MB/s)",
-        out.events.len(),
-        rate / 1e6
+        "{name}: {} bytes of flood in {best:.4}s ({:.1} MB/s)",
+        flood.len(),
+        1e-6 / per_byte
     );
-    rate
+    per_byte
 }
 
 /// A hostile server cannot make the client spend time out of proportion to the bytes it sends:
 /// tiny `%layout-change` lines against a full window table and a paused pane. Before the fix every
-/// one of them walked all 8192 panes (0.5 MB/s); now only a layout that drops a paused pane does.
+/// one of them walked all 8192 panes (about 100 times slower than with no paused pane); now only a
+/// layout that drops a paused pane does. The comparison is against the same flood without a paused
+/// pane, measured in the same process, so the machine's speed cancels out.
 #[test]
 fn small_layout_changes_against_a_full_window_table_cost_time_in_proportion_to_their_size() {
-    // Window 0 gets a new one-pane layout again and again; no paused pane is in it.
-    let rate = flood_rate(
-        "small layout changes",
-        full_table(),
-        |i| format!("%layout-change @0 80x24,0,0,{}\n", 7000 + i % 3),
-        20_000,
+    let small = |i: u64| format!("%layout-change @0 80x24,0,0,{}\n", 7000 + i % 3);
+    let base = flood_cost(
+        "small layout changes, nothing paused",
+        &full_table(false),
+        small,
+        100_000,
     );
-    assert!(rate > 10_000_000.0, "{:.2} MB/s", rate / 1e6);
+    let paused = flood_cost(
+        "small layout changes, one pane paused",
+        &full_table(true),
+        small,
+        100_000,
+    );
+    let ratio = paused / base;
+    eprintln!("paused / baseline = {ratio:.1}");
+    assert!(
+        ratio < 20.0,
+        "a paused pane makes layout changes {ratio:.1} times slower"
+    );
+
     // The pane that leaves is the paused one each time (it is paused again by the next line): the
-    // walk over the other windows is needed, once per two lines.
-    let rate = flood_rate(
+    // walk over the other windows is needed, once per two lines. It is allowed to cost more than
+    // the baseline, but not without bound.
+    let drop = flood_cost(
         "pause and drop",
-        full_table(),
+        &full_table(true),
         |i| {
             let (old, new) = (7000 + i % 2, 7000 + (i + 1) % 2);
             format!("%pause %{old}\n%layout-change @0 80x24,0,0,{new}\n")
         },
         10_000,
     );
-    assert!(rate > 1_000_000.0, "{:.2} MB/s", rate / 1e6);
+    let ratio = drop / base;
+    eprintln!("pause and drop / baseline = {ratio:.1}");
+    assert!(
+        ratio < 60.0,
+        "pause and drop is {ratio:.1} times the baseline"
+    );
 }

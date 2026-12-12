@@ -378,7 +378,7 @@ Must always hold (checked on every case):
 | Name | In plain words |
 | --- | --- |
 | Events | The events are exactly the expected ones, in order, however the stream is cut. |
-| Matching | A reply is matched to the command it answers: the id's command text is the first line of the reply; a command is answered once. |
+| Matching | A reply is matched to the command it answers: the first line of the reply is the command text; the model writes the expected text of every command itself (including quoted names) and checks the bytes on the wire against it, in order; a command is answered once. |
 | Output | The `%output` bytes of a pane arrive in order, never past what was sent, and all of it at the end. |
 | State | The tracked state equals the model's after every line; the phase equals the model's. |
 | Passthrough | Terminal text outside control mode comes out unchanged and in order (a partial `ESC P 1000 p` is held back, no more than 6 bytes). |
@@ -389,7 +389,7 @@ Must always hold (checked on every case):
 The last exception is by design: inside a block the client takes everything as content until a
 `%end`/`%error` with the same time, number and flags, so a damaged guard hides all that follows
 (also `%exit` and ST) until a cap is hit or the stream ends. The test models this exactly (the
-events stop), counts such a case as "excused" and caps them at 20% of a run (measured about 9%).
+events stop), counts such a case as "excused" and caps them at 15% of a run (measured about 9%).
 
 `tmux_cc/parser/tests/props.rs` and `tmux_cc/layout/tests/props.rs` feed random bytes, token-biased
 bytes, valid streams and mutations of them (and every prefix of a layout, deep nesting, thousands of
@@ -398,7 +398,7 @@ does not depend on how the stream is cut (whole, byte by byte, random, every two
 session); events and the bytes they carry are bounded by the input; the parser never holds more than
 it was given; input without ESC is passthrough unchanged; the line cap is exact at the byte, also
 with a CR; time is bounded (a flood of small `%layout-change` lines against a full window table
-runs at 10 MB/s or more); the octal decoder never grows its input and inverts tmux's escaping; an
+costs under 20 times the same flood with no paused pane, measured in the same process; it was about 400 times before the fix); the octal decoder never grows its input and inverts tmux's escaping; an
 accepted layout respects the limits, has the right checksum, finite ratios that sum to one, and
 parses to the same tree after printing; a layout the test builds comes back exactly with
 consistent geometry. `fuzz/` (outside the workspace) has cargo-fuzz targets `tmux_parser` and
