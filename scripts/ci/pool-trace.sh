@@ -50,9 +50,14 @@ run_tlc() {
   else
     cp "$dir/PoolTraceData.tla" "$r/"
   fi
-  local code=0
-  (cd "$r" && timeout "${POOL_TRACE_TIMEOUT:-90}" "$TLC_JAVA" -XX:+UseSerialGC -Xmx1g -cp "$TLC_JAR" tlc2.TLC -workers 1 -deadlock \
+  local code=0 try
+  # Exit 150 once came from a parse of the standard modules failing for no reason (a CI flake): try again.
+  for try in 1 2 3; do
+    code=0
+    (cd "$r" && timeout "${POOL_TRACE_TIMEOUT:-90}" "$TLC_JAVA" -XX:+UseSerialGC -Xmx1g -cp "$TLC_JAR" tlc2.TLC -workers 1 -deadlock \
       -metadir "$r/meta" -config SshPoolTrace.cfg SshPoolTrace </dev/null) > "$r/tlc.log" 2>&1 || code=$?
+    [ "$code" -eq 150 ] || break
+  done
   if [ "$code" -eq 0 ]; then
     echo reject
   elif [ "$code" -eq 12 ]; then
