@@ -51,12 +51,14 @@ run_tlc() {
     cp "$dir/PoolTraceData.tla" "$r/"
   fi
   local code=0 try
-  # Exit 150 once came from a parse of the standard modules failing for no reason (a CI flake): try again.
+  # Exit 150 (the standard modules failed to parse) and exit 1 (TLC found its time-named state directory taken) each
+  # happened once for no reason, with 4 TLCs at once: try again.
   for try in 1 2 3; do
     code=0
     (cd "$r" && timeout "${POOL_TRACE_TIMEOUT:-90}" "$TLC_JAVA" -XX:+UseSerialGC -Xmx1g -cp "$TLC_JAR" tlc2.TLC -workers 1 -deadlock \
-      -metadir "$r/meta" -config SshPoolTrace.cfg SshPoolTrace </dev/null) > "$r/tlc.log" 2>&1 || code=$?
-    [ "$code" -eq 150 ] || break
+      -metadir "$r/meta$try" -config SshPoolTrace.cfg SshPoolTrace </dev/null) > "$r/tlc.log" 2>&1 || code=$?
+    { [ "$code" -eq 150 ] || [ "$code" -eq 1 ]; } || break
+    sleep 2
   done
   if [ "$code" -eq 0 ]; then
     echo reject
@@ -69,7 +71,7 @@ run_tlc() {
   else
     echo "error:exit $code$([ "$code" -eq 124 ] && echo " (timeout)")"
   fi
-  [ -n "${POOL_TRACE_KEEP:-}" ] || rm -rf "$r/meta"
+  [ -n "${POOL_TRACE_KEEP:-}" ] || rm -rf "$r"/meta*
 }
 export -f run_tlc
 
