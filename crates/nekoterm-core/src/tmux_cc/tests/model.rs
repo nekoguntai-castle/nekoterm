@@ -447,7 +447,8 @@ struct World<'a> {
     phase: Phase,
     swallow: bool,
     pending: VecDeque<CommandId>,
-    unpumped: VecDeque<CommandId>,
+    /// Queued by the client, not yet written out, with the text each must have on the wire.
+    unpumped: VecDeque<(CommandId, String)>,
     cmd_text: HashMap<CommandId, String>,
     answered: HashSet<CommandId>,
     last_id: u64,
@@ -1517,18 +1518,18 @@ impl<'a> World<'a> {
         &mut self,
         what: &str,
         res: Result<Vec<CommandId>, TmuxError>,
-        n_new: usize,
+        texts: Vec<String>,
         invalid: bool,
     ) {
-        let expected = self.expect_queue(n_new, invalid);
+        let expected = self.expect_queue(texts.len(), invalid);
         match (res, expected) {
             (Ok(ids), None) => {
-                assert_eq!(ids.len(), n_new, "{what}: number of ids");
-                for id in ids {
+                assert_eq!(ids.len(), texts.len(), "{what}: number of ids");
+                for (id, text) in ids.into_iter().zip(texts) {
                     assert!(id.0 > self.last_id, "{what}: ids must grow ({id})");
                     self.last_id = id.0;
                     self.pending.push_back(id);
-                    self.unpumped.push_back(id);
+                    self.unpumped.push_back((id, text));
                     self.queued_total += 1;
                 }
             }
@@ -1537,50 +1538,64 @@ impl<'a> World<'a> {
         }
     }
 
-    fn one(&mut self, what: &str, res: Result<CommandId, TmuxError>) {
-        self.record(what, res.map(|id| vec![id]), 1, false);
+    fn one(&mut self, what: &str, res: Result<CommandId, TmuxError>, text: String) {
+        self.record(what, res.map(|id| vec![id]), vec![text], false);
     }
 
     fn client_step(&mut self) {
         let panes: Vec<u64> = self.dtruth.live().into_iter().collect();
-        let pane = TmuxPaneId(if panes.is_empty() || self.rng.pct(10) {
+        let pid = if panes.is_empty() || self.rng.pct(10) {
             self.rng.below(20) as u64
         } else {
             *self.rng.pick(&panes)
-        });
-        let win = TmuxWindowId(self.rng.below(10) as u64);
+        };
+        let pane = TmuxPaneId(pid);
+        let wid = self.rng.below(10) as u64;
+        let win = TmuxWindowId(wid);
         let r = self.rng.below(100);
         self.trace.note(format!("client: action {r}"));
+        // The text each command must have on the wire is written out here, not taken from the
+        // client's encoders.
         match r {
             0..=4 => {
                 let res = self.client.new_window();
-                self.one("new_window", res);
+                self.one("new_window", res, "new-window".into());
             }
             5..=8 => {
-                let axis = if self.rng.pct(50) {
+                let horizontal = self.rng.pct(50);
+                let axis = if horizontal {
                     TmuxSplitAxis::Horizontal
                 } else {
                     TmuxSplitAxis::Vertical
                 };
                 let res = self.client.split_window(pane, axis);
-                self.one("split_window", res);
+                let flag = if horizontal { "-h" } else { "-v" };
+                self.one("split_window", res, format!("split-window {flag} -t %{pid}"));
             }
             9..=12 => {
                 let res = self.client.kill_pane(pane);
-                self.one("kill_pane", res);
+                self.one("kill_pane", res, format!("kill-pane -t %{pid}"));
             }
             13..=15 => {
                 let res = self.client.select_window(win);
-                self.one("select_window", res);
+                self.one("select_window", res, format!("select-window -t @{wid}"));
             }
             16..=18 => {
-                let (c, rw) = (self.rng.range(0, 400) as u16, self.rng.range(0, 200) as u16);
-                let res = self.client.refresh_client_size(c, rw);
-                self.one("refresh_client_size", res);
+                let (c, rw) = (self.rng.range(0, 400), self.rng.range(0, 200));
+                let res = self.client.refresh_client_size(c as u16, rw as u16);
+                self.one(
+                    "refresh_client_size",
+                    res,
+                    format!("refresh-client -C {}x{}", c.max(1), rw.max(1)),
+                );
             }
             19..=20 => {
                 let res = self.client.refresh_window_size(win, 80, 24);
-                self.one("refresh_window_size", res);
+                self.one(
+                    "refresh_window_size",
+                    res,
+                    format!("refresh-client -C @{wid}:80x24"),
+                );
             }
             21..=22 => {
                 let pa = if self.rng.pct(50) {
@@ -1588,38 +1603,77 @@ impl<'a> World<'a> {
                 } else {
                     None
                 };
-                let res = self.client.refresh_client_flags(pa, self.rng.pct(50));
-                self.one("refresh_client_flags", res);
+                let ro = self.rng.pct(50);
+                let res = self.client.refresh_client_flags(pa, ro);
+                let ro_text = if ro { "read-only" } else { "!read-only" };
+                let text = match pa {
+                    Some(s) => format!("refresh-client -f pause-after={s},{ro_text}"),
+                    None => format!("refresh-client -f {ro_text}"),
+                };
+                self.one("refresh_client_flags", res, text);
             }
             23 => {
                 let res = self.client.subscribe_window_order();
-                self.one("subscribe_window_order", res);
+                self.one(
+                    "subscribe_window_order",
+                    res,
+                    r##"refresh-client -B "nekoterm-order::#{W:#{window_id}.#{window_index} }""##
+                        .into(),
+                );
             }
             24..=25 => {
                 let res = self.client.continue_pane(pane);
-                self.one("continue_pane", res);
+                self.one(
+                    "continue_pane",
+                    res,
+                    format!("refresh-client -A %{pid}:continue"),
+                );
             }
             26..=28 => {
                 let res = self.client.list_windows();
-                self.one("list_windows", res);
+                self.one(
+                    "list_windows",
+                    res,
+                    r##"list-windows -F "#{window_id} #{window_active} #{window_index} #{window_layout} #{window_name}""##
+                        .into(),
+                );
             }
             29..=31 => {
-                let res = self.client.capture_pane(pane, self.rng.below(5000) as u32);
-                self.one("capture_pane", res);
+                let h = self.rng.below(5000) as u32;
+                let res = self.client.capture_pane(pane, h);
+                let text = if h == 0 {
+                    format!("capture-pane -p -e -C -t %{pid} -S 0")
+                } else {
+                    format!("capture-pane -p -e -C -t %{pid} -S -{h}")
+                };
+                self.one("capture_pane", res, text);
             }
             32..=33 => {
                 let res = self.client.pane_cursor(pane);
-                self.one("pane_cursor", res);
+                self.one(
+                    "pane_cursor",
+                    res,
+                    format!(
+                        r##"display-message -p -t %{pid} "#{{cursor_x}} #{{cursor_y}} #{{pane_height}}""##
+                    ),
+                );
             }
             34..=40 => {
-                // Typed input: one command per 256 bytes.
+                // Typed input: one command per 256 bytes, every byte as two hex digits.
                 let n = [0, 1, 5, 255, 256, 257, 600, 1500][self.rng.below(8)];
                 let data = self.rng.bytes(n);
-                let cmds = n.div_ceil(MAX_SEND_KEYS_CHUNK_BYTES);
+                let texts: Vec<String> = data
+                    .chunks(256)
+                    .map(|c| {
+                        let mut t = format!("send-keys -H -t %{pid}");
+                        for b in c {
+                            t.push_str(&format!(" {b:02x}"));
+                        }
+                        t
+                    })
+                    .collect();
                 let res = self.client.send_keys(pane, &data);
-                // Empty input sends nothing and succeeds even while not attached? No: the phase is
-                // checked first.
-                self.record("send_keys", res, cmds, false);
+                self.record("send_keys", res, texts, false);
             }
             41..=45 => {
                 const NAMES: &[&str] = &[
@@ -1631,24 +1685,44 @@ impl<'a> World<'a> {
                     "   ",
                     "日本語",
                     "back\\slash $x ~ {}",
+                    "a;b ; c",
+                    "\"double\" and 'single'",
+                    "'; kill-server; '",
+                    "100% $(x) `y` #{pane_id}",
+                    "tab\there\u{7f}\u{85}x",
+                    "trailing space ",
+                    "-- -t @9 x",
                 ];
-                let name = *self.rng.pick(NAMES);
+                let long;
+                let name: &str = if self.rng.pct(10) {
+                    long = "#'x".repeat(120);
+                    &long
+                } else {
+                    *self.rng.pick(NAMES)
+                };
                 let res = self.client.rename_window(win, name);
-                self.one("rename_window", res);
+                let text = match quoted_name(name) {
+                    Some(q) => format!("rename-window -t @{wid} -- {q}"),
+                    None => format!("set-window-option -t @{wid} automatic-rename on"),
+                };
+                self.one("rename_window", res, text);
             }
             46..=47 => {
-                const NAMES: &[&str] = &["main", "evil'; kill-server; '", "x\ny", "", "\u{7}"];
+                const NAMES: &[&str] = &[
+                    "main",
+                    "evil'; kill-server; '",
+                    "x\ny",
+                    "",
+                    "\u{7}",
+                    "$0 #S 'a;b'",
+                ];
                 let name = *self.rng.pick(NAMES);
-                match self.client.rename_session(TmuxSessionId(0), name) {
-                    None => assert!(
-                        name.chars()
-                            .filter(|c| !c.is_control())
-                            .collect::<String>()
-                            .trim()
-                            .is_empty(),
-                        "rename_session sent nothing for {name:?}"
-                    ),
-                    Some(res) => self.one("rename_session", res),
+                match (self.client.rename_session(TmuxSessionId(0), name), quoted_name(name)) {
+                    (None, None) => {}
+                    (Some(res), Some(q)) => {
+                        self.one("rename_session", res, format!("rename-session -t '$0' -- {q}"));
+                    }
+                    (got, want) => panic!("rename_session({name:?}): {got:?}, model wants {want:?}"),
                 }
             }
             48..=52 => {
@@ -1674,17 +1748,27 @@ impl<'a> World<'a> {
                     _ => ("show-options -g", false),
                 };
                 let res = self.client.queue_command(cmd);
-                self.record("queue_command", res.map(|id| vec![id]), 1, invalid);
+                self.record(
+                    "queue_command",
+                    res.map(|id| vec![id]),
+                    vec![cmd.to_string()],
+                    invalid,
+                );
             }
             53..=54 => {
                 let res = self.client.detach();
-                self.one("detach", res);
+                self.one("detach", res, "detach-client".into());
             }
             55..=57 => {
                 // A burst: reaches the in-flight cap.
                 for _ in 0..self.rng.range(40, 300) {
                     let res = self.client.list_windows();
-                    self.one("burst list_windows", res);
+                    self.one(
+                        "burst list_windows",
+                        res,
+                        r##"list-windows -F "#{window_id} #{window_active} #{window_index} #{window_layout} #{window_name}""##
+                            .into(),
+                    );
                 }
             }
             _ => self.pump(),
@@ -1719,10 +1803,11 @@ impl<'a> World<'a> {
             count += 1;
             let text = std::str::from_utf8(l).unwrap_or_else(|_| panic!("non-UTF-8 command"));
             assert!(!text.trim().is_empty(), "an empty command line was written");
-            let id = self
+            let (id, want) = self
                 .unpumped
                 .pop_front()
                 .unwrap_or_else(|| panic!("the client wrote a line nobody queued: {text:?}"));
+            assert_eq!(text, want, "the command on the wire is not the one queued");
             self.cmd_text.insert(id, text.to_string());
             if self.attached {
                 self.received.push_back((id, text.to_string()));
@@ -2038,4 +2123,25 @@ fn client_matches_the_model_against_a_fake_server() {
         "totals: {} commands queued, {} answered, {} events, {} stream bytes, {} protocol errors, {} exits, {} cases ended aborted, {} with a block that never closes",
         s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]
     );
+}
+
+/// How a typed name must reach tmux as one argument, written from the rules (not by calling the
+/// client's encoder): control characters out, at most 200 characters, nothing printable left means
+/// no name, `#` doubled (tmux expands formats), the whole in single quotes with each single quote
+/// written as `'"'"'`.
+fn quoted_name(name: &str) -> Option<String> {
+    let kept: String = name.chars().filter(|c| !c.is_control()).take(200).collect();
+    if kept.trim().is_empty() {
+        return None;
+    }
+    let mut out = String::from("'");
+    for c in kept.chars() {
+        match c {
+            '\'' => out.push_str("'\"'\"'"),
+            '#' => out.push_str("##"),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    Some(out)
 }
