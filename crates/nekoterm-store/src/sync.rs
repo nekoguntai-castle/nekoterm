@@ -381,16 +381,14 @@ pub struct SyncBaseline {
 }
 
 /// What each password was at the last sync that included passwords: a keyed hash per slot, never
-/// the password. The key is random and per computer. It stops the state file from being a
-/// ready-made guess list across computers; it does not hide a short password from someone who
-/// can read this file and has time, so the file stays private to the user like the rest of the
-/// state. Without an entry for a slot, a password that differs from the shared file's is asked
-/// about, never overwritten.
+/// the password. The key is not in the state file: it is derived from the binding key that lives
+/// in the secret store (vault or keychain), so this file alone is no guessing oracle for short
+/// passwords. If that key is lost or replaced, every recorded hash stops matching and a password
+/// that differs from the shared file's is asked about, never overwritten. Without an entry for a
+/// slot the same holds. A state file from before this change may carry a `key` field; it is
+/// ignored at load and gone at the next save.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PasswordBaseline {
-    /// 32 random bytes, hex. Empty until the first sync that includes passwords.
-    #[serde(default)]
-    key: String,
     /// `owner NUL slot` to the hex keyed hash of the password both sides held.
     #[serde(default)]
     hashes: BTreeMap<String, String>,
@@ -408,7 +406,7 @@ fn pw_slot_id(k: &SecretKey) -> String {
     format!("{}\0{}", k.owner, k.slot)
 }
 
-fn hex_of(bytes: &[u8]) -> String {
+fn mac_hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -417,39 +415,40 @@ fn hex_of(bytes: &[u8]) -> String {
     s
 }
 
+/// The key the password hashes are made with, held in memory only.
+#[derive(Clone)]
+struct PwKey(zeroize::Zeroizing<[u8; crypto::KEY_LEN]>);
+
+impl std::fmt::Debug for PwKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PwKey(..)")
+    }
+}
+
+impl PwKey {
+    /// A domain-separated subkey of the store's binding key (made if there is none yet).
+    fn derive(store: &Store, secrets: &dyn SecretStore) -> Result<Self> {
+        let bk = crate::binding::binding_key(store, secrets, true)?
+            .ok_or_else(|| Error::Crypto("no binding key".into()))?;
+        let sub = crypto::binding_mac(&bk, "sync", "password-baseline", "subkey-v1", "")?;
+        let mut out = zeroize::Zeroizing::new([0u8; crypto::KEY_LEN]);
+        if sub.len() != crypto::KEY_LEN {
+            return Err(Error::Crypto("bad subkey".into()));
+        }
+        out.copy_from_slice(&sub);
+        Ok(Self(out))
+    }
+}
+
 impl PasswordBaseline {
-    fn key_bytes(&self) -> Option<[u8; crypto::KEY_LEN]> {
-        let raw = self.key.as_bytes();
-        if raw.len() != crypto::KEY_LEN * 2 {
-            return None;
-        }
-        let mut out = [0u8; crypto::KEY_LEN];
-        for (i, pair) in raw.chunks(2).enumerate() {
-            let s = std::str::from_utf8(pair).ok()?;
-            out[i] = u8::from_str_radix(s, 16).ok()?;
-        }
-        Some(out)
-    }
-
-    /// The key, made if there is none (or it is unreadable; the hashes made with it are dropped).
-    fn ensure_key(&mut self) -> Result<[u8; crypto::KEY_LEN]> {
-        if let Some(k) = self.key_bytes() {
-            return Ok(k);
-        }
-        let k: [u8; crypto::KEY_LEN] = crate::util::random_bytes()?;
-        self.key = hex_of(&k);
-        self.hashes.clear();
-        Ok(k)
-    }
-
     fn get(&self, k: &SecretKey) -> Option<&str> {
         self.hashes.get(&pw_slot_id(k)).map(String::as_str)
     }
 }
 
-fn password_mac(key: &[u8; crypto::KEY_LEN], k: &SecretKey, v: &SecretString) -> Result<String> {
-    Ok(hex_of(&crypto::binding_mac(
-        key,
+fn password_mac(key: &PwKey, k: &SecretKey, v: &SecretString) -> Result<String> {
+    Ok(mac_hex(&crypto::binding_mac(
+        &key.0,
         &k.owner,
         &k.slot,
         "sync-password-baseline-v1",
@@ -1133,8 +1132,10 @@ pub struct SyncPlan {
     secret_conflict_keys: BTreeMap<String, Vec<SecretKey>>,
     local_secret_digest: Option<[u8; 32]>,
     secret_cmp_nonce: [u8; 32],
-    /// The password baseline this plan was made against (empty for another file), with its key.
+    /// The password baseline this plan was made against (empty for another file).
     pw_baseline: PasswordBaseline,
+    /// The key for the hashes of a plan that includes passwords (never saved).
+    pw_key: Option<PwKey>,
     kdf: KdfParams,
 }
 
@@ -1557,6 +1558,31 @@ fn compute_local_secret_digest(
     Ok(h.finalize().into())
 }
 
+fn has_bookmark_conflict(diff: &DiffOut, id: &str) -> bool {
+    diff.conflicts
+        .iter()
+        .any(|c| c.kind == SyncEntityKind::Bookmark && c.id == id)
+}
+
+/// The question for a bookmark whose saved password differs; `secret_only` when the bookmark's
+/// other changes merge by their own actions.
+fn password_conflict(b: &Bookmark, remote: Option<&Bookmark>, secret_only: bool) -> SyncConflict {
+    SyncConflict {
+        kind: SyncEntityKind::Bookmark,
+        id: b.id.clone(),
+        label: b.title.clone(),
+        local_summary: format!("{} (saved password differs)", summarize_bookmark(b)),
+        remote_summary: format!(
+            "{} (saved password differs)",
+            summarize_bookmark(remote.unwrap_or(b))
+        ),
+        local_exists: true,
+        remote_exists: true,
+        resolution: ConflictChoice::KeepLocal,
+        secret_only,
+    }
+}
+
 fn compute_risk_warnings(
     local_doc: &ExportDoc,
     remote_doc: Option<&ExportDoc>,
@@ -1747,15 +1773,14 @@ pub fn prepare_sync(
         0
     };
 
-    let mut pw_baseline = if same_path {
+    let pw_baseline = if same_path {
         state.password_baseline.clone()
     } else {
         PasswordBaseline::default()
     };
-    let pw_key = if opts.include_secrets {
-        Some(pw_baseline.ensure_key()?)
-    } else {
-        None
+    let pw_key = match (opts.include_secrets, opts.secret_store) {
+        (true, Some(sec)) => Some(PwKey::derive(store, sec)?),
+        _ => None,
     };
 
     let cmp_nonce: [u8; 32] = crate::util::random_bytes::<32>()?;
@@ -2091,7 +2116,9 @@ pub fn prepare_sync(
         // not its bookmark is in the diff (a bookmark in the diff has no say over the password).
         // The one exception is a bookmark whose destination differs: a password is bound to its
         // destination, so the winning side's bookmark carries its own password.
-        let pw_key = pw_key.ok_or(SyncError::Store(Error::VaultLocked))?;
+        let pw_key = pw_key
+            .as_ref()
+            .ok_or(SyncError::Store(Error::VaultLocked))?;
         for b in &local_doc.bookmarks {
             let in_diff = bm_diff_ids.contains(b.id.as_str());
             let remote_bm = rb.get(b.id.as_str()).copied();
@@ -2100,7 +2127,31 @@ pub fn prepare_sync(
                     .iter()
                     .any(|k| crate::binding::binding_for(b, k) != crate::binding::binding_for(r, k))
             });
-            if in_diff && (remote_bm.is_none() || dest_differs) {
+            if in_diff && remote_bm.is_none() {
+                continue;
+            }
+            if in_diff && dest_differs {
+                // A pulled bookmark with another destination brings its own password (a saved
+                // password belongs to its destination), which would drop one changed or never
+                // recorded here: ask about the whole bookmark then.
+                let pulled = diff.actions.iter().any(|a| {
+                    matches!(a, SyncAction::PullToLocal { kind: SyncEntityKind::Bookmark, id, .. } if id == &b.id)
+                });
+                let mut local_changed = false;
+                if pulled {
+                    for key in secret_keys_for_bookmark(b) {
+                        if let SecretRead::Value(lv) = store.read_secret(sec, &key, Some(b))? {
+                            let lm = password_mac(pw_key, &key, &lv)?;
+                            local_changed |= pw_baseline.get(&key) != Some(lm.as_str());
+                        }
+                    }
+                }
+                if local_changed && !has_bookmark_conflict(&diff, &b.id) {
+                    diff.actions.retain(|a| {
+                        !matches!(a, SyncAction::PullToLocal { kind: SyncEntityKind::Bookmark, id, .. } if id == &b.id)
+                    });
+                    diff.conflicts.push(password_conflict(b, remote_bm, false));
+                }
                 continue;
             }
             let mut conflict_keys: Vec<SecretKey> = Vec::new();
@@ -2116,13 +2167,20 @@ pub fn prepare_sync(
                     );
                 match (local_read, valid_remote) {
                     (SecretRead::Value(_), None) => {
-                        secrets_to_push.insert(key);
+                        // The file holds this slot but for another destination: ask, never
+                        // overwrite it.
+                        if remote_secret_hashes.contains_key(&(key.owner.clone(), key.slot.clone()))
+                        {
+                            conflict_keys.push(key);
+                        } else {
+                            secrets_to_push.insert(key);
+                        }
                     }
                     (SecretRead::Absent, Some(_)) => {
                         secrets_to_pull.insert(key);
                     }
                     (SecretRead::Value(lv), Some((rm, _))) => {
-                        let lm = password_mac(&pw_key, &key, &lv)?;
+                        let lm = password_mac(pw_key, &key, &lv)?;
                         match decide_slot(pw_baseline.get(&key), &lm, rm) {
                             SlotDecision::Same => {}
                             SlotDecision::Push => {
@@ -2138,10 +2196,7 @@ pub fn prepare_sync(
                 }
             }
             // A bookmark that is already a conflict is answered as a whole.
-            let already_asked = diff
-                .conflicts
-                .iter()
-                .any(|c| c.kind == SyncEntityKind::Bookmark && c.id == b.id);
+            let already_asked = has_bookmark_conflict(&diff, &b.id);
             if !conflict_keys.is_empty() && !already_asked {
                 // A bookmark that is also pushed or pulled keeps merging by that action: the
                 // question is only about the password(s).
@@ -2149,20 +2204,8 @@ pub fn prepare_sync(
                 if secret_only {
                     secret_conflict_keys.insert(b.id.clone(), conflict_keys);
                 }
-                diff.conflicts.push(SyncConflict {
-                    kind: SyncEntityKind::Bookmark,
-                    id: b.id.clone(),
-                    label: b.title.clone(),
-                    local_summary: format!("{} (saved password differs)", summarize_bookmark(b)),
-                    remote_summary: format!(
-                        "{} (saved password differs)",
-                        summarize_bookmark(remote_bm.unwrap_or(b))
-                    ),
-                    local_exists: true,
-                    remote_exists: true,
-                    resolution: ConflictChoice::KeepLocal,
-                    secret_only,
-                });
+                diff.conflicts
+                    .push(password_conflict(b, remote_bm, secret_only));
             }
         }
         if !lock_tok.as_ref().is_some_and(LockToken::is_current) {
@@ -2202,6 +2245,7 @@ pub fn prepare_sync(
         local_secret_digest,
         secret_cmp_nonce: cmp_nonce,
         pw_baseline,
+        pw_key,
         kdf: opts.kdf,
     })
 }
@@ -3981,10 +4025,7 @@ pub fn apply_sync(
     let mut secrets_exported = 0usize;
     // What the shared file holds for each password after this sync (keyed hashes), when the sync
     // includes passwords: the slots whose local value matches are the ones that were synced.
-    let pw_key = plan
-        .include_secrets
-        .then(|| plan.pw_baseline.key_bytes())
-        .flatten();
+    let pw_key = plan.pw_key.as_ref().filter(|_| plan.include_secrets);
     let mut synced_macs: HashMap<String, String> = HashMap::new();
     let envelope_bytes: Option<Vec<u8>> = if merged.remote_needs_write {
         let mut out_doc = ExportDoc::empty();
