@@ -18,6 +18,11 @@ on:
       - 'crates/nekoterm-store/Cargo.toml'
       - 'crates/nekoterm-store/src/store.rs'
       - 'crates/nekoterm-store/src/vault.rs'
+      - 'crates/nekoterm-store/src/sync.rs'
+      - 'crates/nekoterm-store/src/sync_fs.rs'
+      - 'crates/nekoterm-store/src/sync/tests/model.rs'
+      - 'crates/nekoterm/src/sync_auto.rs'
+      - 'crates/nekoterm/src/sync_ui.rs'
   schedule:
     # Next to ci.yml's nightly run (10:00 UTC).
     - cron: '30 10 * * *'
