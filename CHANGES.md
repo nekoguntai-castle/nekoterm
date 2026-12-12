@@ -5,6 +5,66 @@ section of its own version in a "What's new" tab, once, the first time it runs a
 and the notes of a release are taken from the same section. One heading per version, `## ` and
 the version exactly as `nekoterm --version` prints it; plain lines and `- ` bullets only.
 
+## 0.2.0-rc.6
+
+Security and reliability fixes from a bug scrub, fixes found by new formal models and model-based tests, and fixes for state that could go stale, on top of 0.2.0-rc.5.
+
+Security
+- RDP: with "accept self-signed" on, the server's certificate is pinned the first time you connect. A later connect with a different certificate is refused before any password is sent, and the message shows the old and new fingerprints.
+- Prod Shield sees destructive commands hidden behind shell syntax: after "&", inside "( )", "$( )" and backticks, behind keywords such as "if" or "time", behind redirections, and in more inline shells and wrappers ("bash -ec", "su -c", xargs, setsid, busybox and others). "rm -rf $HOME/" is treated like "rm -rf ~/". A command nested too deep to inspect is blocked when it names a guarded command.
+- An unfinished escape sequence (OSC) from the server can no longer grow without limit; it is dropped after 2 MiB.
+- Clipboard writes from the server (OSC 52) are applied only from the focused pane of the shown tab in the active window. When writes come too fast, the newest one is kept.
+- The MCP server no longer returns the text of quick commands, which can hold a secret.
+- Quick-connect history no longer keeps a password that contains "/".
+- The database and its side files, and session log files on Windows, are readable by you only.
+- Dependencies with security advisories were updated (p521, serde_json).
+
+Saved passwords and the vault
+- The Saved passwords window names where passwords are kept (Credential Manager on Windows, the keychain on macOS, the keyring on Linux), how portable they are, and offers "Use a master password instead..." to switch to the encrypted vault. Settings > Security describes the selected storage in one line.
+- After switching to the vault in Settings, the Saved passwords window and connections use the vault at once, without a restart.
+- Locking the vault while it is unlocking, being set up or changing its password now wins: the vault stays locked. A password change on a locked vault re-keys it and leaves it locked, and says so.
+- One unreadable vault entry no longer blocks a master password change; the damaged entries are named.
+- The weak password hint names 8 characters as the minimum and 12 as safer.
+- Typing "vault" in the command palette finds the saved passwords manager ("Saved passwords (vault)").
+- Sync: each saved password is compared with its value at the last sync that included passwords. When only one side changed it, that side wins; when both changed it, or there is no earlier record and the values differ, you are asked. A password is never overwritten silently.
+
+SSH
+- known_hosts: one line with bytes that are not UTF-8 no longer refuses every host, and lines that are not changed keep their bytes. A UTF-16 known_hosts file is refused with a message instead of being read as empty.
+- With "accept-new", a host that offers a new key type while another type is already recorded asks first.
+- A server that keeps answering "partial success" no longer prompts forever. Only a real wrong passphrase asks for the passphrase again; other key errors skip the key with the real reason.
+- When the 5-key limit stops key attempts, the login error says so.
+- The SSH flow queue is bounded and window credit is sent from its own task, so a misbehaving server cannot use unbounded memory or stall reading.
+
+Remote edit, file transfers and folder sync
+- Remote edit never throws away a save the server did not get. When the connection drops or the pane, window or target closes, unsent files are kept in an "edit-kept" folder and the message offers "Open folder". When the connection returns, they are uploaded again. "Stop editing" asks when something is unsent. Each file in the "Editing locally" bar shows whether it was uploaded.
+- Save-back always compares the content with the server, so a change on the server is never overwritten without a question. A file that changes on the server while it downloads is refused.
+- A "changed on the server" question closed by a reconnect is asked again. A file that cannot be read shows "could not read the file". An upload that failed after the file landed no longer causes a false "changed on the server". A double click on Overwrite answers once.
+- Folder sync re-checks each file right before deleting it, and leaves alone anything that changed since the scan.
+- Downloads into a Windows path longer than 260 characters finish. COM0 and LPT0 are treated as reserved names everywhere.
+- In-band transfers (ZMODEM, XMODEM, YMODEM) recover from lost replies and damaged frames on lossy links. A ZMODEM batch no longer waits 5 seconds before every file after the first. A ZMODEM file that ends before its announced size is reported as failed. After one unanswered name-collision question, the rest of the batch is skipped instead of each file waiting again.
+- Quit asks about unfinished in-band transfers, whatever "confirm on close" says.
+
+tmux sessions as tabs
+- A tmux window closed on the host (kill-window, or its shell exiting) loses its tab.
+- Restarting for an update keeps tmux sessions. The active tab is restored when a tmux window was shown.
+- Closing a background session entry keeps the tab you were on.
+- A tmux window tab cannot be duplicated or saved as a layout; the menu says why.
+- Tab numbers, the tab picker, the Widgets panel and window titles count a tmux session as one tab. The status bar and Fleet Diff say "tmux@host" for a tmux pane.
+- One name per tmux window and session: a rename on either side shows on the other, and a window that tmux no longer lists is closed locally (never killed on the server).
+
+Tabs, restore and lists
+- A split of a shell-list, container or discovered-host tab opens the same target, not the default shell. If the target is gone, nothing opens and a message says why.
+- Connect on a discovered host that is saved as a bookmark opens that bookmark with its settings. Reconnect keeps a discovered host's label.
+- Restores and update restarts say how many tabs were left out and why. Container and discovery lists cut at 512 say so, a failed provider is named, and lists show when they were listed.
+- A shell-list tab keeps its working folder when restored. A folder on a network path that does not answer no longer freezes the window.
+- Every settings check box flips the value as it is at the click.
+
+Other fixes
+- A command-line argument that is not valid Unicode no longer crashes the app; it is reported and ignored.
+- A session log that rotates while another session opens the same name no longer fails.
+- Native import skips items with unsafe ids, SSH-config import into a new group leaves nothing behind when it fails, and import files are capped at 64 MiB.
+- Linux and macOS: a failed update starts the old version again.
+
 ## 0.2.0-rc.5
 
 Fixes and additions for tmux sessions as tabs, on top of 0.2.0-rc.4.

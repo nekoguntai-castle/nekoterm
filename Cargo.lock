@@ -4102,7 +4102,7 @@ dependencies = [
 
 [[package]]
 name = "nekoterm"
-version = "0.2.0-rc.5"
+version = "0.2.0-rc.6"
 dependencies = [
  "alacritty_terminal",
  "bytes",
@@ -4133,7 +4133,7 @@ dependencies = [
 
 [[package]]
 name = "nekoterm-core"
-version = "0.2.0-rc.5"
+version = "0.2.0-rc.6"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -4169,7 +4169,7 @@ dependencies = [
 
 [[package]]
 name = "nekoterm-ipc"
-version = "0.2.0-rc.5"
+version = "0.2.0-rc.6"
 dependencies = [
  "futures",
  "getrandom 0.4.3",
@@ -4185,7 +4185,7 @@ dependencies = [
 
 [[package]]
 name = "nekoterm-report"
-version = "0.2.0-rc.5"
+version = "0.2.0-rc.6"
 dependencies = [
  "nekoterm-store",
  "serde_json",
@@ -4193,7 +4193,7 @@ dependencies = [
 
 [[package]]
 name = "nekoterm-seed"
-version = "0.2.0-rc.5"
+version = "0.2.0-rc.6"
 dependencies = [
  "nekoterm-core",
  "nekoterm-store",
@@ -4202,7 +4202,7 @@ dependencies = [
 
 [[package]]
 name = "nekoterm-setup"
-version = "0.2.0-rc.5"
+version = "0.2.0-rc.6"
 dependencies = [
  "dirs 7.0.0",
  "miniz_oxide 0.9.1",
@@ -4212,7 +4212,7 @@ dependencies = [
 
 [[package]]
 name = "nekoterm-store"
-version = "0.2.0-rc.5"
+version = "0.2.0-rc.6"
 dependencies = [
  "argon2",
  "base64 0.23.1",
@@ -4240,7 +4240,7 @@ dependencies = [
 
 [[package]]
 name = "nekoterm-term-core"
-version = "0.2.0-rc.5"
+version = "0.2.0-rc.6"
 dependencies = [
  "alacritty_terminal",
  "nekoterm-core",
@@ -4250,7 +4250,7 @@ dependencies = [
 
 [[package]]
 name = "nekoterm-ui"
-version = "0.2.0-rc.5"
+version = "0.2.0-rc.6"
 dependencies = [
  "gpui",
  "nekoterm-store",

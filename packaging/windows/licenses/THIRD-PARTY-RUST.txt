@@ -808,7 +808,7 @@ dyn-clone 1.0.20
   Repository:       https://github.com/dtolnay/dyn-clone
   Texts:            T015 (LICENSE-APACHE), T003 (LICENSE-MIT)
 
-ecdsa 0.17.0
+ecdsa 0.17.1
   Declared licence: Apache-2.0 OR MIT
   Used under:       MIT
   Source:           crates.io
@@ -1901,7 +1901,7 @@ p384 0.14.0
   Repository:       https://github.com/RustCrypto/elliptic-curves
   Texts:            T004 (LICENSE-APACHE), T187 (LICENSE-MIT)
 
-p521 0.14.0
+p521 0.14.1
   Declared licence: Apache-2.0 OR MIT
   Used under:       MIT
   Source:           crates.io
@@ -2488,14 +2488,14 @@ sec1 0.8.1
   Repository:       https://github.com/RustCrypto/formats
   Texts:            T004 (LICENSE-APACHE), T016 (LICENSE-MIT)
 
-serde 1.0.229
+serde 1.0.230
   Declared licence: MIT OR Apache-2.0
   Used under:       MIT
   Source:           crates.io
   Repository:       https://github.com/serde-rs/serde
   Texts:            T015 (LICENSE-APACHE), T003 (LICENSE-MIT)
 
-serde_core 1.0.229
+serde_core 1.0.230
   Declared licence: MIT OR Apache-2.0
   Used under:       MIT
   Source:           crates.io
@@ -2509,7 +2509,7 @@ serde_fmt 1.1.0
   Repository:       https://github.com/KodrAus/serde_fmt.git
   Texts:            T012 (LICENSE-APACHE), T242 (LICENSE-MIT)
 
-serde_json 1.0.154
+serde_json 1.0.157
   Declared licence: MIT OR Apache-2.0
   Used under:       MIT
   Source:           crates.io
@@ -3814,8 +3814,8 @@ Applies to 54 crates: adler2 2.0.1, anyhow 1.0.105, async-channel 1.9.0, async-c
                       futures-lite 2.7.0, group 0.14.0, home 0.5.12, inventory 0.3.25, itoa 1.0.19,
                       once_cell 1.21.4, parking 2.2.1, pin-project 1.2.0, pin-project-lite 0.2.19,
                       piper 0.2.5, polling 3.12.0, ref-cast 1.0.27, rsa 0.10.0, rustc-hash 1.1.0,
-                      rustc-hash 2.1.4, rustix 1.1.6, serde 1.0.229, serde_core 1.0.229,
-                      serde_json 1.0.154, serde_json_lenient 0.2.4, smol 2.0.2, thiserror 1.0.69,
+                      rustc-hash 2.1.4, rustix 1.1.6, serde 1.0.230, serde_core 1.0.230,
+                      serde_json 1.0.157, serde_json_lenient 0.2.4, smol 2.0.2, thiserror 1.0.69,
                       thiserror 2.0.21, typeid 1.0.3, unicode-ident 1.0.27, utf-8 0.7.6,
                       utf8-zero 0.8.1, waker-fn 1.2.0, zmij 1.0.23
 ------------------------------------------------------------------------------
@@ -3853,7 +3853,7 @@ Applies to 67 crates: aead 0.6.1, aes 0.9.4, aes-gcm 0.11.1, argon2 0.6.0, base1
                       digest 0.10.7, digest 0.11.3, elliptic-curve 0.14.3, ghash 0.6.0,
                       hex-literal 1.1.0, hkdf 0.13.0, hmac 0.13.0, hybrid-array 0.4.15, inout 0.2.6,
                       keccak 0.2.2, ml-kem 0.3.4, module-lattice 0.2.4, p256 0.14.0, p384 0.14.0,
-                      p521 0.14.0, password-hash 0.6.1, pbkdf2 0.13.0, pem-rfc7468 1.0.0, phc 0.6.1,
+                      p521 0.14.1, password-hash 0.6.1, pbkdf2 0.13.0, pem-rfc7468 1.0.0, phc 0.6.1,
                       pkcs1 0.8.0, pkcs5 0.8.1, pkcs8 0.11.0, poly1305 0.9.1, polyval 0.7.3,
                       primefield 0.14.0, primeorder 0.14.0, salsa20 0.11.0, scrypt 0.12.0,
                       sec1 0.8.1, sha1 0.11.0, sha2 0.10.9, sha2 0.11.3, sha3 0.12.0, shake 0.1.0,
@@ -4716,7 +4716,7 @@ SOFTWARE.
 [T015] LICENSE-APACHE
 Applies to 21 crates: anyhow 1.0.105, dyn-clone 1.0.20, erased-serde 0.4.11, inventory 0.3.25,
                       itoa 1.0.19, libc 0.2.191, ref-cast 1.0.27, rustc-hash 2.1.4, ryu 1.0.23,
-                      serde 1.0.229, serde_core 1.0.229, serde_json 1.0.154,
+                      serde 1.0.230, serde_core 1.0.230, serde_json 1.0.157,
                       serde_json_lenient 0.2.4, serde_urlencoded 0.7.1, thiserror 1.0.69,
                       thiserror 2.0.21, typeid 1.0.3, unicode-ident 1.0.27, utf-8 0.7.6,
                       utf8-zero 0.8.1, vte 0.15.0
@@ -8253,7 +8253,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 [T085] LICENSE-APACHE
-Applies to 4 crates: dsa 0.7.0, ecdsa 0.17.0, ed25519 3.0.0, rfc6979 0.6.0
+Applies to 4 crates: dsa 0.7.0, ecdsa 0.17.1, ed25519 3.0.0, rfc6979 0.6.0
 ------------------------------------------------------------------------------
                               Apache License
                         Version 2.0, January 2004
@@ -8458,7 +8458,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 [T086] LICENSE-MIT
-Applies to 5 crates: dsa 0.7.0, ecdsa 0.17.0, ed25519 3.0.0, rfc6979 0.6.0, signature 3.0.0
+Applies to 5 crates: dsa 0.7.0, ecdsa 0.17.1, ed25519 3.0.0, rfc6979 0.6.0, signature 3.0.0
 ------------------------------------------------------------------------------
 Copyright (c) 2018-2026 RustCrypto Developers
 
@@ -8673,7 +8673,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 [T090] LICENSE-MIT
-Applies to 4 crates: elliptic-curve 0.14.3, p256 0.14.0, p521 0.14.0, password-hash 0.6.1
+Applies to 4 crates: elliptic-curve 0.14.3, p256 0.14.0, p521 0.14.1, password-hash 0.6.1
 ------------------------------------------------------------------------------
 Copyright (c) 2020-2026 RustCrypto Developers
 
