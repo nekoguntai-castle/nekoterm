@@ -28,14 +28,14 @@ first cases.
   `%layout-change` once any pane was paused. 30-byte layout lines cost 65 microseconds each (0.5 MB/s,
   a 100-fold amplification; 660 KB took 1.3 s, 16 MB would take half a minute of UI thread). Test
   `small_layout_changes_against_a_full_window_table_cost_time_in_proportion_to_their_size` failed first
-  (0.5 MB/s), then 10 to 90 MB/s after the fix. Same results otherwise (model test, existing prune
+  (0.5 MB/s, 400 times the no-pause baseline), then about 1 times after the fix (the test compares with the same flood without a paused pane, in the same process, setup not timed). Same results otherwise (model test, existing prune
   tests). The worst case that is left (a paused pane leaves a layout on every other line, so the
-  other windows are searched) runs at 10 MB/s.
+  other windows are searched) costs about 19 times the baseline (limit 60).
 - Plausible, not changed (by design): a block whose `%end` has a different time, number or flags, or
   that never ends, is never closed; the client takes all that follows as its content (also `%exit`
   and ST) until 65,536 lines or 16 MiB, then aborts. Commands stay unanswered until then. A real
   tmux does not do this; it matters only for a damaged stream, where the app's end-of-stream handling
-  has to end the session. The model test covers it as an excused case (about 9%, cap 20%).
+  has to end the session. The model test covers it as an excused case (about 9%, cap 15%).
 - Plausible, not changed: the layout parser accepts a layout whose children do not fill the parent
   (`80x24,0,0{10x10,0,0,1,500x500,0,0,2}`). `convert_node` in `tmux_ui.rs` uses ratios of the child
   extents, so the result is a valid split; no wrong behaviour seen.

@@ -39,7 +39,7 @@ const DEFAULT_CASES: u64 = 1500;
 /// Most cases (percent) whose liveness check may be excused because the stream carried a block that
 /// never closes. By design, not a measured defect: the share follows from how often the case mix
 /// picks that fault (about 15% of cases pick it, about half of those fire it before the run ends).
-const EXCUSE_CAP_PERCENT: u64 = 20;
+const EXCUSE_CAP_PERCENT: u64 = 15;
 
 const FAULT_LONG: u8 = 1;
 const FAULT_FLOOD: u8 = 2;
@@ -112,7 +112,10 @@ enum Op {
         ok: bool,
         lines: Vec<String>,
     },
-    Malformed,
+    /// A line the client cannot use; `prefix`: it does not even start with `%`.
+    Malformed {
+        prefix: bool,
+    },
     UnexpectedEnd,
     /// A `%begin` whose block never closes: everything after it is its content.
     Desync,
@@ -123,19 +126,27 @@ enum Op {
 #[derive(Debug)]
 enum Want {
     Ev(TmuxEvent),
-    AnyMalformed,
-    AnyInvalidLayout,
+    Malformed { prefix: bool },
+    BadChecksum,
 }
 
 fn want_matches(w: &Want, g: &TmuxEvent) -> bool {
     match w {
         Want::Ev(e) => e == g,
-        Want::AnyMalformed => matches!(
-            g,
-            TmuxEvent::ProtocolError(TmuxError::MalformedNotification(_))
-        ),
-        Want::AnyInvalidLayout => {
-            matches!(g, TmuxEvent::ProtocolError(TmuxError::InvalidLayout(_)))
+        // Only a line without the leading `%` is reported as a missing prefix.
+        Want::Malformed { prefix } => match g {
+            TmuxEvent::ProtocolError(TmuxError::MalformedNotification(m)) => {
+                m.contains("prefix") == *prefix
+            }
+            _ => false,
+        },
+        Want::BadChecksum => {
+            matches!(
+                g,
+                TmuxEvent::ProtocolError(TmuxError::InvalidLayout(
+                    LayoutError::InvalidChecksum { .. }
+                ))
+            )
         }
     }
 }
@@ -304,7 +315,7 @@ impl Truth {
                 }
                 self.prune(&old);
                 if panes.is_none() {
-                    out.push(Want::AnyInvalidLayout);
+                    out.push(Want::BadChecksum);
                 }
             }
             Op::SessionChanged { id, name } => {
@@ -359,7 +370,7 @@ impl Truth {
                 out.push(Want::Ev(TmuxEvent::Continue(TmuxPaneId(*p))));
                 self.paused.remove(p);
             }
-            Op::Malformed => out.push(Want::AnyMalformed),
+            Op::Malformed { prefix } => out.push(Want::Malformed { prefix: *prefix }),
             Op::UnexpectedEnd => out.push(Want::Ev(TmuxEvent::ProtocolError(
                 TmuxError::UnexpectedBlockEnd,
             ))),
@@ -1185,12 +1196,18 @@ impl<'a> World<'a> {
             0..=3 => {
                 let t = *self.rng.pick(MALFORMED);
                 let bytes = self.line(t.as_bytes());
-                self.emit(Op::Malformed, &bytes);
+                self.emit(
+                    Op::Malformed {
+                        prefix: !t.starts_with('%'),
+                    },
+                    &bytes,
+                );
             }
             4 => {
                 // A line led by ESC that is not ST: garbage, not an exit.
                 let bytes = self.line(b"\x1b[0m stray");
-                self.emit(Op::Malformed, &bytes);
+                let prefix = true;
+                self.emit(Op::Malformed { prefix }, &bytes);
             }
             5..=6 => {
                 let t = *self.rng.pick(QUIET);
@@ -1570,7 +1587,11 @@ impl<'a> World<'a> {
                 };
                 let res = self.client.split_window(pane, axis);
                 let flag = if horizontal { "-h" } else { "-v" };
-                self.one("split_window", res, format!("split-window {flag} -t %{pid}"));
+                self.one(
+                    "split_window",
+                    res,
+                    format!("split-window {flag} -t %{pid}"),
+                );
             }
             9..=12 => {
                 let res = self.client.kill_pane(pane);
@@ -1698,7 +1719,7 @@ impl<'a> World<'a> {
                     long = "#'x".repeat(120);
                     &long
                 } else {
-                    *self.rng.pick(NAMES)
+                    self.rng.pick(NAMES)
                 };
                 let res = self.client.rename_window(win, name);
                 let text = match quoted_name(name) {
@@ -1717,12 +1738,21 @@ impl<'a> World<'a> {
                     "$0 #S 'a;b'",
                 ];
                 let name = *self.rng.pick(NAMES);
-                match (self.client.rename_session(TmuxSessionId(0), name), quoted_name(name)) {
+                match (
+                    self.client.rename_session(TmuxSessionId(0), name),
+                    quoted_name(name),
+                ) {
                     (None, None) => {}
                     (Some(res), Some(q)) => {
-                        self.one("rename_session", res, format!("rename-session -t '$0' -- {q}"));
+                        self.one(
+                            "rename_session",
+                            res,
+                            format!("rename-session -t '$0' -- {q}"),
+                        );
                     }
-                    (got, want) => panic!("rename_session({name:?}): {got:?}, model wants {want:?}"),
+                    (got, want) => {
+                        panic!("rename_session({name:?}): {got:?}, model wants {want:?}")
+                    }
                 }
             }
             48..=52 => {
