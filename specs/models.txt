@@ -21,3 +21,11 @@ SecretsLease.tla  SecretsLeaseSpurious.cfg       pass      pr
 SecretsLease.tla  SecretsLeaseSpuriousCell.cfg   pass      pr
 SecretsLease.tla  SecretsLeaseBig.cfg            pass      nightly
 SecretsLease.tla  SecretsLeaseBigWatches.cfg     pass      nightly
+Sync.tla          Sync.cfg                       pass      pr
+Sync.tla          SyncSecretsStrict.cfg          pass      pr
+Sync.tla          SyncLiveFixed.cfg              pass      pr
+# The code today: three known findings (specs/README.md, Sync.tla).
+Sync.tla          SyncStampOrder.cfg             fail:StampNeverBack  pr
+Sync.tla          SyncSecrets.cfg                fail:NoSilentSecretLoss  pr
+Sync.tla          SyncLive.cfg                   fail:Converges  pr
+Sync.tla          SyncBig.cfg                    pass      nightly
