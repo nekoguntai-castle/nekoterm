@@ -1534,3 +1534,22 @@ mod tests {
         assert!(!bas.contains("dXNlcjpwYXNz"), "{bas:?}");
     }
 }
+
+/// Kani proofs (`cargo kani -p nekoterm-report`, nightly CI job `kani`; see specs/README.md).
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// `is_port` is true exactly for 1 to 5 ASCII digits.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn is_port_means_one_to_five_digits() {
+        let raw: [u8; 7] = kani::any();
+        kani::assume(raw.iter().all(|b| b.is_ascii()));
+        let n: usize = kani::any();
+        kani::assume(n <= 7);
+        let s = std::str::from_utf8(&raw[..n]).unwrap_or_default();
+        let digits = (1..=5).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
+        assert_eq!(is_port(s), digits);
+    }
+}

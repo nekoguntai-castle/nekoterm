@@ -149,3 +149,7 @@ required-features = ["update-test-hooks"]
 [[test]]
 name = "update_fixture"
 required-features = ["update-test-hooks"]
+
+# Kani proofs (specs/README.md, "Kani"); the nightly CI job `kani` is the only build that sets this cfg.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
