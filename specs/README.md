@@ -50,6 +50,53 @@ Must eventually happen (liveness, smaller model in `SshPoolLive.cfg`):
 | `NoLeak` | A pooled connection nobody leases any more is closed (no transport left running). |
 | `FollowersFinish` | A task waiting behind another task's connect attempt stops waiting (it may then retry and wait again behind a new leader). |
 
+### SshPool.tla: trace validation against real runs
+
+The model-based test compares the real pool with the spec on invariants it can see through the
+public API. Trace validation compares the transitions themselves: a real run is accepted only if
+`SshPool.tla` has a behaviour that takes the same steps in the same order.
+
+- **Recording.** The cargo feature `pool-trace` of `nekoterm-core` (off by default, in no release
+  build; `scripts/ci/check-no-test-hooks.sh` fails if the workspace enables it or a normal binary
+  contains the variable name) writes one JSON line per transition to the file named by
+  `NEKOTERM_POOL_TRACE`. Code: `crates/nekoterm-core/src/ssh/pool/trace.rs` and the `ptrace!` calls
+  in `pool.rs` (zero-sized and empty with the feature off). Every line has the pool, a sequence
+  number taken under that pool's lock (state-changing events are written inside the critical
+  section that changes the state, so the order is the real order), the share key as an opaque
+  number, the epoch, the index entry, whether a flight is in progress, and the event's own fields
+  (acquire call, entry id, lease count). Only counters, booleans and fixed words: no host names, no
+  keys.
+- **Events.** `begin`, `unpooled`, `hit`, `retry`, `follower`, `leader`, `lead_ok`, `lead_err`,
+  `not_pooled`, `still_pooled`, `insert` (also refused), `follow_end`, `follow_retry`, `lease_ok`,
+  `lease_miss`, `finish`, `reg_begin` (`register_if_epoch`), `clone`, `drop`, `detach`, `evict`,
+  `detach_all`, `close_all`, `loss_watch`, `get_hit`, `get_stale`. A pool that calls plain
+  `register` (outside the spec) is skipped and listed.
+- **Checking.** `scripts/ci/pool-trace.js` splits a trace by pool and share key and writes the
+  module `PoolTraceData.tla` (the trace as a sequence of records, calls and connections renamed to
+  small numbers; TLC 1.7.4 has no `Json` module, so the data is generated instead of read).
+  `SshPoolTrace.tla` extends `SshPool` and takes one event per step: the event's action runs
+  with the spec's own definition (so SshPool's guards decide whether the step was allowed), and the
+  state the pool logged afterwards (epoch, index entry, flight, lease counts, record phase, a
+  flight's outcome) must equal the spec's. TLC chooses what the trace leaves open: which spec
+  client makes a call or holds a lease, and whether a transport was already lost when an event
+  looked at it. A step that is not an event of the trace (a transport being lost, a polite
+  disconnect running) is not a step of the match: it is folded into the event that observes it.
+  `scripts/ci/pool-trace.sh` runs TLC per trace and, if none matches, finds the first event no
+  behaviour matches by checking shorter prefixes, and prints it with its source line.
+- **Looser than SshPool.** `get` (hit and stale) and an observer's `try_lease` are steps of the
+  trace that the spec leaves out (they reuse `Lend` and `Retry`); an acquire call dropped while it
+  waits behind a leader ends without an outcome; `register_if_epoch` reads the epoch before it
+  connects. The spec's abstractions still apply: `close_all` is one step, polite disconnects are
+  not awaited.
+- **Pull requests** (`models.txt`, fifth column `trace=`): three hand-written runs in
+  `specs/traces/` that must be accepted (`basic`, `contention`, `loss`) and one that must be
+  rejected (`bad-lease-count`, a reuse that reports the wrong lease count; the checker prints event
+  8). They show in seconds that the checker can fail.
+- **Nightly** (`formal` workflow, job `pool-trace`, scheduled and manual runs only): the pool's
+  unit tests and the randomized model test (100 sequences) run with the feature on, and every
+  recorded run must be accepted. None of the Docker SSH tests uses the pool, so the Docker job
+  has nothing to record; the in-process tests drive all of the pool's paths.
+
 ## LogRotation.tla: session-log rotation against a second session
 
 Code: `rotate()` and `open_session_file()` in `crates/nekoterm-core/src/log/mod.rs`.

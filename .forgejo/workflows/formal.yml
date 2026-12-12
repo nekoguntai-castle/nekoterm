@@ -177,6 +177,7 @@ jobs:
           wc -l target/pool-trace.ndjson
 
       - name: Check the trace against SshPool.tla
+        timeout-minutes: 25
         run: bash scripts/ci/pool-trace.sh target/pool-trace.ndjson
 
       - name: Save build cache
