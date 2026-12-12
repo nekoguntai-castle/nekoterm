@@ -23,6 +23,7 @@ on:
       - 'crates/nekoterm-store/src/sync/tests/model.rs'
       - 'crates/nekoterm/src/sync_auto.rs'
       - 'crates/nekoterm/src/sync_ui.rs'
+      - 'crates/nekoterm/src/window_hub.rs'
   schedule:
     # Next to ci.yml's nightly run (10:00 UTC).
     - cron: '30 10 * * *'
