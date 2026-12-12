@@ -29,13 +29,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub(super) const DEFAULT_CASES: u64 = 40;
-const STEP_CAP: usize = 4_000_000;
 /// Most cases per test (percent) whose liveness check may be excused as a known issue. Measured over
-/// 600 cases: YMODEM 7.2% (43), XMODEM 0.3% (2), ZMODEM, YMODEM-G and trzsz 0. The cap sits above the
-/// YMODEM figure so a new case mix does not trip it by chance, and far below the 23% (278 of 1,200
-/// XMODEM/YMODEM cases) the earlier blanket filters excused. A new known issue that grows the rate past it
-/// must be fixed or get its own test, not a higher cap.
-const SKIP_CAP_PERCENT: u64 = 10;
+/// 600 cases: YMODEM 0.3% (2), every other protocol 0; over 3000: 5 (0.17%). The fixes of the earlier
+/// known issues took YMODEM from 7.2% to this. A new known issue that grows the rate past the cap must be fixed or get its own
+/// test, not a higher cap.
+const SKIP_CAP_PERCENT: u64 = 2;
+const STEP_CAP: usize = 4_000_000;
 
 // ----- case driver -------------------------------------------------------------------------------
 
@@ -99,6 +98,7 @@ pub(super) fn run_cases(test: &str, default: u64, f: impl Fn(u64, &mut Rng, &Tra
     let mut n = 0u64;
     for case in range {
         let trace = Trace::default();
+        CASE.with(|c| c.set(case));
         let mut rng = case_rng(test, case);
         let r = catch_unwind(AssertUnwindSafe(|| f(case, &mut rng, &trace)));
         if let Err(p) = r {
@@ -117,10 +117,12 @@ pub(super) fn run_cases(test: &str, default: u64, f: impl Fn(u64, &mut Rng, &Tra
         "{test}: {n} cases in {:?}; liveness skipped as a known issue in {skipped}: {skips:?}",
         started.elapsed()
     );
-    // A single replayed case proves nothing about the rate.
+    // A single replayed case proves nothing about the rate. One excused case is allowed whatever
+    // the run size: at the default 40 cases one known-issue case (the YMODEM rate is 0.3%) is 2.5%,
+    // above the cap, and the default run failed on it for some seeds without this.
     if env_seed().is_none() && n >= 20 {
         assert!(
-            u64::from(skipped) * 100 <= n * SKIP_CAP_PERCENT,
+            skipped <= 1 || u64::from(skipped) * 100 <= n * SKIP_CAP_PERCENT,
             "{test}: liveness was skipped in {skipped} of {n} cases (cap {SKIP_CAP_PERCENT}%): {skips:?}"
         );
     }
@@ -151,11 +153,9 @@ struct Chan {
     applied: u32,
     held: Vec<(Vec<u8>, u8)>,
     /// A corruption turned a `C` prompt into a `G` (one bit apart).
-    c_to_g: bool,
+    c_to_g: u32,
     /// The bytes this direction delivered contained two 0x18 in a row (what a receiver reads as the
     /// sender's CAN CAN, whether it was data or damage).
-    can_can: bool,
-    last_out: u8,
     /// Test seam: XOR `mask` into the `nth` byte (counting from 0) equal to `byte`.
     xor_nth: Option<(u8, u8, usize)>,
     /// Test seam: drop the first chunk that contains these bytes.
@@ -181,9 +181,7 @@ impl Chan {
             kinds: Vec::new(),
             applied: 0,
             held: Vec::new(),
-            c_to_g: false,
-            can_can: false,
-            last_out: 0,
+            c_to_g: 0,
             xor_nth: None,
             drop_containing: None,
             skip_chunks: 0,
@@ -238,7 +236,7 @@ impl Chan {
                     self.name
                 ));
                 if mask == 0x04 && chunk[i] == 0x47 {
-                    self.c_to_g = true;
+                    self.c_to_g += 1;
                 }
             }
         }
@@ -319,7 +317,7 @@ impl Chan {
                     let before = chunk[at];
                     chunk[at] ^= 1 << bit;
                     if before == 0x43 && chunk[at] == 0x47 {
-                        self.c_to_g = true;
+                        self.c_to_g += 1;
                     }
                 }
                 Kind::Reorder => {
@@ -344,14 +342,6 @@ impl Chan {
             let (due, keep): (Vec<_>, Vec<_>) = self.held.drain(..).partition(|h| h.1 == 0);
             self.held = keep;
             out.extend(due.into_iter().map(|h| h.0));
-        }
-        for c in &out {
-            for &b in c {
-                if self.last_out == 0x18 && b == 0x18 {
-                    self.can_can = true;
-                }
-                self.last_out = b;
-            }
         }
         out
     }
@@ -387,8 +377,7 @@ struct Run {
     steps: usize,
     a_applied: u32,
     b_applied: u32,
-    b_c_to_g: bool,
-    a_can_can: bool,
+    b_c_to_g: u32,
     a_log: Vec<u8>,
     b_log: Vec<u8>,
 }
@@ -526,7 +515,6 @@ fn run_pair(
         a_applied: a.chan.applied,
         b_applied: b.chan.applied,
         b_c_to_g: b.chan.c_to_g,
-        a_can_can: a.chan.can_can,
         a_log: a.log,
         b_log: b.log,
     }
@@ -1059,32 +1047,8 @@ fn check(spec: &Spec, run: &Run, site: &Site, applied: u32) {
             spec.sent.len()
         };
         let got_results = (n_done + n_skip + n_fail) as usize;
-        // A lost ZSKIP makes the sender repeat the ZFILE of a refused file and the receiver counts it
-        // again (ignored test `bug_zmodem_refused_file_is_counted_again_after_a_lost_zskip`). Extra
-        // results are accepted only for ZMODEM with faults applied, and only as many as there are
-        // repeated results (same name) among the refused or skipped files.
-        let mut refused: Vec<&str> = Vec::new();
-        for e in &run.b_events {
-            if let TransferEvent::FileDone {
-                name,
-                result: FileResult::Failed(_) | FileResult::Skipped,
-                ..
-            } = e
-            {
-                refused.push(name);
-            }
-        }
-        let distinct = refused
-            .iter()
-            .copied()
-            .collect::<std::collections::BTreeSet<_>>()
-            .len();
-        let repeats = refused.len() - distinct;
-        let over_ok = spec.family == Family::Zmodem
-            && applied > 0
-            && got_results - want_results.min(got_results) <= repeats;
-        assert!(
-            got_results == want_results || (got_results > want_results && over_ok),
+        assert_eq!(
+            got_results, want_results,
             "the batch finished but not every file got a result: {:?}",
             run.b_events
         );
@@ -1130,79 +1094,74 @@ fn check(spec: &Spec, run: &Run, site: &Site, applied: u32) {
         Ok(())
     })();
     let Err((kind, msg)) = outcome else { return };
-    // A failure is excused only when BOTH the outcome and its specific cause match one of the known
-    // issues below (each has an ignored `bug_*` test that reproduces it directly).
-    let xm = matches!(spec.family, Family::XmodemPlain | Family::Ymodem);
+    // A failure is excused only when the outcome matches one of the known issues below (the
+    // follow-ups in docs/tracker/fix-inband-lossy-recovery.md). All are YMODEM with several faults
+    // in one batch; every single-fault shape has its own passing test.
     let failed = matches!(kind, Fail::Unfinished | Fail::NotDelivered);
-    let reason = if spec.family == Family::Ymodem && run.b_c_to_g && failed {
-        // A `C` prompt flipped into `G` (one bit apart): the YMODEM sender switches to streaming for
-        // the rest of the batch and the batch ends without the files.
-        Some("C flipped to G, then the batch failed")
-    } else if xm
-        && failed
-        && run.a_applied > 0
-        && run.a_can_can
-        && matches!(fin_b, TransferEvent::Failed(FailReason::RemoteCancelled(_)))
-        && matches!(fa, TransferEvent::Failed(FailReason::Stalled))
-    {
-        // After a lost frame start the receiver hunts through data and reads two 0x18 as CAN CAN.
-        Some("two 0x18 read as CAN CAN, receiver ended, sender stalled")
-    } else if xm
-        && failed
-        && run.a_applied > 0
-        && matches!(fin_b, TransferEvent::Failed(FailReason::TooManyErrors))
-    {
-        // Damaged frames on the sender's side, then a permanent NAK loop in the receiver.
-        Some("NAK loop after damaged frames (receiver TooManyErrors)")
-    } else if xm
-        && failed
-        && run.a_applied > 0
+    let ym = spec.family == Family::Ymodem && failed && run.a_applied > 0;
+    // The cause check: each shape needs at least as many faults as it takes to produce it (three
+    // EOTs lost in a row; two prompts corrupted to `G`). A failure after fewer faults is a bug,
+    // whatever its outcome looks like.
+    let eot_faults = 3;
+    // The EOT shape is excused only for an empty file: after its EOT the receiver's repeated prompt
+    // (`C`) is the same byte as a shell prompt's first letter, so the sender cannot take it for a sign
+    // of life; for a file with data a NAK is one, and a `C` is taken for the ACK it stands for.
+    let last_started = run.a_events.iter().rev().find_map(|e| match e {
+        TransferEvent::FileStarted { index, .. } => Some(*index),
+        _ => None,
+    });
+    let ended_on_empty = last_started
+        .and_then(|i| spec.sent.get(i as usize))
+        .is_some_and(|f| f.data.is_empty());
+    let reason = if ym
+        && applied >= eot_faults
+        && ended_on_empty
         && matches!(fa, TransferEvent::Failed(FailReason::TooManyErrors))
-        && matches!(fin_b, TransferEvent::Failed(FailReason::RemoteCancelled(_)))
-        && !done.is_empty()
-    {
-        // A damaged EOT after a stored file: the sender gave up (and cancelled the receiver), so the
-        // later files of the batch were never sent.
-        Some("damaged EOT: sender gave up after a file was stored")
-    } else if xm
-        && failed
-        && run.a_applied > 0
         && matches!(
-            fa,
-            TransferEvent::Finished {
-                confirmed: false,
-                ..
-            }
+            fin_b,
+            TransferEvent::Failed(FailReason::RemoteCancelled(_) | FailReason::TooManyErrors)
+        ) {
+        // The sender repeats an EOT at most twice without an answer (more would reach a shell as
+        // Ctrl-D when the receiver is gone) and gives up when three in a row are lost; an empty
+        // file's prompt is no answer.
+        Some("sender gave up repeating a lost EOT of an empty file")
+    } else if ym
+        && run.b_c_to_g >= 2
+        && matches!(
+            (fa, fin_b),
+            (
+                TransferEvent::Failed(FailReason::Protocol(_) | FailReason::Stalled),
+                TransferEvent::Failed(FailReason::RemoteCancelled(_) | FailReason::Stalled)
+            )
         )
-        && matches!(fin_b, TransferEvent::Failed(FailReason::Stalled))
-        && !done.is_empty()
     {
-        // A closing header damaged in transit: the sender ended unconfirmed, the receiver waits.
-        Some("damaged closing header: sender ended unconfirmed, receiver stalled")
-    } else if xm
-        && failed
-        && run.b_applied > 0
-        && (matches!(fa, TransferEvent::Failed(FailReason::TooManyErrors))
-            || matches!(
-                fa,
-                TransferEvent::Finished {
-                    confirmed: false,
-                    ..
-                }
-            ))
-    {
-        // A reply of the receiver was lost; the sender gave up re-sending EOT or the closing header.
-        Some("lost receiver reply ended the sender early")
+        // Two of the receiver's first prompts reached the sender corrupted to `G` (one bit apart
+        // from `C`); the sender took them for a streaming request, as it must (the first prompt
+        // decides), and a receiver that ACKs every block cannot be told from one that lost them.
+        Some("two corrupted prompts taken for G")
     } else {
         None
     };
     match reason {
-        Some(r) => {
+        // A replay of one case (the seed variable) shows the failure and its trace instead.
+        Some(r) if env_seed().is_none() => {
             note_skip(r);
-            eprintln!("known issue, liveness skipped: {r}");
+            let case = CASE.with(|c| c.get());
+            eprintln!("known issue, liveness skipped: {r} ({applied} faults, case {case})");
         }
-        None => panic!("{msg}"),
+        _ => panic!("{msg}"),
     }
+}
+
+thread_local! {
+    /// The case being run (printed with a skipped case, so it can be replayed).
+    static CASE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Liveness checks excused as known issues in this thread's current `run_cases`, by reason.
+    static SKIPS: RefCell<BTreeMap<&'static str, u32>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+fn note_skip(reason: &'static str) {
+    SKIPS.with(|s| *s.borrow_mut().entry(reason).or_insert(0) += 1);
 }
 
 /// How a liveness check failed.
@@ -1214,15 +1173,6 @@ enum Fail {
     NotDelivered,
     /// Finished, but later than a fair channel allows.
     Slow,
-}
-
-thread_local! {
-    /// Liveness checks excused as known issues in this thread's current `run_cases`, by reason.
-    static SKIPS: RefCell<BTreeMap<&'static str, u32>> = const { RefCell::new(BTreeMap::new()) };
-}
-
-fn note_skip(reason: &'static str) {
-    SKIPS.with(|s| *s.borrow_mut().entry(reason).or_insert(0) += 1);
 }
 
 // ----- scenarios -------------------------------------------------------------------------------
@@ -1320,7 +1270,7 @@ fn run_case(proto: Proto, case: u64, rng: &mut Rng, tr: &Trace) {
         }
     };
     // A YMODEM header cannot carry an empty name (it ends the batch) or a NUL inside it; no local file
-    // has such a name. (`bug_ymodem_sender_accepts_an_empty_name` shows the sender does not refuse them.)
+    // has such a name. (`ymodem_sender_refuses_an_empty_name` shows the sender does not refuse them.)
     if matches!(proto, Proto::Ymodem { .. }) {
         for (i, f) in files.iter_mut().enumerate() {
             if f.name.is_empty() || f.name.contains('\0') {
@@ -2052,8 +2002,7 @@ fn one_fault_with(
 }
 
 #[test]
-#[ignore = "BUG: an XMODEM-CRC receiver never resyncs after three bit flips in the first block (permanent NAK loop, TooManyErrors); seed 215 of the scripted scan"]
-fn bug_xmodem_crc_nak_loop_after_garbled_first_block() {
+fn xmodem_crc_recovers_after_a_garbled_first_block() {
     // Three single-bit flips on the wire (the sender's first block and its first resend), then a
     // clean pipe. The receiver drops a whole frame length after a spurious start byte, so the
     // resent identical block is cut at the same offset again and again.
@@ -2075,8 +2024,7 @@ fn bug_xmodem_crc_nak_loop_after_garbled_first_block() {
 }
 
 #[test]
-#[ignore = "DESIGN LIMIT: one lost reply to the last EOT of a YMODEM file ends the batch (sender stops after a few EOTs so they never reach a shell); later files are lost"]
-fn bug_ymodem_one_lost_eot_reply_ends_the_batch() {
+fn ymodem_survives_one_lost_eot_reply() {
     // The receiver's second reply to the file's EOT (`ACK C`) is lost on an otherwise clean pipe,
     // announced as lossy. The sender re-sends EOT, gets `NAK`, and gives up with TooManyErrors
     // although the receiver already has the whole file.
@@ -2098,8 +2046,7 @@ fn bug_ymodem_one_lost_eot_reply_ends_the_batch() {
 }
 
 #[test]
-#[ignore = "BUG: a flipped C prompt that reads G switches the YMODEM sender to streaming for the rest of the batch; the batch then stalls (seed 26 of ymodem_batches_over_a_faulty_pipe)"]
-fn bug_ymodem_sender_switches_to_g_on_a_flipped_prompt() {
+fn ymodem_sender_ignores_a_prompt_flipped_to_g() {
     // Scripted: bit 2 of the third `C` (0x43) the receiver sends (found by scanning; the first two
     // are harmless) flips it into `G` (0x47), on an
     // otherwise clean pipe. The sender takes the prompt for a request for YMODEM-G.
@@ -2112,7 +2059,7 @@ fn bug_ymodem_sender_switches_to_g_on_a_flipped_prompt() {
         Chan::clean("a->b"),
         cb,
     );
-    assert!(run.b_c_to_g, "the scripted flip did not happen");
+    assert!(run.b_c_to_g > 0, "the scripted flip did not happen");
     // Wanted: one flipped prompt costs a retry at most; the transfer still finishes.
     assert!(
         matches!(finals(&run.a_events)[0], TransferEvent::Finished { .. })
@@ -2125,8 +2072,7 @@ fn bug_ymodem_sender_switches_to_g_on_a_flipped_prompt() {
 }
 
 #[test]
-#[ignore = "DESIGN LIMIT: one damaged EOT (a->b) makes the YMODEM sender give up with TooManyErrors after the receiver already stored the file (seed 245 of ymodem_batches_over_a_faulty_pipe)"]
-fn bug_ymodem_one_corrupted_eot_ends_the_batch() {
+fn ymodem_survives_one_corrupted_eot() {
     // Bit 5 of the third 0x04 the sender emits flips (found by scanning: damaging the first or the
     // second is survived). The data is 'a' so no data byte is 0x04.
     let mut ab = Chan::clean("a->b");
@@ -2185,8 +2131,7 @@ fn bug_ymodem_one_corrupted_eot_ends_the_batch() {
 }
 
 #[test]
-#[ignore = "DESIGN LIMIT: a YMODEM closing header that arrives short leaves the receiver waiting for the rest of the frame: it only re-prompts, while the sender, which does not re-send the closing header after the first try, ends unconfirmed; the receiver stalls (seed 474 of ymodem_batches_over_a_faulty_pipe)"]
-fn bug_ymodem_short_closing_header_stalls_the_receiver() {
+fn ymodem_resends_a_short_closing_header() {
     // Two bytes are cut out of the closing (end-of-batch) header, the 7th chunk the sender emits
     // with whole-queue chunking (header, 3 blocks, 2 EOT, closing header). Nothing else is damaged.
     let mut ab = Chan::clean("a->b");
@@ -2211,8 +2156,7 @@ fn bug_ymodem_short_closing_header_stalls_the_receiver() {
 }
 
 #[test]
-#[ignore = "MINOR BUG: the YMODEM sender sends a file with an empty name as the end-of-batch header, ends the receiver's batch with no files and then stalls until the stall timeout"]
-fn bug_ymodem_sender_accepts_an_empty_name() {
+fn ymodem_sender_refuses_an_empty_name() {
     let files = vec![Sent {
         name: String::new(),
         dir: Vec::new(),
@@ -2257,8 +2201,7 @@ fn bug_ymodem_sender_accepts_an_empty_name() {
 }
 
 #[test]
-#[ignore = "LIMIT: XMODEM receiver reads two 0x18 data bytes as CAN CAN after one lost frame start, ends silently, the sender retries until its stall timeout"]
-fn bug_xmodem_crc_stalls_after_one_lost_frame_start() {
+fn xmodem_crc_survives_cancel_bytes_in_data_after_a_lost_frame_start() {
     // The first two bytes of the first block (SOH and the block number) are cut off on an otherwise
     // clean pipe, and the file's data is all 0x18. The receiver hunts through the data, reads two
     // 0x18 in a row as the sender's CAN CAN and ends without a word.
@@ -2410,8 +2353,7 @@ fn zmodem_lost_zskip(names: &[&str], skip_first: bool) -> (Run, Site) {
 }
 
 #[test]
-#[ignore = "BUG: after a lost ZSKIP the repeated ZFILE of a refused file is counted again under a new index (the refusal paths set Rx::Init; only Rx::File recognises a repeated ZFILE)"]
-fn bug_zmodem_refused_file_is_counted_again_after_a_lost_zskip() {
+fn a_lost_zskip_reply_does_not_count_the_file_twice() {
     // ".." is refused by name; its ZSKIP is lost; the sender repeats the ZFILE.
     let (run, _site) = zmodem_lost_zskip(&["..", "ok.bin"], false);
     let results = run
@@ -2428,13 +2370,57 @@ fn bug_zmodem_refused_file_is_counted_again_after_a_lost_zskip() {
 }
 
 #[test]
-#[ignore = "BUG: after a lost ZSKIP a file the user asked to skip is received in full (skip_next is cleared when the first ZFILE is answered; the repeated ZFILE finds it false)"]
-fn bug_zmodem_skipped_file_is_received_after_a_lost_zskip() {
+fn a_lost_zskip_reply_does_not_receive_a_skipped_file() {
     let (run, site) = zmodem_lost_zskip(&["skipme.bin", "ok.bin"], true);
     let got: Vec<String> = site.inside().keys().cloned().collect();
     assert!(
         !got.iter().any(|n| n.starts_with("skipme")),
         "the skipped file was stored: {got:?}; events {:?}",
+        brief(&run.b_events)
+    );
+}
+
+#[test]
+fn a_second_file_with_the_same_name_and_size_is_not_taken_for_a_repeat_of_a_skipped_one() {
+    // Two different files, same name and size: the first is skipped by the user, the second must
+    // still be offered and stored (only a ZFILE identical in every byte is a repeat).
+    let files: Vec<Sent> = (0..2)
+        .map(|i| Sent {
+            name: "dup.bin".to_string(),
+            dir: Vec::new(),
+            data: Rng::new(70 + i).bytes(300),
+            refusable: false,
+        })
+        .collect();
+    let second = files[1].data.clone();
+    let site = Site::new();
+    let t0 = Instant::now();
+    let s = zmodem::Sender::new(PipeProps::CLEAN, Limits::default(), out_files(&files), t0);
+    let r = zmodem::Receiver::new(
+        PipeProps::CLEAN,
+        Limits::default(),
+        Box::new(DirSink::new(&site.dest, Collision::Rename)),
+        t0,
+    );
+    let r: Box<dyn Machine> = Box::new(SkipFirst {
+        inner: Box::new(r),
+        done: false,
+    });
+    let run = run_pair(
+        Box::new(s),
+        r,
+        Chan::clean("a->b"),
+        Chan::clean("b->a"),
+        ChunkMode::Whole,
+        1,
+        t0,
+        &Trace::default(),
+    );
+    let got = std::fs::read(site.dest.join("dup.bin")).ok();
+    assert_eq!(
+        got.as_ref(),
+        Some(&second),
+        "the second file was not received: {:?}",
         brief(&run.b_events)
     );
 }
