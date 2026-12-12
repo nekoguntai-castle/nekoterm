@@ -90,6 +90,17 @@ impl Parser {
         matches!(self.mode, Mode::Control { .. })
     }
 
+    /// Bytes this parser holds for an unfinished line or command block (test support for the
+    /// memory bound: the real caps are [`MAX_LINE_BYTES`] and [`MAX_COMMAND_RESPONSE_BYTES`]).
+    #[cfg(test)]
+    pub(crate) fn buffered_bytes(&self) -> usize {
+        self.line_buf.len()
+            + self
+                .active_block
+                .as_ref()
+                .map_or(0, |b| b.total_bytes + b.lines.len())
+    }
+
     /// Resets the parser back to initial passthrough state, discarding buffered data.
     pub fn reset(&mut self) {
         self.mode = Mode::Passthrough { dcs_matched: 0 };
@@ -1159,4 +1170,6 @@ mod tests {
         }
         assert_eq!(whole.events[7], TmuxEvent::Exited { reason: None });
     }
+
+    mod props;
 }
