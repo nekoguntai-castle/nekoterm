@@ -92,6 +92,10 @@ impl TabRecord {
     }
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 /// The file's content.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
@@ -101,6 +105,9 @@ pub struct Snapshot {
     /// The version the installer was started for.
     version: String,
     tabs: Vec<TabRecord>,
+    /// Tabs over [`MAX_TABS`] that [`Snapshot::build`] could not keep (written, so the next start can say so).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    dropped: usize,
     /// Records the file held that a read did not bring back (never written; set by [`parse`]).
     #[serde(skip)]
     left_out: usize,
@@ -110,11 +117,13 @@ impl Snapshot {
     /// The snapshot to write: the version being installed and the tabs. Record titles are cleaned
     /// here and again when read. No release title or notes (server text) is kept.
     pub fn build(version: &str, tabs: Vec<TabRecord>, now: u64) -> Snapshot {
+        let dropped = tabs.len().saturating_sub(MAX_TABS);
         Snapshot {
             format: FORMAT,
             created: now,
             version: version.to_string(),
             tabs: tabs.into_iter().take(MAX_TABS).collect(),
+            dropped,
             left_out: 0,
         }
     }
@@ -194,7 +203,7 @@ pub fn parse(bytes: &[u8], now: u64, running: &str) -> Result<Snapshot, Reject> 
         .take(MAX_TABS)
         .filter_map(|t| TabRecord::new(t.kind, &t.title).map(|r| r.with_name(t.name.as_deref())))
         .collect();
-    s.left_out = held - s.tabs.len();
+    s.left_out = held - s.tabs.len() + s.dropped;
     Ok(s)
 }
 
@@ -206,6 +215,13 @@ pub fn decide(read: Result<Snapshot, Reject>, reopen_tabs: bool) -> Vec<TabRecor
         Ok(s) if reopen_tabs => s.tabs,
         _ => Vec::new(),
     }
+}
+
+/// The records of one window for the restart file: none while the window is closing (it already
+/// shut its tmux gateways down, so its tmux panes would read as plain shells, and the saved session
+/// leaves a closing window out too).
+pub fn records_of_window(closing: bool, live: impl FnOnce() -> Vec<TabRecord>) -> Vec<TabRecord> {
+    if closing { Vec::new() } else { live() }
 }
 
 /// What the live pane of a tab shows about itself, for [`record_for`]. Only things the person or
@@ -508,6 +524,27 @@ mod tests {
             .map(|_| rec(TabKind::Local, "s"))
             .collect();
         assert_eq!(sample("0.1.0", many).tabs.len(), MAX_TABS);
+    }
+
+    /// Quit-restore model: tabs over the cap are said to be left out when the file is read.
+    #[test]
+    fn tabs_over_the_cap_are_counted_when_the_file_is_read() {
+        let many: Vec<TabRecord> = (0..MAX_TABS + 4)
+            .map(|_| rec(TabKind::Local, "s"))
+            .collect();
+        let bytes = Snapshot::build("0.1.0", many, 1_000).to_bytes();
+        let back = parse(&bytes, 1_000, "0.1.0").expect("reads");
+        assert_eq!(back.tab_count(), MAX_TABS);
+        assert_eq!(back.left_out(), 4);
+        let few = Snapshot::build("0.1.0", tabs3(), 1_000).to_bytes();
+        assert_eq!(parse(&few, 1_000, "0.1.0").expect("reads").left_out(), 0);
+    }
+
+    #[test]
+    fn a_closing_window_leaves_no_restart_records() {
+        let live = || vec![rec(TabKind::Local, "s")];
+        assert_eq!(records_of_window(false, live).len(), 1);
+        assert!(records_of_window(true, live).is_empty());
     }
 
     #[test]
