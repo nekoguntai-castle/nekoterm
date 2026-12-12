@@ -238,7 +238,13 @@ impl World {
     /// What `Root::restore_records` makes of every window (the update restart's tabs).
     fn restart_records(&self) -> Vec<TabRecord> {
         let mut out = Vec::new();
-        for p in self.wins.iter().filter(|w| !w.closing).flat_map(|w| &w.tabs).flat_map(|t| &t.panes) {
+        for p in self
+            .wins
+            .iter()
+            .filter(|w| !w.closing)
+            .flat_map(|w| &w.tabs)
+            .flat_map(|t| &t.panes)
+        {
             let mut lp = LivePane {
                 label: "x",
                 ..LivePane::default()
