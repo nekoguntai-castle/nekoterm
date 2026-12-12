@@ -810,11 +810,29 @@ fn prune_removed_paused_panes(state: &mut TmuxState, old_panes: &[TmuxPaneId]) {
     if old_panes.is_empty() || state.paused_panes.is_empty() {
         return;
     }
-    let live_panes: BTreeSet<TmuxPaneId> = state.all_pane_ids().into_iter().collect();
-    for pane in old_panes {
-        if !live_panes.contains(pane) {
-            state.paused_panes.remove(pane);
+    // Only a pane that is paused and just left a layout can need to be forgotten; looking for it
+    // in the other windows' layouts is what costs, so it is skipped when there is none (a server
+    // sending small layout changes would otherwise make every one cost the whole table).
+    let mut gone: BTreeSet<TmuxPaneId> = old_panes
+        .iter()
+        .copied()
+        .filter(|p| state.paused_panes.contains(p))
+        .collect();
+    if gone.is_empty() {
+        return;
+    }
+    for win in state.windows.values() {
+        if let Some(layout) = &win.layout {
+            for pane in layout.pane_ids() {
+                gone.remove(&pane);
+            }
+            if gone.is_empty() {
+                return;
+            }
         }
+    }
+    for pane in gone {
+        state.paused_panes.remove(&pane);
     }
 }
 
