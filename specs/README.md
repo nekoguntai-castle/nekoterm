@@ -352,3 +352,25 @@ RUSTFLAGS="--cfg nekoterm_loom" cargo test -p nekoterm-store --lib --release lea
 The preemption bound is 6 (`LOOM_MAX_PREEMPTIONS` overrides it); the eight tests explore up to about 7,400
 interleavings each and finish in about a second after the build. Only `--lib` works under `--cfg nekoterm_loom` (the cfg is `nekoterm_loom`, not `loom`, so other crates that react to `cfg(loom)` build normally; loom is a dev-dependency, so the plain library build and `--all-targets` do not compile with the flag). CI runs them in the `loom` job of
 `.forgejo/workflows/formal.yml`.
+
+## Quit and restore order: no TLA+ spec
+
+The quit sequence (ask, snapshot of what the next start restores, teardown of windows and tmux
+gateways, exit) has no TLA+ spec: it is one short, single-threaded sequence, and what can go wrong
+is what each step reads, not an interleaving of threads. Two things stand in for a spec.
+
+* `crates/nekoterm/src/quit.rs` makes the order a type. `quit::start` runs commit (update install
+  only), snapshot, teardown, and `Effects::teardown` takes a `&SnapshotTaken`, which only `start`
+  can make after the snapshot step. `Quit` holds the step (`Running`, `Snapshot`, `Teardown`,
+  `Exit`), which only moves forward; a second request finds it past `Running` and does nothing.
+  `window_hub::quit_now_all` runs it with `AppQuit`. Audit 3 T1 (the restore file written after
+  the tmux gateways were gone) can no longer be written by moving a line.
+* `crates/nekoterm/src/quit/tests/model.rs` is a randomized model test (400 sequences by
+  default; `NEKOTERM_QUIT_MODEL_SEED=<n>` replays one, `NEKOTERM_QUIT_MODEL_CASES=<n>` sets the
+  count). It runs the real `quit::start`, `quit_question`, `session_restore::{capture_window,
+  plan_save, parse_counted}` and `update::restore::{record_for, Snapshot, parse, decide}` against a
+  small world with random events (tab closes, gateway detaches, link drops, window closes, second
+  quit request, install request, cancel, refused install). Invariants: snapshot before any
+  teardown, each step once, a cancelled or refused quit changes nothing, the files hold what the
+  reference says, and every tab is restored or counted as left out when the file is read.
+  Not covered: the gpui side of `AppQuit`, files on disk, the installer, the SFTP waits.
