@@ -6355,4 +6355,6 @@ mod tests {
             pb2.conflicts
         );
     }
+
+    mod model;
 }
