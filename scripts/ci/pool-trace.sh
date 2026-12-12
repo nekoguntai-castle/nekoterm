@@ -2,14 +2,18 @@
 # Trace validation of the SSH connection pool (specs/SshPoolTrace.tla): is every recorded run in the
 # given trace files a behaviour of specs/SshPool.tla?
 #
-#   scripts/ci/pool-trace.sh [--expect accept|reject] <trace.ndjson>...
+#   scripts/ci/pool-trace.sh [--expect accept|reject[@N]] [--min-accepted N] <trace.ndjson>...
 #
 # A trace file holds JSON lines written by the `pool-trace` cargo feature of nekoterm-core (env
 # NEKOTERM_POOL_TRACE) or by hand (specs/traces/). Each pool and share key in it is one trace;
 # scripts/ci/pool-trace.js turns it into the module PoolTraceData for TLC. With `--expect accept`
 # (the default) the script fails if TLC finds a trace that no behaviour of the spec matches, and
 # prints the first event that does not match (found by checking shorter and shorter prefixes). With
-# `--expect reject` it fails if a trace is accepted (used on hand-written traces that must fail).
+# `--expect reject` it fails if a trace is accepted (used on hand-written traces that must fail);
+# `reject@N` also requires every rejected trace to fail at event N, so a trace cannot pass for
+# another reason than the intended one. `--min-accepted N` fails when fewer than N traces were
+# accepted, and a run in which more than half of the recorded pools were skipped (they used
+# something the spec leaves out) also fails: a recording that silently lost its traces is not a pass.
 #
 # TLC and its JRE come from scripts/ci/tlc.sh (pinned, cached). POOL_TRACE_JOBS: TLC runs at once
 # (default 4). POOL_TRACE_KEEP=<dir>: keep the generated modules and TLC logs there.
@@ -19,15 +23,18 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$ROOT"
 
 expect=accept
+at=
+min_accepted=0
 files=()
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --expect) expect=$2; shift 2 ;;
-    -*) echo "usage: $0 [--expect accept|reject] <trace.ndjson>..." >&2; exit 2 ;;
+    --expect) expect=${2%%@*}; case "$2" in *@*) at=${2#*@} ;; esac; shift 2 ;;
+    --min-accepted) min_accepted=$2; shift 2 ;;
+    -*) echo "usage: $0 [--expect accept|reject[@N]] [--min-accepted N] <trace.ndjson>..." >&2; exit 2 ;;
     *) files+=("$1"); shift ;;
   esac
 done
-[ "${#files[@]}" -gt 0 ] || { echo "usage: $0 [--expect accept|reject] <trace.ndjson>..." >&2; exit 2; }
+[ "${#files[@]}" -gt 0 ] || { echo "usage: $0 [--expect accept|reject[@N]] [--min-accepted N] <trace.ndjson>..." >&2; exit 2; }
 case "$expect" in accept|reject) ;; *) echo "pool-trace: --expect accept|reject" >&2; exit 2 ;; esac
 
 if [ -z "${TLC_JAR:-}" ]; then
@@ -101,12 +108,17 @@ check_one() {
 export -f check_one
 
 total=0
+skipped=0
 bad=0
+wrong_at=0
 k=0
 for f in "${files[@]}"; do
   k=$((k + 1))
   node scripts/ci/pool-trace.js split "$f" "$work/$k" | sed "s|^|$f: |"
-  [ -s "$work/$k/skipped.txt" ] && sed "s|^|$f: skipped pool: |" "$work/$k/skipped.txt"
+  if [ -s "$work/$k/skipped.txt" ]; then
+    sed "s|^|$f: skipped pool: |" "$work/$k/skipped.txt"
+    skipped=$((skipped + $(wc -l < "$work/$k/skipped.txt")))
+  fi
   while read -r n count label; do
     [ -n "$n" ] || continue
     echo "$count" > "$work/$k/$n/.count"
@@ -133,6 +145,10 @@ for d in $(cat "$work/all-dirs.txt"); do
       first=${res#reject:}
       echo "rejected: $label ($count events): no behaviour of SshPool.tla matches event $first"
       node scripts/ci/pool-trace.js show "$d" "$first"
+      if [ -n "$at" ] && [ "$first" != "$at" ]; then
+        echo "FAIL: $label was rejected at event $first, expected event $at"
+        wrong_at=$((wrong_at + 1))
+      fi
       ;;
     *)
       echo "FAIL: $label: TLC result $res"
@@ -141,9 +157,15 @@ for d in $(cat "$work/all-dirs.txt"); do
       ;;
   esac
 done
-echo "pool-trace: $total trace(s) in ${secs}s: $accepted accepted, $rejected rejected, $bad failed to run"
+echo "pool-trace: $total trace(s) in ${secs}s: $accepted accepted, $rejected rejected, $bad failed to run; $skipped pool(s) skipped"
 
-if [ "$bad" -gt 0 ]; then exit 1; fi
+if [ "$bad" -gt 0 ] || [ "$wrong_at" -gt 0 ]; then exit 1; fi
+if [ "$accepted" -lt "$min_accepted" ]; then
+  echo "FAIL: $accepted trace(s) accepted, expected at least $min_accepted" >&2; exit 1
+fi
+if [ $((skipped * 2)) -gt $((skipped + total)) ]; then
+  echo "FAIL: $skipped of $((skipped + total)) pools were skipped (more than half)" >&2; exit 1
+fi
 if [ "$total" -eq 0 ]; then echo "FAIL: no trace to check" >&2; exit 1; fi
 if [ "$expect" = accept ]; then
   [ "$rejected" -eq 0 ] || { echo "FAIL: $rejected trace(s) are not behaviours of SshPool.tla" >&2; exit 1; }

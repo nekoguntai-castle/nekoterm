@@ -34,4 +34,4 @@ Sync.tla          SyncBig.cfg                    pass      nightly
 SshPoolTrace.tla  SshPoolTrace.cfg  pass  pr  trace=traces/basic.ndjson
 SshPoolTrace.tla  SshPoolTrace.cfg  pass  pr  trace=traces/contention.ndjson
 SshPoolTrace.tla  SshPoolTrace.cfg  pass  pr  trace=traces/loss.ndjson
-SshPoolTrace.tla  SshPoolTrace.cfg  fail:TraceNotMatched  pr  trace=traces/bad-lease-count.ndjson
+SshPoolTrace.tla  SshPoolTrace.cfg  fail:TraceNotMatched  pr  trace=traces/bad-lease-count.ndjson@8

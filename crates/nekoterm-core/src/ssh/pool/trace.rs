@@ -1,8 +1,9 @@
 //! Test-only trace of the pool's transitions, for trace validation against `specs/SshPool.tla`
 //! (`specs/SshPoolTrace.tla`, `scripts/ci/pool-trace.sh`).
 //!
-//! Compiled only with the cargo feature `pool-trace`, which nothing in the workspace enables and
-//! which `scripts/ci/check-no-test-hooks.sh` guards. With the environment variable
+//! Compiled only with the cargo feature `pool-trace`: never in a release build (nothing in the
+//! workspace enables it; `scripts/ci/check-no-test-hooks.sh` guards that), but test builds with
+//! `--all-features` compile it in, inert unless `NEKOTERM_POOL_TRACE` is set. With the variable
 //! `NEKOTERM_POOL_TRACE` naming a file, every event below is appended to it as one JSON line:
 //!
 //! ```text

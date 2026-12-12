@@ -149,7 +149,9 @@ PoolStep ==
     \/ Ev = "detach_all" /\ DetachAll
     \/ Ev = "close_all" /\ CloseAll
     \/ Ev = "get_stale" /\ PhaseIs(E.n, E.phase) /\ GetStale(E.n)
-    \/ Ev = "lease_miss" /\ UNCHANGED vars
+    \* a failed lend: the entry could not lend (not Active, no record, or its transport was closed:
+    \* SyncStep has then closed it)
+    \/ Ev = "lease_miss" /\ ~(E.n \in DOMAIN recs /\ recs[E.n].phase = "Active" /\ open[E.n]) /\ UNCHANGED vars
     \/ Ev = "loss_watch" /\ ~E.rec /\ UNCHANGED vars
     \/ Ev = "loss_watch" /\ E.rec /\ E.n \in DOMAIN recs /\ (E.was = (entry = E.n))
          /\ IF recs[E.n].watcher THEN LossWatch(E.n)

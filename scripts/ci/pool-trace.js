@@ -52,14 +52,18 @@ function groups(lines) {
   const res = [];
   const skipped = [];
   for (const [pool, evs] of pools) {
+    for (const e of evs) validate(e);
     evs.sort((a, b) => a.seq - b.seq);
+    evs.forEach((e, i) => {
+      if (e.seq !== i + 1) {
+        const dup = i > 0 && evs[i - 1].seq === e.seq;
+        throw new Error(`${e.src}: pool ${pool}: ${dup ? 'duplicate' : 'gap in'} seq (expected ${i + 1}, got ${e.seq}); a trace must be complete`);
+      }
+    });
     const bad = evs.find((e) => e.ev === 'unmodelled');
     if (bad) {
       skipped.push(`${pool}: uses ${bad.what} (not in the spec)`);
       continue;
-    }
-    for (const e of evs) {
-      if (!KNOWN.has(e.ev)) throw new Error(`${e.src}: unknown event ${e.ev}`);
     }
     const kids = [...new Set(evs.map((e) => e.kid).filter((k) => k !== 0))].sort((a, b) => a - b);
     for (const kid of kids) {
@@ -67,6 +71,37 @@ function groups(lines) {
     }
   }
   return { res, skipped };
+}
+
+// Fields every event needs, and the extra ones per event (a clear message beats an undefined in a module).
+const BASE = { pool: 'string', seq: 'number', ev: 'string', ep: 'number', kid: 'number' };
+const KEYED = { ix: 'number', fl: 'number' }; // events with kid != 0
+const NEED = {
+  begin: ['call'], reg_begin: ['call', 'epoch'], unpooled: ['call'], hit: ['call', 'eid', 'leases'],
+  retry: ['call', 'eid', 'phase', 'closed'], follower: ['call'], leader: ['call'], lead_ok: ['call'],
+  lead_err: ['call', 'outcome'], not_pooled: ['call'], still_pooled: ['call', 'ok'],
+  insert: ['call', 'ok', 'eid', 'old', 'old_closed'], follow_end: ['call', 'outcome'],
+  follow_retry: ['call', 'outcome'], lease_ok: ['call', 'eid', 'leases'], lease_miss: ['call', 'eid', 'closed'],
+  clone: ['eid', 'rec', 'leases'], drop: ['eid', 'leases', 'closed'], detach: ['eid', 'was_index'],
+  evict: ['eid'], detach_all: [], close_all: [], loss_watch: ['eid', 'rec', 'was_index'],
+  get_hit: ['eid', 'leases'], get_stale: ['eid', 'phase', 'closed'], finish: ['call'], unmodelled: ['what'],
+};
+function validate(e) {
+  const where = e.src;
+  for (const [k, t] of Object.entries(BASE)) {
+    if (typeof e[k] !== t) throw new Error(`${where}: field "${k}" is missing or not a ${t}`);
+  }
+  if (!Number.isInteger(e.seq) || e.seq < 1) throw new Error(`${where}: seq must be a positive integer`);
+  const need = NEED[e.ev];
+  if (!need) throw new Error(`${where}: unknown event "${e.ev}"`);
+  if (e.kid !== 0) {
+    for (const k of Object.keys(KEYED)) {
+      if (typeof e[k] !== 'number') throw new Error(`${where}: event "${e.ev}" of key ${e.kid} lacks "${k}"`);
+    }
+  }
+  for (const k of need) {
+    if (e[k] === undefined) throw new Error(`${where}: event "${e.ev}" lacks field "${k}"`);
+  }
 }
 
 const B = (v) => (v ? 'TRUE' : 'FALSE');

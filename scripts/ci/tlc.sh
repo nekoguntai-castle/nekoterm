@@ -69,13 +69,16 @@ while read -r spec cfg expected when trace; do
     # "pass" means every run in the file is a behaviour of the spec, "fail:<what>" that none is
     # (the first event no behaviour matches is printed either way).
     case "$trace" in trace=*) ;; *) echo "FAIL: $cfg: bad fifth column '$trace'" >&2; failures=$((failures + 1)); continue ;; esac
-    echo "== $spec on ${trace#trace=} (expected: $expected)"
+    # A "@N" after the file name: the run must be rejected at event N.
+    tfile=${trace#trace=}; tfile=${tfile%%@*}; tat=
+    case "$trace" in *@*) tat=@${trace##*@} ;; esac
+    echo "== $spec on $tfile (expected: $expected${tat:+ at event ${tat#@}})"
     mode=accept
-    [[ "$expected" == fail:* ]] && mode=reject
-    if bash scripts/ci/pool-trace.sh --expect "$mode" "specs/${trace#trace=}" </dev/null; then
-      echo "ok: ${trace#trace=}"
+    [[ "$expected" == fail:* ]] && mode=reject$tat
+    if bash scripts/ci/pool-trace.sh --expect "$mode" "specs/$tfile" </dev/null; then
+      echo "ok: $tfile"
     else
-      echo "FAIL: ${trace#trace=}"
+      echo "FAIL: $tfile"
       failures=$((failures + 1))
     fi
     continue

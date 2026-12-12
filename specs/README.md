@@ -56,8 +56,9 @@ The model-based test compares the real pool with the spec on invariants it can s
 public API. Trace validation compares the transitions themselves: a real run is accepted only if
 `SshPool.tla` has a behaviour that takes the same steps in the same order.
 
-- **Recording.** The cargo feature `pool-trace` of `nekoterm-core` (off by default, in no release
-  build; `scripts/ci/check-no-test-hooks.sh` fails if the workspace enables it or a normal binary
+- **Recording.** The cargo feature `pool-trace` of `nekoterm-core` (off by default, never in a release
+  build; test builds with `--all-features` compile it in, inert without `NEKOTERM_POOL_TRACE`;
+  `scripts/ci/check-no-test-hooks.sh` fails if the workspace enables it or a normal binary
   contains the variable name) writes one JSON line per transition to the file named by
   `NEKOTERM_POOL_TRACE`. Code: `crates/nekoterm-core/src/ssh/pool/trace.rs` and the `ptrace!` calls
   in `pool.rs` (zero-sized and empty with the feature off). Every line has the pool, a sequence
@@ -90,7 +91,7 @@ public API. Trace validation compares the transitions themselves: a real run is 
   not awaited.
 - **Pull requests** (`models.txt`, fifth column `trace=`): three hand-written runs in
   `specs/traces/` that must be accepted (`basic`, `contention`, `loss`) and one that must be
-  rejected (`bad-lease-count`, a reuse that reports the wrong lease count; the checker prints event
+  rejected (`bad-lease-count`, a reuse that reports the wrong lease count; `models.txt` requires rejection at event 8, `trace=...@8`, so it cannot fail for another reason; the checker prints event
   8). They show in seconds that the checker can fail.
 - **Nightly** (`formal` workflow, job `pool-trace`, scheduled and manual runs only): the pool's
   unit tests and the randomized model test (100 sequences) run with the feature on, and every

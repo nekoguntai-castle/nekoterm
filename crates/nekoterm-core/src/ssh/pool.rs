@@ -606,6 +606,19 @@ enum FlightOutcome {
     Detached,
 }
 
+#[cfg(feature = "pool-trace")]
+impl FlightOutcome {
+    /// The word the trace logs for this outcome (the spec's name for it).
+    fn trace_name(&self) -> &'static str {
+        match self {
+            FlightOutcome::Ready(_) => "ready",
+            FlightOutcome::Failed(_) => "Failed",
+            FlightOutcome::LeaderDropped => "LeaderDropped",
+            FlightOutcome::Detached => "Detached",
+        }
+    }
+}
+
 struct InFlight {
     id: u64,
     tx: watch::Sender<Option<FlightOutcome>>,
@@ -1068,32 +1081,28 @@ struct FlightGuard<'a> {
 impl Drop for FlightGuard<'_> {
     fn drop(&mut self) {
         if !self.finished {
-            let (removed, detached) = {
+            let (removed, outcome) = {
                 let mut st = lock(&self.core.state);
                 let removed = if st.in_flight.get(&self.key).is_some_and(|f| f.id == self.id) {
                     st.in_flight.remove(&self.key)
                 } else {
                     None
                 };
+                let outcome = if st.epoch != self.start_epoch {
+                    FlightOutcome::Detached
+                } else {
+                    FlightOutcome::LeaderDropped
+                };
                 ptrace!(
                     &mut st,
                     Some(&self.key),
                     "lead_err",
                     call = self.call.id(),
-                    outcome = if st.epoch != self.start_epoch {
-                        "Detached"
-                    } else {
-                        "LeaderDropped"
-                    }
+                    outcome = outcome.trace_name()
                 );
-                (removed, st.epoch != self.start_epoch)
+                (removed, outcome)
             };
             drop(removed);
-            let outcome = if detached {
-                FlightOutcome::Detached
-            } else {
-                FlightOutcome::LeaderDropped
-            };
             let _ = self.tx.send(Some(outcome));
         }
     }
@@ -1468,7 +1477,7 @@ impl SshConnectionPool {
                         }
                         Err(e) => {
                             guard.finished = true;
-                            let (removed, detached) = {
+                            let (removed, outcome) = {
                                 let mut st = lock(&self.core.state);
                                 let removed = if st.in_flight.get(&key).is_some_and(|f| f.id == id)
                                 {
@@ -1476,31 +1485,25 @@ impl SshConnectionPool {
                                 } else {
                                     None
                                 };
+                                let outcome = if st.epoch != start_epoch {
+                                    FlightOutcome::Detached
+                                } else if matches!(e, SshError::Cancelled) {
+                                    // Cancelled prompt/connect lets waiting Followers promote and prompt
+                                    // independently instead of failing all queued panes together.
+                                    FlightOutcome::LeaderDropped
+                                } else {
+                                    FlightOutcome::Failed(e.clone())
+                                };
                                 ptrace!(
                                     &mut st,
                                     Some(&key),
                                     "lead_err",
                                     call = call.id(),
-                                    outcome = if st.epoch != start_epoch {
-                                        "Detached"
-                                    } else if matches!(e, SshError::Cancelled) {
-                                        "LeaderDropped"
-                                    } else {
-                                        "Failed"
-                                    }
+                                    outcome = outcome.trace_name()
                                 );
-                                (removed, st.epoch != start_epoch)
+                                (removed, outcome)
                             };
                             drop(removed);
-                            let outcome = if detached {
-                                FlightOutcome::Detached
-                            } else if matches!(e, SshError::Cancelled) {
-                                // Cancelled prompt/connect lets waiting Followers promote and prompt
-                                // independently instead of failing all queued panes together.
-                                FlightOutcome::LeaderDropped
-                            } else {
-                                FlightOutcome::Failed(e.clone())
-                            };
                             let _ = tx.send(Some(outcome));
                             return Err(e);
                         }
