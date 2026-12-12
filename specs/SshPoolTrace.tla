@@ -135,7 +135,6 @@ CallStep(c) ==
     \/ Ev = "follow_retry" /\ Follow(c) /\ out[fl[c]].kind = E.outcome /\ holds' = holds
     \/ Ev = "lease_ok" /\ K # 0 /\ Follow(c) /\ out[fl[c]].kind = "ready" /\ out[fl[c]].conn = E.n
          /\ pc'[c] = "done" /\ LeasesAfter(E.n, E.leases)
-    \/ Ev = "finish" /\ TFinish(c)
 
 \* Events about a lease or the pool, not about one call: any client may be the one.
 LeaseStep(c) ==
@@ -163,6 +162,8 @@ ActStep ==
           /\ \E c \in Clients : Begin(c) /\ who' = [who EXCEPT ![K] = c]
        \/ /\ Ev = "reg_begin"
           /\ \E c \in Clients : TRegBegin(c) /\ mine'[c] = E.n /\ who' = [who EXCEPT ![K] = c]
+       \/ /\ Ev = "finish" /\ K \in CallIds /\ who[K] \in Clients
+          /\ TFinish(who[K]) /\ who' = [who EXCEPT ![K] = 0]  \* forget the client: states differ only by it otherwise
        \/ /\ NoWho
           /\ \/ K \in CallIds /\ who[K] \in Clients /\ CallStep(who[K])
              \/ \E c \in Clients : LeaseStep(c)
