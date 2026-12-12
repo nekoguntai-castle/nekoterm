@@ -51,7 +51,7 @@ run_tlc() {
     cp "$dir/PoolTraceData.tla" "$r/"
   fi
   local code=0
-  (cd "$r" && "$TLC_JAVA" -XX:+UseSerialGC -Xmx1g -cp "$TLC_JAR" tlc2.TLC -workers 1 -deadlock \
+  (cd "$r" && timeout "${POOL_TRACE_TIMEOUT:-90}" "$TLC_JAVA" -XX:+UseSerialGC -Xmx1g -cp "$TLC_JAR" tlc2.TLC -workers 1 -deadlock \
       -metadir "$r/meta" -config SshPoolTrace.cfg SshPoolTrace </dev/null) > "$r/tlc.log" 2>&1 || code=$?
   if [ "$code" -eq 0 ]; then
     echo reject
@@ -62,7 +62,7 @@ run_tlc() {
       echo "invariant:$(grep -oE 'Invariant [A-Za-z]+ is violated' "$r/tlc.log" | head -1 | cut -d' ' -f2)"
     fi
   else
-    echo "error:exit $code"
+    echo "error:exit $code$([ "$code" -eq 124 ] && echo " (timeout)")"
   fi
   [ -n "${POOL_TRACE_KEEP:-}" ] || rm -rf "$r/meta"
 }
@@ -120,7 +120,7 @@ for d in $(cat "$work/all-dirs.txt"); do
   label=$(awk -v n="$(basename "$d")" '$1 == n { print $3 }' "$(dirname "$d")/index.txt")
   count=$(cat "$d/.count")
   case "$res" in
-    accept) accepted=$((accepted + 1)) ;;
+    accept) accepted=$((accepted + 1)); echo "accepted: $label ($count events)" ;;
     reject:*)
       rejected=$((rejected + 1))
       first=${res#reject:}
