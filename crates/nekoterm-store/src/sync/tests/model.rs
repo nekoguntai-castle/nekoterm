@@ -510,7 +510,6 @@ fn model_of_passwords_keeps_the_rest_of_the_rules() {
 }
 
 #[test]
-#[ignore = "bug: a password differing from the file's is dropped with no question when its bookmark is in the diff (NEKOTERM_SYNC_MODEL_CASES=400 finds it)"]
 fn model_of_passwords_never_drops_one_silently() {
     run_all(true, true);
 }
@@ -589,7 +588,6 @@ fn run_setup() -> Model {
 }
 
 #[test]
-#[ignore = "bug: a title pulled into a bookmark whose password was rotated here replaces the password with no question"]
 fn a_pulled_title_does_not_replace_a_password_rotated_here() {
     let mut m = synced_pair();
     let id = m.ids[0].clone();
@@ -615,7 +613,6 @@ fn a_pulled_title_does_not_replace_a_password_rotated_here() {
 }
 
 #[test]
-#[ignore = "bug: a device that never synced passwords pushes its own over the file's with no question"]
 fn a_first_include_sync_does_not_overwrite_the_files_password() {
     let mut m = synced_pair();
     let id = m.ids[0].clone();
@@ -642,4 +639,141 @@ fn a_first_include_sync_does_not_overwrite_the_files_password() {
         "the file's password became {:?} and the plan asked nothing",
         file_password(&m, &id)
     );
+}
+
+fn rotate(m: &Model, d: usize, id: &str, pw: &str) {
+    let dev = &m.devs[d];
+    dev.store
+        .save_secret(&dev.vault, &SecretKey::password(id), &pw.into(), None)
+        .expect("save");
+}
+
+#[test]
+fn a_slot_is_judged_against_the_last_synced_value() {
+    use SlotDecision::*;
+    assert_eq!(decide_slot(Some("a"), "x", "x"), Same);
+    assert_eq!(decide_slot(None, "x", "x"), Same);
+    // No baseline and a difference: ask.
+    assert_eq!(decide_slot(None, "x", "y"), Conflict);
+    // Only the file changed / only this computer changed.
+    assert_eq!(decide_slot(Some("x"), "x", "y"), Pull);
+    assert_eq!(decide_slot(Some("y"), "x", "y"), Push);
+    // Both changed.
+    assert_eq!(decide_slot(Some("a"), "x", "y"), Conflict);
+}
+
+#[test]
+fn only_the_file_changing_a_password_pulls_it() {
+    let mut m = synced_pair();
+    let id = m.ids[0].clone();
+    let mut rng = Rng::new(4);
+    rotate(&m, 0, &id, "pw-a");
+    let run = m.make_run(0, true, &mut rng, Some(true));
+    m.apply(0, run);
+    let run = m.make_run(1, true, &mut rng, Some(true));
+    assert!(run.plan.conflicts.is_empty());
+    assert_eq!(run.plan.secrets_pull_count(), 1);
+    m.apply(1, run);
+    assert_eq!(m.secret(1, 0).as_deref(), Some("pw-a"));
+    assert_eq!(file_password(&m, &id).as_deref(), Some("pw-a"));
+}
+
+#[test]
+fn only_this_computer_changing_a_password_pushes_it() {
+    let mut m = synced_pair();
+    let id = m.ids[0].clone();
+    let mut rng = Rng::new(5);
+    rotate(&m, 1, &id, "pw-b");
+    let run = m.make_run(1, true, &mut rng, Some(true));
+    assert!(run.plan.conflicts.is_empty());
+    assert_eq!(run.plan.secrets_push_count(), 1);
+    m.apply(1, run);
+    assert_eq!(file_password(&m, &id).as_deref(), Some("pw-b"));
+}
+
+#[test]
+fn a_password_changed_on_both_sides_is_asked_and_the_answer_decides() {
+    for keep_local in [true, false] {
+        let mut m = synced_pair();
+        let id = m.ids[0].clone();
+        let mut rng = Rng::new(6);
+        rotate(&m, 0, &id, "pw-a");
+        let run = m.make_run(0, true, &mut rng, Some(true));
+        m.apply(0, run);
+        rotate(&m, 1, &id, "pw-b");
+        let run = m.make_run(1, true, &mut rng, Some(keep_local));
+        assert_eq!(run.plan.conflicts.len(), 1);
+        m.apply(1, run);
+        let want = if keep_local { "pw-b" } else { "pw-a" };
+        assert_eq!(file_password(&m, &id).as_deref(), Some(want));
+        assert_eq!(m.secret(1, 0).as_deref(), Some(want));
+    }
+}
+
+#[test]
+fn a_password_conflict_beside_a_title_change_keeps_the_title_merge() {
+    // Device 0 renames and rotates; device 1 rotates too. The question is about the password
+    // only: the rename is pulled whatever the answer, and "keep both" is not offered.
+    for keep_local in [true, false] {
+        let mut m = synced_pair();
+        let id = m.ids[0].clone();
+        let mut rng = Rng::new(7);
+        let mut b = m.devs[0].store.get_bookmark(&id).expect("get");
+        b.title = "renamed".into();
+        m.devs[0].store.update_bookmark(&b).expect("update");
+        rotate(&m, 0, &id, "pw-a");
+        let run = m.make_run(0, true, &mut rng, Some(true));
+        m.apply(0, run);
+        rotate(&m, 1, &id, "pw-b");
+        let run = m.make_run(1, true, &mut rng, Some(keep_local));
+        assert_eq!(run.plan.conflicts.len(), 1);
+        assert!(run.plan.conflicts[0].secret_only);
+        assert!(!run.plan.conflicts[0].supports_keep_both());
+        m.apply(1, run);
+        assert_eq!(m.title(1, 0).as_deref(), Some("renamed"));
+        let want = if keep_local { "pw-b" } else { "pw-a" };
+        assert_eq!(m.secret(1, 0).as_deref(), Some(want));
+        assert_eq!(file_password(&m, &id).as_deref(), Some(want));
+    }
+}
+
+#[test]
+fn a_run_without_passwords_leaves_the_password_baselines() {
+    let mut m = synced_pair();
+    let id = m.ids[0].clone();
+    let mut rng = Rng::new(8);
+    let before = load_sync_state(&m.devs[1].dir)
+        .expect("load")
+        .expect("state")
+        .password_baseline;
+    assert!(before.get(&SecretKey::password(&id)).is_some());
+    rotate(&m, 0, &id, "pw-a");
+    let run = m.make_run(0, true, &mut rng, Some(true));
+    m.apply(0, run);
+    rotate(&m, 1, &id, "pw-b");
+    let run = m.make_run(1, false, &mut rng, Some(true));
+    m.apply(1, run);
+    let after = load_sync_state(&m.devs[1].dir)
+        .expect("load")
+        .expect("state")
+        .password_baseline;
+    assert_eq!(before, after);
+}
+
+#[test]
+fn a_state_file_from_before_the_field_loads_and_holds_no_password() {
+    let m = synced_pair();
+    let dir = &m.devs[1].dir;
+    let text = std::fs::read_to_string(dir.join(SYNC_STATE_FILE)).expect("read");
+    assert!(!text.contains("pw-1"), "a password is in the state file");
+    let mut v: Value = serde_json::from_str(&text).expect("json");
+    assert!(v
+        .as_object_mut()
+        .expect("object")
+        .remove("password_baseline")
+        .is_some());
+    std::fs::write(dir.join(SYNC_STATE_FILE), v.to_string()).expect("write");
+    let st = load_sync_state(dir).expect("load").expect("state");
+    assert_eq!(st.password_baseline, PasswordBaseline::default());
+    assert!(!format!("{st:?}").contains("pw-1"));
 }

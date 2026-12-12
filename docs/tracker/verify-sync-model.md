@@ -15,14 +15,16 @@ of what is left out: `specs/README.md`, "Sync.tla".
 
 ## Follow-ups
 
-- Confirmed: a password differing from the file's is replaced with no question when its bookmark is
-  in the diff (a pulled title with a password rotated here; ignored test
-  `a_pulled_title_does_not_replace_a_password_rotated_here`, and the random
-  `model_of_passwords_never_drops_one_silently`). Fix needs a stored password baseline (a hash per
-  bookmark and slot in `sync-state.json`) and a conflict for bookmarks in the diff (`Strict` in the spec).
-- Confirmed: a device that never synced passwords has `baseline_revision == remote revision`, so
-  its first include sync pushes its own password over the file's with no question (ignored test
-  `a_first_include_sync_does_not_overwrite_the_files_password`; same fix).
+- Fixed on `fix/sync-password-baseline`: a password differing from the file's was replaced with no
+  question when its bookmark was in the diff (a pulled title with a password rotated here). Each
+  password slot is now judged against a keyed hash of its value at the last sync with passwords
+  (`password_baseline` in `sync-state.json`), in the diff or not (`Strict` in the spec). Tests
+  `a_pulled_title_does_not_replace_a_password_rotated_here` and
+  `model_of_passwords_never_drops_one_silently` are no longer ignored.
+- Fixed on the same branch: a device that never synced passwords had `baseline_revision == remote
+  revision`, so its first include sync pushed its own password over the file's with no question.
+  With no recorded value for a slot, a differing password is now a question
+  (`a_first_include_sync_does_not_overwrite_the_files_password`).
 - Plausible: the recorded stamp is read after the apply (`start_apply`, `run_auto_sync_worker`), so
   another device's write in between is recorded as synced and the poll never pulls it. Fix: take
   the stamp from the apply (the file it wrote or validated).
@@ -30,7 +32,7 @@ of what is left out: `specs/README.md`, "Sync.tla".
 
 ## State
 
-TLC in CI (workflow_dispatch on this branch): `Sync.cfg` pass (9.6M states, 39-44 s), `SyncSecretsStrict.cfg` pass (1.0M, 5 s), `SyncLiveFixed.cfg` pass (1 s), `SyncBig.cfg` pass (98M states, 465 s; nightly), and the three known failures found as expected (`SyncStampOrder`, `SyncSecrets`, `SyncLive`, 1-3 s each). Mutation check: dropping the stamp check in Apply makes `RevisionsGrow` fail. Model test: 24 sequences in about 4 s; 3 ignored bug tests. No product fix made (the two password findings wait for an owner decision). Remains: open the PR.
+TLC in CI (workflow_dispatch on this branch): `Sync.cfg` pass (9.6M states, 39-44 s), `SyncSecretsStrict.cfg` pass (1.0M, 5 s), `SyncLiveFixed.cfg` pass (1 s), `SyncBig.cfg` pass (98M states, 465 s; nightly), and the three known failures found as expected (`SyncStampOrder`, `SyncSecrets`, `SyncLive`, 1-3 s each). Mutation check: dropping the stamp check in Apply makes `RevisionsGrow` fail. Model test: 24 sequences in about 4 s; the two password findings are fixed on `fix/sync-password-baseline` (no ignored tests left). Remains: open the PR.
 
 ## Review notes (independent read-only review)
 
