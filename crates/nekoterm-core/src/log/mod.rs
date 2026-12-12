@@ -1829,3 +1829,38 @@ mod tests {
         }
     }
 }
+
+/// Kani proofs (`cargo kani -p nekoterm-core`, nightly CI job `kani`; see specs/README.md).
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Any `u64` second count gives a valid civil time (month 1-12, day 1-31, hour/minute/second in
+    /// range) with no arithmetic overflow in the date algorithm.
+    #[kani::proof]
+    fn format_timestamp_parts_fields_in_range() {
+        let secs: u64 = kani::any();
+        let (_year, month, day, hour, min, sec) = format_timestamp_parts(secs);
+        assert!((1..=12).contains(&month));
+        assert!((1..=31).contains(&day));
+        assert!(hour < 24 && min < 60 && sec < 60);
+    }
+
+    /// The stack formatter yields a string exactly for years 0000-9999 (up to 253402300799 seconds
+    /// since the epoch), never panics for `subsec_millis` values (< 1000), and writes digits only
+    /// into the digit positions.
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn format_timestamp_stack_total_and_digits() {
+        let secs: u64 = kani::any();
+        let millis: u32 = kani::any();
+        kani::assume(millis < 1000);
+        let r = format_timestamp_stack(secs, millis);
+        assert_eq!(r.is_some(), secs <= 253_402_300_799);
+        if let Some(b) = r {
+            for i in [1, 2, 3, 4, 6, 7, 9, 10, 12, 13, 15, 16, 18, 19, 21, 22, 23] {
+                assert!(b[i].is_ascii_digit());
+            }
+        }
+    }
+}

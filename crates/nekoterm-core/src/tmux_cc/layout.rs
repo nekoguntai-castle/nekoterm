@@ -699,3 +699,73 @@ mod tests {
 
     mod props;
 }
+
+/// Kani proofs (`cargo kani -p nekoterm-core`, nightly CI job `kani`; see specs/README.md).
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    fn pane(id: u64, width: u16, height: u16) -> TmuxLayoutNode {
+        TmuxLayoutNode::Pane {
+            id: TmuxPaneId(id),
+            width,
+            height,
+            x: 0,
+            y: 0,
+        }
+    }
+
+    /// Two panes whose extents along the split axis are both 0 (any other field): two equal shares of
+    /// 0.5. The general branch divides symbolic `f32` values, which ran out of memory in the solver, so
+    /// it stays covered by the unit tests only.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn split_ratios_of_zero_extents_are_equal_shares() {
+        let horizontal: bool = kani::any();
+        let (other0, other1): (u16, u16) = (kani::any(), kani::any());
+        let (width0, height0, width1, height1) = if horizontal {
+            (0, other0, 0, other1)
+        } else {
+            (other0, 0, other1, 0)
+        };
+        let node = TmuxLayoutNode::Split {
+            axis: if horizontal {
+                TmuxSplitAxis::Horizontal
+            } else {
+                TmuxSplitAxis::Vertical
+            },
+            width: kani::any(),
+            height: kani::any(),
+            x: 0,
+            y: 0,
+            children: vec![pane(0, width0, height0), pane(1, width1, height1)],
+        };
+        let ratios = node.split_ratios();
+        assert_eq!(ratios.as_deref(), Some(&[0.5f32, 0.5][..]));
+        std::mem::forget(node);
+    }
+
+    /// A single pane has no split ratios.
+    #[kani::proof]
+    fn leaf_has_no_ratios() {
+        assert!(pane(0, kani::any(), kani::any()).split_ratios().is_none());
+    }
+
+    /// Four ASCII bytes parse to a value only when all are hex digits, and then to their hex value.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn parse_hex_u16_4_matches_hex_digits() {
+        let raw: [u8; 4] = kani::any();
+        kani::assume(raw.iter().all(|b| b.is_ascii()));
+        let s = std::str::from_utf8(&raw).unwrap_or_default();
+        let v = parse_hex_u16_4(s);
+        let all_hex = raw.iter().all(|b| b.is_ascii_hexdigit());
+        assert_eq!(v.is_some(), all_hex);
+        if let Some(v) = v {
+            for (i, b) in raw.iter().enumerate() {
+                let d = (*b as char).to_digit(16).unwrap_or(0);
+                assert_eq!(u32::from(v >> (12 - 4 * i as u32)) & 0xf, d);
+            }
+        }
+    }
+}
