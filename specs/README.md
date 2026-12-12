@@ -504,3 +504,33 @@ Not modelled / known gaps:
 * Block content that is not valid UTF-8 is made lossy (`U+FFFD`), by design; the model expects it.
 * Memory is checked as buffer sizes against the caps, not as heap use; the largest holdings are one
   response (16 MiB), one line (256 KiB) and two layout strings of up to 256 KiB per window.
+
+## Kani: bounded proofs of small pure functions
+
+`#[cfg(kani)] mod proofs` blocks next to the functions; the `kani` job of the `formal` workflow
+runs `scripts/ci/kani.sh` (every harness on its own, `cargo kani --harness`, 10 minute limit each), nightly and
+on manual dispatch only (Kani 0.68.0, pinned; it downloads its own nightly toolchain, CI only).
+Kani cannot run on the Windows laptop. The cfg is declared to rustc's check-cfg in each crate's
+`[lints.rust]`, so stable builds, clippy and tests do not see the harnesses.
+
+| Harness | File | Property | Bound |
+| --- | --- | --- | --- |
+| `incomplete_tail_len_is_bounded_and_a_real_prefix` | `core/src/utf8.rs` | tail held back by the pty output coalescer is at most 3 and at most the buffer (so `flush` cannot underflow); a non-zero tail is a lead byte plus continuation bytes, still incomplete | buffers of 0 to 6 bytes |
+| `crc16_table_equals_bitwise` | `core/src/inband/crc.rs` | table CRC-16 equals the bitwise definition | any start value, 0 to 3 bytes |
+| `crc32_remainder_equals_bitwise` | same | the CRC-32 byte-wise (remainder) path equals the bitwise definition | any register, 2 bytes |
+| `format_timestamp_parts_fields_in_range` | `core/src/log/mod.rs` | no overflow; month 1-12, day 1-31, h/m/s in range | any `u64` |
+| `format_timestamp_stack_total_and_digits` | same | `Some` exactly up to year 9999; digits only in digit positions | any `u64`, millis < 1000 |
+| `split_ratios_of_zero_extents_are_equal_shares` | `core/src/tmux_cc/layout.rs` | two panes with zero extent give [0.5, 0.5] | 2 panes, any other field (the non-zero branch divides symbolic `f32`, which ran out of memory in CBMC: unit tests only) |
+| `leaf_has_no_ratios`, `parse_hex_u16_4_matches_hex_digits` | same | leaf gives `None`; hex parse agrees with the digits | 4 ASCII bytes |
+| `is_port_means_one_to_five_digits` | `report/src/redact.rs` | true only for 1 to 5 ASCII digits | ASCII, up to 7 bytes |
+
+Tried and dropped (each hit the 600 s limit or ran out of memory in CBMC): the slicing-by-4 chunk step of
+`crc32_update` against the bitwise CRC-32 (4 bytes, even with the start register fixed, also with kissat),
+`split_host_port` (3 to 7 ASCII bytes), and the non-zero branch of `split_ratios` (symbolic `f32`
+division, out of memory). These stay covered by unit tests (published CRC vectors, redaction tests, layout tests).
+
+Not covered: `pty/coalesce.rs` `Out` itself (it needs `Instant::now()` and `BytesMut`; only the
+UTF-8 tail arithmetic it relies on is proved); the layout string parser; the whole of the
+redactor (strings built with `format!` and char iteration are too costly for Kani; the proofs cover
+only the host/port helpers); non-ASCII input in the redactor helpers; anything beyond the bounds
+above (the proofs say nothing about longer inputs).

@@ -274,3 +274,31 @@ mod tests {
         }
     }
 }
+
+/// Kani proofs (`cargo kani -p nekoterm-core`, nightly CI job `kani`; see specs/README.md).
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// For every buffer of up to 6 bytes: the held tail never exceeds 3 bytes or the buffer (so
+    /// `pty/coalesce.rs` `flush` computing `pending.len() - hold` cannot underflow), and a
+    /// non-zero tail is a lead byte followed only by continuation bytes, still short of its length.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn incomplete_tail_len_is_bounded_and_a_real_prefix() {
+        let raw: [u8; 6] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= 6);
+        let buf = &raw[..n];
+        let t = incomplete_tail_len(buf);
+        assert!(t <= 3);
+        assert!(t <= n);
+        if t > 0 {
+            let tail = &buf[n - t..];
+            let total = sequence_len(tail[0]);
+            assert!(total.is_some());
+            assert!(t < total.unwrap_or(0));
+            assert!(tail[1..].iter().all(|&b| is_continuation(b)));
+        }
+    }
+}
