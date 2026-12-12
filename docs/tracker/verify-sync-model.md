@@ -29,7 +29,11 @@ of what is left out: `specs/README.md`, "Sync.tla".
   the vault or keychain, never in `sync-state.json`). Not done: a bookmark deleted on one side
   while its password changed on the other is still decided by the delete (the model has no
   delete-versus-password case); a whole-bookmark conflict (both sides changed the bookmark)
-  answers every password slot with the bookmark's answer, with no per-slot question.
+  answers every password slot with the bookmark's answer, with no per-slot question. Not done
+  either: the mirror of the destination question (this side pushes a new destination while the
+  other side rotated the password of the old one) is decided by the push, and the old password
+  in the file is replaced (a plan warning says so only for a slot the file holds for another
+  destination).
 - Plausible: the recorded stamp is read after the apply (`start_apply`, `run_auto_sync_worker`), so
   another device's write in between is recorded as synced and the poll never pulls it. Fix: take
   the stamp from the apply (the file it wrote or validated).

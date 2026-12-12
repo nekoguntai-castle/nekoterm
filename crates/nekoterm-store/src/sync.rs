@@ -415,7 +415,8 @@ fn mac_hex(bytes: &[u8]) -> String {
     s
 }
 
-/// The key the password hashes are made with, held in memory only.
+/// The key the password hashes are made with, held in memory only (`Clone` because a plan is
+/// cloneable; each copy is wiped on drop).
 #[derive(Clone)]
 struct PwKey(zeroize::Zeroizing<[u8; crypto::KEY_LEN]>);
 
@@ -430,7 +431,13 @@ impl PwKey {
     fn derive(store: &Store, secrets: &dyn SecretStore) -> Result<Self> {
         let bk = crate::binding::binding_key(store, secrets, true)?
             .ok_or_else(|| Error::Crypto("no binding key".into()))?;
-        let sub = crypto::binding_mac(&bk, "sync", "password-baseline", "subkey-v1", "")?;
+        let sub = zeroize::Zeroizing::new(crypto::binding_mac(
+            &bk,
+            "sync",
+            "password-baseline",
+            "subkey-v1",
+            "",
+        )?);
         let mut out = zeroize::Zeroizing::new([0u8; crypto::KEY_LEN]);
         if sub.len() != crypto::KEY_LEN {
             return Err(Error::Crypto("bad subkey".into()));
@@ -562,6 +569,33 @@ fn read_state_file(p: &Path) -> Result<Option<SyncState>> {
 /// the higher one wins, so a stale sidecar that could not be removed never overrides a newer
 /// state file. An unreadable sidecar is ignored.
 pub fn load_sync_state(state_dir: &Path) -> Result<Option<SyncState>> {
+    let st = load_sync_state_raw(state_dir)?;
+    let Some(mut st) = st else {
+        return Ok(None);
+    };
+    // A file from before the hash key moved to the secret store holds that key next to the
+    // hashes: rewrite it without both right away (best effort; a failed save leaves the file
+    // and does not fail the load). The old hashes could never match again.
+    if has_legacy_key(&state_file_path(state_dir)) || has_legacy_key(&pending_state_path(state_dir))
+    {
+        st.password_baseline.hashes.clear();
+        let _ = save_sync_state(state_dir, &st);
+    }
+    Ok(Some(st))
+}
+
+fn has_legacy_key(p: &Path) -> bool {
+    sync_fs::read_regular_bounded(p, MAX_SYNC_FILE_BYTES)
+        .ok()
+        .and_then(|(b, _)| serde_json::from_slice::<Value>(&b).ok())
+        .is_some_and(|v| {
+            v.get("password_baseline")
+                .and_then(|p| p.get("key"))
+                .is_some()
+        })
+}
+
+fn load_sync_state_raw(state_dir: &Path) -> Result<Option<SyncState>> {
     let pending = read_state_file(&pending_state_path(state_dir))
         .ok()
         .flatten();
@@ -2066,6 +2100,7 @@ pub fn prepare_sync(
     let mut secrets_to_push = BTreeSet::new();
     let mut secrets_to_pull = BTreeSet::new();
     let mut secret_conflict_keys: BTreeMap<String, Vec<SecretKey>> = BTreeMap::new();
+    let mut stale_dest_warnings: Vec<String> = Vec::new();
     let mut local_secret_digest = None;
     if opts.include_secrets {
         let sec = opts
@@ -2167,14 +2202,18 @@ pub fn prepare_sync(
                     );
                 match (local_read, valid_remote) {
                     (SecretRead::Value(_), None) => {
-                        // The file holds this slot but for another destination: ask, never
-                        // overwrite it.
+                        // The file may hold this slot for another destination. That value cannot be
+                        // used for this bookmark (a password belongs to its destination, so taking
+                        // it is refused and a "keep the file's" answer could never work), so this
+                        // computer's replaces it, and the plan says so.
                         if remote_secret_hashes.contains_key(&(key.owner.clone(), key.slot.clone()))
                         {
-                            conflict_keys.push(key);
-                        } else {
-                            secrets_to_push.insert(key);
+                            stale_dest_warnings.push(format!(
+                                "{:?}: the shared file's saved password is for another destination and will be replaced by this computer's",
+                                b.title
+                            ));
                         }
+                        secrets_to_push.insert(key);
                     }
                     (SecretRead::Absent, Some(_)) => {
                         secrets_to_pull.insert(key);
@@ -2215,8 +2254,9 @@ pub fn prepare_sync(
 
     let actions = diff.actions;
     let conflicts = diff.conflicts;
-    let risk_warnings =
+    let mut risk_warnings =
         compute_risk_warnings(&local_doc, remote_doc.as_ref(), &actions, &conflicts);
+    risk_warnings.extend(stale_dest_warnings);
 
     let remote_had_secrets = remote_doc.as_ref().is_some_and(|d| d.secrets.is_some());
     let next_revision = baseline_revision
