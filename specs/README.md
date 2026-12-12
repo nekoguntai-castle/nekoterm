@@ -352,3 +352,67 @@ RUSTFLAGS="--cfg nekoterm_loom" cargo test -p nekoterm-store --lib --release lea
 The preemption bound is 6 (`LOOM_MAX_PREEMPTIONS` overrides it); the eight tests explore up to about 7,400
 interleavings each and finish in about a second after the build. Only `--lib` works under `--cfg nekoterm_loom` (the cfg is `nekoterm_loom`, not `loom`, so other crates that react to `cfg(loom)` build normally; loom is a dev-dependency, so the plain library build and `--all-targets` do not compile with the flag). CI runs them in the `loom` job of
 `.forgejo/workflows/formal.yml`.
+
+## Sync.tla: encrypted file sync between two devices
+
+Code: `crates/nekoterm-store/src/sync.rs` (`prepare_sync`, `apply_sync`, the sync-state baseline),
+`sync_fs.rs`, and in the app `sync_auto.rs` (`AutoSyncGuard`: `observe_remote_stamp`, `start_run`,
+`accept_completion`) with `sync_ui.rs` and `window_hub.rs` (where runs start and finish).
+
+Two devices and one sync file. Per device one synced entity (a bookmark: absent, or a token for its
+content), one saved password, a baseline (the entity and the file's revision at the last sync) and
+a flag "include passwords". A run is a slot: a manual one (the dialog plans, later the user starts
+it) or the automatic one (the poll or a local edit starts it, it plans inside the worker, never
+includes passwords and never answers a conflict). `apply_sync` is one step (it holds `APPLY_LOCK`,
+re-checks the file stamp and the local data, writes the file, commits locally); reading the stamp
+after the apply, and the app recording it when the run completes, are steps of their own. So plans
+overlap with edits, with the other device's writes and with the device's other run.
+
+The model-based test `crates/nekoterm-store/src/sync/tests/model.rs` drives the real
+`prepare_sync` and `apply_sync` on two in-memory stores (each with its own vault, never the OS
+keychain) and one temporary sync file, through seeded random sequences of the model's actions
+(two bookmarks, title edits, deletes, password changes, include on and off, manual and automatic
+plans that are applied later). After every apply it checks that the plan was refused exactly when
+the file or the local titles had changed since it was made, that each entity equals the three-way
+merge of the plan's values (a conflict is in the plan), that a run without passwords left them
+alone, and that no password was dropped without a question; at the end both devices sync until
+nothing is left and must hold the file's content. 24 sequences of 40 steps take about 4 s; set
+`NEKOTERM_SYNC_MODEL_CASES` to run more and `NEKOTERM_SYNC_MODEL_SEED` to replay one.
+
+Must never happen:
+
+| Name | In plain words |
+| --- | --- |
+| `NoSilentEntityLoss` | An entity value is dropped only if it is the baseline (the other side moved on from it) or the user answered a conflict. |
+| `NoSilentSecretLoss` | A password is dropped only if it is the one both sides had at the last include sync, or the user was asked. |
+| `StampNeverBack` | The stamp the app records as "already synced" never goes back. |
+| `RevisionsGrow` (action property) | The file's revision and stamp, and each baseline revision, only grow. |
+| `Converges` (liveness) | With edits stopped and automatic runs only, the devices end with the file's content (or a conflict waits for the user). |
+
+Configs. `Sync.cfg` (pr): safety for the code's rules without passwords and with the stamp taken
+from the apply. `SyncSecretsStrict.cfg` (pr): passwords compared with the value both sides had at
+the last include sync (`Strict`), which no silent drop can get past. `SyncLiveFixed.cfg` (pr).
+`SyncBig.cfg` (nightly): one manual run per device, passwords with the strict rule, five values (measured in CI: 98M states, 465 s). Measured in CI: `Sync.cfg` 9.6M states, 39-44 s; `SyncSecretsStrict.cfg` 1.0M, 5 s; the liveness configs and the three known failures 1-3 s each.
+
+Findings (the `fail:` lines in `models.txt` keep them visible; each is a tracker follow-up in
+`docs/tracker/verify-sync-model.md`):
+
+- `SyncSecrets.cfg`, `NoSilentSecretLoss` (confirmed on the code by the ignored tests
+  `a_pulled_title_does_not_replace_a_password_rotated_here` and
+  `a_first_include_sync_does_not_overwrite_the_files_password`): the password comparison in
+  `prepare_sync` only looks at bookmarks that are not in the diff, and decides a differing pair by
+  `remote_rev == baseline_revision`, which a device that never synced passwords satisfies as well.
+  A bookmark in the diff takes the winning side's password with no question.
+- `SyncStampOrder.cfg`, `StampNeverBack` (plausible; benign): `accept_completion` orders by start,
+  the stamp is read in the worker, so an older run can record an older stamp after a newer one.
+  Cost: one redundant poll cycle.
+- `SyncLive.cfg`, `Converges` (plausible; needs the other device to write in the window between
+  the apply and the stamp read): the stamp is read from the file after the apply
+  (`inspect_sync_header` in `start_apply`, `stat_remote_file` in the auto worker), so a write by the
+  other device in between is recorded as "already synced" and the poll never pulls it.
+
+Left out: several entities and all entity kinds, Keep both, the two-poll settling of the stamp, the
+tear between the stamp check and the rename (two devices writing within microseconds can lose one
+update; no check can prevent it in a shared folder), failures other than a stale plan, the vault
+lock, remembered passphrases, clocks and `updated_at_ms`, the sidecar of the sync state. The Rust
+test does not drive `AutoSyncGuard` (it lives in the app crate and its completion handlers need gpui).
