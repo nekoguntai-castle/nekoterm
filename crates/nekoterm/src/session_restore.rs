@@ -486,6 +486,44 @@ pub fn capture_tab(
     })
 }
 
+/// One live tab, as [`capture_window`] reads it.
+pub struct LiveTab<'a> {
+    /// The tab's layout, or None when it has none to capture.
+    pub layout: Option<Layout>,
+    pub title: &'a str,
+    pub name: Option<&'a str>,
+    /// The tab the saved session marks as active.
+    pub shown: bool,
+}
+
+/// One window's tabs for the snapshot, in order: each live tab through [`capture_tab`]. At most
+/// [`MAX_TABS`] captured tabs are kept; `active` is the shown tab's place among those kept.
+pub fn capture_window<'a>(
+    tabs: impl IntoIterator<Item = LiveTab<'a>>,
+    source_of: &dyn Fn(PaneId) -> SessionLeafSource,
+) -> SessionWindow {
+    let mut out = Vec::new();
+    let mut active = 0usize;
+    for tab in tabs {
+        if out.len() >= MAX_TABS {
+            break;
+        }
+        let Some(layout) = tab.layout else { continue };
+        let Some(restored) = capture_tab(&layout, tab.title, tab.name, source_of) else {
+            continue;
+        };
+        if tab.shown {
+            active = out.len();
+        }
+        out.push(restored);
+    }
+    SessionWindow {
+        active,
+        tabs: out,
+        bounds: None,
+    }
+}
+
 impl SessionSnapshot {
     pub fn build(tabs: Vec<RestoredTab>, active: usize) -> Self {
         let tabs: Vec<RestoredTab> = tabs.into_iter().take(MAX_TABS).collect();
