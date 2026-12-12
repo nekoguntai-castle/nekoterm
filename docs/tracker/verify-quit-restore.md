@@ -31,3 +31,11 @@ see `specs/README.md`, "Quit and restore order".
 - The model sim repeats the `AppQuit` window glue field by field (`collect_restart_records`,
   gateway teardown); a gpui test of `quit_now_all` would need a throwaway data directory (it
   writes the real one).
+
+## Not covered
+
+- The model's `Sim` effects are separate from `AppQuit`, so a reorder inside
+  `AppQuit::snapshot` / `AppQuit::teardown` is guarded only by the types (a teardown needs the
+  `SnapshotTaken` proof), not by the model.
+- Counts read from the two restore files are untrusted: all arithmetic on them saturates (tests
+  `a_huge_dropped_count_saturates`, `huge_dropped_counts_saturate`).

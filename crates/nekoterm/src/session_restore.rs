@@ -156,7 +156,9 @@ pub struct LeftOut {
 
 impl LeftOut {
     pub fn total(&self) -> usize {
-        self.unreadable + self.over_tab_limit + self.over_window_limit
+        self.unreadable
+            .saturating_add(self.over_tab_limit)
+            .saturating_add(self.over_window_limit)
     }
 
     /// The one line the restore shows, or None when nothing was left out.
@@ -673,8 +675,8 @@ fn parse_inner(bytes: &[u8]) -> Option<(Option<SessionSnapshot>, LeftOut)> {
             .sum::<usize>();
     left_out.over_window_limit += cleaned_tabs.saturating_sub(kept);
     // What the writer could not keep, said when it wrote (not counted twice if written again).
-    left_out.over_tab_limit += saved_tabs;
-    left_out.over_window_limit += saved_window_tabs;
+    left_out.over_tab_limit = left_out.over_tab_limit.saturating_add(saved_tabs);
+    left_out.over_window_limit = left_out.over_window_limit.saturating_add(saved_window_tabs);
     snap.dropped_tabs = 0;
     snap.dropped_window_tabs = 0;
     snap.left_out = left_out.clone();
@@ -1320,6 +1322,23 @@ mod tests {
             tabs: names.iter().map(|n| tab(n)).collect(),
             bounds: None,
         }
+    }
+
+    /// A hand-edited file with huge counts must not panic or wrap.
+    #[test]
+    fn huge_dropped_counts_saturate() {
+        let mut v: serde_json::Value = serde_json::from_slice(
+            &SessionSnapshot::build_windows(vec![win(&["a"], 0)]).to_bytes(),
+        )
+        .expect("json");
+        v["dropped_tabs"] = serde_json::json!(usize::MAX);
+        v["dropped_window_tabs"] = serde_json::json!(usize::MAX);
+        let (back, left) = parse_counted(&serde_json::to_vec(&v).expect("bytes"));
+        assert!(back.is_some());
+        assert_eq!(left.over_tab_limit, usize::MAX);
+        assert_eq!(left.over_window_limit, usize::MAX);
+        assert_eq!(left.total(), usize::MAX);
+        assert!(left.message().is_some());
     }
 
     /// Quit-restore model: what `build_windows` cuts is said when the file is read.
