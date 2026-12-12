@@ -31,3 +31,10 @@ of what is left out: `specs/README.md`, "Sync.tla".
 ## State
 
 TLC in CI (workflow_dispatch on this branch): `Sync.cfg` pass (9.6M states, 39-44 s), `SyncSecretsStrict.cfg` pass (1.0M, 5 s), `SyncLiveFixed.cfg` pass (1 s), `SyncBig.cfg` pass (98M states, 465 s; nightly), and the three known failures found as expected (`SyncStampOrder`, `SyncSecrets`, `SyncLive`, 1-3 s each). Mutation check: dropping the stamp check in Apply makes `RevisionsGrow` fail. Model test: 24 sequences in about 4 s; 3 ignored bug tests. No product fix made (the two password findings wait for an owner decision). Remains: open the PR.
+
+## Review notes (independent read-only review)
+
+- The passing configs (`Sync.cfg`, `SyncSecretsStrict.cfg`, `SyncBig.cfg`) use `StatAfter=FALSE` and `Monotone=TRUE`, the fixed stamp behaviour. Only `SyncStampOrder.cfg` and `SyncLive.cfg` model the stamp behaviour of today's code.
+- Simplification: when a pulled bookmark has no password in the file, the model writes the local password into the file. The code writes none and keeps the local password locally. No password is lost either way, so the loss properties are unaffected.
+- Not modelled: cross-entity effects in `build_merged_model` (groups, profiles); the model has one entity and one password slot set.
+- The Rust model test checks that no password is dropped silently, not that the merged password is the right one.
