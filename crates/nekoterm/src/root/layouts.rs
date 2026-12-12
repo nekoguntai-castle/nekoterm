@@ -875,44 +875,32 @@ impl Root {
         if self.closing_window {
             return None;
         }
-        let mut tabs = Vec::new();
-        let mut active_out = 0usize;
         let shown = saved_active_tab(self.ws.active, |i| {
             let tab_id = self.ws.tabs.get(i)?.id;
             let (gateway, _) = self.tmux_virtual_tab(tab_id)?;
             self.ws.tab_index_of(gateway)
         });
-        for (i, tab) in self.ws.tabs.iter().enumerate() {
-            if tabs.len() >= session_restore::MAX_TABS {
-                break;
-            }
-            let Some(layout) = tab_capture_layout(tab) else {
-                continue;
-            };
-            let Some(restored) =
-                session_restore::capture_tab(&layout, &tab.title, tab.name.as_deref(), &|id| {
-                    if self.is_tmux_pane(id) {
-                        return SessionLeafSource::WhatsNew;
-                    }
-                    match self.ws.pane(id) {
-                        Some(ps) => self.pane_session_source(id, ps, cx),
-                        None => SessionLeafSource::WhatsNew,
-                    }
-                })
-            else {
-                continue;
-            };
-            if i == shown {
-                active_out = tabs.len();
-            }
-            tabs.push(restored);
-        }
+        let live = self
+            .ws
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, tab)| session_restore::LiveTab {
+                layout: tab_capture_layout(tab),
+                title: &tab.title,
+                name: tab.name.as_deref(),
+                shown: i == shown,
+            });
         // Its place is added by the hub, which keeps every window's (`window_hub::session_place`).
-        Some(SessionWindow {
-            active: active_out,
-            tabs,
-            bounds: None,
-        })
+        Some(session_restore::capture_window(live, &|id| {
+            if self.is_tmux_pane(id) {
+                return SessionLeafSource::WhatsNew;
+            }
+            match self.ws.pane(id) {
+                Some(ps) => self.pane_session_source(id, ps, cx),
+                None => SessionLeafSource::WhatsNew,
+            }
+        }))
     }
 
     /// Schedule a debounced background save of `session-restore.json` when tabs or splits change.
