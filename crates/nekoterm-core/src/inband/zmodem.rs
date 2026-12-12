@@ -680,6 +680,10 @@ pub struct Receiver {
     cur: Option<Cur>,
     discard: bool,
     skip_next: bool,
+    /// The whole raw ZFILE information subpacket (name, size, and lsz's files and bytes left) of
+    /// the last file answered with ZSKIP: the sender repeats the ZFILE when
+    /// that reply is lost, and the repeat must get ZSKIP again, not a second result or a transfer.
+    last_refused: Option<Vec<u8>>,
     spoke: bool,
     phase: Phase,
     rest: Vec<u8>,
@@ -712,6 +716,7 @@ impl Receiver {
             cur: None,
             discard: false,
             skip_next: false,
+            last_refused: None,
             spoke: false,
             phase: Phase::Running,
             rest: Vec::new(),
@@ -810,6 +815,15 @@ impl Receiver {
             self.hdr(io, ZNAK, 0);
             return;
         };
+        // Another file with the same name and size is a different file: only a ZFILE whose whole
+        // information subpacket is identical is the repeat of one we skipped.
+        if self.last_refused.as_deref() == Some(data) {
+            // The ZSKIP for this file was lost and the sender repeated its ZFILE: skip it again.
+            self.hdr(io, ZSKIP, 0);
+            self.st = Rx::Init;
+            return;
+        }
+        self.last_refused = Some(data.to_vec());
         if self.batch.index >= self.limits.max_files {
             self.fail(
                 io,
@@ -878,6 +892,7 @@ impl Receiver {
                 // Every received file starts from zero: no local file's length is ever
                 // reported to the remote.
                 self.batch.start_file(io, &name, info.size, 0);
+                self.last_refused = None;
                 self.cur = Some(Cur {
                     name,
                     pos: 0,
@@ -1316,6 +1331,9 @@ struct Out {
     eof: bool,
     /// ZCRC requests answered for this file.
     zcrc: u32,
+    /// The ZFILE information subpacket as first sent: a repeat must be byte for byte the same
+    /// (the receiver tells a repeat from a new file by it).
+    info: Vec<u8>,
 }
 
 /// A repeated ZRPOS for the position we restarted from within this long is ignored.
@@ -1512,6 +1530,7 @@ impl Sender {
             ahead_valid: false,
             eof: false,
             zcrc: 0,
+            info,
         });
         self.st = Tx::FileSent;
         self.need_zdata = true;
@@ -1523,11 +1542,9 @@ impl Sender {
 
     fn resend_zfile(&mut self, io: &mut Io) {
         if let Some(c) = &self.cur {
-            let left = self.files.len() + 1;
-            let info = file_info(&c.file.meta, left, self.bytes_total);
             let zf0 = if c.file.meta.resume { ZCRECOV } else { ZCBIN };
             write_bin_header(io.out, ZFILE, [0, 0, 0, zf0], self.crc32, &self.tab);
-            write_subpacket(io.out, &info, ZCRCW, self.crc32, &self.tab);
+            write_subpacket(io.out, &c.info, ZCRCW, self.crc32, &self.tab);
             self.zfile_sent_at = Some(io.now);
             self.arm(io);
         }
