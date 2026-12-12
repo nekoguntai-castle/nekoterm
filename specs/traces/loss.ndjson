@@ -1,0 +1,17 @@
+# A hand-written trace: a pooled connection is lost, the loss watcher takes it out of the index, a
+# new acquire connects a second one, and the last lease of the lost one drops. SshPoolTrace.tla
+# must accept it.
+{"pool":"hand-3","seq":1,"ev":"begin","ep":0,"kid":1,"ix":0,"fl":0,"call":1}
+{"pool":"hand-3","seq":2,"ev":"leader","ep":0,"kid":1,"ix":0,"fl":1,"call":1}
+{"pool":"hand-3","seq":3,"ev":"lead_ok","ep":0,"kid":1,"ix":0,"fl":1,"call":1}
+{"pool":"hand-3","seq":4,"ev":"still_pooled","ep":0,"kid":1,"ix":0,"fl":1,"call":1,"ok":true}
+{"pool":"hand-3","seq":5,"ev":"insert","ep":0,"kid":1,"ix":7,"fl":0,"call":1,"ok":true,"eid":7,"old":0,"old_closed":false}
+{"pool":"hand-3","seq":6,"ev":"finish","ep":0,"kid":1,"ix":7,"fl":0,"call":1}
+{"pool":"hand-3","seq":7,"ev":"loss_watch","ep":0,"kid":1,"ix":0,"fl":0,"eid":7,"rec":true,"was_index":true}
+{"pool":"hand-3","seq":8,"ev":"begin","ep":0,"kid":1,"ix":0,"fl":0,"call":2}
+{"pool":"hand-3","seq":9,"ev":"leader","ep":0,"kid":1,"ix":0,"fl":1,"call":2}
+{"pool":"hand-3","seq":10,"ev":"lead_ok","ep":0,"kid":1,"ix":0,"fl":1,"call":2}
+{"pool":"hand-3","seq":11,"ev":"still_pooled","ep":0,"kid":1,"ix":0,"fl":1,"call":2,"ok":true}
+{"pool":"hand-3","seq":12,"ev":"insert","ep":0,"kid":1,"ix":9,"fl":0,"call":2,"ok":true,"eid":9,"old":0,"old_closed":false}
+{"pool":"hand-3","seq":13,"ev":"finish","ep":0,"kid":1,"ix":9,"fl":0,"call":2}
+{"pool":"hand-3","seq":14,"ev":"drop","ep":0,"kid":1,"ix":9,"fl":0,"eid":7,"leases":0,"closed":true}

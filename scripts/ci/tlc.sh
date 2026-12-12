@@ -50,13 +50,36 @@ fi
 fetch "$tla_url" "$tla_sha" "$tools/tla2tools.jar"
 jar="$tools/tla2tools.jar"
 
+# scripts/ci/pool-trace.sh asks for the tools: eval "$(TLC_PRINT_ENV=1 bash scripts/ci/tlc.sh)".
+if [ "${TLC_PRINT_ENV:-}" = 1 ]; then
+  echo "export TLC_JAVA='$java' TLC_JAR='$jar'"
+  exit 0
+fi
+export TLC_JAVA="$java" TLC_JAR="$jar"
+
 filter="${1:-}"
 failures=0
 tier="${TLC_TIER:-pr}"
-while read -r spec cfg expected when; do
+while read -r spec cfg expected when trace; do
   case "$spec" in ''|'#'*) continue ;; esac
   if [ "$when" = nightly ] && [ "$tier" != nightly ]; then echo "not run: $cfg (nightly only)"; continue; fi
   if [ -n "$filter" ] && [[ "$spec $cfg" != *"$filter"* ]]; then continue; fi
+  if [ -n "$trace" ]; then
+    # Trace validation (specs/SshPoolTrace.tla), the fifth column is trace=<file under specs/>:
+    # "pass" means every run in the file is a behaviour of the spec, "fail:<what>" that none is
+    # (the first event no behaviour matches is printed either way).
+    case "$trace" in trace=*) ;; *) echo "FAIL: $cfg: bad fifth column '$trace'" >&2; failures=$((failures + 1)); continue ;; esac
+    echo "== $spec on ${trace#trace=} (expected: $expected)"
+    mode=accept
+    [[ "$expected" == fail:* ]] && mode=reject
+    if bash scripts/ci/pool-trace.sh --expect "$mode" "specs/${trace#trace=}" </dev/null; then
+      echo "ok: ${trace#trace=}"
+    else
+      echo "FAIL: ${trace#trace=}"
+      failures=$((failures + 1))
+    fi
+    continue
+  fi
   meta="$tools/states/${cfg%.cfg}"
   rm -rf "$meta"
   echo "== $spec with $cfg (expected: $expected)"

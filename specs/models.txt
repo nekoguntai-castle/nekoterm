@@ -29,3 +29,9 @@ Sync.tla          SyncStampOrder.cfg             fail:StampNeverBack  pr
 Sync.tla          SyncSecrets.cfg                fail:NoSilentSecretLoss  pr
 Sync.tla          SyncLive.cfg                   fail:Converges  pr
 Sync.tla          SyncBig.cfg                    pass      nightly
+# Trace validation (specs/SshPoolTrace.tla, scripts/ci/pool-trace.sh): the fifth column names a recorded or hand-written
+# run of the pool. "pass": the spec has a behaviour that matches it; "fail:X": it has none (X is only a label).
+SshPoolTrace.tla  SshPoolTrace.cfg  pass  pr  trace=traces/basic.ndjson
+SshPoolTrace.tla  SshPoolTrace.cfg  pass  pr  trace=traces/contention.ndjson
+SshPoolTrace.tla  SshPoolTrace.cfg  pass  pr  trace=traces/loss.ndjson
+SshPoolTrace.tla  SshPoolTrace.cfg  fail:TraceNotMatched  pr  trace=traces/bad-lease-count.ndjson

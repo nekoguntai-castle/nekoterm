@@ -9,6 +9,8 @@ on:
       - 'scripts/ci/tlc.sh'
       - '.forgejo/workflows/formal.yml'
       - 'crates/nekoterm-core/src/ssh/pool.rs'
+      - 'crates/nekoterm-core/src/ssh/pool/trace.rs'
+      - 'scripts/ci/pool-trace.*'
       - 'crates/nekoterm-core/src/log/mod.rs'
       - 'crates/nekoterm/src/files/edit.rs'
       - 'crates/nekoterm/src/files/mod.rs'
@@ -115,4 +117,71 @@ jobs:
         uses: https://data.forgejo.org/actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: target/loom
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+  # Trace validation of the SSH connection pool (specs/README.md, "SshPool.tla: trace validation").
+  # The pool's own tests (the unit tests with an in-process SSH server and the randomized model
+  # test; none of the Docker SSH tests uses the pool) run with the test-only cargo feature
+  # `pool-trace`, which writes every pool transition as a JSON line; then TLC checks that each
+  # recorded run is a behaviour of SshPool.tla (specs/SshPoolTrace.tla). Scheduled and manual runs
+  # only. Expected time: a cold build of the dependencies a few minutes (cached after that), the
+  # tests about 20 s, TLC a few seconds per recorded run.
+  pool-trace:
+    name: pool-trace
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:c8238aa647436ef6f03c28bcb890099105c72f5a897d4433387944e2841cdb17
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+      CARGO_NET_RETRY: "5"
+      CARGO_TARGET_DIR: target/pool-trace
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+      CARGO_PROFILE_RELEASE_STRIP: "false"
+    steps:
+      - name: Checkout
+        uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Trust checkout directory
+        run: |
+          mkdir -p "$HOME"
+          printf '[safe]\n\tdirectory = %s\n' "$PWD" >> "$HOME/.gitconfig"
+
+      - name: Check Rust toolchain
+        run: scripts/ci/setup-rust.sh
+
+      - name: Restore TLC tools
+        uses: https://data.forgejo.org/actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: target/tlc-tools
+          key: tlc-tools-${{ hashFiles('scripts/ci/tlc.sh') }}
+
+      - name: Restore build cache
+        id: cache
+        uses: https://data.forgejo.org/actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: target/pool-trace
+          key: pool-trace-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**') }}
+          restore-keys: |
+            pool-trace-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}-
+
+      - name: Run the pool tests with the trace on
+        run: |
+          rm -f target/pool-trace.ndjson
+          NEKOTERM_POOL_TRACE="$PWD/target/pool-trace.ndjson" NEKOTERM_POOL_MODEL_CASES=100 \
+            cargo test -p nekoterm-core --features pool-trace --lib --release ssh::pool
+          wc -l target/pool-trace.ndjson
+
+      - name: Check the trace against SshPool.tla
+        run: bash scripts/ci/pool-trace.sh target/pool-trace.ndjson
+
+      - name: Save build cache
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: https://data.forgejo.org/actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: target/pool-trace
           key: ${{ steps.cache.outputs.cache-primary-key }}

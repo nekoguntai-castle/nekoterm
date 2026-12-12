@@ -47,6 +47,53 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
 
+// Trace of the pool's transitions for trace validation against specs/SshPool.tla (test-only cargo
+// feature `pool-trace`, see `pool/trace.rs`). With the feature off, every `ptrace!` use expands to
+// nothing and `TCall` is a zero-sized type: the compiled code is the same as without the calls.
+#[cfg(feature = "pool-trace")]
+mod trace;
+#[cfg(feature = "pool-trace")]
+use trace::TCall;
+
+/// An acquire (or register) call in the trace. Zero-sized without the feature.
+#[cfg(not(feature = "pool-trace"))]
+#[derive(Clone, Copy)]
+struct TCall;
+#[cfg(not(feature = "pool-trace"))]
+impl TCall {
+    const NONE: TCall = TCall;
+}
+
+/// `ptrace!(&mut st, Some(&key), "event", field = value, ...)`: append one event while holding the
+/// pool lock (`st` is the locked state).
+#[cfg(feature = "pool-trace")]
+macro_rules! ptrace {
+    ($st:expr, $key:expr, $ev:literal $(, $k:ident = $v:expr)* $(,)?) => {{
+        let fields = [$((stringify!($k), trace::Val::from($v))),*];
+        trace::emit($st, $key, $ev, &fields);
+    }};
+}
+#[cfg(not(feature = "pool-trace"))]
+macro_rules! ptrace {
+    // Keeps `let mut st` from being reported as unused; nothing else is evaluated.
+    ($st:expr, $($t:tt)*) => {
+        let _ = $st;
+    };
+}
+
+/// Like `ptrace!`, for a place that does not hold the pool lock: takes it for the event.
+#[cfg(feature = "pool-trace")]
+macro_rules! ptrace_lock {
+    ($core:expr, $key:expr, $ev:literal $(, $k:ident = $v:expr)* $(,)?) => {{
+        let mut st = lock(&$core.state);
+        ptrace!(&mut st, $key, $ev $(, $k = $v)*);
+    }};
+}
+#[cfg(not(feature = "pool-trace"))]
+macro_rules! ptrace_lock {
+    ($($t:tt)*) => {};
+}
+
 /// Per-process random salt for hashing credential material in memory. Prevents offline
 /// dictionary/rainbow matching against `AuthDigest` values within a running instance while
 /// guaranteeing deterministic equality across identical secrets in the same process.
@@ -612,6 +659,8 @@ struct PoolState {
     /// One record per pooled entry that still has leases (draining and disconnected ones too),
     /// removed when its final lease drops. `close_all*()` walks it on shutdown.
     records: HashMap<u64, EntryRecord>,
+    #[cfg(feature = "pool-trace")]
+    trace: trace::TraceState,
 }
 
 impl PoolState {
@@ -652,7 +701,7 @@ impl PoolState {
     /// Stop `entry` lending and remove it from the key index if it is still the one there.
     fn detach(&mut self, entry: &PoolEntry) -> Option<Arc<PoolEntry>> {
         self.mark_draining(entry.id);
-        if self
+        let removed = if self
             .entries
             .get(&entry.key)
             .is_some_and(|e| e.id == entry.id)
@@ -660,7 +709,15 @@ impl PoolState {
             self.entries.remove(&entry.key)
         } else {
             None
-        }
+        };
+        ptrace!(
+            self,
+            Some(&entry.key),
+            "detach",
+            eid = entry.id,
+            was_index = removed.is_some()
+        );
+        removed
     }
 }
 
@@ -692,17 +749,44 @@ impl PoolCore {
         conn: Arc<SshConnection>,
         flight_id: Option<u64>,
     ) -> SharedSshLease {
-        self.insert_entry_if_epoch(None, key, conn, flight_id)
+        self.insert_entry_if_epoch(None, key, conn, flight_id, TCall::NONE)
     }
 
+    /// `call` is the acquire call that inserts (`TCall::NONE` for `register` and
+    /// `register_if_epoch`, which log their own call here); only the trace uses it.
     fn insert_entry_if_epoch(
         self: &Arc<Self>,
         expected_epoch: Option<u64>,
         key: SshShareKey,
         conn: Arc<SshConnection>,
         flight_id: Option<u64>,
+        call: TCall,
     ) -> SharedSshLease {
         let mut evicted_old: Option<(Arc<PoolEntry>, Option<AbortHandle>, bool)> = None;
+        #[cfg(not(feature = "pool-trace"))]
+        let _ = call;
+        // A `register_if_epoch` call is one call of its own in the trace: `reg_begin` (the app read
+        // the epoch before connecting), `insert`, `finish`. Plain `register` is outside the spec.
+        #[cfg(feature = "pool-trace")]
+        let (call, _call_end) = {
+            let mut call = call;
+            let mut end = None;
+            if call == TCall::NONE && !key.grants_forwarding() {
+                let mut st = lock(&self.state);
+                if let Some(exp) = expected_epoch {
+                    call = trace::new_call();
+                    ptrace!(&mut st, Some(&key), "reg_begin", call = call.id(), epoch = exp);
+                    end = Some(trace::CallEnd {
+                        core: self.clone(),
+                        key: key.clone(),
+                        call,
+                    });
+                } else {
+                    ptrace!(&mut st, None::<&SshShareKey>, "unmodelled", what = "register");
+                }
+            }
+            (call, end)
+        };
         let inserted = {
             let mut st = lock(&self.state);
             if key.grants_forwarding() {
@@ -711,6 +795,16 @@ impl PoolCore {
             } else if let Some(exp) = expected_epoch
                 && st.epoch != exp
             {
+                ptrace!(
+                    &mut st,
+                    Some(&key),
+                    "insert",
+                    call = call.id(),
+                    ok = false,
+                    eid = 0u64,
+                    old = 0u64,
+                    old_closed = false
+                );
                 None
             } else {
                 if let Some(fid) = flight_id
@@ -718,7 +812,13 @@ impl PoolCore {
                 {
                     st.in_flight.remove(&key);
                 }
+                #[cfg(feature = "pool-trace")]
+                let mut traced_old = (0u64, false);
                 if let Some(old) = st.entries.remove(&key) {
+                    #[cfg(feature = "pool-trace")]
+                    {
+                        traced_old = (old.id, old.conn.is_closed());
+                    }
                     st.mark_draining(old.id);
                     if st.leases_of(old.id) > 0 {
                         // Keep draining existing leases on `old`, just evict from future lookup.
@@ -747,6 +847,16 @@ impl PoolCore {
                         phase: EntryPhase::Active,
                         watcher,
                     },
+                );
+                ptrace!(
+                    &mut st,
+                    Some(&entry.key),
+                    "insert",
+                    call = call.id(),
+                    ok = true,
+                    eid = id,
+                    old = traced_old.0,
+                    old_closed = traced_old.1
                 );
                 Some(entry)
             }
@@ -795,15 +905,26 @@ impl PoolCore {
             };
             let removed = {
                 let mut st = lock(&core.state);
+                #[cfg(feature = "pool-trace")]
+                let had_record = st.records.contains_key(&entry_id);
                 if let Some(r) = st.records.get_mut(&entry_id) {
                     r.watcher = None;
                 }
-                if st.entries.get(&key).is_some_and(|e| e.id == entry_id) {
+                let removed = if st.entries.get(&key).is_some_and(|e| e.id == entry_id) {
                     st.mark_draining(entry_id);
                     st.entries.remove(&key)
                 } else {
                     None
-                }
+                };
+                ptrace!(
+                    &mut st,
+                    Some(&key),
+                    "loss_watch",
+                    eid = entry_id,
+                    rec = had_record,
+                    was_index = removed.is_some()
+                );
+                removed
             };
             drop(removed);
         })
@@ -815,13 +936,24 @@ impl PoolCore {
             let mut st = lock(&self.state);
             let entry = st.entries.get(key).cloned()?;
             if !st.is_active(entry.id) || entry.conn.is_closed() {
+                #[cfg(feature = "pool-trace")]
+                let was = trace::phase(&st, entry.id);
                 st.entries.remove(key);
                 let abort = st.mark_disconnected(entry.id);
+                ptrace!(
+                    &mut st,
+                    Some(key),
+                    "get_stale",
+                    eid = entry.id,
+                    phase = was,
+                    closed = entry.conn.is_closed()
+                );
                 stale = Some((entry, abort));
                 None
             } else {
                 let n = st.add_lease(entry.id)?;
                 let _ = entry.leases_tx.send(n);
+                ptrace!(&mut st, Some(key), "get_hit", eid = entry.id, leases = n);
                 Some(SharedSshLease {
                     inner: LeaseInner::Pooled {
                         core: self.clone(),
@@ -839,8 +971,23 @@ impl PoolCore {
         lease
     }
 
-    fn try_lease_entry(self: &Arc<Self>, entry: &Arc<PoolEntry>) -> Option<SharedSshLease> {
+    /// `call` is the follower's acquire call (`TCall::NONE` for an observer); only the trace uses it.
+    fn try_lease_entry(
+        self: &Arc<Self>,
+        entry: &Arc<PoolEntry>,
+        call: TCall,
+    ) -> Option<SharedSshLease> {
+        #[cfg(not(feature = "pool-trace"))]
+        let _ = call;
         if entry.conn.is_closed() {
+            ptrace_lock!(
+                self,
+                Some(&entry.key),
+                "lease_miss",
+                call = call.id(),
+                eid = entry.id,
+                closed = true
+            );
             return None;
         }
         let mut st = lock(&self.state);
@@ -848,10 +995,26 @@ impl PoolCore {
         // initiated disconnect (no record), and never one that was detached (e.g. via
         // `detach_lease` or `detach_all`).
         if !st.is_active(entry.id) || entry.conn.is_closed() {
+            ptrace!(
+                &mut st,
+                Some(&entry.key),
+                "lease_miss",
+                call = call.id(),
+                eid = entry.id,
+                closed = entry.conn.is_closed()
+            );
             return None;
         }
         let n = st.add_lease(entry.id)?;
         let _ = entry.leases_tx.send(n);
+        ptrace!(
+            &mut st,
+            Some(&entry.key),
+            "lease_ok",
+            call = call.id(),
+            eid = entry.id,
+            leases = n
+        );
         Some(SharedSshLease {
             inner: LeaseInner::Pooled {
                 core: self.clone(),
@@ -886,6 +1049,9 @@ struct FlightGuard<'a> {
     start_epoch: u64,
     tx: watch::Sender<Option<FlightOutcome>>,
     finished: bool,
+    /// The leader's acquire call, for the trace.
+    #[cfg_attr(not(feature = "pool-trace"), allow(dead_code))]
+    call: TCall,
 }
 
 impl Drop for FlightGuard<'_> {
@@ -898,6 +1064,17 @@ impl Drop for FlightGuard<'_> {
                 } else {
                     None
                 };
+                ptrace!(
+                    &mut st,
+                    Some(&self.key),
+                    "lead_err",
+                    call = self.call.id(),
+                    outcome = if st.epoch != self.start_epoch {
+                        "Detached"
+                    } else {
+                        "LeaderDropped"
+                    }
+                );
                 (removed, st.epoch != self.start_epoch)
             };
             drop(removed);
@@ -922,6 +1099,21 @@ impl SshConnectionPool {
     /// cleared while connecting.
     pub fn epoch(&self) -> u64 {
         lock(&self.core.state).epoch
+    }
+
+    /// The epoch a follower reads after its wait ended without a lease (`kind` is the outcome it
+    /// woke with); the trace logs the wake-up at that read.
+    #[cfg_attr(not(feature = "pool-trace"), allow(unused_variables))]
+    fn epoch_after_retry(&self, call: TCall, key: &SshShareKey, kind: &'static str) -> u64 {
+        let mut st = lock(&self.core.state);
+        ptrace!(
+            &mut st,
+            Some(key),
+            "follow_retry",
+            call = call.id(),
+            outcome = kind
+        );
+        st.epoch
     }
 
     /// Number of currently pooled live connections available for reuse.
@@ -968,7 +1160,7 @@ impl SshConnectionPool {
         conn: Arc<SshConnection>,
     ) -> SharedSshLease {
         self.core
-            .insert_entry_if_epoch(Some(expected_epoch), key, conn, None)
+            .insert_entry_if_epoch(Some(expected_epoch), key, conn, None, TCall::NONE)
     }
 
     /// Acquire a live pooled lease for `key`, or establish a new connection once via `connect`.
@@ -1022,7 +1214,26 @@ impl SshConnectionPool {
         W: FnMut(),
         P: FnOnce(&SshConnection) -> bool,
     {
+        #[cfg(not(feature = "pool-trace"))]
         let start_epoch = self.epoch();
+        // The trace logs `begin` under the same lock hold that reads the epoch, and `finish`
+        // however this call ends (also when its future is dropped).
+        #[cfg(feature = "pool-trace")]
+        let (start_epoch, call, _call_end) = {
+            let mut st = lock(&self.core.state);
+            let (epoch, call) = trace::begin(&mut st, &key);
+            (
+                epoch,
+                call,
+                trace::CallEnd {
+                    core: self.core.clone(),
+                    key: key.clone(),
+                    call,
+                },
+            )
+        };
+        #[cfg(not(feature = "pool-trace"))]
+        let call = TCall::NONE;
         let mut connect = Some(connect);
         let mut should_pool = Some(should_pool);
         let mut waited = false;
@@ -1038,12 +1249,21 @@ impl SshConnectionPool {
             let step = {
                 let mut st = lock(&self.core.state);
                 if st.epoch != start_epoch || key.grants_forwarding() {
+                    ptrace!(&mut st, Some(&key), "unpooled", call = call.id());
                     Step::Unpooled
                 } else if let Some(entry) = st.entries.get(&key).cloned() {
                     let lendable = st.is_active(entry.id) && !entry.conn.is_closed();
                     match lendable.then(|| st.add_lease(entry.id)).flatten() {
                         Some(n) => {
                             let _ = entry.leases_tx.send(n);
+                            ptrace!(
+                                &mut st,
+                                Some(&key),
+                                "hit",
+                                call = call.id(),
+                                eid = entry.id,
+                                leases = n
+                            );
                             Step::Hit(SharedSshLease {
                                 inner: LeaseInner::Pooled {
                                     core: self.core.clone(),
@@ -1052,19 +1272,32 @@ impl SshConnectionPool {
                             })
                         }
                         None => {
+                            #[cfg(feature = "pool-trace")]
+                            let was = trace::phase(&st, entry.id);
                             st.entries.remove(&key);
                             let abort = st.mark_disconnected(entry.id);
+                            ptrace!(
+                                &mut st,
+                                Some(&key),
+                                "retry",
+                                call = call.id(),
+                                eid = entry.id,
+                                phase = was,
+                                closed = entry.conn.is_closed()
+                            );
                             stale = Some((entry, abort));
                             Step::Retry
                         }
                     }
-                } else if let Some(flight) = st.in_flight.get(&key) {
-                    Step::Follower(flight.tx.subscribe())
+                } else if let Some(rx) = st.in_flight.get(&key).map(|f| f.tx.subscribe()) {
+                    ptrace!(&mut st, Some(&key), "follower", call = call.id());
+                    Step::Follower(rx)
                 } else {
                     let id = PoolCore::next_id(&mut st);
                     let (tx, _rx) = watch::channel(None);
                     st.in_flight
                         .insert(key.clone(), InFlight { id, tx: tx.clone() });
+                    ptrace!(&mut st, Some(&key), "leader", call = call.id());
                     Step::Leader(id, tx)
                 }
             };
@@ -1101,23 +1334,41 @@ impl SshConnectionPool {
                     match outcome {
                         FlightOutcome::Ready(weak) => {
                             if let Some(entry) = weak.upgrade()
-                                && let Some(lease) = self.core.try_lease_entry(&entry)
+                                && let Some(lease) = self.core.try_lease_entry(&entry, call)
                             {
                                 return Ok(AcquiredSsh {
                                     lease,
                                     status: AcquireStatus::Reused,
                                 });
                             }
-                            if self.epoch() != start_epoch {
+                            if self.epoch_after_retry(call, &key, "Ready") != start_epoch {
                                 break true;
                             }
                             // Entry closed or was detached between publish and lease: retry loop.
                             continue;
                         }
-                        FlightOutcome::Detached => break true,
-                        FlightOutcome::Failed(err) => return Err(err),
+                        FlightOutcome::Detached => {
+                            ptrace_lock!(
+                                self.core,
+                                Some(&key),
+                                "follow_end",
+                                call = call.id(),
+                                outcome = "Detached"
+                            );
+                            break true;
+                        }
+                        FlightOutcome::Failed(err) => {
+                            ptrace_lock!(
+                                self.core,
+                                Some(&key),
+                                "follow_end",
+                                call = call.id(),
+                                outcome = "Failed"
+                            );
+                            return Err(err);
+                        }
                         FlightOutcome::LeaderDropped => {
-                            if self.epoch() != start_epoch {
+                            if self.epoch_after_retry(call, &key, "LeaderDropped") != start_epoch {
                                 break true;
                             }
                             continue;
@@ -1132,21 +1383,26 @@ impl SshConnectionPool {
                         start_epoch,
                         tx: tx.clone(),
                         finished: false,
+                        call,
                     };
                     let res = (connect.take().expect("connect called once"))().await;
                     match res {
                         Ok(conn) => {
                             let conn = Arc::new(conn);
+                            ptrace_lock!(self.core, Some(&key), "lead_ok", call = call.id());
                             let pool_it = should_pool.take().is_none_or(|f| f(&conn));
                             if !pool_it {
                                 guard.finished = true;
                                 let removed = {
                                     let mut st = lock(&self.core.state);
-                                    if st.in_flight.get(&key).is_some_and(|f| f.id == id) {
-                                        st.in_flight.remove(&key)
-                                    } else {
-                                        None
-                                    }
+                                    let removed =
+                                        if st.in_flight.get(&key).is_some_and(|f| f.id == id) {
+                                            st.in_flight.remove(&key)
+                                        } else {
+                                            None
+                                        };
+                                    ptrace!(&mut st, Some(&key), "not_pooled", call = call.id());
+                                    removed
                                 };
                                 drop(removed);
                                 let _ = tx.send(Some(FlightOutcome::Detached));
@@ -1158,9 +1414,17 @@ impl SshConnectionPool {
                             // Check if our in-flight entry is still live and epoch has not changed
                             // (e.g., `detach_all()` did not clear the pool while awaiting).
                             let still_pooled = {
-                                let st = lock(&self.core.state);
-                                st.epoch == start_epoch
-                                    && st.in_flight.get(&key).is_some_and(|f| f.id == id)
+                                let mut st = lock(&self.core.state);
+                                let ok = st.epoch == start_epoch
+                                    && st.in_flight.get(&key).is_some_and(|f| f.id == id);
+                                ptrace!(
+                                    &mut st,
+                                    Some(&key),
+                                    "still_pooled",
+                                    call = call.id(),
+                                    ok = ok
+                                );
+                                ok
                             };
                             guard.finished = true;
                             if still_pooled {
@@ -1169,6 +1433,7 @@ impl SshConnectionPool {
                                     key,
                                     conn,
                                     Some(id),
+                                    call,
                                 );
                                 if lease.is_pooled() {
                                     let weak = match &lease.inner {
@@ -1200,6 +1465,19 @@ impl SshConnectionPool {
                                 } else {
                                     None
                                 };
+                                ptrace!(
+                                    &mut st,
+                                    Some(&key),
+                                    "lead_err",
+                                    call = call.id(),
+                                    outcome = if st.epoch != start_epoch {
+                                        "Detached"
+                                    } else if matches!(e, SshError::Cancelled) {
+                                        "LeaderDropped"
+                                    } else {
+                                        "Failed"
+                                    }
+                                );
                                 (removed, st.epoch != start_epoch)
                             };
                             drop(removed);
@@ -1236,6 +1514,7 @@ impl SshConnectionPool {
             let removed = st.entries.remove(key);
             if let Some(e) = &removed {
                 st.mark_draining(e.id);
+                ptrace!(&mut st, Some(key), "evict", eid = e.id);
             }
             removed
         };
@@ -1274,6 +1553,7 @@ impl SshConnectionPool {
                 }
             }
             let flights = st.in_flight.drain().map(|(_, f)| f).collect();
+            ptrace!(&mut st, None::<&SshShareKey>, "detach_all");
             (entries, flights)
         };
         for f in drained_flights {
@@ -1343,6 +1623,7 @@ impl SshConnectionPool {
             }
         }
         let flights = st.in_flight.drain().map(|(_, f)| f).collect();
+        ptrace!(&mut st, None::<&SshShareKey>, "close_all");
         (conns, aborts, flights)
     }
 }
@@ -1385,8 +1666,17 @@ impl Clone for SharedSshLease {
                 let mut st = lock(&core.state);
                 // A live lease always has its record; the count is only ever missing for a
                 // transport the pool already dropped, where there is nothing left to count.
-                let n = st.add_lease(entry.id).unwrap_or(1);
+                let counted = st.add_lease(entry.id);
+                let n = counted.unwrap_or(1);
                 let _ = entry.leases_tx.send(n);
+                ptrace!(
+                    &mut st,
+                    Some(&entry.key),
+                    "clone",
+                    eid = entry.id,
+                    rec = counted.is_some(),
+                    leases = n
+                );
                 SharedSshLease {
                     inner: LeaseInner::Pooled {
                         core: core.clone(),
@@ -1432,8 +1722,24 @@ impl Drop for SharedSshLease {
                         Some(r) => (r.watcher, r.phase != EntryPhase::Disconnected),
                         None => (None, false),
                     };
+                    ptrace!(
+                        &mut st,
+                        Some(&entry.key),
+                        "drop",
+                        eid = entry.id,
+                        leases = 0u64,
+                        closed = entry.conn.is_closed()
+                    );
                     Some((entry.clone(), abort, should_disconnect))
                 } else {
+                    ptrace!(
+                        &mut st,
+                        Some(&entry.key),
+                        "drop",
+                        eid = entry.id,
+                        leases = remaining,
+                        closed = false
+                    );
                     None
                 }
             }
@@ -1695,7 +2001,7 @@ impl SharedSshObserver {
         match &self.inner {
             ObserverInner::Pooled { core, entry } => {
                 let (core, entry) = (core.upgrade()?, entry.upgrade()?);
-                core.try_lease_entry(&entry)
+                core.try_lease_entry(&entry, TCall::NONE)
             }
             ObserverInner::Unpooled { conn, counter } => {
                 let (conn, counter) = (conn.upgrade()?, counter.upgrade()?);
