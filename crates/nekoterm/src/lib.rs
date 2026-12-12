@@ -78,6 +78,7 @@ mod quick_prompt;
 mod quick_review;
 mod quick_run;
 mod quick_save;
+mod quit;
 mod rail_place;
 mod rail_window;
 mod rdp_pins;

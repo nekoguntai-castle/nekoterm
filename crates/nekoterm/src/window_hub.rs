@@ -244,7 +244,8 @@ pub struct AppRuntime {
     idle_locked: bool,
     lock_task: Option<Task<()>>,
     pub keychain_waiting: bool,
-    pub quitting: bool,
+    /// Where an app quit is (`crate::quit`).
+    pub quit: crate::quit::Quit,
     pub startup_custom_titlebar: bool,
     /// True during non-interactive runs (`--selftest`, automated test runtimes) where first-run
     /// onboarding tabs such as Welcome must never open in front of the default terminal.
@@ -296,7 +297,7 @@ impl Default for AppRuntime {
             idle_locked: false,
             lock_task: None,
             keychain_waiting: false,
-            quitting: false,
+            quit: crate::quit::Quit::default(),
             startup_custom_titlebar: true,
             non_interactive: false,
             main_bounds: MainBoundsState::default(),
@@ -468,7 +469,8 @@ pub fn take_startup_restore(
 }
 
 pub fn is_quitting(cx: &App) -> bool {
-    cx.try_global::<AppRuntime>().is_some_and(|rt| rt.quitting)
+    cx.try_global::<AppRuntime>()
+        .is_some_and(|rt| rt.quit.is_quitting())
 }
 
 pub fn keychain_waiting(cx: &App) -> bool {
@@ -717,7 +719,7 @@ pub fn prune_closed_windows(cx: &mut App) {
         for (id, removed) in removed_entries {
             let was_active = prev_active == Some(id);
             if let Some(b) = crate::main_bounds::prune_fallback_bounds(
-                rt.quitting,
+                rt.quit.is_quitting(),
                 removed.bounds_saved_on_close,
                 was_active,
                 remaining,
@@ -2544,53 +2546,82 @@ pub fn schedule_session_save_after_close(cx: &mut App) {
     }
 }
 
-pub fn quit_now_all(install: bool, cx: &mut App) {
-    if is_quitting(cx) {
-        return;
-    }
-    if install
-        && let Some(u) = cx
+/// The real steps of a quit (`crate::quit::start` runs them in order).
+struct AppQuit<'a> {
+    cx: &'a mut App,
+    install: bool,
+}
+
+impl crate::quit::Effects for AppQuit<'_> {
+    /// The tabs for an update restart (install only), read before any window shuts down.
+    type Snap = Option<Vec<crate::update::restore::TabRecord>>;
+    type Waits = Vec<futures::channel::oneshot::Receiver<bool>>;
+
+    fn commit_install(&mut self) -> Result<(), String> {
+        let cx = &mut *self.cx;
+        match cx
             .try_global::<AppRuntime>()
             .and_then(|rt| rt.update.clone())
-    {
-        let ok = u.update(cx, |u, cx| u.commit_install_quit(cx));
-        if let Err(why) = ok {
+        {
+            Some(u) => u.update(cx, |u, cx| u.commit_install_quit(cx)),
+            None => Ok(()),
+        }
+    }
+
+    fn snapshot(&mut self) -> Self::Snap {
+        let cx = &mut *self.cx;
+        // The session-restore snapshot (all windows) is flushed before any window shuts down:
+        // its tabs, tmux gateways included, are intact.
+        write_session_snapshot_now(cx);
+        // The tabs for an update restart, read now: once a window shuts down its tmux gateways are
+        // gone from it, and its tmux panes would be written as plain shells.
+        let restart_tabs = self.install.then(|| collect_restart_records(cx));
+        // Where the view windows are, saved now (a move less than the save delay ago is in no
+        // write yet, and a background write could be cut off by the exit).
+        crate::view_window::save_all_bounds_now(cx);
+        save_all_main_bounds_now(cx);
+        // Changes not on disk yet (a write that failed or is still on its way): the panel's and
+        // each window's open folders.
+        flush_panel_now(cx);
+        for (_, handle, _) in live_windows(cx) {
+            let _ = handle.update(cx, |view, _, cx| {
+                if let Ok(root) = view.downcast::<Root>() {
+                    root.update(cx, |r, cx| r.flush_folders_now(cx));
+                }
+            });
+        }
+        restart_tabs
+    }
+
+    fn teardown(&mut self, _proof: &crate::quit::SnapshotTaken<Self::Snap>) -> Self::Waits {
+        let cx = &mut *self.cx;
+        let mut waits = cx.update_global::<AppRuntime, _>(|rt, _| std::mem::take(&mut rt.cleanups));
+        for (_, handle, _) in live_windows(cx) {
+            let _ = handle.update(cx, |view, _, cx| {
+                if let Ok(root) = view.downcast::<Root>() {
+                    root.update(cx, |r, cx| waits.extend(r.begin_window_shutdown(cx)));
+                }
+            });
+        }
+        waits
+    }
+}
+
+pub fn quit_now_all(install: bool, cx: &mut App) {
+    use crate::quit::Start;
+    let Some(quit) = cx.try_global::<AppRuntime>().map(|rt| rt.quit.clone()) else {
+        return;
+    };
+    let (taken, waits) = match crate::quit::start(&quit, install, &mut AppQuit { cx, install }) {
+        Start::Already => return,
+        Start::Refused(why) => {
             toast_active(ToastLevel::Error, why, cx);
             return;
         }
-    }
-    let mut waits = cx.update_global::<AppRuntime, _>(|rt, _| {
-        rt.quitting = true;
-        std::mem::take(&mut rt.cleanups)
-    });
-    // Flush the session-restore snapshot (all windows) before SFTP shutdown waits while tabs are intact.
-    write_session_snapshot_now(cx);
-    // The tabs for an update restart, read now: once a window shuts down its tmux gateways are
-    // gone from it, and its tmux panes would be written as plain shells.
-    let restart_tabs = install.then(|| collect_restart_records(cx));
-    // Where the view windows are, saved now (a move less than the save delay ago is in no
-    // write yet, and a background write could be cut off by the exit).
-    crate::view_window::save_all_bounds_now(cx);
-    save_all_main_bounds_now(cx);
-    // Changes not on disk yet (a write that failed or is still on its way): the panel's and
-    // each window's open folders.
-    flush_panel_now(cx);
-    for (_, handle, _) in live_windows(cx) {
-        let _ = handle.update(cx, |view, _, cx| {
-            if let Ok(root) = view.downcast::<Root>() {
-                root.update(cx, |r, cx| r.flush_folders_now(cx));
-            }
-        });
-    }
-    for (_, handle, _) in live_windows(cx) {
-        let _ = handle.update(cx, |view, _, cx| {
-            if let Ok(root) = view.downcast::<Root>() {
-                root.update(cx, |r, cx| waits.extend(r.begin_window_shutdown(cx)));
-            }
-        });
-    }
+        Start::Began { taken, waits } => (taken, waits),
+    };
     if waits.is_empty() {
-        finish_app_quit(restart_tabs, cx);
+        finish_app_quit(taken, &quit, cx);
         return;
     }
     let bound = crate::files::SHUTDOWN_BOUND + Duration::from_secs(1);
@@ -2598,14 +2629,18 @@ pub fn quit_now_all(install: bool, cx: &mut App) {
         let all = Box::pin(futures::future::join_all(waits));
         let timer = Box::pin(cx.background_executor().timer(bound));
         futures::future::select(all, timer).await;
-        let _ = cx.update(|cx| finish_app_quit(restart_tabs, cx));
+        let _ = cx.update(|cx| finish_app_quit(taken, &quit, cx));
     })
     .detach();
 }
 
-/// `restart_tabs` is `Some` for an update install: the tabs taken before any window shut down.
-fn finish_app_quit(restart_tabs: Option<Vec<crate::update::restore::TabRecord>>, cx: &mut App) {
-    if let Some(tabs) = restart_tabs {
+/// The snapshot holds `Some` tabs for an update install: taken before any window shut down.
+fn finish_app_quit(
+    taken: crate::quit::SnapshotTaken<Option<Vec<crate::update::restore::TabRecord>>>,
+    quit: &crate::quit::Quit,
+    cx: &mut App,
+) {
+    if let Some(tabs) = taken.exit(quit) {
         write_all_windows_restore_snapshot(tabs, cx);
         if let Some(u) = cx
             .try_global::<AppRuntime>()
