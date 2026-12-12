@@ -510,7 +510,6 @@ fn model_of_passwords_keeps_the_rest_of_the_rules() {
 }
 
 #[test]
-#[ignore = "bug: a password differing from the file's is dropped with no question when its bookmark is in the diff (NEKOTERM_SYNC_MODEL_CASES=400 finds it)"]
 fn model_of_passwords_never_drops_one_silently() {
     run_all(true, true);
 }
@@ -589,7 +588,6 @@ fn run_setup() -> Model {
 }
 
 #[test]
-#[ignore = "bug: a title pulled into a bookmark whose password was rotated here replaces the password with no question"]
 fn a_pulled_title_does_not_replace_a_password_rotated_here() {
     let mut m = synced_pair();
     let id = m.ids[0].clone();
@@ -615,7 +613,6 @@ fn a_pulled_title_does_not_replace_a_password_rotated_here() {
 }
 
 #[test]
-#[ignore = "bug: a device that never synced passwords pushes its own over the file's with no question"]
 fn a_first_include_sync_does_not_overwrite_the_files_password() {
     let mut m = synced_pair();
     let id = m.ids[0].clone();
@@ -642,4 +639,360 @@ fn a_first_include_sync_does_not_overwrite_the_files_password() {
         "the file's password became {:?} and the plan asked nothing",
         file_password(&m, &id)
     );
+}
+
+fn rotate(m: &Model, d: usize, id: &str, pw: &str) {
+    let dev = &m.devs[d];
+    dev.store
+        .save_secret(&dev.vault, &SecretKey::password(id), &pw.into(), None)
+        .expect("save");
+}
+
+#[test]
+fn a_slot_is_judged_against_the_last_synced_value() {
+    use SlotDecision::*;
+    assert_eq!(decide_slot(Some("a"), "x", "x"), Same);
+    assert_eq!(decide_slot(None, "x", "x"), Same);
+    // No baseline and a difference: ask.
+    assert_eq!(decide_slot(None, "x", "y"), Conflict);
+    // Only the file changed / only this computer changed.
+    assert_eq!(decide_slot(Some("x"), "x", "y"), Pull);
+    assert_eq!(decide_slot(Some("y"), "x", "y"), Push);
+    // Both changed.
+    assert_eq!(decide_slot(Some("a"), "x", "y"), Conflict);
+}
+
+#[test]
+fn only_the_file_changing_a_password_pulls_it() {
+    let mut m = synced_pair();
+    let id = m.ids[0].clone();
+    let mut rng = Rng::new(4);
+    rotate(&m, 0, &id, "pw-a");
+    let run = m.make_run(0, true, &mut rng, Some(true));
+    m.apply(0, run);
+    let run = m.make_run(1, true, &mut rng, Some(true));
+    assert!(run.plan.conflicts.is_empty());
+    assert_eq!(run.plan.secrets_pull_count(), 1);
+    m.apply(1, run);
+    assert_eq!(m.secret(1, 0).as_deref(), Some("pw-a"));
+    assert_eq!(file_password(&m, &id).as_deref(), Some("pw-a"));
+}
+
+#[test]
+fn only_this_computer_changing_a_password_pushes_it() {
+    let mut m = synced_pair();
+    let id = m.ids[0].clone();
+    let mut rng = Rng::new(5);
+    rotate(&m, 1, &id, "pw-b");
+    let run = m.make_run(1, true, &mut rng, Some(true));
+    assert!(run.plan.conflicts.is_empty());
+    assert_eq!(run.plan.secrets_push_count(), 1);
+    m.apply(1, run);
+    assert_eq!(file_password(&m, &id).as_deref(), Some("pw-b"));
+}
+
+#[test]
+fn a_password_changed_on_both_sides_is_asked_and_the_answer_decides() {
+    for keep_local in [true, false] {
+        let mut m = synced_pair();
+        let id = m.ids[0].clone();
+        let mut rng = Rng::new(6);
+        rotate(&m, 0, &id, "pw-a");
+        let run = m.make_run(0, true, &mut rng, Some(true));
+        m.apply(0, run);
+        rotate(&m, 1, &id, "pw-b");
+        let run = m.make_run(1, true, &mut rng, Some(keep_local));
+        assert_eq!(run.plan.conflicts.len(), 1);
+        m.apply(1, run);
+        let want = if keep_local { "pw-b" } else { "pw-a" };
+        assert_eq!(file_password(&m, &id).as_deref(), Some(want));
+        assert_eq!(m.secret(1, 0).as_deref(), Some(want));
+    }
+}
+
+#[test]
+fn a_password_conflict_beside_a_title_change_keeps_the_title_merge() {
+    // Device 0 renames and rotates; device 1 rotates too. The question is about the password
+    // only: the rename is pulled whatever the answer, and "keep both" is not offered.
+    for keep_local in [true, false] {
+        let mut m = synced_pair();
+        let id = m.ids[0].clone();
+        let mut rng = Rng::new(7);
+        let mut b = m.devs[0].store.get_bookmark(&id).expect("get");
+        b.title = "renamed".into();
+        m.devs[0].store.update_bookmark(&b).expect("update");
+        rotate(&m, 0, &id, "pw-a");
+        let run = m.make_run(0, true, &mut rng, Some(true));
+        m.apply(0, run);
+        rotate(&m, 1, &id, "pw-b");
+        let run = m.make_run(1, true, &mut rng, Some(keep_local));
+        assert_eq!(run.plan.conflicts.len(), 1);
+        assert!(run.plan.conflicts[0].secret_only);
+        assert!(!run.plan.conflicts[0].supports_keep_both());
+        m.apply(1, run);
+        assert_eq!(m.title(1, 0).as_deref(), Some("renamed"));
+        let want = if keep_local { "pw-b" } else { "pw-a" };
+        assert_eq!(m.secret(1, 0).as_deref(), Some(want));
+        assert_eq!(file_password(&m, &id).as_deref(), Some(want));
+    }
+}
+
+#[test]
+fn a_run_without_passwords_leaves_the_password_baselines() {
+    let mut m = synced_pair();
+    let id = m.ids[0].clone();
+    let mut rng = Rng::new(8);
+    let before = load_sync_state(&m.devs[1].dir)
+        .expect("load")
+        .expect("state")
+        .password_baseline;
+    assert!(before.get(&SecretKey::password(&id)).is_some());
+    rotate(&m, 0, &id, "pw-a");
+    let run = m.make_run(0, true, &mut rng, Some(true));
+    m.apply(0, run);
+    rotate(&m, 1, &id, "pw-b");
+    let run = m.make_run(1, false, &mut rng, Some(true));
+    m.apply(1, run);
+    let after = load_sync_state(&m.devs[1].dir)
+        .expect("load")
+        .expect("state")
+        .password_baseline;
+    assert_eq!(before, after);
+}
+
+#[test]
+fn a_state_file_from_before_the_field_loads_and_holds_no_password() {
+    let m = synced_pair();
+    let dir = &m.devs[1].dir;
+    let text = std::fs::read_to_string(dir.join(SYNC_STATE_FILE)).expect("read");
+    assert!(!text.contains("pw-1"), "a password is in the state file");
+    let mut v: Value = serde_json::from_str(&text).expect("json");
+    assert!(v
+        .as_object_mut()
+        .expect("object")
+        .remove("password_baseline")
+        .is_some());
+    std::fs::write(dir.join(SYNC_STATE_FILE), v.to_string()).expect("write");
+    let st = load_sync_state(dir).expect("load").expect("state");
+    assert_eq!(st.password_baseline, PasswordBaseline::default());
+    assert!(!format!("{st:?}").contains("pw-1"));
+}
+
+fn file_slot(m: &Model, key: &SecretKey) -> Option<String> {
+    let (bytes, _) = read_sync_file_bounded(&m.file).ok()?;
+    let doc = open_envelope(&parse_envelope(&bytes).ok()?, PASS).ok()?;
+    let items = decrypt_secrets(doc.secrets.as_ref()?, PASS).ok()?;
+    items
+        .iter()
+        .find(|(k, _, _)| k == key)
+        .map(|(_, v, _)| v.expose().to_string())
+}
+
+fn set_slot(m: &Model, d: usize, key: &SecretKey, pw: &str) {
+    let dev = &m.devs[d];
+    dev.store
+        .save_secret(&dev.vault, key, &pw.into(), None)
+        .expect("save");
+}
+
+fn local_slot(m: &Model, d: usize, id: &str, key: &SecretKey) -> Option<String> {
+    let dev = &m.devs[d];
+    let b = dev.store.get_bookmark(id).ok()?;
+    match dev.store.read_secret(&dev.vault, key, Some(&b)) {
+        Ok(SecretRead::Value(v)) => Some(v.expose().to_string()),
+        _ => None,
+    }
+}
+
+#[test]
+fn the_state_file_holds_no_key_and_the_hashes_follow_the_binding_key() {
+    let m = synced_pair();
+    let id = m.ids[0].clone();
+    let slot = SecretKey::password(&id);
+    let mut macs = Vec::new();
+    for d in 0..2 {
+        let dev = &m.devs[d];
+        let text = std::fs::read_to_string(dev.dir.join(SYNC_STATE_FILE)).expect("read");
+        let v: Value = serde_json::from_str(&text).expect("json");
+        let pb = v["password_baseline"].as_object().expect("object");
+        assert_eq!(pb.keys().collect::<Vec<_>>(), ["hashes"]);
+        let key = crate::binding::binding_key(&dev.store, &dev.vault, false)
+            .expect("key")
+            .expect("some");
+        let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+        assert!(!text.contains(&hex), "the binding key is in the state file");
+        let st = load_sync_state(&dev.dir).expect("load").expect("state");
+        macs.push(st.password_baseline.get(&slot).expect("mac").to_string());
+    }
+    // The same password, another binding key: another hash.
+    assert_ne!(macs[0], macs[1]);
+}
+
+#[test]
+fn a_lost_or_replaced_key_asks_and_never_overwrites() {
+    let mut m = synced_pair();
+    let id = m.ids[0].clone();
+    let mut rng = Rng::new(9);
+    rotate(&m, 0, &id, "pw-a");
+    let run = m.make_run(0, true, &mut rng, Some(true));
+    m.apply(0, run);
+    // The recorded hashes no longer match what the key makes now.
+    let dir = m.devs[1].dir.clone();
+    let mut st = load_sync_state(&dir).expect("load").expect("state");
+    for v in st.password_baseline.hashes.values_mut() {
+        *v = "0".repeat(64);
+    }
+    save_sync_state(&dir, &st).expect("save");
+    let run = m.make_run(1, true, &mut rng, Some(true));
+    assert_eq!(run.plan.conflicts.len(), 1);
+    m.apply(1, run);
+    assert_eq!(file_password(&m, &id).as_deref(), Some("pw-1"));
+}
+
+#[test]
+fn a_state_file_with_an_old_key_field_loads_and_drops_it_at_the_next_save() {
+    let mut m = synced_pair();
+    let dir = m.devs[1].dir.clone();
+    let text = std::fs::read_to_string(dir.join(SYNC_STATE_FILE)).expect("read");
+    let mut v: Value = serde_json::from_str(&text).expect("json");
+    v["password_baseline"]["key"] = Value::String("ab".repeat(32));
+    std::fs::write(dir.join(SYNC_STATE_FILE), v.to_string()).expect("write");
+    assert!(load_sync_state(&dir).expect("load").is_some());
+    let mut rng = Rng::new(10);
+    let run = m.make_run(1, true, &mut rng, Some(true));
+    m.apply(1, run);
+    let text = std::fs::read_to_string(dir.join(SYNC_STATE_FILE)).expect("read");
+    assert!(!text.contains(&"ab".repeat(32)));
+    let v: Value = serde_json::from_str(&text).expect("json");
+    assert!(v["password_baseline"].get("key").is_none());
+}
+
+#[test]
+fn a_pulled_destination_change_asks_when_a_password_was_changed_here() {
+    let mut m = synced_pair();
+    let id = m.ids[0].clone();
+    let mut rng = Rng::new(11);
+    let mut b = m.devs[0].store.get_bookmark(&id).expect("get");
+    if let Session::Ssh(s) = &mut b.session {
+        s.host = "h2.example".into();
+    }
+    m.devs[0].store.update_bookmark(&b).expect("update");
+    let run = m.make_run(0, true, &mut rng, Some(true));
+    m.apply(0, run);
+    rotate(&m, 1, &id, "pw-b");
+    let run = m.make_run(1, true, &mut rng, Some(true));
+    // One question for the whole bookmark; keeping this side keeps the password.
+    assert_eq!(run.plan.conflicts.len(), 1);
+    assert!(!run.plan.conflicts[0].secret_only);
+    m.apply(1, run);
+    assert_eq!(m.secret(1, 0).as_deref(), Some("pw-b"));
+}
+
+#[test]
+fn a_bookmark_with_a_pushed_slot_and_a_conflicting_slot_keeps_both_answers() {
+    let mut m = synced_pair();
+    let id = m.ids[0].clone();
+    let pass = SecretKey::passphrase(&id);
+    let pw = SecretKey::password(&id);
+    let mut rng = Rng::new(12);
+    for d in 0..2 {
+        set_slot(&m, d, &pass, "pp-1");
+    }
+    for d in [0, 1, 0] {
+        let run = m.make_run(d, true, &mut rng, Some(true));
+        m.apply(d, run);
+    }
+    assert_eq!(file_slot(&m, &pass).as_deref(), Some("pp-1"));
+    // The file's passphrase changes; here the password changes (a push) and the passphrase
+    // changes too (a conflict).
+    set_slot(&m, 0, &pass, "pp-a");
+    let run = m.make_run(0, true, &mut rng, Some(true));
+    m.apply(0, run);
+    set_slot(&m, 1, &pw, "pw-b");
+    set_slot(&m, 1, &pass, "pp-b");
+    let run = m.make_run(1, true, &mut rng, Some(false));
+    assert_eq!(run.plan.conflicts.len(), 1);
+    assert_eq!(run.plan.secrets_push_count(), 1);
+    m.apply(1, run);
+    assert_eq!(local_slot(&m, 1, &id, &pw).as_deref(), Some("pw-b"));
+    assert_eq!(local_slot(&m, 1, &id, &pass).as_deref(), Some("pp-a"));
+    assert_eq!(file_slot(&m, &pw).as_deref(), Some("pw-b"));
+    assert_eq!(file_slot(&m, &pass).as_deref(), Some("pp-a"));
+}
+
+#[test]
+fn a_slot_the_file_holds_for_another_destination_is_replaced_with_a_warning() {
+    {
+        let mut m = synced_pair();
+        let id = m.ids[0].clone();
+        let mut rng = Rng::new(13);
+        // The destination changes through runs without passwords: the file keeps the password
+        // it holds, bound to the old destination.
+        let mut b = m.devs[0].store.get_bookmark(&id).expect("get");
+        if let Session::Ssh(s) = &mut b.session {
+            s.host = "h3.example".into();
+        }
+        m.devs[0].store.update_bookmark(&b).expect("update");
+        for d in [0, 1] {
+            let plan = prepare_sync(&m.devs[d].store, &m.opts(d, false)).expect("prepare");
+            apply_sync(&m.devs[d].store, &plan, PASS, None, None).expect("apply");
+        }
+        rotate(&m, 1, &id, "pw-n");
+        // Taking the file's password could never work (it is bound to the old destination), so
+        // there is no question: this computer's replaces it, with a warning, and it stays.
+        let run = m.make_run(1, true, &mut rng, Some(true));
+        assert!(run.plan.conflicts.is_empty());
+        assert!(run
+            .plan
+            .risk_warnings
+            .iter()
+            .any(|w| w.contains("another destination")));
+        m.apply(1, run);
+        let run = m.make_run(1, true, &mut rng, Some(true));
+        assert!(run.plan.conflicts.is_empty());
+        assert!(run.plan.risk_warnings.is_empty());
+        m.apply(1, run);
+        assert_eq!(file_password(&m, &id).as_deref(), Some("pw-n"));
+        assert_eq!(m.secret(1, 0).as_deref(), Some("pw-n"));
+    }
+}
+
+#[test]
+fn a_pulled_destination_change_is_silent_when_the_password_here_is_unchanged() {
+    let mut m = synced_pair();
+    let id = m.ids[0].clone();
+    let mut rng = Rng::new(14);
+    let mut b = m.devs[0].store.get_bookmark(&id).expect("get");
+    if let Session::Ssh(s) = &mut b.session {
+        s.host = "h2.example".into();
+    }
+    m.devs[0].store.update_bookmark(&b).expect("update");
+    let run = m.make_run(0, true, &mut rng, Some(true));
+    m.apply(0, run);
+    // Device 1 still holds the password of the last sync: the pull is not a question.
+    let run = m.make_run(1, true, &mut rng, Some(true));
+    assert!(run.plan.conflicts.is_empty());
+    m.apply(1, run);
+    assert!(matches!(
+        m.devs[1].store.get_bookmark(&id).map(|b| b.session),
+        Ok(Session::Ssh(s)) if s.host == "h2.example"
+    ));
+}
+
+#[test]
+fn a_legacy_key_in_the_state_file_is_removed_when_it_loads() {
+    let m = synced_pair();
+    let dir = m.devs[1].dir.clone();
+    let text = std::fs::read_to_string(dir.join(SYNC_STATE_FILE)).expect("read");
+    let mut v: Value = serde_json::from_str(&text).expect("json");
+    v["password_baseline"]["key"] = Value::String("ab".repeat(32));
+    std::fs::write(dir.join(SYNC_STATE_FILE), v.to_string()).expect("write");
+    let st = load_sync_state(&dir).expect("load").expect("state");
+    assert_eq!(st.password_baseline, PasswordBaseline::default());
+    let text = std::fs::read_to_string(dir.join(SYNC_STATE_FILE)).expect("read");
+    assert!(
+        !text.contains(&"ab".repeat(32)),
+        "the old key is still on disk"
+    );
+    assert!(load_sync_state(&dir).expect("load").is_some());
 }
