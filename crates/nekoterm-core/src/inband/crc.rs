@@ -136,3 +136,60 @@ mod tests {
         assert_eq!(!r, crc32_zmodem(&data));
     }
 }
+
+/// Kani proofs (`cargo kani -p nekoterm-core --features inband`, nightly CI job `kani`).
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    fn crc16_bitwise(mut crc: u16, data: &[u8]) -> u16 {
+        for &b in data {
+            crc ^= u16::from(b) << 8;
+            for _ in 0..8 {
+                crc = if crc & 0x8000 != 0 {
+                    (crc << 1) ^ 0x1021
+                } else {
+                    crc << 1
+                };
+            }
+        }
+        crc
+    }
+
+    fn crc32_bitwise(mut crc: u32, data: &[u8]) -> u32 {
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        crc
+    }
+
+    /// The table-driven CRC-16 equals the bitwise definition for any start value and up to 3 bytes.
+    #[kani::proof]
+    #[kani::unwind(11)]
+    fn crc16_table_equals_bitwise() {
+        let start: u16 = kani::any();
+        let raw: [u8; 3] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= 3);
+        assert_eq!(
+            crc16_update(start, &raw[..n]),
+            crc16_bitwise(start, &raw[..n])
+        );
+    }
+
+    /// The remainder path (bytes after the last full chunk) equals the bitwise definition for 2 bytes (a chunk-path proof timed out; see specs/README.md).
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn crc32_remainder_equals_bitwise() {
+        let start: u32 = kani::any();
+        let raw: [u8; 2] = kani::any();
+        assert_eq!(crc32_update(start, &raw), crc32_bitwise(start, &raw));
+    }
+}
