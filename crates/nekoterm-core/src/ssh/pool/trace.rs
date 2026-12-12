@@ -146,7 +146,9 @@ pub(super) fn emit(st: &mut PoolState, key: Option<&SshShareKey>, ev: &str, f: &
         }
     }
     line.push_str("}\n");
-    let mut file = sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut file = sink
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _ = file.write_all(line.as_bytes());
 }
 

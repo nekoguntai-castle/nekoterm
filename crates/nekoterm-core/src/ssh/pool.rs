@@ -775,14 +775,25 @@ impl PoolCore {
                 let mut st = lock(&self.state);
                 if let Some(exp) = expected_epoch {
                     call = trace::new_call();
-                    ptrace!(&mut st, Some(&key), "reg_begin", call = call.id(), epoch = exp);
+                    ptrace!(
+                        &mut st,
+                        Some(&key),
+                        "reg_begin",
+                        call = call.id(),
+                        epoch = exp
+                    );
                     end = Some(trace::CallEnd {
                         core: self.clone(),
                         key: key.clone(),
                         call,
                     });
                 } else {
-                    ptrace!(&mut st, None::<&SshShareKey>, "unmodelled", what = "register");
+                    ptrace!(
+                        &mut st,
+                        None::<&SshShareKey>,
+                        "unmodelled",
+                        what = "register"
+                    );
                 }
             }
             (call, end)
