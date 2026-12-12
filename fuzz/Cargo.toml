@@ -1,0 +1,37 @@
+# cargo-fuzz targets for the decoders that read bytes from a remote server. A crate of its own,
+# outside the workspace (the empty [workspace] table below): it needs a nightly toolchain and
+# cargo-fuzz, which the rest of the repository does not. Run from this directory:
+#
+#   cargo +nightly fuzz run tmux_parser -- -max_total_time=120
+#   cargo +nightly fuzz run tmux_layout -- -max_total_time=120
+#
+# Not run on the Windows development machine (stable only). See docs/tracker/verify-tmux-model.md.
+[package]
+name = "nekoterm-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "PolyForm-Noncommercial-1.0.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+nekoterm-core = { path = "../crates/nekoterm-core", default-features = false }
+
+[workspace]
+
+[[bin]]
+name = "tmux_parser"
+path = "fuzz_targets/tmux_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tmux_layout"
+path = "fuzz_targets/tmux_layout.rs"
+test = false
+doc = false
+bench = false
