@@ -34,3 +34,9 @@ Then the first bitmap failed ("truncated FGBG mask"): the client asked for a 32 
 ## Fourth fix: RLE first scanline per order
 
 Characters typed into an xterm over xrdp were drawn sheared. The interleaved RLE decoder decided "first scanline" per pixel; the reference decides it once per order (a run that starts on the first scanline uses black as the row above for its whole length) and drops a pending foreground insert when the first scanline ends. Test: `remote_desktop::rdp::tests::an_rle_order_that_starts_on_the_first_scanline_keeps_first_line_rules` (failed before the fix). Seen on screen: typed text and `ls -la` output draw cleanly.
+
+## Fifth fix: modifiers and shifted symbols on Windows
+
+On Windows, capitals, shifted symbols and Ctrl or Alt chords never reached the server. gpui on Windows reports Shift, Ctrl and Alt only as `ModifiersChanged`, and with Shift held it names a symbol key by its shifted character ("|", ">"), which had no scancode. `remote_desktop_view.rs`: `on_modifiers_changed` presses and releases the remote Shift, Ctrl and Alt (`modifier_key_changes`, held state in `pressed_keys` so focus loss releases them), and the scancode table maps shifted symbols to their key (US layout, as before). Tests: `remote_desktop_view::tests::{modifier_changes_become_remote_modifier_key_presses, shifted_symbols_map_to_the_key_that_makes_them}` (run on Windows, both failed before the fix) and the gpui test `modifier_changes_press_and_release_the_remote_modifier_keys` (CI only). Seen on screen: `aB1 -_=+|\;:'",.<>/?~``!@#$%^&*()[]{}` typed into `cat` over xrdp arrived exactly, and Ctrl+D ended it.
+
+Not covered: VNC on Windows uses the same handler but was not tried; non-US keyboard layouts send US scancodes for symbols (as before).

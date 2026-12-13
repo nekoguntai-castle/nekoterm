@@ -317,18 +317,18 @@ pub fn keystroke_to_vnc_keysym(key: &str, key_char: Option<&str>, shift: bool) -
 pub fn keystroke_to_rdp_scancode(key: &str) -> Option<(u16, bool)> {
     let code = match key {
         "escape" => (0x01, false),
-        "1" => (0x02, false),
-        "2" => (0x03, false),
-        "3" => (0x04, false),
-        "4" => (0x05, false),
-        "5" => (0x06, false),
-        "6" => (0x07, false),
-        "7" => (0x08, false),
-        "8" => (0x09, false),
-        "9" => (0x0A, false),
-        "0" => (0x0B, false),
-        "minus" | "-" => (0x0C, false),
-        "equal" | "=" => (0x0D, false),
+        "1" | "!" => (0x02, false),
+        "2" | "@" => (0x03, false),
+        "3" | "#" => (0x04, false),
+        "4" | "$" => (0x05, false),
+        "5" | "%" => (0x06, false),
+        "6" | "^" => (0x07, false),
+        "7" | "&" => (0x08, false),
+        "8" | "*" => (0x09, false),
+        "9" | "(" => (0x0A, false),
+        "0" | ")" => (0x0B, false),
+        "minus" | "-" | "_" => (0x0C, false),
+        "equal" | "=" | "+" => (0x0D, false),
         "backspace" => (0x0E, false),
         "tab" => (0x0F, false),
         "q" => (0x10, false),
@@ -341,8 +341,8 @@ pub fn keystroke_to_rdp_scancode(key: &str) -> Option<(u16, bool)> {
         "i" => (0x17, false),
         "o" => (0x18, false),
         "p" => (0x19, false),
-        "[" | "leftbracket" => (0x1A, false),
-        "]" | "rightbracket" => (0x1B, false),
+        "[" | "{" | "leftbracket" => (0x1A, false),
+        "]" | "}" | "rightbracket" => (0x1B, false),
         "enter" | "return" => (0x1C, false),
         "control" => (0x1D, false),
         "a" => (0x1E, false),
@@ -354,11 +354,11 @@ pub fn keystroke_to_rdp_scancode(key: &str) -> Option<(u16, bool)> {
         "j" => (0x24, false),
         "k" => (0x25, false),
         "l" => (0x26, false),
-        ";" | "semicolon" => (0x27, false),
-        "'" | "quote" => (0x28, false),
-        "`" | "grave" => (0x29, false),
+        ";" | ":" | "semicolon" => (0x27, false),
+        "'" | "\"" | "quote" => (0x28, false),
+        "`" | "~" | "grave" => (0x29, false),
         "shift" => (0x2A, false),
-        "\\" | "backslash" => (0x2B, false),
+        "\\" | "|" | "backslash" => (0x2B, false),
         "z" => (0x2C, false),
         "x" => (0x2D, false),
         "c" => (0x2E, false),
@@ -366,9 +366,9 @@ pub fn keystroke_to_rdp_scancode(key: &str) -> Option<(u16, bool)> {
         "b" => (0x30, false),
         "n" => (0x31, false),
         "m" => (0x32, false),
-        "," | "comma" => (0x33, false),
-        "." | "period" => (0x34, false),
-        "/" | "slash" => (0x35, false),
+        "," | "<" | "comma" => (0x33, false),
+        "." | ">" | "period" => (0x34, false),
+        "/" | "?" | "slash" => (0x35, false),
         "alt" => (0x38, false),
         "space" => (0x39, false),
         "capslock" => (0x3A, false),
@@ -2474,6 +2474,63 @@ impl RemoteDesktopView {
         }
     }
 
+    /// gpui on Windows reports Shift, Ctrl and Alt only as `ModifiersChanged`, never as a key
+    /// press: press or release the remote modifier keys to match. The held state lives in
+    /// `pressed_keys` under the same names a key press would use, so a platform that also sends
+    /// the press does not hold it twice, and focus loss releases it with the other keys.
+    fn on_modifiers_changed(
+        &mut self,
+        ev: &gpui::ModifiersChangedEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_forward_input(window, cx) {
+            return;
+        }
+        let Some(sess) = &self.session else {
+            return;
+        };
+        for (name, down) in modifier_key_changes(&self.pressed_keys, ev.modifiers) {
+            let keysym = keystroke_to_vnc_keysym(name, None, false).unwrap_or(0);
+            let scancode = keystroke_to_rdp_scancode(name)
+                .map(|(code, ext)| code | if ext { 0x0100 } else { 0 })
+                .unwrap_or(0);
+            if down {
+                self.pressed_keys
+                    .insert(name.to_string(), (keysym, scancode));
+            } else {
+                self.pressed_keys.remove(name);
+            }
+            sess.try_send(RemoteDesktopCommand::Key {
+                keysym,
+                scancode,
+                down,
+            });
+        }
+        cx.stop_propagation();
+    }
+}
+
+/// The remote modifier key presses (`(gpui key name, down)`) that bring the keys held in
+/// `pressed` in line with `mods`. Only Shift, Ctrl and Alt: the Windows key is not forwarded.
+fn modifier_key_changes(
+    pressed: &HashMap<String, (u32, u16)>,
+    mods: gpui::Modifiers,
+) -> Vec<(&'static str, bool)> {
+    let mut out = Vec::new();
+    for (name, held) in [
+        ("shift", mods.shift),
+        ("control", mods.control),
+        ("alt", mods.alt),
+    ] {
+        if held != pressed.contains_key(name) {
+            out.push((name, held));
+        }
+    }
+    out
+}
+
+impl RemoteDesktopView {
     fn on_key_up(&mut self, ev: &KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
         let recorded = self.pressed_keys.remove(&ks.key);
@@ -3042,6 +3099,7 @@ impl Render for RemoteDesktopView {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_key_up(cx.listener(Self::on_key_up))
+            .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
             .size_full()
             .vbox()
             .bg(hsla(p.bg))
@@ -3104,6 +3162,70 @@ fn reason_from_disconnect(protocol: RemoteDesktopProtocol, reason: &DisconnectRe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On-screen check before v0.2.0 (Windows, against xrdp): capitals, shifted symbols and
+    /// Ctrl+D never reached the server, because gpui on Windows reports Shift, Ctrl and Alt only
+    /// as `ModifiersChanged`. The view now presses and releases them from that event.
+    /// On-screen check before v0.2.0 (Windows): with Shift held, gpui names the key by its
+    /// shifted character ("|", ">", "!"), which had no scancode, so shifted symbols never reached
+    /// an RDP server. They map to the key that makes them (US layout, as the rest of the table).
+    #[test]
+    fn shifted_symbols_map_to_the_key_that_makes_them() {
+        for (shifted, base) in [
+            ("|", "\\"),
+            (">", "."),
+            ("<", ","),
+            ("?", "/"),
+            (":", ";"),
+            ("\"", "'"),
+            ("~", "`"),
+            ("_", "-"),
+            ("+", "="),
+            ("{", "["),
+            ("}", "]"),
+            ("!", "1"),
+            ("@", "2"),
+            ("#", "3"),
+            ("$", "4"),
+            ("%", "5"),
+            ("^", "6"),
+            ("&", "7"),
+            ("*", "8"),
+            ("(", "9"),
+            (")", "0"),
+        ] {
+            assert_eq!(
+                keystroke_to_rdp_scancode(shifted),
+                keystroke_to_rdp_scancode(base),
+                "{shifted}"
+            );
+            assert!(keystroke_to_rdp_scancode(shifted).is_some(), "{shifted}");
+        }
+    }
+
+    #[test]
+    fn modifier_changes_become_remote_modifier_key_presses() {
+        let mut pressed = HashMap::new();
+        assert_eq!(
+            modifier_key_changes(&pressed, gpui::Modifiers::shift()),
+            vec![("shift", true)]
+        );
+        pressed.insert("shift".to_string(), (0xFFE1, 0x2A));
+        assert!(modifier_key_changes(&pressed, gpui::Modifiers::shift()).is_empty());
+        assert_eq!(
+            modifier_key_changes(&pressed, gpui::Modifiers::control()),
+            vec![("shift", false), ("control", true)]
+        );
+        let all = gpui::Modifiers {
+            platform: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            modifier_key_changes(&pressed, all),
+            vec![("shift", false)],
+            "the Windows key is not forwarded"
+        );
+    }
 
     #[test]
     fn a_changed_certificate_is_its_own_reason_and_never_retried_by_itself() {
@@ -4564,6 +4686,92 @@ mod gpui_tests {
                 assert_eq!(
                     cmd_rx.try_recv().unwrap(),
                     RemoteDesktopCommand::SetViewOnly(true)
+                );
+            });
+        })
+        .unwrap();
+    }
+
+    /// On-screen check before v0.2.0 (Windows, against xrdp): capitals, shifted symbols and
+    /// Ctrl+D never reached the server. gpui on Windows reports Shift, Ctrl and Alt only as
+    /// `ModifiersChanged`, never as a key press, so the remote side never saw them held.
+    #[gpui::test]
+    fn modifier_changes_press_and_release_the_remote_modifier_keys(cx: &mut gpui::TestAppContext) {
+        let plan = test_plan(RemoteDesktopProtocol::Rdp, Some("bm-1"));
+        let (view, win) = cx.update(|cx| {
+            let mut created = None;
+            let win = cx
+                .open_window(Default::default(), |window, cx| {
+                    let entity = cx.new(|cx| {
+                        RemoteDesktopView::new(
+                            plan,
+                            TermSettings::default(),
+                            Arc::new(Theme::default()),
+                            None,
+                            window,
+                            cx,
+                        )
+                    });
+                    created = Some(entity.clone());
+                    entity
+                })
+                .unwrap();
+            (created.unwrap(), win)
+        });
+        cx.update_window(win.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                let (sess, mut cmd_rx) = RemoteDesktopSession::new_loopback_for_test(
+                    RemoteDesktopProtocol::Rdp,
+                    100,
+                    100,
+                )
+                .unwrap();
+                v.session = Some(sess);
+                v.phase = Phase::Connected;
+                window.focus(&v.focus);
+                let mods = |m: gpui::Modifiers| gpui::ModifiersChangedEvent {
+                    modifiers: m,
+                    capslock: gpui::Capslock::default(),
+                };
+                v.on_modifiers_changed(&mods(gpui::Modifiers::shift()), window, cx);
+                assert_eq!(
+                    cmd_rx.try_recv().unwrap(),
+                    RemoteDesktopCommand::Key {
+                        keysym: 0xFFE1,
+                        scancode: 0x2A,
+                        down: true,
+                    }
+                );
+                // The same state again sends nothing.
+                v.on_modifiers_changed(&mods(gpui::Modifiers::shift()), window, cx);
+                assert!(cmd_rx.try_recv().is_err());
+                // Shift up, Ctrl down.
+                v.on_modifiers_changed(&mods(gpui::Modifiers::control()), window, cx);
+                let mut got = vec![cmd_rx.try_recv().unwrap(), cmd_rx.try_recv().unwrap()];
+                got.sort_by_key(|c| format!("{c:?}"));
+                let mut want = vec![
+                    RemoteDesktopCommand::Key {
+                        keysym: 0xFFE1,
+                        scancode: 0x2A,
+                        down: false,
+                    },
+                    RemoteDesktopCommand::Key {
+                        keysym: 0xFFE3,
+                        scancode: 0x1D,
+                        down: true,
+                    },
+                ];
+                want.sort_by_key(|c| format!("{c:?}"));
+                assert_eq!(got, want);
+                // Focus loss releases the held Ctrl like any held key.
+                v.release_held_inputs();
+                assert_eq!(
+                    cmd_rx.try_recv().unwrap(),
+                    RemoteDesktopCommand::Key {
+                        keysym: 0xFFE3,
+                        scancode: 0x1D,
+                        down: false,
+                    }
                 );
             });
         })
