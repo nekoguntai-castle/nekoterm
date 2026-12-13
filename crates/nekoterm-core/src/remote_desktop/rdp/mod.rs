@@ -1266,8 +1266,11 @@ fn rle_decode_bgra(
         Ok(c)
     };
 
-    let prev_row_px = |buf: &[u8], idx: usize| -> [u8; 4] {
-        if idx < width {
+    // `first`: the order being decoded started on the first scanline. The reference decides this
+    // once per order (MS-RDPBCGR 3.1.9), not per pixel: such an order uses black as the row above
+    // for its whole length, even where it runs past the first scanline.
+    let prev_row_px = |buf: &[u8], idx: usize, first: bool| -> [u8; 4] {
+        if first || idx < width {
             [0, 0, 0, 0xff]
         } else {
             let o = (idx - width) * 4;
@@ -1294,6 +1297,7 @@ fn rle_decode_bgra(
                       pos: &mut usize,
                       mut left: usize,
                       fg_pel: [u8; 4],
+                      first_line: bool,
                       buf: &mut [u8],
                       idx: &mut usize,
                       truncated: &str|
@@ -1306,7 +1310,7 @@ fn rle_decode_bgra(
             *pos += 1;
             let bits = left.min(8).min(total_pixels - *idx);
             for bit in 0..bits {
-                let base = prev_row_px(buf, *idx);
+                let base = prev_row_px(buf, *idx, first_line);
                 let px = if (mask & (1 << bit)) != 0 {
                     rle_xor_px(base, fg_pel)
                 } else {
@@ -1319,7 +1323,13 @@ fn rle_decode_bgra(
         Ok(())
     };
 
+    let mut first_line = true;
     while pos < src.len() && px_idx < total_pixels {
+        if first_line && px_idx >= width {
+            // Leaving the first scanline also drops a pending foreground insert (as the reference).
+            first_line = false;
+            insert_fg = false;
+        }
         let code = src[pos];
         pos += 1;
 
@@ -1330,7 +1340,7 @@ fn rle_decode_bgra(
                 // MEGA_MEGA_BG_RUN
                 let count = read_u16_count(src, &mut pos)?;
                 for i in 0..count {
-                    let base = prev_row_px(&bottom_up, px_idx);
+                    let base = prev_row_px(&bottom_up, px_idx, first_line);
                     let px = if i == 0 && insert_fg {
                         rle_xor_px(base, fg_pel)
                     } else {
@@ -1344,7 +1354,7 @@ fn rle_decode_bgra(
                 // MEGA_MEGA_FG_RUN
                 let count = read_u16_count(src, &mut pos)?;
                 for _ in 0..count {
-                    let px = rle_xor_px(prev_row_px(&bottom_up, px_idx), fg_pel);
+                    let px = rle_xor_px(prev_row_px(&bottom_up, px_idx, first_line), fg_pel);
                     write_px(&mut bottom_up, &mut px_idx, px)?;
                 }
             }
@@ -1363,7 +1373,7 @@ fn rle_decode_bgra(
                     pos += 1;
                     let bits = left.min(8);
                     for bit in 0..bits {
-                        let base = prev_row_px(&bottom_up, px_idx);
+                        let base = prev_row_px(&bottom_up, px_idx, first_line);
                         let px = if (mask & (1 << bit)) != 0 {
                             rle_xor_px(base, fg_pel)
                         } else {
@@ -1395,7 +1405,7 @@ fn rle_decode_bgra(
                 let count = read_u16_count(src, &mut pos)?;
                 fg_pel = rle_read_pixel(src, &mut pos, bpp_bytes)?;
                 for _ in 0..count {
-                    let px = rle_xor_px(prev_row_px(&bottom_up, px_idx), fg_pel);
+                    let px = rle_xor_px(prev_row_px(&bottom_up, px_idx, first_line), fg_pel);
                     write_px(&mut bottom_up, &mut px_idx, px)?;
                 }
             }
@@ -1413,7 +1423,7 @@ fn rle_decode_bgra(
                 // SPECIAL_FGBG_1
                 let mask = 0x03u8;
                 for bit in 0..8 {
-                    let base = prev_row_px(&bottom_up, px_idx);
+                    let base = prev_row_px(&bottom_up, px_idx, first_line);
                     let px = if (mask & (1 << bit)) != 0 {
                         rle_xor_px(base, fg_pel)
                     } else {
@@ -1426,7 +1436,7 @@ fn rle_decode_bgra(
                 // SPECIAL_FGBG_2
                 let mask = 0x05u8;
                 for bit in 0..8 {
-                    let base = prev_row_px(&bottom_up, px_idx);
+                    let base = prev_row_px(&bottom_up, px_idx, first_line);
                     let px = if (mask & (1 << bit)) != 0 {
                         rle_xor_px(base, fg_pel)
                     } else {
@@ -1458,7 +1468,7 @@ fn rle_decode_bgra(
                         0 => {
                             // REGULAR_BG_RUN
                             for i in 0..count {
-                                let base = prev_row_px(&bottom_up, px_idx);
+                                let base = prev_row_px(&bottom_up, px_idx, first_line);
                                 let px = if i == 0 && insert_fg {
                                     rle_xor_px(base, fg_pel)
                                 } else {
@@ -1471,7 +1481,8 @@ fn rle_decode_bgra(
                         1 => {
                             // REGULAR_FG_RUN
                             for _ in 0..count {
-                                let px = rle_xor_px(prev_row_px(&bottom_up, px_idx), fg_pel);
+                                let px =
+                                    rle_xor_px(prev_row_px(&bottom_up, px_idx, first_line), fg_pel);
                                 write_px(&mut bottom_up, &mut px_idx, px)?;
                             }
                         }
@@ -1488,6 +1499,7 @@ fn rle_decode_bgra(
                                 &mut pos,
                                 left,
                                 fg_pel,
+                                first_line,
                                 &mut bottom_up,
                                 &mut px_idx,
                                 "truncated FGBG mask",
@@ -1522,7 +1534,8 @@ fn rle_decode_bgra(
                             };
                             fg_pel = rle_read_pixel(src, &mut pos, bpp_bytes)?;
                             for _ in 0..count {
-                                let px = rle_xor_px(prev_row_px(&bottom_up, px_idx), fg_pel);
+                                let px =
+                                    rle_xor_px(prev_row_px(&bottom_up, px_idx, first_line), fg_pel);
                                 write_px(&mut bottom_up, &mut px_idx, px)?;
                             }
                         }
@@ -1539,6 +1552,7 @@ fn rle_decode_bgra(
                                 &mut pos,
                                 left,
                                 fg_pel,
+                                first_line,
                                 &mut bottom_up,
                                 &mut px_idx,
                                 "truncated lite FGBG mask",
@@ -3199,6 +3213,28 @@ mod tests {
         let err = rle_decode_bgra(&[0x10, 0x00, 0x00, 0x00], 4, 1, 32, false)
             .expect_err("32 bpp compressed is planar");
         assert!(format!("{err}").contains("planar"), "{err}");
+    }
+
+    /// On-screen check before v0.2.0: characters typed into an xterm over xrdp were drawn sheared.
+    /// The RLE decoder took "first scanline" per pixel; the reference (MS-RDPBCGR 3.1.9 and the
+    /// encoders) decides it once per order, so a run that starts on the first scanline writes
+    /// black/foreground for its whole length even past it. Narrow glyph bitmaps hit this often.
+    #[test]
+    fn an_rle_order_that_starts_on_the_first_scanline_keeps_first_line_rules() {
+        // REGULAR_FG_RUN of 8 pixels (0x20 | 8) in a 4x2 bitmap: all foreground (white).
+        let out = rle_decode_bgra(&[0x28], 4, 2, 24, false).expect("decode");
+        assert!(out.iter().all(|&b| b == 0xff), "{out:?}");
+        // A 2-pixel BG run, then a 6-pixel FG run that crosses into the second row, then a BG run
+        // starting on the second row: leaving the first line drops the foreground insert.
+        let out = rle_decode_bgra(&[0x02, 0x26, 0x08], 4, 4, 24, false).expect("decode");
+        // Bottom-up input: rows 0..1 decoded first; the flipped output's last row is row 0.
+        let row = |r: usize| &out[(3 - r) * 16..(3 - r) * 16 + 16];
+        assert_eq!(row(0)[0..8], [0, 0, 0, 0xff, 0, 0, 0, 0xff]);
+        assert!(row(0)[8..].iter().all(|&b| b == 0xff));
+        assert!(row(1).iter().all(|&b| b == 0xff));
+        // The BG run on rows 2..3 copies the row above with no foreground pixel inserted.
+        assert!(row(2).iter().all(|&b| b == 0xff), "{:?}", row(2));
+        assert!(row(3).iter().all(|&b| b == 0xff));
     }
 
     #[derive(Default)]

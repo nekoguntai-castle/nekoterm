@@ -30,3 +30,7 @@ With the logon accepted, xrdp dropped the connection at the Confirm Active PDU (
 ## Third fix: no 32 bpp session
 
 Then the first bitmap failed ("truncated FGBG mask"): the client asked for a 32 bpp session (supportedColorDepths and RNS_UD_CS_WANT_32BPP_SESSION), and compressed 32 bpp bitmaps are RDP 6.0 planar, not interleaved RLE. The client now asks for 24 bpp at most, and a compressed 32 bpp bitmap is refused with a message that names planar. Test: `remote_desktop::rdp::tests::the_client_does_not_ask_for_32_bpp_and_refuses_planar_bitmaps` (failed before the fix). Follow-up: a planar decoder, if a server ever sends 32 bpp anyway.
+
+## Fourth fix: RLE first scanline per order
+
+Characters typed into an xterm over xrdp were drawn sheared. The interleaved RLE decoder decided "first scanline" per pixel; the reference decides it once per order (a run that starts on the first scanline uses black as the row above for its whole length) and drops a pending foreground insert when the first scanline ends. Test: `remote_desktop::rdp::tests::an_rle_order_that_starts_on_the_first_scanline_keeps_first_line_rules` (failed before the fix). Seen on screen: typed text and `ls -la` output draw cleanly.
