@@ -928,8 +928,10 @@ pub fn encode_client_info_pdu(
         | 0x0000_0002 // INFO_DISABLECTRLALTDEL
         | 0x0000_0010 // INFO_UNICODE
         | 0x0000_0020 // INFO_MAXIMIZESHELL
-        | 0x0000_0040 // INFO_LOGONERRORS
-        | 0x0000_0200; // INFO_ENABLEWINDOWSKEY
+        | 0x0000_0040 // INFO_LOGONNOTIFY
+        // Meant as INFO_ENABLEWINDOWSKEY, which is 0x100; 0x200 is a bit of CompressionTypeMask,
+        // ignored while INFO_COMPRESSION is off. Kept as sent so far (tracker follow-up).
+        | 0x0000_0200;
     if !pw.is_empty() {
         flags |= 0x0000_0008; // INFO_AUTOLOGON
     }
