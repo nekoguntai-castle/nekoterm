@@ -4225,10 +4225,9 @@ impl Root {
         let t = appearance::find_theme(&self.themes, &id);
         // The see-through state follows the window, not the theme (`sync_chrome_alpha`).
         let (chrome_alpha, ground_alpha) = (self.palette.chrome_alpha, self.palette.ground_alpha);
-        let focus_visible = self.palette.focus_visible;
         self.palette = Palette::from_theme(t);
         self.palette.set_see_through(chrome_alpha, ground_alpha);
-        self.palette.focus_visible = focus_visible;
+        self.follow_focus_visible(cx);
         self.look_gen += 1;
         if self.owns_window_globals(window, cx) {
             cx.set_global(self.palette);
@@ -4368,6 +4367,8 @@ impl Root {
         if !self.owns_window_globals(window, cx) {
             return;
         }
+        // The focus ring's visibility is the global's, not this window's (`set_focus_visible`).
+        self.follow_focus_visible(cx);
         cx.set_global(self.palette);
         cx.set_global(app::ToastHostGlobal(self.toasts.downgrade()));
         self.publish_tab_theme(window, cx);
@@ -15757,8 +15758,8 @@ impl Root {
     fn on_key(&mut self, ev: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.touch(cx);
         let ks = &ev.keystroke;
-        if !look::is_modifier_key(&ks.key) {
-            self.set_focus_visible(true, window, cx);
+        if !crate::ui::palette::is_modifier_key(&ks.key) {
+            self.set_focus_visible(true, cx);
         }
         let m = ks.modifiers;
         // Every key press passes here: another key ends the hold of the one before it.
@@ -17777,6 +17778,8 @@ impl Root {
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Another window may have shown or hidden the focus ring since this one last drew.
+        self.follow_focus_visible(cx);
         #[cfg(feature = "test-hooks")]
         {
             if self.startup_restored && !self.e2e_window_ready {
@@ -18669,7 +18672,7 @@ impl Render for Root {
             .capture_key_down(cx.listener(Self::on_key))
             // A mouse press hides the keyboard focus ring until the next key (`set_focus_visible`).
             .capture_any_mouse_down(
-                cx.listener(|this, _e, window, cx| this.set_focus_visible(false, window, cx)),
+                cx.listener(|this, _e, _window, cx| this.set_focus_visible(false, cx)),
             )
             .capture_key_up(cx.listener(|this, ev: &gpui::KeyUpEvent, _w, _cx| {
                 this.key_repeat.release(&ev.keystroke.key, Instant::now());
