@@ -169,6 +169,7 @@ pub fn term_settings(
         inband_transfers: crate::inband_ui::enabled(s),
         tmux_cc_mode: crate::tmux_ui::mode(s),
         log: None,
+        window_tint: None,
         bg_alpha: 1.0, // the root sets these from the window actually in force (`root/look.rs`)
         bg_image: None,
         min_contrast: 0.0,

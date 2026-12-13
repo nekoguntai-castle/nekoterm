@@ -139,14 +139,19 @@ fn underline_of(flags: Flags) -> Underline {
 /// The colour a cell's background shows as: in a see-through window a cell with its own
 /// background is drawn at the window opacity, over the window's own background (the closest
 /// known colour to what is behind). Text contrast is measured against this, not the opaque
-/// colour, or a light bar's text turns dark and is lost on a dark window.
+/// colour, or a light bar's text turns dark and is lost on a dark window. With a window tint the
+/// window's own colour is the tint: a default-background cell shows the tint itself, and a
+/// coloured cell is mixed with it.
 fn shown_bg(bg: Rgb, theme: &Theme) -> Rgb {
+    let d = theme.window_fill();
+    if bg == theme.background {
+        return d;
+    }
     let a = theme.cell_bg_alpha.clamp(0.0, 1.0);
-    if a >= 1.0 || bg == theme.background {
+    if a >= 1.0 {
         return bg;
     }
     let m = |c: u8, d: u8| (f32::from(c) * a + f32::from(d) * (1.0 - a)).round() as u8;
-    let d = theme.background;
     Rgb {
         r: m(bg.r, d.r),
         g: m(bg.g, d.g),
@@ -183,7 +188,12 @@ pub fn cell_view(
         };
     }
     if flags.contains(Flags::HIDDEN) {
-        fg = bg;
+        // Hidden text takes the colour it is drawn on (the tint on a default cell).
+        fg = if bg == theme.background {
+            theme.window_fill()
+        } else {
+            bg
+        };
     }
     let (ch, width) = if flags.contains(Flags::WIDE_CHAR_SPACER) {
         (' ', 0)
@@ -864,6 +874,69 @@ mod tests {
         );
         // The cell keeps its own colour; only the text check uses the shown colour.
         assert_eq!(clear.cell(0, 0).bg, solid.cell(0, 0).bg);
+    }
+
+    #[test]
+    fn contrast_on_a_default_cell_measures_the_window_tint() {
+        // Light default text on a dark theme; the window is tinted near-white. Without the tint
+        // the text is fine as it is; on the tint it has to turn dark to stay readable.
+        let feed = "\x1b[38;2;220;220;220mx";
+        let tint = Rgb {
+            r: 0xf5,
+            g: 0xf5,
+            b: 0xf4,
+        };
+        let mut plain = Rig::new(4, 2);
+        plain.theme.min_contrast = 4.5;
+        plain.theme.cell_bg_alpha = 0.8;
+        plain.feed(feed);
+        plain.update();
+        let mut tinted = Rig::new(4, 2);
+        tinted.theme.min_contrast = 4.5;
+        tinted.theme.cell_bg_alpha = 0.8;
+        tinted.theme.window_tint = Some(tint);
+        tinted.feed(feed);
+        tinted.update();
+        let fg = tinted.cell(0, 0).style.fg;
+        assert!(crate::readable::ratio(fg, tint) >= 4.5, "{fg:?}");
+        assert_eq!(
+            plain.cell(0, 0).style.fg,
+            Rgb {
+                r: 220,
+                g: 220,
+                b: 220
+            }
+        );
+        // The cell keeps the theme background (it is the window fill that is tinted).
+        assert_eq!(tinted.cell(0, 0).bg, tinted.theme.background);
+    }
+
+    #[test]
+    fn a_coloured_cell_is_measured_over_the_tint_and_keeps_its_colour() {
+        let bar = Rgb {
+            r: 40,
+            g: 40,
+            b: 120,
+        };
+        let tint = Rgb {
+            r: 250,
+            g: 250,
+            b: 250,
+        };
+        let mut theme = Theme::dark();
+        theme.cell_bg_alpha = 0.5;
+        let dark = shown_bg(bar, &theme);
+        theme.window_tint = Some(tint);
+        let light = shown_bg(bar, &theme);
+        let sum = |c: Rgb| u16::from(c.r) + u16::from(c.g) + u16::from(c.b);
+        assert!(sum(light) > sum(dark), "{light:?} {dark:?}");
+        assert_eq!(shown_bg(theme.background, &theme), tint);
+        theme.cell_bg_alpha = 1.0;
+        assert_eq!(
+            shown_bg(bar, &theme),
+            bar,
+            "solid cells show their own colour"
+        );
     }
 
     #[test]

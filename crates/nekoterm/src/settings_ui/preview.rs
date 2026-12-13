@@ -138,7 +138,11 @@ impl PreviewSpec {
         let min_contrast =
             crate::readable::effective(crate::readable::setting(settings), has_image, see_through);
 
-        let background = theme.background;
+        // A see-through window without a picture shows its tint, when one is set; text is
+        // checked against what the window shows.
+        let alpha = f32::from(opacity) / 100.0;
+        let background = bg_effect::applied_tint(bg_effect::tint(settings), alpha, has_image)
+            .unwrap_or(theme.background);
         let foreground = adjust_contrast(theme.foreground, background, min_contrast);
         let ansi = theme
             .ansi
@@ -519,6 +523,26 @@ mod tests {
         let spec_u = PreviewSpec::from_settings(&custom, &theme, &fonts());
         assert_eq!(spec_u.cursor_style, CursorStyle::Underline);
         assert_eq!(spec_u.badge, "JetBrains Mono · 13 px · Underline");
+    }
+
+    #[test]
+    fn the_preview_shows_the_window_tint_only_where_the_terminal_does() {
+        let theme = builtin_themes().remove(0);
+        let tint = Color::new(0xf5, 0xf5, 0xf4);
+        let mut s = AppSettings::default();
+        s.extra.insert(bg_effect::TINT_KEY.into(), json!("#f5f5f4"));
+        // Solid: remembered only.
+        let spec = PreviewSpec::from_settings(&s, &theme, &fonts());
+        assert_eq!(spec.background, theme.background);
+        // See-through: the tint, with the text kept readable on it.
+        s.extra.insert(bg_effect::OPACITY_KEY.into(), json!(80));
+        let spec = PreviewSpec::from_settings(&s, &theme, &fonts());
+        assert_eq!(spec.background, tint);
+        assert!(crate::ui::palette::contrast(spec.foreground, tint) >= 4.5);
+        // With a picture: the theme's colour.
+        s.extra.insert(bg_image::KEY.into(), json!("C:/p.png"));
+        let spec = PreviewSpec::from_settings(&s, &theme, &fonts());
+        assert_eq!(spec.background, theme.background);
     }
 
     #[test]

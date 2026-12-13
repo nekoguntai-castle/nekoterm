@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 pub mod arrange;
 pub mod broadcast;
+pub mod color_picker;
 pub mod combo;
 pub mod display;
 pub mod dock;
@@ -13,6 +14,7 @@ pub mod fleet_diff;
 pub mod flex;
 pub mod floating;
 pub mod focus;
+pub mod hsv;
 pub mod icons;
 pub mod in_flight;
 pub mod list;

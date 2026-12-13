@@ -51,6 +51,15 @@ impl Color {
         };
         Ok(Color::hex(v))
     }
+    /// `#rrggbb` exactly: a `#` and six hex digits, nothing around them. Stricter than
+    /// [`Color::parse`], for stored values whose shape is checked (`ui.window_tint`).
+    pub fn parse_hex6(s: &str) -> Option<Color> {
+        let digits = s.strip_prefix('#')?;
+        if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u32::from_str_radix(digits, 16).ok().map(Color::hex)
+    }
     /// Linear blend: `t = 0` is `self`, `t = 1` is `other`.
     pub fn mix(self, other: Color, t: f32) -> Color {
         let f = |a: u8, b: u8| {

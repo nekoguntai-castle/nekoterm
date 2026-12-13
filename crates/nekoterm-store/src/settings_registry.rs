@@ -192,6 +192,9 @@ impl SettingInfo {
                     "ui.discovery_aws_profile" | "ui.discovery_aws_region"
                 ) {
                     check_aws_identifier_or_empty(s)
+                } else if self.key == WINDOW_TINT_KEY {
+                    // Empty is the theme's own background colour.
+                    s.is_empty() || crate::theme::Color::parse_hex6(s).is_some()
                 } else if self.key == "ui.panel_memory" {
                     // The app reads the word itself and ignores one it cannot read; here only
                     // its shape: short, printable ASCII.
@@ -226,6 +229,9 @@ impl SettingInfo {
         }
     }
 }
+
+/// The colour of a see-through window (`#rrggbb`; empty or absent: the theme's background).
+pub const WINDOW_TINT_KEY: &str = "ui.window_tint";
 
 /// Settings the typed `AppSettings` has no field for live under keys with this prefix.
 pub const EXTRA_PREFIX: &str = "ui.";
@@ -1225,6 +1231,25 @@ static REGISTRY: &[SettingInfo] = &[
         "effect",
     ]),
     row(
+        WINDOW_TINT_KEY,
+        Kind::Text,
+        DefaultValue::Absent(&DefaultValue::Text("")),
+        Some(Page::Background),
+        "Window tint",
+        "The colour of the see-through window, as #rrggbb. Empty uses the theme's background colour. Cells with their own colour keep it; a solid window and a picture use the theme's colour",
+    )
+    .keywords(&[
+        "tint",
+        "colour",
+        "color",
+        "background colour",
+        "background color",
+        "see-through",
+        "translucent",
+        "transparent",
+        "hue",
+    ]),
+    row(
         "ui.bg_image",
         Kind::Text,
         DefaultValue::Absent(&DefaultValue::Text("")),
@@ -2062,6 +2087,43 @@ mod tests {
 
     fn is_typed_row(info: &SettingInfo) -> bool {
         !is_extra_key(info.row)
+    }
+
+    #[test]
+    fn the_window_tint_is_an_optional_hex_colour() {
+        let t = find(WINDOW_TINT_KEY).expect("registered");
+        assert!(matches!(t.kind, Kind::Text));
+        assert_eq!(t.page, Some(Page::Background));
+        assert_eq!(t.default.effective_json(), json!(""));
+        assert!(!t.portable);
+        for ok in [json!(""), json!("#1e1e2e"), json!("#ABCDEF"), Value::Null] {
+            assert!(t.check_value(&ok), "{ok}");
+        }
+        for bad in [
+            json!("1e1e2e"),
+            json!("#123"),
+            json!("#12345g"),
+            json!(" #123456"),
+            json!("#1234567"),
+            json!("red"),
+            json!("#+12345"),
+            json!(3),
+            json!(["#123456"]),
+        ] {
+            assert!(!t.check_value(&bad), "{bad}");
+        }
+        let mut m = defaults_map();
+        m.insert(WINDOW_TINT_KEY.into(), json!("nope"));
+        assert!(validate_map(&m).is_err());
+        m.insert(WINDOW_TINT_KEY.into(), json!("#102030"));
+        assert!(validate_map(&m).is_ok());
+    }
+
+    #[test]
+    fn searching_tint_or_colour_finds_the_window_tint() {
+        for q in ["tint", "colour", "color", "Window tint"] {
+            assert!(search(q).iter().any(|i| i.key == WINDOW_TINT_KEY), "{q}");
+        }
     }
 
     #[test]

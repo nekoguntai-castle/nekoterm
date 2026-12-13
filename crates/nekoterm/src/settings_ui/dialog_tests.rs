@@ -115,10 +115,34 @@ fn a_reset_of_a_look_value_ends_what_a_search_hit_asked_to_see(cx: &mut TestAppC
         d.bg.wanted = crate::bg_effect::Wanted {
             picture: true,
             effect: true,
+            tint: true,
         };
+        d.bg.tint_open = true;
         d.sync_widgets(&[crate::bg_effect::OPACITY_KEY], cx);
         assert_eq!(d.bg.wanted, crate::bg_effect::Wanted::default());
+        assert!(!d.bg.tint_open, "a reset closes the tint picker");
+        d.bg.tint_open = true;
+        d.sync_widgets(&[crate::bg_effect::TINT_KEY], cx);
+        assert!(!d.bg.tint_open, "so does a reset of the tint itself");
     });
+}
+
+#[gpui::test]
+fn the_tint_picker_closes_when_the_page_is_left_or_the_row_hides(cx: &mut TestAppContext) {
+    let (dialog, cx) = open(cx, SettingsSection::Background);
+    dialog.update(cx, |d, cx| {
+        d.bg.tint_open = true;
+        d.bg.tint_drag
+            .set(Some(crate::ui::color_picker::Part::Square));
+        d.switch_section(SettingsSection::Logging, cx);
+        assert!(!d.bg.tint_open);
+        assert_eq!(d.bg.tint_drag.get(), None);
+        d.switch_section(SettingsSection::Background, cx);
+        // Solid look: the row is not drawn, and an open picker is closed when drawing.
+        d.bg.tint_open = true;
+    });
+    redraw(cx);
+    dialog.read_with(cx, |d, _| assert!(!d.bg.tint_open));
 }
 
 #[gpui::test]

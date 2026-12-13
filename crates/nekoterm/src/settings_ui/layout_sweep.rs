@@ -436,6 +436,9 @@ fn show_every_look_control(d: &mut SettingsDialog) {
         .insert(crate::bg_effect::OPACITY_KEY.into(), serde_json::json!(70));
     // The row is drawn only where a material exists; a search hit draws it everywhere.
     d.bg.wanted.effect = true;
+    // The window tint row too, with its picker open.
+    d.bg.wanted.tint = true;
+    d.bg.tint_open = true;
 }
 
 fn show_quick_editor(d: &mut SettingsDialog) {

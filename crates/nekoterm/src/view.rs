@@ -266,6 +266,10 @@ pub struct TermSettings {
     pub log: Option<crate::streams::logging::LogSpec>,
     /// Opacity of the default background fill (below 1 only with a window backdrop on).
     pub bg_alpha: f32,
+    /// The window tint in force (`bg_effect::applied_tint`): `None` while solid, with a picture or
+    /// when none is set. The fill is painted from it; the theme gets it only for contrast
+    /// (`contrast_window_tint`).
+    pub window_tint: Option<alacritty_terminal::vte::ansi::Rgb>,
     /// The background picture (decoded), with how it is placed and dimmed.
     pub bg_image: Option<crate::bg_image::Paint>,
     /// Minimum text contrast (0 = off); applied through the theme (`Theme::min_contrast`).
@@ -298,6 +302,7 @@ impl Default for TermSettings {
             tmux_cc_mode: crate::tmux_ui::TmuxCcMode::Ask,
             log: None,
             bg_alpha: 1.0,
+            window_tint: None,
             bg_image: None,
             min_contrast: 0.0,
             triggers: Arc::new(nekoterm_store::triggers::TriggerMatcher::default()),
@@ -380,6 +385,14 @@ impl TermSettings {
         } else {
             1.0
         }
+    }
+
+    /// The tint minimum contrast measures default cells against (`Theme::window_tint`): the
+    /// window tint only when contrast is on, else `None`. The fill itself is painted from
+    /// `window_tint`; kept out of the theme when contrast is off, so dragging the tint picker
+    /// does not restyle every row.
+    pub fn contrast_window_tint(&self) -> Option<alacritty_terminal::vte::ansi::Rgb> {
+        self.window_tint.filter(|_| self.min_contrast > 1.0)
     }
 }
 
@@ -4227,7 +4240,10 @@ impl Render for TerminalView {
         if self.external_drag_hover != crate::term_drop::Hover::NotOver && !cx.has_active_drag() {
             self.external_drag_hover = crate::term_drop::Hover::NotOver;
         }
-        let bg = with_alpha(hsla(self.theme.background), self.settings.bg_alpha);
+        let bg = with_alpha(
+            hsla(self.settings.window_tint.unwrap_or(self.theme.background)),
+            self.settings.bg_alpha,
+        );
         if let Some(err) = self.lifecycle.error() {
             return div()
                 .id("terminal-error")
@@ -4786,7 +4802,7 @@ fn paint_grid(
 ) {
     use std::sync::atomic::Ordering;
     stats::note_paint();
-    let (bg_alpha, bg_image, terminal_graphics, triggers, triggers_gen, font_ligatures) = {
+    let (bg_alpha, bg_image, terminal_graphics, triggers, triggers_gen, font_ligatures, tint) = {
         let v = view.read(cx);
         (
             v.settings.bg_alpha,
@@ -4795,6 +4811,7 @@ fn paint_grid(
             v.settings.triggers.clone(),
             v.triggers_gen,
             v.settings.font_ligatures,
+            v.settings.window_tint,
         )
     };
     let (
@@ -4845,7 +4862,8 @@ fn paint_grid(
         )
     });
     let theme_bg = hsla(theme.background);
-    let default_fill = with_alpha(theme_bg, bg_alpha);
+    // The window tint, when one is drawn (see-through, no picture), else the theme's colour.
+    let default_fill = with_alpha(hsla(tint.unwrap_or(theme.background)), bg_alpha);
     // See-through without a picture: the window fill goes only where no cell has its own
     // background, so a coloured cell is one layer at the window opacity, not a second layer over
     // the fill (two layers at 80% show as 96%, which looks solid).
@@ -5514,6 +5532,26 @@ mod tests {
         assert_eq!(s.contrast_bg_alpha(), 0.5);
         s.bg_alpha = 1.0;
         assert_eq!(s.contrast_bg_alpha(), 1.0);
+    }
+
+    #[test]
+    fn the_theme_carries_the_tint_only_when_contrast_measures_against_it() {
+        use alacritty_terminal::vte::ansi::Rgb;
+        let tint = Rgb {
+            r: 0xf5,
+            g: 0xf5,
+            b: 0xf4,
+        };
+        let mut s = TermSettings {
+            bg_alpha: 0.8,
+            window_tint: Some(tint),
+            ..TermSettings::default()
+        };
+        assert_eq!(s.contrast_window_tint(), None, "contrast off");
+        s.min_contrast = 4.5;
+        assert_eq!(s.contrast_window_tint(), Some(tint));
+        s.window_tint = None;
+        assert_eq!(s.contrast_window_tint(), None);
     }
 
     #[test]

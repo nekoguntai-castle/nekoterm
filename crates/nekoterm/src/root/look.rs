@@ -54,6 +54,31 @@ pub(super) fn pane_alpha(pane: &Plan, window: &WindowLook) -> f32 {
     }
 }
 
+/// Put a pane's minimum contrast, the opacity and tint contrast measures against, on its renderer
+/// theme. The opacity and tint are only set when contrast uses them
+/// (`TermSettings::contrast_bg_alpha`, `contrast_window_tint`), so moving the opacity slider or
+/// dragging the tint picker with contrast off does not restyle every row. The theme cache key
+/// ([`renderer_theme_key`]) names exactly these.
+pub(super) fn apply_pane_look(t: &mut Theme, s: &TermSettings) {
+    t.min_contrast = s.min_contrast;
+    t.cell_bg_alpha = s.contrast_bg_alpha();
+    t.window_tint = s.contrast_window_tint();
+}
+
+/// The part of a renderer theme's cache key that comes from the pane: everything
+/// [`apply_pane_look`] sets, so two panes that differ only in what contrast measures against
+/// never share a theme, and two that differ only in what it ignores do.
+pub(super) fn renderer_theme_key(s: &TermSettings) -> String {
+    let tint = s.contrast_window_tint().map_or(String::new(), |c| {
+        format!("{:02x}{:02x}{:02x}", c.r, c.g, c.b)
+    });
+    format!(
+        "{}\u{0}{}\u{0}{tint}",
+        s.min_contrast,
+        s.contrast_bg_alpha()
+    )
+}
+
 /// Which panes a look is pushed to: the ones asked for, or every pane of the tab when the
 /// window's own look changed (each pane's fill depends on it).
 pub(super) fn panes_to_refresh(
@@ -686,6 +711,14 @@ impl Root {
                 dim: f32::from(sp.dim) / 100.0,
             })
         });
+        s.window_tint =
+            bg_effect::applied_tint(bg_effect::tint(&r), alpha, spec.is_some()).map(|c| {
+                alacritty_terminal::vte::ansi::Rgb {
+                    r: c.r,
+                    g: c.g,
+                    b: c.b,
+                }
+            });
         s.min_contrast =
             crate::readable::effective(crate::readable::setting(&r), spec.is_some(), alpha < 1.0);
     }
@@ -903,5 +936,35 @@ mod tests {
         assert!(!frame_step(true, Mode::Material(Backdrop::Acrylic)).reset);
         assert!(!frame_step(false, Mode::Clear).reset);
         assert!(!frame_step(false, Mode::Solid).reset);
+    }
+
+    #[test]
+    fn a_tint_or_opacity_change_with_contrast_off_keeps_the_same_theme() {
+        use alacritty_terminal::vte::ansi::Rgb;
+        let tint = |r| Some(Rgb { r, g: 0, b: 0 });
+        let s = |a: f32, t, c: f32| TermSettings {
+            bg_alpha: a,
+            window_tint: t,
+            min_contrast: c,
+            ..TermSettings::default()
+        };
+        // Contrast off: a picker drag or opacity move changes neither the key nor the theme.
+        assert_eq!(
+            renderer_theme_key(&s(0.8, tint(10), 0.0)),
+            renderer_theme_key(&s(0.6, tint(200), 0.0))
+        );
+        let mut a = Theme::dark();
+        let mut b = Theme::dark();
+        apply_pane_look(&mut a, &s(0.8, tint(10), 0.0));
+        apply_pane_look(&mut b, &s(0.6, None, 0.0));
+        assert_eq!(a, b);
+        // Contrast on: the tint is measured against, so it is part of both.
+        assert_ne!(
+            renderer_theme_key(&s(0.8, tint(10), 4.5)),
+            renderer_theme_key(&s(0.8, tint(200), 4.5))
+        );
+        apply_pane_look(&mut a, &s(0.8, tint(10), 4.5));
+        assert_eq!(a.window_tint, tint(10));
+        assert_eq!(a.cell_bg_alpha, 0.8);
     }
 }
