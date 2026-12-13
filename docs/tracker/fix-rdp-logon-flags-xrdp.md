@@ -26,3 +26,7 @@ Not covered: no Windows RDP server was tried; only xrdp.
 ## Second fix: Confirm Active length
 
 With the logon accepted, xrdp dropped the connection at the Confirm Active PDU ("TS_SHARECONTROLHEADER Not enough bytes in the stream: expected 6, remaining 4"). Its totalLength left out numberCapabilities and pad2Octets, so it was 4 bytes short. Test: `remote_desktop::rdp::tests::share_pdus_total_length_is_the_whole_pdu` (failed with 314 vs 318 before the fix).
+
+## Third fix: no 32 bpp session
+
+Then the first bitmap failed ("truncated FGBG mask"): the client asked for a 32 bpp session (supportedColorDepths and RNS_UD_CS_WANT_32BPP_SESSION), and compressed 32 bpp bitmaps are RDP 6.0 planar, not interleaved RLE. The client now asks for 24 bpp at most, and a compressed 32 bpp bitmap is refused with a message that names planar. Test: `remote_desktop::rdp::tests::the_client_does_not_ask_for_32_bpp_and_refuses_planar_bitmaps` (failed before the fix). Follow-up: a planar decoder, if a server ever sends 32 bpp anyway.

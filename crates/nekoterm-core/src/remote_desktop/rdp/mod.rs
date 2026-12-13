@@ -572,8 +572,9 @@ pub fn encode_mcs_connect_initial_with_channels(
     core.extend_from_slice(&1u16.to_le_bytes()); // [130..132] clientProductId
     core.extend_from_slice(&0u32.to_le_bytes()); // [132..136] serialNumber
     core.extend_from_slice(&24u16.to_le_bytes()); // [136..138] highColorDepth: 24bpp
-    core.extend_from_slice(&0x000Fu16.to_le_bytes()); // [138..140] supportedColorDepths: 15/16/24/32
-    core.extend_from_slice(&0x0003u16.to_le_bytes()); // [140..142] earlyCapabilityFlags (ERRINFO + 32BPP)
+    // No 32 bpp: compressed 32 bpp bitmaps are RDP 6.0 planar, which the decoder does not read.
+    core.extend_from_slice(&0x0007u16.to_le_bytes()); // [138..140] supportedColorDepths: 24/16/15
+    core.extend_from_slice(&0x0001u16.to_le_bytes()); // [140..142] earlyCapabilityFlags: ERRINFO
     core.extend_from_slice(&[0u8; 64]); // [142..206] clientDigProductId
     core.push(0); // [206] connectionType
     core.push(0); // [207] pad1octet
@@ -1216,7 +1217,11 @@ fn rle_decode_bgra(
     let bpp_bytes = match bits_per_pixel {
         16 => 2usize,
         24 => 3usize,
-        32 => 4usize,
+        32 => {
+            return Err(RemoteDesktopError::Protocol(
+                "RDP 6.0 planar bitmaps (compressed 32 bpp) are not supported".into(),
+            ));
+        }
         other => {
             return Err(RemoteDesktopError::Protocol(format!(
                 "unsupported RDP compressed bitmap bpp {other}"
@@ -3171,6 +3176,29 @@ mod tests {
             let total = usize::from(u16::from_le_bytes([pdu[0], pdu[1]]));
             assert_eq!(total, pdu.len());
         }
+    }
+
+    /// On-screen check before v0.2.0: xrdp then failed on the first bitmap ("truncated FGBG
+    /// mask"). The client asked for a 32 bpp session, and compressed 32 bpp bitmaps are RDP 6.0
+    /// planar (MS-RDPBCGR 2.2.9.1.1.3.1.2.2), not the interleaved RLE the decoder reads. The
+    /// client must not ask for 32 bpp, and a compressed 32 bpp bitmap is refused by name.
+    #[test]
+    fn the_client_does_not_ask_for_32_bpp_and_refuses_planar_bitmaps() {
+        let pdu = encode_mcs_connect_initial_with_channels(1280, 720, 1, &[]);
+        let core = pdu
+            .windows(4)
+            .position(|w| w == [0x01, 0xC0, 0xD8, 0x00])
+            .expect("CS_CORE header")
+            + 4;
+        let supported = u16::from_le_bytes([pdu[core + 138], pdu[core + 139]]);
+        let early = u16::from_le_bytes([pdu[core + 140], pdu[core + 141]]);
+        assert_eq!(supported & 0x0008, 0, "supportedColorDepths {supported:#x}");
+        assert_eq!(early & 0x0002, 0, "earlyCapabilityFlags {early:#x}");
+        assert_eq!(u16::from_le_bytes([pdu[core + 136], pdu[core + 137]]), 24);
+
+        let err = rle_decode_bgra(&[0x10, 0x00, 0x00, 0x00], 4, 1, 32, false)
+            .expect_err("32 bpp compressed is planar");
+        assert!(format!("{err}").contains("planar"), "{err}");
     }
 
     #[derive(Default)]
