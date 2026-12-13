@@ -145,10 +145,31 @@ pub enum NoticeEvent {
     WelcomeAction(WelcomeAction),
 }
 
+/// The Welcome tab's Tab stops: five cards and Close.
+const WELCOME_STOPS: usize = 6;
+
+/// The stop Tab (`forward`) or Shift+Tab moves to from `at` (none focused: the first or the
+/// last), wrapping round. Pure.
+fn next_stop(at: Option<usize>, n: usize, forward: bool) -> Option<usize> {
+    if n == 0 {
+        return None;
+    }
+    Some(match (at, forward) {
+        (None, true) => 0,
+        (None, false) => n - 1,
+        (Some(i), true) => (i + 1) % n,
+        (Some(i), false) => (i + n - 1) % n,
+    })
+}
+
 pub struct NoticeView {
     kind: NoticeKind,
     gate: ReconnectGate,
     focus: FocusHandle,
+    /// The Welcome tab's stops for Tab, in order: the five cards, then Close. They are listed in
+    /// `handles`, so the window counts a focused card as this tab's own (it would otherwise
+    /// take the keyboard back to the tab).
+    stops: Vec<FocusHandle>,
     scroll: ScrollHandle,
 }
 
@@ -282,6 +303,7 @@ impl NoticeView {
             kind,
             gate: ReconnectGate::default(),
             focus: cx.focus_handle(),
+            stops: (0..WELCOME_STOPS).map(|_| cx.focus_handle()).collect(),
             scroll: ScrollHandle::new(),
         }
     }
@@ -290,19 +312,15 @@ impl NoticeView {
         title_of(&self.kind)
     }
 
-    /// The next (or previous) tab stop inside this view, wrapping round: gpui's tab order covers
-    /// the whole window, so stops outside the view are skipped (bounded, in case it has none).
+    /// The next (or previous) Welcome stop, wrapping round; from the tab itself, the first (or
+    /// last).
     fn move_focus(&mut self, window: &mut Window, cx: &mut Context<Self>, forward: bool) {
-        for _ in 0..256 {
-            if forward {
-                window.focus_next();
-            } else {
-                window.focus_prev();
-            }
-            if self.focus.contains_focused(window, cx) && !self.focus.is_focused(window) {
-                return;
-            }
-        }
+        let at = self.stops.iter().position(|h| h.is_focused(window));
+        let Some(next) = next_stop(at, self.stops.len(), forward) else {
+            return;
+        };
+        window.focus(&self.stops[next]);
+        cx.notify();
     }
 
     /// A Reconnect press: true when it may start a connect (none is in flight).
@@ -376,7 +394,9 @@ impl NoticeView {
     }
 
     pub fn handles(&self) -> Vec<FocusHandle> {
-        vec![self.focus.clone()]
+        let mut v = vec![self.focus.clone()];
+        v.extend(self.stops.iter().cloned());
+        v
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -478,7 +498,8 @@ impl Render for NoticeView {
                 col = col.child(div().text_size(px(13.0)).pb(px(6.0)).child(
                     "Local shells, SSH, SFTP, telnet, serial, RDP and VNC in one native app.",
                 ));
-                let card = |c: WelcomeCard, cx: &mut Context<Self>| {
+                let stops = self.stops.clone();
+                let card = |c: WelcomeCard, stop: usize, cx: &mut Context<Self>| {
                     let action = c.action;
                     let hover = p.sheet(p.hover);
                     let title = div()
@@ -499,6 +520,7 @@ impl Render for NoticeView {
                         }));
                     let el = div()
                         .id(c.id)
+                        .track_focus(&stops[stop])
                         .tab_index(0)
                         .cursor_pointer()
                         // Two cards in a row share it evenly, whatever their text.
@@ -528,39 +550,40 @@ impl Render for NoticeView {
                 };
                 let [quick, local, import, look, shell] = welcome_cards();
                 col = col
-                    .child(card(quick, cx))
+                    .child(card(quick, 0, cx))
                     .child(
                         div()
                             .hbox()
                             .gap(px(8.0))
-                            .child(card(local, cx))
-                            .child(card(import, cx)),
+                            .child(card(local, 1, cx))
+                            .child(card(import, 2, cx)),
                     )
                     .child(
                         div()
                             .hbox()
                             .gap(px(8.0))
-                            .child(card(look, cx))
-                            .child(card(shell, cx)),
+                            .child(card(look, 3, cx))
+                            .child(card(shell, 4, cx)),
                     );
                 let palette_hint = keymap
                     .label(&Action::CommandPalette)
                     .map(|k| format!("{k} opens the command palette"))
                     .unwrap_or_default();
-                col =
-                    col.child(
-                        div()
-                            .hbox_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .pt(px(6.0))
-                            .child(div().text_size(px(12.0)).child(palette_hint))
-                            .child(Btn::secondary("welcome-close", "Close tab", &p).on(
-                                cx.listener(|_this, _e: &gpui::ClickEvent, _w, cx| {
+                col = col.child(
+                    div()
+                        .hbox_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .pt(px(6.0))
+                        .child(div().text_size(px(12.0)).child(palette_hint))
+                        .child(
+                            Btn::secondary("welcome-close", "Close tab", &p)
+                                .on(cx.listener(|_this, _e: &gpui::ClickEvent, _w, cx| {
                                     cx.emit(NoticeEvent::Close);
-                                }),
-                            )),
-                    );
+                                }))
+                                .track_focus(&stops[WELCOME_STOPS - 1]),
+                        ),
+                );
             }
             NoticeKind::Reconnect(r) => {
                 col = col.child(div().text_size(px(20.0)).child(title_of(&self.kind)));
@@ -723,6 +746,17 @@ impl Render for NoticeView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tab_steps_through_the_welcome_stops_and_wraps() {
+        // Seen on screen: Tab did nothing on the Welcome tab.
+        assert_eq!(next_stop(None, 6, true), Some(0));
+        assert_eq!(next_stop(None, 6, false), Some(5));
+        assert_eq!(next_stop(Some(0), 6, true), Some(1));
+        assert_eq!(next_stop(Some(5), 6, true), Some(0), "wraps");
+        assert_eq!(next_stop(Some(0), 6, false), Some(5), "wraps backwards");
+        assert_eq!(next_stop(None, 0, true), None);
+    }
 
     fn quick(text: &str) -> TabRecord {
         TabRecord::new(TabKind::Quick { text: text.into() }, "prod").unwrap()
