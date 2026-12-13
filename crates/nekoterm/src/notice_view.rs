@@ -434,6 +434,8 @@ impl Render for NoticeView {
         let mut col = div()
             .vbox()
             .w_full()
+            // Never squeezed below its content (the Welcome tab scrolls instead).
+            .flex_none()
             .max_w(px(if welcome { 560.0 } else { 640.0 }))
             .gap(px(10.0))
             .text_color(hsla(p.text))
@@ -599,7 +601,7 @@ impl Render for NoticeView {
                     col.child(
                         div()
                             .debug_selector(|| "notice-actions".into())
-                            .flex()
+                            .flex_items_center()
                             .gap(px(8.0))
                             .child(Btn::primary("restored-reconnect", "Reconnect", &p).on(
                                 cx.listener(|_this, _e: &gpui::ClickEvent, _w, cx| {
@@ -743,9 +745,11 @@ impl Render for NoticeView {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .size_full()
-            .flex()
-            .justify_center()
-            .items_start()
+            // A column, so the card gets its width from the pane before its height is worked
+            // out: in a row the card was measured with its text on one line, and when the text
+            // wrapped the buttons hung out of the bottom of the card.
+            .vbox()
+            .items_center()
             .bg(p.ground_ui(p.bg));
         if welcome {
             root = root.overflow_y_scroll();
