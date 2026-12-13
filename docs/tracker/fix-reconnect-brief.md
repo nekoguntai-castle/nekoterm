@@ -2,11 +2,11 @@
 
 - Session: Windows
 - Branch: `fix/reconnect-brief`
-- State: in progress
+- State: in review
 - Started: 2026-12-12
 - Replaces: new (owner's rc.6 testing: the reconnect messages were too wordy)
 - Follows: none
-- PR: <number, once opened>
+- PR: 350
 
 The banner at the bottom of a remote tab that is down (SSH, telnet, serial, RDP, VNC) follows
 one rule: a mark, a few words, and at most three buttons (Reconnect, Edit and retry, Close).
