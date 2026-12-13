@@ -46,7 +46,6 @@ pub enum Effect {
 }
 
 impl Effect {
-    pub const ALL: [Effect; 3] = [Effect::Blur, Effect::Tint, Effect::Clear];
     /// The ones that can be picked, in display order.
     pub const PICKABLE: [Effect; 3] = [Effect::Blur, Effect::Tint, Effect::Clear];
 
@@ -512,7 +511,7 @@ mod tests {
 
     #[test]
     fn solid_at_100_whatever_the_choice() {
-        for e in Effect::ALL {
+        for e in Effect::PICKABLE {
             let p = plan(100, e, &all_ok);
             assert_eq!(p.mode, Mode::Solid);
             assert_eq!(p.used, None);
@@ -738,7 +737,7 @@ mod tests {
 
     #[test]
     fn labels_never_use_the_system_names_but_tips_do() {
-        for e in Effect::ALL {
+        for e in Effect::PICKABLE {
             assert!(!["Mica", "Acrylic"].iter().any(|n| e.label().contains(n)));
         }
         for p in Preset::PICKABLE {
@@ -859,7 +858,7 @@ mod tests {
         let Kind::Choice(choices) = find(EFFECT_KEY).expect("registered").kind else {
             panic!("not a choice")
         };
-        for e in Effect::ALL {
+        for e in Effect::PICKABLE {
             assert!(choices.iter().any(|c| c.value == e.stored()), "{e:?}");
         }
         assert_eq!(
