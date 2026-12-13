@@ -20,4 +20,5 @@ Verified with the unit tests in `bg_effect.rs`; not seen on screen.
 
 ## Follow-ups
 
-- none yet
+- Blur off Windows: gpui has a blurred window background (WindowBackgroundAppearance::Blurred) that macOS and KDE on Wayland honour; Blur could use it there instead of falling back to None.
+- The note that a wanted effect is not available shows only when one material works and the other does not; with none, nothing says plain see-through is used.
