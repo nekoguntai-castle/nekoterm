@@ -5,6 +5,22 @@ section of its own version in a "What's new" tab, once, the first time it runs a
 and the notes of a release are taken from the same section. One heading per version, `## ` and
 the version exactly as `nekoterm --version` prints it; plain lines and `- ` bullets only.
 
+## 0.2.1-rc.1
+
+Appearance polish and fixes for see-through looks, on top of 0.2.0.
+
+Looks
+- Settings > Appearance offers three Look tiles: Solid, Translucent and Image. One "Behind the window" choice picks Blur, Wallpaper tint or None.
+- The opacity of the tab bar, sidebar and toolbar goes no lower than 60%, so their text stays readable. A setting below 60 from an older version is kept and shown at 60.
+- Coloured cell backgrounds that a program sets, such as tmux's status line, follow the window opacity instead of staying solid. Selection, marks and the cursor stay solid.
+- On Windows, the system's own Minimize, Maximize and Close buttons no longer show through a see-through tab bar next to NekoTerm's.
+
+Polish
+- The Welcome, What's new and other notice panes follow the window's look instead of a solid fill. Welcome is one centred column of cards; each card is a button showing its shortcut, and Tab moves between them.
+- The keyboard focus ring is calmer and shows only after you use the keyboard, not after a mouse click.
+- Toasts, menus, tooltips, the command palette and dialogs share one floating look: an opaque fill, a thin edge, rounded corners and a soft shadow.
+- Corners and text sizes follow one scale across all screens.
+- Dialogs, menus and toasts fade in briefly. There is no motion when Windows' animation effects are turned off.
 ## 0.2.0
 
 Second release of NekoTerm. Compared with 0.1.1 it adds RDP with NLA, clipboard and resize, tmux sessions as tabs, Fleet Diff for broadcast typing, file previews over SFTP, hardware security keys and host discovery, along with a round of security and reliability fixes. The release candidates (0.2.0-rc.1 to rc.6) list every change.
