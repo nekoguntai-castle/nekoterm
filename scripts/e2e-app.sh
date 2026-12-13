@@ -138,7 +138,21 @@ $XI click $((WX+320)) $((WY+224)); sleep 1.2
 shot_png 22-light-theme-previewed
 check "a clicked theme is previewed on the terminal (light, even dimmed by the backdrop)" '[ "$(lum "$OUT/22-light-theme-previewed.png" 940 300)" -gt 90 ]'
 check "...but the dialog and the sidebar keep the saved dark theme until Apply" '[ "$(lum "$OUT/22-light-theme-previewed.png" 200 500)" -lt 80 ] && [ "$(lum "$OUT/22-light-theme-previewed.png" 50 300)" -lt 80 ]'
-$XI click $((WX+536)) $((WY+400)); sleep 1.2
+# "Apply theme" is in the footer next to Close, the only blue (primary) button in the lower part of the window
+# while a theme is previewed: find it in the screenshot and click its middle.
+APPLY_AT=$(python3 -W ignore -c "
+import sys
+from PIL import Image
+im = Image.open(sys.argv[1]).convert('RGB'); w, h = im.size; px = im.load()
+pts = [(x, y) for y in range(int(h * 0.55), h) for x in range(int(w * 0.25), w)
+       if px[x, y][2] > 170 and px[x, y][0] < 90 and 90 < px[x, y][1] < 160]
+if pts:
+    xs = sorted(p[0] for p in pts); ys = sorted(p[1] for p in pts)
+    print(xs[len(xs) // 2], ys[len(ys) // 2])
+" "$OUT/22-light-theme-previewed.png")
+check "found Apply theme in the footer" '[ -n "$APPLY_AT" ]'
+read -r AX AY <<<"${APPLY_AT:-536 400}"
+$XI click $((WX+AX)) $((WY+AY)); sleep 1.2
 shot_png 23-light-theme-applied
 check "Apply made the whole window light" '[ "$(lum "$OUT/23-light-theme-applied.png" 200 500)" -gt 150 ]'
 # import an .itermcolors file from the store's test fixtures
