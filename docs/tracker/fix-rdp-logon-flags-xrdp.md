@@ -6,7 +6,7 @@
 - Started: 2026-12-12
 - Replaces: new
 - Follows: none
-- PR: <number, once opened>
+- PR: 349
 
 Found in the on-screen check before v0.2.0: RDP to xrdp (0.10, Alpine) got through TLS and
 then the server closed the connection; xrdp logged "received wrong flags, likely decrypt not
