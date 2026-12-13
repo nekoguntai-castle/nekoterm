@@ -1048,7 +1048,8 @@ fn encode_confirm_active_pdu(share_id: u32, user_id: u16, width: u16, height: u1
     let src_desc = b"RDP\0";
     let mut pdu = Vec::with_capacity(24 + src_desc.len() + caps.len());
     // Share Control Header (6 bytes)
-    let total_len = (16 + src_desc.len() + caps.len()) as u16;
+    // 16 bytes up to the source descriptor, then numberCapabilities and pad2Octets (4).
+    let total_len = (20 + src_desc.len() + caps.len()) as u16;
     pdu.extend_from_slice(&total_len.to_le_bytes());
     pdu.extend_from_slice(&(PDUTYPE_CONFIRMACTIVEPDU | 0x0010).to_le_bytes()); // version 1
     pdu.extend_from_slice(&user_id.to_le_bytes());
@@ -3151,6 +3152,24 @@ mod tests {
                 pw.is_some(),
                 "INFO_AUTOLOGON only with a password"
             );
+        }
+    }
+
+    /// On-screen check before v0.2.0: after the logon, xrdp dropped the connection at the Confirm
+    /// Active PDU ("TS_SHARECONTROLHEADER Not enough bytes in the stream: expected 6, remaining
+    /// 4"): totalLength left out numberCapabilities and pad2Octets, so xrdp read the last 4 bytes
+    /// as the start of another PDU. Every share PDU's totalLength must be its whole length.
+    #[test]
+    fn share_pdus_total_length_is_the_whole_pdu() {
+        let pdus = [
+            encode_confirm_active_pdu(0x1234, 1007, 1280, 720),
+            encode_synchronize_pdu(0x1234, 1007),
+            encode_control_pdu(0x1234, 1007, 4),
+            encode_font_list_pdu(0x1234, 1007),
+        ];
+        for pdu in pdus {
+            let total = usize::from(u16::from_le_bytes([pdu[0], pdu[1]]));
+            assert_eq!(total, pdu.len());
         }
     }
 
