@@ -2,7 +2,7 @@
 
 - Session: Windows
 - Branch: `feat/type-scale`
-- State: in progress
+- State: in review
 - Started: 2026-12-13
 - Replaces: new (appearance polish, piece 5 of 6)
 - Follows: `docs/tracker/feat-float-look.md`
