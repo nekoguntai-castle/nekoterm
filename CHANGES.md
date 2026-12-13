@@ -9,7 +9,7 @@ the version exactly as `nekoterm --version` prints it; plain lines and `- ` bull
 
 A window tint for the see-through window, on top of 0.2.1-rc.2.
 
-- Settings > Appearance: the Translucent look has a Window tint row. Pick a colour with the picker (a colour square and hue strip, the theme colour and twelve swatches) or type it as #rrggbb; Theme colour goes back to the theme's background.
+- Settings > Background has a Window tint row for the Translucent look and wherever "Behind the window" is shown. Pick a colour with the picker (a colour square and hue strip, the theme colour and twelve swatches) or type it as #rrggbb; Theme colour, or an empty field, goes back to the theme's background. The preview at the top of the page shows the tint.
 - The tint fills the see-through terminal and its plain cells. Coloured cells keep their own colour, and minimum contrast measures text against the tint. Solid windows and pictures keep the theme colour.
 - The picker scrolls into view when it opens.
 
@@ -27,7 +27,7 @@ Fixes for see-through looks and notice panes, on top of 0.2.1-rc.1.
 Appearance polish and fixes for see-through looks, on top of 0.2.0.
 
 Looks
-- Settings > Appearance offers three Look tiles: Solid, Translucent and Image. One "Behind the window" choice picks Blur, Wallpaper tint or None.
+- Settings > Background offers three Look tiles: Solid, Translucent and Image. One "Behind the window" choice picks Blur, Wallpaper tint or None.
 - The opacity of the tab bar, sidebar and toolbar goes no lower than 60%, so their text stays readable. A setting below 60 from an older version is kept and shown at 60.
 - Coloured cell backgrounds that a program sets, such as tmux's status line, follow the window opacity instead of staying solid. Selection, marks and the cursor stay solid.
 - On Windows, the system's own Minimize, Maximize and Close buttons no longer show through a see-through tab bar next to NekoTerm's.
