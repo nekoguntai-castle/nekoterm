@@ -406,8 +406,17 @@ impl Palette {
     pub fn set_see_through(&mut self, chrome_alpha: f32, ground_alpha: f32) {
         self.chrome_alpha = chrome_alpha.clamp(0.0, 1.0);
         self.ground_alpha = ground_alpha.clamp(0.0, 1.0);
+        self.text = self.solid_text;
+        self.text_dim = self.solid_text_dim;
+        if self.chrome_alpha >= 1.0 && self.ground_alpha >= 1.0 {
+            return;
+        }
+        // The text tokens are shared with the always-opaque surfaces (dialogs, menus), so the
+        // solid grounds stay in the list. A chrome below its floor is left out: no colour holds
+        // there, and a best-effort grey would only make the opaque surfaces worse (Settings warns
+        // instead).
         let mut grounds = self.solid_grounds().to_vec();
-        if self.chrome_alpha < 1.0 {
+        if self.chrome_alpha < 1.0 && self.chrome_alpha >= self.chrome_text_floor {
             grounds.extend(extremes(self.panel, self.chrome_alpha));
         }
         let sheet = self.sheet_alpha();
@@ -415,8 +424,13 @@ impl Palette {
             grounds.extend(extremes(self.raised, sheet));
             grounds.extend(extremes(self.panel, sheet));
         }
-        self.text = ensure_contrast_all(self.solid_text, &grounds, TEXT_MIN);
         self.text_dim = ensure_contrast_all(self.solid_text_dim, &grounds, TEXT_MIN);
+        // Full-strength text is also drawn straight on the ground (`ground_ui`); dim text never is.
+        let ground = self.ground_ui_alpha();
+        if ground < 1.0 {
+            grounds.extend(extremes(self.bg, ground));
+        }
+        self.text = ensure_contrast_all(self.solid_text, &grounds, TEXT_MIN);
     }
 
     /// The window's ground: the terminal area (the terminal sets its own fill from the same
@@ -427,11 +441,16 @@ impl Palette {
 
     /// The ground of a pane that puts UI text straight on it (Welcome, What's new, the notices):
     /// the ground, but never below `ground_text_floor`, so its text keeps 4.5:1.
+    /// UI text drawn on it is full-strength `text` only: `text_dim` belongs on a sheet.
     pub fn ground_ui(&self, c: Color) -> gpui::Hsla {
+        hsla_a(c, self.ground_ui_alpha())
+    }
+
+    fn ground_ui_alpha(&self) -> f32 {
         if self.ground_alpha >= 1.0 {
-            hsla(c)
+            1.0
         } else {
-            hsla_a(c, self.ground_alpha.max(self.ground_text_floor))
+            self.ground_alpha.max(self.ground_text_floor)
         }
     }
 
@@ -973,5 +992,54 @@ mod surface_step_tests {
         p.set_see_through(0.4, 0.4);
         assert_eq!(p.float(p.raised).a, 1.0);
         assert_eq!(p.decision(p.raised).a, 1.0);
+    }
+}
+
+#[cfg(test)]
+mod surface_step_review_tests {
+    use super::*;
+    use nekoterm_store::theme::builtin_themes;
+
+    #[test]
+    fn a_solid_window_keeps_a_user_themes_own_weak_text() {
+        // A user theme whose text is below 4.5:1 on its own grounds: a solid window draws it as
+        // the theme says (the palette's own contrast rules decided it), never "fixed" here.
+        let mut p = Palette::from_theme(&builtin_themes()[0]);
+        let weak = p.panel.mix(Color::new(255, 255, 255), 0.2);
+        p.solid_text_dim = weak;
+        p.set_see_through(1.0, 1.0);
+        assert_eq!(p.text_dim, weak);
+    }
+
+    #[test]
+    fn a_chrome_below_its_floor_does_not_drag_the_opaque_surfaces_down() {
+        for t in builtin_themes() {
+            let solid = Palette::from_theme(&t);
+            let mut p = solid;
+            p.set_see_through(0.3, 1.0);
+            for g in [p.raised, p.input_bg, p.panel] {
+                assert!(
+                    contrast(p.text_dim, g) >= TEXT_MIN.min(contrast(solid.text_dim, g)) - 0.01,
+                    "{}",
+                    t.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn text_on_the_ground_holds_after_the_text_is_recoloured() {
+        for t in builtin_themes() {
+            let mut p = Palette::from_theme(&t);
+            for (chrome, ground) in [(1.0, 0.3), (0.8, 0.5), (0.5, 0.8)] {
+                p.set_see_through(chrome, ground);
+                let a = p.ground_ui_alpha();
+                let g = [
+                    over(p.bg, Color::new(255, 255, 255), a),
+                    over(p.bg, Color::new(0, 0, 0), a),
+                ];
+                assert!(worst_contrast(p.text, &g) >= TEXT_MIN - 0.01, "{}", t.name);
+            }
+        }
     }
 }

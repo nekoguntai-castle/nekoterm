@@ -1842,6 +1842,13 @@ fn apply_reloaded(
             cx.set_global(SettingsGlobal(settings.clone()));
             cx.set_global(ThemesGlobal(themes.clone()));
             cx.set_global(KeymapGlobal(keymap));
+            // The theme changes here, not how see-through the window is: keep that (the root
+            // that owns the globals sets it, `Root::sync_chrome_alpha`), or the chrome and the
+            // text would show solid until the next window-look change.
+            let mut palette = palette;
+            if let Some(cur) = cx.try_global::<Palette>() {
+                palette.set_see_through(cur.chrome_alpha, cur.ground_alpha);
+            }
             cx.set_global(palette);
             if let Some(u) = update_ctl {
                 u.update(cx, |u, cx| u.apply_settings(&settings, cx));
