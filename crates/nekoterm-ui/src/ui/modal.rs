@@ -2,6 +2,7 @@
 //! renders through [`modal_frame`]; the root keeps the stack (see `focus::FocusState`)
 //! and traps Tab inside the topmost one.
 
+use crate::ui::motion;
 use crate::ui::palette::{Palette, hsla};
 use crate::ui::scale::{T_BODY, T_HEADING};
 use crate::ui::widgets::FloatFrame;
@@ -206,7 +207,10 @@ pub fn backdrop_dismissable(
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(|_, _, cx| cx.stop_propagation());
     }
-    let mut bd = scrim(depth).child(wrap.child(child));
+    let mut bd = scrim(depth).child(motion::fade_in(
+        ("modal-dialog-fade", depth),
+        wrap.child(child),
+    ));
     if let Some(dismiss) = on_dismiss {
         bd = bd.on_click(move |_e, window, cx| dismiss(window, cx));
     }
@@ -228,10 +232,15 @@ pub fn backdrop_over(
     // A wrapper that may not be wider than the window: the dialog frame's own `max_w_full`
     // resolves against it (the dialog views have no width of their own), so a dialog wider than
     // the window shrinks to it instead of running off both sides.
-    d.child(div().max_w_full().child(child))
+    d.child(motion::fade_in(
+        ("modal-dialog-fade", depth),
+        div().max_w_full().child(child),
+    ))
 }
 
-/// The dimmed, input-swallowing full-window layer that centres what is put in it.
+/// The dimmed, input-swallowing full-window layer that centres what is put in it. The dimming is
+/// its first child, so it can fade in (`motion::fade_in`) while the layer takes the mouse at
+/// once.
 fn scrim(depth: usize) -> gpui::Stateful<gpui::Div> {
     div()
         .id(("modal-backdrop", depth))
@@ -239,11 +248,19 @@ fn scrim(depth: usize) -> gpui::Stateful<gpui::Div> {
         .top_0()
         .left_0()
         .size_full()
-        .bg(gpui::hsla(0.0, 0.0, 0.0, scrim_alpha(depth)))
         .flex()
         .items_center()
         .justify_center()
         .occlude()
+        .child(motion::fade_in(
+            ("modal-scrim-fade", depth),
+            div().absolute().top_0().left_0().size_full().bg(gpui::hsla(
+                0.0,
+                0.0,
+                0.0,
+                scrim_alpha(depth),
+            )),
+        ))
 }
 
 #[cfg(test)]

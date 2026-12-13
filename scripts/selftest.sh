@@ -22,6 +22,8 @@ touch "$OUT/wait-screenshot"
 export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}
 # A throwaway data directory: the app opens its store at startup and must never touch the real user data.
 rm -rf "$OUT/data"; export NEKOTERM_DATA_DIR=${NEKOTERM_DATA_DIR_OVERRIDE:-$OUT/data}
+# Fades off: a screenshot never catches a dialog halfway in.
+export NEKOTERM_REDUCE_MOTION=1
 
 # Pick a free display number.
 N=$((90 + RANDOM % 500))

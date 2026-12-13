@@ -440,7 +440,7 @@ impl Render for ContextMenu {
             anchored()
                 .position(self.anchor)
                 .snap_to_window_with_margin(px(4.0))
-                .child(menu),
+                .child(crate::ui::motion::fade_in("context-menu-fade", menu)),
         )
         .with_priority(10)
     }

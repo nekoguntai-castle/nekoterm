@@ -267,6 +267,10 @@ Every fill that is not a terminal asks the palette (`nekoterm-ui/src/ui/palette.
 
 Corner radii and text sizes come from named steps in `nekoterm-ui/src/ui/scale.rs`, not from literals. Radii: `R_CONTROL` (4 px: buttons, fields, chips), `R_CARD` (6 px: cards, list rows, panels inside a pane, sheets) and `R_FLOAT` (8 px: toasts, menus, dialogs; `widgets::FLOAT_RADIUS` is this step). Pills and circles use `rounded_full()`; tiny marks such as scrollbar thumbs, progress bars, swatches and dots keep their own 1 to 2 px radius. Text: `T_CAPTION` 11, `T_SMALL` 12, `T_BODY` 13, `T_HEADING` 15, `T_TITLE` 20 and `T_HERO` 24. Icon glyphs, the terminal grid and the settings font preview keep their own sizes. A new surface picks the nearest step by kind.
 
+### Motion
+
+One motion only: dialogs with their scrim, context menus and toasts fade in over 120 ms (ease out) the first time they show (`ui::motion::fade_in`). Nothing slides, bounces or fades out. There is no motion when the OS says to keep it down (Windows: Settings > Accessibility > Visual effects > Animation effects, read again whenever a window becomes active) or when `NEKOTERM_REDUCE_MOTION` is set to anything but empty or `0`; the end-to-end scripts set it so a screenshot never catches a dialog halfway in. Linux and macOS desktop settings are not read yet.
+
 ### Performance
 
 - gpui redraws the whole window each frame (no damage regions, per the tracker). A background image is one textured quad per frame; transparency changes composition, not our draw cost. Measured numbers below.

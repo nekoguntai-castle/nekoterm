@@ -18,7 +18,7 @@ BIN=${NEKOTERM_BIN:-$ROOT/target/release/nekoterm}
 . "$ROOT/scripts/lib-test-hooks.sh"
 DATA="$OUT/data"
 # NEKOTERM_NO_SHELL_HINT: the one-time shell integration toast would cover the top of screenshots.
-export NEKOTERM_DATA_DIR="$DATA" NEKOTERM_NO_SHELL_HINT=1
+export NEKOTERM_DATA_DIR="$DATA" NEKOTERM_NO_SHELL_HINT=1 NEKOTERM_REDUCE_MOTION=1
 [ -n "${E2E_KEEP_SHELL:-}" ] || export SHELL=/bin/bash
 export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}
 N=$((90 + RANDOM % 500)); while [ -e "/tmp/.X11-unix/X$N" ]; do N=$((N + 1)); done

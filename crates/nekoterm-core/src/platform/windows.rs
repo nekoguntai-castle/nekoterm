@@ -902,6 +902,25 @@ pub(super) fn session_procs(shell_pid: u32) -> super::SessionProcs {
     win_foreground::other_procs(shell_pid)
 }
 
+/// Whether Windows says to keep motion down: Settings > Accessibility > Visual effects >
+/// Animation effects off (`SPI_GETCLIENTAREAANIMATION`). A failed query means animations on.
+pub(super) fn system_reduce_motion() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+    };
+    let mut on: windows_sys::core::BOOL = 1;
+    // SAFETY: the parameter is a BOOL the call writes; no other pointer is passed.
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut on as *mut windows_sys::core::BOOL).cast(),
+            0,
+        )
+    };
+    ok != 0 && on == 0
+}
+
 pub(super) fn keychain_names() -> super::KeychainNames {
     super::KeychainNames {
         store: "Windows Credential Manager",

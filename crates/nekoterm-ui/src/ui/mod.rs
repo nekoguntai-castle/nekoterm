@@ -19,6 +19,7 @@ pub mod list;
 pub mod mark_bar;
 pub mod menu;
 pub mod modal;
+pub mod motion;
 pub mod number;
 pub mod palette;
 pub mod panes;
