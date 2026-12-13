@@ -5,6 +5,15 @@ section of its own version in a "What's new" tab, once, the first time it runs a
 and the notes of a release are taken from the same section. One heading per version, `## ` and
 the version exactly as `nekoterm --version` prints it; plain lines and `- ` bullets only.
 
+## 0.2.1-rc.2
+
+Fixes for see-through looks and notice panes, on top of 0.2.1-rc.1.
+
+- SSH, telnet and serial tabs follow the window opacity. Before, they stayed solid in a see-through window.
+- Coloured cell backgrounds, such as tmux panes, are drawn as one layer at the window opacity, so they no longer look solid. Text on them is measured against the colour shown and stays readable at low opacity.
+- Notice cards, such as the Reconnect card, grow with their text, so the buttons stay inside the card when the text wraps.
+- Settings: "Apply theme" sits in the row with Close.
+
 ## 0.2.1-rc.1
 
 Appearance polish and fixes for see-through looks, on top of 0.2.0.
