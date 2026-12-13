@@ -110,6 +110,8 @@ fn show_every_look_control(d: &mut SettingsDialog) {
     );
     d.s.extra
         .insert(crate::bg_effect::OPACITY_KEY.into(), serde_json::json!(70));
+    // The row is drawn only where a material exists; a search hit draws it everywhere.
+    d.bg.wanted.effect = true;
 }
 
 #[gpui::test]

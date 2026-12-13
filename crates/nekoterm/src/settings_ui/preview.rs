@@ -192,8 +192,8 @@ fn surface_tint(bg: Color, effect: Effect, opacity: u8, palette: &Palette) -> Co
         return bg;
     }
     match effect {
-        Effect::Frosted => bg.mix(Color::new(255, 255, 255), 0.16),
-        Effect::Tinted => bg.mix(palette.accent, 0.14),
+        Effect::Blur => bg.mix(Color::new(255, 255, 255), 0.16),
+        Effect::Tint => bg.mix(palette.accent, 0.14),
         Effect::Clear => bg,
     }
 }
@@ -474,7 +474,7 @@ mod tests {
             crate::ligatures::font_features(false)
         );
         assert_eq!(spec_def.opacity, 100);
-        assert_eq!(spec_def.effect, Effect::Frosted);
+        assert_eq!(spec_def.effect, Effect::Blur);
         assert!(!spec_def.has_image);
         assert_eq!(spec_def.min_contrast, 0.0);
         assert_eq!(spec_def.badge, "monospace · 14 px · Block");
@@ -508,7 +508,7 @@ mod tests {
         assert!(spec.ligatures);
         assert_eq!(spec.font.features, crate::ligatures::font_features(true));
         assert_eq!(spec.opacity, 72);
-        assert_eq!(spec.effect, Effect::Tinted);
+        assert_eq!(spec.effect, Effect::Tint);
         assert!(spec.has_image);
         assert_eq!(spec.image_dim, 45);
         assert_eq!(spec.min_contrast, crate::readable::AUTO_RATIO);

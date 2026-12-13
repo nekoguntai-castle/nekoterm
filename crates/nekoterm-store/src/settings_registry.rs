@@ -550,13 +550,14 @@ const STARTUP_RESTORE_CHOICES: &[Choice] = &[
 ];
 
 /// The window effect used below 100% opacity. `none` and `mica_alt` are older stored values
-/// (`none` meant "opaque"; `mica_alt` is shown as Tinted); the app reads them but no longer offers them.
+/// (`none` meant "opaque"; `mica_alt` is shown as Wallpaper tint); the app reads them but no longer
+/// offers them. `clear` is plain see-through, shown as None.
 const BACKDROPS: &[Choice] = &[
     ch("none", "Solid"),
-    ch("mica", "Tinted"),
-    ch("mica_alt", "Tinted (alt)"),
-    ch("acrylic", "Frosted"),
-    ch("clear", "Clear"),
+    ch("mica", "Wallpaper tint"),
+    ch("mica_alt", "Wallpaper tint (alt)"),
+    ch("acrylic", "Blur"),
+    ch("clear", "None"),
 ];
 
 const IMAGE_FITS: &[Choice] = &[
@@ -1176,14 +1177,17 @@ static REGISTRY: &[SettingInfo] = &[
         "opacity",
         "background",
         "frosted",
+        "translucent",
+        "behind the window",
+        "wallpaper tint",
     ]),
     row(
         "ui.chrome_opacity",
-        Kind::Int { min: 30, max: 100 },
+        Kind::Int { min: 60, max: 100 },
         DefaultValue::Absent(&DefaultValue::Int(100)),
         Some(Page::Background),
         "Sidebar, tabs and toolbar opacity",
-        "Separate from the terminal area. 100% keeps them solid. Below 100% the window effect turns on by itself and the desktop shows through them",
+        "Separate from the terminal area, 60 to 100%. 100% keeps them solid. Below 100% the window effect turns on by itself and the desktop shows through them",
     )
     .keywords(&[
         "transparent",
@@ -1200,8 +1204,8 @@ static REGISTRY: &[SettingInfo] = &[
         Kind::Choice(BACKDROPS),
         DefaultValue::Absent(&DefaultValue::Text("acrylic")),
         Some(Page::Background),
-        "Window effect",
-        "What shows below 100% opacity: Frosted (blur), Tinted (desktop colour) or Clear (no blur). Remembered while the window is solid",
+        "Behind the window",
+        "What shows behind a see-through window: Blur, Wallpaper tint (desktop colour) or None (plain see-through). Remembered while the window is solid",
     )
     .profile()
     .keywords(&[
@@ -1209,6 +1213,9 @@ static REGISTRY: &[SettingInfo] = &[
         "mica",
         "acrylic",
         "frosted",
+        "translucent",
+        "behind the window",
+        "wallpaper tint",
         "tinted",
         "clear",
         "backdrop",

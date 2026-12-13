@@ -6,8 +6,11 @@
 //! so the rules are tested without a window. Putting the result on the window is
 //! `backdrop_setting`.
 //!
-//! Names: the interface says Frosted, Tinted and Clear. The system names (Acrylic, Mica) appear
-//! only in tooltips.
+//! Names: the interface says Solid, Translucent and Image for the look, and Blur or Wallpaper tint
+//! for what shows behind a see-through window (Blur, Wallpaper tint or None). The system names
+//! (Acrylic, Mica) appear only in tooltips. None (see-through, no material; `Effect::Clear`
+//! inside) is not a look of its own: it is the third option of that choice, and what a
+//! see-through window falls back to on a machine that can provide neither material.
 
 use nekoterm_core::platform::backdrop::Backdrop;
 use nekoterm_store::settings::AppSettings;
@@ -18,6 +21,9 @@ pub const CHROME_OPACITY_KEY: &str = "ui.chrome_opacity";
 pub const EFFECT_KEY: &str = crate::backdrop_setting::KEY;
 
 pub const MIN_OPACITY: u8 = 30;
+/// The lowest opacity of the sidebar, tabs, toolbar and status bar: headers stay readable
+/// however low the window opacity goes.
+pub const MIN_CHROME_OPACITY: u8 = 60;
 pub const SOLID: u8 = 100;
 /// Opacity a preset starts at when the window was solid.
 pub const PRESET_OPACITY: u8 = 80;
@@ -30,40 +36,43 @@ pub const MIGRATED_KEY: &str = "appearance.migrated";
 /// What shows below 100% opacity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Effect {
-    /// Blur of what is behind the window (Windows: Acrylic).
-    Frosted,
+    /// Blur of what is behind the window (Windows: Acrylic). The default.
+    Blur,
     /// A soft tint from the desktop wallpaper (Windows: Mica).
-    Tinted,
-    /// See-through, no blur.
+    Tint,
+    /// See-through with no material (shown as "None"). Also the fallback when neither material
+    /// is supported.
     Clear,
 }
 
 impl Effect {
-    pub const ALL: [Effect; 3] = [Effect::Frosted, Effect::Tinted, Effect::Clear];
+    pub const ALL: [Effect; 3] = [Effect::Blur, Effect::Tint, Effect::Clear];
+    /// The ones that can be picked, in display order.
+    pub const PICKABLE: [Effect; 3] = [Effect::Blur, Effect::Tint, Effect::Clear];
 
     pub fn label(self) -> &'static str {
         match self {
-            Effect::Frosted => "Frosted",
-            Effect::Tinted => "Tinted",
-            Effect::Clear => "Clear",
+            Effect::Blur => "Blur",
+            Effect::Tint => "Wallpaper tint",
+            Effect::Clear => "None",
         }
     }
 
     /// One line for the tooltip; the system names live here and nowhere else.
     pub fn tip(self) -> &'static str {
         match self {
-            Effect::Frosted => "Frosted blur of what's behind the window (Acrylic).",
-            Effect::Tinted => {
+            Effect::Blur => "Blurred view of what's behind the window (Acrylic).",
+            Effect::Tint => {
                 "Soft tint from your desktop wallpaper; doesn't show what's behind (Mica)."
             }
-            Effect::Clear => "See-through without blur.",
+            Effect::Clear => "Plain see-through: no blur and no tint.",
         }
     }
 
     pub fn stored(self) -> &'static str {
         match self {
-            Effect::Frosted => "acrylic",
-            Effect::Tinted => "mica",
+            Effect::Blur => "acrylic",
+            Effect::Tint => "mica",
             Effect::Clear => "clear",
         }
     }
@@ -71,8 +80,8 @@ impl Effect {
     /// The system material, when there is one.
     pub fn material(self) -> Option<Backdrop> {
         match self {
-            Effect::Frosted => Some(Backdrop::Acrylic),
-            Effect::Tinted => Some(Backdrop::Mica),
+            Effect::Blur => Some(Backdrop::Acrylic),
+            Effect::Tint => Some(Backdrop::Mica),
             Effect::Clear => None,
         }
     }
@@ -80,20 +89,20 @@ impl Effect {
     /// The effects to try, best first: the wanted one, then the closest others.
     pub fn fallbacks(self) -> [Effect; 3] {
         match self {
-            Effect::Frosted => [Effect::Frosted, Effect::Tinted, Effect::Clear],
-            Effect::Tinted => [Effect::Tinted, Effect::Frosted, Effect::Clear],
-            Effect::Clear => [Effect::Clear, Effect::Frosted, Effect::Tinted],
+            Effect::Blur => [Effect::Blur, Effect::Tint, Effect::Clear],
+            Effect::Tint => [Effect::Tint, Effect::Blur, Effect::Clear],
+            Effect::Clear => [Effect::Clear, Effect::Blur, Effect::Tint],
         }
     }
 }
 
-/// The stored text as an effect. Older values: `mica_alt` is Tinted; `none` (the old "opaque")
-/// and anything unknown mean the default, Frosted.
+/// The stored text as an effect. Older values: `mica_alt` is Wallpaper tint; `none` (the old
+/// "opaque") and anything unknown mean the default, Blur.
 pub fn parse_effect(s: &str) -> Effect {
     match s {
-        "mica" | "mica_alt" => Effect::Tinted,
+        "mica" | "mica_alt" => Effect::Tint,
         "clear" => Effect::Clear,
-        _ => Effect::Frosted,
+        _ => Effect::Blur,
     }
 }
 
@@ -101,27 +110,35 @@ pub fn chosen_effect(s: &AppSettings) -> Effect {
     s.extra
         .get(EFFECT_KEY)
         .and_then(|v| v.as_str())
-        .map_or(Effect::Frosted, parse_effect)
+        .map_or(Effect::Blur, parse_effect)
 }
 
 /// The window opacity in percent, 30 to 100: the stored value, else 100 (solid). This is read
 /// from the resolved settings of a tab, so a profile that only picks an effect stays solid.
 pub fn opacity(s: &AppSettings) -> u8 {
-    percent(s, OPACITY_KEY)
+    percent(s, OPACITY_KEY, MIN_OPACITY)
 }
 
-/// The chrome opacity in percent, 30 to 100: the stored value, else 100 (solid).
+/// The chrome opacity in percent, 60 to 100: the stored value (a lower one reads as 60), else 100
+/// (solid).
 pub fn chrome_opacity(s: &AppSettings) -> u8 {
-    percent(s, CHROME_OPACITY_KEY)
+    percent(s, CHROME_OPACITY_KEY, MIN_CHROME_OPACITY)
 }
 
-fn percent(s: &AppSettings, key: &str) -> u8 {
+fn percent(s: &AppSettings, key: &str, min: u8) -> u8 {
     s.extra
         .get(key)
         .and_then(|v| v.as_i64())
-        .map_or(SOLID, |v| {
-            v.clamp(i64::from(MIN_OPACITY), i64::from(SOLID)) as u8
-        })
+        .map_or(SOLID, |v| v.clamp(i64::from(min), i64::from(SOLID)) as u8)
+}
+
+/// The lowest value the slider for this opacity key goes to.
+pub fn min_for(key: &str) -> u8 {
+    if key == CHROME_OPACITY_KEY {
+        MIN_CHROME_OPACITY
+    } else {
+        MIN_OPACITY
+    }
 }
 
 /// One-time start-up migration, on the GLOBAL settings only. An earlier build made the window
@@ -235,14 +252,23 @@ pub fn plan(opacity: u8, wanted: Effect, support: &dyn Fn(Backdrop) -> Result<()
     }
 }
 
-/// Each effect with the reason this machine cannot provide it, if any (for the disabled state).
+/// Each pickable effect with the reason this machine cannot provide it, if any (for the disabled
+/// state).
 pub fn availability(
     support: &dyn Fn(Backdrop) -> Result<(), String>,
 ) -> Vec<(Effect, Option<String>)> {
-    Effect::ALL
+    Effect::PICKABLE
         .iter()
         .map(|e| (*e, e.material().and_then(|m| support(m).err())))
         .collect()
+}
+
+/// True when this machine can provide at least one material (Blur or Wallpaper tint; None needs
+/// nothing and does not count). Without one, see-through is plain and there is nothing to choose.
+pub fn any_material(support: &dyn Fn(Backdrop) -> Result<(), String>) -> bool {
+    availability(support)
+        .iter()
+        .any(|(e, why)| e.material().is_some() && why.is_none())
 }
 
 /// The system's answer, from the platform seam.
@@ -285,47 +311,33 @@ pub fn chrome_alpha(window_see_through: bool, chrome: u8) -> f32 {
 // Presets
 // ---------------------------------------------------------------------------
 
-/// The plain-name looks. Picking one sets the values underneath; changing a value by hand that
-/// no longer matches shows `Custom`.
+/// The plain-name looks. Picking one sets the values underneath.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Preset {
     Solid,
-    Frosted,
-    Tinted,
-    Clear,
+    /// See-through (the window opacity is below 100%), no picture.
+    Translucent,
+    /// A picture behind the text, with or without see-through.
     Image,
-    Custom,
 }
 
 impl Preset {
     /// The ones that can be picked, in display order.
-    pub const PICKABLE: [Preset; 5] = [
-        Preset::Solid,
-        Preset::Frosted,
-        Preset::Tinted,
-        Preset::Clear,
-        Preset::Image,
-    ];
+    pub const PICKABLE: [Preset; 3] = [Preset::Solid, Preset::Translucent, Preset::Image];
 
     pub fn label(self) -> &'static str {
         match self {
             Preset::Solid => "Solid",
-            Preset::Frosted => "Frosted",
-            Preset::Tinted => "Tinted",
-            Preset::Clear => "Clear",
+            Preset::Translucent => "Translucent",
             Preset::Image => "Image",
-            Preset::Custom => "Custom",
         }
     }
 
     pub fn tip(self) -> &'static str {
         match self {
             Preset::Solid => "Opaque window. The cheapest to draw.",
-            Preset::Frosted => "See-through with a frosted blur of what's behind the window.",
-            Preset::Tinted => "See-through with a soft tint from your desktop wallpaper.",
-            Preset::Clear => "See-through without blur.",
+            Preset::Translucent => "See-through. Pick what shows behind the window below.",
             Preset::Image => "A picture behind the text, dimmed so it stays readable.",
-            Preset::Custom => "Your own mix of the settings below.",
         }
     }
 }
@@ -338,17 +350,13 @@ pub struct Look {
     pub has_image: bool,
 }
 
-/// Which preset these values are. A preset keeps its meaning whatever the exact opacity (Frosted
-/// at 60% is still Frosted); a mix that no preset means is `Custom`.
+/// Which preset these values are. A preset keeps its meaning whatever the exact opacity
+/// (Translucent at 60% is still Translucent); a picture is always Image.
 pub fn preset_of(l: &Look) -> Preset {
-    let see_through = l.opacity < SOLID;
-    match (see_through, l.has_image, l.effect) {
-        (false, false, _) => Preset::Solid,
-        (false, true, _) => Preset::Image,
-        (true, false, Effect::Frosted) => Preset::Frosted,
-        (true, false, Effect::Tinted) => Preset::Tinted,
-        (true, false, Effect::Clear) => Preset::Clear,
-        (true, true, _) => Preset::Custom,
+    match (l.has_image, l.opacity < SOLID) {
+        (true, _) => Preset::Image,
+        (false, true) => Preset::Translucent,
+        (false, false) => Preset::Solid,
     }
 }
 
@@ -369,8 +377,7 @@ pub struct PresetChange {
 pub struct Controls {
     /// The opacity slider (every preset: below 100% an effect turns on by itself).
     pub opacity: bool,
-    /// The window effect choice. The tiles already pick Frosted, Tinted and Clear, so it is only
-    /// for a mix they cannot say: see-through with a picture (`Custom`).
+    /// The "Behind the window" choice (see [`behind_choice_shown`]).
     pub effect: bool,
     /// The picture path, fit, position and dimming.
     pub picture: bool,
@@ -385,24 +392,35 @@ pub struct Wanted {
     /// The picture controls, to finish choosing Image (the picker was cancelled, a path is being
     /// typed) or to reach a picture row.
     pub picture: bool,
-    /// The window effect row (a search hit on it).
+    /// The "Behind the window" row (a search hit on it).
     pub effect: bool,
 }
 
-pub fn controls_for(p: Preset, wanted: Wanted) -> Controls {
+/// Whether the "Behind the window" choice (Blur, Wallpaper tint or None) is drawn: when anything is
+/// see-through (the Translucent look, a picture with the window opacity below 100%, or the
+/// chrome below 100% under any look) and this machine can provide a material. Without one,
+/// see-through is plain clear and there is nothing to choose.
+pub fn behind_choice_shown(p: Preset, opacity: u8, chrome: u8, any_material: bool) -> bool {
+    any_material && (p == Preset::Translucent || opacity < SOLID || chrome < SOLID)
+}
+
+pub fn controls_for(
+    p: Preset,
+    opacity: u8,
+    chrome: u8,
+    any_material: bool,
+    wanted: Wanted,
+) -> Controls {
     Controls {
         opacity: true,
-        effect: p == Preset::Custom || wanted.effect,
-        picture: matches!(p, Preset::Image | Preset::Custom) || wanted.picture,
+        // A search hit on the row shows it even where no material exists (its options are then
+        // disabled with the reason), so the hit is not a dead end.
+        effect: behind_choice_shown(p, opacity, chrome, any_material) || wanted.effect,
+        picture: p == Preset::Image || wanted.picture,
     }
 }
 
 pub fn preset_change(p: Preset, cur: &Look) -> PresetChange {
-    let keep_or_default = if cur.opacity < SOLID {
-        cur.opacity
-    } else {
-        PRESET_OPACITY
-    };
     match p {
         Preset::Solid => PresetChange {
             opacity: SOLID,
@@ -410,13 +428,14 @@ pub fn preset_change(p: Preset, cur: &Look) -> PresetChange {
             clear_image: true,
             needs_image: false,
         },
-        Preset::Frosted | Preset::Tinted | Preset::Clear => PresetChange {
-            opacity: keep_or_default,
-            effect: Some(match p {
-                Preset::Frosted => Effect::Frosted,
-                Preset::Tinted => Effect::Tinted,
-                _ => Effect::Clear,
-            }),
+        Preset::Translucent => PresetChange {
+            opacity: if cur.opacity < SOLID {
+                cur.opacity
+            } else {
+                PRESET_OPACITY
+            },
+            // The remembered effect stays.
+            effect: None,
             clear_image: true,
             needs_image: false,
         },
@@ -425,12 +444,6 @@ pub fn preset_change(p: Preset, cur: &Look) -> PresetChange {
             effect: None,
             clear_image: false,
             needs_image: !cur.has_image,
-        },
-        Preset::Custom => PresetChange {
-            opacity: cur.opacity,
-            effect: None,
-            clear_image: false,
-            needs_image: false,
         },
     }
 }
@@ -449,18 +462,18 @@ mod tests {
 
     #[test]
     fn a_faded_chrome_makes_a_solid_tab_see_through_at_its_own_opacity() {
-        let solid = plan(SOLID, Effect::Frosted, &all_ok);
-        let w = window_plan(solid, 60, Effect::Frosted, &all_ok);
+        let solid = plan(SOLID, Effect::Blur, &all_ok);
+        let w = window_plan(solid, 60, Effect::Blur, &all_ok);
         assert_ne!(w.mode, Mode::Solid);
         assert_eq!(w.opacity, 60);
         // A solid chrome leaves the tab's plan alone.
-        assert_eq!(window_plan(solid, SOLID, Effect::Frosted, &all_ok), solid);
+        assert_eq!(window_plan(solid, SOLID, Effect::Blur, &all_ok), solid);
         // See-through terminals keep their own opacity whatever the chrome says.
         let tab = plan(80, Effect::Clear, &all_ok);
-        assert_eq!(window_plan(tab, 40, Effect::Frosted, &all_ok), tab);
+        assert_eq!(window_plan(tab, 40, Effect::Blur, &all_ok), tab);
         // No material on this machine: Clear is used, still see-through.
         assert_eq!(
-            window_plan(solid, 50, Effect::Frosted, &none_ok).mode,
+            window_plan(solid, 50, Effect::Blur, &none_ok).mode,
             Mode::Clear
         );
     }
@@ -480,7 +493,7 @@ mod tests {
         s.extra.insert(CHROME_OPACITY_KEY.into(), json!(45));
         assert_eq!(chrome_opacity(&s), 45);
         s.extra.insert(CHROME_OPACITY_KEY.into(), json!(5));
-        assert_eq!(chrome_opacity(&s), MIN_OPACITY);
+        assert_eq!(chrome_opacity(&s), MIN_CHROME_OPACITY);
         // Separate from the terminal's opacity.
         assert_eq!(opacity(&s), SOLID);
     }
@@ -512,12 +525,12 @@ mod tests {
 
     #[test]
     fn below_100_the_chosen_effect_turns_on() {
-        let p = plan(80, Effect::Frosted, &all_ok);
+        let p = plan(80, Effect::Blur, &all_ok);
         assert_eq!(p.mode, Mode::Material(Backdrop::Acrylic));
-        assert_eq!(p.used, Some(Effect::Frosted));
+        assert_eq!(p.used, Some(Effect::Blur));
         assert!((p.alpha() - 0.8).abs() < 1e-6);
         assert_eq!(
-            plan(99, Effect::Tinted, &all_ok).mode,
+            plan(99, Effect::Tint, &all_ok).mode,
             Mode::Material(Backdrop::Mica)
         );
         assert_eq!(plan(30, Effect::Clear, &all_ok).mode, Mode::Clear);
@@ -540,12 +553,12 @@ mod tests {
 
     #[test]
     fn an_unavailable_effect_falls_back_to_the_next_working_one() {
-        let p = plan(70, Effect::Tinted, &only_acrylic);
-        assert_eq!(p.used, Some(Effect::Frosted));
+        let p = plan(70, Effect::Tint, &only_acrylic);
+        assert_eq!(p.used, Some(Effect::Blur));
         assert!(p.substituted());
-        assert_eq!(p.wanted, Effect::Tinted);
+        assert_eq!(p.wanted, Effect::Tint);
         // Nothing works: Clear, which needs no material.
-        let p = plan(70, Effect::Frosted, &none_ok);
+        let p = plan(70, Effect::Blur, &none_ok);
         assert_eq!(p.mode, Mode::Clear);
         assert_eq!(p.used, Some(Effect::Clear));
         assert!(p.substituted());
@@ -556,9 +569,10 @@ mod tests {
     #[test]
     fn availability_carries_the_reason() {
         let a = availability(&only_acrylic);
-        assert_eq!(a[0], (Effect::Frosted, None));
-        assert_eq!(a[1], (Effect::Tinted, Some("needs Windows 11".to_string())));
-        assert_eq!(a[2], (Effect::Clear, None));
+        assert_eq!(a.len(), 3);
+        assert_eq!(a[0], (Effect::Blur, None));
+        assert_eq!(a[1], (Effect::Tint, Some("needs Windows 11".to_string())));
+        assert_eq!(a[2], (Effect::Clear, None), "None needs no material");
     }
 
     #[test]
@@ -666,15 +680,60 @@ mod tests {
     }
 
     #[test]
-    fn stored_effects_parse_and_unknown_means_frosted() {
-        for e in Effect::ALL {
+    fn stored_effects_parse_and_unknown_means_blur() {
+        for e in Effect::PICKABLE {
             assert_eq!(parse_effect(e.stored()), e);
         }
-        assert_eq!(parse_effect("mica_alt"), Effect::Tinted);
-        assert_eq!(parse_effect("none"), Effect::Frosted);
-        assert_eq!(parse_effect("what"), Effect::Frosted);
-        assert_eq!(chosen_effect(&AppSettings::default()), Effect::Frosted);
-        assert_eq!(chosen_effect(&with(EFFECT_KEY, json!(3))), Effect::Frosted);
+        assert_eq!(parse_effect("acrylic"), Effect::Blur);
+        assert_eq!(parse_effect("mica"), Effect::Tint);
+        assert_eq!(parse_effect("mica_alt"), Effect::Tint);
+        assert_eq!(parse_effect("none"), Effect::Blur);
+        assert_eq!(parse_effect("what"), Effect::Blur);
+        assert_eq!(chosen_effect(&AppSettings::default()), Effect::Blur);
+        assert_eq!(chosen_effect(&with(EFFECT_KEY, json!(3))), Effect::Blur);
+    }
+
+    #[test]
+    fn a_stored_clear_stays_none_and_is_the_third_option() {
+        assert_eq!(parse_effect("clear"), Effect::Clear);
+        assert_eq!(
+            chosen_effect(&with(EFFECT_KEY, json!("clear"))),
+            Effect::Clear
+        );
+        assert_eq!(Effect::Clear.label(), "None");
+        assert_eq!(
+            Effect::PICKABLE,
+            [Effect::Blur, Effect::Tint, Effect::Clear]
+        );
+        // None is last in the fallback order of Blur and Tint.
+        assert_eq!(Effect::Blur.fallbacks()[2], Effect::Clear);
+        assert_eq!(Effect::Tint.fallbacks()[2], Effect::Clear);
+        // The fallback for a machine without a material is still there.
+        assert_eq!(plan(70, Effect::Blur, &none_ok).mode, Mode::Clear);
+    }
+
+    #[test]
+    fn the_chrome_opacity_has_its_own_floor_of_60() {
+        assert_eq!(MIN_CHROME_OPACITY, 60);
+        assert_eq!(chrome_opacity(&with(CHROME_OPACITY_KEY, json!(30))), 60);
+        assert_eq!(chrome_opacity(&with(CHROME_OPACITY_KEY, json!(59))), 60);
+        assert_eq!(chrome_opacity(&with(CHROME_OPACITY_KEY, json!(60))), 60);
+        assert_eq!(chrome_opacity(&with(CHROME_OPACITY_KEY, json!(75))), 75);
+        assert_eq!(chrome_opacity(&with(CHROME_OPACITY_KEY, json!(500))), 100);
+        // The window opacity still goes down to 30.
+        assert_eq!(opacity(&with(OPACITY_KEY, json!(30))), 30);
+        assert_eq!(opacity(&with(OPACITY_KEY, json!(10))), 30);
+        assert_eq!(min_for(CHROME_OPACITY_KEY), 60);
+        assert_eq!(min_for(OPACITY_KEY), 30);
+        // The stored setting's range agrees with the constants.
+        use nekoterm_store::settings_registry::{Kind, find};
+        let Kind::Int { min, max } = find(CHROME_OPACITY_KEY).expect("registered").kind else {
+            panic!("not a number")
+        };
+        assert_eq!(
+            (min, max),
+            (i64::from(MIN_CHROME_OPACITY), i64::from(SOLID))
+        );
     }
 
     #[test]
@@ -685,39 +744,49 @@ mod tests {
         for p in Preset::PICKABLE {
             assert!(!["Mica", "Acrylic"].iter().any(|n| p.label().contains(n)));
         }
-        assert!(Effect::Frosted.tip().contains("Acrylic"));
-        assert!(Effect::Tinted.tip().contains("Mica"));
+        assert!(Effect::Blur.tip().contains("Acrylic"));
+        assert!(Effect::Tint.tip().contains("Mica"));
+        assert_eq!(Effect::Blur.label(), "Blur");
+        assert_eq!(Effect::Tint.label(), "Wallpaper tint");
+        assert_eq!(Effect::Clear.label(), "None");
+        let labels: Vec<_> = Preset::PICKABLE.iter().map(|p| p.label()).collect();
+        assert_eq!(labels, ["Solid", "Translucent", "Image"]);
     }
 
     #[test]
     fn the_look_section_shows_only_what_the_preset_needs() {
-        let c = |p, w: bool| {
+        let c = |p, opacity, w: bool| {
             controls_for(
                 p,
+                opacity,
+                SOLID,
+                true,
                 Wanted {
                     picture: w,
                     effect: false,
                 },
             )
         };
-        for p in [
-            Preset::Solid,
-            Preset::Frosted,
-            Preset::Tinted,
-            Preset::Clear,
-        ] {
-            assert_eq!(
-                c(p, false),
-                Controls {
-                    opacity: true,
-                    effect: false,
-                    picture: false
-                },
-                "{p:?}: the slider only"
-            );
-        }
         assert_eq!(
-            c(Preset::Image, false),
+            c(Preset::Solid, SOLID, false),
+            Controls {
+                opacity: true,
+                effect: false,
+                picture: false
+            },
+            "the slider only"
+        );
+        assert_eq!(
+            c(Preset::Translucent, 70, false),
+            Controls {
+                opacity: true,
+                effect: true,
+                picture: false
+            },
+            "the slider and what is behind the window"
+        );
+        assert_eq!(
+            c(Preset::Image, SOLID, false),
             Controls {
                 opacity: true,
                 effect: false,
@@ -725,13 +794,13 @@ mod tests {
             }
         );
         assert_eq!(
-            c(Preset::Custom, false),
+            c(Preset::Image, 80, false),
             Controls {
                 opacity: true,
                 effect: true,
                 picture: true
             },
-            "see-through with a picture: the tiles cannot say it, so the effect shows"
+            "a see-through picture also needs the choice"
         );
     }
 
@@ -745,15 +814,45 @@ mod tests {
             picture: false,
             effect: true,
         };
-        assert!(controls_for(Preset::Solid, pic).picture);
-        assert!(!controls_for(Preset::Solid, pic).effect);
+        assert!(controls_for(Preset::Solid, SOLID, SOLID, true, pic).picture);
+        assert!(!controls_for(Preset::Solid, SOLID, SOLID, true, pic).effect);
         assert!(
-            controls_for(Preset::Frosted, eff).effect,
-            "a search hit on the effect row"
+            controls_for(Preset::Solid, SOLID, SOLID, true, eff).effect,
+            "a search hit on the row"
         );
-        assert!(!controls_for(Preset::Frosted, eff).picture);
-        assert!(!controls_for(Preset::Solid, Wanted::default()).picture);
+        assert!(!controls_for(Preset::Solid, SOLID, SOLID, true, eff).picture);
+        assert!(
+            controls_for(Preset::Solid, SOLID, SOLID, false, eff).effect,
+            "a search hit is not a dead end, even without a material"
+        );
+        assert!(
+            !controls_for(Preset::Solid, SOLID, SOLID, false, Wanted::default()).effect,
+            "nothing to choose without a material"
+        );
+        assert!(!controls_for(Preset::Solid, SOLID, SOLID, true, Wanted::default()).picture);
     }
+
+    #[test]
+    fn behind_the_window_is_shown_whenever_something_is_see_through() {
+        use Preset::*;
+        // Translucent, a see-through picture, a faded chrome under any look: shown.
+        assert!(behind_choice_shown(Translucent, 80, SOLID, true));
+        assert!(behind_choice_shown(Image, 80, SOLID, true));
+        assert!(behind_choice_shown(Image, SOLID, 60, true));
+        assert!(behind_choice_shown(Solid, SOLID, 60, true));
+        assert!(behind_choice_shown(Translucent, 80, 60, true));
+        // Nothing see-through: hidden.
+        assert!(!behind_choice_shown(Solid, SOLID, SOLID, true));
+        assert!(!behind_choice_shown(Image, SOLID, SOLID, true));
+        // No material on this machine: hidden in every case.
+        for p in Preset::PICKABLE {
+            assert!(!behind_choice_shown(p, 50, 60, false), "{p:?}");
+        }
+        assert!(any_material(&all_ok));
+        assert!(any_material(&only_acrylic));
+        assert!(!any_material(&none_ok));
+    }
+
     #[test]
     fn the_effect_choices_match_the_registry_values() {
         use nekoterm_store::settings_registry::{Kind, find};
@@ -765,7 +864,7 @@ mod tests {
         }
         assert_eq!(
             find(EFFECT_KEY).unwrap().default.effective_json(),
-            json!(Effect::Frosted.stored())
+            json!(Effect::Blur.stored())
         );
         let Kind::Int { min, max } = find(OPACITY_KEY).expect("registered").kind else {
             panic!("not a number")
@@ -784,25 +883,26 @@ mod tests {
     }
 
     #[test]
-    fn values_name_a_preset_or_custom() {
+    fn values_name_a_preset() {
         use Effect::*;
-        assert_eq!(preset_of(&look(100, Frosted, false)), Preset::Solid);
+        assert_eq!(preset_of(&look(100, Blur, false)), Preset::Solid);
         assert_eq!(preset_of(&look(100, Clear, false)), Preset::Solid);
-        assert_eq!(preset_of(&look(70, Frosted, false)), Preset::Frosted);
-        assert_eq!(preset_of(&look(99, Tinted, false)), Preset::Tinted);
-        assert_eq!(preset_of(&look(30, Clear, false)), Preset::Clear);
-        assert_eq!(preset_of(&look(100, Frosted, true)), Preset::Image);
-        // An image together with see-through is a mix no preset means.
-        assert_eq!(preset_of(&look(80, Frosted, true)), Preset::Custom);
+        // See-through without a picture is Translucent, whatever the effect.
+        assert_eq!(preset_of(&look(70, Blur, false)), Preset::Translucent);
+        assert_eq!(preset_of(&look(99, Tint, false)), Preset::Translucent);
+        assert_eq!(preset_of(&look(30, Clear, false)), Preset::Translucent);
+        // A picture is Image, solid or see-through.
+        assert_eq!(preset_of(&look(100, Blur, true)), Preset::Image);
+        assert_eq!(preset_of(&look(80, Blur, true)), Preset::Image);
     }
 
     #[test]
     fn picking_a_preset_writes_values_that_name_it_back() {
         for start in [
-            look(100, Effect::Frosted, false),
+            look(100, Effect::Blur, false),
             look(55, Effect::Clear, false),
-            look(100, Effect::Tinted, true),
-            look(80, Effect::Tinted, true),
+            look(100, Effect::Tint, true),
+            look(80, Effect::Tint, true),
         ] {
             for p in Preset::PICKABLE {
                 let c = preset_change(p, &start);
@@ -822,23 +922,22 @@ mod tests {
 
     #[test]
     fn presets_set_the_underlying_values() {
-        let solid = look(100, Effect::Tinted, false);
-        let c = preset_change(Preset::Frosted, &solid);
+        let solid = look(100, Effect::Tint, false);
+        // Translucent keeps the remembered effect (never overwrites it).
+        let c = preset_change(Preset::Translucent, &solid);
         assert_eq!(
             (c.opacity, c.effect, c.clear_image),
-            (PRESET_OPACITY, Some(Effect::Frosted), true)
+            (PRESET_OPACITY, None, true)
         );
         // Already see-through: the opacity stays where the person put it.
-        let c = preset_change(Preset::Clear, &look(45, Effect::Frosted, false));
-        assert_eq!((c.opacity, c.effect), (45, Some(Effect::Clear)));
-        let c = preset_change(Preset::Solid, &look(45, Effect::Frosted, true));
+        let c = preset_change(Preset::Translucent, &look(45, Effect::Blur, false));
+        assert_eq!((c.opacity, c.effect), (45, None));
+        let c = preset_change(Preset::Solid, &look(45, Effect::Blur, true));
         assert_eq!((c.opacity, c.effect, c.clear_image), (100, None, true));
         // Image without a picture asks for one; with one it just keeps it.
         assert!(preset_change(Preset::Image, &solid).needs_image);
         let c = preset_change(Preset::Image, &look(60, Effect::Clear, true));
         assert!(!c.needs_image && !c.clear_image);
         assert_eq!(c.opacity, 100);
-        // Custom is not something to pick.
-        assert!(!Preset::PICKABLE.contains(&Preset::Custom));
     }
 }

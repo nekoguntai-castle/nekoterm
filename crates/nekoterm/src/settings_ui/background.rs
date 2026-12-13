@@ -1,10 +1,9 @@
-//! The "Look" section of Settings, Background page: a look picked by plain name (Solid, Frosted,
-//! Tinted, Clear, Image) as the one control; under it the window opacity, then only what the
-//! look needs (the window effect for a see-through look with a picture, the picture with how it is
-//! placed and dimmed for Image), and the minimum text contrast.
+//! The "Look" section of Settings, Background page: a look picked by plain name (Solid,
+//! Translucent, Image) as the one control; under it the window opacity, then only what the look
+//! needs ("Behind the window", Blur, Wallpaper tint or None, whenever anything is see-through; the
+//! picture with how it is placed and dimmed for Image), and the minimum text contrast.
 //!
-//! The rules (what turns the effect on, what each name means, what is a preset and what is
-//! Custom) are in `bg_effect`, `bg_image` and `readable`; this file draws them and writes the
+//! The rules (what turns the effect on, what each name means, what is a preset) are in `bg_effect`, `bg_image` and `readable`; this file draws them and writes the
 //! settings through the dialog's `queue`. Changes reach the open window at once.
 //!
 //! The words Mica and Acrylic appear only in tooltips.
@@ -110,14 +109,12 @@ fn with_alpha(c: Color, a: f32) -> gpui::Hsla {
 
 /// A small picture of what a look does, drawn live with the current theme's colours: a desktop of
 /// coloured stripes with a window of text lines over it.
-fn swatch(preset: Preset, bg: Color, fg: Color, accent: Color) -> Div {
+fn swatch(preset: Preset, bg: Color, fg: Color) -> Div {
     let desktop = desktop_stripes();
     // How much of the window's own colour covers the desktop, and with what tint.
     let (cover, tint, has_desktop) = match preset {
-        Preset::Solid | Preset::Custom => (1.0, bg, false),
-        Preset::Frosted => (0.62, bg.mix(Color::new(255, 255, 255), 0.25), true),
-        Preset::Tinted => (0.9, bg.mix(accent, 0.18), true),
-        Preset::Clear => (0.3, bg, true),
+        Preset::Solid => (1.0, bg, false),
+        Preset::Translucent => (0.5, bg.mix(Color::new(255, 255, 255), 0.15), true),
         Preset::Image => (0.45, bg, false),
     };
     let mut tile = div()
@@ -210,7 +207,7 @@ impl SettingsDialog {
     /// window follows the thumb, but not more often than every 70 ms while dragging.
     /// Used for the window opacity and the chrome opacity (`key`).
     fn bg_set_opacity(&mut self, key: &'static str, v: u8, cx: &mut Context<Self>) {
-        let v = v.clamp(bg_effect::MIN_OPACITY, bg_effect::SOLID);
+        let v = v.clamp(bg_effect::min_for(key), bg_effect::SOLID);
         self.bg_set(key, Some(json!(v)), cx);
         let now = Instant::now();
         if self
@@ -401,7 +398,7 @@ impl SettingsDialog {
         let look = look_of(&self.s);
         let current = bg_effect::preset_of(&look);
         let theme_bg = p.bg;
-        // One row, the five tiles sharing the width evenly (none left alone on a second line).
+        // One row, the three tiles sharing the width evenly.
         let mut row = div().hbox().gap(px(8.0));
         for preset in Preset::PICKABLE {
             let on = preset == current;
@@ -422,7 +419,7 @@ impl SettingsDialog {
                 .bg(hsla(if on { p.raised } else { p.input_bg }))
                 .tab_index(0)
                 .cursor_pointer()
-                .child(swatch(preset, theme_bg, p.text, p.accent))
+                .child(swatch(preset, theme_bg, p.text))
                 .child(
                     div()
                         .text_size(px(T_SMALL))
@@ -434,16 +431,6 @@ impl SettingsDialog {
                 with_tooltip_max(tile, preset.tip(), *p, PRESET_TIP_WIDTH),
                 p,
             ));
-        }
-        if current == Preset::Custom {
-            row = row.child(
-                div()
-                    .flex_items_center()
-                    .px(px(8.0))
-                    .text_size(px(T_SMALL))
-                    .text_color(hsla(p.text_dim))
-                    .child("Custom"),
-            );
         }
         row
     }
@@ -487,7 +474,7 @@ impl SettingsDialog {
             .child(slider(
                 ids.0,
                 f32::from(opacity),
-                f32::from(bg_effect::MIN_OPACITY),
+                f32::from(bg_effect::min_for(key)),
                 f32::from(bg_effect::SOLID),
                 1.0,
                 true,
@@ -738,17 +725,21 @@ impl SettingsDialog {
     /// preset (`bg_effect::controls_for`). The stored settings are the same as before.
     pub(super) fn render_background(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let look = look_of(&self.s);
-        let show = bg_effect::controls_for(bg_effect::preset_of(&look), self.bg.wanted);
+        let any_material = bg_effect::any_material(&bg_effect::system_support);
+        let show = bg_effect::controls_for(
+            bg_effect::preset_of(&look),
+            look.opacity,
+            bg_effect::chrome_opacity(&self.s),
+            any_material,
+            self.bg.wanted,
+        );
         let presets = self.bg_presets(p, cx);
         let mut col = div()
             .vbox()
             .child(section_title("Look", p))
             .child(form_row_stacked(
                 "Style",
-                Some(
-                    "Pick one; the controls below follow it. Changing a value by hand shows Custom"
-                        .into(),
-                ),
+                Some("Pick one; the controls below follow it".into()),
                 presets,
                 p,
             ));
@@ -792,12 +783,13 @@ impl SettingsDialog {
             p,
             cx,
         ));
-        // A faded chrome uses the effect too: it can be chosen whatever the look.
-        if show.effect || bg_effect::chrome_opacity(&self.s) < bg_effect::SOLID {
+        // Anything see-through uses the effect (the terminal, a picture, or a faded chrome), and
+        // there is a choice only where the system has a material (`bg_effect::behind_choice_shown`).
+        if show.effect {
             let effect = self.bg_effect_row(p, cx);
             col = col.child(self.setting_row_stacked(
                 bg_effect::EFFECT_KEY,
-                form_row_stacked("Window effect", None, effect, p),
+                form_row_stacked("Behind the window", None, effect, p),
                 p,
                 cx,
             ));
@@ -1038,7 +1030,7 @@ impl SettingsDialog {
             ),
             bg_effect::EFFECT_KEY => {
                 let cur = bg_effect::parse_effect(v.as_str().unwrap_or_default());
-                let segs: Vec<crate::ui::widgets::Seg> = Effect::ALL
+                let segs: Vec<crate::ui::widgets::Seg> = Effect::PICKABLE
                     .iter()
                     .map(|e| {
                         let e = *e;
@@ -1204,7 +1196,7 @@ impl SettingsDialog {
 /// The line under the chrome opacity row. Below the palette's `chrome_text_floor` no text colour
 /// keeps 4.5:1 on the chrome when a bright window is behind it, so the row says so.
 fn chrome_opacity_hint(chrome: u8, p: &Palette) -> String {
-    let base = "Their own opacity, apart from the terminal. Solid at 100%";
+    let base = "Their own opacity, 60 to 100%, apart from the terminal. Solid at 100%";
     let floor = (p.chrome_text_floor * 100.0).round() as u8;
     if chrome < floor {
         format!("{base}. Below {floor}%, their text can be hard to read over a bright window")
