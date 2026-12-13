@@ -17,8 +17,8 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 pub const KEY: &str = "ui.bg_image";
-/// The path of a picture the person chose and then stopped showing (by picking Solid, Frosted,
-/// Tinted or Clear). Not drawn; the Image look brings it back.
+/// The path of a picture the person chose and then stopped showing (by picking Solid or
+/// Translucent). Not drawn; the Image look brings it back.
 pub const KEPT_KEY: &str = "ui.bg_image_kept";
 pub const FIT_KEY: &str = "ui.bg_image_fit";
 pub const POSITION_KEY: &str = "ui.bg_image_position";

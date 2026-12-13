@@ -326,8 +326,8 @@ fn sweep(cx: &mut TestAppContext, win: (f32, f32), problems: &mut Vec<String>) {
             ));
         }
     }
-    // The Look section draws the window effect and the picture rows only for a look that needs
-    // them. A see-through window with a picture (Custom) needs all of them: draw that too.
+    // The Look section draws "Behind the window" and the picture rows only for a look that needs
+    // them. A see-through window with a picture (Image) needs all of them: draw that too.
     {
         let at = format!("Background (Look with a picture) at {}x{}", win.0, win.1);
         let r = sweep_page(
@@ -434,6 +434,8 @@ fn show_every_look_control(d: &mut SettingsDialog) {
     );
     d.s.extra
         .insert(crate::bg_effect::OPACITY_KEY.into(), serde_json::json!(70));
+    // The row is drawn only where a material exists; a search hit draws it everywhere.
+    d.bg.wanted.effect = true;
 }
 
 fn show_quick_editor(d: &mut SettingsDialog) {

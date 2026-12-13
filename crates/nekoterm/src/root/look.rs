@@ -800,10 +800,10 @@ mod tests {
         Ok(())
     }
     fn solid() -> Plan {
-        plan(100, Effect::Frosted, &ok)
+        plan(100, Effect::Blur, &ok)
     }
     fn see_through(opacity: u8) -> Plan {
-        plan(opacity, Effect::Frosted, &ok)
+        plan(opacity, Effect::Blur, &ok)
     }
     fn look_of(p: &Plan) -> WindowLook {
         WindowLook {
