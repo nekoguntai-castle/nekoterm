@@ -5326,7 +5326,8 @@ mod gpui_tests {
                 v.down_state.reset_for(StartKind::Fresh, None);
                 assert!(!v.down_state.review_open && !v.down_state.details_open);
             });
-        });
+        })
+        .unwrap();
     }
 
     #[gpui::test]
@@ -5365,6 +5366,7 @@ mod gpui_tests {
                 assert!(!q.fits, "even a big pane shows the form as a window");
                 assert!(!q.set_aside);
             });
-        });
+        })
+        .unwrap();
     }
 }
