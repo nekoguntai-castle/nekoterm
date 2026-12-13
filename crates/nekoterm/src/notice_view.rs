@@ -290,6 +290,21 @@ impl NoticeView {
         title_of(&self.kind)
     }
 
+    /// The next (or previous) tab stop inside this view, wrapping round: gpui's tab order covers
+    /// the whole window, so stops outside the view are skipped (bounded, in case it has none).
+    fn move_focus(&mut self, window: &mut Window, cx: &mut Context<Self>, forward: bool) {
+        for _ in 0..256 {
+            if forward {
+                window.focus_next();
+            } else {
+                window.focus_prev();
+            }
+            if self.focus.contains_focused(window, cx) && !self.focus.is_focused(window) {
+                return;
+            }
+        }
+    }
+
     /// A Reconnect press: true when it may start a connect (none is in flight).
     pub fn begin_reconnect(&mut self, cx: &mut Context<Self>) -> bool {
         let started = self.gate.begin();
@@ -364,8 +379,19 @@ impl NoticeView {
         vec![self.focus.clone()]
     }
 
-    fn on_key(&mut self, ev: &KeyDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
+    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let m = ev.keystroke.modifiers;
+        // Tab and Shift+Tab move between the Welcome cards and Close, and stay in this tab.
+        if matches!(self.kind, NoticeKind::Welcome)
+            && ev.keystroke.key == "tab"
+            && !m.control
+            && !m.alt
+            && !m.platform
+        {
+            cx.stop_propagation();
+            self.move_focus(window, cx, !m.shift);
+            return;
+        }
         if !self.gate.is_busy()
             && (matches!(
                 self.kind,
@@ -475,7 +501,10 @@ impl Render for NoticeView {
                         .id(c.id)
                         .tab_index(0)
                         .cursor_pointer()
+                        // Two cards in a row share it evenly, whatever their text.
                         .flex_1()
+                        .flex_basis(px(0.0))
+                        .min_w_0()
                         .vbox()
                         .gap(px(2.0))
                         .px(px(14.0))
