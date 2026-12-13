@@ -6202,7 +6202,7 @@ impl Render for SshView {
             .id("ssh-view")
             .relative()
             .size_full()
-            .bg(hsla(bgc))
+            .bg(self.settings.host_fill(hsla(bgc), self.term.is_some()))
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::on_key));
         // A question this pane is too small for is shown in the window (when the pane is the focused
