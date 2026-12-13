@@ -2,7 +2,7 @@
 
 - Branch: fix/cell-bg-contrast
 - State: in review
-- PR: not opened yet
+- PR: 363
 
 Follow-up to fix/cell-bg-opacity, from the owner's on-screen report on v0.2.1-rc.1 (a tmux session still looked solid; text on coloured lines hard to read at low opacity).
 
