@@ -1617,8 +1617,9 @@ impl RemoteDesktopView {
             CoreEvent::Resized { width, height } => {
                 self.fb_size = (width.max(1), height.max(1));
                 self.fb_dirty = true;
-                self.buttons_held = 0;
-                self.pressed_keys.clear();
+                // The session goes on: let go of held keys and buttons on the server too, or a
+                // Shift held across the resize stays down there.
+                self.release_held_inputs();
                 self.last_fb_pos = None;
                 self.scroll_offset = (0.0, 0.0);
                 // An answer to our request, or a resize the server started (`ResizeState`).
@@ -2452,6 +2453,19 @@ impl RemoteDesktopView {
         let scancode = keystroke_to_rdp_scancode(&ks.key)
             .map(|(code, ext)| code | if ext { 0x0100 } else { 0 })
             .unwrap_or(0);
+        if keysym != 0 || scancode != 0 {
+            // Modifiers held when the pane got focus produce no ModifiersChanged: bring the
+            // remote ones in line before the key, as the key itself says they are.
+            if !matches!(ks.key.as_str(), "shift" | "control" | "alt") {
+                let want = remote_modifiers_for_key(
+                    ks.modifiers,
+                    self.plan.protocol,
+                    &ks.key,
+                    ks.key_char.as_deref(),
+                );
+                self.sync_remote_modifiers(want, true);
+            }
+        }
         if (keysym != 0 || scancode != 0)
             && let Some(sess) = &self.session
         {
@@ -2484,13 +2498,25 @@ impl RemoteDesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.can_forward_input(window, cx) {
+        let forwarding = self.can_forward_input(window, cx);
+        if !forwarding && (self.toggles.view_only || !self.is_connected()) {
             return;
         }
+        if self.sync_remote_modifiers(ev.modifiers, forwarding) {
+            cx.stop_propagation();
+        }
+    }
+
+    /// Press or release the remote Shift, Ctrl and Alt so they match `mods`. When input is not
+    /// being forwarded (an overlay took the keyboard), only releases are sent: a key held before
+    /// it opened must not stay down on the server. True when anything was sent.
+    fn sync_remote_modifiers(&mut self, mods: gpui::Modifiers, forwarding: bool) -> bool {
         let Some(sess) = &self.session else {
-            return;
+            return false;
         };
-        for (name, down) in modifier_key_changes(&self.pressed_keys, ev.modifiers) {
+        let changes = modifier_changes_to_send(&self.pressed_keys, mods, forwarding);
+        let sent = !changes.is_empty();
+        for (name, down) in changes {
             let keysym = keystroke_to_vnc_keysym(name, None, false).unwrap_or(0);
             let scancode = keystroke_to_rdp_scancode(name)
                 .map(|(code, ext)| code | if ext { 0x0100 } else { 0 })
@@ -2507,8 +2533,63 @@ impl RemoteDesktopView {
                 down,
             });
         }
-        cx.stop_propagation();
+        sent
     }
+}
+
+/// `modifier_key_changes`, keeping only the releases when input is not being forwarded.
+fn modifier_changes_to_send(
+    pressed: &HashMap<String, (u32, u16)>,
+    mods: gpui::Modifiers,
+    forwarding: bool,
+) -> Vec<(&'static str, bool)> {
+    let mut changes = modifier_key_changes(pressed, mods);
+    if !forwarding {
+        changes.retain(|&(_, down)| !down);
+    }
+    changes
+}
+
+/// The modifiers the remote side should hold while `key` is pressed. Windows reports AltGr as
+/// Ctrl+Alt; on VNC the character AltGr made is sent as its own keysym, so the remote Ctrl and
+/// Alt must be up, or the server sees Ctrl+Alt+@ instead of @. A character is taken as an AltGr
+/// one when it differs from the key's own name (`q` typed as `@`).
+fn remote_modifiers_for_key(
+    mods: gpui::Modifiers,
+    protocol: RemoteDesktopProtocol,
+    key: &str,
+    key_char: Option<&str>,
+) -> gpui::Modifiers {
+    let altgr_char = protocol == RemoteDesktopProtocol::Vnc
+        && mods.control
+        && mods.alt
+        && key_char.is_some_and(|c| {
+            !c.is_empty() && !c.chars().any(char::is_control) && c != key && c.to_lowercase() != key
+        });
+    // gpui names a symbol key typed with Shift by its shifted character (`|`) and may report
+    // Shift as up for it; the key still needs Shift on the remote side to make that character.
+    let shifted_symbol = key.chars().count() == 1 && "~!@#$%^&*()_+{}|:\"<>?".contains(key);
+    gpui::Modifiers {
+        control: mods.control && !altgr_char,
+        alt: mods.alt && !altgr_char,
+        shift: mods.shift || shifted_symbol,
+        ..mods
+    }
+}
+
+/// The `pressed_keys` entry a key release ends. Usually the key's own name, but a symbol key
+/// pressed with Shift is recorded under its shifted name (`|`) and may be released without Shift
+/// (`\`): then the entry with the same scancode.
+fn held_key_for_release(pressed: &HashMap<String, (u32, u16)>, key: &str) -> Option<String> {
+    if pressed.contains_key(key) {
+        return Some(key.to_string());
+    }
+    let (code, ext) = keystroke_to_rdp_scancode(key)?;
+    let scancode = code | if ext { 0x0100 } else { 0 };
+    pressed
+        .iter()
+        .find(|(_, held)| held.1 == scancode)
+        .map(|(name, _)| name.clone())
 }
 
 /// The remote modifier key presses (`(gpui key name, down)`) that bring the keys held in
@@ -2533,7 +2614,8 @@ fn modifier_key_changes(
 impl RemoteDesktopView {
     fn on_key_up(&mut self, ev: &KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
-        let recorded = self.pressed_keys.remove(&ks.key);
+        let recorded = held_key_for_release(&self.pressed_keys, &ks.key)
+            .and_then(|name| self.pressed_keys.remove(&name));
         if !self.can_forward_input(window, cx) || ev.keystroke.modifiers.platform {
             if let Some((keysym, scancode)) = recorded
                 && !self.toggles.view_only
@@ -3227,6 +3309,69 @@ mod tests {
         );
     }
 
+    /// Review of the modifier fix: while an overlay holds the keyboard, a release still goes
+    /// out (or Ctrl stays down on the server), but nothing new is pressed.
+    #[test]
+    fn modifier_releases_go_out_even_when_input_is_not_forwarded() {
+        let mut pressed = HashMap::new();
+        pressed.insert("control".to_string(), (0xFFE3, 0x1D));
+        assert_eq!(
+            modifier_changes_to_send(&pressed, gpui::Modifiers::shift(), false),
+            vec![("control", false)]
+        );
+        assert_eq!(
+            modifier_changes_to_send(&pressed, gpui::Modifiers::shift(), true),
+            vec![("shift", true), ("control", false)]
+        );
+    }
+
+    /// Review of the modifier fix: AltGr arrives as Ctrl+Alt. On VNC the character it made is
+    /// sent as its own keysym, so Ctrl and Alt must not be held for it; Ctrl+Alt+T keeps them,
+    /// and RDP keeps them (a Windows server reads Ctrl+Alt as AltGr).
+    #[test]
+    fn an_altgr_character_on_vnc_is_sent_without_ctrl_and_alt() {
+        let ctrl_alt = gpui::Modifiers {
+            control: true,
+            alt: true,
+            ..Default::default()
+        };
+        let vnc = RemoteDesktopProtocol::Vnc;
+        let got = remote_modifiers_for_key(ctrl_alt, vnc, "q", Some("@"));
+        assert!(!got.control && !got.alt);
+        assert_eq!(
+            remote_modifiers_for_key(ctrl_alt, vnc, "t", Some("t")),
+            ctrl_alt
+        );
+        assert_eq!(remote_modifiers_for_key(ctrl_alt, vnc, "t", None), ctrl_alt);
+        assert_eq!(
+            remote_modifiers_for_key(ctrl_alt, RemoteDesktopProtocol::Rdp, "q", Some("@")),
+            ctrl_alt
+        );
+    }
+
+    /// On-screen check of the review fixes: gpui on Windows sends `|` with Shift reported up, and
+    /// lining up the remote modifiers before the key let go of Shift, so `\` arrived instead.
+    #[test]
+    fn a_shifted_symbol_keeps_the_remote_shift_down() {
+        let none = gpui::Modifiers::default();
+        for proto in [RemoteDesktopProtocol::Rdp, RemoteDesktopProtocol::Vnc] {
+            assert!(remote_modifiers_for_key(none, proto, "|", Some("|")).shift);
+            assert!(remote_modifiers_for_key(none, proto, ">", None).shift);
+            assert!(!remote_modifiers_for_key(none, proto, "\\", Some("\\")).shift);
+            assert!(!remote_modifiers_for_key(none, proto, "a", Some("a")).shift);
+        }
+    }
+
+    /// Review of the modifier fix: `|` pressed with Shift, Shift let go, then the key released
+    /// arrives as `\`; it must end the `|` entry, or `|` stays down on a VNC server.
+    #[test]
+    fn a_symbol_key_released_after_shift_ends_its_shifted_entry() {
+        let mut pressed = HashMap::new();
+        pressed.insert("|".to_string(), (0x7C, 0x2B));
+        assert_eq!(held_key_for_release(&pressed, "\\").as_deref(), Some("|"));
+        assert_eq!(held_key_for_release(&pressed, "|").as_deref(), Some("|"));
+        assert_eq!(held_key_for_release(&pressed, "a"), None);
+    }
     #[test]
     fn a_changed_certificate_is_its_own_reason_and_never_retried_by_itself() {
         let r = reason_from_disconnect(
@@ -5062,6 +5207,23 @@ mod gpui_tests {
                 assert!(v.fb_dirty);
                 assert_eq!(v.buttons_held, 0);
                 assert!(v.pressed_keys.is_empty());
+                // The session goes on, so the server is told the button and key are up.
+                assert_eq!(
+                    cmd_rx.try_recv().unwrap(),
+                    RemoteDesktopCommand::Pointer {
+                        x: 10,
+                        y: 20,
+                        buttons: 0
+                    }
+                );
+                assert_eq!(
+                    cmd_rx.try_recv().unwrap(),
+                    RemoteDesktopCommand::Key {
+                        keysym: 0x61,
+                        scancode: 0x1E,
+                        down: false
+                    }
+                );
                 assert_eq!(v.last_fb_pos, None);
                 assert_eq!(v.scroll_offset, (0.0, 0.0));
                 assert!(matches!(v.resize.phase(), ResizePhase::Requested { .. }));
