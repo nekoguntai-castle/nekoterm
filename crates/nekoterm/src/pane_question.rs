@@ -767,6 +767,12 @@ mod tests {
         assert_eq!(Kind::SecurityKeyTouch.esc(), Esc::Cancel);
         assert!(!Kind::SecurityKeyTouch.title().is_empty());
         assert!(!Kind::SecurityKeyTouch.short().is_empty());
+        // The banner's windows: Esc is their own Cancel, and they have names of their own.
+        for kind in [Kind::EditRetry, Kind::CertReview] {
+            assert_eq!(kind.esc(), Esc::Cancel, "{kind:?}");
+            assert_ne!(kind.title(), Kind::Disconnected.title(), "{kind:?}");
+            assert!(!kind.short().is_empty(), "{kind:?}");
+        }
     }
 
     #[test]

@@ -483,22 +483,23 @@ pub fn down_banner_body<V: 'static>(
         }
         .child(mark_text(tone))
     };
-    let details = {
-        let run = run.clone();
-        let dim = mix(color, ground, 0.35);
-        div()
-            .id("disconnect-details")
-            .debug_selector(|| "disconnect-details".into())
-            .flex_none()
-            .text_color(hsla(dim))
-            .cursor_pointer()
-            .hover(move |s| s.text_color(hsla(color)))
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |this, _e, window, cx| {
-                run(this, Click::ToggleDetails, window, cx)
-            }))
-            .child(details_label(m.details_open))
-    };
+    let details =
+        {
+            let run = run.clone();
+            let dim = mix(color, ground, 0.35);
+            div()
+                .id("disconnect-details")
+                .debug_selector(|| "disconnect-details".into())
+                .flex_none()
+                .text_color(hsla(dim))
+                .cursor_pointer()
+                .hover(move |s| s.text_color(hsla(color)))
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _e, window, cx| {
+                    run(this, Click::ToggleDetails, window, cx)
+                }))
+                .child(details_label(m.details_open))
+        };
     let head = div()
         .hbox()
         .flex_wrap()
@@ -594,25 +595,41 @@ fn edit_window_body<V: 'static>(
         lines = lines.child(div().text_color(hsla_p(c)).child(*h));
     }
     col = col.child(lines);
+    // Host and port share the first line (the owner's review of the mock-up); the user name, if
+    // any, has the next one. The label column keeps the fields lined up.
     let mut grid = div().vbox().gap(px(8.0));
+    let mut line = div()
+        .hbox()
+        .flex_wrap()
+        .items_center()
+        .gap_x(px(10.0))
+        .gap_y(px(8.0));
     for (i, (label, f)) in form.kind().labels().iter().zip(&form.fields).enumerate() {
         f.update(cx, |f, _| f.set_palette(p));
-        let w = field_width(form.kind(), i);
-        grid = grid.child(
-            div()
+        let w = field_width(form.kind(), i).max(MIN_FIELD_WIDTH);
+        // The port's label follows the host's field; every other label starts a line.
+        let label_w = if i == 1 { None } else { Some(64.0) };
+        if i >= 2 {
+            grid = grid.child(line);
+            line = div()
                 .hbox()
+                .flex_wrap()
                 .items_center()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .w(px(64.0))
-                        .flex_none()
-                        .text_color(hsla_p(p.text_dim))
-                        .child(*label),
-                )
-                .child(div().w(px(w.max(MIN_FIELD_WIDTH))).flex_none().child(f.clone())),
-        );
+                .gap_x(px(10.0))
+                .gap_y(px(8.0));
+        }
+        let mut l = div()
+            .flex_none()
+            .text_color(hsla_p(p.text_dim))
+            .child(*label);
+        if let Some(lw) = label_w {
+            l = l.w(px(lw));
+        }
+        line = line
+            .child(l)
+            .child(div().w(px(w)).flex_none().child(f.clone()));
     }
+    grid = grid.child(line);
     col = col.child(grid);
     if let Some(e) = form.error {
         col = col.child(div().text_color(hsla_p(p.danger)).child(e.message()));
@@ -806,7 +823,10 @@ mod tests {
             .expect("the system's text, marked as such");
         assert!(!sys.contains('\u{1b}'), "{sys:?}");
         assert!(d.contains(&"Failed 3 times in a row.".to_string()));
-        assert_eq!(d.last().map(String::as_str), Some("Reconnect goes to host.example:22."));
+        assert_eq!(
+            d.last().map(String::as_str),
+            Some("Reconnect goes to host.example:22.")
+        );
         // The first button no longer carries the target.
         assert_eq!(first_button_text(&m), "R  Reconnect");
     }
@@ -840,7 +860,11 @@ mod tests {
         assert_eq!(first_button_text(&m), "R  Review\u{2026}");
         assert_eq!(mark_text(m.shown.tone), "! Security");
         // A review does not name a reconnect target: Review is not a reconnect.
-        assert!(!details_lines(&m).iter().any(|l| l.starts_with("Reconnect goes to")));
+        assert!(
+            !details_lines(&m)
+                .iter()
+                .any(|l| l.starts_with("Reconnect goes to"))
+        );
         // The banner has the same three buttons as any other.
         let buttons = down_banner_shape(&m).rows.last().cloned();
         assert!(

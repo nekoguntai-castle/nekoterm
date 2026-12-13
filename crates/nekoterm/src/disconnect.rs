@@ -153,7 +153,9 @@ impl Reason {
                 if !fp.is_empty() {
                     v.push(format!("Key shown now: {fp}"));
                 }
-                v.push("Reconnect checks the key again and asks before accepting a new one.".into());
+                v.push(
+                    "Reconnect checks the key again and asks before accepting a new one.".into(),
+                );
                 return v;
             }
             Reason::HostKeyRevoked => &[
@@ -966,8 +968,13 @@ mod tests {
         assert_eq!(Reason::Refused.tone(), Tone::Failure);
         assert_eq!(Reason::HostKeyRefused.tone(), Tone::Failure);
         // A hostile fingerprint text is cleaned before it is shown.
-        let hostile = Reason::HostKeyChanged("SHA256:\u{1b}[31mx\ny".into()).explain().join(" ");
-        assert!(!hostile.contains('\u{1b}') && !hostile.contains('\n'), "{hostile:?}");
+        let hostile = Reason::HostKeyChanged("SHA256:\u{1b}[31mx\ny".into())
+            .explain()
+            .join(" ");
+        assert!(
+            !hostile.contains('\u{1b}') && !hostile.contains('\n'),
+            "{hostile:?}"
+        );
     }
 
     #[test]
