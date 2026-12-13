@@ -439,10 +439,8 @@ pub fn modal_titlebar_overlay(
         overlay = overlay.child(div().flex_1().h_full());
     }
     // Over the scrim the buttons keep a solid ground, whatever the chrome opacity.
-    let solid = Palette {
-        chrome_alpha: 1.0,
-        ..*p
-    };
+    let mut solid = *p;
+    solid.set_see_through(1.0, p.ground_alpha);
     Some(overlay.children(window_controls(maximized, &solid, layout, on_close)))
 }
 
