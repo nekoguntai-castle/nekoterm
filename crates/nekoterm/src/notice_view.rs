@@ -8,11 +8,13 @@
 //! it was written out and bounded before it got here (`update::restore`), and is drawn as plain
 //! text, never as markup or a link.
 
+use crate::actions::Action;
+use crate::app::KeymapGlobal;
 use crate::pane_origin::RestoreTarget;
 use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
-use crate::ui::widgets::{Btn, ButtonKind, button};
+use crate::ui::widgets::{Btn, focus_ring};
 use crate::update::restore::{TabKind, TabRecord};
 use crate::whats_new::WhatsNew;
 use gpui::{
@@ -27,6 +29,69 @@ pub enum WelcomeAction {
     SettingsAppearance,
     ShellIntegration,
     NewLocalTerminal,
+}
+
+/// One card of the Welcome tab: the whole card is the button.
+struct WelcomeCard {
+    id: &'static str,
+    title: &'static str,
+    desc: &'static str,
+    /// The action whose shortcut the card shows (read from the live keymap), if it has one.
+    chord: Option<Action>,
+    primary: bool,
+    action: WelcomeAction,
+}
+
+/// The Welcome cards in display order: Quick Connect (the one primary card) first.
+fn welcome_cards() -> [WelcomeCard; 5] {
+    let c = |id, title, desc, chord, action| WelcomeCard {
+        id,
+        title,
+        desc,
+        chord,
+        primary: false,
+        action,
+    };
+    [
+        WelcomeCard {
+            primary: true,
+            ..c(
+                "welcome-quick-connect",
+                "Quick Connect",
+                "SSH, telnet, serial, RDP or VNC, without saving a bookmark first.",
+                Some(Action::QuickConnect),
+                WelcomeAction::QuickConnect,
+            )
+        },
+        c(
+            "welcome-new-local",
+            "New local terminal",
+            "Your default shell in a new tab.",
+            Some(Action::NewTab),
+            WelcomeAction::NewLocalTerminal,
+        ),
+        c(
+            "welcome-import-bookmarks",
+            "Import bookmarks",
+            "From a backup or another terminal client.",
+            None,
+            WelcomeAction::ImportBookmarks,
+        ),
+        c(
+            "welcome-settings-appearance",
+            "Appearance",
+            "Theme, font, opacity or a picture.",
+            Some(Action::Settings),
+            WelcomeAction::SettingsAppearance,
+        ),
+        c(
+            "welcome-shell-integration",
+            "Shell integration",
+            "Prompt jumps, folder titles, copy last output.",
+            None,
+            WelcomeAction::ShellIntegration,
+        ),
+    ]
 }
 
 pub enum NoticeKind {
@@ -314,12 +379,24 @@ impl NoticeView {
 impl Render for NoticeView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
+        let welcome = matches!(self.kind, NoticeKind::Welcome);
+        // One centred column for every notice. The Welcome tab puts its title on the ground and
+        // its cards on sheets; the other notices are one sheet (their text is mostly dim).
         let mut col = div()
             .vbox()
+            .w_full()
+            .max_w(px(if welcome { 560.0 } else { 640.0 }))
             .gap(px(10.0))
-            .p(px(24.0))
-            .max_w(px(760.0))
             .text_color(hsla(p.text));
+        col = if welcome {
+            col.px(px(24.0)).py(px(40.0))
+        } else {
+            col.p(px(20.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(hsla(p.border))
+                .bg(p.sheet(p.raised))
+        };
         match &self.kind {
             NoticeKind::WhatsNew(w) => {
                 col = col.child(
@@ -357,109 +434,101 @@ impl Render for NoticeView {
                 ));
             }
             NoticeKind::Welcome => {
-                col = col.child(div().text_size(px(22.0)).child("Welcome to NekoTerm"));
-                col = col.child(div().text_color(hsla(p.text_dim)).child(
-                    "Fast, native terminal and remote-access client for local shells, SSH, SFTP, telnet, serial, RDP, and VNC.",
-                ));
-                let card = |id: &'static str,
-                            label: &'static str,
-                            desc: &'static str,
-                            kind: ButtonKind,
-                            action: WelcomeAction,
-                            cx: &mut Context<Self>| {
+                // Title and intro sit on the ground (full-strength text, which `ground_ui` keeps
+                // at 4.5:1); everything with dim text is on a sheet.
+                let keymap = cx
+                    .try_global::<KeymapGlobal>()
+                    .map(|k| k.0.clone())
+                    .unwrap_or_default();
+                col = col.child(
                     div()
+                        .text_size(px(24.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child("Welcome to NekoTerm"),
+                );
+                col = col.child(div().text_size(px(13.0)).pb(px(6.0)).child(
+                    "Local shells, SSH, SFTP, telnet, serial, RDP and VNC in one native app.",
+                ));
+                let card = |c: WelcomeCard, cx: &mut Context<Self>| {
+                    let action = c.action;
+                    let hover = p.sheet(p.hover);
+                    let title = div()
                         .hbox_center()
                         .justify_between()
-                        .gap(px(12.0))
-                        .px(px(12.0))
+                        .gap(px(8.0))
+                        .child(div().text_size(px(13.0)).child(c.title))
+                        .children(c.chord.as_ref().and_then(|a| keymap.label(a)).map(|k| {
+                            div()
+                                .flex_none()
+                                .px(px(6.0))
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(hsla(p.border))
+                                .text_size(px(11.0))
+                                .text_color(hsla(p.text_dim))
+                                .child(k)
+                        }));
+                    let el = div()
+                        .id(c.id)
+                        .tab_index(0)
+                        .cursor_pointer()
+                        .flex_1()
+                        .vbox()
+                        .gap(px(2.0))
+                        .px(px(14.0))
                         .py(px(10.0))
                         .rounded(px(6.0))
                         .border_1()
-                        .border_color(hsla(p.border))
-                        .bg(hsla(p.panel))
+                        .border_color(hsla(if c.primary { p.accent } else { p.border }))
+                        .bg(p.sheet(p.raised))
+                        .hover(move |s| s.bg(hover))
+                        .child(title)
                         .child(
                             div()
-                                .vbox()
-                                .gap(px(2.0))
-                                .child(div().text_size(px(13.0)).child(label))
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .text_color(hsla(p.text_dim))
-                                        .child(desc),
-                                ),
+                                .text_size(px(12.0))
+                                .text_color(hsla(p.text_dim))
+                                .child(c.desc),
                         )
-                        .child(button(
-                            id,
-                            label,
-                            kind,
-                            true,
-                            &p,
-                            cx.listener(move |_this, _e: &gpui::ClickEvent, _w, cx| {
-                                cx.emit(NoticeEvent::WelcomeAction(action));
-                            }),
-                        ))
+                        .on_click(cx.listener(move |_this, _e: &gpui::ClickEvent, _w, cx| {
+                            cx.emit(NoticeEvent::WelcomeAction(action));
+                        }));
+                    focus_ring(el, &p)
                 };
-                col = col.child(
-                    div()
-                        .vbox()
-                        .gap(px(8.0))
-                        .pt(px(6.0))
-                        .child(card(
-                            "welcome-quick-connect",
-                            "Quick Connect",
-                            "Connect right away to an SSH, telnet, serial, RDP, or VNC host.",
-                            ButtonKind::Primary,
-                            WelcomeAction::QuickConnect,
-                            cx,
-                        ))
-                        .child(card(
-                            "welcome-new-local",
-                            "New Local Terminal",
-                            "Open a local shell tab in your default shell.",
-                            ButtonKind::Secondary,
-                            WelcomeAction::NewLocalTerminal,
-                            cx,
-                        ))
-                        .child(card(
-                            "welcome-import-bookmarks",
-                            "Import Bookmarks",
-                            "Import saved hosts from backups or other terminal clients.",
-                            ButtonKind::Secondary,
-                            WelcomeAction::ImportBookmarks,
-                            cx,
-                        ))
-                        .child(card(
-                            "welcome-settings-appearance",
-                            "Appearance & Themes",
-                            "Pick a theme, font, window opacity, or background.",
-                            ButtonKind::Secondary,
-                            WelcomeAction::SettingsAppearance,
-                            cx,
-                        ))
-                        .child(card(
-                            "welcome-shell-integration",
-                            "Shell Integration",
-                            "Set up prompt jumps, working-directory titles, and copy-last-output.",
-                            ButtonKind::Secondary,
-                            WelcomeAction::ShellIntegration,
-                            cx,
-                        )),
-                );
-                col = col.child(
-                    div()
-                        .hbox_center()
-                        .justify_between()
-                        .pt(px(6.0))
-                        .child(
-                            div().text_size(px(12.0)).text_color(hsla(p.text_dim)).child(
-                                "Tip: press Ctrl+Shift+P anytime for the Command Palette, or Ctrl+Shift+W to close this tab.",
-                            ),
-                        )
-                        .child(Btn::secondary("welcome-close", "Close tab", &p).on(cx.listener(|_this, _e: &gpui::ClickEvent, _w, cx| {
-                                cx.emit(NoticeEvent::Close);
-                            }))),
-                );
+                let [quick, local, import, look, shell] = welcome_cards();
+                col = col
+                    .child(card(quick, cx))
+                    .child(
+                        div()
+                            .hbox()
+                            .gap(px(8.0))
+                            .child(card(local, cx))
+                            .child(card(import, cx)),
+                    )
+                    .child(
+                        div()
+                            .hbox()
+                            .gap(px(8.0))
+                            .child(card(look, cx))
+                            .child(card(shell, cx)),
+                    );
+                let palette_hint = keymap
+                    .label(&Action::CommandPalette)
+                    .map(|k| format!("{k} opens the command palette"))
+                    .unwrap_or_default();
+                col =
+                    col.child(
+                        div()
+                            .hbox_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .pt(px(6.0))
+                            .child(div().text_size(px(12.0)).child(palette_hint))
+                            .child(Btn::secondary("welcome-close", "Close tab", &p).on(
+                                cx.listener(|_this, _e: &gpui::ClickEvent, _w, cx| {
+                                    cx.emit(NoticeEvent::Close);
+                                }),
+                            )),
+                    );
             }
             NoticeKind::Reconnect(r) => {
                 col = col.child(div().text_size(px(20.0)).child(title_of(&self.kind)));
@@ -606,9 +675,14 @@ impl Render for NoticeView {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .size_full()
-            .bg(hsla(p.bg));
-        if matches!(self.kind, NoticeKind::Welcome) {
+            .flex()
+            .justify_center()
+            .items_start()
+            .bg(p.ground_ui(p.bg));
+        if welcome {
             root = root.overflow_y_scroll();
+        } else {
+            root = root.pt(px(40.0)).px(px(16.0));
         }
         root.child(col)
     }
