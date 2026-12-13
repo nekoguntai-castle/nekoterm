@@ -101,7 +101,7 @@ pub fn modal_frame(
         .w(px(width))
         .max_w_full()
         .max_h(px(max_h))
-        .float_frame(&p, crate::ui::widgets::FLOAT_RADIUS)
+        .float_frame(p, crate::ui::widgets::FLOAT_RADIUS)
         .text_color(hsla(p.text))
         .text_size(px(13.0))
         .child(

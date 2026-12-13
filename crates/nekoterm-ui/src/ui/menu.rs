@@ -371,7 +371,9 @@ impl Render for ContextMenu {
             .max_h(max_h)
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .py_1()
+            // Rows sit 4 px inside the frame with their own smaller radius, so a highlighted
+            // first or last row stays inside the frame's rounded corners.
+            .p_1()
             .float_frame(&p, crate::ui::widgets::FLOAT_RADIUS)
             .text_size(px(13.0))
             .text_color(hsla(p.text))
@@ -405,6 +407,7 @@ impl Render for ContextMenu {
                 .gap_4()
                 .px_3()
                 .h(px(26.0))
+                .rounded(px(4.0))
                 .text_color(hsla(color))
                 .child(item.label.clone());
             if selected && item.enabled {
