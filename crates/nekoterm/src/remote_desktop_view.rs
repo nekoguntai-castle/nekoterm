@@ -4975,6 +4975,15 @@ mod gpui_tests {
                     window,
                     cx,
                 );
+                // The key says Shift is held: the remote Shift goes down first.
+                assert_eq!(
+                    cmd_rx.try_recv().unwrap(),
+                    RemoteDesktopCommand::Key {
+                        keysym: 0xFFE1,
+                        scancode: 0x2A,
+                        down: true,
+                    }
+                );
                 assert_eq!(
                     cmd_rx.try_recv().unwrap(),
                     RemoteDesktopCommand::Key {
@@ -5004,9 +5013,10 @@ mod gpui_tests {
                         down: false,
                     }
                 );
-                assert!(v.pressed_keys.is_empty());
+                assert_eq!(v.pressed_keys.keys().collect::<Vec<_>>(), vec!["shift"]);
 
-                // Press 'b', then simulate focus-out -> flushes down: false for held key.
+                // Press 'b' (Shift is up by then: its release goes out first), then simulate
+                // focus-out -> flushes down: false for held key.
                 v.on_key_down(
                     &KeyDownEvent {
                         keystroke: gpui::Keystroke {
@@ -5018,6 +5028,14 @@ mod gpui_tests {
                     },
                     window,
                     cx,
+                );
+                assert_eq!(
+                    cmd_rx.try_recv().unwrap(),
+                    RemoteDesktopCommand::Key {
+                        keysym: 0xFFE1,
+                        scancode: 0x2A,
+                        down: false,
+                    }
                 );
                 let _ = cmd_rx.try_recv().unwrap();
                 v.release_held_inputs();
