@@ -71,6 +71,7 @@ mod left;
 mod look;
 mod opened_from;
 pub use look::WindowStatus;
+use look::{apply_pane_look, renderer_theme_key};
 use opened_from::OpenedFrom;
 mod quick;
 mod strip;
@@ -4240,35 +4241,34 @@ impl Root {
         }
     }
 
-    /// The renderer's theme for a theme id, with the tab's minimum contrast (0 = off). Cached per
-    /// (theme, contrast): the theme changes when either does, which restyles the rows.
-    fn renderer_theme(&mut self, id: &str, min_contrast: f32, cell_bg_alpha: f32) -> Arc<Theme> {
-        let key = format!("{id}\u{0}{min_contrast}\u{0}{cell_bg_alpha}");
+    /// The renderer's theme for a theme id, with the pane's minimum contrast (0 = off), fill
+    /// opacity and window tint (from `s`). Cached per (theme, those three): the theme changes when
+    /// any of them does, which restyles the rows.
+    fn renderer_theme(&mut self, id: &str, s: &TermSettings) -> Arc<Theme> {
+        let key = format!("{id}\u{0}{}", renderer_theme_key(s));
         if let Some(t) = self.theme_cache.get(&key) {
             return t.clone();
         }
         let mut t = Theme::from_store(appearance::find_theme(&self.themes, id));
-        t.min_contrast = min_contrast;
-        t.cell_bg_alpha = cell_bg_alpha;
+        apply_pane_look(&mut t, s);
         let t = Arc::new(t);
         self.theme_cache.insert(key, t.clone());
         t
     }
 
-    /// The renderer's theme for the colours being edited, cached per minimum contrast until the
-    /// edits change (`set_theme_edits` empties the cache), so redrawing restyles nothing.
+    /// The renderer's theme for the colours being edited, cached per minimum contrast, opacity
+    /// and tint until the edits change (`set_theme_edits` empties the cache), so redrawing
+    /// restyles nothing.
     fn edited_theme(
         cache: &mut HashMap<String, Arc<Theme>>,
         edited: &nekoterm_store::Theme,
-        min_contrast: f32,
-        cell_bg_alpha: f32,
+        s: &TermSettings,
     ) -> Arc<Theme> {
         cache
-            .entry(format!("{min_contrast}\u{0}{cell_bg_alpha}"))
+            .entry(renderer_theme_key(s))
             .or_insert_with(|| {
                 let mut t = Theme::from_store(edited);
-                t.min_contrast = min_contrast;
-                t.cell_bg_alpha = cell_bg_alpha;
+                apply_pane_look(&mut t, s);
                 Arc::new(t)
             })
             .clone()
@@ -4291,14 +4291,9 @@ impl Root {
         let theme = if let Some(edited) =
             appearance::edited_colours(self.theme_edits.as_deref(), &id, in_active_tab)
         {
-            Self::edited_theme(
-                &mut self.edits_cache,
-                edited,
-                s.min_contrast,
-                s.contrast_bg_alpha(),
-            )
+            Self::edited_theme(&mut self.edits_cache, edited, &s)
         } else {
-            self.renderer_theme(&id, s.min_contrast, s.contrast_bg_alpha())
+            self.renderer_theme(&id, &s)
         };
         Some((s, theme))
     }
@@ -5291,7 +5286,7 @@ impl Root {
         let mut settings = self.term_settings(&ov, cx);
         settings.log = meta.spec(&self.settings.session_log);
         let tid = self.theme_id_of(&ov, None, true).to_string();
-        let theme = self.renderer_theme(&tid, settings.min_contrast, settings.contrast_bg_alpha());
+        let theme = self.renderer_theme(&tid, &settings);
         let (cols, rows) = estimate_grid_for(window, &settings.font, settings.font_size, size);
         let t = title.clone();
         let view = cx.new(|cx| {
@@ -5483,7 +5478,7 @@ impl Root {
         let mut settings = self.term_settings(&ov, cx);
         settings.log = meta.spec(&self.settings.session_log);
         let tid = self.theme_id_of(&ov, None, true).to_string();
-        let theme = self.renderer_theme(&tid, settings.min_contrast, settings.contrast_bg_alpha());
+        let theme = self.renderer_theme(&tid, &settings);
         let label = start.label.clone();
         let bookmark_id = start.bookmark_id.clone();
         let private = start.private;
@@ -5595,7 +5590,7 @@ impl Root {
         let mut settings = self.term_settings(&ov, cx);
         settings.log = meta.spec(&self.settings.session_log);
         let tid = self.theme_id_of(&ov, None, true).to_string();
-        let theme = self.renderer_theme(&tid, settings.min_contrast, settings.contrast_bg_alpha());
+        let theme = self.renderer_theme(&tid, &settings);
         let private = plan.private;
         let (label, bookmark_id, target, kind) = (
             plan.label.clone(),
@@ -5698,7 +5693,7 @@ impl Root {
         };
         let settings = self.term_settings(&ov, cx);
         let tid = self.theme_id_of(&ov, None, true).to_string();
-        let theme = self.renderer_theme(&tid, settings.min_contrast, settings.contrast_bg_alpha());
+        let theme = self.renderer_theme(&tid, &settings);
         let private = plan.private;
         let (label, bookmark_id, target, kind) = (
             plan.label.clone(),
@@ -8105,7 +8100,7 @@ impl Root {
         let ov = Layers::default();
         let settings = self.term_settings(&ov, cx);
         let tid = self.theme_id_of(&ov, None, true).to_string();
-        let theme = self.renderer_theme(&tid, settings.min_contrast, settings.contrast_bg_alpha());
+        let theme = self.renderer_theme(&tid, &settings);
         let start = crate::ssh_view::SshStart {
             opts: nekoterm_core::ssh::ConnectOptions::new("127.0.0.1", 22, "tester"),
             label: label.clone(),
@@ -21986,7 +21981,7 @@ mod tests {
             };
             let settings = r.term_settings(&Default::default(), cx);
             let tid = r.theme_id_of(&Default::default(), None, true).to_string();
-            let theme = r.renderer_theme(&tid, settings.min_contrast, settings.contrast_bg_alpha());
+            let theme = r.renderer_theme(&tid, &settings);
             let view = cx.new(|cx| RemoteDesktopView::new(plan, settings, theme, None, window, cx));
             let id = crate::ui::panes::PaneId::alloc();
             let sub = cx.subscribe_in(&view, window, |_, _, _: &RemoteDesktopViewEvent, _, _| {});
@@ -22295,11 +22290,7 @@ mod gpui_regressions {
         let pane_id = PaneId::alloc();
         root.update_in(vcx, |r, window, cx| {
             let settings = r.term_settings(&Layers::default(), cx);
-            let theme = r.renderer_theme(
-                &r.settings.theme_id.clone(),
-                settings.min_contrast,
-                settings.bg_alpha,
-            );
+            let theme = r.renderer_theme(&r.settings.theme_id.clone(), &settings);
             let view = cx.new(|cx| {
                 TerminalView::from_connected_with(
                     settings,
@@ -22352,11 +22343,7 @@ mod gpui_regressions {
         let pane_id = PaneId::alloc();
         root.update_in(vcx, |r, window, cx| {
             let settings = r.term_settings(&Layers::default(), cx);
-            let theme = r.renderer_theme(
-                &r.settings.theme_id.clone(),
-                settings.min_contrast,
-                settings.bg_alpha,
-            );
+            let theme = r.renderer_theme(&r.settings.theme_id.clone(), &settings);
             let view = cx.new(|cx| {
                 TerminalView::from_connected_with(
                     settings,

@@ -1955,8 +1955,7 @@ mod tests {
                 let ov = Default::default();
                 let settings = r.term_settings(&ov, cx);
                 let tid = r.theme_id_of(&ov, None, true).to_string();
-                let theme =
-                    r.renderer_theme(&tid, settings.min_contrast, settings.contrast_bg_alpha());
+                let theme = r.renderer_theme(&tid, &settings);
                 let view = cx.new(|cx| StreamView::new_for_test(serial_plan, settings, theme, cx));
                 let id = PaneId::alloc();
                 let sub = cx.subscribe(&view, |_, _, _, _| {});
@@ -1997,8 +1996,7 @@ mod tests {
                 let ov = Default::default();
                 let settings = r.term_settings(&ov, cx);
                 let tid = r.theme_id_of(&ov, None, true).to_string();
-                let theme =
-                    r.renderer_theme(&tid, settings.min_contrast, settings.contrast_bg_alpha());
+                let theme = r.renderer_theme(&tid, &settings);
                 let view = cx.new(|cx| StreamView::new_for_test(telnet_plan, settings, theme, cx));
                 let id = PaneId::alloc();
                 let sub = cx.subscribe(&view, |_, _, _, _| {});
