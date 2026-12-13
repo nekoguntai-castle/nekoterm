@@ -591,37 +591,31 @@ impl Render for NoticeView {
                 );
             }
             NoticeKind::Reconnect(r) => {
-                col = col.child(
-                    div()
-                        .debug_selector(|| "dbg-title".into())
-                        .text_size(px(20.0))
-                        .child(title_of(&self.kind)),
-                );
-                col = col.child(div().debug_selector(|| "dbg-para".into()).text_color(hsla(p.text_dim)).child(format!(
+                col = col.child(div().text_size(px(20.0)).child(title_of(&self.kind)));
+                col = col.child(div().text_color(hsla(p.text_dim)).child(format!(
                     "{} that was open before NekoTerm updated. It is not connected: nothing reconnects by itself, and no password was kept.",
                     describe(r)
                 )));
                 if let Some(a) = address_of(r) {
                     col = col.child(div().child(format!("Address: {a}")));
                 }
-                col = col.child(
-                    div()
-                        .debug_selector(|| "notice-actions".into())
-                        .flex_items_center()
-                        .gap(px(8.0))
-                        .child(
-                            Btn::primary("restored-reconnect", "Reconnect", &p)
-                                .on(cx.listener(|_this, _e: &gpui::ClickEvent, _w, cx| {
+                col =
+                    col.child(
+                        div()
+                            .debug_selector(|| "notice-actions".into())
+                            .flex_items_center()
+                            .gap(px(8.0))
+                            .child(Btn::primary("restored-reconnect", "Reconnect", &p).on(
+                                cx.listener(|_this, _e: &gpui::ClickEvent, _w, cx| {
                                     cx.emit(NoticeEvent::Reconnect)
-                                }))
-                                .debug_selector(|| "dbg-btn".into()),
-                        )
-                        .child(
-                            div()
-                                .text_color(hsla(p.text_dim))
-                                .child("or press Enter. Ctrl+Shift+W closes this tab."),
-                        ),
-                );
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .text_color(hsla(p.text_dim))
+                                    .child("or press Enter. Ctrl+Shift+W closes this tab."),
+                            ),
+                    );
             }
             NoticeKind::SessionReconnect { record: r, error } => {
                 let connecting = self.gate.is_busy();
@@ -944,10 +938,15 @@ mod layout_tests {
         cx.run_until_parked();
         let card = cx.debug_bounds("notice-card").expect("card drawn");
         let actions = cx.debug_bounds("notice-actions").expect("actions drawn");
-        let dbg = ["dbg-title", "dbg-para", "dbg-btn"].map(|s| (s, cx.debug_bounds(s)));
+        // 640 px wide where there is room, the pane less its margins where there is not.
+        let want = (width - 32.0).min(640.0);
+        assert!(
+            (f32::from(card.size.width) - want).abs() < 1.0,
+            "at {width} px the card is {card:?}, want {want} px wide"
+        );
         assert!(
             inside(&actions, &card),
-            "at {width} px the buttons {actions:?} spill out of the card {card:?}; DEBUG {dbg:?}"
+            "at {width} px the buttons {actions:?} spill out of the card {card:?}"
         );
         // The card's own padding stays under the buttons.
         assert!(
