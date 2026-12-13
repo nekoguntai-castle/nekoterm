@@ -5,6 +5,14 @@ section of its own version in a "What's new" tab, once, the first time it runs a
 and the notes of a release are taken from the same section. One heading per version, `## ` and
 the version exactly as `nekoterm --version` prints it; plain lines and `- ` bullets only.
 
+## 0.2.1-rc.3
+
+A window tint for the see-through window, on top of 0.2.1-rc.2.
+
+- Settings > Appearance: the Translucent look has a Window tint row. Pick a colour with the picker (a colour square and hue strip, the theme colour and twelve swatches) or type it as #rrggbb; Theme colour goes back to the theme's background.
+- The tint fills the see-through terminal and its plain cells. Coloured cells keep their own colour, and minimum contrast measures text against the tint. Solid windows and pictures keep the theme colour.
+- The picker scrolls into view when it opens.
+
 ## 0.2.1-rc.2
 
 Fixes for see-through looks and notice panes, on top of 0.2.1-rc.1.
