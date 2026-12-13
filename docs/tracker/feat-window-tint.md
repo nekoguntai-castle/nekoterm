@@ -6,7 +6,7 @@
 - Started: 2026-12-13
 - Replaces: new
 - Follows: `feat-translucent-look.md`
-- PR: not opened yet
+- PR: 367
 
 A "Window tint" row under "Behind the window" sets the colour a see-through terminal is filled with,
 instead of the theme's background.
