@@ -335,7 +335,7 @@ impl Preset {
     pub fn tip(self) -> &'static str {
         match self {
             Preset::Solid => "Opaque window. The cheapest to draw.",
-            Preset::Translucent => "See-through. Pick what shows behind the window below.",
+            Preset::Translucent => "See-through, at the opacity below.",
             Preset::Image => "A picture behind the text, dimmed so it stays readable.",
         }
     }
@@ -438,8 +438,10 @@ pub fn preset_change(p: Preset, cur: &Look) -> PresetChange {
             clear_image: true,
             needs_image: false,
         },
+        // A picture already see-through keeps its opacity: the Image tile is lit for it too, and
+        // clicking it again must not turn the window solid.
         Preset::Image => PresetChange {
-            opacity: SOLID,
+            opacity: if cur.has_image { cur.opacity } else { SOLID },
             effect: None,
             clear_image: false,
             needs_image: !cur.has_image,
@@ -724,15 +726,13 @@ mod tests {
         assert_eq!(opacity(&with(OPACITY_KEY, json!(10))), 30);
         assert_eq!(min_for(CHROME_OPACITY_KEY), 60);
         assert_eq!(min_for(OPACITY_KEY), 30);
-        // The stored setting's range agrees with the constants.
+        // Review: the stored range still accepts 30-59 (an earlier build wrote them), so a
+        // settings file, an import or a sync from that build is not refused; it reads as 60.
         use nekoterm_store::settings_registry::{Kind, find};
         let Kind::Int { min, max } = find(CHROME_OPACITY_KEY).expect("registered").kind else {
             panic!("not a number")
         };
-        assert_eq!(
-            (min, max),
-            (i64::from(MIN_CHROME_OPACITY), i64::from(SOLID))
-        );
+        assert_eq!((min, max), (i64::from(MIN_OPACITY), i64::from(SOLID)));
     }
 
     #[test]
@@ -937,6 +937,9 @@ mod tests {
         assert!(preset_change(Preset::Image, &solid).needs_image);
         let c = preset_change(Preset::Image, &look(60, Effect::Clear, true));
         assert!(!c.needs_image && !c.clear_image);
-        assert_eq!(c.opacity, 100);
+        // Review: clicking the lit Image tile again kept the picture but turned the window solid.
+        assert_eq!(c.opacity, 60, "a see-through picture keeps its opacity");
+        // Picking Image from Solid without a picture still starts solid.
+        assert_eq!(preset_change(Preset::Image, &solid).opacity, 100);
     }
 }

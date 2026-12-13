@@ -1166,7 +1166,7 @@ static REGISTRY: &[SettingInfo] = &[
         DefaultValue::Absent(&DefaultValue::Int(100)),
         Some(Page::Background),
         "Window opacity",
-        "100% keeps the window solid. Below 100% the GPU blends the window with what is behind it (more with blur), and the window effect turns on by itself",
+        "100% keeps the window solid. Below 100% the GPU blends the window with what is behind it (more with blur), and what shows behind the window turns on by itself",
     )
     .profile()
     .keywords(&[
@@ -1177,17 +1177,18 @@ static REGISTRY: &[SettingInfo] = &[
         "opacity",
         "background",
         "frosted",
-        "translucent",
         "behind the window",
         "wallpaper tint",
     ]),
     row(
         "ui.chrome_opacity",
-        Kind::Int { min: 60, max: 100 },
+        // Stored values from 30 stay valid (an earlier build allowed them); the app and the
+        // slider hold the 60% floor (bg_effect::MIN_CHROME_OPACITY).
+        Kind::Int { min: 30, max: 100 },
         DefaultValue::Absent(&DefaultValue::Int(100)),
         Some(Page::Background),
         "Sidebar, tabs and toolbar opacity",
-        "Separate from the terminal area, 60 to 100%. 100% keeps them solid. Below 100% the window effect turns on by itself and the desktop shows through them",
+        "Separate from the terminal area, 60 to 100%. 100% keeps them solid. Below 100% what shows behind the window turns on by itself and the desktop shows through them",
     )
     .keywords(&[
         "transparent",
@@ -1220,6 +1221,8 @@ static REGISTRY: &[SettingInfo] = &[
         "clear",
         "backdrop",
         "material",
+        "window effect",
+        "effect",
     ]),
     row(
         "ui.bg_image",
