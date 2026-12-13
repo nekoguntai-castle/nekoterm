@@ -328,6 +328,9 @@ pub fn ensure_runtime(cx: &mut App) {
     });
     rt._subs.push(sub);
     rt.update = Some(update);
+    // Fades on or off before the first window draws (a toast or dialog can come before any
+    // window is activated); read again on each activation (`Root::sync_window_globals`).
+    crate::ui::motion::set_reduced(nekoterm_core::platform::reduce_motion());
     cx.set_global(rt.palette);
     cx.set_global(SettingsGlobal(rt.settings.clone()));
     cx.set_global(ThemesGlobal(rt.themes.clone()));

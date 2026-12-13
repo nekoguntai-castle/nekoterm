@@ -269,7 +269,7 @@ Corner radii and text sizes come from named steps in `nekoterm-ui/src/ui/scale.r
 
 ### Motion
 
-One motion only: dialogs with their scrim, context menus and toasts fade in over 120 ms (ease out) the first time they show (`ui::motion::fade_in`). Nothing slides, bounces or fades out. There is no motion when the OS says to keep it down (Windows: Settings > Accessibility > Visual effects > Animation effects, read again whenever a window becomes active) or when `NEKOTERM_REDUCE_MOTION` is set to anything but empty or `0`; the end-to-end scripts set it so a screenshot never catches a dialog halfway in. Linux and macOS desktop settings are not read yet.
+One motion only: dialogs with their scrim, context menus and toasts fade in over 120 ms (ease out) the first time they show (`ui::motion::fade_in`). Nothing slides, bounces or fades out. There is no motion when the OS says to keep it down (Windows: Settings > Accessibility > Visual effects > Animation effects, read at start and again whenever a window becomes active) or when `NEKOTERM_REDUCE_MOTION` is set to anything but empty or `0`; the end-to-end scripts set it so a screenshot never catches a dialog halfway in. Linux and macOS desktop settings are not read yet.
 
 ### Performance
 
