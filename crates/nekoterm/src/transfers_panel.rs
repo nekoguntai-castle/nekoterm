@@ -461,7 +461,9 @@ impl Render for TransfersPanel {
             .on_key_down(cx.listener(Self::on_key_down))
             .size_full()
             .vbox()
-            .bg(hsla(p.panel))
+            // Docked in a side area that is filled with the chrome step: none of its own while the
+            // chrome is see-through, so the two do not add up (a window of its own fills it solid).
+            .bg(p.chrome_inner(p.panel))
             .child(self.header(&p, cx))
             .child(list);
         if focused {

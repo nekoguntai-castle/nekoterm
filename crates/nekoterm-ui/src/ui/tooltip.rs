@@ -1,6 +1,7 @@
 //! Hover tooltip for stateful divs.
 
 use crate::ui::palette::{Palette, hsla};
+use crate::ui::widgets::FloatFrame;
 use gpui::AppContext as _;
 use gpui::{
     AnyView, App, Context, Div, Global, IntoElement, ParentElement, Render, SharedString, Stateful,
@@ -199,11 +200,7 @@ impl Render for TooltipView {
                 .max_w(px(self.max_width))
                 .px_2()
                 .py_1()
-                .bg(hsla(p.raised))
-                .border_1()
-                .border_color(hsla(p.border))
-                .rounded(px(4.0))
-                .shadow_md()
+                .float_frame(&p, 6.0)
                 .text_size(px(12.0))
                 .text_color(hsla(p.text))
                 .child(self.shown_text()),

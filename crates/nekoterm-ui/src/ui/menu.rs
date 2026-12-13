@@ -1,6 +1,7 @@
 //! Context menu: pure navigation logic plus the popup entity.
 
 use crate::ui::palette::{Palette, hsla};
+use crate::ui::widgets::FloatFrame;
 use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, ParentElement, Pixels, Point, Render, Size,
@@ -371,11 +372,7 @@ impl Render for ContextMenu {
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .py_1()
-            .bg(hsla(p.raised))
-            .border_1()
-            .border_color(hsla(p.border))
-            .rounded(px(4.0))
-            .shadow_md()
+            .float_frame(&p, crate::ui::widgets::FLOAT_RADIUS)
             .text_size(px(13.0))
             .text_color(hsla(p.text))
             .flex()

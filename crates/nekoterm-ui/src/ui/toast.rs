@@ -1,6 +1,7 @@
 //! Toast notifications: a pure queue (testable) and the host view drawing it.
 
 use crate::ui::palette::{Palette, hsla};
+use crate::ui::widgets::FloatFrame;
 use gpui::{
     Context, EventEmitter, InteractiveElement, IntoElement, MouseButton, ParentElement, Render,
     StatefulInteractiveElement, Styled, Task, Window, div, px,
@@ -284,11 +285,7 @@ impl Render for ToastHost {
                 .max_w(px(TOAST_WIDTH))
                 .min_w_0()
                 .overflow_hidden()
-                .bg(hsla(p.raised))
-                .border_1()
-                .border_color(hsla(p.border))
-                .rounded(px(4.0))
-                .shadow_md()
+                .float_frame(&p, crate::ui::widgets::FLOAT_RADIUS)
                 .text_size(px(13.0))
                 .text_color(hsla(p.text))
                 .child(div().w(px(4.0)).h_full().min_h(px(32.0)).bg(hsla(bar)))

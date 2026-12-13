@@ -205,6 +205,43 @@ pub fn focus_ring_inside<E: InteractiveElement + Styled + StatefulInteractiveEle
     el.focus(move |s| s.border_color(ring))
 }
 
+/// Corner radius of anything floating over the window (toasts, menus, the palette, dialogs).
+pub const FLOAT_RADIUS: f32 = 8.0;
+
+/// The shared look of a floating surface: the opaque dialog colour (`Palette::float`), a quiet
+/// hairline, the floating radius and a soft, wide shadow with a faint contact shadow under it.
+/// One look for toasts, menus, tooltips, the command palette and dialogs, so they read as one
+/// family. Also as a method: [`FloatFrame::float_frame`].
+pub fn float_frame<E: Styled>(mut el: E, p: &Palette, radius: f32) -> E {
+    let a = if p.dark { 0.40 } else { 0.16 };
+    el.style().box_shadow = Some(vec![
+        gpui::BoxShadow {
+            color: gpui::hsla(0.0, 0.0, 0.0, a * 0.6),
+            offset: gpui::point(px(0.0), px(1.0)),
+            blur_radius: px(2.0),
+            spread_radius: px(0.0),
+        },
+        gpui::BoxShadow {
+            color: gpui::hsla(0.0, 0.0, 0.0, a),
+            offset: gpui::point(px(0.0), px(8.0)),
+            blur_radius: px(24.0),
+            spread_radius: px(0.0),
+        },
+    ]);
+    el.bg(p.float(p.raised))
+        .border_1()
+        .border_color(hsla(p.edge))
+        .rounded(px(radius))
+}
+
+/// [`float_frame`] as a method, so it can sit in a builder chain.
+pub trait FloatFrame: Styled + Sized {
+    fn float_frame(self, p: &Palette, radius: f32) -> Self {
+        float_frame(self, p, radius)
+    }
+}
+impl<E: Styled> FloatFrame for E {}
+
 pub fn button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,

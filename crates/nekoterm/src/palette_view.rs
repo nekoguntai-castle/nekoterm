@@ -12,6 +12,7 @@ use crate::actions::{Action, Keymap, listed};
 use crate::app::{AppRequest, KeymapGlobal};
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::text_field::{FieldEvent, TextField};
+use crate::ui::widgets::FloatFrame;
 use gpui::{
     AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
     IntoElement, KeyDownEvent, ParentElement, Render, ScrollDelta, ScrollWheelEvent,
@@ -683,11 +684,7 @@ impl Render for CommandPalette {
             .flex_col()
             .gap(px(6.0))
             .p(px(8.0))
-            .bg(hsla(p.raised))
-            .border_1()
-            .border_color(hsla(p.border))
-            .rounded(px(8.0))
-            .shadow_lg()
+            .float_frame(&p, crate::ui::widgets::FLOAT_RADIUS)
             .text_size(px(13.0))
             .child(self.field.clone())
             .child(list)
