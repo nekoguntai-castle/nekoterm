@@ -149,7 +149,8 @@ pub struct Palette {
     pub focus_ring: Color,
     /// Whether keyboard focus is drawn: true after a key press, false after a mouse press (the
     /// root sets it, like a browser's focus-visible). The focused element does not change, only
-    /// whether its ring shows; the first key shows it again.
+    /// whether its ring shows; the first key shows it again. Starts hidden. Set it only through
+    /// [`set_focus_visible`], which writes the global.
     pub focus_visible: bool,
     /// The blue NekoTerm badge of our own dialogs, and its text.
     pub badge_blue: Color,
@@ -371,7 +372,9 @@ impl Palette {
             )),
             ok: sem(t.ansi[2]),
             focus_ring,
-            focus_visible: true,
+            // Hidden until the first key, like a browser: a dialog that opens on its own (at
+            // start, after a click elsewhere) does not light up its default button.
+            focus_visible: false,
             badge_blue,
             badge_blue_text: text_on(badge_blue),
             server_frame,
@@ -545,6 +548,44 @@ pub fn current(cx: &gpui::App) -> Palette {
     cx.try_global::<Palette>()
         .copied()
         .unwrap_or_else(|| Palette::from_theme(&nekoterm_store::theme::builtin_themes()[0]))
+}
+
+/// Show or hide the keyboard focus ring in every window (`Palette::focus_visible`). The global
+/// is the one copy that counts: a window's own palette takes the flag from it when it draws.
+/// Only a change redraws; returns whether it changed.
+pub fn set_focus_visible(cx: &mut gpui::App, visible: bool) -> bool {
+    let Some(mut p) = cx.try_global::<Palette>().copied() else {
+        return false;
+    };
+    if p.focus_visible == visible {
+        return false;
+    }
+    p.focus_visible = visible;
+    cx.set_global(p);
+    cx.refresh_windows();
+    true
+}
+
+/// A key that only modifies others (Shift, Ctrl, Alt, the platform key): pressing it alone does
+/// not show the focus ring.
+pub fn is_modifier_key(key: &str) -> bool {
+    matches!(
+        key,
+        "shift" | "control" | "alt" | "platform" | "function" | "fn" | "capslock" | "cmd" | "super"
+    )
+}
+
+/// Make a window's root element drive the focus ring: a real key shows it, a mouse press hides
+/// it (both in the capture phase, before any view inside can stop the event).
+pub fn track_focus_visible<E: gpui::InteractiveElement>(el: E) -> E {
+    el.capture_key_down(|ev: &gpui::KeyDownEvent, _, cx| {
+        if !is_modifier_key(&ev.keystroke.key) {
+            set_focus_visible(cx, true);
+        }
+    })
+    .capture_any_mouse_down(|_, _, cx| {
+        set_focus_visible(cx, false);
+    })
 }
 
 #[cfg(test)]
@@ -1060,5 +1101,53 @@ mod surface_step_review_tests {
                 assert!(worst_contrast(p.text, &g) >= TEXT_MIN - 0.01, "{}", t.name);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod focus_visible_tests {
+    use super::*;
+    use nekoterm_store::theme::builtin_themes;
+
+    #[test]
+    fn the_focus_ring_starts_hidden() {
+        // Review of the focus ring: a dialog that opens before any input (at start, or after a
+        // click in another window) must not light up its default button.
+        for t in builtin_themes() {
+            assert!(!Palette::from_theme(&t).focus_visible, "{}", t.name);
+        }
+    }
+
+    #[test]
+    fn only_a_real_key_shows_the_focus_ring() {
+        for m in ["shift", "control", "alt", "platform"] {
+            assert!(is_modifier_key(m), "{m}");
+        }
+        for k in ["tab", "enter", "a", "down", "escape", "space"] {
+            assert!(!is_modifier_key(k), "{k}");
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn the_global_holds_the_focus_ring_and_keeps_the_rest(cx: &mut gpui::TestAppContext) {
+        // Review of the focus ring: every window writes the flag into the one global, and the
+        // see-through state set by the active window is not touched by it.
+        cx.update(|cx| {
+            assert!(
+                !set_focus_visible(cx, true),
+                "no palette yet: nothing to change"
+            );
+            let mut p = Palette::from_theme(&builtin_themes()[0]);
+            p.set_see_through(0.8, 0.6);
+            cx.set_global(p);
+            assert!(set_focus_visible(cx, true));
+            assert!(!set_focus_visible(cx, true), "no change, no redraw");
+            let g = *cx.global::<Palette>();
+            assert!(g.focus_visible);
+            assert_eq!((g.chrome_alpha, g.ground_alpha), (0.8, 0.6));
+            assert!(set_focus_visible(cx, false));
+            assert!(!cx.global::<Palette>().focus_visible);
+        });
     }
 }

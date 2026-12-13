@@ -131,10 +131,12 @@ pub fn slider(
         );
     if enabled {
         let ring = hsla(p.focus_ring);
+        let show_ring = p.focus_visible;
         el = el
             .tab_index(0)
             .cursor_pointer()
-            .focus(move |s| s.border_color(ring))
+            // Like every focus ring: only after keyboard use (`Palette::focus_visible`).
+            .focus(move |s| if show_ring { s.border_color(ring) } else { s })
             .on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, w, cx| {
                 if let Some(v) = pick(&t_down, e.position.x) {
                     c_down(v, w, cx);

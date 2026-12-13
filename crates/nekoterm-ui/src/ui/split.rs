@@ -96,7 +96,14 @@ pub fn splitter_handle(
     };
     if let Some(f) = focus {
         d = d
-            .focus(move |s| s.bg(hsla(p.focus_ring)))
+            // Like every focus ring: only after keyboard use (`Palette::focus_visible`).
+            .focus(move |s| {
+                if p.focus_visible {
+                    s.bg(hsla(p.focus_ring))
+                } else {
+                    s
+                }
+            })
             .track_focus(f)
             .tab_stop(true);
     }

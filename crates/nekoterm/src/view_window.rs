@@ -1193,6 +1193,8 @@ impl Render for ViewWindow {
                 }
             }))
             .child(body);
+        // Keys and clicks here show and hide the focus ring like in the terminal window.
+        el = crate::ui::palette::track_focus_visible(el);
         if let Some(p) = p {
             el = el
                 .bg(crate::ui::palette::hsla(p.panel))
