@@ -50,8 +50,13 @@ pub enum Kind {
     ServerQuestion,
     /// The SSH agent waits for a touch on a hardware security key (Esc cancels the connection).
     SecurityKeyTouch,
-    /// The session is down: Reconnect, Edit and retry, Close (and the edit form).
+    /// The session is down: Reconnect, Edit and retry, Close.
     Disconnected,
+    /// The banner's "Edit and retry" form. Always a window: a banner holds no text field.
+    EditRetry,
+    /// A changed RDP certificate under review (both fingerprints, Trust or Cancel). Always a
+    /// window.
+    CertReview,
 }
 
 impl Kind {
@@ -66,6 +71,8 @@ impl Kind {
             Kind::ServerQuestion => "The server asks",
             Kind::SecurityKeyTouch => "Touch your security key",
             Kind::Disconnected => "Disconnected",
+            Kind::EditRetry => "Edit and retry",
+            Kind::CertReview => "Certificate changed",
         }
     }
 
@@ -80,6 +87,8 @@ impl Kind {
             Kind::ServerQuestion => "The server asks a question",
             Kind::SecurityKeyTouch => "Security key touch needed",
             Kind::Disconnected => "Disconnected",
+            Kind::EditRetry => "Edit and retry",
+            Kind::CertReview => "Certificate changed",
         }
     }
 
@@ -95,7 +104,9 @@ impl Kind {
             | Kind::Passphrase
             | Kind::UserName
             | Kind::ServerQuestion
-            | Kind::SecurityKeyTouch => Esc::Cancel,
+            | Kind::SecurityKeyTouch
+            | Kind::EditRetry
+            | Kind::CertReview => Esc::Cancel,
             Kind::Disconnected => Esc::NotNow,
         }
     }

@@ -71,6 +71,11 @@ pub struct Down<E> {
     /// The user set the banner aside with Esc in the window's dialog: the pane shows its mark until
     /// it is clicked.
     pub banner_aside: bool,
+    /// The banner's Details is open. Per down period: a new attempt closes it.
+    pub details_open: bool,
+    /// The certificate Review window is open (a Remote Desktop tab whose certificate changed).
+    /// Per down period, like the form.
+    pub review_open: bool,
     /// The last banner or prompt question the user answered or cancelled themselves (never a
     /// security-key touch: the SSH view records that apart, `pane_question::Answered`).
     pub answered: Option<QuestionId>,
@@ -97,6 +102,8 @@ impl<E> Down<E> {
             gate: None,
             asked: None,
             banner_aside: false,
+            details_open: false,
+            review_open: false,
             answered: None,
             question: Cell::new(None),
             edited: false,
@@ -110,6 +117,8 @@ impl<E> Down<E> {
     pub fn reset_for(&mut self, kind: StartKind, auto: Option<&mut AutoReconnect>) {
         self.asked = None;
         self.banner_aside = false;
+        self.details_open = false;
+        self.review_open = false;
         self.question.set(None);
         self.gate = None;
         self.edit = None;

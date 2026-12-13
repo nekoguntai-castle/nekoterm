@@ -68,7 +68,7 @@ pub fn is_retryable_reason(reason: &Reason) -> bool {
         | Reason::AgentProblem
         | Reason::HostNotFound
         | Reason::Refused
-        | Reason::HostKeyChanged
+        | Reason::HostKeyChanged(_)
         | Reason::HostKeyRefused
         | Reason::HostKeyRevoked
         | Reason::NoCommonAlgorithm
@@ -384,7 +384,7 @@ mod tests {
             Reason::AgentProblem,
             Reason::HostNotFound,
             Reason::Refused,
-            Reason::HostKeyChanged,
+            Reason::HostKeyChanged(String::new()),
             Reason::HostKeyRefused,
             Reason::HostKeyRevoked,
             Reason::NoCommonAlgorithm,
@@ -404,7 +404,7 @@ mod tests {
             },
             Reason::JumpHost {
                 hop: 0,
-                why: Box::new(Reason::HostKeyChanged),
+                why: Box::new(Reason::HostKeyChanged(String::new())),
             },
         ] {
             assert!(!is_retryable_reason(&bad), "must NOT retry: {bad:?}");

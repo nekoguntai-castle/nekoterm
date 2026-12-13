@@ -5380,7 +5380,7 @@ impl SshView {
             .flex()
             .justify_center()
             .p_1();
-        let place = if kind == Kind::Disconnected {
+        let place = if matches!(kind, Kind::Disconnected | Kind::EditRetry) {
             place.bottom_0()
         } else {
             place.top_0().bottom_0().items_center()
@@ -5536,8 +5536,12 @@ impl SshView {
             Click::CancelAutoReconnect => self.cancel_auto_reconnect(cx),
             Click::Submit => self.submit_edit(window, cx),
             Click::Back => self.close_edit(cx),
-            // Only an RDP pane offers it.
-            Click::TrustCertificate => {}
+            Click::ToggleDetails => {
+                self.down_state.details_open = !self.down_state.details_open;
+                cx.notify();
+            }
+            // Only an RDP pane offers a certificate review.
+            Click::TrustCertificate | Click::CloseReview => {}
         }
     }
 
@@ -5569,6 +5573,7 @@ impl SshView {
         let form = self.down_state.edit.as_ref().filter(|_| self.edit_open());
         let hint = disconnect::form_hint(self.start.bookmark_id.is_some(), self.start.private);
         let mut notes = Vec::new();
+        let mut more = Vec::new();
         if self
             .down_state
             .gate
@@ -5578,19 +5583,22 @@ impl SshView {
             notes.push(disconnect::TOO_SOON.to_string());
         }
         if let Some(msg) = self.auto_reconnect.stopped_message() {
-            notes.push(msg.to_string());
+            more.push(msg.to_string());
         }
         let t = &self.start.opts.target;
         Some(f(DownBanner {
             shown: &shown,
             notes,
+            more,
             reconnect_to: disconnect::target_label(&t.host, t.port),
             pending: self.reconnecting(),
             wait: None,
             auto_reconnect: self.auto_reconnect.countdown(std::time::Instant::now()),
             form,
             hint,
-            offer_trust: false,
+            cert: None,
+            review_open: false,
+            details_open: self.down_state.details_open,
         }))
     }
 
@@ -5640,22 +5648,29 @@ impl SshView {
             (None, None) => {
                 let id = self.banner_id()?;
                 let shape = self.with_banner(|m| crate::banner::down_banner_shape(&m))?;
+                // The edit form is always a window: a banner holds no text field.
+                let kind = if self.edit_open() {
+                    Kind::EditRetry
+                } else {
+                    Kind::Disconnected
+                };
                 (
                     id,
-                    Kind::Disconnected,
+                    kind,
                     shape,
                     self.down_state.banner_aside && !self.edit_open(),
                 )
             }
         };
-        let fits = self.pane_size.is_none_or(|s| {
-            crate::pane_question::fits(
-                &shape,
-                self.settings.font_size,
-                f32::from(s.width),
-                f32::from(s.height),
-            )
-        });
+        let fits = kind != Kind::EditRetry
+            && self.pane_size.is_none_or(|s| {
+                crate::pane_question::fits(
+                    &shape,
+                    self.settings.font_size,
+                    f32::from(s.width),
+                    f32::from(s.height),
+                )
+            });
         Some(Question {
             id,
             kind,
@@ -7607,6 +7622,7 @@ mod question_shape_tests {
         crate::banner::down_banner_shape(&DownBanner {
             shown: &shown,
             notes: Vec::new(),
+            more: Vec::new(),
             // The scripts reconnect to the fixture by address.
             reconnect_to: disconnect::target_label("127.0.0.1", 2201),
             pending: false,
@@ -7614,7 +7630,9 @@ mod question_shape_tests {
             auto_reconnect: None,
             form: None,
             hint: disconnect::form_hint(true, false),
-            offer_trust: false,
+            cert: None,
+            review_open: false,
+            details_open: false,
         })
     }
 

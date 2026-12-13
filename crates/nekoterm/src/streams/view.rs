@@ -1415,7 +1415,12 @@ impl StreamView {
             Click::CancelAutoReconnect => self.cancel_auto_reconnect(cx),
             Click::Submit => self.submit_edit(window, cx),
             Click::Back => self.close_edit(cx),
-            Click::TrustCertificate => {}
+            Click::ToggleDetails => {
+                self.down_state.details_open = !self.down_state.details_open;
+                cx.notify();
+            }
+            // Only an RDP pane offers a certificate review.
+            Click::TrustCertificate | Click::CloseReview => {}
         }
     }
 
@@ -1467,17 +1472,24 @@ impl StreamView {
         let id = self.banner_id()?;
         let reason = self.reason(cx)?;
         let shape = self.with_banner(reason, |m| crate::banner::down_banner_shape(&m));
-        let fits = self.pane_size.is_none_or(|s| {
-            crate::pane_question::fits(
-                &shape,
-                self.settings.font_size,
-                f32::from(s.width),
-                f32::from(s.height) - BAR_HEIGHT,
-            )
-        });
+        // The edit form is always a window: a banner holds no text field.
+        let kind = if self.edit_open() {
+            Kind::EditRetry
+        } else {
+            Kind::Disconnected
+        };
+        let fits = kind != Kind::EditRetry
+            && self.pane_size.is_none_or(|s| {
+                crate::pane_question::fits(
+                    &shape,
+                    self.settings.font_size,
+                    f32::from(s.width),
+                    f32::from(s.height) - BAR_HEIGHT,
+                )
+            });
         Some(Question {
             id,
-            kind: Kind::Disconnected,
+            kind,
             fits,
             set_aside: self.down_state.banner_aside && !self.edit_open(),
         })
@@ -1612,14 +1624,15 @@ impl StreamView {
             .filter(|d| !d.is_zero())
             .map(|d| d.as_secs() + 1);
         let mut notes = Vec::new();
+        let mut more = Vec::new();
         if self.down_state.failures() >= 2 {
-            notes.push(format!(
-                "{} attempts in a row failed.",
+            more.push(format!(
+                "Failed {} times in a row.",
                 self.down_state.failures()
             ));
         }
         if self.resends_password {
-            notes.push("Reconnecting sends the saved password again.".into());
+            more.push("Reconnecting sends the saved password again.".into());
         }
         if self
             .down_state
@@ -1630,7 +1643,7 @@ impl StreamView {
             notes.push(disconnect::TOO_SOON.to_string());
         }
         if let Some(msg) = self.auto_reconnect.stopped_message() {
-            notes.push(msg.to_string());
+            more.push(msg.to_string());
         }
         let reconnect_to = match &self.plan.target {
             StreamTarget::Telnet { session: t, .. } => disconnect::target_label(&t.host, t.port),
@@ -1641,13 +1654,16 @@ impl StreamView {
         f(DownBanner {
             shown: &shown,
             notes,
+            more,
             reconnect_to,
             pending: self.reconnecting(),
             wait,
             auto_reconnect: self.auto_reconnect.countdown(Instant::now()),
             form,
             hint,
-            offer_trust: false,
+            cert: None,
+            review_open: false,
+            details_open: self.down_state.details_open,
         })
     }
 
@@ -1676,7 +1692,12 @@ impl StreamView {
                     .cursor_pointer()
                     .child(format!(
                         "Needs you: {}. Click to answer.",
-                        Kind::Disconnected.short()
+                        if self.edit_open() {
+                            Kind::EditRetry
+                        } else {
+                            Kind::Disconnected
+                        }
+                        .short()
                     ))
                     .on_click(cx.listener(|this, _e, _w, cx| {
                         if this.down_state.banner_aside {

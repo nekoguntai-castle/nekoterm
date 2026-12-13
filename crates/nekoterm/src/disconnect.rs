@@ -27,6 +27,10 @@ pub enum Tone {
     Failure,
     /// A normal end (the server closed the connection, the remote program ended): a calmer colour.
     Calm,
+    /// The server is not provably the one trusted before (a changed or revoked host key, a changed
+    /// certificate): the error colour as a fill, a "Security" tag and a heavier edge, so it is told
+    /// apart from an ordinary failure by more than its colour.
+    Security,
 }
 
 /// Why a remote session is down.
@@ -39,7 +43,9 @@ pub enum Reason {
     Refused,
     TimedOut,
     Unreachable,
-    HostKeyChanged,
+    /// The server's host key is not the one on record. The text is the fingerprint of the key it
+    /// showed (NekoTerm-made, `SHA256:...`), empty when not known.
+    HostKeyChanged(String),
     HostKeyRefused,
     HostKeyRevoked,
     NoCommonAlgorithm,
@@ -75,8 +81,11 @@ pub enum Reason {
 /// What the banner shows for a reason.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shown {
+    /// A few words: what happened. The banner's one line.
     pub headline: String,
-    /// Technical text under the headline (sanitised; it came from the system or the server).
+    /// NekoTerm's own longer explanation, shown only when the user opens Details.
+    pub explain: Vec<String>,
+    /// Technical text from the system or the server (sanitised), also behind Details.
     pub detail: Option<String>,
     pub tone: Tone,
 }
@@ -85,58 +94,84 @@ impl Reason {
     pub fn tone(&self) -> Tone {
         match self {
             Reason::ServerClosed | Reason::ProgramEnded(_) | Reason::Cancelled => Tone::Calm,
+            Reason::HostKeyChanged(_) | Reason::HostKeyRevoked | Reason::RdpCertChanged { .. } => {
+                Tone::Security
+            }
             Reason::JumpHost { why, .. } => why.tone(),
             _ => Tone::Failure,
         }
     }
 
-    /// The reason in plain words, without the detail.
+    /// The reason in a few plain words: the banner's one line. Anything longer is
+    /// [`Reason::explain`], behind Details.
     pub fn headline(&self) -> String {
         match self {
-            Reason::AuthRejected => "Wrong password or key not accepted".into(),
-            Reason::KeyUnusable => {
-                "The private key could not be used (wrong passphrase or unsupported key)".into()
-            }
-            Reason::AgentProblem => "The SSH agent could not be used".into(),
+            Reason::AuthRejected => "Password or key not accepted".into(),
+            Reason::KeyUnusable => "Private key could not be used".into(),
+            Reason::AgentProblem => "SSH agent could not be used".into(),
             Reason::HostNotFound => "Host not found".into(),
             Reason::Refused => "Connection refused".into(),
-            Reason::TimedOut => "Timed out".into(),
-            Reason::Unreachable => "The host cannot be reached (no route or the network is down)".into(),
-            Reason::HostKeyChanged => {
-                "Host key changed. The server is not the one you connected to before; NekoTerm did not connect"
-                    .into()
-            }
-            Reason::HostKeyRefused => "The host key was not accepted".into(),
-            Reason::HostKeyRevoked => "The host key is marked as revoked".into(),
-            Reason::NoCommonAlgorithm => {
-                "No encryption method in common with the server (an old server may need legacy algorithms)"
-                    .into()
-            }
-            Reason::ProxyFailed => "The proxy could not connect".into(),
+            Reason::TimedOut => "Connection timed out".into(),
+            Reason::Unreachable => "Host unreachable".into(),
+            Reason::HostKeyChanged(_) => "Host key does not match. Not connected.".into(),
+            Reason::HostKeyRefused => "Host key not accepted".into(),
+            Reason::HostKeyRevoked => "Host key is revoked. Not connected.".into(),
+            Reason::NoCommonAlgorithm => "No shared encryption method".into(),
+            Reason::ProxyFailed => "Proxy could not connect".into(),
             Reason::JumpHost { hop, why } => {
                 format!("Jump host {}: {}", hop + 1, why.headline())
             }
-            Reason::ServerRefusedSession => "The server refused to open a session".into(),
-            Reason::ServerClosed => "The server closed the connection".into(),
-            Reason::ConnectionLost(_) => "The connection was lost".into(),
+            Reason::ServerRefusedSession => "Server refused the session".into(),
+            Reason::ServerClosed => "Server closed the connection".into(),
+            Reason::ConnectionLost(_) => "Connection lost".into(),
             Reason::SerialUnplugged => "Serial port unplugged".into(),
             Reason::SerialNotFound => "Serial port not found".into(),
-            Reason::SerialBusy => "The serial port is in use or access was denied".into(),
-            Reason::RdpNlaRequired => {
-                "The host requires CredSSP/NLA authentication (switch RDP Security from TLS-only to Auto or NLA-only)"
-                    .into()
-            }
-            Reason::RdpCertChanged { old, new } => format!(
-                "The RDP server's certificate changed since you trusted it. NekoTerm did not connect and no password was sent (the user name goes out in the connection request, before TLS). Pinned: {old}. Now presented: {new}. Trust it only if you know the server was reinstalled or its certificate renewed"
-            ),
-            // The text can carry a signal name the server chose: sanitised, and said to be its word.
+            Reason::SerialBusy => "Serial port busy or access denied".into(),
+            Reason::RdpNlaRequired => "Server requires NLA sign-in".into(),
+            Reason::RdpCertChanged { .. } => "Certificate does not match. Not connected.".into(),
+            // The text can carry a signal name the server chose: sanitised here, and Details says
+            // it is the server's word.
             Reason::ProgramEnded(how) => format!(
-                "The remote program ended ({}, as reported by the server)",
+                "Remote program ended ({})",
                 crate::ui::display::message_text(how)
             ),
             Reason::Cancelled => "Cancelled".into(),
-            Reason::Other(_) => "The connection failed".into(),
+            Reason::Other(_) => "Connection failed".into(),
         }
+    }
+
+    /// NekoTerm's own longer explanation of the reason, shown only when Details is open.
+    pub fn explain(&self) -> Vec<String> {
+        let lines: &[&str] = match self {
+            Reason::KeyUnusable => &["Wrong passphrase, or a key type that cannot be used."],
+            Reason::Unreachable => &["No route to the host, or the network is down."],
+            Reason::HostKeyChanged(fp) => {
+                let mut v = vec![
+                    "The server sent a different host key from the one saved for this host. This happens after a reinstall, but it can also mean someone is intercepting the connection. Check with the server's administrator before accepting it.".to_string(),
+                ];
+                let fp = crate::ui::display::message_text(fp);
+                if !fp.is_empty() {
+                    v.push(format!("Key shown now: {fp}"));
+                }
+                v.push("Reconnect checks the key again and asks before accepting a new one.".into());
+                return v;
+            }
+            Reason::HostKeyRevoked => &[
+                "Your known_hosts file marks this key as revoked. NekoTerm does not connect to a server that shows it.",
+            ],
+            Reason::NoCommonAlgorithm => &["An old server may need legacy algorithms."],
+            Reason::RdpNlaRequired => &[
+                "The server needs CredSSP/NLA. Set RDP Security to Auto or NLA-only (it is TLS-only now).",
+            ],
+            Reason::RdpCertChanged { .. } => &[
+                "The server shows a different certificate from the one you trusted. This happens after a reinstall or renewal, but it can also mean someone is intercepting the connection. No password was sent (the user name goes out before TLS).",
+                "Review shows both fingerprints.",
+            ],
+            Reason::ProgramEnded(_) => &["The exit status or signal is as reported by the server."],
+            Reason::JumpHost { why, .. } => return why.explain(),
+            _ => &[],
+        };
+        lines.iter().map(|l| l.to_string()).collect()
     }
 
     /// Untrusted technical text worth showing under the headline.
@@ -153,6 +188,7 @@ impl Reason {
     pub fn shown(&self) -> Shown {
         Shown {
             headline: self.headline(),
+            explain: self.explain(),
             detail: self.detail(),
             tone: self.tone(),
         }
@@ -170,7 +206,9 @@ impl Reason {
             },
             SshError::Timeout { .. } => Reason::TimedOut,
             SshError::HostKeyRejected { .. } => Reason::HostKeyRefused,
-            SshError::HostKeyChanged { .. } => Reason::HostKeyChanged,
+            SshError::HostKeyChanged { fingerprint, .. } => {
+                Reason::HostKeyChanged(fingerprint.clone())
+            }
             SshError::HostKeyRevoked { .. } => Reason::HostKeyRevoked,
             SshError::AuthFailed { .. } => Reason::AuthRejected,
             SshError::Cancelled => Reason::Cancelled,
@@ -346,7 +384,7 @@ impl LetterGate {
 }
 
 /// The note shown for a too-soon letter.
-pub const TOO_SOON: &str = "Wait a moment: a letter counts only after a second without typing, so a command you were typing does not act on this banner.";
+pub const TOO_SOON: &str = "Wait a second, then press it again.";
 
 /// The echo of the key that opened the form: the character event that follows a key press can land
 /// in the focused field. True when `current` is `initial` with only `opener` inserted (any case),
@@ -511,34 +549,43 @@ pub fn validate(kind: FormKind, values: &[String]) -> Result<Target, FormError> 
     })
 }
 
-/// The hint under the form: what an edit does and does not change.
-pub fn form_hint(has_bookmark: bool, private: bool) -> &'static str {
+/// The lines under the title of the "Edit and retry" window: what an edited retry keeps and
+/// drops. Short, one fact a line.
+pub fn form_hint(has_bookmark: bool, private: bool) -> &'static [&'static str] {
     // What an edited retry keeps: the keys and the route. Everything else of the bookmark is dropped.
     match (has_bookmark, private) {
-        (true, _) => {
-            "Enter retries in this tab. Uses the same keys and route; nothing else from the bookmark (no saved password, startup command, forwards or X11). The bookmark is not changed. R retries this edited target. Esc goes back."
-        }
-        (false, true) => {
-            "Enter retries in this tab. Uses the same keys and route; nothing else is carried over. Nothing is saved for a private tab. R retries this edited target. Esc goes back."
-        }
-        (false, false) => {
-            "Enter retries in this tab. Uses the same keys and route; nothing else is carried over. R retries this edited target. Esc goes back."
-        }
+        (true, _) => &[
+            "Retries in this tab with the same keys and route. The bookmark is not changed.",
+            "Not used: the saved password, startup command, forwards and X11.",
+        ],
+        (false, true) => &[
+            "Retries in this tab with the same keys and route.",
+            "Nothing is saved for a private tab.",
+        ],
+        (false, false) => &["Retries in this tab with the same keys and route."],
     }
 }
 
-/// The hint under the Remote Desktop form: what an edited retry keeps and drops.
-pub fn form_hint_rdp(has_bookmark: bool, private: bool) -> &'static str {
+/// The same for a Remote Desktop tab.
+pub fn form_hint_rdp(has_bookmark: bool, private: bool) -> &'static [&'static str] {
+    const DOMAIN: &str = "The domain is the one the user field shows.";
+    const NEW_TARGET: &str = "A new host or port drops the accepted self-signed certificate and the password typed in this tab, and sets Bidirectional clipboard to Manual.";
     match (has_bookmark, private) {
-        (true, _) => {
-            "Enter retries in this tab. Keeps the security, clipboard and resize choices. The domain is the one the user field shows. The same host and port also keep an accepted self-signed certificate and a password typed in this tab; a new host or port drops those and sets Bidirectional clipboard to Manual. No saved password. The bookmark is not changed. R retries this edited target. Esc goes back."
-        }
-        (false, true) => {
-            "Enter retries in this tab. Keeps the security, clipboard and resize choices. The domain is the one the user field shows. The same host and port also keep an accepted self-signed certificate and a password typed in this tab; a new host or port drops those and sets Bidirectional clipboard to Manual. Nothing is saved for a private tab. R retries this edited target. Esc goes back."
-        }
-        (false, false) => {
-            "Enter retries in this tab. Keeps the security, clipboard and resize choices. The domain is the one the user field shows. The same host and port also keep an accepted self-signed certificate and a password typed in this tab; a new host or port drops those and sets Bidirectional clipboard to Manual. R retries this edited target. Esc goes back."
-        }
+        (true, _) => &[
+            "Retries in this tab with the same security, clipboard and resize choices. No saved password. The bookmark is not changed.",
+            DOMAIN,
+            NEW_TARGET,
+        ],
+        (false, true) => &[
+            "Retries in this tab with the same security, clipboard and resize choices. Nothing is saved for a private tab.",
+            DOMAIN,
+            NEW_TARGET,
+        ],
+        (false, false) => &[
+            "Retries in this tab with the same security, clipboard and resize choices.",
+            DOMAIN,
+            NEW_TARGET,
+        ],
     }
 }
 
@@ -561,20 +608,22 @@ mod tests {
         let r = |e: SshError| Reason::from_ssh(&e).headline();
         assert_eq!(r(ssh_fail(Fault::NameNotResolved)), "Host not found");
         assert_eq!(r(ssh_fail(Fault::Refused)), "Connection refused");
-        assert_eq!(r(ssh_fail(Fault::TimedOut)), "Timed out");
-        assert_eq!(r(SshError::Timeout { stage: "handshake" }), "Timed out");
+        assert_eq!(r(ssh_fail(Fault::TimedOut)), "Connection timed out");
+        assert_eq!(
+            r(SshError::Timeout { stage: "handshake" }),
+            "Connection timed out"
+        );
         assert_eq!(
             r(SshError::AuthFailed { tried: vec![] }),
-            "Wrong password or key not accepted"
+            "Password or key not accepted"
         );
-        assert!(
-            r(SshError::HostKeyChanged {
-                host: "h".into(),
-                port: 22,
-                fingerprint: "f".into()
-            })
-            .starts_with("Host key changed")
-        );
+        let changed = Reason::from_ssh(&SshError::HostKeyChanged {
+            host: "h".into(),
+            port: 22,
+            fingerprint: "SHA256:abc".into(),
+        });
+        assert_eq!(changed, Reason::HostKeyChanged("SHA256:abc".into()));
+        assert!(changed.headline().starts_with("Host key does not match"));
         assert_eq!(Reason::from_ssh(&SshError::Cancelled).tone(), Tone::Calm);
         assert_eq!(
             Reason::from_ssh(&SshError::AuthFailed { tried: vec![] }).tone(),
@@ -599,7 +648,7 @@ mod tests {
     fn an_unknown_error_is_a_short_line_plus_sanitised_detail() {
         let s =
             Reason::from_ssh(&SshError::Protocol("bad \u{1b}[31mmac\nsecond line".into())).shown();
-        assert_eq!(s.headline, "The connection failed");
+        assert_eq!(s.headline, "Connection failed");
         let d = s.detail.expect("detail");
         assert!(!d.contains('\u{1b}') && !d.contains('\n'), "{d:?}");
         assert!(d.contains("bad"), "{d:?}");
@@ -793,7 +842,8 @@ mod tests {
         let r = Reason::from_end(Transport::Ssh, &hostile, true);
         let h = r.headline();
         assert!(!h.contains('\u{1b}') && !h.contains('\n'), "{h:?}");
-        assert!(h.contains("reported by the server"), "{h:?}");
+        let said = r.explain().join(" ");
+        assert!(said.contains("reported by the server"), "{said:?}");
     }
 
     #[test]
@@ -842,14 +892,82 @@ mod tests {
 
     #[test]
     fn the_hint_says_the_bookmark_is_not_changed() {
-        assert!(form_hint(true, false).contains("bookmark is not changed"));
-        assert!(form_hint(true, false).contains("same keys and route"));
-        assert!(form_hint(false, true).contains("Nothing is saved"));
+        let all = |h: &[&str]| h.join(" ");
+        assert!(all(form_hint(true, false)).contains("bookmark is not changed"));
+        assert!(all(form_hint(true, false)).contains("same keys and route"));
+        assert!(all(form_hint(true, false)).contains("saved password"));
+        assert!(all(form_hint(false, true)).contains("Nothing is saved"));
         for (b, p) in [(true, false), (false, true), (false, false)] {
-            let h = form_hint_rdp(b, p);
+            let h = all(form_hint_rdp(b, p));
             assert!(!h.contains("keys and route"), "{h}");
             assert!(h.contains("self-signed") && h.contains("domain"), "{h}");
         }
+    }
+
+    #[test]
+    fn every_headline_is_one_short_line() {
+        // The banner is one line: a few words, the rest behind Details (owner, rc.6 testing).
+        let reasons = [
+            Reason::AuthRejected,
+            Reason::KeyUnusable,
+            Reason::AgentProblem,
+            Reason::HostNotFound,
+            Reason::Refused,
+            Reason::TimedOut,
+            Reason::Unreachable,
+            Reason::HostKeyChanged("SHA256:abc".into()),
+            Reason::HostKeyRefused,
+            Reason::HostKeyRevoked,
+            Reason::NoCommonAlgorithm,
+            Reason::ProxyFailed,
+            Reason::ServerRefusedSession,
+            Reason::ServerClosed,
+            Reason::ConnectionLost("reset by peer".into()),
+            Reason::SerialUnplugged,
+            Reason::SerialNotFound,
+            Reason::SerialBusy,
+            Reason::RdpNlaRequired,
+            Reason::RdpCertChanged {
+                old: "SHA256:old".into(),
+                new: "SHA256:new".into(),
+            },
+            Reason::ProgramEnded("exit status 1".into()),
+            Reason::Cancelled,
+            Reason::Other("x".into()),
+        ];
+        for r in reasons {
+            let h = r.headline();
+            assert!(h.split_whitespace().count() <= 8, "{h}");
+            assert!(h.chars().count() <= 48, "{h}");
+        }
+    }
+
+    #[test]
+    fn a_server_that_is_not_the_trusted_one_is_a_security_warning_with_its_reasons_in_details() {
+        let changed = Reason::HostKeyChanged("SHA256:new".into());
+        assert_eq!(changed.tone(), Tone::Security);
+        let said = changed.explain().join(" ");
+        assert!(said.contains("SHA256:new"), "{said}");
+        assert!(said.contains("intercepting"), "{said}");
+        assert_eq!(Reason::HostKeyRevoked.tone(), Tone::Security);
+        let cert = Reason::RdpCertChanged {
+            old: "SHA256:old".into(),
+            new: "SHA256:new".into(),
+        };
+        assert_eq!(cert.tone(), Tone::Security);
+        assert!(cert.explain().join(" ").contains("No password was sent"));
+        // Through a jump host too.
+        let hop = Reason::JumpHost {
+            hop: 0,
+            why: Box::new(Reason::HostKeyChanged(String::new())),
+        };
+        assert_eq!(hop.tone(), Tone::Security);
+        // An ordinary failure is not one, and a refused key is the user's own answer.
+        assert_eq!(Reason::Refused.tone(), Tone::Failure);
+        assert_eq!(Reason::HostKeyRefused.tone(), Tone::Failure);
+        // A hostile fingerprint text is cleaned before it is shown.
+        let hostile = Reason::HostKeyChanged("SHA256:\u{1b}[31mx\ny".into()).explain().join(" ");
+        assert!(!hostile.contains('\u{1b}') && !hostile.contains('\n'), "{hostile:?}");
     }
 
     #[test]
@@ -872,8 +990,10 @@ mod tests {
         let shown = Reason::RdpNlaRequired.shown();
         assert_eq!(shown.tone, Tone::Failure);
         assert_eq!(shown.detail, None);
-        assert!(shown.headline.contains("CredSSP/NLA"));
-        assert!(shown.headline.contains("Auto"));
-        assert!(shown.headline.contains("TLS-only"));
+        assert!(shown.headline.contains("NLA"));
+        let said = shown.explain.join(" ");
+        assert!(said.contains("CredSSP/NLA"), "{said}");
+        assert!(said.contains("Auto"), "{said}");
+        assert!(said.contains("TLS-only"), "{said}");
     }
 }

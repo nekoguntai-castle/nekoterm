@@ -1,30 +1,47 @@
 # The disconnect banner
 
-When a remote session (SSH, telnet, serial) ends or fails to connect, the pane keeps its content and shows a banner at the bottom
-with the reason in plain words and three actions. Local shells keep their own status line and are not changed.
+When a remote session (SSH, telnet, serial, Remote Desktop) ends or fails to connect, the pane keeps its content and shows a banner at the bottom
+with the reason in a few words and three actions. Local shells keep their own status line and are not changed.
 
 ## The reason
 
-The banner is coloured by what happened: the error colour for a failure, a calmer colour for a normal end (the server closed the
-connection, the remote program ended, you cancelled). The reason is chosen from the error type, not from the text of a message:
+The banner is one line: a mark, the reason in a few words, a "Details" switch, and three buttons. It looks different for each
+kind of end, by more than colour:
+
+* A failure: the error colour and a boxed "!".
+* A normal end (the server closed the connection, the remote program ended, you cancelled): a calmer colour and a boxed "i".
+* A security warning (the server is not provably the one you trusted: a changed or revoked SSH host key, a changed RDP
+  certificate): a tinted ground, a heavier top edge and a filled "! Security" tag.
+
+The reason is chosen from the error type, not from the text of a message:
 
 | Shown | When |
 |---|---|
-| Wrong password or key not accepted | every authentication method was refused |
-| The private key could not be used | wrong passphrase or an unsupported key file |
+| Password or key not accepted | every authentication method was refused |
+| Private key could not be used | wrong passphrase or an unsupported key file |
 | Host not found | the name did not resolve |
 | Connection refused | the host answered and refused the port |
-| Timed out | nothing answered in time |
-| The host cannot be reached | no route, or the network is down |
-| Host key changed | the key differs from the one in known_hosts; NekoTerm did not connect (the strict handling is unchanged: a changed key is never accepted by retrying) |
-| The host key was not accepted / is marked as revoked | the key question was refused, or the key is revoked |
-| The server closed the connection | a normal close from the other side |
-| The connection was lost | an established connection broke |
-| Serial port unplugged / not found / in use | the device went away, is not there, or another program holds it |
+| Connection timed out | nothing answered in time |
+| Host unreachable | no route, or the network is down |
+| Host key does not match. Not connected. (security) | the key differs from the one in known_hosts; NekoTerm did not connect (the strict handling is unchanged: a changed key is never accepted by retrying) |
+| Host key is revoked. Not connected. (security) | the key is marked as revoked in known_hosts |
+| Host key not accepted | the key question was refused |
+| Certificate does not match. Not connected. (security) | an RDP server shows another certificate than the one pinned for it |
+| Server closed the connection | a normal close from the other side |
+| Connection lost | an established connection broke |
+| Serial port unplugged / not found / busy or access denied | the device went away, is not there, or another program holds it |
 | Jump host N: ... | a jump host failed, with its own reason |
 
-Anything else shows "The connection failed" and, under it, the detail the system or server gave. That text is untrusted: control
-characters are removed, it is cut to a short length, and it is labelled as coming from the system or server, not from NekoTerm.
+Anything else shows "Connection failed".
+
+### Details
+
+"Details" (closed at first, and closed again by every new attempt) opens the longer text above the line: what the reason means
+and what to check (for a changed host key: what it can mean, the fingerprint of the key the server showed, and that Reconnect asks
+again before accepting a new key), the detail the system or server gave, attempt counts, a password that Reconnect will send
+again, Remote Desktop toggles that differ from the bookmark, and where Reconnect goes. The system's or server's text is untrusted:
+control characters are removed, it is cut to a short length, and it is labelled as coming from the system or server, not from
+NekoTerm. Details is a click only; it has no key.
 
 ## The letters
 
@@ -43,7 +60,7 @@ Each letter is also a button in the banner. The rules:
   because the letters, and so the form, cannot be opened in that window.
 * Only the focused pane's banner takes the letters; a banner in another pane is not touched by typing.
 * A letter counts only when the banner has been up for a second and no key arrived in the last second (the quiet rule of the host
-  key question). Otherwise it is ignored and the banner says "Wait a moment", so "cd" or "clear" typed as the link dropped cannot
+  key question). Otherwise it is ignored and the banner says "Wait a second, then press it again", so "cd" or "clear" typed as the link dropped cannot
   close the pane or open the form. Enter, as a reconnect, follows the same rule.
 * Key repeat does nothing: hold R and nothing repeats (and telnet and serial tabs also wait out their back-off).
 * Ctrl, Alt and the platform key are never taken, so shortcuts keep working.
@@ -51,20 +68,29 @@ Each letter is also a button in the banner. The rules:
 
 ## Edit and retry
 
-E opens a small form in the banner with the host, port and user name (telnet: host and port, and the login name when the tab has
-a login automation; serial: the device). Enter retries in the same tab, Esc goes back to the banner. The values are checked first
-(no spaces, control characters or `@`, port 1 to 65535).
+E opens a window, "Edit and retry", named for the pane and host, with a field for the host, port and user name (telnet: host and
+port, and the login name when the tab has a login automation; serial: the device; Remote Desktop: host, port and user). The banner
+itself never holds a text field. Enter (or Retry) retries in the same tab, Esc (or Cancel) goes back to the banner. The values are
+checked first (no spaces, control characters or `@`, port 1 to 65535). A pane that is not the focused one shows the "Needs you"
+mark meanwhile.
 
-* It is a one-off: a bookmark is not changed, and the banner says so.
+* It is a one-off: a bookmark is not changed, and the window says so.
 * An edited SSH retry keeps the keys, the agent and the jump and proxy route, and nothing else of the bookmark: no startup command,
   no text typed after login, no forwards (remote ones included), no X11, no host key alias, no saved password and no "save this
   password" offer. The host key policy is never looser than "ask". A telnet retry drops the saved login password.
 * Host, user and device may not start with a dash.
 * Private tabs work the same way; nothing is saved for them.
-* After an edit, R retries the edited target (the button names it: "Reconnect to host:port"), for bookmark and quick-connect tabs
-  alike, and the session log of that attempt names the edited host. The palette's "Reconnect this tab" still reconnects the bookmark
-  as saved.
+* After an edit, R retries the edited target (Details names it: "Reconnect goes to host:port"), for bookmark and quick-connect
+  tabs alike, and the session log of that attempt names the edited host. The palette's "Reconnect this tab" still reconnects the
+  bookmark as saved.
 * The key that opens the form is not typed into its first field.
+
+## A changed RDP certificate
+
+The banner's first button is "Review…" instead of Reconnect (R and Enter do the same): connecting again would only meet the same
+certificate. Review opens a window, "Certificate changed", with the fingerprint trusted before and the one shown now side by side.
+Cancel is the main button, and Enter and Esc both cancel; only a click on "Trust and reconnect" pins the new certificate and
+connects. The banner has no trust button.
 
 ## A pane too small for the banner
 
@@ -74,7 +100,7 @@ for that (worked out from the banner's own lines at the terminal font size) show
 * The focused pane shows it as a dialog in the middle of the window, named for the pane and host ("Disconnected · pane 2,
   user@host"), and the pane's border is highlighted. The letters, Enter and the buttons work there as in the pane, under the same
   quiet rule, and act only on that pane's banner. Esc means "not now": the dialog goes and the pane keeps a "Needs you" mark (the letters do nothing then); any key in the pane or a click
-  on it brings the banner back. With the edit form open, Esc goes back to the banner first.
+  on it brings the banner back.
 * Any other pane shows a compact "Needs you" mark (and its tab the attention mark when the tab is in the background); focusing the
   pane opens the dialog.
 * When the session comes back or the pane closes while the dialog is open, the dialog closes (with a message when you did not cause
