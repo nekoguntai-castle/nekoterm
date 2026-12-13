@@ -922,7 +922,10 @@ pub fn encode_client_info_pdu(
     let usr = utf16le_bytes(username.unwrap_or(""), 128);
     let pw = utf16le_bytes(password.map(|p| p.as_str()).unwrap_or(""), 128);
 
+    // INFO_MOUSE | INFO_DISABLECTRLALTDEL | INFO_UNICODE | INFO_MAXIMIZESHELL is what xrdp calls
+    // RDP_LOGON_NORMAL: it refuses the logon when any of the four is missing.
     let mut flags: u32 = 0x0000_0001 // INFO_MOUSE
+        | 0x0000_0002 // INFO_DISABLECTRLALTDEL
         | 0x0000_0010 // INFO_UNICODE
         | 0x0000_0020 // INFO_MAXIMIZESHELL
         | 0x0000_0040 // INFO_LOGONERRORS
@@ -3129,6 +3132,25 @@ mod tests {
     };
     use std::time::Duration;
     use tokio::net::TcpListener;
+
+    /// On-screen check before v0.2.0: xrdp (0.10, Alpine) closed the connection right after TLS
+    /// with "received wrong flags, likely decrypt not working". xrdp refuses a Client Info PDU
+    /// whose flags lack any bit of its RDP_LOGON_NORMAL (INFO_MOUSE | INFO_DISABLECTRLALTDEL |
+    /// INFO_UNICODE | INFO_MAXIMIZESHELL = 0x33); mstsc and FreeRDP always send all four.
+    #[test]
+    fn client_info_flags_carry_every_bit_xrdp_requires() {
+        for pw in [None, Some(Zeroizing::new("pw".to_string()))] {
+            let pdu = encode_client_info_pdu(Some("D"), Some("u"), pw.as_ref());
+            assert_eq!(&pdu[0..4], &u32::from(SEC_INFO_PKT).to_le_bytes());
+            let flags = u32::from_le_bytes([pdu[8], pdu[9], pdu[10], pdu[11]]);
+            assert_eq!(flags & 0x33, 0x33, "flags {flags:#x}");
+            assert_eq!(
+                flags & 0x8 != 0,
+                pw.is_some(),
+                "INFO_AUTOLOGON only with a password"
+            );
+        }
+    }
 
     #[derive(Default)]
     struct MemPins {
