@@ -275,6 +275,9 @@ pub fn session_reconnect_status(r: &TabRecord, connecting: bool) -> String {
 
 impl NoticeView {
     pub fn new(kind: NoticeKind, cx: &mut Context<Self>) -> NoticeView {
+        // The Welcome cards show shortcuts from the keymap: draw again when it is rebound.
+        cx.observe_global::<KeymapGlobal>(|_, cx| cx.notify())
+            .detach();
         NoticeView {
             kind,
             gate: ReconnectGate::default(),
