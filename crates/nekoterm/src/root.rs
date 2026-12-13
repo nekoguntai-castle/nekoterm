@@ -4291,9 +4291,14 @@ impl Root {
         let theme = if let Some(edited) =
             appearance::edited_colours(self.theme_edits.as_deref(), &id, in_active_tab)
         {
-            Self::edited_theme(&mut self.edits_cache, edited, s.min_contrast, s.bg_alpha)
+            Self::edited_theme(
+                &mut self.edits_cache,
+                edited,
+                s.min_contrast,
+                s.contrast_bg_alpha(),
+            )
         } else {
-            self.renderer_theme(&id, s.min_contrast, s.bg_alpha)
+            self.renderer_theme(&id, s.min_contrast, s.contrast_bg_alpha())
         };
         Some((s, theme))
     }
@@ -5286,7 +5291,7 @@ impl Root {
         let mut settings = self.term_settings(&ov, cx);
         settings.log = meta.spec(&self.settings.session_log);
         let tid = self.theme_id_of(&ov, None, true).to_string();
-        let theme = self.renderer_theme(&tid, settings.min_contrast, settings.bg_alpha);
+        let theme = self.renderer_theme(&tid, settings.min_contrast, settings.contrast_bg_alpha());
         let (cols, rows) = estimate_grid_for(window, &settings.font, settings.font_size, size);
         let t = title.clone();
         let view = cx.new(|cx| {
@@ -5478,7 +5483,7 @@ impl Root {
         let mut settings = self.term_settings(&ov, cx);
         settings.log = meta.spec(&self.settings.session_log);
         let tid = self.theme_id_of(&ov, None, true).to_string();
-        let theme = self.renderer_theme(&tid, settings.min_contrast, settings.bg_alpha);
+        let theme = self.renderer_theme(&tid, settings.min_contrast, settings.contrast_bg_alpha());
         let label = start.label.clone();
         let bookmark_id = start.bookmark_id.clone();
         let private = start.private;
@@ -5590,7 +5595,7 @@ impl Root {
         let mut settings = self.term_settings(&ov, cx);
         settings.log = meta.spec(&self.settings.session_log);
         let tid = self.theme_id_of(&ov, None, true).to_string();
-        let theme = self.renderer_theme(&tid, settings.min_contrast, settings.bg_alpha);
+        let theme = self.renderer_theme(&tid, settings.min_contrast, settings.contrast_bg_alpha());
         let private = plan.private;
         let (label, bookmark_id, target, kind) = (
             plan.label.clone(),
@@ -5693,7 +5698,7 @@ impl Root {
         };
         let settings = self.term_settings(&ov, cx);
         let tid = self.theme_id_of(&ov, None, true).to_string();
-        let theme = self.renderer_theme(&tid, settings.min_contrast, settings.bg_alpha);
+        let theme = self.renderer_theme(&tid, settings.min_contrast, settings.contrast_bg_alpha());
         let private = plan.private;
         let (label, bookmark_id, target, kind) = (
             plan.label.clone(),
@@ -8100,7 +8105,7 @@ impl Root {
         let ov = Layers::default();
         let settings = self.term_settings(&ov, cx);
         let tid = self.theme_id_of(&ov, None, true).to_string();
-        let theme = self.renderer_theme(&tid, settings.min_contrast, settings.bg_alpha);
+        let theme = self.renderer_theme(&tid, settings.min_contrast, settings.contrast_bg_alpha());
         let start = crate::ssh_view::SshStart {
             opts: nekoterm_core::ssh::ConnectOptions::new("127.0.0.1", 22, "tester"),
             label: label.clone(),
@@ -21981,7 +21986,7 @@ mod tests {
             };
             let settings = r.term_settings(&Default::default(), cx);
             let tid = r.theme_id_of(&Default::default(), None, true).to_string();
-            let theme = r.renderer_theme(&tid, settings.min_contrast, settings.bg_alpha);
+            let theme = r.renderer_theme(&tid, settings.min_contrast, settings.contrast_bg_alpha());
             let view = cx.new(|cx| RemoteDesktopView::new(plan, settings, theme, None, window, cx));
             let id = crate::ui::panes::PaneId::alloc();
             let sub = cx.subscribe_in(&view, window, |_, _, _: &RemoteDesktopViewEvent, _, _| {});
