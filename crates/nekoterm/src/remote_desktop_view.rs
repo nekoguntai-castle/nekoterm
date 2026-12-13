@@ -1091,7 +1091,7 @@ impl RemoteDesktopView {
     }
 
     pub fn has_prompt(&self) -> bool {
-        self.edit_open()
+        self.window_open()
             || matches!(self.phase, Phase::NeedPassword { .. })
             || self.pending_pw_prompt.is_some()
     }
@@ -1457,21 +1457,33 @@ impl RemoteDesktopView {
             return;
         };
         let new = new.clone();
+        if !self.review_open() {
+            return;
+        }
+        // A retry that is backing off would leave a saved pin with nothing connecting: the
+        // review stays open and says when it can go ahead.
+        if let Some(s) = self.wait_seconds().filter(|_| !self.may_retry()) {
+            cx.emit(RemoteDesktopViewEvent::Notice(format!(
+                "Wait {s} s, then trust the certificate again."
+            )));
+            return;
+        }
         let Some(svc) = app::services(cx) else {
             return;
         };
-        self.down_state.review_open = false;
         let (host, port) = (self.plan.host.clone(), self.plan.port);
         let mut outcome = Err("not run".to_string());
         let res = svc.store().update_settings(|s| {
             outcome = crate::rdp_pins::replace(s, &host, port, &new);
         });
         if let Some(e) = res.err().map(|e| e.to_string()).or(outcome.err()) {
+            // The review stays open: nothing was trusted.
             cx.emit(RemoteDesktopViewEvent::Notice(format!(
                 "Could not save the certificate pin: {e}"
             )));
             return;
         }
+        self.down_state.review_open = false;
         self.ask_reconnect(window, cx);
     }
 
@@ -1749,6 +1761,44 @@ impl RemoteDesktopView {
     /// Reconnect, as R, Enter and the first button ask for it. For a changed certificate it opens
     /// the Review window instead: connecting again would only meet the same certificate, and
     /// trusting it takes a click on the window's own button.
+    /// The compact mark a pane shows in place of a banner or window it does not draw itself (too
+    /// small, or the window is open while another pane has the focus). A click brings it up.
+    fn question_mark(&self, kind: Kind, cx: &mut Context<Self>) -> AnyElement {
+        let pal = crate::ui::palette::current(cx);
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .flex()
+            .justify_center()
+            .p_1()
+            .child(
+                div()
+                    .id("question-mark")
+                    .max_w_full()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(4.0))
+                    .bg(crate::ui::palette::hsla(pal.raised))
+                    .border_2()
+                    .border_color(crate::ui::palette::hsla(pal.warn))
+                    .text_color(crate::ui::palette::hsla(pal.text))
+                    .text_size(px(12.0))
+                    .cursor_pointer()
+                    .child(format!("Needs you: {}. Click to answer.", kind.short()))
+                    .on_click(cx.listener(|this, _e, _w, cx| {
+                        if this.down_state.banner_aside {
+                            this.down_state.banner_aside = false;
+                            this.banner_shown_again();
+                        }
+                        cx.emit(RemoteDesktopViewEvent::ClaimKeyboard);
+                        cx.notify();
+                    })),
+            )
+            .into_any_element()
+    }
+
     fn reconnect_or_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.phase, Phase::Down(Reason::RdpCertChanged { .. })) {
             self.down_state.banner_aside = false;
@@ -1849,7 +1899,7 @@ impl RemoteDesktopView {
             id,
             kind,
             fits,
-            set_aside: self.down_state.banner_aside && !self.edit_open(),
+            set_aside: self.down_state.banner_aside && !self.window_open(),
         })
     }
 
@@ -2025,11 +2075,8 @@ impl RemoteDesktopView {
             Click::CancelAutoReconnect => {}
             Click::Submit => self.submit_edit(window, cx),
             Click::Back => self.close_edit(cx),
-            Click::TrustCertificate => {
-                if self.review_open() {
-                    self.trust_new_certificate(window, cx)
-                }
-            }
+            // Only the Review window's own button; `trust_new_certificate` checks it is open.
+            Click::TrustCertificate => self.trust_new_certificate(window, cx),
             Click::CloseReview => self.close_review(cx),
             Click::ToggleDetails => {
                 self.down_state.details_open = !self.down_state.details_open;
@@ -2959,8 +3006,14 @@ impl Render for RemoteDesktopView {
 
                 if let Phase::Down(reason) = &self.phase {
                     let reason = reason.clone();
-                    let q_fits = self.question(cx).is_none_or(|q| q.fits);
-                    if q_fits {
+                    let q = self.question(cx);
+                    // A window (the edit form, the certificate review) is never drawn in the
+                    // pane, whatever the question says.
+                    let q_fits = q.is_none_or(|q| q.fits) && !self.window_open();
+                    if !q_fits && q.is_some() {
+                        let kind = q.map_or(Kind::Disconnected, |q| q.kind);
+                        area = area.child(self.question_mark(kind, cx));
+                    } else if q_fits {
                         self.banner_shown();
                         let theme = self.theme.clone();
                         let (family, fsize) =
@@ -3319,10 +3372,13 @@ mod tests {
         ] {
             let reason = reason_from_message(RemoteDesktopProtocol::Rdp, msg);
             assert_eq!(reason, Reason::RdpNlaRequired, "{msg}");
+            // The line names NLA; what to change is under Details.
             let shown = reason.shown();
-            assert!(shown.headline.contains("CredSSP/NLA"));
-            assert!(shown.headline.contains("Auto"));
-            assert!(shown.headline.contains("TLS-only"));
+            assert!(shown.headline.contains("NLA"));
+            let said = shown.explain.join(" ");
+            assert!(said.contains("CredSSP/NLA"), "{said}");
+            assert!(said.contains("Auto"), "{said}");
+            assert!(said.contains("TLS-only"), "{said}");
 
             // Untrusted VNC error strings mentioning CredSSP must never show the RDP banner.
             assert_eq!(
@@ -5194,5 +5250,121 @@ mod gpui_tests {
             resize_requests(&mut rx).is_empty(),
             "a clamped answer is final"
         );
+    }
+    #[gpui::test]
+    fn a_changed_certificate_is_reviewed_in_a_window_and_no_key_trusts_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let plan = test_plan(RemoteDesktopProtocol::Rdp, Some("bm-1"));
+        let (view, win) = cx.update(|cx| {
+            let mut created = None;
+            let win = cx
+                .open_window(Default::default(), |window, cx| {
+                    let entity = cx.new(|cx| {
+                        RemoteDesktopView::new(
+                            plan,
+                            TermSettings::default(),
+                            Arc::new(Theme::default()),
+                            Some(size(px(800.0), px(600.0))),
+                            window,
+                            cx,
+                        )
+                    });
+                    created = Some(entity.clone());
+                    entity
+                })
+                .unwrap();
+            (created.unwrap(), win)
+        });
+        let key = |k: &str| KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                modifiers: gpui::Modifiers::none(),
+                key: k.into(),
+                key_char: None,
+            },
+            is_held: false,
+        };
+        cx.update_window(win.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.phase = Phase::Down(Reason::RdpCertChanged {
+                    old: "SHA256:old".into(),
+                    new: "SHA256:new".into(),
+                });
+                let still_changed = |v: &RemoteDesktopView| {
+                    matches!(v.phase, Phase::Down(Reason::RdpCertChanged { .. }))
+                };
+                // A trust click with no review open does nothing.
+                v.on_banner_click(Click::TrustCertificate, window, cx);
+                assert!(still_changed(v) && !v.reconnecting());
+                // In the pane: the banner, with nothing to type in.
+                let q = v.question(cx).expect("banner");
+                assert_eq!(q.kind, Kind::Disconnected);
+                // Reconnect (R, Enter, the first button) opens the review instead of connecting.
+                v.run_banner_action(Action::Reconnect, None, window, cx);
+                assert!(v.review_open());
+                assert!(!v.reconnecting(), "no attempt starts");
+                let q = v.question(cx).expect("review");
+                assert_eq!(q.kind, Kind::CertReview);
+                assert!(!q.fits, "the review is a window, never drawn in the pane");
+                assert!(v.has_prompt());
+                // The letters do nothing while it is open.
+                v.run_banner_action(Action::Edit, None, window, cx);
+                assert!(!v.edit_open());
+                // Enter and Esc cancel: nothing is trusted and nothing connects.
+                for k in ["enter", "escape"] {
+                    v.down_state.review_open = true;
+                    v.window_key(q.id, &key(k), window, cx);
+                    assert!(!v.review_open(), "{k} closes the review");
+                    assert!(still_changed(v) && !v.reconnecting(), "{k} trusts nothing");
+                }
+                // A different reason never shows a review left open.
+                v.down_state.review_open = true;
+                v.phase = Phase::Down(Reason::Refused);
+                assert!(!v.review_open());
+                // A new attempt closes the review and Details.
+                v.down_state.details_open = true;
+                v.down_state.reset_for(StartKind::Fresh, None);
+                assert!(!v.down_state.review_open && !v.down_state.details_open);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn the_edit_form_is_always_a_window(cx: &mut gpui::TestAppContext) {
+        let plan = test_plan(RemoteDesktopProtocol::Rdp, Some("bm-1"));
+        let (view, win) = cx.update(|cx| {
+            let mut created = None;
+            let win = cx
+                .open_window(Default::default(), |window, cx| {
+                    let entity = cx.new(|cx| {
+                        RemoteDesktopView::new(
+                            plan,
+                            TermSettings::default(),
+                            Arc::new(Theme::default()),
+                            Some(size(px(1600.0), px(1200.0))),
+                            window,
+                            cx,
+                        )
+                    });
+                    created = Some(entity.clone());
+                    entity
+                })
+                .unwrap();
+            (created.unwrap(), win)
+        });
+        cx.update_window(win.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.phase = Phase::Down(Reason::Refused);
+                assert!(
+                    v.question(cx).expect("banner").fits,
+                    "a big pane fits the banner"
+                );
+                v.open_edit('e', window, cx);
+                let q = v.question(cx).expect("form");
+                assert_eq!(q.kind, Kind::EditRetry);
+                assert!(!q.fits, "even a big pane shows the form as a window");
+                assert!(!q.set_aside);
+            });
+        });
     }
 }
