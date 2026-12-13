@@ -300,7 +300,7 @@ pub fn window_plan(
 /// looks washed out).
 pub fn chrome_alpha(window_see_through: bool, chrome: u8) -> f32 {
     if window_see_through {
-        f32::from(chrome.clamp(MIN_OPACITY, SOLID)) / 100.0
+        f32::from(chrome.clamp(MIN_CHROME_OPACITY, SOLID)) / 100.0
     } else {
         1.0
     }
@@ -482,15 +482,15 @@ mod tests {
         assert_eq!(chrome_alpha(true, 70), 0.7);
         assert_eq!(chrome_alpha(false, 70), 1.0);
         assert_eq!(chrome_alpha(true, SOLID), 1.0);
-        assert_eq!(chrome_alpha(true, 5), 0.3);
+        assert_eq!(chrome_alpha(true, 5), 0.6, "never below the chrome floor");
     }
 
     #[test]
     fn chrome_opacity_reads_the_stored_value_within_bounds() {
         let mut s = AppSettings::default();
         assert_eq!(chrome_opacity(&s), SOLID);
-        s.extra.insert(CHROME_OPACITY_KEY.into(), json!(45));
-        assert_eq!(chrome_opacity(&s), 45);
+        s.extra.insert(CHROME_OPACITY_KEY.into(), json!(75));
+        assert_eq!(chrome_opacity(&s), 75);
         s.extra.insert(CHROME_OPACITY_KEY.into(), json!(5));
         assert_eq!(chrome_opacity(&s), MIN_CHROME_OPACITY);
         // Separate from the terminal's opacity.
