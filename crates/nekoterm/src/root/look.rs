@@ -54,6 +54,23 @@ pub(super) fn pane_alpha(pane: &Plan, window: &WindowLook) -> f32 {
     }
 }
 
+/// Put a pane's minimum contrast, fill opacity and window tint on its renderer theme. The three
+/// travel together: the theme cache key ([`renderer_theme_key`]) names exactly these.
+pub(super) fn apply_pane_look(t: &mut Theme, s: &TermSettings) {
+    t.min_contrast = s.min_contrast;
+    t.cell_bg_alpha = s.bg_alpha;
+    t.window_tint = s.window_tint;
+}
+
+/// The part of a renderer theme's cache key that comes from the pane: everything
+/// [`apply_pane_look`] sets, so two panes that differ only in tint never share a theme.
+pub(super) fn renderer_theme_key(s: &TermSettings) -> String {
+    let tint = s.window_tint.map_or(String::new(), |c| {
+        format!("{:02x}{:02x}{:02x}", c.r, c.g, c.b)
+    });
+    format!("{}\u{0}{}\u{0}{tint}", s.min_contrast, s.bg_alpha)
+}
+
 /// Which panes a look is pushed to: the ones asked for, or every pane of the tab when the
 /// window's own look changed (each pane's fill depends on it).
 pub(super) fn panes_to_refresh(
@@ -686,6 +703,14 @@ impl Root {
                 dim: f32::from(sp.dim) / 100.0,
             })
         });
+        s.window_tint =
+            bg_effect::applied_tint(bg_effect::tint(&r), alpha, spec.is_some()).map(|c| {
+                alacritty_terminal::vte::ansi::Rgb {
+                    r: c.r,
+                    g: c.g,
+                    b: c.b,
+                }
+            });
         s.min_contrast =
             crate::readable::effective(crate::readable::setting(&r), spec.is_some(), alpha < 1.0);
     }

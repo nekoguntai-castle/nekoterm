@@ -305,6 +305,7 @@ impl SettingsDialog {
             self.pf.size.read(cx).focus_handle(cx),
             self.pf.scrollback.read(cx).focus_handle(cx),
             self.bg.path.read(cx).focus_handle(cx),
+            self.bg.tint_hex.read(cx).focus_handle(cx),
             self.kb_filter.read(cx).focus_handle(cx),
         ];
         if handles.contains(&f) {
@@ -430,6 +431,9 @@ impl SettingsDialog {
         if key == crate::bg_effect::EFFECT_KEY {
             self.bg.wanted.effect = true;
         }
+        if key == crate::bg_effect::TINT_KEY {
+            self.bg.wanted.tint = true;
+        }
         self.clear_search(cx);
         self.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
         self.highlight = Some(key);
@@ -554,6 +558,7 @@ impl SettingsDialog {
             [
                 crate::bg_effect::OPACITY_KEY,
                 crate::bg_effect::EFFECT_KEY,
+                crate::bg_effect::TINT_KEY,
                 crate::bg_image::KEY,
                 crate::bg_image::FIT_KEY,
                 crate::bg_image::POSITION_KEY,

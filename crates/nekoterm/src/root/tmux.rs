@@ -2319,8 +2319,7 @@ impl Root {
             let mut settings = self.term_settings(&virt_layers, cx);
             settings.log = None;
             let tid = self.theme_id_of(&virt_layers, None, false).to_string();
-            let theme =
-                self.renderer_theme(&tid, settings.min_contrast, settings.contrast_bg_alpha());
+            let theme = self.renderer_theme(&tid, &settings);
             let (cols, rows) = estimate_grid_for(window, &settings.font, settings.font_size, size);
             let pane_title = clean_name.clone();
             let prod_fw = fw_enabled && inherited.is_production;

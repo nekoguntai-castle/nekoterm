@@ -115,6 +115,7 @@ fn a_reset_of_a_look_value_ends_what_a_search_hit_asked_to_see(cx: &mut TestAppC
         d.bg.wanted = crate::bg_effect::Wanted {
             picture: true,
             effect: true,
+            tint: true,
         };
         d.sync_widgets(&[crate::bg_effect::OPACITY_KEY], cx);
         assert_eq!(d.bg.wanted, crate::bg_effect::Wanted::default());

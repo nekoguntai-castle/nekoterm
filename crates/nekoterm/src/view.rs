@@ -266,6 +266,9 @@ pub struct TermSettings {
     pub log: Option<crate::streams::logging::LogSpec>,
     /// Opacity of the default background fill (below 1 only with a window backdrop on).
     pub bg_alpha: f32,
+    /// The window tint in force (`bg_effect::applied_tint`): `None` while solid, with a picture or
+    /// when none is set. Goes into the theme (`Theme::window_tint`).
+    pub window_tint: Option<alacritty_terminal::vte::ansi::Rgb>,
     /// The background picture (decoded), with how it is placed and dimmed.
     pub bg_image: Option<crate::bg_image::Paint>,
     /// Minimum text contrast (0 = off); applied through the theme (`Theme::min_contrast`).
@@ -298,6 +301,7 @@ impl Default for TermSettings {
             tmux_cc_mode: crate::tmux_ui::TmuxCcMode::Ask,
             log: None,
             bg_alpha: 1.0,
+            window_tint: None,
             bg_image: None,
             min_contrast: 0.0,
             triggers: Arc::new(nekoterm_store::triggers::TriggerMatcher::default()),
@@ -4227,7 +4231,7 @@ impl Render for TerminalView {
         if self.external_drag_hover != crate::term_drop::Hover::NotOver && !cx.has_active_drag() {
             self.external_drag_hover = crate::term_drop::Hover::NotOver;
         }
-        let bg = with_alpha(hsla(self.theme.background), self.settings.bg_alpha);
+        let bg = with_alpha(hsla(self.theme.window_fill()), self.settings.bg_alpha);
         if let Some(err) = self.lifecycle.error() {
             return div()
                 .id("terminal-error")
@@ -4845,7 +4849,8 @@ fn paint_grid(
         )
     });
     let theme_bg = hsla(theme.background);
-    let default_fill = with_alpha(theme_bg, bg_alpha);
+    // The window tint, when one is drawn (see-through, no picture), else the theme's colour.
+    let default_fill = with_alpha(hsla(theme.window_fill()), bg_alpha);
     // See-through without a picture: the window fill goes only where no cell has its own
     // background, so a coloured cell is one layer at the window opacity, not a second layer over
     // the fill (two layers at 80% show as 96%, which looks solid).
