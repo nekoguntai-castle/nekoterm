@@ -165,8 +165,62 @@ pub struct Palette {
     pub remote_tint: Color,
     /// How opaque the window chrome (tab bar, sidebar, toolbar, status bar) is drawn: below 1.0
     /// only while the window is see-through and the chrome opacity setting asks for it
-    /// (`bg_effect::chrome_alpha`). Dialogs, menus and the terminal never use it.
+    /// (`bg_effect::chrome_alpha`). Dialogs, menus and the terminal never use it. Set with
+    /// [`Palette::set_see_through`]: the text colours depend on it.
     pub chrome_alpha: f32,
+    /// How opaque the window's ground is drawn: the terminal area and a pane drawn straight on the
+    /// window (Welcome, What's new, the notices). 1.0 while the window is solid. Set with
+    /// [`Palette::set_see_through`], never on its own: the text colours depend on it.
+    pub ground_alpha: f32,
+    /// The lowest opacity of a [`Palette::sheet`] at which `text_dim` keeps 4.5:1 with pure white
+    /// or pure black behind the window (never below [`SHEET_MIN_FLOOR`]).
+    pub sheet_floor: f32,
+    /// The lowest ground opacity at which `text` keeps 4.5:1 over white or black behind the window:
+    /// a pane that puts UI text straight on the ground never goes below it ([`Palette::ground_ui`]).
+    pub ground_text_floor: f32,
+    /// The lowest chrome opacity at which the chrome's text can still be made to reach 4.5:1 over
+    /// white or black behind the window. Below it Settings says the text may be hard to read.
+    pub chrome_text_floor: f32,
+    /// `text` and `text_dim` as the theme gives them for a solid window. The drawn ones are worked
+    /// out again from these whenever the see-through state changes.
+    solid_text: Color,
+    solid_text_dim: Color,
+}
+
+/// How much more opaque a sheet is than the ground under it.
+pub const SHEET_STEP: f32 = 0.08;
+/// A sheet is never more see-through than this, whatever the theme.
+pub const SHEET_MIN_FLOOR: f32 = 0.92;
+/// The contrast every text token keeps on every surface step.
+const TEXT_MIN: f32 = 4.5;
+
+/// `c` drawn at opacity `a` over `behind`.
+fn over(c: Color, behind: Color, a: f32) -> Color {
+    c.mix(behind, 1.0 - a.clamp(0.0, 1.0))
+}
+
+/// What `c` at opacity `a` can turn into on screen: over pure white or pure black behind the
+/// window, the two extremes a see-through window can show.
+fn extremes(c: Color, a: f32) -> [Color; 2] {
+    [
+        over(c, Color::new(255, 255, 255), a),
+        over(c, Color::new(0, 0, 0), a),
+    ]
+}
+
+fn worst_contrast(fg: Color, grounds: &[Color]) -> f32 {
+    grounds
+        .iter()
+        .map(|g| contrast(fg, *g))
+        .fold(f32::INFINITY, f32::min)
+}
+
+/// The lowest opacity, in whole percent from 30 to 100, at which `ok` holds (1.0 if none).
+fn lowest_alpha(ok: impl Fn(f32) -> bool) -> f32 {
+    (30..=100)
+        .map(|p| p as f32 / 100.0)
+        .find(|a| ok(*a))
+        .unwrap_or(1.0)
 }
 
 impl Palette {
@@ -309,7 +363,104 @@ impl Palette {
             local_tint,
             remote_tint,
             chrome_alpha: 1.0,
+            ground_alpha: 1.0,
+            sheet_floor: 1.0,
+            ground_text_floor: 1.0,
+            chrome_text_floor: 1.0,
+            solid_text: text,
+            solid_text_dim: text_dim,
         }
+        .with_floors()
+    }
+
+    /// The grounds the text tokens hold on in a solid window.
+    fn solid_grounds(&self) -> [Color; 5] {
+        [self.panel, self.raised, self.input_bg, self.bg, self.hover]
+    }
+
+    fn with_floors(mut self) -> Palette {
+        let dim = self.solid_text_dim;
+        let text = self.solid_text;
+        let (raised, panel, bg) = (self.raised, self.panel, self.bg);
+        self.sheet_floor = lowest_alpha(|a| {
+            a >= SHEET_MIN_FLOOR
+                && [raised, panel]
+                    .iter()
+                    .all(|s| worst_contrast(dim, &extremes(*s, a)) >= TEXT_MIN)
+        });
+        self.ground_text_floor =
+            lowest_alpha(|a| worst_contrast(text, &extremes(bg, a)) >= TEXT_MIN);
+        let solid = self.solid_grounds();
+        self.chrome_text_floor = lowest_alpha(|a| {
+            let mut grounds = solid.to_vec();
+            grounds.extend(extremes(panel, a));
+            worst_contrast(ensure_contrast_all(dim, &grounds, TEXT_MIN), &grounds) >= TEXT_MIN
+        });
+        self
+    }
+
+    /// Set how see-through the chrome and the ground are, and work the text colours out again so
+    /// they keep 4.5:1 on every surface step over white or black behind the window (as far as
+    /// any colour can: below `chrome_text_floor` none does). With both at 1.0 the text is the
+    /// theme's own.
+    pub fn set_see_through(&mut self, chrome_alpha: f32, ground_alpha: f32) {
+        self.chrome_alpha = chrome_alpha.clamp(0.0, 1.0);
+        self.ground_alpha = ground_alpha.clamp(0.0, 1.0);
+        let mut grounds = self.solid_grounds().to_vec();
+        if self.chrome_alpha < 1.0 {
+            grounds.extend(extremes(self.panel, self.chrome_alpha));
+        }
+        let sheet = self.sheet_alpha();
+        if sheet < 1.0 {
+            grounds.extend(extremes(self.raised, sheet));
+            grounds.extend(extremes(self.panel, sheet));
+        }
+        self.text = ensure_contrast_all(self.solid_text, &grounds, TEXT_MIN);
+        self.text_dim = ensure_contrast_all(self.solid_text_dim, &grounds, TEXT_MIN);
+    }
+
+    /// The window's ground: the terminal area (the terminal sets its own fill from the same
+    /// value) and empty pane areas.
+    pub fn ground(&self, c: Color) -> gpui::Hsla {
+        hsla_a(c, self.ground_alpha)
+    }
+
+    /// The ground of a pane that puts UI text straight on it (Welcome, What's new, the notices):
+    /// the ground, but never below `ground_text_floor`, so its text keeps 4.5:1.
+    pub fn ground_ui(&self, c: Color) -> gpui::Hsla {
+        if self.ground_alpha >= 1.0 {
+            hsla(c)
+        } else {
+            hsla_a(c, self.ground_alpha.max(self.ground_text_floor))
+        }
+    }
+
+    /// Opacity of a sheet: solid in a solid window, else a step above the ground and never below
+    /// `sheet_floor`.
+    pub fn sheet_alpha(&self) -> f32 {
+        if self.ground_alpha >= 1.0 {
+            1.0
+        } else {
+            (self.ground_alpha + SHEET_STEP).clamp(self.sheet_floor, 1.0)
+        }
+    }
+
+    /// A card or row that carries UI text inside a pane drawn on the ground.
+    pub fn sheet(&self, c: Color) -> gpui::Hsla {
+        hsla_a(c, self.sheet_alpha())
+    }
+
+    /// Something drawn over other app content (toast, menu, tooltip, the palette, a banner).
+    /// Always opaque: the system blurs only what is behind the window, so a see-through float
+    /// would show the terminal's text through it.
+    pub fn float(&self, c: Color) -> gpui::Hsla {
+        hsla(c)
+    }
+
+    /// A surface the person must read or decide on (dialogs, password and host-key prompts, the
+    /// Security banner). Always opaque, in every look.
+    pub fn decision(&self, c: Color) -> gpui::Hsla {
+        hsla(c)
     }
 
     /// The fill of an outer chrome surface (tab bar, sidebar, toolbar, status bar).
@@ -722,5 +873,102 @@ mod tests {
         let p = Palette::from_theme(&light);
         assert!(!p.dark);
         assert!(luminance(p.raised) > 0.4);
+    }
+}
+
+#[cfg(test)]
+mod surface_step_tests {
+    use super::*;
+    use nekoterm_store::theme::builtin_themes;
+
+    const WHITE: Color = Color::new(255, 255, 255);
+    const BLACK: Color = Color::new(0, 0, 0);
+
+    fn worst_over(fg: Color, surface: Color, a: f32) -> f32 {
+        worst_contrast(fg, &[over(surface, WHITE, a), over(surface, BLACK, a)])
+    }
+
+    #[test]
+    fn a_solid_window_changes_nothing() {
+        for t in builtin_themes() {
+            let p = Palette::from_theme(&t);
+            let mut q = p;
+            q.set_see_through(1.0, 1.0);
+            assert_eq!(p, q, "{}", t.name);
+            assert_eq!(q.sheet_alpha(), 1.0);
+            assert_eq!(q.ground_ui(q.bg).a, 1.0);
+        }
+    }
+
+    #[test]
+    fn sheets_keep_dim_text_readable_over_white_or_black_in_every_builtin_theme() {
+        for t in builtin_themes() {
+            let mut p = Palette::from_theme(&t);
+            assert!(p.sheet_floor >= SHEET_MIN_FLOOR, "{}", t.name);
+            for ground in [0.3, 0.5, 0.8, 0.9, 0.99] {
+                p.set_see_through(1.0, ground);
+                let a = p.sheet_alpha();
+                assert!(a >= p.sheet_floor && a >= ground, "{} {ground}", t.name);
+                for s in [p.raised, p.panel] {
+                    assert!(
+                        worst_over(p.text_dim, s, a) >= TEXT_MIN - 0.01,
+                        "{} ground {ground}: dim {:.2}",
+                        t.name,
+                        worst_over(p.text_dim, s, a)
+                    );
+                    assert!(worst_over(p.text, s, a) >= TEXT_MIN - 0.01, "{}", t.name);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn text_straight_on_the_ground_keeps_its_floor() {
+        for t in builtin_themes() {
+            let mut p = Palette::from_theme(&t);
+            p.set_see_through(1.0, 0.3);
+            let a = p.ground_ui(p.bg).a;
+            assert!(a >= p.ground_text_floor, "{}", t.name);
+            assert!(worst_over(p.text, p.bg, a) >= TEXT_MIN - 0.01, "{}", t.name);
+        }
+    }
+
+    #[test]
+    fn chrome_text_holds_down_to_the_floor_and_the_default_floor_is_below_80() {
+        for t in builtin_themes() {
+            let mut p = Palette::from_theme(&t);
+            let floor = p.chrome_text_floor;
+            p.set_see_through(floor, 1.0);
+            for fg in [p.text, p.text_dim] {
+                assert!(
+                    worst_over(fg, p.panel, floor) >= TEXT_MIN - 0.01,
+                    "{} at {floor}",
+                    t.name
+                );
+            }
+        }
+        // The default dark theme at 80% chrome: dim text was 3.4:1 over a white window before.
+        let mut p = Palette::from_theme(&builtin_themes()[0]);
+        assert!(p.chrome_text_floor <= 0.8, "{}", p.chrome_text_floor);
+        p.set_see_through(0.8, 1.0);
+        assert!(worst_over(p.text_dim, p.panel, 0.8) >= TEXT_MIN - 0.01);
+    }
+
+    #[test]
+    fn going_back_to_solid_restores_the_themes_own_text() {
+        let p = Palette::from_theme(&builtin_themes()[0]);
+        let mut q = p;
+        q.set_see_through(0.6, 0.6);
+        assert_ne!(q.text_dim, p.text_dim, "a see-through chrome moves the dim text");
+        q.set_see_through(1.0, 1.0);
+        assert_eq!(q, p);
+    }
+
+    #[test]
+    fn floats_and_decisions_are_opaque_in_every_look() {
+        let mut p = Palette::from_theme(&builtin_themes()[0]);
+        p.set_see_through(0.4, 0.4);
+        assert_eq!(p.float(p.raised).a, 1.0);
+        assert_eq!(p.decision(p.raised).a, 1.0);
     }
 }
