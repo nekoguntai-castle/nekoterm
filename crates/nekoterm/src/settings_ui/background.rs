@@ -11,7 +11,7 @@
 use super::SettingsDialog;
 use crate::bg_effect::{self, Effect, Look, Preset};
 use crate::bg_image::{self, Fit, Position};
-use crate::ui::color_picker::color_picker;
+use crate::ui::color_picker::{DragOwner, color_picker, drag_owner};
 use crate::ui::flex::LayoutExt;
 use crate::ui::hsv::Hsv;
 use crate::ui::palette::{Palette, hsla};
@@ -54,6 +54,8 @@ pub struct BgUi {
     /// The stored tint the field and the coordinates were last set from; a different stored
     /// value (a reset, a revert, another window) puts them back in step when the row is drawn.
     pub tint_synced: Option<Color>,
+    /// Which part of the picker a press is dragging (see `color_picker::DragOwner`).
+    pub tint_drag: DragOwner,
     pub _subs: Vec<Subscription>,
 }
 
@@ -63,7 +65,27 @@ pub const OPACITY_INFO: &str =
 /// What the effect options say while the window is solid.
 pub const ONLY_BELOW_100: &str = "Only visible below 100%";
 
+/// What the tint field's text means: `Some(None)` the theme colour (empty), `Some(Some(c))` a
+/// colour (`#rrggbb`, `rrggbb` or `#rgb`), `None` not a colour (yet).
+pub fn typed_tint(text: &str) -> Option<Option<Color>> {
+    let t = text.trim();
+    if t.is_empty() {
+        Some(None)
+    } else {
+        crate::tab_tint::parse(t).map(Some)
+    }
+}
+
 impl BgUi {
+    /// Drop what the page showed beyond what the look needs: rows a search hit asked for, and the
+    /// open tint picker with any drag in it. Called when the page is left or switched, and on a
+    /// reset or revert of a Look value.
+    pub fn forget_shown(&mut self) {
+        self.wanted = Default::default();
+        self.tint_open = false;
+        self.tint_drag.set(None);
+    }
+
     pub fn new(s: &AppSettings, cx: &mut Context<SettingsDialog>) -> BgUi {
         let current =
             bg_image::spec_of(s).map_or(String::new(), |sp| sp.path.display().to_string());
@@ -89,7 +111,10 @@ impl BgUi {
                 .with_max_chars(7)
         });
         let tint_sub = cx.subscribe(&tint_hex, |this, _f, ev: &FieldEvent, cx| match ev {
-            FieldEvent::Changed | FieldEvent::Submit => this.bg_tint_typed(cx),
+            FieldEvent::Changed | FieldEvent::Submit => {
+                let theme_bg = crate::ui::palette::current(cx).bg;
+                this.bg_tint_typed(theme_bg, cx)
+            }
             FieldEvent::Cancel => this.close(cx),
         });
         BgUi {
@@ -102,6 +127,7 @@ impl BgUi {
             tint_open: false,
             tint_hsv: Hsv::from_rgb(tint.unwrap_or_default()),
             tint_synced: tint,
+            tint_drag: drag_owner(),
             _subs: vec![sub, tint_sub],
         }
     }
@@ -285,20 +311,20 @@ impl SettingsDialog {
         self.bg_set_tint(c, false, cx);
     }
 
-    /// The hex field changed: a whole colour (`#rrggbb`, `rrggbb` or `#rgb`) is used at once;
-    /// anything else marks the field and writes nothing. Empty marks nothing (the theme colour
-    /// is one button away; clearing the field to type a new value must not flash the theme).
-    fn bg_tint_typed(&mut self, cx: &mut Context<Self>) {
-        let text = self.bg.tint_hex.read(cx).text().trim().to_string();
-        let parsed = crate::tab_tint::parse(&text);
-        self.bg.tint_hex.update(cx, |f, cx| {
-            f.set_invalid(!text.is_empty() && parsed.is_none(), cx)
-        });
-        if let Some(c) = parsed
-            && Some(c) != bg_effect::tint(&self.s)
+    /// The hex field changed (see [`typed_tint`]): a whole colour is used at once, an empty field
+    /// means the theme colour (the field and what is drawn never disagree), anything else marks
+    /// the field and writes nothing.
+    fn bg_tint_typed(&mut self, theme_bg: Color, cx: &mut Context<Self>) {
+        let text = self.bg.tint_hex.read(cx).text().to_string();
+        let typed = typed_tint(&text);
+        self.bg
+            .tint_hex
+            .update(cx, |f, cx| f.set_invalid(typed.is_none(), cx));
+        if let Some(c) = typed
+            && c != bg_effect::tint(&self.s)
         {
-            self.bg.tint_hsv = Hsv::from_rgb_keeping(c, self.bg.tint_hsv);
-            self.bg_set_tint(Some(c), true, cx);
+            self.bg.tint_hsv = Hsv::from_rgb_keeping(c.unwrap_or(theme_bg), self.bg.tint_hsv);
+            self.bg_set_tint(c, true, cx);
         }
     }
 
@@ -764,9 +790,15 @@ impl SettingsDialog {
         }
         if open {
             let me = cx.entity();
-            let picker = color_picker("bg-tint", self.bg.tint_hsv, p, move |hsv, _w, app| {
-                me.update(app, |d, cx| d.bg_tint_picked(hsv, cx));
-            });
+            let picker = color_picker(
+                "bg-tint",
+                self.bg.tint_hsv,
+                &self.bg.tint_drag,
+                p,
+                move |hsv, _w, app| {
+                    me.update(app, |d, cx| d.bg_tint_picked(hsv, cx));
+                },
+            );
             let mut chips = div()
                 .hbox()
                 .flex_wrap()
@@ -1043,6 +1075,11 @@ impl SettingsDialog {
             ));
         }
         // The colour of the see-through window (`bg_effect::tint_shown`).
+        if !show.tint {
+            // The row is gone: its picker does not reopen by itself when the row comes back.
+            self.bg.tint_open = false;
+            self.bg.tint_drag.set(None);
+        }
         if show.tint {
             let tint = self.bg_tint_row(p, cx);
             col = col.child(self.setting_row_stacked(
@@ -1484,5 +1521,23 @@ mod chrome_hint_tests {
         assert!(!chrome_opacity_hint(bg_effect::SOLID, &p).contains("hard to read"));
         assert!(!chrome_opacity_hint(floor, &p).contains("hard to read"));
         assert!(chrome_opacity_hint(floor - 1, &p).contains(&format!("Below {floor}%")));
+    }
+
+    #[test]
+    fn clearing_the_tint_field_means_the_theme_colour() {
+        assert_eq!(typed_tint(""), Some(None));
+        assert_eq!(typed_tint("   "), Some(None));
+        assert_eq!(
+            typed_tint("#102030"),
+            Some(Some(Color::new(0x10, 0x20, 0x30)))
+        );
+        assert_eq!(
+            typed_tint(" 102030 "),
+            Some(Some(Color::new(0x10, 0x20, 0x30)))
+        );
+        assert_eq!(typed_tint("#abc"), Some(Some(Color::new(0xaa, 0xbb, 0xcc))));
+        // Half-typed or wrong: nothing is written.
+        assert_eq!(typed_tint("#10"), None);
+        assert_eq!(typed_tint("red"), None);
     }
 }

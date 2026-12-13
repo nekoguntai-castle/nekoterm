@@ -1,5 +1,6 @@
 //! A colour picker: a saturation/value square (white to the pure hue across, transparent to black
-//! down) over a hue strip. Click or drag in either. Stateless like `slider`: the owner keeps the
+//! down) over a hue strip. Click or drag in either; a drag keeps going outside the control until
+//! the button is released. Stateless like `slider` apart from the drag owner (`DragOwner`): the owner keeps the
 //! `Hsv` and gets every new one through `on_change`. Typing a value (a hex field) and swatches are
 //! the owner's: this is only the gradient part.
 //!
@@ -10,9 +11,9 @@ use crate::ui::hsv::Hsv;
 use crate::ui::palette::{Palette, hsla};
 use crate::ui::scale::R_CONTROL;
 use gpui::{
-    App, Bounds, Div, ElementId, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, ParentElement, Pixels, Point, Styled, Window, canvas, div, linear_color_stop,
-    linear_gradient, px,
+    App, Bounds, DispatchPhase, Div, ElementId, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Styled, Window,
+    canvas, div, linear_color_stop, linear_gradient, px,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -43,6 +44,36 @@ pub fn hue_at(x: f32, left: f32, width: f32) -> f32 {
     (fraction(x, left, width) * 360.0).min(359.9)
 }
 
+/// Which control a press started in. A drag belongs to it until the button is released, wherever
+/// the pointer goes: a press in the strip changes only the hue even when the pointer then moves
+/// over the square.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    Square,
+    Strip,
+}
+
+/// The owner keeps one of these for as long as the picker is shown (the picker itself is built
+/// anew on every draw), so a drag survives redraws.
+pub type DragOwner = Rc<Cell<Option<Part>>>;
+
+pub fn drag_owner() -> DragOwner {
+    Rc::new(Cell::new(None))
+}
+
+/// The colour for a pointer at `(x, y)` while `part` owns the drag; `rect` is that part's
+/// `(left, top, width, height)`. Outside the part clamps to its edge; the square keeps the hue,
+/// the strip keeps saturation and value.
+pub fn drag_value(part: Part, x: f32, y: f32, rect: (f32, f32, f32, f32), cur: Hsv) -> Hsv {
+    match part {
+        Part::Square => {
+            let (s, v) = sv_at(x, y, (rect.0, rect.1), (rect.2, rect.3));
+            Hsv::new(cur.h, s, v)
+        }
+        Part::Strip => Hsv::new(hue_at(x, rect.0, rect.2), cur.s, cur.v),
+    }
+}
+
 type Track = Rc<Cell<Option<Bounds<Pixels>>>>;
 
 fn tracked(track: &Track) -> impl IntoElement {
@@ -52,28 +83,19 @@ fn tracked(track: &Track) -> impl IntoElement {
         .size_full()
 }
 
-fn sv_of(track: &Track, pos: Point<Pixels>, hue: f32) -> Option<Hsv> {
+fn value_in(track: &Track, part: Part, pos: Point<Pixels>, cur: Hsv) -> Option<Hsv> {
     track.get().map(|b| {
-        let (s, v) = sv_at(
+        drag_value(
+            part,
             f32::from(pos.x),
             f32::from(pos.y),
-            (f32::from(b.origin.x), f32::from(b.origin.y)),
-            (f32::from(b.size.width), f32::from(b.size.height)),
-        );
-        Hsv::new(hue, s, v)
-    })
-}
-
-fn hue_of(track: &Track, pos: Point<Pixels>, cur: Hsv) -> Option<Hsv> {
-    track.get().map(|b| {
-        Hsv::new(
-            hue_at(
-                f32::from(pos.x),
+            (
                 f32::from(b.origin.x),
+                f32::from(b.origin.y),
                 f32::from(b.size.width),
+                f32::from(b.size.height),
             ),
-            cur.s,
-            cur.v,
+            cur,
         )
     })
 }
@@ -98,19 +120,70 @@ fn marker(left: f32, top: f32, p: &Palette) -> Div {
 }
 
 /// The square and the strip, one under the other, `WIDTH` wide. `id` prefixes the element ids.
+/// `drag` is the owner's [`DragOwner`]: a press claims it, moves anywhere in the window follow it
+/// (listened to at window level, so leaving the control does not stop the drag), the release
+/// ends it.
 pub fn color_picker(
     id: &str,
     value: Hsv,
+    drag: &DragOwner,
     p: &Palette,
     on_change: impl Fn(Hsv, &mut Window, &mut App) + Clone + 'static,
 ) -> Div {
     let value = Hsv::new(value.h, value.s, value.v);
     let sq: Track = Rc::new(Cell::new(None));
     let strip: Track = Rc::new(Cell::new(None));
-    let hue = value.h;
 
-    let (sq_down, sq_move) = (sq.clone(), sq.clone());
-    let (c_down, c_move) = (on_change.clone(), on_change.clone());
+    let press = |part: Part, track: &Track| {
+        let (track, drag, on_change) = (track.clone(), drag.clone(), on_change.clone());
+        move |e: &MouseDownEvent, w: &mut Window, cx: &mut App| {
+            drag.set(Some(part));
+            if let Some(v) = value_in(&track, part, e.position, value) {
+                on_change(v, w, cx);
+            }
+            cx.stop_propagation();
+        }
+    };
+    let on_square = press(Part::Square, &sq);
+    let on_strip = press(Part::Strip, &strip);
+
+    // Window-level listeners, registered on every paint while the picker is shown.
+    let follow = {
+        let (sq, strip, drag, on_change) = (sq.clone(), strip.clone(), drag.clone(), on_change);
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                let up = drag.clone();
+                window.on_mouse_event(move |e: &MouseMoveEvent, phase, w, cx| {
+                    if phase != DispatchPhase::Bubble {
+                        return;
+                    }
+                    let Some(part) = drag.get() else {
+                        return;
+                    };
+                    if e.pressed_button != Some(MouseButton::Left) {
+                        drag.set(None);
+                        return;
+                    }
+                    let track = match part {
+                        Part::Square => &sq,
+                        Part::Strip => &strip,
+                    };
+                    if let Some(v) = value_in(track, part, e.position, value) {
+                        on_change(v, w, cx);
+                    }
+                });
+                window.on_mouse_event(move |_: &MouseUpEvent, phase, _, _| {
+                    if phase == DispatchPhase::Bubble {
+                        up.set(None);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0()
+    };
+
     let square = div()
         .id(ElementId::Name(format!("{id}-square").into()))
         .relative()
@@ -145,22 +218,8 @@ pub fn color_picker(
                 )),
         )
         .child(marker(value.s * WIDTH, (1.0 - value.v) * SQUARE_HEIGHT, p))
-        .on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, w, cx| {
-            if let Some(v) = sv_of(&sq_down, e.position, hue) {
-                c_down(v, w, cx);
-            }
-            cx.stop_propagation();
-        })
-        .on_mouse_move(move |e: &MouseMoveEvent, w, cx| {
-            if e.pressed_button == Some(MouseButton::Left)
-                && let Some(v) = sv_of(&sq_move, e.position, hue)
-            {
-                c_move(v, w, cx);
-            }
-        });
+        .on_mouse_down(MouseButton::Left, on_square);
 
-    let (st_down, st_move) = (strip.clone(), strip.clone());
-    let (h_down, h_move) = (on_change.clone(), on_change);
     let mut bands = div().absolute().inset_0().flex().flex_row();
     for i in 0..6 {
         let from = Hsv::new(60.0 * i as f32, 1.0, 1.0).to_rgb();
@@ -195,25 +254,15 @@ pub fn color_picker(
                 .border_1()
                 .border_color(gpui::white()),
         )
-        .on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, w, cx| {
-            if let Some(v) = hue_of(&st_down, e.position, value) {
-                h_down(v, w, cx);
-            }
-            cx.stop_propagation();
-        })
-        .on_mouse_move(move |e: &MouseMoveEvent, w, cx| {
-            if e.pressed_button == Some(MouseButton::Left)
-                && let Some(v) = hue_of(&st_move, e.position, value)
-            {
-                h_move(v, w, cx);
-            }
-        });
+        .on_mouse_down(MouseButton::Left, on_strip);
 
     div()
+        .relative()
         .flex()
         .flex_col()
         .flex_none()
         .gap(px(6.0))
+        .child(follow)
         .child(square)
         .child(hue_strip)
 }
@@ -251,5 +300,25 @@ mod tests {
         assert_eq!(hue_at(-5.0, 0.0, 360.0), 0.0);
         assert_eq!(hue_at(110.0, 10.0, 200.0), 180.0);
         assert_eq!(hue_at(5.0, 0.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn a_drag_belongs_to_the_control_it_started_in() {
+        let cur = Hsv::new(200.0, 0.4, 0.6);
+        let square = (0.0, 0.0, 200.0, 100.0);
+        let strip = (0.0, 110.0, 200.0, 14.0);
+        // A strip drag that wanders over the square changes only the hue.
+        let v = drag_value(Part::Strip, 50.0, 20.0, strip, cur);
+        assert_eq!((v.s, v.v), (cur.s, cur.v));
+        assert_eq!(v.h, 90.0);
+        // A square drag below the square (over the strip) keeps the hue and clamps to the edge.
+        let v = drag_value(Part::Square, 300.0, 120.0, square, cur);
+        assert_eq!(v.h, cur.h);
+        assert_eq!((v.s, v.v), (1.0, 0.0));
+        // Far outside the window: still clamped, never NaN.
+        let v = drag_value(Part::Strip, -1e6, 0.0, strip, cur);
+        assert_eq!(v.h, 0.0);
+        let owner = drag_owner();
+        assert_eq!(owner.get(), None);
     }
 }
