@@ -358,6 +358,19 @@ fn fill_gaps(
     out
 }
 
+impl TermSettings {
+    /// The opacity minimum contrast assumes for coloured cells (`Theme::cell_bg_alpha`): the
+    /// window opacity only when contrast is on and there is no picture, else 1. Kept at 1 when it
+    /// does not matter, so moving the opacity slider does not restyle every row.
+    pub fn contrast_bg_alpha(&self) -> f32 {
+        if self.min_contrast > 1.0 && self.bg_image.is_none() && self.bg_alpha < 1.0 {
+            self.bg_alpha
+        } else {
+            1.0
+        }
+    }
+}
+
 fn cell_bg_fill(c: gpui::Hsla, bg_alpha: f32) -> gpui::Hsla {
     with_alpha(c, c.a.min(bg_alpha))
 }
@@ -4928,17 +4941,6 @@ fn paint_grid(
     );
     let ts = window.text_system().clone();
     let (cw, lh, origin) = (layout.cw, layout.lh, layout.origin);
-    if terminal_graphics && !frame.gfx_placements.is_empty() {
-        paint_placements(
-            window,
-            bounds,
-            &layout,
-            frame.snap.first_stable_row,
-            &frame.gfx_placements,
-            &frame.image_cache,
-            true,
-        );
-    }
     frame
         .shapes
         .resize_with(frame.snap.rows.len(), RowShape::default);
@@ -4983,11 +4985,11 @@ fn paint_grid(
             ));
         }
     }
-    for (r, (row, shape)) in frame.snap.rows.iter().zip(&frame.shapes).enumerate() {
-        let y = origin.y + lh * r as f32;
-        if fill_around_cells {
-            let left = f32::from(bounds.left());
-            let right = f32::from(bounds.right());
+    if fill_around_cells {
+        let left = f32::from(bounds.left());
+        let right = f32::from(bounds.right());
+        for (r, shape) in frame.shapes.iter().enumerate() {
+            let y = origin.y + lh * r as f32;
             let spans = shape.bg.iter().map(|q| (q.col, q.cols));
             for (x0, x1) in fill_gaps(left, right, f32::from(origin.x), f32::from(cw), spans) {
                 window.paint_quad(fill(
@@ -4996,6 +4998,21 @@ fn paint_grid(
                 ));
             }
         }
+    }
+    // Images placed under the text go over the window fill (painted just above), as before.
+    if terminal_graphics && !frame.gfx_placements.is_empty() {
+        paint_placements(
+            window,
+            bounds,
+            &layout,
+            frame.snap.first_stable_row,
+            &frame.gfx_placements,
+            &frame.image_cache,
+            true,
+        );
+    }
+    for (r, (row, shape)) in frame.snap.rows.iter().zip(&frame.shapes).enumerate() {
+        let y = origin.y + lh * r as f32;
         for span in &shape.bg {
             let b = Bounds::new(
                 point(origin.x + cw * span.col as f32, y),
@@ -5448,6 +5465,21 @@ fn hover_of_files_drag(d: &crate::files::rows::DragData, cx: &App) -> crate::ter
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contrast_assumes_the_window_opacity_only_when_it_matters() {
+        let mut s = TermSettings::default();
+        s.bg_alpha = 0.5;
+        assert_eq!(
+            s.contrast_bg_alpha(),
+            1.0,
+            "contrast off: opacity changes restyle nothing"
+        );
+        s.min_contrast = 4.5;
+        assert_eq!(s.contrast_bg_alpha(), 0.5);
+        s.bg_alpha = 1.0;
+        assert_eq!(s.contrast_bg_alpha(), 1.0);
+    }
 
     #[test]
     fn the_window_fill_leaves_out_coloured_cells() {
