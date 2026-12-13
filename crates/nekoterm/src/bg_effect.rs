@@ -13,6 +13,7 @@
 //! see-through window falls back to on a machine that can provide neither material.
 
 use nekoterm_core::platform::backdrop::Backdrop;
+use nekoterm_store::Color;
 use nekoterm_store::settings::AppSettings;
 
 pub const OPACITY_KEY: &str = "ui.window_opacity";
@@ -378,6 +379,8 @@ pub struct Controls {
     pub opacity: bool,
     /// The "Behind the window" choice (see [`behind_choice_shown`]).
     pub effect: bool,
+    /// The window tint (see [`tint_shown`]).
+    pub tint: bool,
     /// The picture path, fit, position and dimming.
     pub picture: bool,
 }
@@ -393,6 +396,8 @@ pub struct Wanted {
     pub picture: bool,
     /// The "Behind the window" row (a search hit on it).
     pub effect: bool,
+    /// The "Window tint" row (a search hit on it).
+    pub tint: bool,
 }
 
 /// Whether the "Behind the window" choice (Blur, Wallpaper tint or None) is drawn: when anything is
@@ -401,6 +406,14 @@ pub struct Wanted {
 /// see-through is plain clear and there is nothing to choose.
 pub fn behind_choice_shown(p: Preset, opacity: u8, chrome: u8, any_material: bool) -> bool {
     any_material && (p == Preset::Translucent || opacity < SOLID || chrome < SOLID)
+}
+
+/// Whether the "Window tint" row is drawn: wherever "Behind the window" is, and for the
+/// Translucent look even on a machine without a material (plain see-through still shows the
+/// tint). Where the tint is not used now (only the chrome is see-through, or a picture is set)
+/// the row says so ([`applied_tint`] decides what is drawn).
+pub fn tint_shown(p: Preset, opacity: u8, chrome: u8, any_material: bool) -> bool {
+    behind_choice_shown(p, opacity, chrome, any_material) || p == Preset::Translucent
 }
 
 pub fn controls_for(
@@ -415,9 +428,53 @@ pub fn controls_for(
         // A search hit on the row shows it even where no material exists (its options are then
         // disabled with the reason), so the hit is not a dead end.
         effect: behind_choice_shown(p, opacity, chrome, any_material) || wanted.effect,
+        tint: tint_shown(p, opacity, chrome, any_material) || wanted.tint,
         picture: p == Preset::Image || wanted.picture,
     }
 }
+
+// ---------------------------------------------------------------------------
+// Window tint
+// ---------------------------------------------------------------------------
+
+/// The colour of a see-through window (`#rrggbb`; absent or empty: the theme's background).
+pub const TINT_KEY: &str = "ui.window_tint";
+
+/// The stored tint. Anything that is not exactly `#rrggbb` (empty, a typo, a value from a newer
+/// build) reads as no tint: the theme's colour.
+pub fn tint(s: &AppSettings) -> Option<Color> {
+    s.extra
+        .get(TINT_KEY)
+        .and_then(|v| v.as_str())
+        .and_then(Color::parse_hex6)
+}
+
+/// The tint the terminal is filled with: only while it is see-through (`alpha` below 1) and has
+/// no picture (the picture's dimming keeps the theme's colour). Solid, it is only remembered.
+pub fn applied_tint(tint: Option<Color>, alpha: f32, has_image: bool) -> Option<Color> {
+    if alpha < 1.0 && !has_image {
+        tint
+    } else {
+        None
+    }
+}
+
+/// Swatches offered under the picker (the theme's own colour is offered first by the page):
+/// dark tints, then light ones.
+pub const TINT_SWATCHES: [(&str, &str); 12] = [
+    ("Black", "#000000"),
+    ("Charcoal", "#1c1c1f"),
+    ("Midnight", "#0f172a"),
+    ("Indigo", "#1e1b4b"),
+    ("Plum", "#2e1032"),
+    ("Wine", "#3b0a14"),
+    ("Forest", "#0b2a1a"),
+    ("Deep teal", "#042f2e"),
+    ("Paper", "#f5f5f4"),
+    ("Cream", "#fdf6e3"),
+    ("Sky", "#e0f2fe"),
+    ("Mint", "#e7f8ef"),
+];
 
 pub fn preset_change(p: Preset, cur: &Look) -> PresetChange {
     match p {
@@ -763,6 +820,7 @@ mod tests {
                 Wanted {
                     picture: w,
                     effect: false,
+                    tint: false,
                 },
             )
         };
@@ -771,6 +829,7 @@ mod tests {
             Controls {
                 opacity: true,
                 effect: false,
+                tint: false,
                 picture: false
             },
             "the slider only"
@@ -780,6 +839,7 @@ mod tests {
             Controls {
                 opacity: true,
                 effect: true,
+                tint: true,
                 picture: false
             },
             "the slider and what is behind the window"
@@ -789,6 +849,7 @@ mod tests {
             Controls {
                 opacity: true,
                 effect: false,
+                tint: false,
                 picture: true
             }
         );
@@ -797,6 +858,7 @@ mod tests {
             Controls {
                 opacity: true,
                 effect: true,
+                tint: true,
                 picture: true
             },
             "a see-through picture also needs the choice"
@@ -808,10 +870,12 @@ mod tests {
         let pic = Wanted {
             picture: true,
             effect: false,
+            tint: false,
         };
         let eff = Wanted {
             picture: false,
             effect: true,
+            tint: false,
         };
         assert!(controls_for(Preset::Solid, SOLID, SOLID, true, pic).picture);
         assert!(!controls_for(Preset::Solid, SOLID, SOLID, true, pic).effect);
@@ -941,5 +1005,91 @@ mod tests {
         assert_eq!(c.opacity, 60, "a see-through picture keeps its opacity");
         // Picking Image from Solid without a picture still starts solid.
         assert_eq!(preset_change(Preset::Image, &solid).opacity, 100);
+    }
+
+    // ---- window tint ----
+
+    #[test]
+    fn the_tint_row_is_shown_wherever_something_is_see_through() {
+        use Preset::*;
+        // Wherever "Behind the window" is shown, the tint is too.
+        for p in Preset::PICKABLE {
+            for opacity in [30, 80, SOLID] {
+                for chrome in [60, SOLID] {
+                    for m in [true, false] {
+                        if behind_choice_shown(p, opacity, chrome, m) {
+                            assert!(
+                                tint_shown(p, opacity, chrome, m),
+                                "{p:?} {opacity} {chrome}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // Translucent shows it even without a material (plain see-through).
+        assert!(tint_shown(Translucent, 70, SOLID, false));
+        assert!(!behind_choice_shown(Translucent, 70, SOLID, false));
+        // Nothing see-through: hidden.
+        assert!(!tint_shown(Solid, SOLID, SOLID, true));
+        assert!(!tint_shown(Image, SOLID, SOLID, true));
+        assert!(!tint_shown(Solid, SOLID, SOLID, false));
+        // controls_for uses the same rule, and a search hit shows it anywhere.
+        let none = Wanted::default();
+        assert!(controls_for(Translucent, 70, SOLID, false, none).tint);
+        assert!(!controls_for(Solid, SOLID, SOLID, true, none).tint);
+        let hit = Wanted {
+            tint: true,
+            ..Wanted::default()
+        };
+        assert!(controls_for(Solid, SOLID, SOLID, false, hit).tint);
+        assert!(!controls_for(Solid, SOLID, SOLID, false, hit).effect);
+    }
+
+    #[test]
+    fn the_stored_tint_reads_only_an_exact_hex_colour() {
+        assert_eq!(tint(&AppSettings::default()), None);
+        assert_eq!(
+            tint(&with(TINT_KEY, json!("#102030"))),
+            Some(Color::new(0x10, 0x20, 0x30))
+        );
+        for bad in [
+            json!(""),
+            json!("102030"),
+            json!("#abc"),
+            json!("#zzzzzz"),
+            json!("red"),
+            json!(7),
+            json!(null),
+            json!({"r": 1}),
+        ] {
+            assert_eq!(tint(&with(TINT_KEY, bad.clone())), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_tint_is_drawn_only_while_see_through_and_without_a_picture() {
+        let c = Some(Color::new(0xf5, 0xf5, 0xf4));
+        assert_eq!(applied_tint(c, 0.8, false), c);
+        assert_eq!(applied_tint(c, 1.0, false), None, "solid: only remembered");
+        assert_eq!(
+            applied_tint(c, 0.8, true),
+            None,
+            "a picture keeps the theme colour"
+        );
+        assert_eq!(applied_tint(None, 0.5, false), None);
+    }
+
+    #[test]
+    fn every_swatch_is_a_valid_stored_value() {
+        assert_eq!(TINT_KEY, nekoterm_store::settings_registry::WINDOW_TINT_KEY);
+        let info = nekoterm_store::settings_registry::find(TINT_KEY).expect("registered");
+        for (name, hex) in TINT_SWATCHES {
+            assert!(Color::parse_hex6(hex).is_some(), "{name}");
+            assert!(info.check_value(&json!(hex)), "{name}");
+        }
+        let mut names: Vec<_> = TINT_SWATCHES.iter().map(|(n, _)| *n).collect();
+        names.dedup();
+        assert_eq!(names.len(), TINT_SWATCHES.len());
     }
 }

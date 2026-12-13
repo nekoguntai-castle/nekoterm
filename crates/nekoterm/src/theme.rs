@@ -29,6 +29,10 @@ pub struct Theme {
     /// Opacity a cell's own background is drawn at (below 1 in a see-through window; set per tab
     /// with `min_contrast`). The contrast check measures text against what that cell shows.
     pub cell_bg_alpha: f32,
+    /// The colour a see-through window is filled with instead of `background` (`ui.window_tint`;
+    /// set per tab with `cell_bg_alpha`, only while the tint is drawn: `bg_effect::applied_tint`).
+    /// Cells with the default background show it too.
+    pub window_tint: Option<Rgb>,
 }
 
 const fn rgb(r: u8, g: u8, b: u8) -> Rgb {
@@ -70,6 +74,7 @@ impl Theme {
                 tab_text_dim: rgb(0x8a, 0x8a, 0x8a),
                 min_contrast: 0.0,
                 cell_bg_alpha: 1.0,
+                window_tint: None,
             },
         }
     }
@@ -95,7 +100,14 @@ impl Theme {
             tab_text_dim: conv(ui.tab_text_dim),
             min_contrast: 0.0,
             cell_bg_alpha: 1.0,
+            window_tint: None,
         }
+    }
+
+    /// What the window and the default-background cells are filled with: the tint when one is
+    /// drawn, else the theme's background.
+    pub fn window_fill(&self) -> Rgb {
+        self.window_tint.unwrap_or(self.background)
     }
 
     /// Colour of palette entry `idx` (0-255) ignoring any runtime override.

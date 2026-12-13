@@ -11,7 +11,9 @@
 use super::SettingsDialog;
 use crate::bg_effect::{self, Effect, Look, Preset};
 use crate::bg_image::{self, Fit, Position};
+use crate::ui::color_picker::{DragOwner, color_picker, drag_owner};
 use crate::ui::flex::LayoutExt;
+use crate::ui::hsv::Hsv;
 use crate::ui::palette::{Palette, hsla};
 use crate::ui::scale::{R_CARD, R_CONTROL, T_BODY, T_SMALL};
 use crate::ui::slider::slider;
@@ -42,6 +44,18 @@ pub struct BgUi {
     pub wanted: bg_effect::Wanted,
     /// Numbers the picture checks, so a stale answer is dropped.
     pub checks: bg_image::Latest,
+    /// The window tint's hex field.
+    pub tint_hex: Entity<TextField>,
+    /// Whether the tint picker (gradient and swatches) is open under the row.
+    pub tint_open: bool,
+    /// The picker's coordinates. Kept here, not read back from the stored colour, so dragging
+    /// to black or grey keeps the hue.
+    pub tint_hsv: Hsv,
+    /// The stored tint the field and the coordinates were last set from; a different stored
+    /// value (a reset, a revert, another window) puts them back in step when the row is drawn.
+    pub tint_synced: Option<Color>,
+    /// Which part of the picker a press is dragging (see `color_picker::DragOwner`).
+    pub tint_drag: DragOwner,
     pub _subs: Vec<Subscription>,
 }
 
@@ -51,7 +65,27 @@ pub const OPACITY_INFO: &str =
 /// What the effect options say while the window is solid.
 pub const ONLY_BELOW_100: &str = "Only visible below 100%";
 
+/// What the tint field's text means: `Some(None)` the theme colour (empty), `Some(Some(c))` a
+/// colour (`#rrggbb`, `rrggbb` or `#rgb`), `None` not a colour (yet).
+pub fn typed_tint(text: &str) -> Option<Option<Color>> {
+    let t = text.trim();
+    if t.is_empty() {
+        Some(None)
+    } else {
+        crate::tab_tint::parse(t).map(Some)
+    }
+}
+
 impl BgUi {
+    /// Drop what the page showed beyond what the look needs: rows a search hit asked for, and the
+    /// open tint picker with any drag in it. Called when the page is left or switched, and on a
+    /// reset or revert of a Look value.
+    pub fn forget_shown(&mut self) {
+        self.wanted = Default::default();
+        self.tint_open = false;
+        self.tint_drag.set(None);
+    }
+
     pub fn new(s: &AppSettings, cx: &mut Context<SettingsDialog>) -> BgUi {
         let current =
             bg_image::spec_of(s).map_or(String::new(), |sp| sp.path.display().to_string());
@@ -69,13 +103,32 @@ impl BgUi {
                 }
             }
         });
+        let tint = bg_effect::tint(s);
+        let tint_hex = cx.new(|cx| {
+            TextField::new("settings-bg-tint-hex", cx)
+                .placeholder("Theme")
+                .with_text(&tint.map_or(String::new(), |c| c.to_hex()))
+                .with_max_chars(7)
+        });
+        let tint_sub = cx.subscribe(&tint_hex, |this, _f, ev: &FieldEvent, cx| match ev {
+            FieldEvent::Changed | FieldEvent::Submit => {
+                let theme_bg = crate::ui::palette::current(cx).bg;
+                this.bg_tint_typed(theme_bg, cx)
+            }
+            FieldEvent::Cancel => this.close(cx),
+        });
         BgUi {
             path,
             msg: None,
             last_flush: None,
             wanted: Default::default(),
             checks: Default::default(),
-            _subs: vec![sub],
+            tint_hex,
+            tint_open: false,
+            tint_hsv: Hsv::from_rgb(tint.unwrap_or_default()),
+            tint_synced: tint,
+            tint_drag: drag_owner(),
+            _subs: vec![sub, tint_sub],
         }
     }
 }
@@ -220,6 +273,77 @@ impl SettingsDialog {
         }
     }
 
+    /// Write the window tint (`None`: the theme's colour). `from_field`: the hex field typed it,
+    /// so its text is left as typed; otherwise the field shows the new value. Written to the
+    /// store at once, but not more often than every 70 ms while a picker is dragged (the queue
+    /// writes the last value after its usual pause).
+    fn bg_set_tint(&mut self, c: Option<Color>, from_field: bool, cx: &mut Context<Self>) {
+        self.bg.tint_synced = c;
+        if !from_field {
+            let text = c.map_or(String::new(), |c| c.to_hex());
+            self.bg.tint_hex.update(cx, |f, cx| {
+                f.set_text(&text, cx);
+                f.set_invalid(false, cx);
+            });
+        }
+        self.bg_set(bg_effect::TINT_KEY, c.map(|c| json!(c.to_hex())), cx);
+        let now = Instant::now();
+        if self
+            .bg
+            .last_flush
+            .is_none_or(|t| now.duration_since(t) > Duration::from_millis(70))
+        {
+            self.bg.last_flush = Some(now);
+            self.flush(cx);
+        }
+        cx.notify();
+    }
+
+    /// A colour from the picker's square or strip.
+    fn bg_tint_picked(&mut self, hsv: Hsv, cx: &mut Context<Self>) {
+        self.bg.tint_hsv = hsv;
+        self.bg_set_tint(Some(hsv.to_rgb()), false, cx);
+    }
+
+    /// A swatch, or "Theme colour" (`None`).
+    fn bg_tint_swatch(&mut self, c: Option<Color>, theme_bg: Color, cx: &mut Context<Self>) {
+        self.bg.tint_hsv = Hsv::from_rgb_keeping(c.unwrap_or(theme_bg), self.bg.tint_hsv);
+        self.bg_set_tint(c, false, cx);
+    }
+
+    /// The hex field changed (see [`typed_tint`]): a whole colour is used at once, an empty field
+    /// means the theme colour (the field and what is drawn never disagree), anything else marks
+    /// the field and writes nothing.
+    fn bg_tint_typed(&mut self, theme_bg: Color, cx: &mut Context<Self>) {
+        let text = self.bg.tint_hex.read(cx).text().to_string();
+        let typed = typed_tint(&text);
+        self.bg
+            .tint_hex
+            .update(cx, |f, cx| f.set_invalid(typed.is_none(), cx));
+        if let Some(c) = typed
+            && c != bg_effect::tint(&self.s)
+        {
+            self.bg.tint_hsv = Hsv::from_rgb_keeping(c.unwrap_or(theme_bg), self.bg.tint_hsv);
+            self.bg_set_tint(c, true, cx);
+        }
+    }
+
+    /// Put the field and the picker back in step with a stored tint changed elsewhere (a reset, a
+    /// revert, another window).
+    fn bg_tint_follow(&mut self, theme_bg: Color, cx: &mut Context<Self>) {
+        let stored = bg_effect::tint(&self.s);
+        if stored == self.bg.tint_synced {
+            return;
+        }
+        self.bg.tint_synced = stored;
+        self.bg.tint_hsv = Hsv::from_rgb_keeping(stored.unwrap_or(theme_bg), self.bg.tint_hsv);
+        let text = stored.map_or(String::new(), |c| c.to_hex());
+        self.bg.tint_hex.update(cx, |f, cx| {
+            f.set_text(&text, cx);
+            f.set_invalid(false, cx);
+        });
+    }
+
     fn bg_set_effect(&mut self, e: Effect, cx: &mut Context<Self>) {
         self.bg_set(bg_effect::EFFECT_KEY, Some(json!(e.stored())), cx);
         self.flush(cx);
@@ -229,6 +353,7 @@ impl SettingsDialog {
         self.bg.wanted = bg_effect::Wanted {
             picture: p == Preset::Image,
             effect: false,
+            tint: false,
         };
         // Whatever picture check is still running belongs to an older choice.
         self.bg.checks.next();
@@ -560,6 +685,161 @@ impl SettingsDialog {
         col
     }
 
+    /// One colour square of the tint row: `c` is what is drawn, `pick` what a click writes.
+    fn bg_tint_chip(
+        id: String,
+        c: Color,
+        on: bool,
+        tip: String,
+        p: &Palette,
+        on_pick: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> AnyElement {
+        focus_ring(
+            with_tooltip(
+                div()
+                    .id(ElementId::Name(id.into()))
+                    .size(px(22.0))
+                    .flex_none()
+                    .rounded(px(R_CONTROL))
+                    .border_2()
+                    .border_color(hsla(if on { p.text } else { p.border }))
+                    .bg(hsla(c))
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .on_click(on_pick),
+                tip,
+                *p,
+            ),
+            p,
+        )
+        .into_any_element()
+    }
+
+    /// The window tint: the current colour (opens the picker), its hex, and the way back to the
+    /// theme's colour; under it, while open, the gradient picker and the swatches.
+    fn bg_tint_row(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let theme_bg = p.bg;
+        self.bg_tint_follow(theme_bg, cx);
+        let stored = bg_effect::tint(&self.s);
+        let shown = stored.unwrap_or(theme_bg);
+        let open = self.bg.tint_open;
+        let toggle = cx.listener(|this, _e, _w, cx| {
+            this.bg.tint_open = !this.bg.tint_open;
+            cx.notify();
+        });
+        let current = Self::bg_tint_chip(
+            "bg-tint-current".into(),
+            shown,
+            open,
+            if open {
+                "Hide the colour picker".into()
+            } else {
+                "Choose a colour".into()
+            },
+            p,
+            toggle,
+        );
+        let mut line = div()
+            .hbox()
+            .flex_wrap()
+            .items_center()
+            .gap_x(px(8.0))
+            .gap_y(px(4.0))
+            .child(current)
+            .child(
+                div()
+                    .w(px(92.0))
+                    .flex_none()
+                    .child(self.bg.tint_hex.clone()),
+            )
+            .child(
+                Btn::secondary("bg-tint-pick", if open { "Done" } else { "Choose..." }, p).on(cx
+                    .listener(|this, _e, _w, cx| {
+                        this.bg.tint_open = !this.bg.tint_open;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Btn::secondary("bg-tint-theme", "Theme colour", p)
+                    .enabled(stored.is_some())
+                    .on(cx
+                        .listener(move |this, _e, _w, cx| this.bg_tint_swatch(None, theme_bg, cx))),
+            );
+        if stored.is_none() {
+            line = line.child(
+                div()
+                    .text_size(px(T_SMALL))
+                    .text_color(hsla(p.text_dim))
+                    .child("Using the theme's background"),
+            );
+        }
+        let mut col = div().vbox().gap(px(4.0)).child(line);
+        // Where the tint is not drawn now, say why (it is remembered).
+        let opacity = bg_effect::opacity(&self.s);
+        let has_image = bg_image::spec_of(&self.s).is_some();
+        if has_image {
+            col = col.child(message(
+                "Not used with a picture: its dimming uses the theme's colour.",
+                p.text_dim,
+            ));
+        } else if opacity >= bg_effect::SOLID {
+            col = col.child(message(
+                "Used when the window opacity is below 100%.",
+                p.text_dim,
+            ));
+        }
+        if open {
+            let me = cx.entity();
+            let picker = color_picker(
+                "bg-tint",
+                self.bg.tint_hsv,
+                &self.bg.tint_drag,
+                p,
+                move |hsv, _w, app| {
+                    me.update(app, |d, cx| d.bg_tint_picked(hsv, cx));
+                },
+            );
+            let mut chips = div()
+                .hbox()
+                .flex_wrap()
+                .gap(px(6.0))
+                .w(px(7.0 * 28.0))
+                .flex_none();
+            chips = chips.child(Self::bg_tint_chip(
+                "bg-tint-swatch-theme".into(),
+                theme_bg,
+                stored.is_none(),
+                format!("Theme colour ({})", theme_bg.to_hex()),
+                p,
+                cx.listener(move |this, _e, _w, cx| this.bg_tint_swatch(None, theme_bg, cx)),
+            ));
+            for (name, hex) in bg_effect::TINT_SWATCHES {
+                let Some(c) = Color::parse_hex6(hex) else {
+                    continue;
+                };
+                chips = chips.child(Self::bg_tint_chip(
+                    format!("bg-tint-swatch-{hex}"),
+                    c,
+                    stored == Some(c),
+                    format!("{name} ({hex})"),
+                    p,
+                    cx.listener(move |this, _e, _w, cx| this.bg_tint_swatch(Some(c), theme_bg, cx)),
+                ));
+            }
+            col = col.child(
+                div()
+                    .hbox()
+                    .flex_wrap()
+                    .gap_x(px(12.0))
+                    .gap_y(px(8.0))
+                    .pt(px(4.0))
+                    .child(picker)
+                    .child(chips),
+            );
+        }
+        col
+    }
+
     fn bg_image_row(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let has = bg_image::spec_of(&self.s).is_some();
         let mut col = div().vbox().gap(px(4.0)).child(
@@ -790,6 +1070,26 @@ impl SettingsDialog {
             col = col.child(self.setting_row_stacked(
                 bg_effect::EFFECT_KEY,
                 form_row_stacked("Behind the window", None, effect, p),
+                p,
+                cx,
+            ));
+        }
+        // The colour of the see-through window (`bg_effect::tint_shown`).
+        if !show.tint {
+            // The row is gone: its picker does not reopen by itself when the row comes back.
+            self.bg.tint_open = false;
+            self.bg.tint_drag.set(None);
+        }
+        if show.tint {
+            let tint = self.bg_tint_row(p, cx);
+            col = col.child(self.setting_row_stacked(
+                bg_effect::TINT_KEY,
+                form_row_stacked(
+                    "Window tint",
+                    Some("the colour of the see-through window".into()),
+                    tint,
+                    p,
+                ),
                 p,
                 cx,
             ));
@@ -1221,5 +1521,23 @@ mod chrome_hint_tests {
         assert!(!chrome_opacity_hint(bg_effect::SOLID, &p).contains("hard to read"));
         assert!(!chrome_opacity_hint(floor, &p).contains("hard to read"));
         assert!(chrome_opacity_hint(floor - 1, &p).contains(&format!("Below {floor}%")));
+    }
+
+    #[test]
+    fn clearing_the_tint_field_means_the_theme_colour() {
+        assert_eq!(typed_tint(""), Some(None));
+        assert_eq!(typed_tint("   "), Some(None));
+        assert_eq!(
+            typed_tint("#102030"),
+            Some(Some(Color::new(0x10, 0x20, 0x30)))
+        );
+        assert_eq!(
+            typed_tint(" 102030 "),
+            Some(Some(Color::new(0x10, 0x20, 0x30)))
+        );
+        assert_eq!(typed_tint("#abc"), Some(Some(Color::new(0xaa, 0xbb, 0xcc))));
+        // Half-typed or wrong: nothing is written.
+        assert_eq!(typed_tint("#10"), None);
+        assert_eq!(typed_tint("red"), None);
     }
 }
