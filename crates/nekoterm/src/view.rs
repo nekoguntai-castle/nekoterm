@@ -333,6 +333,31 @@ fn with_alpha(mut c: gpui::Hsla, a: f32) -> gpui::Hsla {
 /// highlighted line): drawn at the same opacity as the default background, so a see-through
 /// window stays see-through under a program that paints every cell. Selection, search marks and
 /// the cursor are drawn separately and stay solid.
+/// The stretches of one row between `left` and `right` that no coloured cell covers. `spans`
+/// are (first column, columns), in column order and not overlapping, as `bg_spans` gives them.
+fn fill_gaps(
+    left: f32,
+    right: f32,
+    origin_x: f32,
+    cw: f32,
+    spans: impl Iterator<Item = (usize, usize)>,
+) -> Vec<(f32, f32)> {
+    let mut out = Vec::new();
+    let mut x = left;
+    for (col, cols) in spans {
+        let s = (origin_x + cw * col as f32).clamp(left, right);
+        let e = (origin_x + cw * (col + cols) as f32).clamp(left, right);
+        if s > x {
+            out.push((x, s));
+        }
+        x = x.max(e);
+    }
+    if right > x {
+        out.push((x, right));
+    }
+    out
+}
+
 fn cell_bg_fill(c: gpui::Hsla, bg_alpha: f32) -> gpui::Hsla {
     with_alpha(c, c.a.min(bg_alpha))
 }
@@ -4795,7 +4820,14 @@ fn paint_grid(
         )
     });
     let theme_bg = hsla(theme.background);
-    window.paint_quad(fill(bounds, with_alpha(theme_bg, bg_alpha)));
+    let default_fill = with_alpha(theme_bg, bg_alpha);
+    // See-through without a picture: the window fill goes only where no cell has its own
+    // background, so a coloured cell is one layer at the window opacity, not a second layer over
+    // the fill (two layers at 80% show as 96%, which looks solid).
+    let fill_around_cells = bg_image.is_none() && bg_alpha < 1.0;
+    if !fill_around_cells {
+        window.paint_quad(fill(bounds, default_fill));
+    }
     if let Some(img) = &bg_image {
         crate::bg_image::paint(window, bounds, img, theme_bg);
     }
@@ -4803,6 +4835,9 @@ fn paint_grid(
         let _ = window.drop_image(old);
     }
     let (Some(term), Some(shared), Some(layout)) = (term, shared, layout) else {
+        if fill_around_cells {
+            window.paint_quad(fill(bounds, default_fill));
+        }
         view.update(cx, |v, _| v.frame = frame);
         return;
     };
@@ -4929,8 +4964,38 @@ fn paint_grid(
     let mark_fill = with_alpha(hsla(theme.ansi[3]), 0.35);
     let mut mark_idx = 0usize;
 
+    if fill_around_cells {
+        let rows_bottom = origin.y + lh * frame.snap.rows.len() as f32;
+        let (top, bottom) = (bounds.top(), bounds.bottom());
+        if origin.y > top {
+            window.paint_quad(fill(
+                Bounds::new(bounds.origin, size(bounds.size.width, origin.y - top)),
+                default_fill,
+            ));
+        }
+        if rows_bottom < bottom {
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(bounds.origin.x, rows_bottom),
+                    size(bounds.size.width, bottom - rows_bottom),
+                ),
+                default_fill,
+            ));
+        }
+    }
     for (r, (row, shape)) in frame.snap.rows.iter().zip(&frame.shapes).enumerate() {
         let y = origin.y + lh * r as f32;
+        if fill_around_cells {
+            let left = f32::from(bounds.left());
+            let right = f32::from(bounds.right());
+            let spans = shape.bg.iter().map(|q| (q.col, q.cols));
+            for (x0, x1) in fill_gaps(left, right, f32::from(origin.x), f32::from(cw), spans) {
+                window.paint_quad(fill(
+                    Bounds::new(point(px(x0), y), size(px(x1 - x0), lh)),
+                    default_fill,
+                ));
+            }
+        }
         for span in &shape.bg {
             let b = Bounds::new(
                 point(origin.x + cw * span.col as f32, y),
@@ -5383,6 +5448,19 @@ fn hover_of_files_drag(d: &crate::files::rows::DragData, cx: &App) -> crate::ter
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_fill_leaves_out_coloured_cells() {
+        // Padding 4, cells 10 wide, row from 0 to 100: coloured columns 1..3 and 5.
+        let gaps = fill_gaps(0.0, 100.0, 4.0, 10.0, [(1, 2), (5, 1)].into_iter());
+        assert_eq!(gaps, vec![(0.0, 14.0), (34.0, 54.0), (64.0, 100.0)]);
+        // No coloured cells: the whole row; a row all coloured past the edges: nothing.
+        assert_eq!(
+            fill_gaps(0.0, 100.0, 4.0, 10.0, std::iter::empty()),
+            vec![(0.0, 100.0)]
+        );
+        assert!(fill_gaps(0.0, 100.0, 0.0, 10.0, [(0, 12)].into_iter()).is_empty());
+    }
 
     #[test]
     fn coloured_cell_backgrounds_follow_the_window_opacity() {
