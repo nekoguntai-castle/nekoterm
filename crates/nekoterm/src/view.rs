@@ -329,6 +329,14 @@ fn with_alpha(mut c: gpui::Hsla, a: f32) -> gpui::Hsla {
     c
 }
 
+/// The fill of a cell a program gave its own background colour (a tmux status line or theme, a
+/// highlighted line): drawn at the same opacity as the default background, so a see-through
+/// window stays see-through under a program that paints every cell. Selection, search marks and
+/// the cursor are drawn separately and stay solid.
+fn cell_bg_fill(c: gpui::Hsla, bg_alpha: f32) -> gpui::Hsla {
+    with_alpha(c, c.a.min(bg_alpha))
+}
+
 /// Should the cursor blink timer exist right now? Every condition must hold, so an
 /// unfocused window, a background tab, a finished session or a hidden cursor costs no wake-ups.
 pub fn blink_wanted(
@@ -4928,7 +4936,7 @@ fn paint_grid(
                 point(origin.x + cw * span.col as f32, y),
                 size(cw * span.cols as f32, lh),
             );
-            window.paint_quad(fill(b, span.color));
+            window.paint_quad(fill(b, cell_bg_fill(span.color, bg_alpha)));
         }
         while mark_idx < marks.len() && marks[mark_idx].0 < r {
             mark_idx += 1;
@@ -5375,6 +5383,25 @@ fn hover_of_files_drag(d: &crate::files::rows::DragData, cx: &App) -> crate::ter
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coloured_cell_backgrounds_follow_the_window_opacity() {
+        // Seen under tmux: cells with their own background stayed solid in a see-through window.
+        let c = gpui::hsla(0.3, 0.5, 0.2, 1.0);
+        assert_eq!(cell_bg_fill(c, 0.6).a, 0.6);
+        assert_eq!(
+            cell_bg_fill(c, 1.0).a,
+            1.0,
+            "a solid window keeps them solid"
+        );
+        let faint = gpui::hsla(0.3, 0.5, 0.2, 0.4);
+        assert_eq!(
+            cell_bg_fill(faint, 0.6).a,
+            0.4,
+            "never more opaque than the colour itself"
+        );
+        assert_eq!(cell_bg_fill(c, 0.6).h, c.h);
+    }
 
     /// D-3: the row snapshot taken under the terminal lock shares the hyperlink text of the
     /// cells; it does not copy the URI of every linked cell on screen.
