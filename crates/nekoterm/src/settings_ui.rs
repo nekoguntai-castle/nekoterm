@@ -5342,14 +5342,7 @@ impl SettingsDialog {
                     .flex()
                     .flex_wrap()
                     .gap(px(8.0))
-                    .child(button(
-                        "theme-apply",
-                        "Apply",
-                        ButtonKind::Primary,
-                        self.pick.pending(&self.s.theme_id),
-                        p,
-                        cx.listener(|this, _e, _w, cx| this.apply_theme(cx)),
-                    ))
+                    // Apply for a previewed theme is in the footer, in the row with Close.
                     .child(button(
                         "theme-dup",
                         "Duplicate",
@@ -6396,10 +6389,17 @@ impl Render for SettingsDialog {
                     .child(right),
             )
             .into_any_element();
+        // A theme picked but not yet saved: "Apply theme" in the row with Close (the owner's rule:
+        // a page's Apply sits in the same row as Close), and it is the main button until used.
+        let theme_pending = self.pick.pending(&self.s.theme_id);
         let close = button(
             "settings-close",
             crate::i18n::t(locale, crate::i18n::Msg::BtnClose),
-            ButtonKind::Primary,
+            if theme_pending {
+                ButtonKind::Secondary
+            } else {
+                ButtonKind::Primary
+            },
             true,
             &p,
             cx.listener(|this, _e: &ClickEvent, _w, cx| this.close(cx)),
@@ -6407,6 +6407,16 @@ impl Render for SettingsDialog {
         let mut footer = div().flex().flex_row().gap(px(8.0));
         if let Some(r) = self.revert_button(&p, cx) {
             footer = footer.child(r);
+        }
+        if theme_pending {
+            footer = footer.child(button(
+                "theme-apply",
+                "Apply theme",
+                ButtonKind::Primary,
+                true,
+                &p,
+                cx.listener(|this, _e: &ClickEvent, _w, cx| this.apply_theme(cx)),
+            ));
         }
         let footer = footer.child(close).into_any_element();
         let grips = self.resize_grips((dialog_w, dialog_h), &p, cx);
