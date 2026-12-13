@@ -3,7 +3,7 @@
 //! forwarding gated by focus and view-only mode, password prompt, and disconnect banner.
 
 use crate::app;
-use crate::banner::{Click, DownBanner, EditForm};
+use crate::banner::{CertChange, Click, DownBanner, EditForm};
 use crate::disconnect::{self, Action, FormKind, KeyOutcome, Mods, Reason};
 use crate::pane_question::{Kind, Question, QuestionId};
 use crate::session_down::StartKind;
@@ -1460,6 +1460,7 @@ impl RemoteDesktopView {
         let Some(svc) = app::services(cx) else {
             return;
         };
+        self.down_state.review_open = false;
         let (host, port) = (self.plan.host.clone(), self.plan.port);
         let mut outcome = Err("not run".to_string());
         let res = svc.store().update_settings(|s| {
@@ -1732,6 +1733,41 @@ impl RemoteDesktopView {
         self.down() && self.down_state.edit.is_some()
     }
 
+    /// The certificate Review window is open: only while the tab is down for a changed
+    /// certificate, so a new attempt or another reason can never leave it behind.
+    fn review_open(&self) -> bool {
+        self.down_state.review_open
+            && matches!(self.phase, Phase::Down(Reason::RdpCertChanged { .. }))
+    }
+
+    /// A window holds the keyboard for this banner (the edit form or the certificate review): the
+    /// letters and Enter do nothing meanwhile.
+    fn window_open(&self) -> bool {
+        self.edit_open() || self.review_open()
+    }
+
+    /// Reconnect, as R, Enter and the first button ask for it. For a changed certificate it opens
+    /// the Review window instead: connecting again would only meet the same certificate, and
+    /// trusting it takes a click on the window's own button.
+    fn reconnect_or_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.phase, Phase::Down(Reason::RdpCertChanged { .. })) {
+            self.down_state.banner_aside = false;
+            self.down_state.review_open = true;
+            cx.emit(RemoteDesktopViewEvent::WantsFocus);
+            cx.notify();
+        } else {
+            self.ask_reconnect(window, cx);
+        }
+    }
+
+    fn close_review(&mut self, cx: &mut Context<Self>) {
+        if self.down_state.review_open {
+            self.down_state.review_open = false;
+            cx.emit(RemoteDesktopViewEvent::WantsFocus);
+            cx.notify();
+        }
+    }
+
     fn form_kind(&self) -> FormKind {
         match self.plan.protocol {
             RemoteDesktopProtocol::Rdp => FormKind::Rdp,
@@ -1791,17 +1827,27 @@ impl RemoteDesktopView {
             return None;
         };
         let shape = self.with_banner(reason.clone(), |m| crate::banner::down_banner_shape(&m));
-        let fits = self.pane_size.is_none_or(|s| {
-            crate::pane_question::fits(
-                &shape,
-                self.settings.font_size,
-                f32::from(s.width),
-                f32::from(s.height) - BAR_HEIGHT,
-            )
-        });
+        // The edit form and the certificate review are always windows: a banner holds no text
+        // field, and trusting a certificate is never a banner button.
+        let kind = if self.edit_open() {
+            Kind::EditRetry
+        } else if self.review_open() {
+            Kind::CertReview
+        } else {
+            Kind::Disconnected
+        };
+        let fits = kind == Kind::Disconnected
+            && self.pane_size.is_none_or(|s| {
+                crate::pane_question::fits(
+                    &shape,
+                    self.settings.font_size,
+                    f32::from(s.width),
+                    f32::from(s.height) - BAR_HEIGHT,
+                )
+            });
         Some(Question {
             id,
-            kind: Kind::Disconnected,
+            kind,
             fits,
             set_aside: self.down_state.banner_aside && !self.edit_open(),
         })
@@ -1866,11 +1912,11 @@ impl RemoteDesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !disconnect::letters_active(self.down(), self.edit_open(), self.reconnecting()) {
+        if !disconnect::letters_active(self.down(), self.window_open(), self.reconnecting()) {
             return;
         }
         match a {
-            Action::Reconnect => self.ask_reconnect(window, cx),
+            Action::Reconnect => self.reconnect_or_review(window, cx),
             Action::Edit => self.open_edit(key.unwrap_or('e'), window, cx),
             Action::Close => {
                 self.down_state.answer_banner(self.down());
@@ -1979,7 +2025,16 @@ impl RemoteDesktopView {
             Click::CancelAutoReconnect => {}
             Click::Submit => self.submit_edit(window, cx),
             Click::Back => self.close_edit(cx),
-            Click::TrustCertificate => self.trust_new_certificate(window, cx),
+            Click::TrustCertificate => {
+                if self.review_open() {
+                    self.trust_new_certificate(window, cx)
+                }
+            }
+            Click::CloseReview => self.close_review(cx),
+            Click::ToggleDetails => {
+                self.down_state.details_open = !self.down_state.details_open;
+                cx.notify();
+            }
         }
     }
 
@@ -1993,11 +2048,12 @@ impl RemoteDesktopView {
         } else {
             disconnect::form_hint(bm, private)
         };
-        let mut notes = Vec::new();
+        let notes = Vec::new();
+        let mut more = Vec::new();
         if self.credential_source() == CredentialSource::TypedThisTab
             && self.plan.bookmark_id.is_none()
         {
-            notes.push("Reconnecting sends the password you typed in this tab.".into());
+            more.push("Reconnecting sends the password you typed in this tab.".into());
         }
         // An edited tab is no longer the bookmark's: there is nothing to compare with.
         if self.bookmark_id().is_some() {
@@ -2006,18 +2062,28 @@ impl RemoteDesktopView {
                 // Auto-resize is RDP-only; a VNC tab never shows it.
                 start.auto_resize = self.toggles.auto_resize;
             }
-            notes.extend(toggle_difference_notes(self.toggles, start));
+            more.extend(toggle_difference_notes(self.toggles, start));
         }
+        let cert = match &self.phase {
+            Phase::Down(Reason::RdpCertChanged { old, new }) => Some(CertChange {
+                pinned: old.as_str(),
+                presented: new.as_str(),
+            }),
+            _ => None,
+        };
         f(DownBanner {
             shown: &shown,
             notes,
+            more,
             reconnect_to,
             pending: self.reconnecting(),
             wait,
             auto_reconnect: None,
             form: self.down_state.edit.as_ref(),
             hint,
-            offer_trust: matches!(self.phase, Phase::Down(Reason::RdpCertChanged { .. })),
+            cert,
+            review_open: self.review_open(),
+            details_open: self.down_state.details_open,
         })
     }
 
@@ -2071,6 +2137,15 @@ impl RemoteDesktopView {
             return;
         }
         cx.stop_propagation();
+        if self.review_open() {
+            // Cancel is the default: Esc and Enter both close the review without trusting
+            // anything; only a click on its own button trusts the certificate.
+            let enter = ks.key == "enter" && !m.control && !m.alt && !m.platform && !m.shift;
+            if (esc || enter) && !ev.is_held {
+                self.close_review(cx);
+            }
+            return;
+        }
         if esc && Kind::Disconnected.esc() == crate::pane_question::Esc::NotNow {
             self.down_state.banner_aside = true;
             cx.emit(RemoteDesktopViewEvent::WantsFocus);
@@ -2083,7 +2158,7 @@ impl RemoteDesktopView {
             platform: m.platform,
         };
         let counts = self.press_gate(cx);
-        if !disconnect::letters_active(self.down(), self.edit_open(), self.reconnecting()) {
+        if !disconnect::letters_active(self.down(), self.window_open(), self.reconnecting()) {
             return;
         }
         match disconnect::key_outcome(&ks.key, mods, ev.is_held) {
@@ -2095,7 +2170,7 @@ impl RemoteDesktopView {
             KeyOutcome::Swallow => {}
             KeyOutcome::Pass => {
                 if disconnect::enter_reconnects(&ks.key, m.shift, mods, ev.is_held) && counts {
-                    self.ask_reconnect(window, cx);
+                    self.reconnect_or_review(window, cx);
                 }
             }
         }
@@ -2272,7 +2347,7 @@ impl RemoteDesktopView {
     }
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.down() && !self.edit_open() {
+        if self.down() && !self.window_open() {
             if !crate::ui::focus::terminal_accepts_input(window, cx) {
                 return;
             }
@@ -2284,7 +2359,7 @@ impl RemoteDesktopView {
                 platform: m.platform,
             };
             let counts = self.press_gate(cx);
-            if !disconnect::letters_active(self.down(), self.edit_open(), self.reconnecting()) {
+            if !disconnect::letters_active(self.down(), self.window_open(), self.reconnecting()) {
                 return;
             }
             match disconnect::key_outcome(&ks.key, mods, ev.is_held) {
@@ -2301,7 +2376,7 @@ impl RemoteDesktopView {
                 }
                 KeyOutcome::Pass => {
                     if disconnect::enter_reconnects(&ks.key, m.shift, mods, ev.is_held) && counts {
-                        self.ask_reconnect(window, cx);
+                        self.reconnect_or_review(window, cx);
                         cx.stop_propagation();
                     }
                     return;
@@ -2993,15 +3068,16 @@ mod tests {
                 new: "SHA256:new".into()
             }
         );
+        // The banner's line is short; the fingerprints are in the Review window (the view hands
+        // them to it from this reason) and the explanation behind Details.
         let head = r.headline();
-        assert!(
-            head.contains("SHA256:old") && head.contains("SHA256:new"),
-            "{head}"
-        );
+        assert!(!head.contains("SHA256"), "{head}");
         assert!(!crate::reconnect::is_retryable_reason(&r));
         // The username goes out in the X.224 request before TLS: only the password is held back.
-        assert!(head.contains("no password was sent"), "{head}");
-        assert!(!head.contains("no credentials"), "{head}");
+        let said = r.explain().join(" ");
+        assert!(said.contains("No password was sent"), "{said}");
+        assert!(said.contains("user name goes out before TLS"), "{said}");
+        assert!(!said.contains("no credentials"), "{said}");
     }
 
     fn rdp_plan(host: &str, port: u16, user: &str, domain: Option<&str>) -> RemoteDesktopPlan {
