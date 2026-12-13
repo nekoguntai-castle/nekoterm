@@ -779,11 +779,12 @@ impl SettingsDialog {
             p,
             cx,
         );
+        let chrome_hint = chrome_opacity_hint(bg_effect::chrome_opacity(&self.s), p);
         col = col.child(self.setting_row(
             bg_effect::CHROME_OPACITY_KEY,
             form_row(
                 "Sidebar, tabs and toolbar",
-                Some("Their own opacity, apart from the terminal. Solid at 100%".into()),
+                Some(chrome_hint.into()),
                 chrome,
                 p,
             ),
@@ -1196,5 +1197,33 @@ impl SettingsDialog {
             _ => return None,
         };
         Some(el)
+    }
+}
+
+/// The line under the chrome opacity row. Below the palette's `chrome_text_floor` no text colour
+/// keeps 4.5:1 on the chrome when a bright window is behind it, so the row says so.
+fn chrome_opacity_hint(chrome: u8, p: &Palette) -> String {
+    let base = "Their own opacity, apart from the terminal. Solid at 100%";
+    let floor = (p.chrome_text_floor * 100.0).round() as u8;
+    if chrome < floor {
+        format!("{base}. Below {floor}%, their text can be hard to read over a bright window")
+    } else {
+        base.to_string()
+    }
+}
+
+#[cfg(test)]
+mod chrome_hint_tests {
+    use super::*;
+    use nekoterm_store::theme::builtin_themes;
+
+    #[test]
+    fn the_chrome_row_warns_only_below_the_themes_floor() {
+        let p = Palette::from_theme(&builtin_themes()[0]);
+        let floor = (p.chrome_text_floor * 100.0).round() as u8;
+        assert!(floor > bg_effect::MIN_OPACITY && floor < bg_effect::SOLID, "{floor}");
+        assert!(!chrome_opacity_hint(bg_effect::SOLID, &p).contains("hard to read"));
+        assert!(!chrome_opacity_hint(floor, &p).contains("hard to read"));
+        assert!(chrome_opacity_hint(floor - 1, &p).contains(&format!("Below {floor}%")));
     }
 }

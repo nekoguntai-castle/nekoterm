@@ -4223,10 +4223,10 @@ impl Root {
         // The chrome follows the saved theme; a preview shows on the active terminal only.
         let id = appearance::chrome_theme_id(&self.settings);
         let t = appearance::find_theme(&self.themes, &id);
-        // The chrome opacity follows the window, not the theme (`sync_chrome_alpha`).
-        let chrome_alpha = self.palette.chrome_alpha;
+        // The see-through state follows the window, not the theme (`sync_chrome_alpha`).
+        let (chrome_alpha, ground_alpha) = (self.palette.chrome_alpha, self.palette.ground_alpha);
         self.palette = Palette::from_theme(t);
-        self.palette.chrome_alpha = chrome_alpha;
+        self.palette.set_see_through(chrome_alpha, ground_alpha);
         self.look_gen += 1;
         if self.owns_window_globals(window, cx) {
             cx.set_global(self.palette);

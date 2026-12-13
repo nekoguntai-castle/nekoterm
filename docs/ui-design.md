@@ -252,6 +252,17 @@ What the app has to do:
 
 What is verified: unit tests on every OS cover the version gate and the reason strings. On Windows, tests create a real top-level window that is never shown, apply each backdrop and read `DWMWA_SYSTEMBACKDROP_TYPE` back with `DwmGetWindowAttribute`, and check that `None` restores it. What is not verified: the visual result. That was measured in the prototype (above), not with this module inside the app.
 
+### Surface steps
+
+Every fill that is not a terminal asks the palette (`nekoterm-ui/src/ui/palette.rs`) for one of four steps, so the whole window follows the one Look setting and no screen picks its own opacity:
+
+- **Ground** (`Palette::ground`, `ground_ui`): the window opacity of a pane without a profile of its own. Terminals, empty pane areas, and panes that are drawn straight on the window (Welcome, What's new, the notices). `ground_ui` never goes below `ground_text_floor`, the lowest opacity at which `text` keeps 4.5:1 with pure white or pure black behind the window.
+- **Chrome** (`Palette::chrome`): the chrome opacity (tab bar, sidebar, toolbar, status bar).
+- **Sheet** (`Palette::sheet`): cards and rows that carry UI text inside a pane on the ground. The ground plus 8 points, never below `sheet_floor` (at least 0.92; the lowest opacity at which `text_dim` keeps 4.5:1 over white or black behind the window, worked out per theme).
+- **Float** and **Decision** (`Palette::float`, `decision`): toasts, menus, tooltips, the command palette and banners; dialogs, password and host-key prompts and the Security banner. Always opaque: the system blurs only what is behind the window, so a see-through float would show the terminal's text through it, and what the person must read or decide on does not change with the wallpaper.
+
+`Palette::set_see_through(chrome, ground)` is the only way to change the two opacities: it also works `text` and `text_dim` out again so they keep 4.5:1 on every step over white or black behind the window. Below `chrome_text_floor` no colour does, and the chrome opacity row in Settings says so. In a solid window every step is opaque and the text is the theme's own. The owner chose this model on 2026-12-13 from a proposal with mock-ups; the later pieces (Welcome layout, the float look, the focus ring, the radius and type scale, fades) build on it.
+
 ### Performance
 
 - gpui redraws the whole window each frame (no damage regions, per the tracker). A background image is one textured quad per frame; transparency changes composition, not our draw cost. Measured numbers below.

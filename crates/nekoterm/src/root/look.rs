@@ -231,13 +231,19 @@ impl Root {
         before != (self.window.mode, self.window.alpha)
     }
 
-    /// Draw the chrome at its own opacity while the window is see-through (`bg_effect::chrome_alpha`).
+    /// Draw the chrome at its own opacity while the window is see-through (`bg_effect::chrome_alpha`),
+    /// and give the palette the ground's opacity: what a pane without a profile of its own (the
+    /// Welcome and notice panes) is filled at. The palette works its text colours out from both.
     fn sync_chrome_alpha(&mut self, chrome: u8, window: &mut Window, cx: &mut Context<Self>) {
         let alpha = bg_effect::chrome_alpha(self.window.see_through(), chrome);
-        if self.palette.chrome_alpha == alpha {
+        let ground = pane_alpha(
+            &bg_effect::plan_for(&self.resolved_for(&Layers::default())),
+            &self.window,
+        );
+        if self.palette.chrome_alpha == alpha && self.palette.ground_alpha == ground {
             return;
         }
-        self.palette.chrome_alpha = alpha;
+        self.palette.set_see_through(alpha, ground);
         if self.owns_window_globals(window, cx) {
             cx.set_global(self.palette);
         }
