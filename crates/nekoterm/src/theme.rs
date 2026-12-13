@@ -26,6 +26,9 @@ pub struct Theme {
     /// Minimum WCAG contrast of text on its background (0 = leave colours alone). Not part of a
     /// scheme: set per tab from the settings (`readable`).
     pub min_contrast: f32,
+    /// Opacity a cell's own background is drawn at (below 1 in a see-through window; set per tab
+    /// with `min_contrast`). The contrast check measures text against what that cell shows.
+    pub cell_bg_alpha: f32,
 }
 
 const fn rgb(r: u8, g: u8, b: u8) -> Rgb {
@@ -66,6 +69,7 @@ impl Theme {
                 tab_text: rgb(0xe0, 0xe0, 0xe0),
                 tab_text_dim: rgb(0x8a, 0x8a, 0x8a),
                 min_contrast: 0.0,
+                cell_bg_alpha: 1.0,
             },
         }
     }
@@ -90,6 +94,7 @@ impl Theme {
             tab_text: conv(ui.tab_text),
             tab_text_dim: conv(ui.tab_text_dim),
             min_contrast: 0.0,
+            cell_bg_alpha: 1.0,
         }
     }
 

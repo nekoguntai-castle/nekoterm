@@ -19,7 +19,7 @@ use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::selection::SelectionRange;
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Term, TermDamage};
-use alacritty_terminal::vte::ansi::CursorShape;
+use alacritty_terminal::vte::ansi::{CursorShape, Rgb};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
@@ -136,6 +136,24 @@ fn underline_of(flags: Flags) -> Underline {
     }
 }
 
+/// The colour a cell's background shows as: in a see-through window a cell with its own
+/// background is drawn at the window opacity, over the window's own background (the closest
+/// known colour to what is behind). Text contrast is measured against this, not the opaque
+/// colour, or a light bar's text turns dark and is lost on a dark window.
+fn shown_bg(bg: Rgb, theme: &Theme) -> Rgb {
+    let a = theme.cell_bg_alpha.clamp(0.0, 1.0);
+    if a >= 1.0 || bg == theme.background {
+        return bg;
+    }
+    let m = |c: u8, d: u8| (f32::from(c) * a + f32::from(d) * (1.0 - a)).round() as u8;
+    let d = theme.background;
+    Rgb {
+        r: m(bg.r, d.r),
+        g: m(bg.g, d.g),
+        b: m(bg.b, d.b),
+    }
+}
+
 /// The renderer's view of one emulator cell. Pure: no selection, no cursor.
 pub fn cell_view(
     cell: &Cell,
@@ -160,8 +178,8 @@ pub fn cell_view(
         && !flags.intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT));
     if theme.min_contrast > 1.0 && !flags.contains(Flags::HIDDEN) && has_visible_fg {
         fg = match contrast {
-            Some(cache) => cache.ensure(fg, bg),
-            None => crate::readable::ensure(fg, bg, theme.min_contrast),
+            Some(cache) => cache.ensure(fg, shown_bg(bg, theme)),
+            None => crate::readable::ensure(fg, shown_bg(bg, theme), theme.min_contrast),
         };
     }
     if flags.contains(Flags::HIDDEN) {
@@ -819,6 +837,33 @@ mod tests {
             "underlined blank still checks contrast"
         );
         assert_eq!(r.cell(0, 2).style.fg, adjusted, "visible glyph matches");
+    }
+
+    #[test]
+    fn contrast_on_a_coloured_cell_measures_the_see_through_colour() {
+        // A light green bar with light text: on the opaque green the text darkens, but in a
+        // window at 30% the bar shows mostly the dark window, where light text must stay light.
+        let feed = "\x1b[48;2;80;200;120m\x1b[38;2;230;230;230mx";
+        let mut solid = Rig::new(4, 2);
+        solid.theme.min_contrast = 4.5;
+        solid.feed(feed);
+        solid.update();
+        let mut clear = Rig::new(4, 2);
+        clear.theme.min_contrast = 4.5;
+        clear.theme.cell_bg_alpha = 0.3;
+        clear.feed(feed);
+        clear.update();
+        let light = |c: Rgb| u16::from(c.r) + u16::from(c.g) + u16::from(c.b);
+        assert!(
+            light(solid.cell(0, 0).style.fg) < 300,
+            "solid: text darkened on green"
+        );
+        assert!(
+            light(clear.cell(0, 0).style.fg) > 600,
+            "see-through: text stays light"
+        );
+        // The cell keeps its own colour; only the text check uses the shown colour.
+        assert_eq!(clear.cell(0, 0).bg, solid.cell(0, 0).bg);
     }
 
     #[test]
