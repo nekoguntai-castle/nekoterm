@@ -1221,7 +1221,10 @@ mod chrome_hint_tests {
     fn the_chrome_row_warns_only_below_the_themes_floor() {
         let p = Palette::from_theme(&builtin_themes()[0]);
         let floor = (p.chrome_text_floor * 100.0).round() as u8;
-        assert!(floor > bg_effect::MIN_OPACITY && floor < bg_effect::SOLID, "{floor}");
+        assert!(
+            floor > bg_effect::MIN_OPACITY && floor < bg_effect::SOLID,
+            "{floor}"
+        );
         assert!(!chrome_opacity_hint(bg_effect::SOLID, &p).contains("hard to read"));
         assert!(!chrome_opacity_hint(floor, &p).contains("hard to read"));
         assert!(chrome_opacity_hint(floor - 1, &p).contains(&format!("Below {floor}%")));

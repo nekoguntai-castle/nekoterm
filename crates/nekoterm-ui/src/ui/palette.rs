@@ -183,8 +183,8 @@ pub struct Palette {
     pub chrome_text_floor: f32,
     /// `text` and `text_dim` as the theme gives them for a solid window. The drawn ones are worked
     /// out again from these whenever the see-through state changes.
-    solid_text: Color,
-    solid_text_dim: Color,
+    pub(crate) solid_text: Color,
+    pub(crate) solid_text_dim: Color,
 }
 
 /// How much more opaque a sheet is than the ground under it.
@@ -959,7 +959,10 @@ mod surface_step_tests {
         let p = Palette::from_theme(&builtin_themes()[0]);
         let mut q = p;
         q.set_see_through(0.6, 0.6);
-        assert_ne!(q.text_dim, p.text_dim, "a see-through chrome moves the dim text");
+        assert_ne!(
+            q.text_dim, p.text_dim,
+            "a see-through chrome moves the dim text"
+        );
         q.set_see_through(1.0, 1.0);
         assert_eq!(q, p);
     }
