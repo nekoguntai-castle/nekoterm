@@ -2,11 +2,11 @@
 
 - Session: Windows
 - Branch: `feat/surface-steps`
-- State: in progress
+- State: in review
 - Started: 2026-12-13
 - Replaces: new (appearance polish, piece 1 of 6)
 - Follows: none
-- PR: <number, once opened>
+- PR: 351
 
 The palette gains the four surface steps (ground, chrome, sheet, float/decision; `docs/ui-design.md`, "Surface steps") and `set_see_through`, which sets the chrome and ground opacity together and works the text colours out again so they keep 4.5:1 over white or black behind the window. The root gives it the ground opacity next to the chrome opacity. The chrome opacity row in Settings says when the chosen value is below the theme's `chrome_text_floor`. Nothing uses the new steps yet; the only visible change is chrome text that stays readable at a lowered chrome opacity, and the Settings line.
 
