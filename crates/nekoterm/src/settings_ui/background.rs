@@ -48,6 +48,8 @@ pub struct BgUi {
     pub tint_hex: Entity<TextField>,
     /// Whether the tint picker (gradient and swatches) is open under the row.
     pub tint_open: bool,
+    /// Set when the picker opens: the page scrolls it into view on the next draw.
+    pub tint_reveal: std::rc::Rc<std::cell::Cell<bool>>,
     /// The picker's coordinates. Kept here, not read back from the stored colour, so dragging
     /// to black or grey keeps the hue.
     pub tint_hsv: Hsv,
@@ -125,6 +127,7 @@ impl BgUi {
             checks: Default::default(),
             tint_hex,
             tint_open: false,
+            tint_reveal: Default::default(),
             tint_hsv: Hsv::from_rgb(tint.unwrap_or_default()),
             tint_synced: tint,
             tint_drag: drag_owner(),
@@ -723,10 +726,7 @@ impl SettingsDialog {
         let stored = bg_effect::tint(&self.s);
         let shown = stored.unwrap_or(theme_bg);
         let open = self.bg.tint_open;
-        let toggle = cx.listener(|this, _e, _w, cx| {
-            this.bg.tint_open = !this.bg.tint_open;
-            cx.notify();
-        });
+        let toggle = cx.listener(|this, _e, _w, cx| this.bg_tint_toggle(cx));
         let current = Self::bg_tint_chip(
             "bg-tint-current".into(),
             shown,
@@ -753,11 +753,8 @@ impl SettingsDialog {
                     .child(self.bg.tint_hex.clone()),
             )
             .child(
-                Btn::secondary("bg-tint-pick", if open { "Done" } else { "Choose..." }, p).on(cx
-                    .listener(|this, _e, _w, cx| {
-                        this.bg.tint_open = !this.bg.tint_open;
-                        cx.notify();
-                    })),
+                Btn::secondary("bg-tint-pick", if open { "Done" } else { "Choose..." }, p)
+                    .on(cx.listener(|this, _e, _w, cx| this.bg_tint_toggle(cx))),
             )
             .child(
                 Btn::secondary("bg-tint-theme", "Theme colour", p)
@@ -804,6 +801,8 @@ impl SettingsDialog {
                 .flex_wrap()
                 .gap(px(6.0))
                 .w(px(7.0 * 28.0))
+                // Rows of swatches sit together at the top, not spread down the picker's height.
+                .content_start()
                 .flex_none();
             chips = chips.child(Self::bg_tint_chip(
                 "bg-tint-swatch-theme".into(),
@@ -826,18 +825,43 @@ impl SettingsDialog {
                     cx.listener(move |this, _e, _w, cx| this.bg_tint_swatch(Some(c), theme_bg, cx)),
                 ));
             }
+            let reveal = self.bg.tint_reveal.clone();
+            let handle = self.scroll.clone();
             col = col.child(
                 div()
+                    .relative()
                     .hbox()
                     .flex_wrap()
+                    .items_start()
                     .gap_x(px(12.0))
                     .gap_y(px(8.0))
                     .pt(px(4.0))
                     .child(picker)
-                    .child(chips),
+                    .child(chips)
+                    // Just opened: scroll the page so the whole picker shows.
+                    .child(
+                        gpui::canvas(
+                            move |bounds, window, _cx| {
+                                if reveal.replace(false) {
+                                    crate::ui::scroll::ensure_visible(&handle, bounds);
+                                    crate::ui::scroll::redraw_after_this_frame(window);
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full(),
+                    ),
             );
         }
         col
+    }
+
+    /// Open or close the tint picker; opening scrolls it into view.
+    fn bg_tint_toggle(&mut self, cx: &mut Context<Self>) {
+        self.bg.tint_open = !self.bg.tint_open;
+        self.bg.tint_reveal.set(self.bg.tint_open);
+        cx.notify();
     }
 
     fn bg_image_row(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
