@@ -29,6 +29,29 @@ pub const MACOS_TRAFFIC_LIGHT_INSET: f32 = 78.0;
 /// Width of each custom window caption button (Minimize, Maximize/Restore, Close).
 pub const CAPTION_BUTTON_WIDTH: f32 = 36.0;
 
+/// Width of each native caption button Windows 11 draws (logical px). Windows keeps drawing its own
+/// buttons behind the window, flush right, so on Windows NekoTerm's buttons are this wide and solid:
+/// otherwise the native ones show through a see-through tab bar beside them.
+pub const WINDOWS_CAPTION_BUTTON_WIDTH: f32 = 46.0;
+
+/// Width of each caption button on `os` (see [`WINDOWS_CAPTION_BUTTON_WIDTH`]).
+pub const fn caption_button_width(os: TitlebarOs) -> f32 {
+    match os {
+        TitlebarOs::Windows => WINDOWS_CAPTION_BUTTON_WIDTH,
+        TitlebarOs::MacOs | TitlebarOs::Linux => CAPTION_BUTTON_WIDTH,
+    }
+}
+
+/// Ground of the caption buttons. On Windows it is always solid, whatever the chrome opacity, so
+/// the native buttons Windows draws behind the window never show through; elsewhere it follows
+/// the bar.
+pub fn caption_ground(p: &Palette, os: TitlebarOs) -> gpui::Hsla {
+    match os {
+        TitlebarOs::Windows => hsla(p.panel),
+        TitlebarOs::MacOs | TitlebarOs::Linux => p.chrome_inner(p.panel),
+    }
+}
+
 /// Minimum guaranteed empty drag handle width kept outside the scrollable tab strip when
 /// window dragging is active, so the window stays draggable even when many tabs overflow.
 pub const MIN_DRAG_SPACER_WIDTH: f32 = 28.0;
@@ -302,11 +325,12 @@ pub fn window_controls(
     }
     let p = *p;
     let (min_max_fg, close_fg, close_hover_bg) = caption_colors(&p);
+    let button_w = caption_button_width(layout.os);
 
     let min_btn = div()
         .id("win-minimize")
         .debug_selector(|| "win-minimize".to_string())
-        .w(px(CAPTION_BUTTON_WIDTH))
+        .w(px(button_w))
         .h_full()
         .flex_none()
         .flex()
@@ -332,7 +356,7 @@ pub fn window_controls(
     let mut max_btn = div()
         .id("win-maximize")
         .debug_selector(|| "win-maximize".to_string())
-        .w(px(CAPTION_BUTTON_WIDTH))
+        .w(px(button_w))
         .h_full()
         .flex_none()
         .flex()
@@ -362,7 +386,7 @@ pub fn window_controls(
     let close_btn = div()
         .id("win-close")
         .debug_selector(|| "win-close".to_string())
-        .w(px(CAPTION_BUTTON_WIDTH))
+        .w(px(button_w))
         .h_full()
         .flex_none()
         .flex()
@@ -387,7 +411,7 @@ pub fn window_controls(
             .items_center()
             .h_full()
             .flex_none()
-            .bg(p.chrome_inner(p.panel))
+            .bg(caption_ground(&p, layout.os))
             .child(min_btn)
             .child(max_btn)
             .child(close_btn),
@@ -398,9 +422,12 @@ pub fn window_controls(
 /// modal titlebar overlay instead of the underlying tab bar, preventing layout jump or duplicate
 /// control IDs.
 pub fn window_controls_spacer(layout: TitlebarLayout) -> Option<Div> {
-    layout
-        .show_window_controls
-        .then(|| div().w(px(3.0 * CAPTION_BUTTON_WIDTH)).h_full().flex_none())
+    layout.show_window_controls.then(|| {
+        div()
+            .w(px(3.0 * caption_button_width(layout.os)))
+            .h_full()
+            .flex_none()
+    })
 }
 
 /// Transparent top-bar overlay mounted above modal and palette scrims when custom titlebar chrome
@@ -671,6 +698,28 @@ mod tests {
         );
         assert_eq!(window_decorations(TitlebarOs::MacOs, true), None);
         assert_eq!(window_decorations(TitlebarOs::Windows, true), None);
+    }
+
+    /// Windows keeps drawing its own Minimize / Maximize / Close behind the window (46 px each,
+    /// flush right). Under a see-through tab bar they showed through beside NekoTerm's buttons, so
+    /// on Windows the caption buttons are as wide as the native ones and sit on a solid ground.
+    #[test]
+    fn windows_caption_buttons_cover_the_native_ones_under_a_see_through_tab_bar() {
+        assert_eq!(caption_button_width(TitlebarOs::Windows), 46.0);
+        assert_eq!(
+            caption_button_width(TitlebarOs::Linux),
+            CAPTION_BUTTON_WIDTH
+        );
+        let t = &nekoterm_store::theme::builtin_themes()[0];
+        let mut p = Palette::from_theme(t);
+        p.set_see_through(0.5, 0.5);
+        assert_eq!(caption_ground(&p, TitlebarOs::Windows), hsla(p.panel));
+        assert_eq!(caption_ground(&p, TitlebarOs::Windows).a, 1.0);
+        // Linux CSD draws no native buttons: the controls stay see-through with the bar.
+        assert_eq!(
+            caption_ground(&p, TitlebarOs::Linux),
+            p.chrome_inner(p.panel)
+        );
     }
 
     #[test]
