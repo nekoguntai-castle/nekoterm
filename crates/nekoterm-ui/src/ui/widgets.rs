@@ -103,11 +103,15 @@ pub enum ButtonKind {
 /// Width of the keyboard focus ring in pixels.
 pub const RING_WIDTH: f32 = 2.0;
 
+/// The gap between an element and its ring, in the colour of a dialog: it keeps the ring a crisp
+/// line apart from the element (a primary button's fill and the ring do not run together).
+pub const RING_GAP: f32 = 1.0;
+
 /// Blur of the ring's shadow. gpui's shadow shader (DirectX and Vulkan alike) sums samples taken
 /// over plus or minus three blurs, so a blur of 0 sums nothing and the shadow is not drawn at all:
-/// every focus ring was invisible (rc.4 on-screen item 6). A 1 px blur with one more px of spread
-/// keeps a solid core of the ring's width.
-pub const RING_BLUR: f32 = 1.0;
+/// every focus ring was invisible (rc.4 on-screen item 6). Half a pixel keeps the edge crisp (the
+/// old 1 px blur read as a glow) while still being drawn.
+pub const RING_BLUR: f32 = 0.5;
 
 /// A focus ring of `width` px as a box shadow around the element (see [`RING_BLUR`]).
 pub fn ring_shadow(color: gpui::Hsla, width: f32) -> gpui::BoxShadow {
@@ -139,11 +143,16 @@ fn has_own_fill(base: &gpui::StyleRefinement) -> bool {
 pub(crate) fn ring_refinement(
     base: &gpui::StyleRefinement,
     ring: gpui::Hsla,
+    gap: gpui::Hsla,
     edge: bool,
 ) -> gpui::StyleRefinement {
     let mut s = gpui::StyleRefinement::default();
     if has_own_fill(base) {
-        s.box_shadow = Some(vec![ring_shadow(ring, RING_WIDTH)]);
+        // gpui paints the shadows in order: the ring first, the gap over its inner part.
+        s.box_shadow = Some(vec![
+            ring_shadow(ring, RING_GAP + RING_WIDTH),
+            ring_shadow(gap, RING_GAP),
+        ]);
         if edge {
             s.border_color = Some(ring);
         }
@@ -161,7 +170,10 @@ pub fn focus_ring<E: InteractiveElement + Styled + StatefulInteractiveElement>(
 ) -> E {
     // Outside a filled element, so a selected state drawn on its own border or fill stays
     // visible inside the ring; 2 px, and layout does not move.
-    let f = ring_refinement(el.style(), hsla(p.focus_ring), false);
+    if !p.focus_visible {
+        return el;
+    }
+    let f = ring_refinement(el.style(), hsla(p.focus_ring), hsla(p.raised), false);
     el.focus(move |_| f)
 }
 
@@ -173,7 +185,10 @@ pub fn focus_ring_edge<E: InteractiveElement + Styled + StatefulInteractiveEleme
     mut el: E,
     p: &Palette,
 ) -> E {
-    let f = ring_refinement(el.style(), hsla(p.focus_ring), true);
+    if !p.focus_visible {
+        return el;
+    }
+    let f = ring_refinement(el.style(), hsla(p.focus_ring), hsla(p.raised), true);
     el.focus(move |_| f)
 }
 
@@ -183,6 +198,9 @@ pub fn focus_ring_inside<E: InteractiveElement + Styled + StatefulInteractiveEle
     el: E,
     p: &Palette,
 ) -> E {
+    if !p.focus_visible {
+        return el;
+    }
     let ring = hsla(p.focus_ring);
     el.focus(move |s| s.border_color(ring))
 }
@@ -1379,7 +1397,7 @@ mod ring_tests {
         p: &Palette,
     ) -> (gpui::StyleRefinement, gpui::StyleRefinement) {
         let base = el.style().clone();
-        let f = ring_refinement(&base, hsla(p.focus_ring), false);
+        let f = ring_refinement(&base, hsla(p.focus_ring), hsla(p.raised), false);
         (base, f)
     }
 
@@ -1447,7 +1465,12 @@ mod ring_tests {
                 &p,
             );
             assert!(has_own_fill(&base));
-            assert_eq!(f.box_shadow.as_ref().map(Vec::len), Some(1));
+            // The ring, then the gap painted over its inner part.
+            let shadows = f.box_shadow.clone().unwrap_or_default();
+            assert_eq!(shadows.len(), 2);
+            assert_eq!(shadows[0].color, hsla(p.focus_ring));
+            assert_eq!(shadows[1].color, hsla(p.raised));
+            assert!(shadows[0].spread_radius > shadows[1].spread_radius);
             assert!(f.border_color.is_none(), "the button's own edge stays");
         }
     }
