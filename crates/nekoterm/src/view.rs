@@ -5468,8 +5468,10 @@ mod tests {
 
     #[test]
     fn contrast_assumes_the_window_opacity_only_when_it_matters() {
-        let mut s = TermSettings::default();
-        s.bg_alpha = 0.5;
+        let mut s = TermSettings {
+            bg_alpha: 0.5,
+            ..TermSettings::default()
+        };
         assert_eq!(
             s.contrast_bg_alpha(),
             1.0,
