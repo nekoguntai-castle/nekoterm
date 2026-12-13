@@ -51,6 +51,19 @@ pub struct KeychainNames {
     pub may_ask_unlock: bool,
 }
 
+/// Whether the app should keep motion down (no fades): the OS's own setting (Windows: Animation
+/// effects off), or `NEKOTERM_REDUCE_MOTION` set to anything but empty or `0` (the end-to-end
+/// scripts set it, so a screenshot never catches a dialog halfway in).
+pub fn reduce_motion() -> bool {
+    reduce_motion_from(std::env::var_os("NEKOTERM_REDUCE_MOTION").as_deref())
+        || os::system_reduce_motion()
+}
+
+/// The environment half of [`reduce_motion`]. Pure.
+pub fn reduce_motion_from(env: Option<&std::ffi::OsStr>) -> bool {
+    env.is_some_and(|v| !v.is_empty() && v != "0")
+}
+
 /// The names of this OS's password store (the one seam for them; the app never matches on the OS).
 pub fn keychain_names() -> KeychainNames {
     os::keychain_names()
@@ -988,6 +1001,16 @@ pub fn shell_command(line: &str) -> Result<tokio::process::Command, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_reduce_motion_variable_is_off_when_unset_empty_or_zero() {
+        use std::ffi::OsStr;
+        assert!(!reduce_motion_from(None));
+        assert!(!reduce_motion_from(Some(OsStr::new(""))));
+        assert!(!reduce_motion_from(Some(OsStr::new("0"))));
+        assert!(reduce_motion_from(Some(OsStr::new("1"))));
+        assert!(reduce_motion_from(Some(OsStr::new("yes"))));
+    }
 
     #[test]
     fn os_descriptions() {

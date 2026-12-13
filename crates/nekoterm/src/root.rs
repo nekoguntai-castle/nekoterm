@@ -4365,6 +4365,9 @@ impl Root {
     /// not one of them: every window has its own, `publish_gate`.)
     pub(crate) fn sync_window_globals(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.publish_gate(window, cx);
+        // The OS motion setting (Windows: Animation effects), read again whenever a window
+        // becomes active, so a change is picked up when the user comes back.
+        crate::ui::motion::set_reduced(nekoterm_core::platform::reduce_motion());
         if !self.owns_window_globals(window, cx) {
             return;
         }

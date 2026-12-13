@@ -1068,6 +1068,12 @@ mod editor_tests {
     }
 }
 
+/// Whether the desktop says to keep motion down. Not read yet on Linux and macOS: animations
+/// stay on (`NEKOTERM_REDUCE_MOTION` turns them off, see `super::reduce_motion`).
+pub(super) fn system_reduce_motion() -> bool {
+    false
+}
+
 #[cfg(target_os = "macos")]
 pub(super) fn keychain_names() -> super::KeychainNames {
     super::KeychainNames {

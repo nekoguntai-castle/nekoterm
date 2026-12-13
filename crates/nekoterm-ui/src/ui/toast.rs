@@ -332,7 +332,8 @@ impl Render for ToastHost {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| this.dismiss(id, cx))),
             );
-            col = col.child(row);
+            // Each toast fades in once, when it first shows (its id is new).
+            col = col.child(crate::ui::motion::fade_in(("toast-fade", id), row));
         }
         col
     }
