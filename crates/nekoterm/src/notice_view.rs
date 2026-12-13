@@ -436,7 +436,8 @@ impl Render for NoticeView {
             .w_full()
             .max_w(px(if welcome { 560.0 } else { 640.0 }))
             .gap(px(10.0))
-            .text_color(hsla(p.text));
+            .text_color(hsla(p.text))
+            .debug_selector(|| "notice-card".into());
         col = if welcome {
             col.px(px(24.0)).py(px(40.0))
         } else {
@@ -597,6 +598,7 @@ impl Render for NoticeView {
                 col =
                     col.child(
                         div()
+                            .debug_selector(|| "notice-actions".into())
                             .flex()
                             .gap(px(8.0))
                             .child(Btn::primary("restored-reconnect", "Reconnect", &p).on(
@@ -629,6 +631,7 @@ impl Render for NoticeView {
                     }
                 }
                 let mut row = div()
+                    .debug_selector(|| "notice-actions".into())
                     .flex_items_center()
                     .gap(px(8.0))
                     .child(
@@ -684,7 +687,10 @@ impl Render for NoticeView {
                         col = col.child(div().text_color(hsla(p.danger)).child(clean));
                     }
                 }
-                let mut row = div().flex_items_center().gap(px(8.0));
+                let mut row = div()
+                    .debug_selector(|| "notice-actions".into())
+                    .flex_items_center()
+                    .gap(px(8.0));
                 if invalid.is_none() {
                     row = row.child(
                         Btn::primary(
@@ -718,11 +724,18 @@ impl Render for NoticeView {
                 let (clean_title, clean_msg) = sanitize_unavailable(title, message);
                 col = col.child(div().text_size(px(20.0)).child(clean_title));
                 col = col.child(div().text_color(hsla(p.text_dim)).child(clean_msg));
-                col = col.child(div().flex().gap(px(8.0)).child(
-                    Btn::secondary("notice-unavailable-close", "Close pane", &p).on(cx.listener(
-                        |_this, _e: &gpui::ClickEvent, _w, cx| cx.emit(NoticeEvent::Close),
-                    )),
-                ));
+                col = col.child(
+                    div()
+                        .debug_selector(|| "notice-actions".into())
+                        .flex()
+                        .gap(px(8.0))
+                        .child(
+                            Btn::secondary("notice-unavailable-close", "Close pane", &p)
+                                .on(cx.listener(|_this, _e: &gpui::ClickEvent, _w, cx| {
+                                    cx.emit(NoticeEvent::Close)
+                                })),
+                        ),
+                );
             }
         }
         let mut root = div()
@@ -894,5 +907,76 @@ mod tests {
 
         let r = TabRecord::new(TabKind::Bookmark { id: "bm1".into() }, "db").unwrap();
         assert_eq!(session_reconnect_status(&r, true), "Connecting...");
+    }
+}
+
+/// Layout of the bordered notice card (gpui test platform; Linux CI only, like the other gpui
+/// tests).
+#[cfg(all(test, not(windows)))]
+mod layout_tests {
+    use super::*;
+    use gpui::{Bounds, Pixels, TestAppContext, VisualTestContext, size};
+
+    fn inside(inner: &Bounds<Pixels>, outer: &Bounds<Pixels>) -> bool {
+        let s = px(0.6);
+        inner.left() >= outer.left() - s
+            && inner.right() <= outer.right() + s
+            && inner.top() >= outer.top() - s
+            && inner.bottom() <= outer.bottom() + s
+    }
+
+    fn card_holds_its_buttons(kind: NoticeKind, width: f32, cx: &mut TestAppContext) {
+        let (_view, cx): (_, &mut VisualTestContext) =
+            cx.add_window_view(|_, cx| NoticeView::new(kind, cx));
+        cx.simulate_resize(size(px(width), px(600.0)));
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let card = cx.debug_bounds("notice-card").expect("card drawn");
+        let actions = cx.debug_bounds("notice-actions").expect("actions drawn");
+        assert!(
+            inside(&actions, &card),
+            "at {width} px the buttons {actions:?} spill out of the card {card:?}"
+        );
+        // The card's own padding stays under the buttons.
+        assert!(
+            card.bottom() - actions.bottom() >= px(16.0),
+            "at {width} px no room under the buttons: card {card:?}, buttons {actions:?}"
+        );
+    }
+
+    fn bookmark() -> TabRecord {
+        TabRecord::new(TabKind::Bookmark { id: "b1".into() }, "archetype").unwrap()
+    }
+
+    // Seen on screen: the Reconnect button hung out of the bottom of the card when the text
+    // above it wrapped (the card was sized as if the text were one line).
+    #[gpui::test]
+    fn a_reconnect_card_holds_its_button_when_the_text_wraps(cx: &mut TestAppContext) {
+        for width in [1200.0, 640.0, 420.0] {
+            card_holds_its_buttons(NoticeKind::Reconnect(bookmark()), width, cx);
+        }
+    }
+
+    #[gpui::test]
+    fn the_other_notice_cards_hold_their_buttons(cx: &mut TestAppContext) {
+        for width in [1200.0, 420.0] {
+            card_holds_its_buttons(
+                NoticeKind::SessionReconnect {
+                    record: bookmark(),
+                    error: Some("the host refused the connection after a long wait".into()),
+                },
+                width,
+                cx,
+            );
+            card_holds_its_buttons(
+                NoticeKind::Unavailable {
+                    title: "gone".into(),
+                    message: "This bookmark was deleted after the layout was saved, so there is nothing to open here.".into(),
+                },
+                width,
+                cx,
+            );
+        }
     }
 }
