@@ -359,6 +359,18 @@ fn fill_gaps(
 }
 
 impl TermSettings {
+    /// The fill of a pane that holds a terminal (SSH, telnet, serial): its theme background at the
+    /// window opacity, and none behind a live terminal in a see-through window, which paints its
+    /// own fill (a second layer would make the pane look solid).
+    pub fn host_fill(&self, background: gpui::Hsla, has_terminal: bool) -> gpui::Hsla {
+        let a = if has_terminal && self.bg_alpha < 1.0 {
+            0.0
+        } else {
+            self.bg_alpha.clamp(0.0, 1.0)
+        };
+        with_alpha(background, a)
+    }
+
     /// The opacity minimum contrast assumes for coloured cells (`Theme::cell_bg_alpha`): the
     /// window opacity only when contrast is on and there is no picture, else 1. Kept at 1 when it
     /// does not matter, so moving the opacity slider does not restyle every row.
@@ -5465,6 +5477,27 @@ fn hover_of_files_drag(d: &crate::files::rows::DragData, cx: &App) -> crate::ter
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_remote_pane_adds_no_second_fill_behind_a_see_through_terminal() {
+        let bg = gpui::hsla(0.6, 0.2, 0.15, 1.0);
+        let mut s = TermSettings {
+            bg_alpha: 0.8,
+            ..TermSettings::default()
+        };
+        assert_eq!(
+            s.host_fill(bg, true).a,
+            0.0,
+            "the terminal paints its own fill"
+        );
+        assert_eq!(
+            s.host_fill(bg, false).a,
+            0.8,
+            "connecting: the pane itself is see-through"
+        );
+        s.bg_alpha = 1.0;
+        assert_eq!(s.host_fill(bg, true).a, 1.0);
+    }
 
     #[test]
     fn contrast_assumes_the_window_opacity_only_when_it_matters() {

@@ -2057,7 +2057,7 @@ impl Render for StreamView {
             .relative()
             .size_full()
             .vbox()
-            .bg(hsla(bgc))
+            .bg(self.settings.host_fill(hsla(bgc), self.term.is_some()))
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::on_key));
         root = root.child(self.bar(&pal, cx));
