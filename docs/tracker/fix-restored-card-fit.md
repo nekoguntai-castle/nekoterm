@@ -6,7 +6,7 @@
 - Started: 2026-12-13
 - Replaces: new (owner's rc testing: the Reconnect button of a restored tab hung out of the bottom of its card)
 - Follows: none
-- PR: <number>
+- PR: 362
 
 The Reconnect, restored session and unavailable placeholders are one bordered card. When the
 card's text wrapped, the card was laid out as if it were one line, so the buttons hung out of
