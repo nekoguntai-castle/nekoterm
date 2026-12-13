@@ -288,7 +288,18 @@ impl Render for ToastHost {
                 .float_frame(&p, crate::ui::widgets::FLOAT_RADIUS)
                 .text_size(px(13.0))
                 .text_color(hsla(p.text))
-                .child(div().w(px(4.0)).h_full().min_h(px(32.0)).bg(hsla(bar)))
+                // The level mark: a short bar inset from the rounded edge (a full-height strip
+                // would poke out of the frame's corners, which do not clip).
+                .min_h(px(32.0))
+                .child(
+                    div()
+                        .flex_none()
+                        .ml(px(8.0))
+                        .w(px(3.0))
+                        .h(px(18.0))
+                        .rounded_full()
+                        .bg(hsla(bar)),
+                )
                 .child(div().flex_1().min_w_0().py_2().child(t.text.clone()));
             if let Some(label) = t.action.clone() {
                 row = row.child(
