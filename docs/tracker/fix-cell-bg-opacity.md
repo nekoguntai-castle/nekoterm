@@ -6,7 +6,7 @@
 - Started: 2026-12-13
 - Replaces: new
 - Follows: none
-- PR: <number, once opened>
+- PR: 359
 
 Under a see-through look only the terminal's default background took the window opacity; a cell
 a program gave its own background colour was drawn solid. tmux paints its status line that way,
