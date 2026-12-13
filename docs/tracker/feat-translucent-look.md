@@ -6,7 +6,7 @@
 - Started: 2026-12-13
 - Replaces: new
 - Follows: none
-- PR: not opened yet
+- PR: 360
 
 The Look tiles were Solid, Frosted, Tinted, Clear and Image, with a second "Window effect" row that repeated the Frosted, Tinted and Clear choice. Now there are three tiles (Solid, Translucent, Image) and one choice, "Behind the window": Blur (Windows Acrylic, stored `acrylic`, the default), Wallpaper tint (Windows Mica, stored `mica`) or None (plain see-through, stored `clear`, the old Clear).
 
