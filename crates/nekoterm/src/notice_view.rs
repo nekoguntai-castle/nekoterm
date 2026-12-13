@@ -433,10 +433,12 @@ impl Render for NoticeView {
         // its cards on sheets; the other notices are one sheet (their text is mostly dim).
         let mut col = div()
             .vbox()
-            .w_full()
-            // Never squeezed below its content (the Welcome tab scrolls instead).
-            .flex_none()
-            .max_w(px(if welcome { 560.0 } else { 640.0 }))
+            // Its width comes from the flex basis (shrinking in a narrow pane), not from a
+            // max width: a card clamped by max_w was given its height for a wider width, so when
+            // its text wrapped further the buttons hung out of the bottom of the card.
+            .flex_basis(px(if welcome { 560.0 } else { 640.0 }))
+            .flex_shrink()
+            .min_w_0()
             .gap(px(10.0))
             .text_color(hsla(p.text))
             .debug_selector(|| "notice-card".into());
@@ -751,11 +753,9 @@ impl Render for NoticeView {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .size_full()
-            // A column, so the card gets its width from the pane before its height is worked
-            // out: in a row the card was measured with its text on one line, and when the text
-            // wrapped the buttons hung out of the bottom of the card.
-            .vbox()
-            .items_center()
+            .flex()
+            .justify_center()
+            .items_start()
             .bg(p.ground_ui(p.bg));
         if welcome {
             root = root.overflow_y_scroll();
