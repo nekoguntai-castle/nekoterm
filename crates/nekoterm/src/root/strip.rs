@@ -267,7 +267,7 @@ impl Root {
                 .min_w(px(14.0))
                 .h(px(14.0))
                 .px(px(3.0))
-                .rounded(px(7.0))
+                .rounded_full()
                 .bg(hsla(bg))
                 .text_color(hsla(crate::ui::palette::text_on(bg)))
                 .text_size(px(10.0))

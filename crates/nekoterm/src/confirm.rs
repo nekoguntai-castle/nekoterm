@@ -7,6 +7,7 @@ use crate::app::{AppRequest, ConfirmSpec, PromptSpec};
 use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
+use crate::ui::scale::{R_CONTROL, T_CAPTION, T_SMALL};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::{Btn, ButtonKind, button};
@@ -481,7 +482,7 @@ impl Render for ConfirmDialog {
                 .p(px(8.0))
                 .border_1()
                 .border_color(hsla(p.border))
-                .rounded(px(4.0))
+                .rounded(px(R_CONTROL))
                 .bg(hsla(p.input_bg));
             for l in &self.spec.details {
                 let color = if l.danger { p.danger } else { p.text };
@@ -490,7 +491,7 @@ impl Render for ConfirmDialog {
                         .vbox()
                         .child(
                             div()
-                                .text_size(px(11.0))
+                                .text_size(px(T_CAPTION))
                                 .text_color(hsla(p.text_dim))
                                 .child(crate::ui::display::display_text(&l.label, 120)),
                         )
@@ -507,7 +508,7 @@ impl Render for ConfirmDialog {
                     .gap(px(4.0))
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(T_SMALL))
                             .text_color(hsla(p.danger))
                             .child(crate::ui::display::display_text(&req.prompt, 160)),
                     )

@@ -9,6 +9,7 @@ use crate::ui::in_flight::InFlight;
 use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::panes::{Axis, Layout, PaneId};
+use crate::ui::scale::{T_BODY, T_SMALL};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toast::ToastLevel;
@@ -694,7 +695,7 @@ impl Render for SaveLayoutDialog {
             .child(self.field.clone())
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.text_dim))
                     .child(summary),
             )
@@ -923,7 +924,7 @@ impl Render for LayoutParamsDialog {
                 .gap(px(4.0))
                 .child(
                     div()
-                        .text_size(px(12.5))
+                        .text_size(px(T_BODY))
                         .text_color(hsla(p.text))
                         .child(display_text(&param.name, 64)),
                 )
@@ -957,7 +958,7 @@ impl Render for LayoutParamsDialog {
             .child(
                 div()
                     .flex_none()
-                    .text_size(px(12.5))
+                    .text_size(px(T_BODY))
                     .text_color(hsla(p.text_dim))
                     .child(format!("Fill in parameters for \"{}\":", self.layout_name)),
             )
@@ -967,7 +968,7 @@ impl Render for LayoutParamsDialog {
             body = body.child(
                 div()
                     .flex_none()
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.warn))
                     .child("This layout runs startup commands or custom programs in local panes."),
             );

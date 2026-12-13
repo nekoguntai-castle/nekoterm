@@ -12,6 +12,7 @@ use crate::ui::display::title_text;
 use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
+use crate::ui::scale::{T_CAPTION, T_SMALL};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::{Btn, message_slot};
 use gpui::{
@@ -242,7 +243,7 @@ impl Render for DropUploadDialog {
                     .gap(px(2.0))
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(T_CAPTION))
                             .text_color(hsla(p.text_dim))
                             .child("Files to upload"),
                     )
@@ -254,14 +255,14 @@ impl Render for DropUploadDialog {
                     .gap(px(4.0))
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(T_SMALL))
                             .text_color(hsla(p.text))
                             .child("Remote folder"),
                     )
                     .child(self.field.clone())
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(T_CAPTION))
                             .text_color(hsla(hint_color))
                             .child(hint_text),
                     ),

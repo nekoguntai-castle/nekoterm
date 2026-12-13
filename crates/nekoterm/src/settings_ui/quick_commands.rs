@@ -13,6 +13,7 @@ use crate::app::{AppRequest, ConfirmSpec, DialogKind, with_store};
 use crate::ui::combo::{Combo, ComboEvent};
 use crate::ui::display::display_text;
 use crate::ui::palette::{Palette, hsla};
+use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION};
 use crate::ui::select::{Select, SelectEvent, SelectOption};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::{
@@ -727,7 +728,7 @@ impl SettingsDialog {
             rows = rows.child(
                 div()
                     .py(px(8.0))
-                    .text_size(px(13.0))
+                    .text_size(px(T_BODY))
                     .text_color(hsla(p.text_dim))
                     .child("No quick commands yet. Add one, then run it from the Quick commands drawer, command palette, or a shortcut."),
             );
@@ -735,7 +736,7 @@ impl SettingsDialog {
             rows = rows.child(
                 div()
                     .py(px(8.0))
-                    .text_size(px(13.0))
+                    .text_size(px(T_BODY))
                     .text_color(hsla(p.text_dim))
                     .child("No quick commands match the filter."),
             );
@@ -780,7 +781,7 @@ impl SettingsDialog {
                 div()
                     .flex_1()
                     .min_w(px(0.0))
-                    .text_size(px(13.0))
+                    .text_size(px(T_BODY))
                     .child(display_text(&q.name, 60)),
             );
             if !q.folder.is_empty() {
@@ -789,11 +790,11 @@ impl SettingsDialog {
                         .flex_none()
                         .px(px(5.0))
                         .py(px(1.0))
-                        .rounded(px(3.0))
+                        .rounded(px(R_CONTROL))
                         .bg(hsla(p.panel))
                         .border_1()
                         .border_color(hsla(p.border))
-                        .text_size(px(10.0))
+                        .text_size(px(T_CAPTION))
                         .text_color(hsla(if sel { p.selected_text } else { p.text_dim }))
                         .child(display_text(&q.folder, 24)),
                 );
@@ -804,11 +805,11 @@ impl SettingsDialog {
                         .flex_none()
                         .px(px(5.0))
                         .py(px(1.0))
-                        .rounded(px(3.0))
+                        .rounded(px(R_CONTROL))
                         .bg(hsla(p.panel))
                         .border_1()
                         .border_color(hsla(p.border))
-                        .text_size(px(10.0))
+                        .text_size(px(T_CAPTION))
                         .text_color(hsla(if sel { p.selected_text } else { p.accent_fg }))
                         .child(badge),
                 );
@@ -817,7 +818,7 @@ impl SettingsDialog {
                 header_row = header_row.child(
                     div()
                         .flex_none()
-                        .text_size(px(11.0))
+                        .text_size(px(T_CAPTION))
                         .text_color(hsla(if sel { p.selected_text } else { p.text_dim }))
                         .child(ch),
                 );
@@ -829,7 +830,7 @@ impl SettingsDialog {
                 .flex_col()
                 .px(px(8.0))
                 .py(px(3.0))
-                .rounded(px(3.0))
+                .rounded(px(R_CONTROL))
                 .border_1()
                 .border_color(hsla(p.raised))
                 .bg(hsla(if sel { p.selected } else { p.raised }))
@@ -848,7 +849,7 @@ impl SettingsDialog {
                 .child(header_row)
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(px(T_CAPTION))
                         .text_color(hsla(if sel {
                             p.selected_text
                         } else if q.reviewed {
@@ -932,7 +933,7 @@ impl SettingsDialog {
             .child(section_title("Quick commands", p))
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(T_CAPTION))
                     .text_color(hsla(p.text_dim))
                     .pb(px(6.0))
                     .child("Saved text sent to the active terminal. Supports {{name}} and {{name=default}} variables. Run from the Quick commands drawer, command palette (Ctrl+Shift+P), or bind a key in Settings > Keybindings."),
@@ -969,7 +970,7 @@ impl SettingsDialog {
             .child(self.quick.text.clone());
         text_col = text_col.child(
             div()
-                .text_size(px(11.0))
+                .text_size(px(T_CAPTION))
                 .text_color(hsla(p.text_dim))
                 .child(format!(
                     "{text_len} of {MAX_TEXT_BYTES} bytes. Stored as plain text and included in exports: do not put passwords in it."
@@ -989,7 +990,7 @@ impl SettingsDialog {
                 .collect();
             text_col = text_col.child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(T_CAPTION))
                     .text_color(hsla(p.accent_fg))
                     .child(format!("Variables: {}", var_names.join(", "))),
             );

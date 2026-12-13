@@ -8,6 +8,7 @@
 //! or more; with fewer, the numbers are just the places and 9 still reaches the last tab.
 
 use crate::ui::palette::{Palette, hsla};
+use crate::ui::scale::T_CAPTION;
 use gpui::{IntoElement, ParentElement, Styled, div, px};
 use nekoterm_store::settings::AppSettings;
 
@@ -45,7 +46,7 @@ pub fn target(n: u8, len: usize) -> Option<usize> {
 pub fn view(n: u8, p: &Palette) -> impl IntoElement {
     div()
         .flex_none()
-        .text_size(px(11.0))
+        .text_size(px(T_CAPTION))
         .text_color(hsla(p.text_dim))
         .child(n.to_string())
 }

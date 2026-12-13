@@ -6,6 +6,7 @@
 //! implements `EntityInputHandler`.
 
 use crate::ui::palette::{Palette, hsla, hsla_a};
+use crate::ui::scale::{R_CONTROL, T_BODY};
 use crate::ui::text_buffer::{Charset, TextBuffer};
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
@@ -970,7 +971,7 @@ impl Render for TextField {
             .cursor(CursorStyle::IBeam)
             .w_full()
             .min_w(px(MIN_FIELD_WIDTH))
-            .text_size(px(13.0))
+            .text_size(px(T_BODY))
             .pl(self.pad.0)
             .pr(self.pad.1)
             .py(px(3.0))
@@ -978,7 +979,7 @@ impl Render for TextField {
             .text_color(hsla(if self.enabled { p.text } else { p.text_dim }))
             .border_1()
             .border_color(hsla(border))
-            .rounded(px(4.0))
+            .rounded(px(R_CONTROL))
             .when_focused(focused, hsla(p.focus_ring))
             .child(FieldElement { field: cx.entity() });
         match &self.family {

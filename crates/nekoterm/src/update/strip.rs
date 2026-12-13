@@ -4,6 +4,7 @@
 use super::{UpdateController, UpdateEvent};
 use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{Palette, hsla};
+use crate::ui::scale::T_SMALL;
 use crate::ui::widgets::Btn;
 use gpui::{Context, InteractiveElement, ParentElement, Stateful, Styled, div, px};
 use nekoterm_core::update::Version;
@@ -25,7 +26,7 @@ pub fn strip(
         .bg(hsla(p.raised))
         .border_b_1()
         .border_color(hsla(p.border))
-        .text_size(px(12.0))
+        .text_size(px(T_SMALL))
         .text_color(hsla(p.text))
         // The version is digits and dots (parsed strictly); nothing from the server is in this line.
         .child(div().child(if ready {

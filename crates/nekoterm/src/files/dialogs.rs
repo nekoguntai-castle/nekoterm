@@ -8,6 +8,7 @@ use crate::confirm::in_grace;
 use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, hsla};
+use crate::ui::scale::{R_CONTROL, T_SMALL};
 use crate::ui::widgets::{Btn, checkbox};
 use gpui::{
     Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
@@ -121,11 +122,11 @@ impl Render for ConflictDialog {
                 div()
                     .px(px(10.0))
                     .py(px(6.0))
-                    .rounded(px(4.0))
+                    .rounded(px(R_CONTROL))
                     .border_1()
                     .border_color(hsla(p.danger))
                     .bg(hsla(p.panel))
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.danger))
                     .child("PROD LOCK: Overwriting an existing file on a Production host. Batch overwrite is disabled on Production."),
             );
@@ -139,7 +140,7 @@ impl Render for ConflictDialog {
                 // The engine's text has its invisible characters removed; the row's name is drawn
                 // from the real bytes, so the two can be matched.
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.text_dim))
                     .child(format!("Part of: {}", self.of)),
             )
@@ -184,7 +185,7 @@ impl Render for ConflictDialog {
         if self.more > 0 {
             body = body.child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.text_dim))
                     .child(format!(
                         "{} more question{} will follow.",

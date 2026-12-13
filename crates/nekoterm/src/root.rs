@@ -43,6 +43,7 @@ use crate::ui::focus::{
 };
 use crate::ui::palette::{Palette, hsla, hsla_a};
 use crate::ui::panes::{self, Axis, PaneEntry, PaneId, TabFate, Workspace};
+use crate::ui::scale::{R_CARD, R_CONTROL, T_BODY, T_CAPTION, T_HEADING, T_SMALL};
 use crate::ui::split::splitter_handle;
 use crate::ui::tab_drag::{FloatDragGhost, FloatMoveDrag, FloatResizeDrag, PaneDrag, PaneGhost};
 use crate::ui::tabs::{TAB_BAR_HEIGHT, TabSpec, tab_strip};
@@ -15041,7 +15042,7 @@ impl Root {
                 .border_b_1()
                 .border_color(hsla(p.accent))
                 .text_color(hsla(p.text))
-                .text_size(px(12.0))
+                .text_size(px(T_SMALL))
                 .child(div().flex_1().min_w_0().truncate().child(label))
                 .child(crate::ui::widgets::button(
                     "quick-save-yes",
@@ -15862,10 +15863,10 @@ impl Root {
                     .bg(hsla(p.raised))
                     .border_1()
                     .border_color(hsla(p.danger))
-                    .rounded(px(8.0))
+                    .rounded(px(R_CARD))
                     .text_color(hsla(p.text))
-                    .text_size(px(13.0))
-                    .child(div().text_size(px(16.0)).text_color(hsla(p.danger)).child(title))
+                    .text_size(px(T_BODY))
+                    .child(div().text_size(px(T_HEADING)).text_color(hsla(p.danger)).child(title))
                     .child(div().child(f.message.clone()))
                     .child(div().text_color(hsla(p.text_dim)).child(format!("Data file: {}", f.path.display())))
                     .child(div().text_color(hsla(p.text_dim)).child("Nothing was changed or overwritten. Fix the problem (or install the newer version) and retry, or continue with a temporary profile whose changes are not saved."))
@@ -16172,7 +16173,7 @@ impl Root {
                             .w(px(6.0))
                             .h(px(6.0))
                             .flex_none()
-                            .rounded(px(3.0))
+                            .rounded_full()
                             .bg(hsla(dot_color)),
                     );
                 if let Some(chip) = chip {
@@ -16269,7 +16270,7 @@ impl Root {
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
-                        .text_size(px(11.0))
+                        .text_size(px(T_CAPTION))
                         .text_color(hsla(title_color))
                         .child(pane_title),
                 );
@@ -16327,8 +16328,8 @@ impl Root {
                             div()
                                 .id(("pane-observe-btn", id.raw()))
                                 .px(px(4.0))
-                                .rounded(px(3.0))
-                                .text_size(px(10.0))
+                                .rounded(px(R_CONTROL))
+                                .text_size(px(T_CAPTION))
                                 .text_color(hsla(if observe { p.warn } else { p.text_dim }))
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(hsla(hover)).text_color(hsla(text_col)))
@@ -16350,8 +16351,8 @@ impl Root {
                             div()
                                 .id(("pane-menu-btn", id.raw()))
                                 .px(px(4.0))
-                                .rounded(px(3.0))
-                                .text_size(px(11.0))
+                                .rounded(px(R_CONTROL))
+                                .text_size(px(T_CAPTION))
                                 .text_color(hsla(p.text_dim))
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(hsla(hover)).text_color(hsla(text_col)))
@@ -16371,8 +16372,8 @@ impl Root {
                         div()
                             .id(("pane-float-btn", id.raw()))
                             .px(px(4.0))
-                            .rounded(px(3.0))
-                            .text_size(px(10.0))
+                            .rounded(px(R_CONTROL))
+                            .text_size(px(T_CAPTION))
                             .text_color(hsla(p.text_dim))
                             .cursor_pointer()
                             .hover(move |s| s.bg(hsla(hover)).text_color(hsla(text_col)))
@@ -16398,7 +16399,7 @@ impl Root {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(3.0))
+                            .rounded(px(R_CONTROL))
                             .cursor_pointer()
                             .hover(move |s| s.bg(hsla(hover)).text_color(hsla(text_col)))
                             .tooltip(crate::ui::tooltip::chrome_tooltip(zoom_tip.clone(), p))
@@ -16448,7 +16449,7 @@ impl Root {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(3.0))
+                            .rounded(px(R_CONTROL))
                             .cursor_pointer()
                             .hover(move |s| s.bg(hsla(hover)).text_color(hsla(text_col)))
                             .tooltip(crate::ui::tooltip::chrome_tooltip(close_tip.clone(), p))
@@ -16493,9 +16494,9 @@ impl Root {
                         .left(px(2.0))
                         .px(px(6.0))
                         .py(px(1.0))
-                        .rounded(px(3.0))
+                        .rounded(px(R_CONTROL))
                         .bg(hsla(p.warn))
-                        .text_size(px(11.0))
+                        .text_size(px(T_CAPTION))
                         .text_color(hsla(crate::ui::palette::text_on(p.warn)))
                         .child("Needs you"),
                 );
@@ -16526,11 +16527,11 @@ impl Root {
                         .right(px(4.0))
                         .px(px(6.0))
                         .py(px(1.0))
-                        .rounded(px(3.0))
+                        .rounded(px(R_CONTROL))
                         .bg(hsla(p.panel))
                         .border_1()
                         .border_color(hsla(bc))
-                        .text_size(px(11.0))
+                        .text_size(px(T_CAPTION))
                         .text_color(hsla(p.text))
                         .child("Left the broadcast"),
                 );
@@ -16545,11 +16546,11 @@ impl Root {
                         .right(px(4.0))
                         .px(px(6.0))
                         .py(px(1.0))
-                        .rounded(px(3.0))
+                        .rounded(px(R_CONTROL))
                         .bg(hsla(p.panel))
                         .border_1()
                         .border_color(hsla(p.accent))
-                        .text_size(px(11.0))
+                        .text_size(px(T_CAPTION))
                         .text_color(hsla(p.text))
                         .cursor_pointer()
                         .child(z.chip_text())
@@ -16716,8 +16717,8 @@ impl Root {
                     div()
                         .id(("float-grip", id.raw()))
                         .px(px(3.0))
-                        .rounded(px(2.0))
-                        .text_size(px(11.0))
+                        .rounded(px(R_CONTROL))
+                        .text_size(px(T_CAPTION))
                         .text_color(hsla(p.text_dim))
                         .cursor_grab()
                         .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
@@ -16841,7 +16842,7 @@ impl Root {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_size(px(11.0))
+                        .text_size(px(T_CAPTION))
                         .text_color(hsla(if id == active { p.text } else { p.text_dim }))
                         .truncate()
                         .child(drag_title),
@@ -16851,8 +16852,8 @@ impl Root {
                         div()
                             .id(("float-observe-btn", id.raw()))
                             .px(px(4.0))
-                            .rounded(px(3.0))
-                            .text_size(px(10.0))
+                            .rounded(px(R_CONTROL))
+                            .text_size(px(T_CAPTION))
                             .text_color(hsla(if f_observe { p.warn } else { p.text_dim }))
                             .cursor_pointer()
                             .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
@@ -16874,8 +16875,8 @@ impl Root {
                         div()
                             .id(("float-menu-btn", id.raw()))
                             .px(px(4.0))
-                            .rounded(px(3.0))
-                            .text_size(px(11.0))
+                            .rounded(px(R_CONTROL))
+                            .text_size(px(T_CAPTION))
                             .text_color(hsla(p.text_dim))
                             .cursor_pointer()
                             .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
@@ -16895,8 +16896,8 @@ impl Root {
                     div()
                         .id(("float-snap-btn", id.raw()))
                         .px(px(4.0))
-                        .rounded(px(3.0))
-                        .text_size(px(10.0))
+                        .rounded(px(R_CONTROL))
+                        .text_size(px(T_CAPTION))
                         .text_color(hsla(p.text_dim))
                         .cursor_pointer()
                         .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
@@ -16913,8 +16914,8 @@ impl Root {
                     div()
                         .id(("float-dock-btn", id.raw()))
                         .px(px(4.0))
-                        .rounded(px(3.0))
-                        .text_size(px(10.0))
+                        .rounded(px(R_CONTROL))
+                        .text_size(px(T_CAPTION))
                         .text_color(hsla(p.text_dim))
                         .cursor_pointer()
                         .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
@@ -16936,8 +16937,8 @@ impl Root {
                     div()
                         .id(("float-zoom-btn", id.raw()))
                         .px(px(4.0))
-                        .rounded(px(3.0))
-                        .text_size(px(10.0))
+                        .rounded(px(R_CONTROL))
+                        .text_size(px(T_CAPTION))
                         .text_color(hsla(p.text_dim))
                         .cursor_pointer()
                         .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
@@ -16960,8 +16961,8 @@ impl Root {
                 div()
                     .id(("float-close-btn", id.raw()))
                     .px(px(4.0))
-                    .rounded(px(3.0))
-                    .text_size(px(11.0))
+                    .rounded(px(R_CONTROL))
+                    .text_size(px(T_CAPTION))
                     .text_color(hsla(p.text_dim))
                     .cursor_pointer()
                     .hover(move |s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
@@ -16987,7 +16988,7 @@ impl Root {
                 .top(px(r.y))
                 .w(px(r.w))
                 .h(px(r.h))
-                .rounded(px(4.0))
+                .rounded(px(R_CONTROL))
                 .overflow_hidden()
                 .shadow_lg()
                 .bg(hsla(p.bg))
@@ -17033,9 +17034,9 @@ impl Root {
                         .left(px(4.0))
                         .px(px(6.0))
                         .py(px(1.0))
-                        .rounded(px(3.0))
+                        .rounded(px(R_CONTROL))
                         .bg(hsla(p.warn))
-                        .text_size(px(11.0))
+                        .text_size(px(T_CAPTION))
                         .text_color(hsla(crate::ui::palette::text_on(p.warn)))
                         .child("Needs you"),
                 );
@@ -17059,11 +17060,11 @@ impl Root {
                         .right(px(4.0))
                         .px(px(6.0))
                         .py(px(1.0))
-                        .rounded(px(3.0))
+                        .rounded(px(R_CONTROL))
                         .bg(hsla(p.panel))
                         .border_1()
                         .border_color(hsla(bc))
-                        .text_size(px(11.0))
+                        .text_size(px(T_CAPTION))
                         .text_color(hsla(p.text))
                         .child("Left the broadcast"),
                 );
@@ -17202,7 +17203,7 @@ impl Root {
                     .bg(hsla_a(p.accent, 0.22))
                     .border_2()
                     .border_color(hsla(p.accent))
-                    .text_size(px(13.0))
+                    .text_size(px(T_BODY))
                     .text_color(hsla(p.text))
                     .on_drop::<FloatMoveDrag>(move |_, window, cx| {
                         t_snap_drop.update(cx, |r, cx| r.finish_float_drag(window, cx));
@@ -17332,7 +17333,7 @@ impl Root {
             .py(px(3.0))
             .bg(hsla(bc))
             .text_color(hsla(fg))
-            .text_size(px(12.0));
+            .text_size(px(T_SMALL));
         if show_mixed_pill {
             bar = bar.child(crate::ui::widgets::badge(
                 "MIXED: PROD + OTHER",
@@ -17351,7 +17352,7 @@ impl Root {
             .flex_none()
             .px(px(8.0))
             .py(px(2.0))
-            .rounded(px(4.0))
+            .rounded(px(R_CONTROL))
             .border_1()
             .border_color(hsla(if self.fleet_diff_visible {
                 p.accent
@@ -17360,7 +17361,7 @@ impl Root {
             }))
             .bg(hsla(fleet_bg))
             .text_color(hsla(fleet_fg))
-            .text_size(px(11.0))
+            .text_size(px(T_CAPTION))
             .cursor_pointer()
             .on_click(cx.listener(|this, _e, window, cx| {
                 this.toggle_fleet_diff_panel(window, cx);
@@ -18488,7 +18489,7 @@ impl Render for Root {
                 .py_1()
                 .bg(hsla(p.warn))
                 .text_color(hsla(crate::ui::palette::text_on(p.warn)))
-                .text_size(px(12.0))
+                .text_size(px(T_SMALL))
                 .child("Temporary profile: nothing is saved. Bookmarks, settings and saved passwords are lost when NekoTerm closes.")
         });
         let touch_capture = this.clone();
@@ -18799,11 +18800,11 @@ impl Render for Root {
                             .gap(px(12.0))
                             .px(px(14.0))
                             .py(px(8.0))
-                            .rounded(px(6.0))
+                            .rounded(px(R_CARD))
                             .bg(hsla(p.panel))
                             .border_1()
                             .border_color(hsla(p.accent))
-                            .text_size(px(13.0))
+                            .text_size(px(T_BODY))
                             .text_color(hsla(p.text))
                             .child(wait_text)
                             .child(crate::ui::widgets::button(

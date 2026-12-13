@@ -19,6 +19,7 @@ use crate::ui::dock::{self, PaneDropZone};
 use crate::ui::floating::{FloatRect, ResizeEdge};
 use crate::ui::palette::{Palette, hsla, hsla_a};
 use crate::ui::panes::PaneId;
+use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION, T_SMALL};
 use crate::ui::tiles::{Dir, Rect};
 use crate::ui::titlebar::TitlebarLayout;
 use gpui::{
@@ -253,21 +254,21 @@ impl Render for TabGhost {
             .gap_2()
             .px_3()
             .py_1()
-            .rounded_sm()
+            .rounded(px(R_CONTROL))
             .border_1()
             .border_color(hsla(p.accent))
             .bg(hsla(p.raised))
             .text_color(hsla(p.text))
-            .text_size(px(13.0))
+            .text_size(px(T_BODY))
             .max_w(px(280.0))
             .child(div().min_w_0().truncate().child(self.title.clone()))
             .children(tear.then(|| {
                 div()
                     .flex_none()
                     .px(px(5.0))
-                    .rounded(px(3.0))
+                    .rounded(px(R_CONTROL))
                     .bg(hsla(p.accent))
-                    .text_size(px(10.0))
+                    .text_size(px(T_CAPTION))
                     .text_color(hsla(p.accent_fg))
                     .child("New window")
             }))
@@ -287,12 +288,12 @@ impl Render for PaneGhost {
         div()
             .px_3()
             .py_1()
-            .rounded_sm()
+            .rounded(px(R_CONTROL))
             .border_1()
             .border_color(hsla(p.accent))
             .bg(hsla(p.raised))
             .text_color(hsla(p.text))
-            .text_size(px(12.0))
+            .text_size(px(T_SMALL))
             .max_w(px(220.0))
             .truncate()
             .child(self.title.clone())
@@ -568,7 +569,7 @@ pub fn attach_dock_area(
                         .bg(hsla_a(tone, 0.25))
                         .border_2()
                         .border_color(hsla(tone))
-                        .text_size(px(13.0))
+                        .text_size(px(T_BODY))
                         .text_color(hsla(p.text))
                         .children((!allowed).then_some("Not enough room")),
                 ),
@@ -605,7 +606,7 @@ pub fn attach_dock_area(
                         .bg(hsla_a(tone, 0.25))
                         .border_2()
                         .border_color(hsla(tone))
-                        .text_size(px(13.0))
+                        .text_size(px(T_BODY))
                         .text_color(hsla(p.text))
                         .children(cue),
                 ),

@@ -14,6 +14,7 @@ use crate::app::{AppRequest, ConfirmSpec, DialogKind, ProfilesGlobal, with_store
 use crate::ui::display::display_text;
 use crate::ui::number::{NumberEvent, NumberField};
 use crate::ui::palette::{Palette, hsla};
+use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION};
 use crate::ui::select::{Select, SelectEvent, SelectOption};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::{
@@ -1254,7 +1255,7 @@ impl SettingsDialog {
         let hl = self.highlight == Some(key);
         let mut row = div()
             .relative()
-            .rounded(px(4.0))
+            .rounded(px(R_CONTROL))
             .border_1()
             .border_color(if hl {
                 hsla(p.accent)
@@ -1319,7 +1320,7 @@ impl SettingsDialog {
             rows = rows.child(
                 div()
                     .py(px(8.0))
-                    .text_size(px(13.0))
+                    .text_size(px(T_BODY))
                     .text_color(hsla(p.text_dim))
                     .child("No profiles yet. Create one, then pick it in a bookmark's Profile field or make it the default."),
             );
@@ -1336,7 +1337,7 @@ impl SettingsDialog {
                 .gap(px(8.0))
                 .px(px(8.0))
                 .py(px(4.0))
-                .rounded(px(3.0))
+                .rounded(px(R_CONTROL))
                 .border_1()
                 .border_color(hsla(p.raised))
                 .bg(hsla(if on { p.selected } else { p.raised }))
@@ -1353,13 +1354,13 @@ impl SettingsDialog {
                     div()
                         .flex_1()
                         .min_w(px(0.0))
-                        .text_size(px(13.0))
+                        .text_size(px(T_BODY))
                         .child(display_text(&pr.name, 80)),
                 );
             if is_default {
                 row = row.child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(px(T_CAPTION))
                         .text_color(hsla(if on { p.selected_text } else { p.accent_fg }))
                         .child("default"),
                 );
@@ -1439,7 +1440,7 @@ impl SettingsDialog {
             ))
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(T_CAPTION))
                     .text_color(hsla(p.text_dim))
                     .pb(px(6.0))
                     .child("A profile is a named set of terminal settings. A bookmark can use one (Profile field in its editor); local tabs and bookmarks that name none use the default profile. A setting a profile does not set follows Settings. Up / Down select, Alt+Up / Alt+Down move, Enter renames, Delete deletes."),
@@ -1635,7 +1636,7 @@ impl SettingsDialog {
         let mut col = div().flex().flex_col().gap(px(3.0)).child(control);
         let mut line = div().flex().flex_row().items_center().gap(px(8.0)).child(
             div()
-                .text_size(px(11.0))
+                .text_size(px(T_CAPTION))
                 .text_color(hsla(match state {
                     RowState::Set(_) => p.accent_fg,
                     RowState::Inherited(_) => p.text_dim,
@@ -1649,10 +1650,10 @@ impl SettingsDialog {
                     .id(ElementId::Name(format!("pf-clear-{key}").into()))
                     .px(px(6.0))
                     .py(px(1.0))
-                    .rounded(px(3.0))
+                    .rounded(px(R_CONTROL))
                     .border_1()
                     .border_color(gpui::transparent_black())
-                    .text_size(px(11.0))
+                    .text_size(px(T_CAPTION))
                     .text_color(hsla(p.accent_fg))
                     .cursor_pointer()
                     .tab_index(0)

@@ -14,6 +14,7 @@ use crate::app::AppRequest;
 use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, hsla};
+use crate::ui::scale::{R_CONTROL, T_SMALL};
 use crate::ui::scroll::scroll_container;
 use crate::ui::widgets::Btn;
 use gpui::{
@@ -131,7 +132,7 @@ impl Render for UpdateDialog {
             body = body.child(div().text_color(hsla(p.text_dim)).child(title));
         }
         // The notes: plain text, one block per line, in a box that scrolls.
-        let mut lines = div().vbox().px_2().py_1().text_size(px(12.0));
+        let mut lines = div().vbox().px_2().py_1().text_size(px(T_SMALL));
         for line in notes.lines() {
             lines = lines.child(div().min_h(px(8.0)).child(line.to_string()));
         }
@@ -141,7 +142,7 @@ impl Render for UpdateDialog {
                     .max_h(px(220.0))
                     .border_1()
                     .border_color(hsla(p.border))
-                    .rounded(px(4.0))
+                    .rounded(px(R_CONTROL))
                     .child(lines),
             );
         }
@@ -178,13 +179,13 @@ impl Render for UpdateDialog {
                             .h(px(8.0))
                             .w_full()
                             .bg(hsla(p.border))
-                            .rounded(px(4.0))
+                            .rounded(px(R_CONTROL))
                             .child(
                                 div()
                                     .h_full()
                                     .w(gpui::relative(frac))
                                     .bg(hsla(p.accent))
-                                    .rounded(px(4.0)),
+                                    .rounded(px(R_CONTROL)),
                             ),
                     );
             }

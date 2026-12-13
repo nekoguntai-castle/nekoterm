@@ -8,6 +8,7 @@ use crate::ui::display::display_text;
 use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, hsla};
+use crate::ui::scale::{R_CARD, R_CONTROL, T_SMALL};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toast::ToastLevel;
@@ -471,7 +472,7 @@ impl Render for TriggersDialog {
                     .gap(px(8.0))
                     .px(px(8.0))
                     .py(px(6.0))
-                    .rounded(px(4.0))
+                    .rounded(px(R_CONTROL))
                     .border_1()
                     .border_color(hsla(p.border))
                     .child(checkbox(
@@ -491,7 +492,7 @@ impl Render for TriggersDialog {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(11.5))
+                                    .text_size(px(T_SMALL))
                                     .text_color(hsla(p.text_dim))
                                     .child(meta),
                             ),
@@ -531,7 +532,7 @@ impl Render for TriggersDialog {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(T_SMALL))
                             .text_color(hsla(p.text_dim))
                             .child(format!("{} / {MAX_RULES} rules", self.rules.len())),
                     )
@@ -573,7 +574,7 @@ impl Render for TriggersDialog {
                 .vbox()
                 .gap(px(6.0))
                 .p(px(10.0))
-                .rounded(px(6.0))
+                .rounded(px(R_CARD))
                 .border_1()
                 .border_color(hsla(p.border))
                 .child(section_title(
@@ -675,7 +676,7 @@ impl Render for TriggersDialog {
                         .children(fg_preview.map(|c| {
                             div()
                                 .size(px(18.0))
-                                .rounded(px(3.0))
+                                .rounded(px(R_CONTROL))
                                 .bg(hsla(c))
                                 .border_1()
                                 .border_color(hsla(p.border))
@@ -692,7 +693,7 @@ impl Render for TriggersDialog {
                         .children(bg_preview.map(|c| {
                             div()
                                 .size(px(18.0))
-                                .rounded(px(3.0))
+                                .rounded(px(R_CONTROL))
                                 .bg(hsla(c))
                                 .border_1()
                                 .border_color(hsla(p.border))

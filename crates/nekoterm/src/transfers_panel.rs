@@ -6,6 +6,7 @@
 //! `HISTORY_PAGE` rows at a time with "Show N more" below. The data and the row actions are
 //! `TransfersData` and `transfers_view::row_actions`; this file only draws them narrow.
 
+use crate::ui::scale::{R_CONTROL, T_CAPTION, T_SMALL};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -228,7 +229,7 @@ impl TransfersPanel {
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
-                .text_size(px(11.0))
+                .text_size(px(T_CAPTION))
                 .text_color(hsla(p.text_dim))
                 .child(summary.panel_text()),
         );
@@ -253,7 +254,7 @@ impl TransfersPanel {
             .border_color(hsla(p.border))
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.text))
                     .child("History"),
             )
@@ -275,10 +276,10 @@ impl TransfersPanel {
                         .debug_selector(move || format!("history-chip-{}", f.label()))
                         .px(px(6.0))
                         .py(px(1.0))
-                        .rounded(px(4.0))
+                        .rounded(px(R_CONTROL))
                         .bg(hsla(bg))
                         .hover(move |s| if selected { s } else { s.bg(hsla(hover_bg)) })
-                        .text_size(px(11.0))
+                        .text_size(px(T_CAPTION))
                         .text_color(hsla(fg))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _e, _w, cx| this.set_filter(f, cx)))
@@ -338,7 +339,7 @@ impl TransfersPanel {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.text))
                     .child(row.name.clone()),
             )
@@ -365,7 +366,7 @@ impl TransfersPanel {
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
-                .text_size(px(11.0))
+                .text_size(px(T_CAPTION))
                 .text_color(if row.status == TransferStatus::Failed {
                     hsla(p.danger)
                 } else {
@@ -419,7 +420,7 @@ impl Render for TransfersPanel {
                 div()
                     .px(px(8.0))
                     .py(px(10.0))
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.text_dim))
                     .child(if loading {
                         "Loading transfers..."
@@ -441,7 +442,7 @@ impl Render for TransfersPanel {
                     .w_full()
                     .px(px(8.0))
                     .py(px(4.0))
-                    .text_size(px(11.0))
+                    .text_size(px(T_CAPTION))
                     .text_color(hsla(p.accent_fg))
                     .hover(move |s| s.bg(hsla(hover)))
                     .cursor_pointer()

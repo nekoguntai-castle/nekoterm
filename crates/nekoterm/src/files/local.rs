@@ -20,6 +20,7 @@ use crate::transfer_strip::StripRoute;
 use crate::ui::flex::LayoutExt;
 use crate::ui::list::{scroll_to, virtual_list};
 use crate::ui::palette::{self, Palette, hsla};
+use crate::ui::scale::{T_CAPTION, T_SMALL};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toast::ToastLevel;
 use gpui::{
@@ -1494,7 +1495,7 @@ impl LocalView {
             .whitespace_nowrap()
             .overflow_hidden()
             .cursor_pointer()
-            .text_size(px(11.0))
+            .text_size(px(T_CAPTION))
             .text_color(hsla(p.text_dim))
             .child(format!("{label}{arrow}"))
             .on_click(cx.listener(move |this, _e: &ClickEvent, _w, cx| {
@@ -1649,7 +1650,7 @@ impl Render for LocalView {
                 .overflow_hidden()
                 .px(px(10.0))
                 .py(px(6.0))
-                .text_size(px(12.0))
+                .text_size(px(T_SMALL))
                 .text_color(hsla(p.text_dim))
                 .child(msg)
                 .into_any_element()
@@ -1701,7 +1702,7 @@ impl Render for LocalView {
             .flex_none()
             .overflow_hidden()
             .whitespace_nowrap()
-            .text_size(px(11.0))
+            .text_size(px(T_CAPTION))
             .text_color(hsla(p.text_dim))
             .child(div().flex_none().child(count));
         if let Some((t, err)) = &self.status {

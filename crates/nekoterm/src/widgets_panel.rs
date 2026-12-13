@@ -5,6 +5,7 @@
 //! 2. Session Scratchpad / Notes (in-memory non-secret quick-copy notes, sanitized, bounded).
 //! 3. UTC / Local Clock & Session Uptime.
 
+use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION, T_SMALL};
 use gpui::{
     AppContext, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, Styled,
@@ -190,7 +191,7 @@ impl WidgetsPanel {
             .justify_between()
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.text))
                     .child(title),
             )
@@ -220,7 +221,7 @@ impl Render for WidgetsPanel {
             .border_color(hsla(p.border))
             .child(
                 div()
-                    .text_size(px(13.0))
+                    .text_size(px(T_BODY))
                     .text_color(hsla(p.text))
                     .child("Widgets"),
             )
@@ -233,7 +234,7 @@ impl Render for WidgetsPanel {
             .vbox()
             .gap(px(6.0))
             .p(px(8.0))
-            .rounded(px(4.0))
+            .rounded(px(R_CONTROL))
             .border_1()
             .border_color(hsla(p.border))
             .bg(hsla(p.input_bg))
@@ -254,7 +255,7 @@ impl Render for WidgetsPanel {
                 div()
                     .hbox()
                     .justify_between()
-                    .text_size(px(11.0))
+                    .text_size(px(T_CAPTION))
                     .child(div().text_color(hsla(p.text_dim)).child(label.to_string()))
                     .child(div().text_color(hsla(p.text)).child(val))
             };
@@ -289,7 +290,7 @@ impl Render for WidgetsPanel {
             .vbox()
             .gap(px(6.0))
             .p(px(8.0))
-            .rounded(px(4.0))
+            .rounded(px(R_CONTROL))
             .border_1()
             .border_color(hsla(p.border))
             .bg(hsla(p.input_bg))
@@ -316,7 +317,7 @@ impl Render for WidgetsPanel {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(10.0))
+                            .text_size(px(T_CAPTION))
                             .text_color(hsla(p.text_dim))
                             .child(format!("{bytes} / {MAX_SCRATCHPAD_BYTES} bytes")),
                     )
@@ -354,7 +355,7 @@ impl Render for WidgetsPanel {
             .vbox()
             .gap(px(6.0))
             .p(px(8.0))
-            .rounded(px(4.0))
+            .rounded(px(R_CONTROL))
             .border_1()
             .border_color(hsla(p.border))
             .bg(hsla(p.input_bg))
@@ -375,7 +376,7 @@ impl Render for WidgetsPanel {
                     div()
                         .hbox()
                         .justify_between()
-                        .text_size(px(11.0))
+                        .text_size(px(T_CAPTION))
                         .child(div().text_color(hsla(p.text_dim)).child("UTC"))
                         .child(div().text_color(hsla(p.text)).child(utc_str)),
                 )
@@ -383,7 +384,7 @@ impl Render for WidgetsPanel {
                     div()
                         .hbox()
                         .justify_between()
-                        .text_size(px(11.0))
+                        .text_size(px(T_CAPTION))
                         .child(div().text_color(hsla(p.text_dim)).child("Local"))
                         .child(div().text_color(hsla(p.text)).child(local_str)),
                 )
@@ -391,7 +392,7 @@ impl Render for WidgetsPanel {
                     div()
                         .hbox()
                         .justify_between()
-                        .text_size(px(11.0))
+                        .text_size(px(T_CAPTION))
                         .child(div().text_color(hsla(p.text_dim)).child("Uptime"))
                         .child(div().text_color(hsla(p.text)).child(uptime_str)),
                 );

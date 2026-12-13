@@ -10,6 +10,7 @@ use crate::streams::logging::LogStatus;
 use crate::streams::plan::StreamKind;
 use crate::toolbar_editor::{ToolbarEditor, ToolbarEditorEvent};
 use crate::ui::menu::{ContextMenu, MenuEvent, MenuItem};
+use crate::ui::scale::T_CAPTION;
 use crate::ui::toolbar::{
     TOOLBAR_HEIGHT, ToolbarHooks, ToolbarLiveState, ToolbarLogState, build_dropdown_menu,
     render_toolbar,
@@ -512,7 +513,7 @@ impl Root {
                     .h_full()
                     .flex()
                     .items_center()
-                    .text_size(px(11.0))
+                    .text_size(px(T_CAPTION))
                     .text_color(hsla(p.text_dim))
                     .child("Saving..."),
             );

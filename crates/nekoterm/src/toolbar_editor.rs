@@ -9,6 +9,7 @@ use crate::ui::broadcast::Scope as BroadcastScope;
 use crate::ui::flex::LayoutExt;
 use crate::ui::icons;
 use crate::ui::palette::{Palette, hsla};
+use crate::ui::scale::{R_CONTROL, T_CAPTION, T_HEADING, T_SMALL};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::tiles::{Dir, FocusTarget, SplitDirection};
 use crate::ui::toolbar::{ToolbarDrag, ToolbarDragSource, ToolbarEditHooks, item_display_label};
@@ -935,7 +936,7 @@ impl ToolbarEditor {
                     .id(SharedString::from(format!("tb-cat-{}", entry.id)))
                     .px_2()
                     .py_1()
-                    .rounded_sm()
+                    .rounded(px(R_CONTROL))
                     .border_1()
                     .border_color(hsla(p.border))
                     .bg(hsla(p.panel))
@@ -956,7 +957,7 @@ impl ToolbarEditor {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(12.0))
+                            .text_size(px(T_SMALL))
                             .text_color(hsla(p.text))
                             .child(entry.title.clone()),
                     );
@@ -998,7 +999,7 @@ impl ToolbarEditor {
             list = list.child(
                 div()
                     .py_6()
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.text_dim))
                     .child("No matching actions or widgets."),
             );
@@ -1025,8 +1026,8 @@ impl ToolbarEditor {
                 .bg(hsla(p.panel))
                 .border_1()
                 .border_color(hsla(p.border))
-                .rounded_sm()
-                .text_size(px(12.0))
+                .rounded(px(R_CONTROL))
+                .text_size(px(T_SMALL))
                 .text_color(hsla(p.text_dim))
                 .child("Select any item on the toolbar above to edit its icon, label, order, or arguments.");
         };
@@ -1088,11 +1089,11 @@ impl ToolbarEditor {
                         body = body.child(
                             div()
                                 .p_2()
-                                .rounded_sm()
+                                .rounded(px(R_CONTROL))
                                 .border_1()
                                 .border_color(hsla(p.border))
                                 .bg(hsla(p.input_bg))
-                                .text_size(px(12.0))
+                                .text_size(px(T_SMALL))
                                 .text_color(hsla(p.text_dim))
                                 .child(
                                     "Unavailable action from a newer version (preserved on save).",
@@ -1122,7 +1123,7 @@ impl ToolbarEditor {
                 };
                 body = body.child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(T_SMALL))
                         .text_color(hsla(p.text_dim))
                         .child(desc),
                 );
@@ -1130,7 +1131,7 @@ impl ToolbarEditor {
             ToolbarItemKind::Separator => {
                 body = body.child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(T_SMALL))
                         .text_color(hsla(p.text_dim))
                         .child("Visual vertical divider between toolbar items."),
                 );
@@ -1138,7 +1139,7 @@ impl ToolbarEditor {
             ToolbarItemKind::Spacer => {
                 body = body.child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(T_SMALL))
                         .text_color(hsla(p.text_dim))
                         .child("Expands to push following items toward the right side of the bar."),
                 );
@@ -1153,7 +1154,7 @@ impl ToolbarEditor {
             .bg(hsla(p.panel))
             .border_1()
             .border_color(hsla(p.border))
-            .rounded_sm()
+            .rounded(px(R_CONTROL))
             .vbox()
             .gap_3()
             .child(
@@ -1173,7 +1174,7 @@ impl ToolbarEditor {
             .gap_1()
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.text_dim))
                     .child(label),
             )
@@ -1189,7 +1190,7 @@ impl ToolbarEditor {
                 .id("tb-icon-auto")
                 .px_2()
                 .h(px(26.0))
-                .rounded_sm()
+                .rounded(px(R_CONTROL))
                 .border_1()
                 .border_color(hsla(if auto_selected { p.accent } else { p.border }))
                 .bg(hsla(if auto_selected {
@@ -1198,7 +1199,7 @@ impl ToolbarEditor {
                     p.input_bg
                 }))
                 .flex_items_center()
-                .text_size(px(11.0))
+                .text_size(px(T_CAPTION))
                 .text_color(hsla(p.text))
                 .cursor_pointer()
                 .child("Auto")
@@ -1211,7 +1212,7 @@ impl ToolbarEditor {
                 .id(("tb-icon", ix))
                 .w(px(26.0))
                 .h(px(26.0))
-                .rounded_sm()
+                .rounded(px(R_CONTROL))
                 .border_1()
                 .border_color(hsla(if selected { p.accent } else { p.border }))
                 .bg(hsla(if selected { p.selected } else { p.input_bg }))
@@ -1229,7 +1230,7 @@ impl ToolbarEditor {
             .gap_1()
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.text_dim))
                     .child("Icon"),
             )
@@ -1278,7 +1279,7 @@ impl ToolbarEditor {
                 if self.bookmarks.is_empty() {
                     list = list.child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(T_SMALL))
                             .text_color(hsla(p.text_dim))
                             .child("No saved bookmarks."),
                     );
@@ -1291,11 +1292,11 @@ impl ToolbarEditor {
                                 .id(("tb-pick-bm", ix))
                                 .px_2()
                                 .py_1()
-                                .rounded_sm()
+                                .rounded(px(R_CONTROL))
                                 .border_1()
                                 .border_color(hsla(if selected { p.accent } else { p.border }))
                                 .bg(hsla(if selected { p.selected } else { p.input_bg }))
-                                .text_size(px(12.0))
+                                .text_size(px(T_SMALL))
                                 .text_color(hsla(p.text))
                                 .cursor_pointer()
                                 .truncate()
@@ -1316,7 +1317,7 @@ impl ToolbarEditor {
                     .gap_1()
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(T_SMALL))
                             .text_color(hsla(p.text_dim))
                             .child("Target bookmark"),
                     )
@@ -1332,7 +1333,7 @@ impl ToolbarEditor {
                 if self.quick_commands.is_empty() {
                     list = list.child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(T_SMALL))
                             .text_color(hsla(p.text_dim))
                             .child("No saved quick commands."),
                     );
@@ -1345,11 +1346,11 @@ impl ToolbarEditor {
                                 .id(("tb-pick-qc", ix))
                                 .px_2()
                                 .py_1()
-                                .rounded_sm()
+                                .rounded(px(R_CONTROL))
                                 .border_1()
                                 .border_color(hsla(if selected { p.accent } else { p.border }))
                                 .bg(hsla(if selected { p.selected } else { p.input_bg }))
-                                .text_size(px(12.0))
+                                .text_size(px(T_SMALL))
                                 .text_color(hsla(p.text))
                                 .cursor_pointer()
                                 .truncate()
@@ -1370,7 +1371,7 @@ impl ToolbarEditor {
                     .gap_1()
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(T_SMALL))
                             .text_color(hsla(p.text_dim))
                             .child("Target quick command"),
                     )
@@ -1482,7 +1483,7 @@ impl ToolbarEditor {
                             .gap_2()
                             .child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(px(T_SMALL))
                                     .text_color(hsla(p.text_dim))
                                     .child("Step:"),
                             )
@@ -1501,7 +1502,7 @@ impl ToolbarEditor {
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(px(T_SMALL))
                                     .text_color(hsla(p.text))
                                     .child(format!("{step_cur}%")),
                             )
@@ -1574,7 +1575,7 @@ impl ToolbarEditor {
             .gap_1()
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.text_dim))
                     .child(title),
             )
@@ -1596,7 +1597,7 @@ impl ToolbarEditor {
                 .justify_between()
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(T_SMALL))
                         .text_color(hsla(p.text_dim))
                         .child(format!("Menu items ({})", items.len())),
                 )
@@ -1612,7 +1613,7 @@ impl ToolbarEditor {
         if items.is_empty() {
             col = col.child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.text_dim))
                     .child("Empty menu. Click '+ Menu' on any catalog action to add items."),
             );
@@ -1629,7 +1630,7 @@ impl ToolbarEditor {
                     .id(("tb-menu-child", ix))
                     .px_2()
                     .py_1()
-                    .rounded_sm()
+                    .rounded(px(R_CONTROL))
                     .border_1()
                     .border_color(hsla(p.border))
                     .bg(hsla(p.input_bg))
@@ -1640,7 +1641,7 @@ impl ToolbarEditor {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(12.0))
+                            .text_size(px(T_SMALL))
                             .text_color(hsla(p.text))
                             .child(item_display_label(child)),
                     )
@@ -1838,7 +1839,7 @@ impl Render for ToolbarEditor {
                     .bg(hsla(p.raised))
                     .border_1()
                     .border_color(hsla(p.border))
-                    .rounded_sm()
+                    .rounded(px(R_CONTROL))
                     .shadow_lg()
                     .p_3()
                     .vbox()
@@ -1854,13 +1855,13 @@ impl Render for ToolbarEditor {
                                     .gap_0p5()
                                     .child(
                                         div()
-                                            .text_size(px(15.0))
+                                            .text_size(px(T_HEADING))
                                             .text_color(hsla(p.text))
                                             .child("Customize toolbar"),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(12.0))
+                                            .text_size(px(T_SMALL))
                                             .text_color(hsla(p.text_dim))
                                             .child("Drag actions onto the bar above, drag along the bar to reorder, or drag off to remove."),
                                     ),

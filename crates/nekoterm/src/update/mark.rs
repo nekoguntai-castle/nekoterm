@@ -76,7 +76,7 @@ pub fn mark_button(
                 .w(px(18.0))
                 .h(px(18.0))
                 .flex_center()
-                .rounded(px(9.0))
+                .rounded_full()
                 .border_1()
                 .border_color(hsla(p.accent))
                 .text_color(hsla(p.accent))

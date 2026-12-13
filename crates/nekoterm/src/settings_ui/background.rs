@@ -14,6 +14,7 @@ use crate::bg_effect::{self, Effect, Look, Preset};
 use crate::bg_image::{self, Fit, Position};
 use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{Palette, hsla};
+use crate::ui::scale::{R_CARD, R_CONTROL, T_BODY, T_SMALL};
 use crate::ui::slider::slider;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::tooltip::{with_tooltip, with_tooltip_max};
@@ -123,7 +124,7 @@ fn swatch(preset: Preset, bg: Color, fg: Color, accent: Color) -> Div {
         .relative()
         .w(px(64.0))
         .h(px(40.0))
-        .rounded(px(4.0))
+        .rounded(px(R_CONTROL))
         .overflow_hidden()
         .border_1()
         .border_color(hsla(fg).opacity(0.35));
@@ -140,7 +141,7 @@ fn swatch(preset: Preset, bg: Color, fg: Color, accent: Color) -> Div {
                     .left(px(8.0))
                     .top(px(5.0))
                     .size(px(9.0))
-                    .rounded(px(5.0))
+                    .rounded_full()
                     .bg(gpui::rgb(0xfacc15)),
             )
             .child(
@@ -150,7 +151,7 @@ fn swatch(preset: Preset, bg: Color, fg: Color, accent: Color) -> Div {
                     .bottom(px(-12.0))
                     .w(px(80.0))
                     .h(px(28.0))
-                    .rounded(px(40.0))
+                    .rounded_full()
                     .bg(gpui::rgb(0x15803d)),
             );
     }
@@ -415,7 +416,7 @@ impl SettingsDialog {
                 .items_center()
                 .gap(px(4.0))
                 .p(px(5.0))
-                .rounded(px(5.0))
+                .rounded(px(R_CARD))
                 .border_1()
                 .border_color(hsla(if on { p.accent } else { p.border }))
                 .bg(hsla(if on { p.raised } else { p.input_bg }))
@@ -424,7 +425,7 @@ impl SettingsDialog {
                 .child(swatch(preset, theme_bg, p.text, p.accent))
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(T_SMALL))
                         .text_color(hsla(if on { p.accent_fg } else { p.text }))
                         .child(preset.label()),
                 )
@@ -439,7 +440,7 @@ impl SettingsDialog {
                 div()
                     .flex_items_center()
                     .px(px(8.0))
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.text_dim))
                     .child("Custom"),
             );
@@ -464,7 +465,7 @@ impl SettingsDialog {
                 .flex_none()
                 .flex_center()
                 .size(px(16.0))
-                .rounded(px(8.0))
+                .rounded_full()
                 .border_1()
                 .border_color(hsla(p.text_dim))
                 .text_size(px(11.0))
@@ -499,7 +500,7 @@ impl SettingsDialog {
                 div()
                     .w(px(40.0))
                     .flex_none()
-                    .text_size(px(13.0))
+                    .text_size(px(T_BODY))
                     .text_color(hsla(p.text))
                     .child(format!("{opacity}%")),
             )
@@ -682,7 +683,7 @@ impl SettingsDialog {
                 div()
                     .w(px(40.0))
                     .flex_none()
-                    .text_size(px(13.0))
+                    .text_size(px(T_BODY))
                     .text_color(hsla(p.text))
                     .child(format!("{dim}%")),
             )
@@ -874,7 +875,7 @@ pub fn position_grid(
             let mut cell = div()
                 .id(ElementId::Name(format!("{id}-{}", pos.stored()).into()))
                 .size(px(20.0))
-                .rounded(px(3.0))
+                .rounded(px(R_CONTROL))
                 .border_1()
                 .border_color(hsla(if on { p.accent } else { p.border }))
                 .bg(hsla(if on { p.accent } else { p.input_bg }));
@@ -939,7 +940,7 @@ fn pf_percent_slider(
         .child(slider(id, n, min, max, 1.0, true, p, on_change))
         .child(
             div()
-                .text_size(px(13.0))
+                .text_size(px(T_BODY))
                 .text_color(hsla(p.text))
                 .child(format!("{}%", n as i64)),
         )
@@ -1098,7 +1099,7 @@ impl SettingsDialog {
                     )
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(T_SMALL))
                             .text_color(hsla(p.text_dim))
                             .child(crate::ui::display::display_text(&shown, 40)),
                     )
@@ -1120,10 +1121,10 @@ impl SettingsDialog {
                             .id(ElementId::Name(format!("pf-env-{id}").into()))
                             .px(px(8.0))
                             .py(px(3.0))
-                            .rounded(px(3.0))
+                            .rounded(px(R_CONTROL))
                             .border_1()
                             .border_color(hsla(if on { p.accent } else { p.border }))
-                            .text_size(px(12.0))
+                            .text_size(px(T_SMALL))
                             .text_color(hsla(p.text))
                             .tab_index(0)
                             .cursor_pointer()
@@ -1149,10 +1150,10 @@ impl SettingsDialog {
                             .id("pf-tint-none")
                             .px(px(8.0))
                             .py(px(3.0))
-                            .rounded(px(3.0))
+                            .rounded(px(R_CONTROL))
                             .border_1()
                             .border_color(hsla(if cur.is_none() { p.accent } else { p.border }))
-                            .text_size(px(12.0))
+                            .text_size(px(T_SMALL))
                             .text_color(hsla(p.text))
                             .tab_index(0)
                             .cursor_pointer()
@@ -1173,7 +1174,7 @@ impl SettingsDialog {
                             div()
                                 .id(ElementId::Name(format!("pf-tint-{name}").into()))
                                 .size(px(22.0))
-                                .rounded(px(3.0))
+                                .rounded(px(R_CONTROL))
                                 .border_2()
                                 .border_color(hsla(if on { p.text } else { p.border }))
                                 .bg(hsla(c))

@@ -7,6 +7,7 @@ use crate::app::{AppRequest, with_store};
 use crate::theme_edit::{self, Draft, Slot};
 use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{Palette, hsla};
+use crate::ui::scale::{R_CONTROL, T_SMALL};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toast::ToastLevel;
 use crate::ui::widgets::{Btn, message, section_title};
@@ -247,7 +248,7 @@ impl SettingsDialog {
                         div()
                             .size(px(20.0))
                             .flex_none()
-                            .rounded(px(3.0))
+                            .rounded(px(R_CONTROL))
                             .border_1()
                             .border_color(hsla(p.border))
                             .bg(hsla(c)),
@@ -256,7 +257,7 @@ impl SettingsDialog {
                         div()
                             .w(px(92.0))
                             .flex_none()
-                            .text_size(px(12.0))
+                            .text_size(px(T_SMALL))
                             .text_color(hsla(if changed { p.accent_fg } else { p.text }))
                             .child(slot.label()),
                     )
@@ -269,7 +270,7 @@ impl SettingsDialog {
             .child(section_title("Colours", p))
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.text_dim))
                     .child("Type a colour like #3b82f6. The preview above shows the change; Save keeps it."),
             )

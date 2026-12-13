@@ -263,6 +263,10 @@ Every fill that is not a terminal asks the palette (`nekoterm-ui/src/ui/palette.
 
 `Palette::set_see_through(chrome, ground)` is the only way to change the two opacities: it also works `text` and `text_dim` out again so they keep 4.5:1 on every step over white or black behind the window. Below `chrome_text_floor` no colour does, and the chrome opacity row in Settings says so. In a solid window every step is opaque and the text is the theme's own. The owner chose this model on 2026-12-13 from a proposal with mock-ups; the later pieces (Welcome layout, the float look, the focus ring, the radius and type scale, fades) build on it.
 
+### Radius and type scale
+
+Corner radii and text sizes come from named steps in `nekoterm-ui/src/ui/scale.rs`, not from literals. Radii: `R_CONTROL` (4 px: buttons, fields, chips), `R_CARD` (6 px: cards, list rows, panels inside a pane, sheets) and `R_FLOAT` (8 px: toasts, menus, dialogs; `widgets::FLOAT_RADIUS` is this step). Pills and circles use `rounded_full()`; tiny marks such as scrollbar thumbs, progress bars, swatches and dots keep their own 1 to 2 px radius. Text: `T_CAPTION` 11, `T_SMALL` 12, `T_BODY` 13, `T_HEADING` 15, `T_TITLE` 20 and `T_HERO` 24. Icon glyphs, the terminal grid and the settings font preview keep their own sizes. A new surface picks the nearest step by kind.
+
 ### Performance
 
 - gpui redraws the whole window each frame (no damage regions, per the tracker). A background image is one textured quad per frame; transparency changes composition, not our draw cost. Measured numbers below.

@@ -10,6 +10,7 @@ use crate::snapshot::{Snapshot, grid_point, selection_cols};
 use crate::stats;
 use crate::terminal::{EmuOptions, Terminal};
 use crate::theme::{Theme, hsla};
+use crate::ui::scale::{R_CONTROL, T_CAPTION, T_SMALL};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Point as GridPoint, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
@@ -4308,11 +4309,11 @@ impl Render for TerminalView {
                             div()
                                 .px(px(12.0))
                                 .py(px(5.0))
-                                .rounded(px(12.0))
+                                .rounded_full()
                                 .bg(with_alpha(hsla(self.theme.tab_bar_bg), 0.94))
                                 .border_1()
                                 .border_color(accent)
-                                .text_size(px(12.0))
+                                .text_size(px(T_SMALL))
                                 .text_color(hsla(self.theme.tab_text))
                                 .child(badge_text),
                         ),
@@ -4333,11 +4334,11 @@ impl Render for TerminalView {
                     .right(px(14.0))
                     .px(px(8.0))
                     .py(px(3.0))
-                    .rounded(px(4.0))
+                    .rounded(px(R_CONTROL))
                     .bg(with_alpha(hsla(self.theme.tab_bar_bg), 0.88))
                     .border_1()
                     .border_color(with_alpha(hsla(self.theme.tab_text_dim), 0.35))
-                    .text_size(px(11.0))
+                    .text_size(px(T_CAPTION))
                     .text_color(hsla(self.theme.tab_text))
                     .child(pill.clone()),
             );
@@ -4424,7 +4425,7 @@ impl TerminalView {
                     .flex_none()
                     .px(px(5.0))
                     .py(px(1.0))
-                    .rounded(px(3.0))
+                    .rounded(px(R_CONTROL))
                     .bg(with_alpha(fg, 0.08))
                     .text_color(dim)
                     .child(dur),

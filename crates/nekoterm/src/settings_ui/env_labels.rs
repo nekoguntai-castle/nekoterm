@@ -9,6 +9,7 @@ use crate::app::{AppRequest, ConfirmSpec, DialogKind, with_store};
 use crate::tab_mark;
 use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{Palette, hsla};
+use crate::ui::scale::T_SMALL;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::{Btn, checkbox, section_title};
 use gpui::{
@@ -602,7 +603,7 @@ impl SettingsDialog {
         }
         let dim = |t: &str| {
             div()
-                .text_size(px(12.0))
+                .text_size(px(T_SMALL))
                 .text_color(hsla(p.text_dim))
                 .child(t.to_string())
         };
@@ -710,7 +711,7 @@ impl SettingsDialog {
             if let Some(why) = why {
                 col = col.child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(T_SMALL))
                         .text_color(hsla(p.danger))
                         .child(why),
                 );

@@ -9,6 +9,7 @@ use crate::ui::broadcast;
 use crate::ui::display::display_text;
 use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{Palette, hsla, text_on};
+use crate::ui::scale::{R_CONTROL, T_CAPTION};
 use gpui::{
     ElementId, InteractiveElement, ParentElement, SharedString, Stateful,
     StatefulInteractiveElement, Styled, div, px,
@@ -123,9 +124,9 @@ where
                 .flex_none()
                 .px(px(5.0))
                 .py(px(1.0))
-                .rounded(px(3.0))
+                .rounded(px(R_CONTROL))
                 .bg(hsla(p.hover))
-                .text_size(px(10.0))
+                .text_size(px(T_CAPTION))
                 .text_color(hsla(p.text))
                 .child(model.protocol.clone()),
         );
@@ -138,7 +139,7 @@ where
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
-                .text_size(px(11.0))
+                .text_size(px(T_CAPTION))
                 .text_color(hsla(p.text_dim))
                 .child(model.destination.clone()),
         );
@@ -150,9 +151,9 @@ where
             div()
                 .px(px(5.0))
                 .py(px(1.0))
-                .rounded(px(3.0))
+                .rounded(px(R_CONTROL))
                 .bg(hsla(p.danger))
-                .text_size(px(10.0))
+                .text_size(px(T_CAPTION))
                 .text_color(hsla(text_on(p.danger)))
                 .child(rec),
         );
@@ -163,9 +164,9 @@ where
             .debug_selector(|| "sb-log-stopped".to_string())
             .px(px(5.0))
             .py(px(1.0))
-            .rounded(px(3.0))
+            .rounded(px(R_CONTROL))
             .bg(hsla(p.warn))
-            .text_size(px(10.0))
+            .text_size(px(T_CAPTION))
             .text_color(hsla(text_on(p.warn)))
             .cursor_pointer()
             .tooltip(crate::ui::tooltip::tooltip(
@@ -188,9 +189,9 @@ where
             div()
                 .px(px(5.0))
                 .py(px(1.0))
-                .rounded(px(3.0))
+                .rounded(px(R_CONTROL))
                 .bg(hsla(bc_col))
-                .text_size(px(10.0))
+                .text_size(px(T_CAPTION))
                 .text_color(hsla(text_on(bc_col)))
                 .child(bc),
         );
@@ -201,9 +202,9 @@ where
             .debug_selector(|| "sb-transfers".to_string())
             .px(px(5.0))
             .py(px(1.0))
-            .rounded(px(3.0))
+            .rounded(px(R_CONTROL))
             .bg(hsla(p.hover))
-            .text_size(px(10.0))
+            .text_size(px(T_CAPTION))
             .text_color(hsla(p.text))
             .cursor_pointer()
             .child(tr.clone());
@@ -225,9 +226,9 @@ where
             .debug_selector(|| "sb-sync-status".to_string())
             .px(px(5.0))
             .py(px(1.0))
-            .rounded(px(3.0))
+            .rounded(px(R_CONTROL))
             .bg(hsla(bg))
-            .text_size(px(10.0))
+            .text_size(px(T_CAPTION))
             .text_color(hsla(fg))
             .cursor_pointer()
             .child(sync.label.clone());
@@ -240,7 +241,7 @@ where
         right = right.child(
             div()
                 .debug_selector(|| "sb-scrollback".to_string())
-                .text_size(px(11.0))
+                .text_size(px(T_CAPTION))
                 .text_color(hsla(p.warn))
                 .child(sb.clone()),
         );
@@ -248,7 +249,7 @@ where
     if let Some(dim) = &model.dimensions {
         right = right.child(
             div()
-                .text_size(px(11.0))
+                .text_size(px(T_CAPTION))
                 .text_color(hsla(p.text_dim))
                 .child(dim.clone()),
         );

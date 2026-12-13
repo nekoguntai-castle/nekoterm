@@ -10,6 +10,7 @@ use crate::session_down::StartKind;
 use crate::theme::Theme;
 use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{self, Palette, hsla};
+use crate::ui::scale::{R_CARD, R_CONTROL, T_BODY, T_SMALL};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::{Btn, checkbox, message};
 use crate::view::TermSettings;
@@ -1780,12 +1781,12 @@ impl RemoteDesktopView {
                     .max_w_full()
                     .px_2()
                     .py_1()
-                    .rounded(px(4.0))
+                    .rounded(px(R_CONTROL))
                     .bg(crate::ui::palette::hsla(pal.raised))
                     .border_2()
                     .border_color(crate::ui::palette::hsla(pal.warn))
                     .text_color(crate::ui::palette::hsla(pal.text))
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .cursor_pointer()
                     .child(format!("Needs you: {}. Click to answer.", kind.short()))
                     .on_click(cx.listener(|this, _e, _w, cx| {
@@ -2789,7 +2790,7 @@ impl RemoteDesktopView {
                     .id(id)
                     .px(px(7.0))
                     .py(px(2.0))
-                    .rounded(px(3.0))
+                    .rounded(px(R_CONTROL))
                     .border_1()
                     .border_color(hsla(if active { p.accent } else { p.border }))
                     .bg(hsla(if active { p.selected } else { p.raised }))
@@ -2818,12 +2819,12 @@ impl RemoteDesktopView {
             .bg(hsla(p.panel))
             .border_b_1()
             .border_color(hsla(p.border))
-            .text_size(px(11.5))
+            .text_size(px(T_SMALL))
             .child(
                 div()
                     .px(px(6.0))
                     .py(px(1.0))
-                    .rounded(px(3.0))
+                    .rounded(px(R_CONTROL))
                     .bg(hsla(p.accent))
                     .text_color(hsla(p.accent_text))
                     .child(proto),
@@ -2836,7 +2837,7 @@ impl RemoteDesktopView {
                         div()
                             .px(px(6.0))
                             .py(px(1.0))
-                            .rounded(px(3.0))
+                            .rounded(px(R_CONTROL))
                             .border_1()
                             .border_color(hsla(p.warn))
                             .text_color(hsla(p.warn))
@@ -2852,7 +2853,7 @@ impl RemoteDesktopView {
                     div()
                         .px(px(5.0))
                         .py(px(1.0))
-                        .rounded(px(3.0))
+                        .rounded(px(R_CONTROL))
                         .border_1()
                         .border_color(hsla(p.border))
                         .text_color(hsla(p.text_dim))
@@ -3009,12 +3010,12 @@ impl Render for RemoteDesktopView {
                             .bg(hsla(p.raised))
                             .border_1()
                             .border_color(hsla(p.border))
-                            .rounded(px(6.0))
+                            .rounded(px(R_CARD))
                             .vbox()
                             .gap(px(10.0))
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(px(T_BODY))
                                     .text_color(hsla(p.text))
                                     .child(format!("Password for {target}")),
                             )

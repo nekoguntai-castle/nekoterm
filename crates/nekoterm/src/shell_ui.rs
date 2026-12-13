@@ -6,6 +6,7 @@ use crate::app::AppRequest;
 use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
+use crate::ui::scale::{R_CONTROL, T_SMALL};
 use crate::ui::scroll::scroll_container;
 use crate::ui::widgets::{Btn, segment, segmented};
 use gpui::{
@@ -195,9 +196,9 @@ impl Render for ShellSetupDialog {
             .p(px(8.0))
             .border_1()
             .border_color(hsla(p.border))
-            .rounded(px(4.0))
+            .rounded(px(R_CONTROL))
             .bg(hsla(p.input_bg))
-            .text_size(px(12.0))
+            .text_size(px(T_SMALL))
             .text_color(hsla(p.text));
         for line in self.shell.snippet().lines() {
             text = text.child(

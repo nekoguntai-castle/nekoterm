@@ -6,6 +6,7 @@
 //! `transfer_ledger` rows from SQLite into one deduplicated list, and says which buttons a row
 //! offers. History lists only what does not run any more; what runs is in the strips.
 
+use crate::ui::scale::{R_CONTROL, T_CAPTION};
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -927,11 +928,11 @@ pub(crate) fn small_btn(
         .when_some(tip, |d, t| d.tooltip(chrome_tooltip(t, *p)))
         .px(px(7.0))
         .py(px(2.0))
-        .rounded(px(4.0))
+        .rounded(px(R_CONTROL))
         .bg(hsla(bg))
         .hover(move |s| s.bg(hsla(hover_bg)))
         .text_color(hsla(fg))
-        .text_size(px(11.0))
+        .text_size(px(T_CAPTION))
         .cursor_pointer()
         .on_click(on_click)
         .child(label)

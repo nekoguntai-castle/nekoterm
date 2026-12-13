@@ -8,6 +8,7 @@ use crate::report::{self, Facts, Sections};
 use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
+use crate::ui::scale::{R_CONTROL, T_SMALL};
 use crate::ui::scroll::scroll_container;
 use crate::ui::widgets::{Btn, checkbox, message};
 use gpui::{
@@ -224,7 +225,7 @@ impl Render for ReportDialog {
             .flex_1()
             .min_h_0()
             .vbox()
-            .text_size(px(12.0))
+            .text_size(px(T_SMALL))
             .text_color(hsla(p.text));
         match self.model.shown() {
             Some(lines) => {
@@ -298,7 +299,7 @@ impl Render for ReportDialog {
                     .p(px(8.0))
                     .border_1()
                     .border_color(hsla(p.border))
-                    .rounded(px(4.0))
+                    .rounded(px(R_CONTROL))
                     .bg(hsla(p.input_bg))
                     .child(text),
             )

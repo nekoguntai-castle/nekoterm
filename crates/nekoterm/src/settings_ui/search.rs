@@ -21,6 +21,7 @@ use super::{SettingsDialog, Write};
 use crate::app::{AppRequest, SettingsSection};
 use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{Palette, hsla};
+use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION};
 use crate::ui::scroll::ensure_visible;
 use crate::ui::toast::ToastLevel;
 use crate::ui::widgets::{Btn, focus_ring, message};
@@ -781,11 +782,11 @@ impl SettingsDialog {
                     .child(
                         div()
                             .px(px(5.0))
-                            .text_size(px(11.0))
+                            .text_size(px(T_CAPTION))
                             .text_color(hsla(p.text_dim))
                             .border_1()
                             .border_color(hsla(p.border))
-                            .rounded(px(3.0))
+                            .rounded(px(R_CONTROL))
                             .child(if cfg!(target_os = "macos") {
                                 "Cmd+F"
                             } else {
@@ -866,7 +867,7 @@ impl SettingsDialog {
                 .px(px(10.0))
                 .py(px(5.0))
                 .mb(px(2.0))
-                .rounded(px(4.0))
+                .rounded(px(R_CONTROL))
                 .cursor_pointer()
                 .bg(hsla(if on { p.selected } else { p.raised }))
                 .text_color(hsla(fg))
@@ -876,8 +877,13 @@ impl SettingsDialog {
                         .vbox()
                         .flex_1()
                         .min_w(px(0.0))
-                        .child(div().text_size(px(13.0)).child(title))
-                        .child(div().text_size(px(11.0)).text_color(hsla(dim)).child(sub)),
+                        .child(div().text_size(px(T_BODY)).child(title))
+                        .child(
+                            div()
+                                .text_size(px(T_CAPTION))
+                                .text_color(hsla(dim))
+                                .child(sub),
+                        ),
                 );
             if changed {
                 item = item.child(dot(p));
@@ -937,10 +943,10 @@ impl SettingsDialog {
                 .gap(px(5.0))
                 .px(px(4.0))
                 .py(px(1.0))
-                .rounded(px(3.0))
+                .rounded(px(R_CONTROL))
                 .border_1()
                 .border_color(gpui::transparent_black())
-                .text_size(px(11.0))
+                .text_size(px(T_CAPTION))
                 .text_color(hsla(p.accent_fg))
                 .cursor_pointer()
                 .tab_index(0)
@@ -978,7 +984,7 @@ impl SettingsDialog {
             .hbox()
             .items_start()
             .debug_selector(|| format!("setting-row:{key}"))
-            .rounded(px(4.0))
+            .rounded(px(R_CONTROL))
             .border_1()
             .border_color(if hl {
                 hsla(p.accent)
@@ -1043,7 +1049,7 @@ fn profile_note(key: &str, note: &str, p: &Palette) -> Div {
         .debug_selector(move || selector)
         .pt(px(2.0))
         .pb(px(4.0))
-        .text_size(px(11.0))
+        .text_size(px(T_CAPTION))
         .text_color(hsla(p.text_dim))
         .child(note.to_string())
 }

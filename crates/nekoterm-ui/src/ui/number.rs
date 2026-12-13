@@ -3,6 +3,7 @@
 //! invalid (red border) and `value()` is `None` until it is fixed.
 
 use crate::ui::palette::{Palette, hsla};
+use crate::ui::scale::T_SMALL;
 use crate::ui::text_buffer::Charset;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::{ButtonKind, button};
@@ -192,7 +193,7 @@ impl Render for NumberField {
         if let Some(e) = &self.error {
             col = col.child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.danger))
                     .child(e.clone()),
             );

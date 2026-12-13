@@ -10,6 +10,7 @@ use crate::discover::{self, AboutInfo};
 use crate::ui::flex::LayoutExt;
 use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, hsla};
+use crate::ui::scale::T_SMALL;
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::Btn;
@@ -90,7 +91,7 @@ impl Render for ShortcutsDialog {
             let mut block = div().vbox().child(
                 div()
                     .py(px(3.0))
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.text_dim))
                     .child(s.group.title()),
             );
@@ -128,7 +129,7 @@ impl Render for ShortcutsDialog {
             )
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.text_dim))
                     .child("This list only shows the keys. To change one, use Edit shortcuts."),
             );

@@ -9,6 +9,7 @@ use crate::terminal::Shared;
 use crate::ui::display::display_text;
 use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{Palette, hsla};
+use crate::ui::scale::{R_CARD, R_CONTROL, T_BODY, T_CAPTION, T_SMALL};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::Btn;
 use crate::view::TerminalView;
@@ -2405,7 +2406,7 @@ impl TerminalView {
                     };
                     col = col.child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(T_SMALL))
                             .text_color(hsla(p.text_dim))
                             .child(summary),
                     );
@@ -2422,7 +2423,7 @@ impl TerminalView {
                             .flex_wrap()
                             .items_center()
                             .gap(px(8.0))
-                            .text_size(px(12.0))
+                            .text_size(px(T_SMALL))
                             .text_color(hsla(p.text_dim))
                             .child(format!("Save to: {folder}"))
                             .child(
@@ -2436,7 +2437,7 @@ impl TerminalView {
                 if let Some(err) = &offer.error {
                     col = col.child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(T_SMALL))
                             .text_color(hsla(p.danger))
                             .child(err.clone()),
                     );
@@ -2466,12 +2467,12 @@ impl TerminalView {
                             .id(("inband-proto", i))
                             .px(px(8.0))
                             .py(px(2.0))
-                            .rounded(px(4.0))
+                            .rounded(px(R_CONTROL))
                             .border_1()
                             .border_color(hsla(if selected { p.accent } else { p.border }))
                             .bg(hsla(if selected { p.accent } else { p.input_bg }))
                             .text_color(hsla(if selected { p.accent_text } else { p.text }))
-                            .text_size(px(12.0))
+                            .text_size(px(T_SMALL))
                             .cursor_pointer()
                             .child(proto.to_string())
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -2518,7 +2519,7 @@ impl TerminalView {
                             .flex_wrap()
                             .items_center()
                             .gap(px(8.0))
-                            .text_size(px(12.0))
+                            .text_size(px(T_SMALL))
                             .text_color(hsla(p.text_dim))
                             .child(format!("Save to: {folder}"))
                             .child(
@@ -2532,7 +2533,7 @@ impl TerminalView {
                 if let Some(err) = &manual.error {
                     col = col.child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(T_SMALL))
                             .text_color(hsla(p.danger))
                             .child(err.clone()),
                     );
@@ -2575,7 +2576,7 @@ impl TerminalView {
                     .gap(px(8.0))
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(T_SMALL))
                             .text_color(hsla(p.text))
                             .child(done.message.clone()),
                     )
@@ -2688,7 +2689,7 @@ impl TerminalView {
                     .flex_wrap()
                     .justify_between()
                     .gap(px(8.0))
-                    .text_size(px(12.0))
+                    .text_size(px(T_SMALL))
                     .text_color(hsla(p.text_dim))
                     .child(prog_text)
                     .child("Terminal input paused during transfer (Esc to cancel)"),
@@ -2698,58 +2699,53 @@ impl TerminalView {
                 .size
                 .map(|s| format!(" ({})", format_bytes(s)))
                 .unwrap_or_default();
-            col = col.child(
-                div()
-                    .mt(px(2.0))
-                    .p(px(6.0))
-                    .rounded(px(4.0))
-                    .border_1()
-                    .border_color(hsla(p.warn))
-                    .bg(hsla(p.input_bg))
-                    .hbox()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(hsla(p.text))
-                            .child(format!(
-                                "File already exists: {}{size_note}",
-                                ask.display_name()
-                            )),
-                    )
-                    .child(
-                        div()
-                            .hbox()
-                            .gap(px(6.0))
-                            .child(
-                                Btn::primary("inband-ask-rename", "Keep both", p)
-                                    .on(cx.listener(|this, _e, window, cx| {
-                                        this.answer_inband_ask(AskAnswer::Rename, cx);
-                                        this.focus_terminal_pane(window, cx);
-                                    }))
-                                    .debug_selector(|| "inband-ask-rename".to_string()),
-                            )
-                            .child(
-                                Btn::danger("inband-ask-overwrite", "Overwrite", p)
-                                    .on(cx.listener(|this, _e, window, cx| {
-                                        this.answer_inband_ask(AskAnswer::Overwrite, cx);
-                                        this.focus_terminal_pane(window, cx);
-                                    }))
-                                    .debug_selector(|| "inband-ask-overwrite".to_string()),
-                            )
-                            .child(
-                                Btn::secondary("inband-ask-skip", "Skip", p)
-                                    .on(cx.listener(|this, _e, window, cx| {
-                                        this.answer_inband_ask(AskAnswer::Skip, cx);
-                                        this.focus_terminal_pane(window, cx);
-                                    }))
-                                    .debug_selector(|| "inband-ask-skip".to_string()),
-                            ),
-                    ),
-            );
+            col =
+                col.child(
+                    div()
+                        .mt(px(2.0))
+                        .p(px(6.0))
+                        .rounded(px(R_CONTROL))
+                        .border_1()
+                        .border_color(hsla(p.warn))
+                        .bg(hsla(p.input_bg))
+                        .hbox()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(div().text_size(px(T_SMALL)).text_color(hsla(p.text)).child(
+                            format!("File already exists: {}{size_note}", ask.display_name()),
+                        ))
+                        .child(
+                            div()
+                                .hbox()
+                                .gap(px(6.0))
+                                .child(
+                                    Btn::primary("inband-ask-rename", "Keep both", p)
+                                        .on(cx.listener(|this, _e, window, cx| {
+                                            this.answer_inband_ask(AskAnswer::Rename, cx);
+                                            this.focus_terminal_pane(window, cx);
+                                        }))
+                                        .debug_selector(|| "inband-ask-rename".to_string()),
+                                )
+                                .child(
+                                    Btn::danger("inband-ask-overwrite", "Overwrite", p)
+                                        .on(cx.listener(|this, _e, window, cx| {
+                                            this.answer_inband_ask(AskAnswer::Overwrite, cx);
+                                            this.focus_terminal_pane(window, cx);
+                                        }))
+                                        .debug_selector(|| "inband-ask-overwrite".to_string()),
+                                )
+                                .child(
+                                    Btn::secondary("inband-ask-skip", "Skip", p)
+                                        .on(cx.listener(|this, _e, window, cx| {
+                                            this.answer_inband_ask(AskAnswer::Skip, cx);
+                                            this.focus_terminal_pane(window, cx);
+                                        }))
+                                        .debug_selector(|| "inband-ask-skip".to_string()),
+                                ),
+                        ),
+                );
         }
         banner_frame(p.accent, p, col)
     }
@@ -2764,12 +2760,12 @@ fn banner_frame(
         .w_full()
         .px(px(10.0))
         .py(px(8.0))
-        .rounded(px(6.0))
+        .rounded(px(R_CARD))
         .bg(hsla(pal.raised))
         .border_1()
         .border_color(hsla(border))
         .shadow_md()
-        .text_size(px(13.0))
+        .text_size(px(T_BODY))
         .child(child)
 }
 
@@ -2778,10 +2774,10 @@ fn badge_pill(label: String, bg: nekoterm_store::Color, fg: nekoterm_store::Colo
         .flex_none()
         .px(px(6.0))
         .py(px(1.0))
-        .rounded(px(4.0))
+        .rounded(px(R_CONTROL))
         .bg(hsla(bg))
         .text_color(hsla(fg))
-        .text_size(px(11.0))
+        .text_size(px(T_CAPTION))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .child(label)
 }

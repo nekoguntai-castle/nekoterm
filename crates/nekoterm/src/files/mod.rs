@@ -30,6 +30,7 @@ use crate::transfer_strip::StripRoute;
 use crate::ui::flex::LayoutExt;
 use crate::ui::list::{scroll_to, virtual_list};
 use crate::ui::palette::{self, Palette, hsla};
+use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION, T_SMALL};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toast::ToastLevel;
@@ -5142,7 +5143,7 @@ impl FilesView {
                 .bg(hsla(p.panel))
                 .border_t_1()
                 .border_color(hsla(p.border))
-                .text_size(px(11.0))
+                .text_size(px(T_CAPTION))
                 .text_color(hsla(if any_unsent { p.warn } else { p.text_dim }))
                 .child(div().flex_1().min_w(px(0.0)).truncate().child(label))
                 .child(self.small_button(
@@ -6372,11 +6373,11 @@ impl FilesView {
             .px(px(7.0))
             .h(px(22.0))
             .flex_items_center()
-            .rounded(px(3.0))
+            .rounded(px(R_CONTROL))
             .border_1()
             .border_color(hsla(p.border))
             .bg(hsla(p.raised))
-            .text_size(px(12.0))
+            .text_size(px(T_SMALL))
             .text_color(hsla(if enabled { p.text } else { p.text_dim }))
             .child(label.into());
         if enabled {
@@ -6507,7 +6508,7 @@ impl FilesView {
             .id(id)
             .flex_none()
             .cursor_pointer()
-            .text_size(px(11.0))
+            .text_size(px(T_CAPTION))
             .text_color(hsla(p.text_dim))
             .child(format!("{label}{arrow}"))
             .on_click(cx.listener(move |this, _e: &ClickEvent, _w, cx| {
@@ -6604,7 +6605,7 @@ impl FilesView {
             .overflow_hidden()
             .whitespace_nowrap()
             .flex_none()
-            .text_size(px(12.0))
+            .text_size(px(T_SMALL))
             .text_color(hsla(p.text_dim));
         let l = &self.listing;
         let base = match &l.state {
@@ -6705,7 +6706,7 @@ impl FilesView {
             .bg(hsla(p.panel))
             .border_t_1()
             .border_color(hsla(p.border))
-            .text_size(px(12.0))
+            .text_size(px(T_SMALL))
             .text_color(hsla(if failed > 0 { p.danger } else { p.text }))
             .child(
                 // The summary gives way to the buttons in a narrow panel: it ends in "…" there,
@@ -6758,7 +6759,7 @@ impl FilesView {
                     div()
                         .px(px(8.0))
                         .py(px(6.0))
-                        .text_size(px(12.0))
+                        .text_size(px(T_SMALL))
                         .text_color(hsla(p.text_dim))
                         .child("No transfers yet. Download or upload to start one, or drop files here."),
                 );
@@ -6775,7 +6776,7 @@ impl FilesView {
             list = list.child(
                 div()
                     .px(px(8.0))
-                    .text_size(px(11.0))
+                    .text_size(px(T_CAPTION))
                     .text_color(hsla(p.text_dim))
                     .child(format!(
                         "{} older transfers are not shown.",
@@ -6856,7 +6857,7 @@ impl FilesView {
             .child(
                 div()
                     .flex_none()
-                    .text_size(px(11.0))
+                    .text_size(px(T_CAPTION))
                     .text_color(hsla(color))
                     .child(state),
             )
@@ -6869,7 +6870,7 @@ impl FilesView {
             .py(px(3.0))
             .border_t_1()
             .border_color(hsla(p.border))
-            .text_size(px(12.0))
+            .text_size(px(T_SMALL))
             .text_color(hsla(p.text))
             .child(top);
         if !r.state.is_finished() || r.state == RowState::Completed || r.bytes_done > 0 {
@@ -6916,7 +6917,7 @@ impl FilesView {
             }
             col = col.child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(T_CAPTION))
                     .text_color(hsla(p.text_dim))
                     .truncate()
                     .child(detail),
@@ -6925,7 +6926,7 @@ impl FilesView {
         if let Some(l) = &r.leftover {
             col = col.child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(T_CAPTION))
                     .text_color(hsla(p.warn))
                     .child(l.clone()),
             );
@@ -6933,7 +6934,7 @@ impl FilesView {
         if let Some(e) = &r.error {
             col = col.child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(T_CAPTION))
                     .text_color(hsla(color))
                     .child(e.clone()),
             );
@@ -6941,7 +6942,7 @@ impl FilesView {
         if let Some(t) = r.resume_text() {
             col = col.child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(T_CAPTION))
                     .text_color(hsla(p.text_dim))
                     .child(t),
             );
@@ -6949,7 +6950,7 @@ impl FilesView {
         for n in r.notes.iter().take(3) {
             col = col.child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(T_CAPTION))
                     .text_color(hsla(p.text_dim))
                     .truncate()
                     .child(n.clone()),
@@ -6958,7 +6959,7 @@ impl FilesView {
         if r.notes.len() > 3 {
             col = col.child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(T_CAPTION))
                     .text_color(hsla(p.text_dim))
                     .child(format!("and {} more notes", r.notes.len() - 3)),
             );
@@ -7087,14 +7088,14 @@ impl Render for FilesView {
                 .min_h(px(26.0))
                 .px(px(6.0))
                 .py(px(2.0))
-                .rounded(px(4.0))
+                .rounded(px(R_CONTROL))
                 .border_1()
                 .border_color(hsla(p.border))
                 .bg(hsla(p.input_bg))
                 .hbox()
                 .flex_wrap()
                 .items_center()
-                .text_size(px(13.0))
+                .text_size(px(T_BODY))
                 .cursor_text()
                 .on_click(cx.listener(|this, _e: &ClickEvent, w, cx| {
                     this.bar(BarAction::EditPath, w, cx);
@@ -7109,7 +7110,7 @@ impl Render for FilesView {
                             .id(("files-crumb", i))
                             .cursor_pointer()
                             .px(px(2.0))
-                            .rounded(px(2.0))
+                            .rounded(px(R_CONTROL))
                             .text_color(hsla(p.accent_fg))
                             .hover(move |s| s.bg(hsla(hover)))
                             .child(if i == 0 {
@@ -7189,7 +7190,7 @@ impl Render for FilesView {
                     .h(px(22.0))
                     .hbox_center()
                     .gap(px(4.0))
-                    .rounded(px(3.0))
+                    .rounded(px(R_CONTROL))
                     .border_1()
                     .border_color(hsla(if is_pinned { p.accent } else { p.border }))
                     .bg(hsla(if is_pinned { p.selected } else { p.raised }))
@@ -7352,7 +7353,7 @@ impl Render for FilesView {
                         .flex_none()
                         .whitespace_nowrap()
                         .overflow_hidden()
-                        .text_size(px(11.0))
+                        .text_size(px(T_CAPTION))
                         .text_color(hsla(p.text_dim))
                         .child("Mode"),
                 );
@@ -7515,7 +7516,7 @@ impl Render for FilesView {
                             ))
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(px(T_CAPTION))
                                     .text_color(hsla(p.danger))
                                     .overflow_hidden()
                                     .text_ellipsis()

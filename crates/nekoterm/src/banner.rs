@@ -5,6 +5,7 @@
 use crate::disconnect::{Action, FormError, FormKind, Shown, Tone};
 use crate::theme::{Theme, hsla};
 use crate::ui::flex::LayoutExt;
+use crate::ui::scale::{R_CONTROL, T_BODY};
 use crate::ui::text_buffer::Charset;
 use crate::ui::text_field::{FieldEvent, MIN_FIELD_WIDTH, TextField};
 use alacritty_terminal::vte::ansi::Rgb;
@@ -433,7 +434,7 @@ pub fn down_banner_body<V: 'static>(
             .flex_none()
             .px(px(8.0))
             .py(px(1.0))
-            .rounded(px(3.0))
+            .rounded(px(R_CONTROL))
             .border_1()
             .border_color(hsla(color))
             .text_color(hsla(color))
@@ -474,7 +475,7 @@ pub fn down_banner_body<V: 'static>(
         let d = div()
             .flex_none()
             .px(px(5.0))
-            .rounded(px(3.0))
+            .rounded(px(R_CONTROL))
             .font_weight(gpui::FontWeight::BOLD);
         if tone == Tone::Security {
             d.bg(hsla(color)).text_color(hsla(ink_on(color)))
@@ -522,7 +523,7 @@ pub fn down_banner_body<V: 'static>(
                 .flex_none()
                 .px(px(8.0))
                 .py(px(1.0))
-                .rounded(px(3.0))
+                .rounded(px(R_CONTROL))
                 .border_1()
                 .border_color(calm)
                 .text_color(calm)
@@ -587,7 +588,7 @@ fn edit_window_body<V: 'static>(
     let mut col = div()
         .vbox()
         .gap(px(10.0))
-        .text_size(px(13.0))
+        .text_size(px(T_BODY))
         .text_color(hsla_p(p.text));
     let mut lines = div().vbox().gap(px(2.0));
     for (i, h) in hint.iter().enumerate() {
@@ -668,7 +669,7 @@ fn review_window_body<V: 'static>(
             .vbox()
             .gap(px(3.0))
             .p(px(8.0))
-            .rounded(px(4.0))
+            .rounded(px(R_CONTROL))
             .border_1()
             .border_color(hsla_p(edge))
             .bg(hsla_p(p.input_bg))
@@ -689,7 +690,7 @@ fn review_window_body<V: 'static>(
     div()
         .vbox()
         .gap(px(10.0))
-        .text_size(px(13.0))
+        .text_size(px(T_BODY))
         .text_color(hsla_p(p.text))
         .child(REVIEW_TEXT)
         .child(

@@ -11,6 +11,7 @@
 //! * External MCP tool calls ALWAYS open `ConfirmDialog` (`danger: true`) before invoking.
 //! * Vault API keys use `Store::lease_ai_api_key` (`LockToken` + `Leased`).
 
+use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION, T_SMALL};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -1075,13 +1076,13 @@ impl Render for AiPanel {
                     .min_w_0()
                     .child(
                         div()
-                            .text_size(px(13.0))
+                            .text_size(px(T_BODY))
                             .text_color(hsla(p.text))
                             .child("AI Assistant"),
                     )
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(T_CAPTION))
                             .text_color(hsla(p.text_dim))
                             .truncate()
                             .child(if provider == AiProvider::Disabled {
@@ -1125,7 +1126,7 @@ impl Render for AiPanel {
                     .vbox()
                     .gap(px(6.0))
                     .p(px(8.0))
-                    .rounded(px(4.0))
+                    .rounded(px(R_CONTROL))
                     .border_1()
                     .border_color(hsla(p.border))
                     .bg(hsla(p.input_bg))
@@ -1151,7 +1152,7 @@ impl Render for AiPanel {
 
         let separator = |text: String| {
             div()
-                .text_size(px(11.0))
+                .text_size(px(T_CAPTION))
                 .text_color(hsla(p.text_dim))
                 .child(sanitize_chat_text(&text))
         };
@@ -1173,19 +1174,19 @@ impl Render for AiPanel {
                 .vbox()
                 .gap(px(6.0))
                 .p(px(8.0))
-                .rounded(px(4.0))
+                .rounded(px(R_CONTROL))
                 .border_1()
                 .border_color(hsla(if is_user { p.accent } else { p.border }))
                 .bg(hsla(if is_user { p.raised } else { p.input_bg }))
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(px(T_CAPTION))
                         .text_color(hsla(p.text_dim))
                         .child(if is_user { "You" } else { "Assistant" }),
                 )
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(T_SMALL))
                         .text_color(hsla(p.text))
                         .child(sanitize_chat_text(&msg.text)),
                 );
@@ -1198,19 +1199,19 @@ impl Render for AiPanel {
                         .vbox()
                         .gap(px(4.0))
                         .p(px(6.0))
-                        .rounded(px(4.0))
+                        .rounded(px(R_CONTROL))
                         .border_1()
                         .border_color(hsla(p.border))
                         .bg(hsla(p.panel))
                         .child(
                             div()
-                                .text_size(px(10.0))
+                                .text_size(px(T_CAPTION))
                                 .text_color(hsla(p.text_dim))
                                 .child(format!("Command ({})", display_text(&cmd.language, 24))),
                         )
                         .child(
                             div()
-                                .text_size(px(12.0))
+                                .text_size(px(T_SMALL))
                                 .text_color(hsla(p.text))
                                 .child(format_command_preview(&cmd.command)),
                         )
@@ -1270,7 +1271,7 @@ impl Render for AiPanel {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(T_CAPTION))
                             .text_color(hsla(p.text_dim))
                             .child("MCP Tools (explicit confirmation required)"),
                     )
@@ -1283,7 +1284,7 @@ impl Render for AiPanel {
         if enabled_servers.is_empty() {
             mcp_strip = mcp_strip.child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(T_CAPTION))
                     .text_color(hsla(p.text_dim))
                     .child("No enabled MCP servers."),
             );
@@ -1299,7 +1300,7 @@ impl Render for AiPanel {
                     .gap(px(6.0))
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(T_CAPTION))
                             .text_color(hsla(p.text))
                             .truncate()
                             .child(display_text(&srv.name, 40)),
@@ -1357,7 +1358,7 @@ impl Render for AiPanel {
                     .vbox()
                     .gap(px(4.0))
                     .p(px(6.0))
-                    .rounded(px(4.0))
+                    .rounded(px(R_CONTROL))
                     .border_1()
                     .border_color(hsla(if *is_err { p.danger } else { p.border }))
                     .bg(hsla(p.input_bg))
@@ -1368,7 +1369,7 @@ impl Render for AiPanel {
                             .items_center()
                             .child(
                                 div()
-                                    .text_size(px(10.0))
+                                    .text_size(px(T_CAPTION))
                                     .text_color(hsla(if *is_err { p.danger } else { p.text_dim }))
                                     .child(if *truncated {
                                         "MCP output (truncated at 256 KiB)"
@@ -1392,7 +1393,7 @@ impl Render for AiPanel {
                         div()
                             .max_h(px(110.0))
                             .overflow_hidden()
-                            .text_size(px(11.0))
+                            .text_size(px(T_CAPTION))
                             .text_color(hsla(p.text))
                             .child(display_text(out, 600)),
                     ),
@@ -1430,7 +1431,7 @@ impl Render for AiPanel {
         if let Some(err) = &self.error {
             composer = composer.child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(T_CAPTION))
                     .text_color(hsla(p.danger))
                     .child(crate::ui::display::message_text(err)),
             );

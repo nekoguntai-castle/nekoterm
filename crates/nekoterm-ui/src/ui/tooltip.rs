@@ -1,6 +1,7 @@
 //! Hover tooltip for stateful divs.
 
 use crate::ui::palette::{Palette, hsla};
+use crate::ui::scale::T_SMALL;
 use crate::ui::widgets::FloatFrame;
 use gpui::AppContext as _;
 use gpui::{
@@ -201,7 +202,7 @@ impl Render for TooltipView {
                 .px_2()
                 .py_1()
                 .float_frame(&p, 6.0)
-                .text_size(px(12.0))
+                .text_size(px(T_SMALL))
                 .text_color(hsla(p.text))
                 .child(self.shown_text()),
         )
