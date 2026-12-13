@@ -147,6 +147,10 @@ pub struct Palette {
     pub warn: Color,
     pub ok: Color,
     pub focus_ring: Color,
+    /// Whether keyboard focus is drawn: true after a key press, false after a mouse press (the
+    /// root sets it, like a browser's focus-visible). The focused element does not change, only
+    /// whether its ring shows; the first key shows it again.
+    pub focus_visible: bool,
     /// The blue NekoTerm badge of our own dialogs, and its text.
     pub badge_blue: Color,
     pub badge_blue_text: Color,
@@ -317,10 +321,24 @@ impl Palette {
         } else {
             Color::hex(0x8a5a00)
         };
-        // The ring is the full-strength ink colour (white on dark, black on light; or the nearest that holds): it must stand out from the
-        // ground it is drawn on AND from the selected fill right beside it.
-        let focus_ring =
-            ensure_contrast_all(ink, &[panel, raised, input_bg, bg, accent, selected], 3.0);
+        // The ring is the accent moved toward the ink colour just far enough to stand out (3:1)
+        // from every ground it is drawn on AND from the accent and selected fills it can sit on or
+        // beside: a calm tinted ring rather than a white (or black) halo. Full ink only when no
+        // shade of the accent holds.
+        let ring_grounds = [
+            panel,
+            raised,
+            input_bg,
+            bg,
+            accent,
+            selected,
+            local_tint,
+            remote_tint,
+        ];
+        let focus_ring = (0..=20)
+            .map(|s| accent.mix(ink, s as f32 / 20.0))
+            .find(|c| ring_grounds.iter().all(|g| contrast(*c, *g) >= 3.0))
+            .unwrap_or_else(|| ensure_contrast_all(ink, &ring_grounds, 3.0));
         Palette {
             dark,
             bg,
@@ -353,6 +371,7 @@ impl Palette {
             )),
             ok: sem(t.ansi[2]),
             focus_ring,
+            focus_visible: true,
             badge_blue,
             badge_blue_text: text_on(badge_blue),
             server_frame,

@@ -4225,8 +4225,10 @@ impl Root {
         let t = appearance::find_theme(&self.themes, &id);
         // The see-through state follows the window, not the theme (`sync_chrome_alpha`).
         let (chrome_alpha, ground_alpha) = (self.palette.chrome_alpha, self.palette.ground_alpha);
+        let focus_visible = self.palette.focus_visible;
         self.palette = Palette::from_theme(t);
         self.palette.set_see_through(chrome_alpha, ground_alpha);
+        self.palette.focus_visible = focus_visible;
         self.look_gen += 1;
         if self.owns_window_globals(window, cx) {
             cx.set_global(self.palette);
@@ -15755,6 +15757,9 @@ impl Root {
     fn on_key(&mut self, ev: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.touch(cx);
         let ks = &ev.keystroke;
+        if !look::is_modifier_key(&ks.key) {
+            self.set_focus_visible(true, window, cx);
+        }
         let m = ks.modifiers;
         // Every key press passes here: another key ends the hold of the one before it.
         self.key_repeat.other_key(&ks.key);
@@ -18662,6 +18667,10 @@ impl Render for Root {
                 }),
             )
             .capture_key_down(cx.listener(Self::on_key))
+            // A mouse press hides the keyboard focus ring until the next key (`set_focus_visible`).
+            .capture_any_mouse_down(
+                cx.listener(|this, _e, window, cx| this.set_focus_visible(false, window, cx)),
+            )
             .capture_key_up(cx.listener(|this, ev: &gpui::KeyUpEvent, _w, _cx| {
                 this.key_repeat.release(&ev.keystroke.key, Instant::now());
             }))

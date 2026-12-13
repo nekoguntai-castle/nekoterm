@@ -44,6 +44,15 @@ pub(super) fn tab_plan(active: Plan, others: &[Plan]) -> Plan {
         .unwrap_or(active)
 }
 
+/// A key that only modifies others: pressing it alone is not "using the keyboard" for the
+/// focus ring (Ctrl+click must not show it).
+pub(super) fn is_modifier_key(key: &str) -> bool {
+    matches!(
+        key,
+        "shift" | "control" | "alt" | "platform" | "function" | "fn" | "capslock" | "cmd" | "super"
+    )
+}
+
 /// The opacity of one pane's fill: solid when its own look is solid, or when the window is not
 /// see-through (nothing behind it, or the effect failed); otherwise its own opacity.
 pub(super) fn pane_alpha(pane: &Plan, window: &WindowLook) -> f32 {
@@ -248,6 +257,25 @@ impl Root {
             cx.set_global(self.palette);
         }
         // The sidebar and other views draw from the palette global: redraw them all.
+        cx.refresh_windows();
+    }
+
+    /// Show or hide the keyboard focus ring (`Palette::focus_visible`): shown after a key press,
+    /// hidden after a mouse press, so a dialog opened with the mouse does not light up its
+    /// default button. Only a change redraws.
+    pub(super) fn set_focus_visible(
+        &mut self,
+        visible: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.palette.focus_visible == visible {
+            return;
+        }
+        self.palette.focus_visible = visible;
+        if self.owns_window_globals(window, cx) {
+            cx.set_global(self.palette);
+        }
         cx.refresh_windows();
     }
 
@@ -733,6 +761,16 @@ pub(super) type MarkCacheCell = std::cell::RefCell<
 >;
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn only_a_real_key_shows_the_focus_ring() {
+        for m in ["shift", "control", "alt", "platform"] {
+            assert!(super::is_modifier_key(m), "{m}");
+        }
+        for k in ["tab", "enter", "a", "down", "escape", "space"] {
+            assert!(!super::is_modifier_key(k), "{k}");
+        }
+    }
 
     struct Fake {
         title: String,

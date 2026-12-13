@@ -1848,6 +1848,7 @@ fn apply_reloaded(
             let mut palette = palette;
             if let Some(cur) = cx.try_global::<Palette>() {
                 palette.set_see_through(cur.chrome_alpha, cur.ground_alpha);
+                palette.focus_visible = cur.focus_visible;
             }
             cx.set_global(palette);
             if let Some(u) = update_ctl {
